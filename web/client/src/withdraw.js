@@ -37,6 +37,10 @@ export function createWithdrawals({ serialized, requireWallet, available, chain,
     // Whether `to` is a Bitcoin address of this network's chain: the same
     // for every wallet of the network.
     isAddress: (to) => serialized(() => requireWallet().is_l1_address(String(to))),
+    // Whether the wallet has already withdrawn to the Bitcoin address `to`.
+    // It refuses a second withdrawal to one unless told to reuse it: payouts
+    // are public on Bitcoin, and two to one address are linked there.
+    addressUsed: (to) => serialized(() => requireWallet().withdrawal_address_used(String(to))),
     // Parse the actual BOLT11 destination, independently of Glass requests.
     invoice: (to, network) => serialized(() => requireWallet().parse_lightning_invoice(String(to), network)),
     // What the bridge pays, its post gate, this wallet's post code, and
@@ -49,8 +53,10 @@ export function createWithdrawals({ serialized, requireWallet, available, chain,
     // Claim the post at `post` for the gate's tokens.
     tokens: (owner, gate, post) => bound(owner, (wallet) => wallet.withdrawal_tokens(gate, post)),
     // Spend a coin to the bridge for `to`. The claim is made at once when
-    // the receipt is held; `list` makes it later otherwise.
-    withdraw: (owner, to, sats, token) => bound(owner, (wallet) => wallet.withdraw(String(to), BigInt(sats), token ?? undefined, 0)),
+    // the receipt is held; `list` makes it later otherwise. `reuse` is the
+    // user's choice, after Send's warning, to withdraw to a Bitcoin address
+    // the wallet has withdrawn to before; without it the wallet refuses one.
+    withdraw: (owner, to, sats, token, reuse = false) => bound(owner, (wallet) => wallet.withdraw(String(to), BigInt(sats), token ?? undefined, 0, reuse === true)),
     // Every withdrawal after asking the bridge about each and claiming any
     // not with it, with `token` for one whose own was refused.
     list: (owner, token) => bound(owner, (wallet) => wallet.withdrawals(token ?? undefined)),
@@ -288,7 +294,10 @@ const madeCoin = (error) => error?.withdrawalId != null;
 // attempt's coin was made, for the caller to show a failure or follow the
 // payment. The token went with the coin if so. If not, the wallet is asked
 // about this token alone, and it is given back when the wallet knows of no
-// withdrawal with it; it stays taken if the wallet cannot be asked.
+// withdrawal with it; it stays taken if the wallet cannot be asked. When
+// the wallet could not tell from storage whether the coin was kept
+// (`reviewPayment`), the token stays reserved: `settleTokens` settles it
+// from the stored wallet once nobody holds it.
 export async function withdrawWithTokens({ withdraw, used, tokens, owner, gate, lock = (fn) => fn(), hold = (_token, fn) => fn() }) {
   const failed = (error, made) => {
     if (error && typeof error === "object") error.withdrawalMade = made;
@@ -330,6 +339,7 @@ export async function withdrawWithTokens({ withdraw, used, tokens, owner, gate, 
         tokens.spend(owner, gate, token);
         continue;
       }
+      if (e?.reviewPayment && !madeCoin(e)) throw failed(e, false);
       const went = madeCoin(e) ? true : await used(token).catch(() => null);
       if (went === true) tokens.spend(owner, gate, token);
       else if (went === false) tokens.release(owner, gate, token);
@@ -520,6 +530,9 @@ export async function invoiceForLightningAddress(address, sats, { bridge, parse,
   }
   return info.invoice;
 }
+
+// What Send warns of a Bitcoin address the wallet has already withdrawn to.
+export const ADDRESS_USED_WARNING = "You already withdrew to this address. Payouts are public on Bitcoin, so the two can be linked.";
 
 // What Withdraw asks for when it has no destination.
 export const WITHDRAW_PROMPT = "Enter a Bitcoin address, Lightning invoice or Lightning address";

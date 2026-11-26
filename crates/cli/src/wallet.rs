@@ -335,6 +335,11 @@ enum Commands {
         /// for each new withdrawal: `withdrawal-tokens` gets them.
         #[arg(long)]
         token: Option<String>,
+        /// Withdraw to an address or script this wallet has already
+        /// withdrawn to. Refused without this flag: payouts are public on
+        /// L1, and two to one script are linked there.
+        #[arg(long)]
+        reuse_script: bool,
     },
     /// Show what a post on X must say to unlock withdrawals at a bridge with
     /// a post gate: this wallet's code and the text the bridge requires.
@@ -533,11 +538,21 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
             amount,
             timeout,
             token,
+            reuse_script,
         } => {
             let token = token
                 .map(|token| hex::decode(token).context("--token is not hex"))
                 .transpose()?;
-            withdraw(&mut wallet, &to, amount, timeout, token, withdrawal_network).await
+            withdraw(
+                &mut wallet,
+                &to,
+                amount,
+                timeout,
+                token,
+                reuse_script,
+                withdrawal_network,
+            )
+            .await
         }
         Commands::WithdrawalCode => {
             match wallet.withdrawal_gate().await? {
@@ -877,6 +892,7 @@ fn recipients(
                 amount,
                 destination,
                 tell_sender,
+                intent: None,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -1059,6 +1075,10 @@ async fn ratchet(wallet: &mut WalletService) -> anyhow::Result<()> {
         RatchetOutcome::NotLanded { blocks_until_stale } => println!(
             "not on the ledger yet; the sigil can still land in {blocks_until_stale} blocks"
         ),
+        RatchetOutcome::Replaced { nullifier } => println!(
+            "the sigil could no longer land: it was proven dead, and the same state signed \
+             again and submitted under nullifier {nullifier}; `ratchet` again once it lands"
+        ),
     }
     for (id, delivered) in wallet.deliver_completed().await {
         match delivered {
@@ -1141,6 +1161,7 @@ async fn withdraw(
     amount: u64,
     timeout: u64,
     token: Option<Vec<u8>>,
+    reuse_script: bool,
     address_network: Option<L1Network>,
 ) -> anyhow::Result<()> {
     let destination = to.trim();
@@ -1165,15 +1186,23 @@ async fn withdraw(
     } else {
         let script = script_of_address(destination, address_network)
             .context("--to must be a Bitcoin address, output script or Lightning invoice")?;
-        wallet
-            .withdraw_with(
-                script,
-                Value(amount),
-                token,
-                Duration::from_secs(timeout),
-                tokio::time::sleep,
-            )
-            .await?
+        let timeout = Duration::from_secs(timeout);
+        let withdrawn = if reuse_script {
+            wallet
+                .withdraw_reusing_script(script, Value(amount), token, timeout, tokio::time::sleep)
+                .await
+        } else {
+            wallet
+                .withdraw_with(script, Value(amount), token, timeout, tokio::time::sleep)
+                .await
+        };
+        match withdrawn {
+            Err(e @ glass_wallet::service::Error::WithdrawalScriptReused { .. }) => {
+                return Err(anyhow::Error::from(e)
+                    .context("nothing was spent; pass --reuse-script to withdraw to it anyway"));
+            }
+            withdrawn => withdrawn?,
+        }
     };
     let mut out = std::io::stdout();
     print_published(&mut out, &withdrawn.published)?;

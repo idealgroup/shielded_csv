@@ -247,7 +247,10 @@ claim lookup and payout list include its `txid`, the withdrawal fee (`fee`),
 the total mining fee (`transaction_fee`) and the amount the script receives
 (`paid`), in satoshis. These fields describe the signed transaction and may
 appear before broadcast. The claim's state remains `payout_recorded` through signing,
-broadcast and confirmation. The `paid` claim state means verified Lightning
+broadcast and confirmation. The reply is unsigned, and the wallet
+reports this state as the bridge's word: it checks the payout's key, script and
+value against its own withdrawal and does not look for the transaction on L1
+([wallet](docs/wallet.md#withdrawals)). The `paid` claim state means verified Lightning
 settlement. See [Lightning payouts](#lightning-payouts).
 
 The bridge keeps the coin's ledger anchor and DA height in the claim log.

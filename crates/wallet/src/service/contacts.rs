@@ -49,6 +49,7 @@ impl<P: AccountProver> WalletService<P> {
 
     /// Change what the wallet calls contact `id`.
     pub async fn rename_contact(&mut self, id: ContactId, name: String) -> Result<(), Error> {
+        self.settle().await?;
         let contact = self
             .wallet
             .contacts_mut()
@@ -84,6 +85,7 @@ impl<P: AccountProver> WalletService<P> {
     /// The public card: a signed any-amount request on an issued address,
     /// which the first call issues. Others can introduce themselves to it.
     pub async fn public_card(&mut self) -> Result<PaymentRequest, Error> {
+        self.settle().await?;
         let index = match self.wallet.contacts().public_card() {
             Some(index) => index,
             None => self.issue_public_card().await?,
@@ -95,6 +97,7 @@ impl<P: AccountProver> WalletService<P> {
     /// cards shared before go stale, and what is posted to their addresses
     /// is still collected, but its introductions are no longer taken.
     pub async fn rotate_public_card(&mut self) -> Result<PaymentRequest, Error> {
+        self.settle().await?;
         let index = self.issue_public_card().await?;
         self.introductions.clear();
         self.card_at(index, None)
@@ -137,6 +140,7 @@ impl<P: AccountProver> WalletService<P> {
         name: String,
         card: &PaymentRequest,
     ) -> Result<ContactId, Error> {
+        self.settle().await?;
         self.check_card(card)?;
         let courier = card.courier.as_ref().ok_or(Error::NoCourier)?;
         // The card sent names a courier, or nothing could be sent to it.
@@ -178,6 +182,7 @@ impl<P: AccountProver> WalletService<P> {
         card: MailboxId,
         name: String,
     ) -> Result<ContactId, Error> {
+        self.settle().await?;
         let introduction = self
             .introductions
             .iter()
@@ -226,6 +231,7 @@ impl<P: AccountProver> WalletService<P> {
     /// Dismiss the introduction from the card with mailbox `card`: it is
     /// deleted from the courier and not offered again.
     pub async fn dismiss_introduction(&mut self, card: MailboxId) -> Result<(), Error> {
+        self.settle().await?;
         let at = self
             .introductions
             .iter()
@@ -305,6 +311,7 @@ impl<P: AccountProver> WalletService<P> {
         amount: Option<Value>,
         memo: Option<String>,
     ) -> Result<PaymentRequest, Error> {
+        self.settle().await?;
         let contact = self.confirmed(id)?;
         if contact.card.0.courier.is_none() {
             return Err(Error::NoCourier);
@@ -348,6 +355,7 @@ impl<P: AccountProver> WalletService<P> {
         id: ContactId,
         request_hash: Digest,
     ) -> Result<(), Error> {
+        self.settle().await?;
         let sent = self
             .confirmed(id)?
             .requests
@@ -364,6 +372,7 @@ impl<P: AccountProver> WalletService<P> {
     /// it is posted again: it is deleted from the courier. A request paid or
     /// seen cancelled is dealt with the same way.
     pub async fn dismiss_request(&mut self, request_hash: Digest) -> Result<(), Error> {
+        self.settle().await?;
         self.wallet.contacts_mut().tombstone(None, request_hash);
         self.persist().await?;
         self.forget_requests().await;
@@ -390,6 +399,20 @@ impl<P: AccountProver> WalletService<P> {
         for request in gone {
             self.delete_entry(&request.courier, request.mailbox, &request.entry)
                 .await;
+        }
+    }
+
+    /// Drop the listed requests whose hash is tombstoned, as
+    /// [`Self::forget_requests`] does, without asking the courier: their
+    /// entries are left for the next pull, which finds them tombstoned and
+    /// deletes them. For a caller that must not wait on the network.
+    pub(super) fn drop_tombstoned_requests(&mut self) {
+        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.requests)
+            .into_iter()
+            .partition(|r| self.wallet.contacts().is_tombstoned(&r.hash(), r.from));
+        self.requests = kept;
+        for request in gone {
+            self.seen.remove(&request.entry);
         }
     }
 
@@ -436,6 +459,7 @@ impl<P: AccountProver> WalletService<P> {
     /// contacts it failed for stay due (a contact whose card names no courier
     /// cannot be sent one: [`Error::NoCourier`]).
     pub async fn send_contact_updates(&mut self) -> Result<(), Error> {
+        self.settle().await?;
         let mut failed = None;
         for id in self.wallet.contacts().due() {
             if let Err(e) = self.send_contact_update(id).await {
@@ -458,6 +482,7 @@ impl<P: AccountProver> WalletService<P> {
         id: Option<ContactId>,
         courier: Option<String>,
     ) -> Result<(), Error> {
+        self.settle().await?;
         if let Some(courier) = &courier {
             check_courier_url(courier)?;
         }
@@ -485,6 +510,7 @@ impl<P: AccountProver> WalletService<P> {
     /// contact acknowledges it. An unsuccessful post leaves the rotation
     /// queued for another pull under the key of the card it replaces.
     pub async fn new_contact_card(&mut self, id: ContactId) -> Result<(), Error> {
+        self.settle().await?;
         let contact = self.confirmed(id)?;
         if contact.card.0.courier.is_none() {
             return Err(Error::NoCourier);

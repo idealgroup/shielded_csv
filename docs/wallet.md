@@ -42,6 +42,158 @@ ever; if the sigil still does not land it fails with why the resend failed,
 else `PublicationPending`. With a zero timeout it sends nothing and fails
 with `PublicationPending`.
 
+An interrupted `pay` can be recovered while its attempt record is still durable. The process can be
+killed, or a browser tab closed, anywhere between the save that holds the
+coins and the return: while the publisher is asked for its consensus, while
+the exclusion range is fetched, or in the pauses before a resend. Nobody was
+then told how the payment stood, and the keyfile may hold coins no sigil
+covers, which the wallet's next sigil would pay together with a repeat's. So
+the save that holds a `pay`'s coins also records the payment as under way
+(`PaymentAttempt`: its payment ids, the account state, blind and proof from
+before the coins, and the paid-request tombstones as they were before it, which an
+unmade payment puts back whole, in their order), and
+the record is dropped,
+with one more save, immediately before returning its result. The running
+wallet keeps the record until storage is known to hold that save
+(`drop_payment_record`), so a caller that stops waiting during the save
+leaves the record for the running wallet to act on, as a reopen of what
+storage holds would. A save that reports failure never counts as made, even
+if storage reads back what it wrote (a keyfile renamed into place whose
+directory could not be synced may come back old after a power loss): the
+record stays and the outcome is uncertain (`Error::PaymentOutcomeUncertain`).
+A caller can also stop after storage wrote that save and before it finished,
+leaving storage with the coins and no record. So a payment the running wallet
+unmade for a caller that stopped waiting is saved, unmade, before the next
+call that can save the wallet or back it up (`settle`: `pay`, `withdraw`,
+`publish`, `ratchet`, `receive`, issuing an address, changing contacts and
+the rest, before it changes anything), and
+storage agrees with it again. The same goes for an uncertain
+`withdraw` whose last save reported failure after writing. A caller can
+also stop while the save of a freshly signed sigil is under way, and storage
+may or may not hold the sigil. The next of those calls reads storage back
+first: a sigil storage holds stands, as after a process killed once its sigil
+was saved, and that call is refused once with `Error::PaymentInterrupted`; a
+sigil storage does not hold went nowhere (it is submitted only after it is
+saved), so the payment is unmade and saved so. Storage is read with the
+configured prover, as a reopen would read it. Storage that cannot be read, or
+holds a keyfile that does not decode, fails the call and leaves the question
+for the next, as does a caller that
+stops waiting for that read. No save writes the sigil while the question is
+open: one that would is refused (`Error::PaymentOutcomeUncertain`) unless
+storage already holds it.
+A caller that loses the result after this save must reconcile its payment history before resending. A
+record found later is of a `pay` that stopped part-way, since a wallet is
+opened only under its storage's lock (the keyfile's lock file, the browser's
+Web Lock across tabs):
+
+- **Nothing was signed.** `WalletService::open` unmakes the coins
+  (`Wallet::unmake_payment`): the account goes back to the recorded state and
+  proof, the transfers and their coins go, and the requests they paid are
+  listed again. The balance and history are then as before the `pay`, and
+  making it again pays once. Dropping the payment future also restores the
+  unsigned account in memory before another operation can use the service. The unmade wallet is a later revision held in memory; the next
+  save stores it, and until then every open unmakes the coins again. Coins
+  are unmade only if the wallet is exactly the recorded state plus those
+  coins: no sigil pending, the payments its newest transfers and newest sent
+  coins, none finalised, the anchor and received coins
+  unchanged, and the recorded state verifying under its proof and committing
+  to the sent coins that are left. Anything else is treated as signed.
+- **A sigil was signed.** `publish` saves the signed sigil, with the coins
+  and the record, before it submits it, so a sigil that could have reached
+  the publisher is always in the keyfile and its coins are never unmade: no
+  state exists in which a signed sigil is out and the wallet still takes the
+  coins for unsigned. A sigil signed in memory whose save did not happen
+  never left the process. The payment stands, in history as any other, and
+  `publish` and `ratchet` (the browser wallet's cycle) carry it on. The next
+  `pay` is refused once, making nothing, with
+  `Error::PaymentInterrupted { ids }` naming the payments that stand; the
+  refusal drops the record, so a `pay` after it is a deliberate second
+  payment and goes ahead. The refusal is the answer whatever the save that
+  drops the record does: a save that fails leaves the record, and the next
+  `pay` is refused once more, still making nothing. The browser binding's error for it carries no
+  `paymentIds`: this attempt made nothing.
+
+A browser does not kill a page outright. When a tab is closed, reloaded or
+navigated away, its requests are aborted and the code waiting on them runs on
+for a moment: long enough for a `pay` to take the abort for the publisher's
+failure, return, and save that it had, dropping the record with the coins
+still there for the next open to publish. So the browser binding's transport
+(`TimeoutTransport` in `crates/wallet-wasm`) listens for `pagehide`, and a
+request that finishes once the page is being left suspends: the call
+stops where it was, as a killed process does, and saves nothing more. A
+`pageshow` (a page brought back from the back/forward cache) ends that.
+
+A caller can also name what it asked for: each `Recipient` may carry an
+`intent` (the browser passes its queued sends' ids), at most 128 bytes and
+named once per `pay`, saved on that payment's transfer in history
+(`Transfer::intent`) in the save that holds its coin. It is kept as long as
+the payment is, so a queued send asked again after any number of other
+payments is still found. A `pay` naming an intent already paid makes nothing,
+for any of its recipients, and fails with `Error::IntentPaid { intents, ids }`,
+naming the intents found and the payments made under them; the browser marks
+those queued sends done and gives the other recipients back to Send to review
+([web app](../web/README.md)). That covers what the attempt record alone
+cannot: a caller that lost the answer after the record was dropped, as a tab
+that closed, or whose queue write failed, before it marked a queued send
+done. A payment unmade as interrupted takes its transfers, and so its
+intents, with it, so asking again pays once.
+
+A failure to save the completed attempt reports an uncertain outcome. The browser
+keeps the queued intent for reconciliation. Nothing is awaited between that save
+and the return, so a caller cannot be stopped after the record is gone and before
+it has the answer: the paid requests leave the list at once, and their courier
+entries are deleted by the next pull, which finds them tombstoned. A caller
+stopped inside that save itself can still lose the answer with the record gone;
+one that pays under an intent is then refused when it asks again. `pay_deferred` records nothing: the faucet keeps
+its own record of each payout against the wallet's history, and after a
+restart publishes the coins it finds there.
+
+`withdraw` is covered as `pay` is. The save that holds a withdrawal's coin,
+its opening and its token records the same attempt, and the record is dropped
+once that `withdraw` has returned. A withdrawal stopped before anything was
+signed is unmade at the next open, or by the next `withdraw`, `pay`, `publish`
+or `create_outgoing_coin`: its coin and transfer go, and with them its entry
+in `Wallet::withdrawals`, so the script is not counted as withdrawn to
+([Withdrawals](#withdrawals)) and the token is not counted as used
+(`Wallet::used_withdrawal_token`). The claim, which is what gives the bridge
+the coin and spends the token, is made only after the sigil is signed. Before
+the coin is made the bridge has been asked two things that reserve nothing: at
+a gated bridge whether it would take the token (`POST /tokens/check`, which
+sends the whole token), and for Lightning whether it would pay the invoice
+(`POST /lightning/check`, which sends the invoice and the amount). So the
+bridge has seen the token, or the invoice and amount, but holds no claim: the
+token is still good and the invoice unclaimed. Making the withdrawal again
+then withdraws once. A withdrawal stopped after its sigil was
+signed stands with its opening: the next `withdraw` or `pay` is refused once
+with `Error::PaymentInterrupted`, and `publish`, `ratchet` and
+`claim_withdrawal` (`wallet withdrawals`) carry it on. Unlike a `pay` with
+time to wait, a `withdraw` that returns a publication failure keeps its
+unsigned coin and names it (`WithdrawalAfterSpend`): its caller was told, and
+`publish` signs for it. What the caller is told agrees with what a reopened
+wallet finds. If the save that drops the record fails and storage, read back,
+still holds the record, the record is kept in the running wallet too. A
+withdrawal with nothing signed would then be unmade by the next open, so it is
+unmade at once and the failure is the publication's own, naming no withdrawal:
+nothing was made, the token is not counted as used, and the browser does not
+mark it spent. One that signed stands either way, and the next `withdraw` or
+`pay` is refused once, in this process as after a reopen. If storage cannot be
+read back, it may hold the coin without the record or with it, and a reopen
+finds the one or the other: the record is kept in the running wallet, an
+unsigned withdrawal is unmade there, and the failure is
+`Error::PaymentOutcomeUncertain` (`reviewPayment` from the browser binding),
+naming no withdrawal. The browser then neither spends nor gives back the
+token: it stays reserved, and is settled from the stored wallet once no page
+holds it (`settleTokens`). Nor does it offer the withdrawal again: Send
+closes and the user is pointed at Activity, as for the one-time refusal
+below, since the withdrawal may still be in the stored wallet and for a
+Lightning address a new attempt fetches a new invoice. A caller that stops waiting on a `withdraw` (drops
+its future) has an unsigned withdrawal unmade before any other call can
+change or save the wallet, as for `pay`, so a later change is never saved
+over a record that a reopen would roll back. The browser binding marks the one-time refusal
+(`paymentInterrupted`, with `interruptedIds`), and the app then points at
+Activity instead of offering the attempt again
+([web app](../web/README.md#withdraw)).
+
 Ordinary `pay`, including with a zero timeout, delivers earlier payments it
 ratchets on to their couriers. The faucet instead uses `pay_deferred`, which
 publishes without waiting or uploading any proofs, leaving delivery to its
@@ -272,11 +424,23 @@ the pending sigil, and keeps it with the pending sigil (`Pending::receipt`,
 keyfile format 8). The payment is then **preconfirmed**: its admitting party promises inclusion,
 but it is not yet in the ledger, and the account makes no other transition until it lands
 and is ratcheted on. Frontends label a published payment preconfirmed only while
-`WalletService::holds_receipt` is true. Under validator sequencing, `ratchet` advances each payment's independent
+`WalletService::holds_receipt` is true. Under either sequencing, `ratchet` advances each payment's independent
 `Transfer::confirmation` to `L2Confirmed`, and persists it, as soon as the publication proof matches the
 exact pending sigil, verifies under a validator-attested root, and chains from
-the sigil's exclusion endpoint within its admissible interval. Their confirmation
-becomes `Confirmed` when the ratchet completes. It also asks which DA transaction carried
+the sigil's exclusion endpoint within its admissible interval: the spec's
+[L2 confirmation](spec.md#confirmations-1). Their confirmation
+becomes `Confirmed` when the ratchet completes. The wallet fetches that proof
+only in `ratchet`, which goes straight on to the account transition, so
+`L2Confirmed` is seen on its own only when that transition or its save fails;
+otherwise a payment goes from `Published` to `Confirmed` in the one call. If
+the save that records `L2Confirmed` fails, the mark is taken back in the
+running wallet (unless storage, read back, holds it), so the next `ratchet`
+records and saves it again. If the transition's own save fails, the running
+wallet has already ratcheted and has nothing pending, so `ratchet` there has
+nothing to retry: its next successful save stores the ratcheted state, and a
+wallet reopened before that finds the payment `L2Confirmed` with its pending
+sigil and ratchets again. A publication the proof services cannot yet chain
+to the sigil's endpoint leaves the payment `Published`. It also asks which DA transaction carried
 the sigil in the authenticated block (`/publication/{nullifier}?root={root}`) and keeps it on each payment (`Transfer::txid`),
 for the block-explorer link. Under validator sequencing the sigil's block
 reaches the DA layer only after the ratchet, in a batch, so the lookup finds
@@ -574,6 +738,11 @@ main wallet's persisted publication pause.
 `429 backlogged` leaves the sigil pending, and `pay` resends it
 until its timeout, as it does after `Error::NotOnLedger`. The subsequent `ratchet` must still match the accepted
 publication to the exact pending sigil.
+Whatever a publisher answers a refusal with, the wallet's error keeps its
+status and the first 200 characters of the body, control characters removed
+(`rpc::service_text`), as the courier and bridge clients do; the codes a
+refusal is told by (`in-ledger`, `conflict`, `persistence-required`) open the
+body.
 The publisher refuses a stale-anchored sigil at `submit`
 (`SubmitError::StaleAnchor`, the same rule ingest applies, via
 `Ledger::anchor_is_fresh`). On that answer `publish` proves the sigil
@@ -583,7 +752,35 @@ ledger has never had is a different answer (`SubmitError::UnknownAnchor`,
 HTTP 503): the publisher is most likely behind the vRPC that signed it, so the
 sigil stays pending and `publish` says to resend later. While it is
 pending, `WalletService::ratchet` reports how many blocks the sigil can still
-land in before its anchor goes stale. No other path
+land in before its anchor goes stale.
+
+A sigil can also die without the publisher ever saying so: it gave its
+receipt and then lost the sigil, or the wallet stopped sending one it holds a
+receipt for. Nothing resends a receipted sigil, so the stale answer would
+never come, and the account would stay pending for good, with every send,
+receipt and ledger update refused (`PublicationPending`). So `ratchet`
+replaces such a sigil itself. The countdown uses the furthest available tip
+from the vRPC and archive. Browser maintenance checks for inclusion without
+replacing the sigil while a publication retry is paused. When the countdown
+has reached zero, it asks the publisher for its consensus, afresh rather than
+from an earlier answer in the session, then proves the
+sigil dead exactly as `publish` does (`abandon_dead_finalisation`: the range
+from the sigil's own anchor to a root the pinned validator attests, at least
+`A` blocks on, and the key absent over the account's lifetime to that root),
+signs the same state again at that root, saves it and submits it, and reports
+`RatchetOutcome::Replaced` (`replaced: true` from the browser binding). The
+countdown is a service's word and only prompts the attempt. Without the
+evidence, or with the publisher out of reach, the signed sigil stays as it is
+and the result is `NotLanded` with no blocks left; a replacement the
+publisher then refuses is saved and pending, and that refusal is the error.
+While the countdown is above zero the sigil is never replaced, and `publish`
+resends its identical signed bytes. Both frontends get this through the calls
+they already make: the browser wallet's cycle and the faucet call `ratchet`
+whenever a sigil is pending, `wallet ratchet` is the CLI's, and a `pay` given
+time to wait asks `ratchet` once before it waits, receipt or not. The waits
+inside `pay`, `withdraw` and a gift sweep do not replace a sigil, since a gift
+sweep signs only for the recipient it was prepared for; a sweep resumed with
+its sigil dead still replaces it through `publish`, as before. No other path
 re-signs a state, at any rotation index.
 
 The keyfile (format-versioned; `Wallet::from_keyfile` refuses another
@@ -1212,6 +1409,10 @@ later rotation. A pending sigil in the earlier state must have ratcheted here
 or still be pending under the same key. Only the ledger distinguishes a
 re-sign from a diverging copy's sigil. If one of these checks fails, the wallet
 returns `Error::BackupConflict` and the stored backup stays in place.
+A wallet restored from its backup counts two more addresses issued than the
+backup does, so `restore` saves it as the next revision: it is then a later
+state of that backup, and the sessions after the restore, which read the
+held backup back, replace it.
 `precedes` orders
 compatible copies by their saves alone and does not compare the ledger state
 ℓ, so of two copies that diverged only in ways it allows (one moved ℓ up,
@@ -1279,7 +1480,31 @@ like a deposit with a malformed `OP_RETURN`. The policy's minimum already
 covers the payout's fee: a bridge refuses to start with a `min_value` below the
 1 sat/vB fee plus the dust limit of any script type it pays, and refuses a
 claim for a smaller coin whatever its policy says, since it would otherwise
-record as paid a coin no transaction could pay. Then one coin, one `publish`, and
+record as paid a coin no transaction could pay.
+
+A payout is public on L1, so the wallet does not reuse a withdrawal script
+([spec](spec.md#withdrawals)): `WalletService::withdraw` and `withdraw_with`
+refuse a script that any earlier withdrawal in the wallet's record paid to
+(`Error::WithdrawalScriptReused`, naming that withdrawal;
+`Wallet::withdrawn_to`), first of all, before the bridge is asked anything or
+a coin is made. Every recorded withdrawal counts, whatever became of it: the
+bridge was, or may yet be, handed its opening. The record is the keyfile's and
+the backup's, so a reloaded or restored wallet refuses too; a wallet created
+anew from the words alone, without the backup, has no record and cannot. The
+salt is fresh for every withdrawal regardless, so the commitments never match.
+A user with a single L1 address can ask for the reuse explicitly
+(`WalletService::withdraw_reusing_script`): the payouts to that script are
+then linked on L1 by it. Both frontends refuse first, say why, and take the
+reuse only as the user's own choice. The CLI's refusal names `wallet withdraw
+--reuse-script`. The browser binding says beforehand whether an address was
+withdrawn to (`GlassWallet.withdrawal_address_used`), so the app warns before
+an amount is entered and offers a new address or Use anyway
+([web app](../web/README.md#withdraw)); its `withdraw` refuses a used address
+with `scriptReused` on the error unless called with `reuse_script: true`.
+Lightning withdrawals have their own rule, one invoice one
+withdrawal, [below](#lightning-withdrawals).
+
+Then one coin, one `publish`, and
 as soon as the receipt is held the **claim** — the coin's `CoinHandoff`, the
 pending coin exactly as a payee would get it, plus the opening — goes to the
 bridge (`POST /claims`; `WalletService::claim_withdrawal`), so the wallet may
@@ -1309,6 +1534,37 @@ For an on-chain withdrawal, the CLI and browser show **Payout recorded** once
 the bridge reports `payout_recorded`. This can happen before the Bitcoin
 transaction is signed. The wallet saves the record time and stops retrying the
 claim. The bridge's claim lookup exposes the signed transaction ID once available.
+
+The spec has the wallet report a withdrawal as paid once an L1 transaction
+carrying the withdrawal key pays the script
+([spec](spec.md#withdrawals)). This wallet never reports an on-chain
+withdrawal as paid: `payout_recorded` (`Withdrawal::state_name`; "payout
+recorded" in the CLI, "Payout recorded" in the browser) says what the bridge
+said, in an unsigned reply the wallet matched to its own key, script and
+amount, and nothing about L1. The wallet has no view of L1: it talks to the
+publisher, the proof services, the validator, couriers and the bridge, holds
+no L1 endpoint (`Network::explorer` only builds links), and by default this
+demo's bridge broadcasts nothing, so there is no transaction to see. Reporting
+`paid` as the spec means it would need all of:
+
+- the payout's `txid`, which `GET /claims/{key}` already gives once the
+  transaction is signed and which the wallet's client does not read;
+- an L1 data source reachable from the CLI and from a browser (an
+  Esplora-style REST endpoint, with CORS), named in `Network`, to fetch the
+  transaction and its block;
+- the transaction decoded and checked: output 0 pays the withdrawal's script
+  the coin's value less the 1 sat/vB fee, and an `OP_RETURN` output carries
+  the withdrawal key ([API](../API.md#payout-transactions));
+- that transaction authenticated as in the L1 chain, at some depth. Without
+  it the L1 endpoint is a second unsigned source saying what the bridge says.
+  It takes a Merkle proof to a block header and the header tied to the chain
+  the wallet follows: a header chain checked for work (or for the signet
+  challenge on Mutinynet), or an L1 block hash the validator-attested ledger
+  commits to, which no ledger leaf does today.
+
+The first three are a bounded addition; the last is new light-client
+machinery or a protocol change, and is why the wallet stops at the bridge's
+word. Users can check the payout in their own Bitcoin wallet.
 For Lightning, the wallet shows a settled outcome only after the bridge reports
 `paid` and the wallet verifies the invoice's settlement preimage.
 An **expired** outcome requires evidence covering the full admissible interval
@@ -1386,8 +1642,8 @@ errors also carry its id and key and explicitly warn against repeating
 to recover the existing payment. A publication error does not establish whether
 the publisher accepted the sigil. The opening and signed state remain persisted;
 a publication retry resends that signed state rather than creating another coin.
-The CLI is `wallet withdraw --to <address|hex script> --amount <sats>` and
-`wallet withdrawals`; an address is checked against the DA chain's network
+The CLI is `wallet withdraw --to <address|hex script> --amount <sats>
+[--reuse-script]` and `wallet withdrawals`; an address is checked against the DA chain's network
 (signet for Mutinynet, regtest for `da = "regtest"`). Both Bitcoin test chains
 use the `tscsv` payment-request prefix; only memory DA uses local `rscsv`.
 Raw hex scripts have no address-network check. A memory ledger accepts
@@ -1445,7 +1701,10 @@ original attempt by payment hash instead of creating a fresh payout.
 Invoice expiry can happen while waiting for finality or routing. After the coin
 is spent, its invoice cannot be changed, and there is no automatic refund or
 replacement-invoice mechanism. The pending status retains the reason for
-operator recovery. Use an invoice with enough lifetime for confirmations and
+operator recovery. A reason the bridge gives, for a pending or a rejected
+claim, is no part of what it signs, and the wallet keeps it in the keyfile
+and the backup: it is read without control characters and cut to 200
+characters (`rpc::service_text`). Use an invoice with enough lifetime for confirmations and
 routing. Mutinynet is a custom Signet: its BOLT11 prefix does not distinguish it
 from another Signet, so the Lightning node and receiving wallet must both be
 configured for Mutinynet.
@@ -1477,7 +1736,9 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
-format 35 for consensus version 21. Older
+format 36, which adds the record of a payment a `pay` is making and the
+intent each sent payment was made under. Format 35
+is for consensus version 21. Older
 formats are refused and a wallet
 is created anew.
 
@@ -2173,7 +2434,9 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 35 drops the finalised index from the
+Wallet keyfile and backup format 36 adds the record of a payment a `pay`
+is making, kept until it has returned, and the intent each sent payment was
+made under. Format 35 drops the finalised index from the
 account state, its commitment and the account proof; the wallet reads the
 finalised count off the last finalisation it keeps. Format 34 holds coins and
 history that pay version-20 addresses, the blinded ID alone. Format 33 holds
@@ -2202,7 +2465,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 34.
+record and require format 36.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

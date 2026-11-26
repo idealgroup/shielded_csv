@@ -368,17 +368,35 @@ impl Proofs {
         }
     }
 
-    /// [`Self::tip`] if it is at most `max_leaves` blocks past `held`, and
-    /// `None` if it is further ([`Self::consistency_within`]).
-    pub(super) async fn tip_within(
-        &self,
-        held: &StateRoot,
-        max_leaves: u64,
-    ) -> Result<Option<Extension>, Error> {
-        Ok(match self.tip_reached(held, Some(max_leaves)).await? {
-            Reach::Extends(extension) => Some(extension),
-            Reach::TooFar => None,
-        })
+    /// Greatest verified age across proof services, capped at the expiry threshold.
+    pub(super) async fn age_up_to(&self, held: &StateRoot, limit: u64) -> Result<u64, Error> {
+        let mut asked = Asked::default();
+        let mut oldest = None;
+        for service in self.services() {
+            let reach = self.tip_from(service, held, Some(limit)).await;
+            if let Some(reach) = asked.answer(reach) {
+                let age = match reach {
+                    Reach::TooFar => return Ok(limit),
+                    Reach::Extends(extension) => MmrAccumulator::verified_extension(
+                        &extension.tip.root().digest(),
+                        &held.digest(),
+                        &extension.consistency,
+                    )
+                    .ok_or(Error::InvalidProof(
+                        "invalid publication tip consistency proof",
+                    ))?,
+                };
+                if age >= limit {
+                    return Ok(limit);
+                }
+                oldest = Some(age.max(oldest.unwrap_or(0)));
+            }
+        }
+        if let Some(age) = oldest {
+            return Ok(age);
+        }
+        asked.none()?;
+        Ok(0)
     }
 
     async fn tip_reached(&self, held: &StateRoot, max: Option<u64>) -> Result<Reach, Error> {

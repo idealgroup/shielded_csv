@@ -449,7 +449,7 @@ test("amountless Lightning uses the chosen amount and the same owner-bound withd
   const withdrawals = createWithdrawals({ ...turns(installed), available: true });
   const invoice = await withdrawals.invoice("lntbs1invoice");
   await withdrawals.withdraw("wallet-a", invoice.invoice, 12345, null);
-  assert.deepEqual(installed.wallet.calls, [["invoice", "lntbs1invoice"], ["withdraw", "lntbs1invoice", 12345n, undefined, 0]]);
+  assert.deepEqual(installed.wallet.calls, [["invoice", "lntbs1invoice"], ["withdraw", "lntbs1invoice", 12345n, undefined, 0, false]]);
 });
 
 test("a withdrawal queued behind a restore does not spend from the replacement wallet", async () => {
@@ -481,7 +481,12 @@ test("a withdrawal queued behind a restore does not spend from the replacement w
 
   // Begun for B, they run on B; and A restored again is A.
   await withdrawals.withdraw("wallet-b", "bc1qexample", 1000, null);
-  assert.deepEqual(b.calls, [["withdraw", "bc1qexample", 1000n, undefined, 0]]);
+  assert.deepEqual(b.calls, [["withdraw", "bc1qexample", 1000n, undefined, 0, false]]);
+  // Reuse of an address withdrawn to before is asked for only by `true`.
+  await withdrawals.withdraw("wallet-b", "bc1qexample", 1000, null, "yes");
+  await withdrawals.withdraw("wallet-b", "bc1qexample", 1000, null, true);
+  assert.deepEqual(b.calls.slice(1), [["withdraw", "bc1qexample", 1000n, undefined, 0, false], ["withdraw", "bc1qexample", 1000n, undefined, 0, true]]);
+  b.calls.length = 1;
   installed.wallet = sdkWallet("wallet-a");
   assert.deepEqual(await withdrawals.states("wallet-a"), []);
 });
@@ -613,4 +618,19 @@ test("without a lock manager reservations are judged by their age", async () => 
   assert.equal(none.held, undefined);
   assert.equal(await none.lock(() => 5), 5);
   assert.equal(await none.hold("t0", () => 6), 6);
+});
+
+test("a withdrawal whose outcome the wallet could not read keeps its token reserved", async () => {
+  const store = createWithdrawalTokens({ storage: memory() });
+  store.save("me", gate, POST, ["t0"]);
+  let asked = 0;
+  await assert.rejects(withdrawWithTokens({
+    withdraw: async () => { throw Object.assign(new Error("storage could not be confirmed"), { reviewPayment: true }); },
+    // The live wallet is not asked: it may not be what storage holds.
+    used: async () => { asked += 1; return false; },
+    tokens: store, owner: "me", gate,
+  }), (e) => e.reviewPayment === true && e.withdrawalMade === false);
+  assert.equal(asked, 0);
+  assert.deepEqual(store.reserved("me", gate).map((r) => r.token), ["t0"]);
+  assert.equal(store.left("me", gate), 0);
 });

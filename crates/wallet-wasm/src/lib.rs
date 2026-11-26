@@ -253,8 +253,43 @@ fn service_error(e: glass_wallet::service::Error) -> JsValue {
         let ids: js_sys::Array = ids.iter().map(|id| JsValue::from(*id as f64)).collect();
         let _ = js_sys::Reflect::set(&value, &"paymentIds".into(), &ids.into());
     }
+    // Paid earlier under intents this call names: nothing was made now, so
+    // no `paymentIds`; the intents settled, and what paid them.
+    if let glass_wallet::service::Error::IntentPaid { intents, ids } = &e {
+        let intents: js_sys::Array = intents
+            .iter()
+            .map(|id| JsValue::from(id.as_str()))
+            .collect();
+        let ids: js_sys::Array = ids.iter().map(|id| JsValue::from(*id as f64)).collect();
+        let _ = js_sys::Reflect::set(&value, &"paidIntents".into(), &intents.into());
+        let _ = js_sys::Reflect::set(&value, &"paymentIdsPaid".into(), &ids.into());
+    }
+    if matches!(
+        e,
+        glass_wallet::service::Error::PaymentInterrupted { .. }
+            | glass_wallet::service::Error::PaymentOutcomeUncertain
+    ) {
+        let _ = js_sys::Reflect::set(&value, &"reviewPayment".into(), &true.into());
+    }
+    // A `pay` or `withdraw` refused, once, because an earlier one was cut
+    // short after it signed: this attempt made nothing, the earlier
+    // payments (`interruptedIds`) stand, and the refusal is not repeated.
+    // The browser must not offer the attempt again as a retry.
+    if let glass_wallet::service::Error::PaymentInterrupted { ids } = &e {
+        let ids: js_sys::Array = ids.iter().map(|id| JsValue::from(*id as f64)).collect();
+        let _ = js_sys::Reflect::set(&value, &"paymentInterrupted".into(), &true.into());
+        let _ = js_sys::Reflect::set(&value, &"interruptedIds".into(), &ids.into());
+    }
     if matches!(e, glass_wallet::service::Error::TokenRefused(_)) {
         let _ = js_sys::Reflect::set(&value, &"tokenRefused".into(), &true.into());
+    }
+    // A script already withdrawn to, refused before any coin was made: the
+    // browser warns the user, who may ask for it all the same.
+    if matches!(
+        e,
+        glass_wallet::service::Error::WithdrawalScriptReused { .. }
+    ) {
+        let _ = js_sys::Reflect::set(&value, &"scriptReused".into(), &true.into());
     }
     value.into()
 }
@@ -338,6 +373,7 @@ struct TimeoutTransport(ReqwestTransport);
 
 impl TimeoutTransport {
     fn shared() -> SharedTransport {
+        watch_page();
         Arc::new(Self(ReqwestTransport::new()))
     }
 }
@@ -346,7 +382,7 @@ async fn within_deadline(
     mut request: BoxFuture<'_, Result<Response, TransportError>>,
 ) -> Result<Response, TransportError> {
     let mut deadline = Box::pin(sleep(REQUEST_TIMEOUT_MS));
-    std::future::poll_fn(|cx| {
+    let result = std::future::poll_fn(|cx| {
         if let Poll::Ready(result) = request.as_mut().poll(cx) {
             return Poll::Ready(result);
         }
@@ -355,7 +391,59 @@ async fn within_deadline(
         }
         Poll::Pending
     })
-    .await
+    .await;
+    // A page being left (closed, reloaded, navigated away) has its requests
+    // aborted, and the code waiting on them goes on running for a moment.
+    // That failure is not a service's answer, and nobody is there to be told
+    // of it: handled as one, a `pay` would save that it had returned, and
+    // the wallet opened next would publish coins nobody was shown. So the
+    // call stops here, as the process of a native wallet stops when it is
+    // killed, and what it had saved is what the next open finds.
+    if page_is_leaving() {
+        PAGE_PARKED.with(|flag| flag.set(true));
+        std::future::pending::<()>().await;
+    }
+    result
+}
+
+thread_local! {
+    /// Whether the page is being left: set on `pagehide`, cleared on
+    /// `pageshow` (a page brought back from the back/forward cache).
+    static PAGE_LEAVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PAGE_PARKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PAGE_WATCHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn page_is_leaving() -> bool {
+    PAGE_LEAVING.with(std::cell::Cell::get)
+}
+
+/// Listen, once, for the page being left. A host with no page events (a
+/// worker, Node) is never left in this sense.
+fn watch_page() {
+    if PAGE_WATCHED.with(|watched| watched.replace(true)) {
+        return;
+    }
+    let global = js_sys::global();
+    let Ok(listen) = js_sys::Reflect::get(&global, &"addEventListener".into())
+        .and_then(|f| f.dyn_into::<Function>())
+    else {
+        return;
+    };
+    for (event, leaving) in [("pagehide", true), ("pageshow", false)] {
+        let listener = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
+            PAGE_LEAVING.with(|flag| flag.set(leaving));
+            if !leaving
+                && PAGE_PARKED.with(|flag| flag.replace(false))
+                && let Some(window) = web_sys::window()
+            {
+                let _ = window.location().reload();
+            }
+        });
+        let _ = listen.call2(&global, &event.into(), listener.as_ref());
+        // Kept for the life of the page.
+        listener.forget();
+    }
 }
 
 impl Transport for TimeoutTransport {
@@ -1682,8 +1770,11 @@ impl GlassWallet {
     /// handoff under this wallet's card for the payee when it is a contact
     /// (`to` its card or the request it sent), anonymous otherwise. Asks the ledger for up to
     /// `timeout_ms` (0: publish and return; the timer's `ratchet` and
-    /// `deliver` finish the payments). Returns `{ ids, nullifier, balance,
-    /// landed, deliveries: [{ id, delivered?, proof?, error? }] }`.
+    /// `deliver` finish the payments). A recipient's `intent` is the
+    /// caller's name for it (a queued send): kept with its payment, so a
+    /// call naming one already paid fails with `paidIntents` and
+    /// `paymentIdsPaid` and pays none of its recipients. Returns `{ ids, nullifier, balance, landed, deliveries: [{
+    /// id, delivered?, proof?, error? }] }`.
     pub async fn pay(&self, recipients: JsValue, timeout_ms: u32) -> Result<JsValue, JsValue> {
         #[derive(serde::Deserialize)]
         struct RecipientInput {
@@ -1697,6 +1788,9 @@ impl GlassWallet {
             /// Tell the payee, if it is a contact, who paid.
             #[serde(default)]
             tell_sender: bool,
+            /// The caller's name for this payment (a queued send).
+            #[serde(default)]
+            intent: Option<String>,
         }
         let inputs: Vec<RecipientInput> =
             serde_wasm_bindgen::from_value(recipients).map_err(error)?;
@@ -1716,6 +1810,7 @@ impl GlassWallet {
                         (false, false, None) => None,
                     },
                     tell_sender: input.tell_sender,
+                    intent: input.intent,
                 })
             })
             .collect::<Result<Vec<_>, glass_wallet::service::Error>>()
@@ -2000,28 +2095,45 @@ impl GlassWallet {
     /// Ratchet on the pending finalisation's publication. Returns
     /// `{ landed: true, ratcheted: { nullifier, publication, anchored_at,
     /// confirmed } }`, or `{ landed: false, blocks_until_stale }` while the
-    /// sigil has not landed.
-    pub async fn ratchet(&self) -> Result<JsValue, JsValue> {
+    /// sigil has not landed; with `replaced: true` when a sigil that could
+    /// no longer land was proven dead here and the state signed again and
+    /// submitted, the new sigil then being the one pending.
+    pub async fn ratchet(&self, observe_only: Option<bool>) -> Result<JsValue, JsValue> {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
-        let outcome = service.borrow_mut().ratchet().await.map_err(error)?;
+        let mut wallet = service.borrow_mut();
+        let outcome = if observe_only.unwrap_or(false) {
+            wallet.ratchet_once().await
+        } else {
+            wallet.ratchet().await
+        }
+        .map_err(service_error)?;
         #[derive(Serialize)]
         struct View {
             landed: bool,
             ratcheted: Option<RatchetedView>,
             blocks_until_stale: Option<u64>,
+            replaced: bool,
         }
         to_js(&match outcome {
             RatchetOutcome::Landed(ratcheted) => View {
                 landed: true,
                 ratcheted: Some((&ratcheted).into()),
                 blocks_until_stale: None,
+                replaced: false,
             },
             RatchetOutcome::NotLanded { blocks_until_stale } => View {
                 landed: false,
                 ratcheted: None,
                 blocks_until_stale: Some(blocks_until_stale),
+                replaced: false,
+            },
+            RatchetOutcome::Replaced { .. } => View {
+                landed: false,
+                ratcheted: None,
+                blocks_until_stale: None,
+                replaced: true,
             },
         })
     }
@@ -2156,6 +2268,17 @@ impl GlassWallet {
         Ok(script_of_address(to.trim(), network).is_ok())
     }
 
+    /// Whether this wallet has already withdrawn to the Bitcoin address
+    /// `to`, from its own record: `withdraw` refuses such an address unless
+    /// told to reuse it, so the app warns before an amount is entered. False for
+    /// anything that is not an address of this network's L1 chain.
+    pub fn withdrawal_address_used(&self, to: String) -> Result<bool, JsValue> {
+        let service = self.service()?;
+        let network = l1_network(service.network().chain);
+        Ok(script_of_address(to.trim(), network)
+            .is_ok_and(|script| service.wallet().withdrawn_to(&script).is_some()))
+    }
+
     /// Inspect a signed BOLT11 invoice with enough lifetime left before
     /// showing the withdrawal confirmation: `{ invoice, payment_hash,
     /// expires_at, amount_msat?, description_hash? }`, the last two when the
@@ -2201,13 +2324,19 @@ impl GlassWallet {
     /// a bridge with a post gate. Asks the ledger for up to `timeout_ms`.
     /// Returns `{ id, key, balance, claimed, claim_error?, landed }`: with
     /// `claimed` false the coin is spent and the claim still to be made,
-    /// which `withdrawals` does.
+    /// which `withdrawals` does. A Bitcoin address this wallet has already
+    /// withdrawn to is refused before anything is spent, with `scriptReused`
+    /// set on the error: payouts are public on L1 and two to one script are
+    /// linked there. `withdrawal_address_used` says so beforehand, and
+    /// `reuse_script: true` withdraws to it all the same: the user's
+    /// explicit choice, after the app's warning.
     pub async fn withdraw(
         &self,
         to: String,
         amount: u64,
         token: Option<String>,
         timeout_ms: u32,
+        reuse_script: Option<bool>,
     ) -> Result<JsValue, JsValue> {
         #[derive(Serialize)]
         struct View {
@@ -2243,12 +2372,18 @@ impl GlassWallet {
             let script =
                 script_of_address(destination, l1_network(service.borrow().network().chain))
                     .map_err(error)?;
-            service
-                .borrow_mut()
-                .withdraw_with(script, Value(amount), token, timeout, |d| {
-                    sleep(d.as_millis().try_into().unwrap_or(u32::MAX))
-                })
-                .await
+            let mut service = service.borrow_mut();
+            let sleep =
+                |d: std::time::Duration| sleep(d.as_millis().try_into().unwrap_or(u32::MAX));
+            if reuse_script == Some(true) {
+                service
+                    .withdraw_reusing_script(script, Value(amount), token, timeout, sleep)
+                    .await
+            } else {
+                service
+                    .withdraw_with(script, Value(amount), token, timeout, sleep)
+                    .await
+            }
         }
         .map_err(service_error)?;
         to_js(&View {

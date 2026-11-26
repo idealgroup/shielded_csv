@@ -107,7 +107,13 @@ export function createWalletDriver({
           outcome = "made";
           return payment;
         } catch (error) {
-          if (Array.isArray(error?.paymentIds) && error.paymentIds.length) {
+          if (Array.isArray(error?.paidIntents) && error.paidIntents.length) {
+            // Made by an earlier call under these intents; nothing now,
+            // for any recipient of this call.
+            outcome = "not-made";
+          } else if (error?.reviewPayment) {
+            outcome = "unknown";
+          } else if (Array.isArray(error?.paymentIds) && error.paymentIds.length) {
             // WalletService names persisted coins even if reading history
             // has failed, so this attempt must not be made again.
             outcome = "made";
@@ -152,7 +158,7 @@ export function createWalletDriver({
       // lost): the same sigil is sent again, which a publisher that has it
       // answers with its receipt.
       if (!(await step(() => w.holds_receipt())) && !(await step(() => publicationRetries.failure(w)))) await step(() => w.publish()).catch(() => {});
-      await step(() => w.ratchet()).catch(async (e) => {
+      await step(() => w.ratchet(Boolean(publicationRetries.failure(w)))).catch(async (e) => {
         // A settled in-memory account whose save failed is not safe to deliver
         // from. Only an unchanged pending account can continue maintenance.
         if (!(await step(() => w.ratchet_pending()))) throw e;
@@ -207,7 +213,7 @@ export function createWalletDriver({
     });
   }
 
-  async function pay(request, sats, { beforePay, tellSender = false } = {}) {
+  async function pay(request, sats, { beforePay, tellSender = false, intent } = {}) {
     let owner, items;
     try {
       owner = acting();
@@ -216,7 +222,7 @@ export function createWalletDriver({
       if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("an amount is required");
       const to = String(request).trim();
       const parsed = await parseRequest(to);
-      items = [{ to, amount, manual: !parsed.courier, tell_sender: tellSender }];
+      items = [{ to, amount, manual: !parsed.courier, tell_sender: tellSender, ...(intent ? { intent } : {}) }];
     } catch (error) {
       throw paymentFailure(error, "not-made");
     }
@@ -229,9 +235,9 @@ export function createWalletDriver({
     try {
       owner = acting();
       items = await Promise.all(
-        recipients.map(async ({ to, amount, tellSender = false }) => {
+        recipients.map(async ({ to, amount, tellSender = false, intent }) => {
           const request = await parseRequest(to);
-          return { to: String(to).trim(), amount: Number(amount), manual: !request.courier, tell_sender: tellSender };
+          return { to: String(to).trim(), amount: Number(amount), manual: !request.courier, tell_sender: tellSender, ...(intent ? { intent } : {}) };
         }),
       );
     } catch (error) {

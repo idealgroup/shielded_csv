@@ -191,6 +191,10 @@ pub struct Wallet<P: AccountProver = Mock> {
     /// second one under the same key, so the ratchet can match the
     /// publication against it, and so its coins can be handed over pending.
     pending: Option<Pending<P>>,
+    /// The payment a `pay` is making, from the save that holds its coins
+    /// until that `pay` has returned: what a wallet opened with it still
+    /// here goes by ([`PaymentAttempt`]).
+    attempt: Option<PaymentAttempt<P>>,
     /// The last finalisation ratcheted on: the prepared sigil and its
     /// publication, from which [`Self::coin_proof`] proves any finalised
     /// coin. `None` until the first ratchet.
@@ -245,6 +249,8 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+// Format 36 adds the payment a `pay` is making, kept until it has returned,
+// and the caller's intent each sent payment was made under.
 // Format 35 drops the finalised index from the account state, its commitment
 // and the account proof (consensus version 21); the finalised count is read
 // off the last finalisation.
@@ -278,7 +284,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 35;
+const KEYFILE_FORMAT: u32 = 36;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Mailbox keys).
@@ -322,6 +328,36 @@ pub struct Pending<P: AccountProver = Mock> {
     /// its pending coin.
     pub receipt: Option<Signature>,
 }
+
+/// The payment a `pay` or a `withdraw` is making, saved with its coins and
+/// dropped once that call has returned, whatever it returned. A wallet opened with one still
+/// here was stopped part-way (the process killed, a browser tab closed), and
+/// nobody was told how the payment stood.
+///
+/// If no sigil was signed since, nothing binds the account to the coins and
+/// they are unmade ([`Wallet::unmake_payment`]): the account goes back to the
+/// state and proof kept here, so paying again pays once; a withdrawal's
+/// opening and token go with its coin. Once a sigil is signed the payment
+/// stands, and the next `pay` or `withdraw` is refused once, naming it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound = "")]
+pub struct PaymentAttempt<P: AccountProver = Mock> {
+    /// The payments it made: the wallet's newest transfers when it was
+    /// recorded.
+    payments: Vec<u64>,
+    /// The account before the coins, the blind its commitment opens with
+    /// (a prover may reblind each transition), and its validity proof.
+    state: AccountState,
+    blind: u128,
+    proof: AccountValidityProof<P>,
+    /// The paid and dismissed request tombstones before it, in order: put
+    /// back whole if it is unmade.
+    tombstones: Vec<Digest>,
+}
+
+/// The longest intent a sent payment may be made under
+/// ([`Transfer::intent`]), in bytes.
+pub const INTENT_ID_BYTES: usize = 128;
 
 /// A finalisation ratcheted on: the prepared sigil, its publication proof,
 /// and the consistency proof from the exclusion root to the publication root
@@ -478,6 +514,8 @@ struct AccountRecord<P: AccountProver> {
     contacts: Contacts,
     /// The finalisation awaiting its ratchet (see [`Wallet`]).
     pending: Option<Pending<P>>,
+    /// The payment a `pay` is making (see [`Wallet`]).
+    attempt: Option<PaymentAttempt<P>>,
     /// The last finalisation ratcheted on.
     finalisation: Option<Finalisation<P>>,
     /// Coins pending their sigil's publication.
@@ -684,6 +722,7 @@ impl<P: AccountProver> Wallet<P> {
                     lookahead_couriers: BTreeMap::new(),
                     contacts: Contacts::default(),
                     pending: None,
+                    attempt: None,
                     finalisation: None,
                     incoming: Vec::new(),
                     proof,
@@ -765,6 +804,7 @@ impl<P: AccountProver> Wallet<P> {
             lookahead_couriers: p.lookahead_couriers,
             contacts: p.contacts,
             pending: p.pending,
+            attempt: p.attempt,
             finalisation: p.finalisation,
             incoming: p.incoming,
             proof: p.proof,
@@ -1202,6 +1242,7 @@ impl<P: AccountProver> Wallet<P> {
             request_courier: None,
             recipient_opening: None,
             sender_card: None,
+            intent: None,
         });
         Ok(())
     }
@@ -1698,6 +1739,107 @@ impl<P: AccountProver> Wallet<P> {
         self.pending.is_some()
     }
 
+    /// Record that a `pay` or `withdraw` is making the payments added since `before`,
+    /// which is this wallet without them ([`PaymentAttempt`]).
+    pub(crate) fn begin_payment(&mut self, before: &Self) {
+        self.attempt = Some(PaymentAttempt {
+            payments: (before.history.len() as u64..self.history.len() as u64).collect(),
+            state: before.state.clone(),
+            blind: before.state_blind,
+            proof: before.proof.clone(),
+            tombstones: before.contacts.paid_tombstones().to_vec(),
+        });
+    }
+
+    /// The sent payment made under intent `id` ([`Transfer::intent`]), if
+    /// this wallet made one. Kept with the payment in history, for as long
+    /// as the wallet keeps it.
+    pub fn intent_payment(&self, id: &str) -> Option<u64> {
+        self.history
+            .iter()
+            .find(|t| t.direction == Direction::Sent && t.intent.as_deref() == Some(id))
+            .map(|t| t.id)
+    }
+
+    /// Record the most recent transfer as made under `intent`.
+    pub(crate) fn intend_last_transfer(&mut self, intent: Option<String>) {
+        if let Some(last) = self.history.last_mut() {
+            last.intent = intent;
+        }
+    }
+
+    /// The `pay` has returned: its payment is no longer under way. Whether
+    /// one was recorded.
+    pub(crate) fn end_payment(&mut self) -> bool {
+        self.attempt.take().is_some()
+    }
+
+    /// The payments of a `pay` that never returned, if this wallet holds
+    /// one's record ([`PaymentAttempt`]).
+    pub fn interrupted_payment(&self) -> Option<&[u64]> {
+        self.attempt.as_ref().map(|attempt| &attempt.payments[..])
+    }
+
+    /// Unmake the payment of a `pay` that never returned, if no sigil has
+    /// been signed since its coins were made: the account goes back to the
+    /// state it had before them, with that state's proof, and the transfers
+    /// and their coins go. Returns the payments unmade.
+    ///
+    /// `None`, and nothing changes, with no such payment, with a sigil
+    /// pending, or if the wallet is anything but the recorded state plus
+    /// exactly those coins: the payments must be its newest transfers and
+    /// its newest sent coins, none of them finalised, on the same anchor and
+    /// received coins, and the recorded state must verify under its proof
+    /// and commit to the sent coins that are left. Only the trusted ledger
+    /// state may have moved, and it moves back.
+    ///
+    /// A withdrawal among them goes too, with its opening and the token
+    /// kept for its claim. The claim is made only after the sigil is
+    /// signed; before it the bridge was only asked whether it would take
+    /// the token or pay the invoice, which reserves nothing. So the token
+    /// is still good, and is no longer counted as used
+    /// ([`Self::used_withdrawal_token`]).
+    pub(crate) fn unmake_payment(&mut self) -> Option<Vec<u64>> {
+        let attempt = self.attempt.as_ref()?;
+        if self.pending.is_some() {
+            return None;
+        }
+        let made = attempt.payments.len();
+        let transfers = self.history.len().checked_sub(made)?;
+        let coins = self.sent_coins.len().checked_sub(made)?;
+        let unsigned = attempt
+            .payments
+            .iter()
+            .copied()
+            .eq(transfers as u64..self.history.len() as u64)
+            && self.history[transfers..]
+                .iter()
+                .zip(&self.sent_coins[coins..])
+                .all(|(t, coin)| t.direction == Direction::Sent && t.coin == coin.identifier)
+            // No coin a finalisation has taken in is unmade.
+            && coins >= self.finalised_count()
+            && attempt.state.anchor == self.state.anchor
+            && attempt.state.received == self.state.received
+            && attempt.state.sent == sent_coins_mmr(&self.sent_coins[..coins]).peaks()
+            && Account::new(attempt.state.clone(), attempt.blind, attempt.proof.clone())
+                .verify(&self.prover);
+        if !unsigned {
+            return None;
+        }
+        let attempt = self.attempt.take().expect("checked above");
+        self.state = attempt.state;
+        self.state_blind = attempt.blind;
+        self.proof = attempt.proof;
+        // The keys are the rotation index's, which has not moved.
+        self.rotate_keys();
+        self.sent_coins.truncate(coins);
+        self.history.truncate(transfers);
+        self.contacts.restore_tombstones(attempt.tombstones);
+        self.withdrawals
+            .retain(|w| (w.payment as usize) < transfers);
+        Some(attempt.payments)
+    }
+
     /// Spend `amount` to `recipient`: the spec's *update outgoing coin
     /// accumulator*. Debits the balance, adds the coin to `sentCoins`, and
     /// returns it for the recipient. Nothing is signed and no key moves —
@@ -1738,6 +1880,7 @@ impl<P: AccountProver> Wallet<P> {
             request_courier: None,
             recipient_opening: None,
             sender_card: None,
+            intent: None,
         });
         Ok(coin)
     }
@@ -1747,6 +1890,8 @@ impl<P: AccountProver> Wallet<P> {
     /// claim can be made ([`Self::withdrawal_claim`]). The caller checks the
     /// destination, runtime invoice expiry and amount against the bridge's
     /// policy first: a coin to a destination it cannot pay is spent and unpayable.
+    /// It also decides whether a script withdrawn to before may be used
+    /// again ([`Self::withdrawn_to`]); nothing here refuses one.
     pub fn withdraw(
         &mut self,
         opening: WithdrawalOpening,
@@ -1804,6 +1949,15 @@ impl<P: AccountProver> Wallet<P> {
     /// The withdrawals made, oldest first.
     pub fn withdrawals(&self) -> &[Withdrawal] {
         &self.withdrawals
+    }
+
+    /// The earliest withdrawal to the L1 output script `script`, by its
+    /// payment's history id: what refuses a second withdrawal to it.
+    pub fn withdrawn_to(&self, script: &[u8]) -> Option<u64> {
+        self.withdrawals
+            .iter()
+            .find(|w| w.opening.onchain_script() == Some(script))
+            .map(|w| w.payment)
     }
 
     /// The withdrawal that payment `payment` is, if it is one.
@@ -2286,6 +2440,7 @@ impl<P: AccountProver> Wallet<P> {
             lookahead_couriers: self.lookahead_couriers.clone(),
             contacts: self.contacts.clone(),
             pending: self.pending.clone(),
+            attempt: self.attempt.clone(),
             finalisation: self.finalisation.clone(),
             incoming: self.incoming.clone(),
             proof: self.proof.clone(),
@@ -2891,6 +3046,33 @@ mod tests {
 
     /// The wallet keeps the blind each proved account comes back with, so
     /// its commitment opens to the state it saves.
+    /// A payment unmade under a prover that reblinds each transition goes
+    /// back to the blind the account before it opened with, so its
+    /// commitment opens again and the next transition proves.
+    #[test]
+    fn an_unmade_payment_restores_the_blind_its_prover_returned() {
+        let prover = glass_core::testing::Shim {
+            mock: MOCK,
+            rejects: false,
+            reblind: true,
+            rejects_coins: false,
+            refuses_genesis: false,
+        };
+        let mut rng = rand::make_rng::<StdRng>();
+        let mut w =
+            Wallet::generate_at_with_prover(&mut rng, StateRoot::genesis(), prover).unwrap();
+        w.mint(Value(10)).unwrap();
+        let before = w.clone();
+        w.send(wallet(2).address(), Value(3)).unwrap();
+        assert_ne!(w.state_blind, before.state_blind);
+        w.begin_payment(&before);
+        assert_eq!(w.unmake_payment(), Some(vec![0]));
+        assert_eq!(w.state_blind, before.state_blind);
+        assert!(w.account().verify(&prover));
+        w.send(wallet(2).address(), Value(3)).unwrap();
+        assert!(w.account().verify(&prover));
+    }
+
     #[test]
     fn the_wallet_keeps_the_blind_its_prover_returns() {
         let prover = glass_core::testing::Shim {
@@ -3148,6 +3330,7 @@ mod tests {
                     lookahead_couriers: BTreeMap::new(),
                     contacts: Contacts::default(),
                     pending: None,
+                    attempt: None,
                     finalisation: None,
                     incoming: Vec::new(),
                     proof,
@@ -4509,8 +4692,8 @@ mod tests {
                 hex::encode(glass_core::hash::hash_bytes(&keyfile))
             ),
             (
-                1783,
-                "0aa41f34d05556a3aafc471653552269b504de9f50d6b5618e4f9a804ae0851b".to_string()
+                1786,
+                "b7b98a9571c20ffc7bfee1ee34dcd1f513f53405c03d54fd1b0fe614f0012098".to_string()
             )
         );
     }

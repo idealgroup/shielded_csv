@@ -362,6 +362,19 @@ impl Contacts {
                 .is_some_and(|c| c.cancelled.contains(request_hash))
     }
 
+    /// The request hashes tombstoned as paid or dismissed, oldest first.
+    pub(crate) fn paid_tombstones(&self) -> &[Digest] {
+        &self.tombstones
+    }
+
+    /// Put back the paid and dismissed tombstones as they were (`before`,
+    /// from [`Self::paid_tombstones`]): the payment that changed them was
+    /// unmade. The list is restored whole, in its order, so that which
+    /// request is forgotten next is as before the payment too.
+    pub(crate) fn restore_tombstones(&mut self, before: Vec<Digest>) {
+        self.tombstones = before;
+    }
+
     /// Ignore requests with hash `request_hash`: from contact `by` only if
     /// given (it cancelled them), else from anyone (paid or dismissed).
     pub(crate) fn tombstone(&mut self, by: Option<ContactId>, request_hash: Digest) {
@@ -540,6 +553,33 @@ mod tests {
             },
             0
         ));
+    }
+
+    /// Unmaking a batch whose tombstones pushed out the oldest ones, one of
+    /// them paid again in the batch, puts the list back in its order: the
+    /// request forgotten next is the one that would have been.
+    #[test]
+    fn restoring_tombstones_keeps_their_order() {
+        let hash = |n: u32| {
+            let mut hash = [0; 32];
+            hash[..4].copy_from_slice(&n.to_be_bytes());
+            hash
+        };
+        let mut contacts = Contacts::default();
+        for n in 0..TOMBSTONES_KEPT as u32 {
+            contacts.tombstone(None, hash(n));
+        }
+        let before = contacts.paid_tombstones().to_vec();
+        // A new request pushes out 0; paying 0 again pushes out 1.
+        contacts.tombstone(None, hash(u32::MAX));
+        contacts.tombstone(None, hash(0));
+        assert!(!contacts.is_tombstoned(&hash(1), 0));
+        contacts.restore_tombstones(before.clone());
+        assert_eq!(contacts.paid_tombstones(), &before[..]);
+        // The next new request pushes out 0, as it would have, not 1.
+        contacts.tombstone(None, hash(u32::MAX - 1));
+        assert!(!contacts.is_tombstoned(&hash(0), 0));
+        assert!(contacts.is_tombstoned(&hash(1), 0));
     }
 
     /// A contact's cancellation covers only its own requests; a payment or

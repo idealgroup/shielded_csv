@@ -14,10 +14,10 @@ function sharedWallet({ pay, history } = {}) {
       assert.equal(held, true, "outcome evidence is read under the wallet lock");
       return history ? history(rows) : rows.map((row) => ({ ...row }));
     },
-    pay: async (items) => {
+    pay: async (items, timeout) => {
       assert.equal(held, true);
       calls++;
-      return pay ? pay(items, rows) : { ids: items.map((_, i) => i + 10) };
+      return pay ? pay(items, rows, timeout) : { ids: items.map((_, i) => i + 10) };
     },
   };
   const locked = (operation) => {
@@ -226,4 +226,26 @@ test("the browser defers direct handoffs until sharing", async () => {
   await driver.payMany([{ to: "via-courier", amount: 2 }, { to: "direct", amount: 3 }]);
   assert.deepEqual(seen.map(({ manual }) => manual), [true, false, true]);
   assert.ok(seen.every((item) => !Object.hasOwn(item, "download")));
+});
+
+
+test("a payment requiring reconciliation keeps its intent despite unchanged history", async () => {
+  const b = sharedWallet({ pay: async () => {
+    throw Object.assign(new Error("Review payment history"), { reviewPayment: true });
+  } });
+  const error = await refusal(createWalletDriver(b.options).pay("alice", 3));
+  assert.equal(error.paymentOutcome, "unknown");
+});
+
+test("a payment refused as paid under its intents made nothing now", async () => {
+  let seen;
+  const b = sharedWallet({ pay: async (...args) => {
+    seen = args;
+    throw Object.assign(new Error("already paid"), { paidIntents: ["q1"], paymentIdsPaid: [0] });
+  } });
+  const error = await refusal(createWalletDriver(b.options).pay("alice", 3, { intent: "q1" }));
+  assert.equal(seen[0][0].intent, "q1");
+  assert.equal(seen[2], 0);
+  assert.equal(error.paymentOutcome, "not-made");
+  assert.deepEqual(error.paidIntents, ["q1"]);
 });

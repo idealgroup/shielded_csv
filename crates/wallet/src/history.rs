@@ -111,6 +111,13 @@ pub struct Transfer {
     /// whose key authenticates its handoff, telling a contact who paid.
     /// `None`: anonymous, as it always is to a payee that is no contact.
     pub sender_card: Option<u32>,
+    /// For a sent payment, the caller's name for what it asked for (a
+    /// queued send, say), saved with the payment's coin: a caller that lost
+    /// the answer (a tab closed before it noted the send done) and asks
+    /// again under the same name is told this payment was made, and nothing
+    /// is paid twice ([`crate::service::Error::IntentPaid`]). It goes with
+    /// the payment if that is unmade as interrupted.
+    pub intent: Option<String>,
 }
 
 impl Transfer {

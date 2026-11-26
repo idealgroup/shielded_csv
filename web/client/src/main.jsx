@@ -44,7 +44,7 @@ import { useFaucetTab } from "./use-faucet-tab.js";
 import { timeAgo } from "./time-ago.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, Fade, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
-import { claimWithdrawals, createWithdrawalTokens, invoiceForLightningAddress, isLightningInvoice, isPostAddress, lightningAddress, lightningAddressRange, lightningAddressRefusal, resolveLightningAddress, WITHDRAW_PROMPT, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
+import { claimWithdrawals, createWithdrawalTokens, invoiceForLightningAddress, isLightningInvoice, isPostAddress, lightningAddress, lightningAddressRange, lightningAddressRefusal, resolveLightningAddress, ADDRESS_USED_WARNING, WITHDRAW_PROMPT, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
 import { ActivityLayout, BackupWordsButton, Balance, ExplorerLink, NoTransactions, TABS, TEXT_ACTION, WalletCorners, WalletFrame, WithdrawButton, formatBtc, pickFile, useFit } from "./shell.jsx";
 
 const metadata = wallet.metadata;
@@ -1391,6 +1391,9 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
   // telling that contact the payment was this wallet's.
   const [recipient, setRecipient] = useState(null);
   const [recipientError, setRecipientError] = useState("");
+  // The Bitcoin address Send warned was withdrawn to before, while the
+  // warning shows: the user takes a new one or asks for it all the same.
+  const [reused, setReused] = useState(null);
   const [tell, setTell] = useState(false);
   // The contact modals (`ContactModal`).
   const [modal, setModal] = useState(null);
@@ -1481,7 +1484,8 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
   // Read what was typed, pasted or scanned: a payment request, a contact's
   // card or a gift link. One that reads moves on to the pad (true); one that
   // does not stays on the first step with the reason (false).
-  const resolve = async (value, { preserve = false, read = ++reads.current } = {}) => {
+  const resolve = async (value, { preserve = false, reuse = false, read = ++reads.current } = {}) => {
+    setReused(null);
     setReading(true);
     setRecipientError("");
     setRequested(null);
@@ -1513,6 +1517,15 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
     const lightning = !!named || isLightningInvoice(normalized);
     if (wallet.withdrawals.available && (lightning || (await wallet.withdrawals.isAddress(normalized).catch(() => false)))) {
       if (read !== reads.current) return;
+      // A Bitcoin address already withdrawn to stops here with a warning,
+      // before an amount is entered: the wallet refuses it at the slide
+      // unless the user asked for it (`reuse`, from Use anyway).
+      const used = !lightning && (await wallet.withdrawals.addressUsed(normalized).catch(() => false));
+      if (read !== reads.current) return;
+      if (used && !reuse) {
+        setReused(normalized);
+        return fail(ADDRESS_USED_WARNING);
+      }
       let invoice = null;
       if (named) {
         try {
@@ -1538,7 +1551,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
           amount.set(invoice.amount_msat / 1000);
         }
       }
-      setRecipient({ withdraw: invoice?.invoice ?? invoice?.address ?? normalized, lightning: invoice });
+      setRecipient({ withdraw: invoice?.invoice ?? invoice?.address ?? normalized, lightning: invoice, ...(used ? { reuse: true } : {}) });
       // Details read again (a Lightning address's, after they changed)
       // replace the slide control, so a slide begun before they arrived
       // cannot confirm details its holder has not seen.
@@ -1984,9 +1997,18 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
     const reject = (failure) => {
       if (current.closed || attempt.current !== current) return;
       current.closed = true;
-      const { reason, removedQueued, payeeChanged } = typeof failure === "string" ? { reason: failure } : failure ?? {};
+      const { reason, removedQueued, payeeChanged, scriptReused } = typeof failure === "string" ? { reason: failure } : failure ?? {};
       removeQueuedPayments(removedQueued);
       setSubmitting(false);
+      // The wallet refused a Bitcoin address as already withdrawn to, which
+      // Send had not found it to be when it was entered (another tab has
+      // withdrawn to it since). Read again, it stops on the first step with
+      // the warning and its two choices; sliding again would only be
+      // refused again.
+      if (scriptReused && payment.withdraw) {
+        resolve(payment.withdraw.to);
+        return;
+      }
       // A Lightning address whose payment details changed since the slide
       // is read again here, so the pad shows them as they are now, and
       // the next slide confirms those; until it answers there is nothing
@@ -2005,9 +2027,35 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
     return true;
   };
 
+  // Under the warning for a Bitcoin address withdrawn to before: take a
+  // new one, or go on to the amount with this one all the same.
+  const reuseChoice = reused && recipientError === ADDRESS_USED_WARNING && (
+    <div className="flex flex-wrap items-center gap-2 pt-2">
+      <PressDepth
+        onClick={() => {
+          setReused(null);
+          setRecipientError("");
+          setAddress("");
+          setTyped("");
+        }}
+      >
+        Use a new address
+      </PressDepth>
+      <TextAction
+        icon={CHECK_ICON}
+        onClick={() => {
+          setTyping(false);
+          resolve(reused, { reuse: true });
+        }}
+      >
+        Use anyway
+      </TextAction>
+    </div>
+  );
+
   // A Lightning address's payment details (its description among them) go
   // with it as shown and confirmed here, and its invoice must match them.
-  const withdrawal = () => ({ withdraw: { to: recipient.withdraw, amount: sats, gate: bridge.gate ?? null, owner: bridge.owner, ...(recipient.lightning?.address ? { metadata: recipient.lightning.metadata } : {}) } });
+  const withdrawal = () => ({ withdraw: { to: recipient.withdraw, amount: sats, gate: bridge.gate ?? null, owner: bridge.owner, ...(recipient.reuse ? { reuse: true } : {}), ...(recipient.lightning?.address ? { metadata: recipient.lightning.metadata } : {}) } });
 
   // The post checked. Read through a ref when the check answers, so it
   // sees Send as it is then. Only the first answer while the withdrawal
@@ -2224,6 +2272,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
               {(recipientError || sendError) && (
                 <Collapse key={recipientError || sendError}>
                   <p role="alert" className="pt-3 text-[12.5px] text-red-600 dark:text-red-400">{recipientError || sendError}</p>
+                  {reuseChoice}
                 </Collapse>
               )}
             </AnimatePresence>
@@ -2349,6 +2398,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
           className="flex flex-col gap-2"
         >
           {recipientError && <p role="alert" className="text-[12.5px] text-red-600 dark:text-red-400">{recipientError}</p>}
+          {reuseChoice}
           {listErrors?.length > 0 && (
             <ul id="send-list-errors" role="alert" className="max-h-24 overflow-y-auto text-[12.5px] text-red-600 dark:text-red-400">
               {listErrors.map(({ entry, message }) => <li key={entry}>{`Entry ${entry}: ${message}`}</li>)}
@@ -4913,7 +4963,7 @@ export function App() {
     const ids = removed();
     if (ids.length) return { accepted: false, ...rejectRemoved(ids, false) };
     setFailure(null);
-    const context = { holder, current, removed, beforePay, rejectRemoved, report };
+    const context = { holder, saved, current, removed, beforePay, rejectRemoved, report };
     const operation = payment.withdraw ? sendWithdrawal(payment.withdraw, report)
       : sendPayments(scheduled, !!payment.batch, context);
     // An unexpected error cannot establish that no payment was made.
@@ -5001,7 +5051,7 @@ export function App() {
   // singleton and batch recovery use that evidence, never a separate global
   // history count that another tab could advance between wallet calls.
   const sendPayments = async (scheduled, batch, context) => {
-    const { current, removed, beforePay, rejectRemoved, report } = context;
+    const { holder, saved, current, removed, beforePay, rejectRemoved, report } = context;
     let items = scheduled;
     let attempted = false;
     const total = items.reduce((sum, p) => sum + p.amount, 0);
@@ -5015,15 +5065,47 @@ export function App() {
       if (!current()) return;
       beforePay();
       attempted = true;
+      // Queued sends are paid under their queue ids: the wallet keeps each
+      // with its payment, so one this tab paid and could not mark done (it
+      // closed first, or the queue's write failed) is not paid again.
       // Only a contact can be told who paid (the opt-in on the pad).
-      if (batch) await wallet.payMany(items.map((p) => ({ to: p.address, amount: p.amount, ...(p.recipient?.contact && p.tell ? { tellSender: true } : {}) })), { beforePay });
-      else await wallet.pay(items[0].address, items[0].amount, { beforePay, tellSender: !!items[0].tell });
+      if (batch) await wallet.payMany(items.map((p) => ({ to: p.address, amount: p.amount, ...(p.queued ? { intent: p.queued } : {}), ...(p.recipient?.contact && p.tell ? { tellSender: true } : {}) })), { beforePay });
+      else await wallet.pay(items[0].address, items[0].amount, { beforePay, tellSender: !!items[0].tell, ...(items[0].queued ? { intent: items[0].queued } : {}) });
       if (!current()) return;
       complete();
       refresh().then(() => current() && wallet.deliverPending());
       return;
     } catch (e) {
       if (!current() || e?.walletReplaced) return;
+      if (attempted && Array.isArray(e?.paidIntents) && e.paidIntents.length) {
+        // Paid before, under these queue ids: those rows are done. Nothing
+        // was paid now, so the others in this send are not paid either:
+        // they go back to Send, without the rows already sent, to review
+        // and send again.
+        const paid = new Set(e.paidIntents);
+        const done = items.filter((p) => paid.has(p.queued));
+        for (const p of done) completeQueued(p.queued);
+        refresh();
+        if (done.length === items.length) {
+          report({ key: Date.now(), title: "Already sent", detail: "This queued payment was sent earlier, and is in Activity.", actionLabel: "Refresh", action: () => current() && refresh() }, "made");
+          return;
+        }
+        // Named by payee alone: the draft's amount may have been changed
+        // since the row was paid, and Activity shows what was paid.
+        const named = done.map((p) => `the payment to ${p.recipient?.contact?.name || (p.recipient?.mailbox && nameAtMailbox(p.recipient.mailbox)) || shortAddress(p.recipient?.address || p.address)}`).join(", ");
+        return report({
+          key: Date.now(),
+          title: "Some payments already sent",
+          detail: `Already sent earlier, and in Activity: ${named}. Nothing was sent now. Review the other payments and send them again.`,
+          actionLabel: "Review payments",
+          action: () => {
+            if (!current()) return;
+            holder.current ??= filterSendDraft(saved, (p) => !paid.has(p.queued));
+            setFailure(null);
+            openSend();
+          },
+        }, "not-made", { removedQueued: done.map((p) => p.queued) });
+      }
       const outcome = attempted ? e?.paymentOutcome ?? "unknown" : "not-made";
       if (outcome === "made") {
         complete();
@@ -5062,7 +5144,7 @@ export function App() {
   // the token went with it (the wallet keeps it for the claim), so it stays
   // used whether or not the bridge has the claim yet; the claim not yet with
   // the bridge is made from Activity's background check.
-  const sendWithdrawal = async ({ to, amount, gate, owner, metadata }, report) => {
+  const sendWithdrawal = async ({ to, amount, gate, owner, metadata, reuse }, report) => {
     try {
       await opened;
       // A Lightning address is asked for an invoice of this amount now,
@@ -5071,7 +5153,7 @@ export function App() {
         ? await invoiceForLightningAddress(to, amount, { bridge: wallet.withdrawals.bridge, metadata, parse: (invoice) => wallet.withdrawals.invoice(invoice) })
         : to;
       await withdrawWithTokens({
-        withdraw: (token) => wallet.withdrawals.withdraw(owner, destination, amount, token),
+        withdraw: (token) => wallet.withdrawals.withdraw(owner, destination, amount, token, reuse === true),
         used: (token) => wallet.withdrawals.used(owner, token),
         tokens: withdrawalTokens,
         owner,
@@ -5092,18 +5174,52 @@ export function App() {
       // Another wallet was installed before this one's turn came: nothing
       // was spent, and the wallet on screen now did not ask for this.
       if (e?.walletReplaced) return;
+      // An earlier payment or withdrawal was cut short after it was signed
+      // (a closed tab, say), and the wallet refuses this one, once, making
+      // nothing. The earlier one is in Activity and carries on from there.
+      // This attempt is not offered again: the wallet would not refuse it
+      // a second time, and for a Lightning address it would fetch a new
+      // invoice, so both could be paid. Send closes as after a handoff.
+      if (e?.paymentInterrupted) {
+        refresh();
+        report({
+          key: Date.now(),
+          title: "Check Activity before withdrawing again",
+          detail: "An earlier payment or withdrawal was interrupted and is already in Activity. Nothing new was sent.",
+        }, "unknown");
+        return;
+      }
+      // The wallet could not confirm from storage whether this withdrawal
+      // was kept (`reviewPayment`). It may still be in the stored wallet, so
+      // it is not offered again either: for a Lightning address that would
+      // fetch a new invoice, and both could be paid.
+      if (e?.reviewPayment) {
+        refresh();
+        report({
+          key: Date.now(),
+          title: "Check Activity before withdrawing again",
+          detail: "The wallet could not confirm whether this withdrawal was saved. Reload, then check Activity before withdrawing again.",
+        }, "unknown");
+        return;
+      }
       const landing = /not in the ledger yet/.test(e?.message);
       report({
         key: Date.now(),
         landing,
-        title: landing ? "Last payment still landing" : e?.noTokens ? "No withdrawals left" : e?.payeeChanged ? "Payment details changed" : `Withdrawing ${formatBtc(amount)} failed`,
-        detail: landing ? "" : e?.noTokens ? "This post's withdrawals are used up. Nothing was sent." : uiError(e, "Could not withdraw"),
+        title: landing ? "Last payment still landing" : e?.noTokens ? "No withdrawals left" : e?.payeeChanged ? "Payment details changed" : e?.scriptReused ? "Address already used" : `Withdrawing ${formatBtc(amount)} failed`,
+        // The wallet refuses a second withdrawal to one Bitcoin address
+        // before it spends anything (`scriptReused`) unless the user
+        // chose to reuse it. Send warns of such an address first, so this
+        // is one another tab withdrew to meanwhile: Retry opens Send on it
+        // again, where the warning and its choice now show. A refusal that
+        // finds Send still open takes it back to that step itself.
+        detail: landing ? "" : e?.noTokens ? "This post's withdrawals are used up. Nothing was sent." : e?.scriptReused ? `${ADDRESS_USED_WARNING} Nothing was sent.` : uiError(e, "Could not withdraw"),
         actionLabel: "Retry",
         action: () => {
           setFailure(null);
           openSend(to, amount);
         },
-      }, "not-made", e?.payeeChanged ? { payeeChanged: true } : {});
+      }, "not-made", e?.payeeChanged ? { payeeChanged: true } : e?.scriptReused ? { scriptReused: true } : {});
     }
   };
 

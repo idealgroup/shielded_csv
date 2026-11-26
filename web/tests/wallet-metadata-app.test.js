@@ -958,6 +958,104 @@ test("real App: entering a pasted list preserves review across tabs and sends on
   } finally { await app.close(); }
 });
 
+test("real App: a withdrawal to a used address asks the wallet to reuse it only after Use anyway", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });
+  const calls = [];
+  app.wallet.getBalance = async () => ({ available: 20 });
+  Object.assign(app.wallet.withdrawals, {
+    available: true, isAddress: async value => value === "bitcoin-destination", addressUsed: async () => true,
+    owner: async () => "wallet-a", states: async () => [], list: async () => [],
+    status: async () => ({ owner: "wallet-a", min_value: 1, max_value: 20 }),
+    withdraw: async (...args) => { calls.push(args); },
+  });
+  try {
+    await app.activate("wallet-a"); await app.click("Send");
+    await app.payTo("bitcoin-destination");
+    assert.match(app.host.textContent, /You already withdrew to this address/);
+    assert.equal(Boolean(app.button("Slide to withdraw")), false);
+    await app.click("Use anyway");
+    await app.click("2");
+    await app.click("Slide to withdraw");
+    await app.finishSendTransition();
+    assert.deepEqual(calls, [["wallet-a", "bitcoin-destination", 2, null, true]]);
+  } finally { await app.close(); }
+});
+
+test("real App: a late refusal of a used address returns Send to the address choices", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });
+  // Unused when Send reads it; another tab withdraws to it before the slide.
+  let used = false;
+  const calls = [];
+  app.wallet.getBalance = async () => ({ available: 20 });
+  Object.assign(app.wallet.withdrawals, {
+    available: true, isAddress: async value => value === "bitcoin-destination", addressUsed: async () => used,
+    owner: async () => "wallet-a", states: async () => [], list: async () => [],
+    status: async () => ({ owner: "wallet-a", min_value: 1, max_value: 20 }),
+    withdraw: async (...args) => {
+      calls.push(args);
+      if (!args[4]) throw Object.assign(new Error("this wallet already withdrew to this script"), { scriptReused: true });
+    },
+  });
+  try {
+    await app.activate("wallet-a"); await app.click("Send");
+    await app.payTo("bitcoin-destination"); await app.click("2");
+    used = true;
+    await app.click("Slide to withdraw");
+    assert.equal(Boolean(app.button("Slide to withdraw")), false, "the pad is left: sliding again would be refused again");
+    assert.ok(app.button("Use a new address"));
+    await app.click("Use anyway");
+    await app.click("2");
+    await app.click("Slide to withdraw");
+    await app.finishSendTransition();
+    assert.deepEqual(calls.map(args => args[4]), [false, true]);
+  } finally { await app.close(); }
+});
+
+test("real App: a withdrawal refused over an interrupted one is not offered again", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });
+  let calls = 0;
+  app.wallet.getBalance = async () => ({ available: 20 });
+  Object.assign(app.wallet.withdrawals, {
+    available: true, isAddress: async value => value === "bitcoin-destination", addressUsed: async () => false,
+    owner: async () => "wallet-a", states: async () => [], list: async () => [],
+    status: async () => ({ owner: "wallet-a", min_value: 1, max_value: 20 }),
+    withdraw: async () => { calls += 1; throw Object.assign(new Error("nothing was paid now"), { paymentInterrupted: true, interruptedIds: [0] }); },
+  });
+  try {
+    await app.activate("wallet-a"); await app.click("Send");
+    await app.payTo("bitcoin-destination"); await app.click("2");
+    await app.click("Slide to withdraw");
+    await app.finishSendTransition();
+    assert.equal(Boolean(app.button("Slide to withdraw")), false, "Send closes: there is nothing to slide for again");
+    assert.match(app.host.textContent, /Check Activity before withdrawing again/);
+    assert.match(app.host.textContent, /already in Activity\. Nothing new was sent/);
+    assert.equal(app.button("Retry"), undefined, "the attempt is not offered again");
+    assert.equal(calls, 1);
+  } finally { await app.close(); }
+});
+
+test("real App: a withdrawal whose outcome is unknown is not offered again", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });
+  let calls = 0;
+  app.wallet.getBalance = async () => ({ available: 20 });
+  Object.assign(app.wallet.withdrawals, {
+    available: true, isAddress: async value => value === "bitcoin-destination", addressUsed: async () => false,
+    owner: async () => "wallet-a", states: async () => [], list: async () => [],
+    status: async () => ({ owner: "wallet-a", min_value: 1, max_value: 20 }),
+    withdraw: async () => { calls += 1; throw Object.assign(new Error("payment storage could not be confirmed"), { reviewPayment: true }); },
+  });
+  try {
+    await app.activate("wallet-a"); await app.click("Send");
+    await app.payTo("bitcoin-destination"); await app.click("2");
+    await app.click("Slide to withdraw");
+    await app.finishSendTransition();
+    assert.equal(Boolean(app.button("Slide to withdraw")), false, "Send closes: there is nothing to slide for again");
+    assert.match(app.host.textContent, /Check Activity before withdrawing again/);
+    assert.equal(app.button("Retry"), undefined, "the attempt is not offered again");
+    assert.equal(calls, 1);
+  } finally { await app.close(); }
+});
+
 for (const kind of ["single payment", "batch", "withdrawal"]) {
   test(`real App: accepting a ${kind} leaves Send before its background operation finishes`, async () => {
     const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });
@@ -968,7 +1066,7 @@ for (const kind of ["single payment", "batch", "withdrawal"]) {
     app.wallet.getBalance = async () => ({ available: 20 });
     app.wallet.pay = app.wallet.payMany = operation;
     if (kind === "withdrawal") Object.assign(app.wallet.withdrawals, {
-      available: true, isAddress: async value => value === "bitcoin-destination",
+      available: true, isAddress: async value => value === "bitcoin-destination", addressUsed: async () => false,
       owner: async () => "wallet-a", states: async () => [], list: async () => [],
       status: async () => ({ owner: "wallet-a", min_value: 1, max_value: 20 }),
       withdraw: operation,
@@ -1007,7 +1105,7 @@ for (const kind of ["single payment", "batch", "withdrawal"]) {
     app.wallet.getBalance = async () => ({ available: 20 });
     app.wallet.pay = app.wallet.payMany = fail;
     if (kind === "withdrawal") Object.assign(app.wallet.withdrawals, {
-      available: true, isAddress: async value => value === "bitcoin-destination",
+      available: true, isAddress: async value => value === "bitcoin-destination", addressUsed: async () => false,
       owner: async () => "wallet-a", states: async () => [], list: async () => [],
       status: async () => ({ owner: "wallet-a", min_value: 1, max_value: 20 }),
       withdraw: fail,
@@ -1201,6 +1299,36 @@ test("real App: a queued Send draft retains its queue association across tabs an
     assert.equal(paid, 1);
     assert.equal(Boolean(app.button("Queued payment")), false, "the paid draft's original queue item must not remain sendable");
     assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), []);
+  } finally { await app.close(); }
+});
+
+test("real App: a batch with a queued payment already sent gives the other payments back to review", async () => {
+  const payment = { id: "q-one", address: "payee", amount: 5, created: "2026-11-14T00:00:00.000Z" };
+  const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_queued", JSON.stringify([payment]));
+  } });
+  const asked = [];
+  app.wallet.getBalance = async () => ({ available: 20 });
+  // The wallet paid the queued row earlier (its tab closed before the queue
+  // heard): the whole batch is refused and nothing is paid now.
+  app.wallet.payMany = async (batch) => {
+    asked.push(Array.from(batch, (p) => ({ ...p })));
+    throw Object.assign(new Error("already paid"), { paidIntents: ["q-one"], paymentIdsPaid: [0], paymentOutcome: "not-made" });
+  };
+  try {
+    await app.activate("wallet-a");
+    await app.click("Queued payment"); await app.click("Send");
+    // The row's amount is changed in the draft from the 5 it was paid at.
+    await app.click("Delete"); await app.click("7");
+    await app.click("Add another payment"); await app.payTo("bob"); await app.click("3");
+    await app.click("Slide to send 2 payments");
+    assert.deepEqual(asked.map((b) => b.map((p) => [p.intent ?? null, p.amount])), [[["q-one", 7], [null, 3]]]);
+    assert.match(app.host.textContent, /the payment to payee/);
+    assert.doesNotMatch(app.host.textContent, /₿ ?7 to payee/, "the draft's amount is not reported as paid");
+    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), [], "the row paid earlier is done");
+    assert.ok(app.button("Change the payment to bob…bob"), "the unpaid payment is back in Send to review");
+    assert.equal(Boolean(app.button("Change the payment to payee…payee")), false, "the paid row is not offered again");
   } finally { await app.close(); }
 });
 
@@ -1687,7 +1815,7 @@ for (const lostReply of [false, true]) {
       await app.payTo("other-payee"); await app.click("3");
       await app.click("Activity"); await app.click("Send");
       await app.click("Slide to send 2 payments"); await app.click("Activity");
-      assert.deepEqual(paid, [[{ to: "payee", amount: 5 }, { to: "other-payee", amount: 3 }]]);
+      assert.deepEqual(paid, [[{ to: "payee", amount: 5, intent: "q-one" }, { to: "other-payee", amount: 3 }]], "the queued row is paid under its queue id");
       assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), []);
       assert.equal(Boolean(app.button("Queued payment")), false, "a completed batch must retire the queued intent it paid");
     } finally { await app.close(); }

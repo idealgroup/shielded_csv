@@ -55,7 +55,9 @@ impl PublisherStatus {
 pub enum ClientError {
     /// The HTTP request failed to send or the response could not be read.
     Http(TransportError),
-    /// The publisher rejected the transaction (with its status and message).
+    /// The publisher rejected the transaction, with its status and a short
+    /// printable prefix of its message ([`crate::rpc::service_text`]): the
+    /// codes a refusal is told by open the message.
     Rejected { status: u16, message: String },
     /// The response body was not what the endpoint returns: the status JSON,
     /// or a 64-byte receipt.
@@ -127,6 +129,14 @@ impl From<TransportError> for ClientError {
     }
 }
 
+/// A publisher's refusal: its status and what is kept of its body.
+fn rejected(response: &crate::transport::Response) -> ClientError {
+    ClientError::Rejected {
+        status: response.status,
+        message: crate::rpc::service_body(&response.body),
+    }
+}
+
 impl PublisherClient {
     /// A client targeting `base_url`, e.g. `http://127.0.0.1:8080`.
     pub fn new(base_url: impl Into<String>) -> Self {
@@ -163,10 +173,7 @@ impl PublisherClient {
                 .map(Signature)
                 .map_err(|_| ClientError::Malformed)
         } else {
-            Err(ClientError::Rejected {
-                status: res.status,
-                message: String::from_utf8_lossy(&res.body).into_owned(),
-            })
+            Err(rejected(&res))
         }
     }
 
@@ -178,10 +185,7 @@ impl PublisherClient {
             .get(&self.http.url("status"), MAX_RESPONSE_BYTES)
             .await?;
         if !res.is_success() {
-            return Err(ClientError::Rejected {
-                status: res.status,
-                message: String::from_utf8_lossy(&res.body).into_owned(),
-            });
+            return Err(rejected(&res));
         }
         serde_json::from_slice(&res.body).map_err(|_| ClientError::Malformed)
     }
@@ -190,6 +194,24 @@ impl PublisherClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refusal keeps a short prefix of the body, without control
+    /// characters (a terminal escape, say); the code it opens with still
+    /// tells it.
+    #[test]
+    fn a_refusal_keeps_a_short_printable_prefix_of_the_body() {
+        let refused = rejected(&crate::transport::Response {
+            status: 409,
+            body: [b"in-ledger\x1b[2J\n".as_slice(), &[b'x'; 60_000]].concat(),
+            date: None,
+        });
+        assert!(refused.is_in_ledger());
+        let ClientError::Rejected { message, .. } = &refused else {
+            panic!("a 409 is a refusal");
+        };
+        assert!(message.starts_with("in-ledger[2Jxxx"));
+        assert_eq!(message.chars().count(), crate::rpc::SERVICE_TEXT_CHARS);
+    }
 
     #[test]
     fn persistence_required_is_distinct_from_retryable_publisher_rejections() {
