@@ -4530,7 +4530,7 @@ impl WalletService {
         match (sender, message) {
             (_, CourierMessage::Handoff { handoff }) => {
                 let mut received = self
-                    .take_handoff(handoff, mailbox.mailbox(), entry.posted_at)
+                    .take_handoff(handoff, mailbox.opening, entry.posted_at)
                     .await?;
                 if let Some(received) = &mut received {
                     received.from = sender;
@@ -4644,7 +4644,7 @@ impl WalletService {
     async fn take_handoff(
         &mut self,
         handoff: CoinHandoff,
-        mailbox: MailboxId,
+        mailbox: MailboxOpening,
         posted_at: u64,
     ) -> Result<Option<Received>, Error> {
         if self.wallet.has_received(&handoff.coin().identifier) {
@@ -4680,7 +4680,7 @@ impl WalletService {
         &mut self,
         pending: PendingCoin,
         posted_at: Option<u64>,
-        mailbox: Option<MailboxId>,
+        mailbox: Option<MailboxOpening>,
     ) -> Result<Option<Received>, Error> {
         let key = self.network.pinned_publisher().ok_or(Error::MissingConfig(
             "the network's publisher key, which signs receipts, is required to take a pending \
@@ -4804,14 +4804,25 @@ impl WalletService {
         .map(Some)
     }
 
-    /// Whether a coin paying `recipient` is for this wallet: an address it
-    /// issued, and, when it arrived in a mailbox, that mailbox's.
-    fn check_payee(&self, recipient: Address, mailbox: Option<MailboxId>) -> Result<(), Error> {
-        match self.wallet.index_of_address(recipient) {
-            Some(index) if mailbox.is_none_or(|m| m == self.wallet.opening_at(index).mailbox()) => {
-                Ok(())
-            }
-            _ => Err(WalletError::Balance(BalanceError::WrongRecipient).into()),
+    /// Whether a coin paying `recipient` is for this wallet. One that
+    /// arrived in a mailbox must pay that mailbox's own address: `mailbox`
+    /// is the opening of a mailbox the wallet issued and collects, so the
+    /// address it opens to is one of the wallet's, and a coin for any other
+    /// is refused without scanning the issued addresses. One handed over
+    /// with no mailbox must pay an address the wallet issued.
+    fn check_payee(
+        &self,
+        recipient: Address,
+        mailbox: Option<MailboxOpening>,
+    ) -> Result<(), Error> {
+        let ours = match mailbox {
+            Some(opening) => opening.address() == recipient,
+            None => self.wallet.index_of_address(recipient).is_some(),
+        };
+        if ours {
+            Ok(())
+        } else {
+            Err(WalletError::Balance(BalanceError::WrongRecipient).into())
         }
     }
 
@@ -5180,13 +5191,13 @@ impl WalletService {
             CoinHandoff::Pending(pending) => Handoff::Pending(pending),
             CoinHandoff::Proof(proof) => Handoff::Proof(proof),
         };
-        self.receive_by_hand(handoff, Some(mailbox), sender).await
+        self.receive_by_hand(handoff, Some(opening), sender).await
     }
 
     async fn receive_by_hand(
         &mut self,
         handoff: Handoff,
-        mailbox: Option<MailboxId>,
+        mailbox: Option<MailboxOpening>,
         sender: Option<ContactId>,
     ) -> Result<Receipts, Error> {
         if let Handoff::Pending(pending) = handoff {
@@ -5213,7 +5224,7 @@ impl WalletService {
     async fn receive_handoff(
         &mut self,
         handoff: Handoff,
-        mailbox: Option<MailboxId>,
+        mailbox: Option<MailboxOpening>,
         attested: Option<AttestedRoot>,
     ) -> Result<Received, Error> {
         let proof = match handoff {
@@ -5241,7 +5252,7 @@ impl WalletService {
     async fn receive_proof(
         &mut self,
         proof: CoinProof,
-        mailbox: Option<MailboxId>,
+        mailbox: Option<MailboxOpening>,
         attested: Option<AttestedRoot>,
     ) -> Result<Received, Error> {
         if self.network.validator.is_none() {
@@ -5625,9 +5636,9 @@ mod tests {
     }
 
     /// A coin is this wallet's to take when it pays an address the wallet
-    /// issued and, if it came through a mailbox, that address's own mailbox:
-    /// not another of the wallet's mailboxes, and not an address it has yet
-    /// to issue.
+    /// issued and, if it came through a mailbox, that mailbox's own address:
+    /// not the address of another of the wallet's mailboxes, and, handed
+    /// over directly, not an address it has yet to issue.
     #[tokio::test]
     async fn a_coin_is_taken_only_from_its_addresss_own_mailbox() {
         let mut service = service();
@@ -5635,22 +5646,10 @@ mod tests {
         let first = service.opening_at(0).unwrap();
         let second = service.opening_at(1).unwrap();
         assert!(service.check_payee(first.address(), None).is_ok());
-        assert!(
-            service
-                .check_payee(first.address(), Some(first.mailbox()))
-                .is_ok()
-        );
-        assert!(
-            service
-                .check_payee(first.address(), Some(second.mailbox()))
-                .is_err()
-        );
+        assert!(service.check_payee(first.address(), Some(first)).is_ok());
+        assert!(service.check_payee(first.address(), Some(second)).is_err());
         let unissued = service.wallet.opening_at(2);
-        assert!(
-            service
-                .check_payee(unissued.address(), Some(unissued.mailbox()))
-                .is_err()
-        );
+        assert!(service.check_payee(unissued.address(), None).is_err());
     }
 
     #[test]
