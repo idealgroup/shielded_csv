@@ -4940,7 +4940,7 @@ async fn a_bad_node_consistency_proof_does_not_consume_a_courier_payment() {
                 if url.contains(&self.path) && self.bad.swap(false, Ordering::SeqCst) {
                     let mut proof: RootConsistencyResponse =
                         wire::decode_exact(&response.body).unwrap();
-                    proof.proof = MmrConsistencyProof::identity();
+                    proof.proof = MmrConsistencyProof::default();
                     response.body = wire::encode(&proof);
                 }
                 Ok(response)
@@ -6936,7 +6936,7 @@ impl glass_wallet::transport::Transport for PendingProofFault {
             {
                 let mut proof: RootConsistencyResponse =
                     wire::decode_exact(&response.body).unwrap();
-                proof.proof = glass_core::ledger::mmr::MmrConsistencyProof::identity();
+                proof.proof = glass_core::ledger::mmr::MmrConsistencyProof::default();
                 response.body = wire::encode(&proof);
                 return Ok(response);
             }
@@ -7030,7 +7030,7 @@ impl glass_wallet::transport::Transport for PendingProofFault {
             } else if self.mode.starts_with("/consistency-roots/") && url.contains(&self.mode) {
                 let mut proof: RootConsistencyResponse =
                     wire::decode_exact(&response.body).unwrap();
-                proof.proof = glass_core::ledger::mmr::MmrConsistencyProof::identity();
+                proof.proof = glass_core::ledger::mmr::MmrConsistencyProof::default();
                 response.body = wire::encode(&proof);
             }
             Ok(response)

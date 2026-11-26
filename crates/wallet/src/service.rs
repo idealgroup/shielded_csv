@@ -5431,7 +5431,7 @@ impl<P: AccountProver> WalletService<P> {
     ) -> Result<(LedgerStateAdvance, HistoryExtension), Error> {
         let anchor = proof.anchor;
         if self.wallet.ledger_state() == anchor {
-            return Ok((LedgerStateAdvance::Unchanged, HistoryExtension::identity()));
+            return Ok((LedgerStateAdvance::Unchanged, HistoryExtension::default()));
         }
         let proofs = self.proofs()?.ok_or(Error::MissingConfig(
             "vrpc and validator_url are required: the coin's anchor is not the root this wallet \
@@ -5454,7 +5454,7 @@ impl<P: AccountProver> WalletService<P> {
         };
         let tip_root = extension.tip.root();
         let consistency = if tip_root == anchor {
-            HistoryExtension::identity()
+            HistoryExtension::default()
         } else {
             match proofs.consistency(&anchor, &tip_root).await {
                 Ok((consistency, _)) => consistency,
@@ -5509,13 +5509,13 @@ impl<P: AccountProver> WalletService<P> {
         otherwise: Error,
     ) -> Result<(LedgerStateAdvance, HistoryExtension), Error> {
         let anchor = proof.anchor;
-        if !proof.anchor_is_attested(&attested, &HistoryExtension::identity()) {
+        if !proof.anchor_is_attested(&attested, &HistoryExtension::default()) {
             return Err(Error::InvalidProof(
                 "the sender's anchor is not a root the validator attested — not crediting",
             ));
         }
         let unadvanced = match self.advance_ledger_state(proofs, anchor).await {
-            Ok(advanced) => return Ok((advanced, HistoryExtension::identity())),
+            Ok(advanced) => return Ok((advanced, HistoryExtension::default())),
             Err(e) => e,
         };
         if let Some(chain) = self.chain_from(proofs, &anchor).await {

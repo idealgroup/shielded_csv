@@ -588,8 +588,11 @@ impl InclusionAccumulator for MmrAccumulator {
 /// the appended `incremental` leaves. The prior size is implicit (recovered
 /// from the peaks + `incremental`), so there is no `prev_leaves` field. Plain
 /// data (serialises for the wire) verified standalone with
-/// [`MmrAccumulator::verify_consistency`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// [`MmrAccumulator::verify_consistency`]. Its default is the proof that a
+/// root extends itself, no leaves appended: it verifies exactly when the two
+/// roots are equal, so a caller with nothing to chain passes it rather than
+/// no proof at all.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MmrConsistencyProof {
     /// MMR size the proof was generated against (the current size).
     mmr_size: u64,
@@ -598,20 +601,6 @@ pub struct MmrConsistencyProof {
     /// The leaf *node values* appended since `prev_leaves` (as stored in the
     /// MMR, i.e. [`leaf_hash`] of the item), oldest first.
     incremental: Vec<Digest>,
-}
-
-impl MmrConsistencyProof {
-    /// The proof that a root extends itself: no leaves appended. Verifies
-    /// under [`MmrAccumulator::verify_consistency`] exactly when the two
-    /// roots are equal, so a caller with nothing to chain passes this rather
-    /// than no proof at all.
-    pub fn identity() -> Self {
-        Self {
-            mmr_size: 0,
-            items: Vec::new(),
-            incremental: Vec::new(),
-        }
-    }
 }
 
 /// Everything a consistency proof takes from an MMR's stores
@@ -630,7 +619,7 @@ pub struct ConsistencyParts {
 
 impl ConsistencyParts {
     /// The parts of the proof that a root extends itself
-    /// ([`MmrConsistencyProof::identity`]).
+    /// ([`MmrConsistencyProof::default`]).
     pub fn identity() -> Self {
         Self {
             mmr_size: 0,

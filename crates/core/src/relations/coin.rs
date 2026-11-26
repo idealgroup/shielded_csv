@@ -417,7 +417,7 @@ pub(crate) mod tests {
     fn the_coin_proves_only_under_its_own_sigils_publication() {
         let landed = landed(&[coin(4)]);
         let mut unchained = landed.witness(0);
-        unchained.chain = HistoryExtension::identity();
+        unchained.chain = HistoryExtension::default();
         assert!(matches!(
             MOCK.coin_proof(unchained),
             Err(RelationError::Violated(

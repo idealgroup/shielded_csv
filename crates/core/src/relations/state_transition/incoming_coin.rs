@@ -210,7 +210,7 @@ mod tests {
                 other_window,
                 blind,
                 absence.clone(),
-                crate::ledger::mmr::MmrConsistencyProof::identity()
+                crate::ledger::mmr::MmrConsistencyProof::default()
             ),
             Err(RelationError::Violated("coin proof does not verify"))
         ));
@@ -222,7 +222,7 @@ mod tests {
                 proof,
                 blind,
                 absence,
-                crate::ledger::mmr::MmrConsistencyProof::identity(),
+                crate::ledger::mmr::MmrConsistencyProof::default(),
             )
             .unwrap();
 
@@ -319,7 +319,7 @@ mod tests {
             proof,
             blind,
             absence,
-            crate::ledger::mmr::MmrConsistencyProof::identity(),
+            crate::ledger::mmr::MmrConsistencyProof::default(),
         )
         .unwrap();
     }
@@ -402,7 +402,7 @@ mod tests {
             proof,
             blind,
             absence,
-            crate::ledger::mmr::MmrConsistencyProof::identity(),
+            crate::ledger::mmr::MmrConsistencyProof::default(),
         )
         .unwrap();
     }
@@ -434,7 +434,7 @@ mod tests {
             proof,
             blind,
             absence,
-            crate::ledger::mmr::MmrConsistencyProof::identity(),
+            crate::ledger::mmr::MmrConsistencyProof::default(),
         )
         .unwrap();
     }
@@ -454,7 +454,7 @@ mod tests {
             proof,
             [9u8; 32],
             absence,
-            crate::ledger::mmr::MmrConsistencyProof::identity(),
+            crate::ledger::mmr::MmrConsistencyProof::default(),
         )
         .unwrap();
     }
@@ -485,7 +485,7 @@ mod tests {
             proof,
             blind,
             absence,
-            crate::ledger::mmr::MmrConsistencyProof::identity(),
+            crate::ledger::mmr::MmrConsistencyProof::default(),
         )
         .unwrap();
     }
@@ -511,7 +511,7 @@ mod tests {
             proof,
             blind,
             absence,
-            crate::ledger::mmr::MmrConsistencyProof::identity(),
+            crate::ledger::mmr::MmrConsistencyProof::default(),
         )
         .unwrap();
     }

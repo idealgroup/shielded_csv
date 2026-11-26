@@ -504,7 +504,7 @@ mod tests {
             .vrpc
             .root_consistency_between(&tip.root, &tip.root)
             .expect("a root chains to itself");
-        assert_eq!(same.proof, HistoryExtension::identity());
+        assert_eq!(same.proof, HistoryExtension::default());
 
         // A root the ledger never had cannot be chained, and the order is
         // fixed.
@@ -534,9 +534,7 @@ mod tests {
 
         // The anchor is the signed root itself; a stranger's signature
         // attests nothing.
-        assert!(
-            proof.anchor_is_attested(&attested(&key, at_anchor), &HistoryExtension::identity())
-        );
+        assert!(proof.anchor_is_attested(&attested(&key, at_anchor), &HistoryExtension::default()));
         assert!(
             key.sign(&crate::parameters::NetworkId::unbound(), at_anchor)
                 .attested(
@@ -553,7 +551,7 @@ mod tests {
             .vrpc
             .root_consistency_between(&at_anchor, &tip.root())
             .expect("a real gap");
-        let identity = HistoryExtension::identity();
+        let identity = HistoryExtension::default();
         assert!(proof.anchor_is_attested(&tip, &consistency.proof));
         assert!(!proof.anchor_is_attested(&tip, &identity));
 

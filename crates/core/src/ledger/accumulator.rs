@@ -100,8 +100,9 @@ pub trait InclusionAccumulator: Accumulator {
 /// root takes it as a witness, which [`Self::root_after_append`] checks
 /// against the root.
 pub trait AppendOnlyAccumulator: InclusionAccumulator {
-    /// Proof that one root extends another by appended leaves.
-    type ExtensionProof;
+    /// Proof that one root extends another by appended leaves; its default
+    /// is the proof that a root extends itself by none.
+    type ExtensionProof: Default;
     /// What an append needs beside the root; its default is the empty
     /// tree's.
     type Frontier: Default;
@@ -192,6 +193,10 @@ pub trait NonInclusionAccumulator: Accumulator {
     /// The key [`Accumulator::append`] stores `item` under, and the key a
     /// caller proves the absence of an item by.
     fn key_of(item: &Self::Item) -> Self::Key;
+
+    /// Store `item` under `key`, where [`Accumulator::append`] stores an item
+    /// under [`Self::key_of`] of itself.
+    fn insert(&mut self, key: &Self::Key, item: &Self::Item);
 
     /// The root after storing `item` under `key` in the tree `root` commits
     /// to, given `proof` that `key` is absent from it; `None` if `proof` does
