@@ -69,6 +69,7 @@ Anything added to `SUMMARY.md` or linked from a page in it becomes public.
 | Withdrawals / bridge | `cargo test --locked -p glass-core claim::withdrawal -p glass-node bridge` and `cargo test --locked -p glass-cli --test wallet_service withdrawal --test cli_flow withdrawal` | Commitment domain, the bridge key kept with each withdrawal, a status missing a way to withdraw refused, policy refusals, a claim acknowledged then paid at depth, a dead sigil expiring, the bridge reopened from its log, the wallet's keyfile keeping the opening and outcome |
 | Publisher / HTTP / DA | `cargo test --locked -p glass-node` | Submit error classes, publisher identity, scanning and config |
 | Service latency, node memory | `load/profile.sh vrpc -e MODE=ramp` ([load/README.md](load/README.md)) | p95 per VU level against the thresholds, RSS and fds per run; needs k6 |
+| Flood resistance, concurrent users | `load/profile.sh flood <scenario>` ([load/README.md](load/README.md#floods)) | a legitimate wallet's latency and failures during each attack (exit 1 when it degrades); payments per user level; no k6 |
 
 Reuse [core fixtures](crates/core/src/testing.rs) and
 [node fixtures](crates/node/src/testing.rs) through their `testing` features.

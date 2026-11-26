@@ -10,6 +10,7 @@ pub mod da;
 pub mod explorer;
 pub mod gate;
 pub mod lightning;
+mod limit;
 pub mod lnurl;
 pub mod payout;
 pub mod publications;
