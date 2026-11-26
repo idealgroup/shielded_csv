@@ -715,7 +715,7 @@ mod tests {
         claim::{coin::PendingCoin, sigil::Nullifier},
         ledger::StateRoot,
         resource::id::IDSeed,
-        state::account::account_state::sent_coin_opening,
+        state::account::AccountState,
         testing::{bundle, sigil},
     };
 
@@ -1075,7 +1075,10 @@ mod tests {
             prepared,
             coin: coins[index],
             index: index as u64,
-            opening: sent_coin_opening(coins, index).expect("in range"),
+            opening: AccountState::new(account.state.clone(), Vec::new(), coins.to_vec())
+                .expect("the record's coins")
+                .sent_opening(index as u64, coins.len() as u64)
+                .expect("in range"),
             receipt: signed.sig,
         }
     }

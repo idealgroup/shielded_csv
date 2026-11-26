@@ -105,10 +105,13 @@ Each wallet transition runs the spec relation that checks it
 not persist it): genesis at creation, the outgoing-coin relation on a send,
 the incoming-coin relation on a receive, update ledger state, and ratchet,
 plus the spec's PrepareSigil at `finalise`. The wallet makes its own checks,
-builds the next state with the `AccountState` method, has the prover prove
-it, and stores the returned state, proof and blind (the opening the prover
-returns, which need not be the predecessor's) only if the prover accepts.
-`Wallet::{generate_at,from_mnemonic,from_keyfile,from_backup}_with_prover`
+keeps the record it holds, makes the transition in place with the
+`AccountState` method for it (which returns the witness the relation takes),
+and has the prover prove the move from the kept record to the new one. It
+stores the returned proof and blind (the opening the prover returns, which
+need not be the predecessor's) if the prover accepts; if it refuses, the wallet
+returns the state to the kept record (`AccountState::undo`, which also takes
+back the coin the transition added), and is as it was. `Wallet::{generate_at,from_mnemonic,from_keyfile,from_backup}_with_prover`
 take a configured prover, and a keyfile or backup whose stored proofs do not
 verify under it is refused; a prover that refuses genesis is an error
 (`WalletError::Relation`) from the first two. The `Mock` constructors without the suffix load a
@@ -588,14 +591,16 @@ re-signs a state, at any rotation index.
 
 The keyfile (format-versioned; `Wallet::from_keyfile` refuses another
 version) stores the seed, the BIP39 entropy it derives from, and the account
-record: the committed `AccountState` whole, plus the wallet-only material
+record: the committed `AccountRecord` whole, plus the wallet-only material
 around it (rotation index, state blind, ID accumulator, issued-address
 counter, the pending sigil as prepared, the last finalisation ratcheted on —
 its prepared sigil, publication proof and consistency proof, from which
 `coin_proof` proves any finalised coin — the pending incoming coins, the
 account validity proof, the transfer history, the plaintext received and sent
-coins behind the state's accumulator roots, and a revision counting the
-saves). Keys, salt and address blinds re-derive from the
+coins behind the record's accumulator roots, and a revision counting the
+saves). The wallet holds the record and the coins as one `AccountState`, whose
+trees over the coins are not stored: they are built once on load, checked
+against the record's roots, and kept up to date with each transition. Keys, salt and address blinds re-derive from the
 seed, bound accumulator, and counters; pending state and coin witnesses do
 not, and must be preserved. On disk, `FileStorage` writes a temporary file,
 syncs it, and renames it over the keyfile, so a crash cannot leave a truncated
@@ -661,7 +666,7 @@ For address recovery the keyfile stores the issued counter
 (`addresses_issued`). The same seed, counter and ID accumulator restore
 every issued address. An address is `H_bid(identity, blind_i)`. The receive
 relation uses the blind as a witness and checks the commitment against
-`AccountState.identity`. The CLI command
+`AccountRecord.identity`. The CLI command
 `wallet address --new` issues an address through `Wallet::new_address`.
 
 A payee hands out an address inside a [payment request](protocol.md#payment-requests)

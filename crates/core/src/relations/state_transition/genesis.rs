@@ -1,5 +1,5 @@
 //! Genesis: check that a claimed
-//! [`AccountState`](crate::account::AccountState) is a well-formed genesis
+//! [`AccountRecord`](crate::account::AccountRecord) is a well-formed genesis
 //! account. A genesis state is never published on-chain, so there is no
 //! sub-proof to verify here — only the hashes binding its identity to the
 //! root it starts at and the key its first spend exposes.
@@ -51,7 +51,7 @@ mod tests {
     use crate::ledger::StateRoot;
     use crate::relations::{AccountProver, Mock};
     use crate::resource::id::IDSeed;
-    use crate::{account::AccountState, hash::Digest};
+    use crate::{account::AccountRecord, hash::Digest};
 
     const BLIND: u128 = 12;
     const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
@@ -59,7 +59,7 @@ mod tests {
         uniqueness_window: B,
     };
 
-    fn valid_genesis(seed: IDSeed, ledger_state: StateRoot) -> (Digest, AccountState) {
+    fn valid_genesis(seed: IDSeed, ledger_state: StateRoot) -> (Digest, AccountRecord) {
         let (_, state) = crate::testing::genesis_account_state_at(seed, ledger_state);
         (seed.salt(), state)
     }

@@ -2589,6 +2589,7 @@ where
 mod tests {
     use super::*;
     use crate::publications::{PublishedBlock, PublishedTx};
+    use glass_core::account::AccountState;
     use glass_core::claim::coin::Coin;
     use glass_core::claim::sigil::Nullifier;
     use glass_core::claim::sigil::PublisherKey;
@@ -2596,7 +2597,6 @@ mod tests {
     use glass_core::relations::{AccountProver, Mock};
     use glass_core::resource::id::IDSeed;
     use glass_core::resource::value::Value;
-    use glass_core::state::account::account_state::sent_coin_opening;
     use glass_core::testing::{
         bundle, genesis_account_at, genesis_account_state_at, range_vrpc, refresh_account_stub,
         sigil, sigil_anchored,
@@ -3110,7 +3110,10 @@ mod tests {
             prepared,
             coin: coins[index],
             index: index as u64,
-            opening: sent_coin_opening(coins, index).expect("in range"),
+            opening: AccountState::new(account.state.clone(), Vec::new(), coins.to_vec())
+                .expect("the record's coins")
+                .sent_opening(index as u64, coins.len() as u64)
+                .expect("in range"),
             receipt: publisher().receipt(&signed),
         };
         (vrpc, pending, bundle(&[signed]))
@@ -4098,7 +4101,10 @@ mod tests {
                     .unwrap(),
                 coin,
                 index: 0,
-                opening: sent_coin_opening(&[coin], 0).unwrap(),
+                opening: AccountState::new(account.state.clone(), Vec::new(), vec![coin])
+                    .expect("the record's coins")
+                    .sent_opening(0, 1)
+                    .unwrap(),
                 receipt: publisher().receipt(&signed),
             };
             claims.push(WithdrawalClaim {

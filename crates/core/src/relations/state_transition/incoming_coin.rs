@@ -10,7 +10,7 @@
 //! publication verified under ([`CoinProof::credited`]).
 //!
 //! The constraints are checked directly rather than through
-//! [`AccountState::receive`], which would fold them into one opaque
+//! [`AccountRecord::receive`], which would fold them into one opaque
 //! check-and-mutate call:
 //!
 //! - `coin_proof` recursively verifies: the stub, plus the hash-only
@@ -43,7 +43,7 @@
 //! [`AccountProver::verify_coin`]: crate::relations::AccountProver::verify_coin
 //! [`CoinProof::credited`]: crate::relations::coin::CoinProof::credited
 //! [`CoinProof::anchor_is_attested`]: crate::relations::coin::CoinProof::anchor_is_attested
-//! [`AccountState::receive`]: crate::account::AccountState::receive
+//! [`AccountRecord::receive`]: crate::account::AccountRecord::receive
 //! [`Address::open`]: crate::resource::id::Address::open
 //! [`NonInclusionAccumulator::root_after_insert`]: crate::ledger::accumulator::NonInclusionAccumulator::root_after_insert
 //! [`ReceivedCoins`]: crate::ledger::accumulator::ReceivedCoins
@@ -108,9 +108,9 @@ pub(crate) fn check_coin_anchor(
 mod tests {
     use super::*;
     use crate::claim::sigil::Nullifier;
-    use crate::ledger::accumulator::Accumulator;
+    use crate::ledger::accumulator::{NonInclusionAccumulator, ReceivedCoins};
     use crate::relations::{AccountProver, Mock, RelationError, coin::CoinProof};
-    use crate::state::account::account_state::{received_coin_absence, received_coins_smt};
+    use crate::state::account::AccountState;
     use crate::{
         claim::coin::Coin,
         relations::{coin::CoinRelationProof, state_transition::Account},
@@ -175,10 +175,11 @@ mod tests {
         proof.credited()
     }
 
-    /// The receiver's witness that it has not received the proof's coin,
-    /// from the coins it holds.
-    fn absence(received: &[Coin], proof: &CoinProof) -> CompiledNonInclusionProof {
-        received_coin_absence(received, &proof.coin.identifier).expect("not yet received")
+    /// The witness of a receiver that holds no coins that it has not
+    /// received the proof's coin.
+    fn absence(proof: &CoinProof) -> CompiledNonInclusionProof {
+        ReceivedCoins::default()
+            .get_non_inclusion_proof(&ReceivedCoins::key_of(&proof.coin.identifier))
     }
 
     /// The receiver stands exactly where the coin was finalised: the anchor
@@ -192,15 +193,13 @@ mod tests {
         let coin = coin(&proof);
 
         let mut claimed = state.state.clone();
-        claimed
-            .receive(&coin, &blind, &absence(&[], &proof))
-            .unwrap();
+        claimed.receive(&coin, &blind, &absence(&proof)).unwrap();
 
         let bare = Coin {
             anchor: StateRoot::empty(),
             ..proof.coin
         };
-        let absence = absence(&[], &proof);
+        let absence = absence(&proof);
         let mut other_window = proof.clone();
         other_window.uniqueness_window = B + 1;
         assert!(matches!(
@@ -232,10 +231,8 @@ mod tests {
         // What is credited is the finalised coin — time set — not the bare
         // code's.
         assert_eq!(coin.anchor, first);
-        assert_eq!(
-            account.state.received_root().digest(),
-            received_coins_smt(&[coin]).get_root()
-        );
+        // The received root is that of the one coin credited.
+        assert!(AccountState::new(account.state.clone(), vec![coin], Vec::new()).is_some());
         assert_ne!(coin, bare);
         assert_eq!(account.state.ledger_state, first);
         // The receiver's own anchor is untouched: only a publication of this
@@ -258,11 +255,11 @@ mod tests {
 
         let mut claimed = state.state.clone();
         claimed
-            .receive(&coin(&proof), &blind, &absence(&[], &proof))
+            .receive(&coin(&proof), &blind, &absence(&proof))
             .unwrap();
         claimed.ledger_state = second;
 
-        let absence = absence(&[], &proof);
+        let absence = absence(&proof);
         let account = MOCK
             .receive(state, claimed.clone(), proof, blind, absence, consistency)
             .unwrap();
@@ -288,10 +285,10 @@ mod tests {
 
         let mut claimed = state.state.clone();
         claimed
-            .receive(&coin(&proof), &blind, &absence(&[], &proof))
+            .receive(&coin(&proof), &blind, &absence(&proof))
             .unwrap();
 
-        let absence = absence(&[], &proof);
+        let absence = absence(&proof);
         let account = MOCK
             .receive(state, claimed.clone(), proof, blind, absence, consistency)
             .unwrap();
@@ -312,7 +309,7 @@ mod tests {
         let proof = proof(Address::open(&state.state.identity, &blind), first);
         let claimed = state.state.clone();
 
-        let absence = absence(&[], &proof);
+        let absence = absence(&proof);
         MOCK.receive(
             state,
             claimed,
@@ -339,11 +336,11 @@ mod tests {
 
         let mut claimed = state.state.clone();
         claimed
-            .receive(&coin(&proof), &blind, &absence(&[], &proof))
+            .receive(&coin(&proof), &blind, &absence(&proof))
             .unwrap();
         claimed.ledger_state = first;
 
-        let absence = absence(&[], &proof);
+        let absence = absence(&proof);
         let account = MOCK
             .receive(state, claimed.clone(), proof, blind, absence, consistency)
             .unwrap();
@@ -371,10 +368,10 @@ mod tests {
 
         let mut claimed = state.state.clone();
         claimed
-            .receive(&coin(&proof), &blind, &absence(&[], &proof))
+            .receive(&coin(&proof), &blind, &absence(&proof))
             .unwrap();
 
-        let absence = absence(&[], &proof);
+        let absence = absence(&proof);
         MOCK.receive(state, claimed, proof, blind, absence, consistency)
             .unwrap();
     }
@@ -391,11 +388,11 @@ mod tests {
 
         let mut claimed = state.state.clone();
         claimed
-            .receive(&coin(&proof), &blind, &absence(&[], &proof))
+            .receive(&coin(&proof), &blind, &absence(&proof))
             .unwrap();
         claimed.ledger_state = second;
 
-        let absence = absence(&[], &proof);
+        let absence = absence(&proof);
         MOCK.receive(
             state,
             claimed,
@@ -423,11 +420,9 @@ mod tests {
             anchor: StateRoot::empty(),
             ..proof.coin
         };
-        claimed
-            .receive(&bare, &blind, &absence(&[], &proof))
-            .unwrap();
+        claimed.receive(&bare, &blind, &absence(&proof)).unwrap();
 
-        let absence = absence(&[], &proof);
+        let absence = absence(&proof);
         MOCK.receive(
             state,
             claimed,
@@ -447,7 +442,7 @@ mod tests {
         let proof = proof(Address([0u8; 32]), first);
         let claimed = state.state.clone();
 
-        let absence = absence(&[], &proof);
+        let absence = absence(&proof);
         MOCK.receive(
             state,
             claimed,
@@ -468,13 +463,15 @@ mod tests {
         let proof = proof(Address::open(&state.state.identity, &blind), first);
         // The only absence witness there is comes from before the coin was
         // received; it does not verify under the root that now holds it.
-        let absence = absence(&[], &proof);
+        let absence = absence(&proof);
         state
             .state
             .receive(&coin(&proof), &blind, &absence)
             .unwrap();
         assert_eq!(
-            received_coin_absence(&[coin(&proof)], &proof.coin.identifier),
+            AccountState::new(state.state.clone(), vec![coin(&proof)], Vec::new())
+                .expect("the record's coins")
+                .received_absence(&proof.coin.identifier),
             None
         );
         let claimed = state.state.clone();
@@ -500,11 +497,11 @@ mod tests {
 
         let mut claimed = state.state.clone();
         claimed
-            .receive(&coin(&proof), &blind, &absence(&[], &proof))
+            .receive(&coin(&proof), &blind, &absence(&proof))
             .unwrap();
         claimed.balance = Value(999); // should be 5
 
-        let absence = absence(&[], &proof);
+        let absence = absence(&proof);
         MOCK.receive(
             state,
             claimed,

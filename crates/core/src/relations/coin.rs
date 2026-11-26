@@ -165,7 +165,7 @@ pub(crate) mod tests {
             id::{Address, IDSeed},
             value::Value,
         },
-        state::account::account_state::sent_coin_opening,
+        state::account::AccountState,
         testing::{bundle, sigil},
         vrpc::{FullVrpc, InclusionResponse},
     };
@@ -189,7 +189,8 @@ pub(crate) mod tests {
     /// publication and the chain from the exclusion root to it.
     pub(crate) struct Landed {
         pub(crate) vrpc: FullVrpc,
-        coins: Vec<Coin>,
+        /// The sender's state over the coins it sent.
+        sender: AccountState,
         pub(crate) prepared: PreparedSigil,
         pub(crate) publication: InclusionResponse,
         pub(crate) chain: HistoryExtension,
@@ -233,7 +234,8 @@ pub(crate) mod tests {
             .proof;
         Landed {
             vrpc,
-            coins: coins.to_vec(),
+            sender: AccountState::new(account.state, Vec::new(), coins.to_vec())
+                .expect("the record's coins"),
             prepared,
             publication,
             chain,
@@ -247,18 +249,25 @@ pub(crate) mod tests {
                 publication: self.publication.inclusion.clone(),
                 published_at: self.publication.root,
                 chain: self.chain.clone(),
-                coin: self.coins[index],
+                coin: self.sender.sent_coins()[index],
                 index: index as u64,
-                opening: sent_coin_opening(&self.coins, index).expect("in range"),
+                opening: self.opening(index),
             }
+        }
+
+        fn opening(&self, index: usize) -> SentOpening {
+            let count = self.sender.sent_coins().len() as u64;
+            self.sender
+                .sent_opening(index as u64, count)
+                .expect("in range")
         }
 
         pub(crate) fn pending(&self, index: usize) -> PendingCoin {
             PendingCoin {
                 prepared: self.prepared.clone(),
-                coin: self.coins[index],
+                coin: self.sender.sent_coins()[index],
                 index: index as u64,
-                opening: sent_coin_opening(&self.coins, index).expect("in range"),
+                opening: self.opening(index),
                 receipt: self.prepared.sigil.sig,
             }
         }
@@ -342,7 +351,7 @@ pub(crate) mod tests {
             .map(|i| MOCK.coin_proof(landed.witness(i)).unwrap())
             .collect();
         for (i, proof) in proofs.iter().enumerate() {
-            assert_eq!(proof.coin, landed.coins[i]);
+            assert_eq!(proof.coin, landed.sender.sent_coins()[i]);
             assert_eq!(
                 (proof.sent_root, proof.sent_count, proof.anchor),
                 (proofs[0].sent_root, proofs[0].sent_count, proofs[0].anchor)
@@ -397,11 +406,14 @@ pub(crate) mod tests {
         let landed = landed(&[coin(4), coin(5)]);
         assert!(MOCK.coin_proof(landed.witness(0)).is_ok());
         assert!(MOCK.coin_proof(landed.witness(1)).is_ok());
-        let later = [coin(4), coin(5), coin(6)];
+        let mut later = landed.sender.clone();
+        let sent = later
+            .send(Address([3u8; 32]), Value(0))
+            .expect("a zero-value send");
         let mut witness = landed.witness(1);
-        witness.coin = later[2];
+        witness.coin = sent;
         witness.index = 2;
-        witness.opening = sent_coin_opening(&later, 2).unwrap();
+        witness.opening = later.sent_opening(2, 3).unwrap();
         assert!(matches!(
             MOCK.coin_proof(witness),
             Err(RelationError::Violated(

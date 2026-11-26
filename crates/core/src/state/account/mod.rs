@@ -10,7 +10,7 @@
 //!
 //! AliceID { seed, ledger_height = h0 }
 //!
-//! `AccountState` vs `FinalisedAccountState`?
+//! `AccountRecord` vs `FinalisedAccountState`?
 //! - can keep advancing account state without finalising, i.e. when receiving payments
 //!     - don't change private key
 //! - but the moment we want to send a note we should finalise the account state
@@ -22,7 +22,7 @@
 //!
 
 pub mod account_state;
-pub use account_state::{AccountState, BalanceError};
+pub use account_state::{AccountRecord, AccountState, BalanceError};
 
 use crate::{
     claim::{coin::Coin, sigil::AccountStateCommitment},
@@ -34,8 +34,8 @@ use crate::{
 };
 
 /// A client's account: the wallet-side wrapper that owns the private key, the
-/// account ID, and the committed [`AccountState`]. The key and ID are not part
-/// of the proven state, so they live here rather than on [`AccountState`].
+/// account ID, and the [`AccountState`]. The key and ID are not part of the
+/// proven state, so they live here rather than on [`AccountState`].
 #[derive(Debug, Clone)]
 pub struct Account {
     id: ID,
@@ -47,9 +47,6 @@ pub struct Account {
     /// Blinding factor opening the account's address.
     blind: u128,
     state: AccountState,
-    /// The coins received, kept beside the state as the witness its
-    /// received root is updated from.
-    received: Vec<Coin>,
 }
 
 impl Account {
@@ -57,7 +54,7 @@ impl Account {
     /// commitment hidden by `blind`.
     pub fn new(id: ID, blind: u128, ledger_state: StateRoot) -> Self {
         let privkey = id.genesis_privkey();
-        let state = AccountState::genesis(
+        let record = AccountRecord::genesis(
             id.identity(),
             privkey.derive_pubkey(),
             id.ephemeral_privkey(1).derive_pubkey(),
@@ -67,8 +64,8 @@ impl Account {
             id,
             privkey,
             blind,
-            state,
-            received: Vec::new(),
+            state: AccountState::new(record, Vec::new(), Vec::new())
+                .expect("a genesis record holds no coins"),
         }
     }
 
@@ -87,21 +84,21 @@ impl Account {
 
     /// The account's identity digest — what its addresses open to.
     pub fn identity(&self) -> crate::hash::Digest {
-        self.state.identity
+        self.state.record().identity
     }
 
     pub fn balance(&self) -> Value {
-        self.state.balance
+        self.state.record().balance
     }
 
     /// The committed state — the part that is persisted and proven.
-    pub fn state(&self) -> &AccountState {
-        &self.state
+    pub fn state(&self) -> &AccountRecord {
+        self.state.record()
     }
 
     /// Commitment to the current account state, blinded by the account's blind.
     pub fn commit(&self) -> AccountStateCommitment {
-        self.state.commit(self.blind)
+        self.state.record().commit(self.blind)
     }
 
     /// Credit `amount` to the balance (bootstrap mint).
@@ -121,10 +118,7 @@ impl Account {
             .find(|&index| self.id.address(index) == coin.recipient)
             .ok_or(BalanceError::WrongRecipient)?;
         let blind = self.id.randomness.address_blind(index);
-        let absence = account_state::received_coin_absence(&self.received, &coin.identifier)
-            .ok_or(BalanceError::AlreadyReceived)?;
-        self.state.receive(coin, &blind, &absence)?;
-        self.received.push(*coin);
+        self.state.receive(coin, &blind)?;
         Ok(())
     }
 }
@@ -132,6 +126,7 @@ impl Account {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ledger::accumulator::{Accumulator, NonInclusionAccumulator, ReceivedCoins};
     use crate::resource::id::IDSeed;
 
     fn account(secret: u128, blind: u128) -> Account {
@@ -217,12 +212,13 @@ mod tests {
             amount: Value(1),
             anchor: StateRoot::empty(),
         };
-        let mut received = alice.state().clone();
-        received.received = crate::claim::coin::ReceivedCoinsRoot(
-            crate::ledger::accumulator::Accumulator::get_root(&account_state::received_coins_smt(
-                &[coin],
-            )),
+        let mut set = ReceivedCoins::default();
+        set.insert(
+            &ReceivedCoins::key_of(&coin.identifier),
+            &coin.received_leaf(),
         );
+        let mut received = alice.state().clone();
+        received.received = crate::claim::coin::ReceivedCoinsRoot(set.get_root());
         let mut sent = alice.state().clone();
         sent.sent = sent.sent.append(&coin.outgoing_leaf());
         assert_ne!(base, received.commit(100));

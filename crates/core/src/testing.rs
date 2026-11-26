@@ -3,7 +3,7 @@
 
 use secp256k1::SecretKey;
 
-use crate::account::AccountState;
+use crate::account::AccountRecord;
 use crate::claim::sigil::{AccountStateCommitment, PublisherKey, Sigil, encode_bundle};
 use crate::hash::ZERO_DIGEST;
 use crate::ledger::StateRoot;
@@ -68,24 +68,24 @@ pub fn sigil_anchored(i: u128, anchor: StateRoot) -> Sigil {
         .sign_account_state(&AccountStateCommitment::dummy(i), anchor.digest())
 }
 
-/// A well-formed genesis `(ID, AccountState)` pair for `seed` at
+/// A well-formed genesis `(ID, AccountRecord)` pair for `seed` at
 /// `ledger_state`, built via the wallet's own (canonical, un-inlined)
 /// derivations — the witness a real prover would present to
 /// [`crate::relations::AccountProver::genesis`].
-pub fn genesis_account_state_at(seed: IDSeed, ledger_state: StateRoot) -> (ID, AccountState) {
+pub fn genesis_account_state_at(seed: IDSeed, ledger_state: StateRoot) -> (ID, AccountRecord) {
     let id = ID {
         randomness: seed,
         ledger_accumulator: ledger_state.digest(),
     };
     let pubkey = id.genesis_privkey().derive_pubkey();
     let nullifier = id.ephemeral_privkey(1).derive_pubkey();
-    let state = AccountState::genesis(id.identity(), pubkey, nullifier, ledger_state);
+    let state = AccountRecord::genesis(id.identity(), pubkey, nullifier, ledger_state);
     (id, state)
 }
 
-/// A deterministic genesis [`AccountState`] at the genesis root, for tests
+/// A deterministic genesis [`AccountRecord`] at the genesis root, for tests
 /// that only need *some* well-formed account state to operate on.
-pub fn genesis_account_state() -> AccountState {
+pub fn genesis_account_state() -> AccountRecord {
     genesis_account_state_at(IDSeed([6u8; 32]), StateRoot::genesis()).1
 }
 
@@ -132,10 +132,10 @@ pub fn refresh_account_stub(account: &mut crate::relations::state_transition::Ac
 /// `σ.anchor = σ.ledgerState = Π_publish.ledgerState` — and every sent coin
 /// is finalised.
 pub fn advanced_account_state(
-    finalised: &AccountState,
+    finalised: &AccountRecord,
     new_nullifier: PublicKey,
     publication_root: StateRoot,
-) -> AccountState {
+) -> AccountRecord {
     let mut state = finalised.clone();
     state.ratchet(new_nullifier, publication_root);
     state
@@ -275,7 +275,7 @@ impl Shim {
 
 mod shim {
     use super::Shim;
-    use crate::account::AccountState;
+    use crate::account::AccountRecord;
     use crate::claim::{coin::Coin, sigil::Sigil};
     use crate::hash::Digest;
     use crate::ledger::{
@@ -349,7 +349,7 @@ mod shim {
         fn genesis(
             &self,
             salt: Digest,
-            state: AccountState,
+            state: AccountRecord,
             blind: u128,
         ) -> Result<Account<Self>, RelationError> {
             if self.refuses_genesis {
@@ -362,7 +362,7 @@ mod shim {
         fn update_ledger(
             &self,
             prior: Account<Self>,
-            claimed: AccountState,
+            claimed: AccountRecord,
             consistency: impl Into<MmrConsistencyProof>,
         ) -> Result<Account<Self>, RelationError> {
             let account = self
@@ -374,7 +374,7 @@ mod shim {
         fn send(
             &self,
             state: Account<Self>,
-            claimed: AccountState,
+            claimed: AccountRecord,
             coin: Coin,
         ) -> Result<Account<Self>, RelationError> {
             let account = self.mock.send(to_mock(&state), claimed, coin)?;
@@ -384,7 +384,7 @@ mod shim {
         fn receive(
             &self,
             state: Account<Self>,
-            claimed: AccountState,
+            claimed: AccountRecord,
             coin_proof: CoinProof<Self>,
             blind: Digest,
             absence: CompiledNonInclusionProof,
@@ -405,7 +405,7 @@ mod shim {
         fn ratchet(
             &self,
             finalised: Account<Self>,
-            ratcheted: AccountState,
+            ratcheted: AccountRecord,
             blind: u128,
             prepared: &PreparedSigil<Self>,
             publication: &SigilInclusion,

@@ -31,7 +31,7 @@ use std::fmt;
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
-    account::AccountState,
+    account::AccountRecord,
     claim::{coin::Coin, sigil::Sigil},
     hash::Digest,
     ledger::{
@@ -55,7 +55,7 @@ use self::{
 /// the same prover. A refused witness is the first violated constraint.
 ///
 /// A prover computes no state. The next account state is its caller's to
-/// compute (the [`AccountState`] methods) and to pass in as the claimed
+/// compute (the [`AccountRecord`] methods) and to pass in as the claimed
 /// state; a state transition returns that same state, unchanged, with the
 /// proof of it. The prover's own bounds let the generic statements and the
 /// wallet derive theirs.
@@ -71,14 +71,14 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
     fn genesis(
         &self,
         salt: Digest,
-        state: AccountState,
+        state: AccountRecord,
         blind: u128,
     ) -> Result<Account<Self>, RelationError>;
     /// Update ledgerState ([`state_transition::update_ledger_state`]).
     fn update_ledger(
         &self,
         prior: Account<Self>,
-        claimed: AccountState,
+        claimed: AccountRecord,
         consistency: impl Into<HistoryExtension>,
     ) -> Result<Account<Self>, RelationError>;
     /// Update the outgoing coin accumulator
@@ -86,7 +86,7 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
     fn send(
         &self,
         state: Account<Self>,
-        claimed: AccountState,
+        claimed: AccountRecord,
         coin: Coin,
     ) -> Result<Account<Self>, RelationError>;
     /// Update the incoming coin accumulator
@@ -95,7 +95,7 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
     fn receive(
         &self,
         state: Account<Self>,
-        claimed: AccountState,
+        claimed: AccountRecord,
         coin_proof: CoinProof<Self>,
         blind: Digest,
         absence: ReceivedAbsence,
@@ -106,7 +106,7 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
     fn ratchet(
         &self,
         finalised: Account<Self>,
-        ratcheted: AccountState,
+        ratcheted: AccountRecord,
         blind: u128,
         prepared: &PreparedSigil<Self>,
         publication: &SigilInclusion,

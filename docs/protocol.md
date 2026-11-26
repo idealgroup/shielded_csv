@@ -285,7 +285,7 @@ what a rewrite cannot survive is the pair of bindings over it. The `identifier` 
 state, whose hash binds the sender identity, balance and public key, and the
 authenticated append index.
 The account's two coin sets are **accumulators over coin leaves**,
-and `cm(σ)` binds their roots (`AccountState::{received_root, sent_root}`)
+and `cm(σ)` binds their roots (`AccountRecord::{received_root, sent_root}`)
 and the **finalised index**, so the sigil signs a state's coins' terms onto
 DA through them. A coin has two leaf forms, both protocol format: its
 **outgoing leaf** `H(0x24 ‖ identifier ‖ payee ‖ amount)` (`Coin::outgoing_leaf`),
@@ -302,17 +302,20 @@ account has ever sent, in order, and `finalised_index` is the watermark:
 coins below it are finalised, and the rest are pending outgoing coins.
 A ratchet moves the watermark to the end of the list and
 touches no leaf, so a coin's leaf is fixed when it is sent (its `anchor`
-field is the empty root in the sender's accumulator, always). The state
-holds **no coins**: `AccountState::received` is the SMT root,
-`AccountState::sent` the MMR reduced to its frontier (`SentFrontier`, its
-peaks: the root in the form that admits an append), and the plaintext lists live in the wallet
-(`Wallet::{received_coins, sent_coins}`, persisted in the keyfile) as the
-witnesses. A send appends through the frontier the state holds
-(`SentCoins::root_after_append`); a receive
+field is the empty root in the sender's accumulator, always). The committed
+record holds **no coins**: `AccountRecord::received` is the SMT root,
+`AccountRecord::sent` the MMR reduced to its frontier (`SentFrontier`, its
+peaks: the root in the form that admits an append). The coins live in the
+`AccountState` that owns the record (`AccountState::{received_coins,
+sent_coins}`, persisted in the keyfile beside the record), with the SMT and
+the MMR over them kept built: never serialised, built once when the state is
+opened (`AccountState::new`, which refuses coins that do not reproduce the
+record's roots, so `Wallet::build` refuses such a keyfile), and advanced with
+each coin sent or received. A send appends through the frontier the record
+holds (`SentCoins::root_after_append`); a receive
 takes the coin's non-inclusion proof and recomputes the SMT root with the
 leaf inserted (`ReceivedCoins::root_after_insert`), so the relation moves
-the root from the same proof that showed the coin unreceived. `Wallet::build`
-refuses a keyfile whose lists do not reproduce the state's roots.
+the root from the same proof that showed the coin unreceived.
 A coin's *time* is supplied by the coin proof, not the leaf: the root the
 finalising sigil's publication verified under, a root containing the
 finalisation of every coin below the sent count the proof states
@@ -321,7 +324,7 @@ sigil of the same account carries that later time, since sent leaves never
 change; that makes a fork rollback conservative and never unsafe. A coin is the same coin by its `identifier`:
 the incoming-coin relation takes a non-inclusion proof of
 `key_of(identifier)` under the received root
-(`received_coin_absence`), so a repeated identifier is refused
+(`AccountState::received_absence`), so a repeated identifier is refused
 whatever payee or time it is presented with. Re-deriving the identifier needs
 the sending account's state hash and the coin's index within it, which a
 receiver never has; what a receiver credits is the coin the proof carries
@@ -704,8 +707,8 @@ an invoice does not make a preconfirmation sufficient for an irreversible payout
 
   | Tag | Preimage after the tag | Function |
   |---|---|---|
-  | `0x20` | identity ‖ balance_le ‖ pubkey ‖ nullifier_pubkey ‖ ledger_state ‖ anchor ‖ received_root ‖ sent_root ‖ finalised_index_le ‖ blind_le | `AccountState::commit`, the commitment `cm(σ)` a sigil signs |
-  | `0x21` | identity ‖ balance_le ‖ pubkey | `AccountState::hash`, the base of coin identifiers |
+  | `0x20` | identity ‖ balance_le ‖ pubkey ‖ nullifier_pubkey ‖ ledger_state ‖ anchor ‖ received_root ‖ sent_root ‖ finalised_index_le ‖ blind_le | `AccountRecord::commit`, the commitment `cm(σ)` a sigil signs |
+  | `0x21` | identity ‖ balance_le ‖ pubkey | `AccountRecord::hash`, the base of coin identifiers |
   | `0x22` | account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le | `coin_identifier` |
   | `0x23` | identifier ‖ recipient ‖ amount_le ‖ anchor | `Coin::received_leaf` |
   | `0x24` | identifier ‖ recipient ‖ amount_le | `Coin::outgoing_leaf` |

@@ -303,6 +303,16 @@ impl Accumulator for SmtAccumulator {
     }
 }
 
+/// An independent copy: the same root over a copy of the store, nothing
+/// hashed.
+impl Clone for SmtAccumulator {
+    fn clone(&self) -> Self {
+        Self {
+            tree: Smt::new(*self.tree.root(), self.tree.store().clone()),
+        }
+    }
+}
+
 impl RemovableAccumulator for SmtAccumulator {
     fn remove(&mut self, key: &Digest) {
         self.tree

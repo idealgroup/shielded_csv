@@ -4,7 +4,7 @@
 //! accessors a real prover would use.
 
 use glass_core::{
-    account::AccountState,
+    account::AccountRecord,
     claim::{coin::Coin, sigil::Sigil},
     hash::Digest,
     ledger::{
@@ -83,7 +83,7 @@ impl AccountProver for Wrapped {
     fn genesis(
         &self,
         salt: Digest,
-        state: AccountState,
+        state: AccountRecord,
         blind: u128,
     ) -> Result<Account<Self>, RelationError> {
         self.0.genesis(salt, state, blind).map(from_mock)
@@ -92,7 +92,7 @@ impl AccountProver for Wrapped {
     fn update_ledger(
         &self,
         prior: Account<Self>,
-        claimed: AccountState,
+        claimed: AccountRecord,
         consistency: impl Into<MmrConsistencyProof>,
     ) -> Result<Account<Self>, RelationError> {
         self.0
@@ -103,7 +103,7 @@ impl AccountProver for Wrapped {
     fn send(
         &self,
         state: Account<Self>,
-        claimed: AccountState,
+        claimed: AccountRecord,
         coin: Coin,
     ) -> Result<Account<Self>, RelationError> {
         self.0.send(to_mock(&state), claimed, coin).map(from_mock)
@@ -112,7 +112,7 @@ impl AccountProver for Wrapped {
     fn receive(
         &self,
         state: Account<Self>,
-        claimed: AccountState,
+        claimed: AccountRecord,
         coin_proof: CoinProof<Self>,
         blind: Digest,
         absence: CompiledNonInclusionProof,
@@ -134,7 +134,7 @@ impl AccountProver for Wrapped {
     fn ratchet(
         &self,
         finalised: Account<Self>,
-        ratcheted: AccountState,
+        ratcheted: AccountRecord,
         blind: u128,
         prepared: &PreparedSigil<Self>,
         publication: &SigilInclusion,
@@ -218,7 +218,7 @@ fn a_newtype_prover_proves_and_decides_a_genesis_account() {
         randomness: seed,
         ledger_accumulator: ledger_state.digest(),
     };
-    let state = AccountState::genesis(
+    let state = AccountRecord::genesis(
         id.identity(),
         id.genesis_privkey().derive_pubkey(),
         id.ephemeral_privkey(1).derive_pubkey(),
