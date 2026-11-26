@@ -88,12 +88,19 @@ impl Default for CourierLimits {
     }
 }
 
-/// One stored body: its content hash, size and posting time.
+/// One stored body: its content hash, size and the time it is listed under.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub id: Digest,
     pub size: u64,
+    /// The time it is listed under, which orders the mailbox: when it was
+    /// posted, or one second after the entry before it in the mailbox if that
+    /// is not earlier, so that each entry is listed after those posted before
+    /// it.
     pub posted_at: u64,
+    /// When it was posted, by the courier's clock: its TTL runs from here,
+    /// whatever time it is listed under.
+    stored_at: u64,
 }
 
 /// A post's entry id, and whether the body was new to the mailbox.
@@ -144,9 +151,11 @@ struct Store {
     backup_bytes: u64,
 }
 
-/// Mailboxes on disk: `<dir>/<mailbox>/<posted_at>-<id>.proof`, and
-/// backups as `<dir>/backup/<key>`, behind the time they were stored, one
-/// lock around every operation so dedup, caps and expiry stay consistent.
+/// Mailboxes on disk: `<dir>/<mailbox>/<posted_at>-<id>.proof`, or
+/// `<posted_at>-<id>-<stored_at>.proof` for an entry listed under a later
+/// time than it was posted at ([`Entry`]), and backups as
+/// `<dir>/backup/<key>`, behind the time they were stored, one lock around
+/// every operation so dedup, caps and expiry stay consistent.
 pub struct CourierStore {
     store: Mutex<Store>,
     limits: CourierLimits,
@@ -163,12 +172,17 @@ fn entries(dir: &Path) -> io::Result<Vec<Entry>> {
         let file = file?;
         let name = file.file_name();
         let Some(name) = name.to_str() else { continue };
-        let Some((posted_at, id)) = name.strip_suffix(".proof").and_then(|s| s.split_once('-'))
+        let Some((posted_at, rest)) = name.strip_suffix(".proof").and_then(|s| s.split_once('-'))
         else {
             continue;
         };
-        let (Ok(posted_at), Some(id)) = (
+        // Posted at the time it is listed under unless it names another.
+        let (id, stored_at) = rest
+            .split_once('-')
+            .map_or((rest, None), |(id, stored_at)| (id, Some(stored_at)));
+        let (Ok(posted_at), Ok(stored_at), Some(id)) = (
             posted_at.parse(),
+            stored_at.map_or(posted_at.parse(), str::parse),
             hex::decode(id).ok().and_then(|b| b.try_into().ok()),
         ) else {
             continue;
@@ -176,6 +190,7 @@ fn entries(dir: &Path) -> io::Result<Vec<Entry>> {
         entries.push(Entry {
             id,
             posted_at,
+            stored_at,
             size: file.metadata()?.len(),
         });
     }
@@ -294,18 +309,25 @@ impl Store {
 }
 
 fn entry_path(dir: &Path, entry: &Entry) -> PathBuf {
+    let stored_at = if entry.stored_at == entry.posted_at {
+        String::new()
+    } else {
+        format!("-{:020}", entry.stored_at)
+    };
     dir.join(format!(
-        "{:020}-{}.proof",
+        "{:020}-{}{stored_at}.proof",
         entry.posted_at,
         hex::encode(entry.id)
     ))
 }
 
+/// The entries of the mailbox in `dir` posted less than `ttl` before `now`,
+/// in the order they are listed, removing the rest; and how many it removed.
 fn expire(store: &mut Store, dir: &Path, ttl: u64, now: u64) -> io::Result<(Vec<Entry>, usize)> {
     let mut kept = Vec::new();
     let mut removed = 0;
     for entry in entries(dir)? {
-        if now >= entry.posted_at.saturating_add(ttl) {
+        if now >= entry.stored_at.saturating_add(ttl) {
             fs::remove_file(entry_path(dir, &entry))?;
             store.release(charge(&entry));
             removed += 1;
@@ -372,10 +394,11 @@ impl CourierStore {
 
     /// Store `body` in the mailbox `mailbox`, durably, unless it is already there.
     ///
-    /// It is posted at `now`, or one second after the mailbox's newest entry
-    /// if `now` is not later: entries are listed by their posting time, which
-    /// is only to the second, so each is later than those before it and the
-    /// list is in the order they were posted.
+    /// It is listed under `now`, or one second after the mailbox's newest
+    /// entry if `now` is not later: entries are listed by that time, which is
+    /// only to the second, so each is later than those before it and the list
+    /// is in the order they were posted. It expires a TTL after `now`, the
+    /// time it was posted, whatever time it is listed under.
     ///
     /// The caps are checked before whether the body is held already, so a
     /// full mailbox or store refuses a copy too: the reply never tells a
@@ -397,6 +420,7 @@ impl CourierStore {
             posted_at: entries
                 .last()
                 .map_or(now, |newest| now.max(newest.posted_at.saturating_add(1))),
+            stored_at: now,
         };
         if charge(&entry) > self.limits.store_cap_bytes.saturating_sub(store.bytes) {
             return Err(PostError::StoreFull);
@@ -1137,6 +1161,51 @@ mod tests {
             listed.iter().map(|e| e.posted_at).collect::<Vec<_>>(),
             [5, 6, 7, 8, 9]
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two entries posted in one second are listed in that order, the second
+    /// under the next second, and both expire a TTL after they were posted:
+    /// the second does not outlive the first. A store opened again reads
+    /// them back as they were, beside an entry under the plain file name.
+    #[test]
+    fn simultaneous_posts_expire_a_ttl_after_they_were_posted() {
+        let dir = scratch();
+        let limits = CourierLimits {
+            mailbox_cap: 3,
+            store_cap_bytes: 3 * ENTRY_FLOOR,
+            ttl_secs: 1,
+            ..limits()
+        };
+        let store = CourierStore::open(dir.clone(), limits).unwrap();
+        let address = MailboxId([1; 32]);
+        let posted: Vec<_> = [b"a", b"b"]
+            .into_iter()
+            .map(|body| store.post(&address, body, 5).unwrap().id)
+            .collect();
+        let listed = store.list(&address, 5).unwrap();
+        assert_eq!(listed.iter().map(|e| e.id).collect::<Vec<_>>(), posted);
+        assert_eq!(
+            listed.iter().map(|e| e.posted_at).collect::<Vec<_>>(),
+            [5, 6]
+        );
+        let other = MailboxId([2; 32]);
+        let plain = store.post(&other, b"c", 5).unwrap().id;
+        drop(store);
+        let store = CourierStore::open(dir.clone(), limits).unwrap();
+        assert_eq!(store.list(&address, 5).unwrap(), listed);
+        assert_eq!(store.fetch(&address, &posted[1], 5).unwrap().unwrap(), b"b");
+        assert_eq!(store.list(&other, 5).unwrap()[0].id, plain);
+        // The store counts all three: a fourth is refused.
+        assert!(matches!(
+            store.post(&MailboxId([3; 32]), b"d", 5),
+            Err(PostError::StoreFull)
+        ));
+        // A second later, a TTL after both were posted, both are gone.
+        assert!(store.list(&address, 6).unwrap().is_empty());
+        assert_eq!(store.fetch(&address, &posted[1], 6).unwrap(), None);
+        assert_eq!(store.sweep(6).unwrap(), 1);
+        assert!(fs::read_dir(&dir).unwrap().next().is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 

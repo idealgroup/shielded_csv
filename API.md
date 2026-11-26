@@ -615,7 +615,7 @@ disagrees.
 |---|---|
 | `GET /health` | `200`, `OK` |
 | `POST /{mailbox}` | Unauthenticated; octet-stream body: the 64-byte mailbox opening, then the envelope. `201` JSON `{ id }`, the same whether or not the envelope was already held. `400` bad mailbox, an opening that does not hash to it, or an empty envelope; `413` body over `MAX_PROOF_BYTES`; `507` mailbox or store full; `500` I/O error. |
-| `GET /{mailbox}` | Signed. `200` octet-stream: an envelope sealed to the mailbox key (`Purpose::List`, the node's network prefix) holding JSON `{ entries: [{ id, size, posted_at }] }` in the order they were posted, oldest first: `posted_at` is the posting time in Unix seconds, or one second after the mailbox's newest entry if the clock is not later, so each entry's is later than those before it. An unknown mailbox is empty. `400` bad mailbox; `401`; `500` I/O error. |
+| `GET /{mailbox}` | Signed. `200` octet-stream: an envelope sealed to the mailbox key (`Purpose::List`, the node's network prefix) holding JSON `{ entries: [{ id, size, posted_at }] }` in the order they were posted, oldest first: `posted_at` is the posting time in Unix seconds, or one second after the mailbox's newest entry if the clock is not later, so each entry's is later than those before it. An entry expires a TTL after it was posted, whatever `posted_at` it is listed under. An unknown mailbox is empty. `400` bad mailbox; `401`; `500` I/O error. |
 | `GET /{mailbox}/{id}` | Signed. `200` octet-stream envelope as posted, or `404` absent/expired. `400` bad mailbox or id; `401`; `500` I/O error. |
 | `DELETE /{mailbox}/{id}` | Signed. `204`, also when the entry is already gone. `400` bad mailbox or id; `401`; `500` I/O error. |
 | `POST /list` | Body: `t`, then `Q ‖ b ‖ sig` for each of at most 256 mailboxes, each `sig` over method `POST` and target `/list`. `200` JSON `{ lists: [hex envelope] }`, one per mailbox in order, each as `GET /{mailbox}` returns for the mailbox `H_addr(Q, b)`. `401` if any entry fails (nothing is listed); `400` malformed or over 256 entries. |
@@ -637,7 +637,11 @@ network prefix of `da`: `rscsv` for `memory`, `tscsv` otherwise.
 store-wide, and a 7-day TTL, configurable through `[courier] mailbox_cap`,
 `store_cap_mb` (MiB), and `ttl_hours`; each entry counts at least 4 KiB against
 the store cap. Full mailboxes/stores refuse new entries without evicting
-existing ones. Expiry is checked on mailbox access and by an hourly sweep;
+existing ones. An entry's TTL runs from the time it was posted, not from the
+later time a post in the same second is listed under; such an entry's file name
+carries both (`<listed>-<id>-<posted>.proof`, otherwise `<posted>-<id>.proof`,
+as entries stored before were named, which read as they are). Expiry is checked
+on mailbox access and by an hourly sweep;
 `[courier] data_dir` is required.
 
 A mailbox's contents are encrypted envelopes the courier cannot read
