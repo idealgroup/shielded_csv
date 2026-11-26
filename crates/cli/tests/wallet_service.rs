@@ -527,6 +527,7 @@ fn recipient(
         destination,
         tell_sender: false,
         intent: None,
+        attach_card: None,
     }
 }
 
@@ -6570,6 +6571,51 @@ async fn sharing_a_card_follows_the_payees_contact() {
     assert_eq!(erin.wallet().addresses_issued(), issued);
     assert!(erin.contact(carols).unwrap().requests.is_empty());
     assert_eq!(courier.list(&public.mailbox(), 0).unwrap().len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A recipient's own choice decides whether its payment carries a card,
+/// whatever the wallet's setting says.
+#[tokio::test]
+async fn a_recipients_choice_overrides_the_sharing_setting() {
+    let (mut nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    alice.mint(Value(10)).await.unwrap();
+    let hrp = Chain::Local.hrp();
+
+    for (setting, attach) in [(false, true), (true, false)] {
+        alice.set_share_card(setting).await.unwrap();
+        let request = bob.new_request(Some(Value(1)), None).await.unwrap();
+        let paid = alice
+            .pay(
+                vec![Recipient {
+                    attach_card: Some(attach),
+                    ..recipient(&request, None, None)
+                }],
+                Duration::ZERO,
+                |_| async {},
+            )
+            .await
+            .unwrap();
+        let key = bob
+            .wallet()
+            .mailbox_key(bob.wallet().index_of_mailbox(request.mailbox()).unwrap());
+        let [envelope] = &envelopes(&courier, &request.mailbox())[..] else {
+            panic!("one handoff");
+        };
+        let message =
+            glass_wallet::message::open_message(hrp, &request.opening, &key, None, envelope);
+        if attach {
+            let Some(CourierMessage::CardedHandoff { card, .. }) = message else {
+                panic!("a handoff with a card");
+            };
+            assert!(alice.wallet().index_of_mailbox(card.mailbox()).is_some());
+        } else {
+            assert!(matches!(message, Some(CourierMessage::Handoff { .. })));
+        }
+        settle(&mut nodes, &mut alice, &network, paid.ids[0]).await;
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 

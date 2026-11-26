@@ -994,6 +994,7 @@ fn recipients(
                 destination,
                 tell_sender,
                 intent: None,
+                attach_card: None,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;

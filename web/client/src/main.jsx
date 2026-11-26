@@ -67,6 +67,7 @@ const PAYEES_KEPT = 200;
 // Settled requests between contacts removed from Activity (their hashes):
 // local, the wallet keeps their outcome.
 const HIDDEN_REQUESTS_KEY = "glass_hidden_requests";
+const ACCEPT_CARDS_KEY = "glass_accept_cards";
 const REMOVED_GIFTS_KEY = "glass_removed_gifts";
 // Payments to send again later: `[{ id, address, amount, created }]`.
 const QUEUED_KEY = "glass_queued";
@@ -194,6 +195,18 @@ function useHiddenRequests() {
   }, []);
   useStoredBy(HIDDEN_REQUESTS_KEY, setHidden, []);
   return [hidden, hide];
+}
+
+// Whether Activity offers the card a payer attached to a received payment
+// (`ACCEPT_CARDS_KEY`, on until turned off), and `toggle`.
+function useAcceptCards() {
+  const [on, setOn] = useState(() => readJson(ACCEPT_CARDS_KEY, true));
+  useStoredBy(ACCEPT_CARDS_KEY, setOn, true);
+  const toggle = () => {
+    setOn(!on);
+    writeJson(ACCEPT_CARDS_KEY, !on);
+  };
+  return { on, toggle };
 }
 
 // Keep state kept in `localStorage` under `key` up to date with what the
@@ -1561,8 +1574,12 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
   // Unset (null, which reads as on) until the switch is turned or a kept
   // payment restores it.
   const [tell, setTell] = useState(() => (restored ? !!restored.list[restored.at].tell : null));
-  // Whether payments to non-contacts carry this wallet's card (a wallet
-  // setting), and whether Send's settings are open in the contacts card's place.
+  // Whether this payment carries this wallet's card, for a payee that is
+  // no accepted contact; null until switched, which is the setting below.
+  const [attach, setAttach] = useState(() => restored?.list[restored.at].attach ?? null);
+  // Whether payments to non-contacts carry this wallet's card unless their
+  // switch says otherwise (a wallet setting), and whether Send's settings
+  // are open in the contacts card's place.
   const [shareCard, setShareCard] = useState(false);
   const [settings, setSettings] = useState(false);
   useEffect(() => {
@@ -1823,7 +1840,10 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
       setRecipient(request);
       // Told by default unless the switch is turned off; a payee read again
       // keeps the switch as it was set.
-      if (!preserve) setTell(null);
+      if (!preserve) {
+        setTell(null);
+        setAttach(null);
+      }
       setReading(false);
       move("pad");
       decide(normalized, request, { read, tell: true });
@@ -1986,7 +2006,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
   };
 
   // The payments with the pad's own taken in.
-  const withPad = (kept = false) => payments.map((p, i) => (i === at ? { ...p, address, amount: sats, recipient, tell: tell ?? (recipient?.attribution ? true : null), kept } : p));
+  const withPad = (kept = false) => payments.map((p, i) => (i === at ? { ...p, address, amount: sats, recipient, tell: tell ?? (recipient?.attribution ? true : null), attach, kept } : p));
 
   // What Send leaves behind for next time: the payments as they stand,
   // unless they were sent or none has a payee yet. Kept current after every
@@ -2017,6 +2037,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
     const payment = list[i];
     setAddress(payment.address);
     setTell(payment.tell ?? null);
+    setAttach(payment.attach ?? null);
     amount.set(payment.amount);
     move(payment.address ? "pad" : "to");
     setConfirmation((value) => value + 1);
@@ -2250,6 +2271,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
       setAddress(next.address);
       setRecipient(next.recipient);
       setTell(next.tell ?? null);
+      setAttach(next.attach ?? null);
       setRequested(next.recipient?.amount ? Number(next.recipient.amount) : null);
       amount.set(next.amount);
     }
@@ -2346,6 +2368,13 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
     if (ready(false)) dispatch(withdrawal());
   };
 
+  // Whether payment `p` can carry this wallet's card: an ordinary payee
+  // the wallet attributes to no contact (one it does is told instead, and
+  // the wallet attaches no card for an accepted contact whatever the switch
+  // says) and not the faucet.
+  const attachable = (p) => !!p.recipient && !p.recipient.withdraw && !p.recipient.attribution && p.address !== faucet?.request;
+  const attaches = (p) => attachable(p) && (p.attach ?? shareCard);
+
   const confirm = () => {
     if (submitting) return false;
     // Called by a control since replaced: its payee and amount are stale.
@@ -2362,7 +2391,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
         }
         return dispatch(withdrawal());
       }
-      return dispatch({ address, amount: sats, queued: payments[at].queued, intent: payments[at].intent, tell: !!recipient.attribution && (tell ?? true) });
+      return dispatch({ address, amount: sats, queued: payments[at].queued, intent: payments[at].intent, tell: !!recipient.attribution && (tell ?? true), attach: attaches({ address, recipient, attach }) });
     }
     const batch = withPad(true);
     if (batch.some((p) => !p.kept || !p.amount || !p.recipient?.address || p.recipient.withdraw)) {
@@ -2378,7 +2407,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
       shake();
       return false;
     }
-    return dispatch({ batch });
+    return dispatch({ batch: batch.map((p) => ({ ...p, attach: attaches(p) })) });
   };
 
   // A listed payment's name: the contact the wallet decides it goes to
@@ -2785,6 +2814,11 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
                       </span>
                     </Switch>
                   )}
+                  {attachable({ address, recipient }) && (
+                    <Switch fit on={attach ?? shareCard} onClick={() => setAttach(!(attach ?? shareCard))} label="Attach my contact card">
+                      <span className="truncate">Attach my contact card</span>
+                    </Switch>
+                  )}
                   {/* Cancel drops every payment kept and goes back to choosing a payee. */}
                   <div className="ml-auto shrink-0">
                     <TextAction icon={CLOSE_ICON} label="Cancel the payment" onClick={abort}>Cancel</TextAction>
@@ -3095,7 +3129,7 @@ const CONTACT_CARD = /^[tr]?scsv1[a-z0-9]{30,}$/i;
 // Share or Copy sits in the bottom one.
 const CARD_PAD = 36;
 
-export function RequestPanel({ request, shown, checked = null, book, price, header, foot, initialMode, contact = null, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, actions, onAsk, onPay, faucet, viewRef }) {
+export function RequestPanel({ request, shown, checked = null, book, price, header, foot, initialMode, contact = null, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, acceptCards, actions, onAsk, onPay, faucet, viewRef }) {
   const setShown = (entry) => onShow(entry?.request ?? null);
   const [mode, setModeState] = useState(() => initialMode ?? (readJson(REQUEST_MODE_KEY, "qr") === "contacts" ? "contacts" : "qr"));
   const page = useRef({ mode, view: contact ? "pad" : "show" });
@@ -3257,7 +3291,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
   };
 
   // The contacts card's view and the courier, shared with Activity.
-  const people = usePeople({ onCourier, onCourierChanged: () => showOnly(null) });
+  const people = usePeople({ onCourier, onCourierChanged: () => showOnly(null), acceptCards });
   // The field filters the contacts; a contact card pasted into it opens
   // Add contact with the card in place.
   const takeField = (value) => {
@@ -3510,7 +3544,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
 // courier, and which view the contacts card shows. `onCourier` names the
 // courier in the request on show; `onCourierChanged` runs once a new courier
 // is taken.
-function usePeople({ onCourier, onCourierChanged }) {
+function usePeople({ onCourier, onCourierChanged, acceptCards }) {
   const [courier, setCourierState] = useState(() => wallet.courier());
   const nameField = useRef(null);
   // What the contacts card shows (`ContactRows`); the form's name field is
@@ -3530,7 +3564,7 @@ function usePeople({ onCourier, onCourierChanged }) {
   // `setView` goes between the two.
   const settingsView = (view, setView, onBack) =>
     view === "settings" ? (
-      <SettingsList courier={courier} onCourier={() => setView("courier")} />
+      <SettingsList courier={courier} onCourier={() => setView("courier")} acceptCards={acceptCards} />
     ) : (
       <CourierList
         courier={courier}
@@ -3606,10 +3640,10 @@ function SendSettings({ shareCard, onShareCard }) {
       <CardNotice />
       <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
         <div className="flex flex-col items-start gap-1 border-b border-black pb-3 pl-2 pr-3.5 pt-1 dark:border-white">
-          <Switch on={shareCard} onClick={onShareCard} label="Share my card with payments">
-            Share my card with payments
+          <Switch on={shareCard} onClick={onShareCard} label="Attach my card by default">
+            Attach my card by default
           </Switch>
-          <p className="pl-[calc(0.5rem+1px)] text-[12px] leading-snug">A payment to someone who is not a contact carries your contact card, so they can add you. Off by default.</p>
+          <p className="pl-[calc(0.5rem+1px)] text-[12px] leading-snug">How “Attach my contact card” starts on a payment to someone who is not a contact. With your card, they can add you. Off by default.</p>
         </div>
       </div>
     </div>
@@ -3894,7 +3928,7 @@ function ContactRows({ contacts, allContacts, introductions: all = [], sent = []
 
 // Settings, a page of Request: the courier the requests name (a page
 // deeper), and Import, for the proof file a payer with no courier hands over.
-function SettingsList({ courier, onCourier }) {
+function SettingsList({ courier, onCourier, acceptCards }) {
   const box = useBox();
   return (
     <div className={`no-scrollbar min-h-0 flex-1 overflow-y-auto ${box}`}>
@@ -3915,6 +3949,12 @@ function SettingsList({ courier, onCourier }) {
       </div>
       <div className="border-b border-black dark:border-white">
         <ImportProof />
+      </div>
+      <div className="flex flex-col items-start gap-1 border-b border-black pb-3 pl-2 pr-3.5 pt-1 dark:border-white">
+        <Switch on={acceptCards.on} onClick={acceptCards.toggle} label="Accept contact cards with payments">
+          Accept contact cards with payments
+        </Switch>
+        <p className="pl-[calc(0.5rem+1px)] text-[12px] leading-snug">A received payment that carries its payer’s contact card offers Add as contact. On by default.</p>
       </div>
     </div>
   );
@@ -4774,7 +4814,7 @@ function FaucetHistoryRow({ ref, entry, context, ...row }) {
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order). A tap opens a row's actions; one row at a time.
-function History({ transfers: paying, queued, gifts, requests, contactRows, introduced = [], contacts = [], rowPayments = {}, balance = null, paidRequests, price, nameOf, labelOf, contactOf, payAgainOf, contactCards, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onPayNow, onAcceptIntroduction, onDismissIntroduction, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onCancelRequested, onHideRequested, onRetryFaucet, onUnlockWithdrawals, onName }) {
+function History({ transfers: paying, queued, gifts, requests, contactRows, introduced = [], contacts = [], rowPayments = {}, balance = null, paidRequests, price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onPayNow, onAcceptIntroduction, onDismissIntroduction, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onCancelRequested, onHideRequested, onRetryFaucet, onUnlockWithdrawals, onName }) {
   const [openId, setOpenId] = useState(null);
   const [naming, setNaming] = useState(null);
   // A name form's field, focused in the tap that opens it, keyboard and all
@@ -4916,10 +4956,11 @@ function History({ transfers: paying, queued, gifts, requests, contactRows, intr
                 // The sender's sigil: the explorer's block that carries it,
                 // and its DA transaction once a node located it (only where
                 // the block carries one publication). Who sent it stays unknown.
-                // A payer that attached a card can be added as a contact.
+                // A payer that attached a card can be added as a contact, where
+                // cards are accepted.
                 const list = [
                   tx.anchor && <BarAction key="sigil" icon={EXPLORE_ICON} label="Sigil" name="The sender's sigil in the explorer" onClick={() => location.assign(`/explorer#block=${tx.anchor}${tx.txid ? `&tx=${tx.txid}` : ""}`)} />,
-                  tx.payerCard && !contactCards.has(tx.payerCard) && <BarAction key="add" icon={PERSON_ICON} label="Add as contact" onClick={() => onAddContact(tx.payerCard)} />,
+                  acceptCards && tx.payerCard && !contactCards.has(tx.payerCard) && <BarAction key="add" icon={PERSON_ICON} label="Add as contact" onClick={() => onAddContact(tx.payerCard)} />,
                 ].filter(Boolean);
                 actions = list.length ? list : null;
               } else {
@@ -6024,8 +6065,8 @@ export function App() {
       // with its payment, so one this tab paid and could not mark done (it
       // closed first, or the queue's write failed) is not paid again.
       // Only a contact can be told who paid (the opt-in on the pad).
-      if (batch) await wallet.payMany(items.map((p) => ({ to: p.address, amount: p.amount, ...(p.queued ? { intent: p.queued } : {}), ...(p.recipient?.attribution && (p.tell ?? true) ? { tellSender: true } : {}) })), { beforePay });
-      else await wallet.pay(items[0].address, items[0].amount, { beforePay, tellSender: !!items[0].tell, ...(items[0].queued ? { intent: items[0].queued } : {}) });
+      if (batch) await wallet.payMany(items.map((p) => ({ to: p.address, amount: p.amount, ...(p.queued ? { intent: p.queued } : {}), ...(p.recipient?.attribution && (p.tell ?? true) ? { tellSender: true } : {}), attachCard: p.attach })), { beforePay });
+      else await wallet.pay(items[0].address, items[0].amount, { beforePay, tellSender: !!items[0].tell, attachCard: items[0].attach, ...(items[0].queued ? { intent: items[0].queued } : {}) });
       if (!current()) return;
       complete();
       refresh().then(() => current() && wallet.deliverPending());
@@ -6331,7 +6372,8 @@ export function App() {
     const renamed = await wallet.nameCourier(shown);
     setRequest((now) => (now === shown ? renamed : now));
   };
-  const people = usePeople({ onCourier: changeCourier, onCourierChanged: () => showRequest(null) });
+  const acceptCards = useAcceptCards();
+  const people = usePeople({ onCourier: changeCourier, onCourierChanged: () => showRequest(null), acceptCards });
   const activitySettings = activityView === "settings" || activityView === "courier";
 
   const selectTab = (next) => {
@@ -6592,6 +6634,7 @@ export function App() {
                                   contactCards={new Set(book.contacts.map((c) => c.card))}
                                   // The wallet cancels no request sent to a contact still pending.
                                   pendingContacts={new Set(book.contacts.filter((c) => c.pending).map((c) => c.id))}
+                                  acceptCards={acceptCards.on}
                                   onAddContact={(card) => {
                                     setActivityView("contacts");
                                     people.setPanel({ view: "add", card });
@@ -6649,6 +6692,7 @@ export function App() {
                     {tab === "request" && (
                       <RequestPanel
                         request={requestCheck ? request : ""}
+                        acceptCards={acceptCards}
                         checked={requestCheck}
                         shown={(requestCheck?.owner && requestCheck.owner === metadataIdentity && requests.find((entry) => entry.request === shownRequest && requestCheck.holds(entry.request))) || null}
                         book={book}

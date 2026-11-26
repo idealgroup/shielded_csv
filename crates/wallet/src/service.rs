@@ -528,6 +528,10 @@ pub struct Recipient {
     /// ([`Error::IntentPaid`]). At most
     /// [`crate::wallet::INTENT_ID_BYTES`] bytes, and named once per `pay`.
     pub intent: Option<String>,
+    /// Whether to attach a card of this wallet's for a payee that is no
+    /// accepted contact, so that they can add this wallet as a contact.
+    /// `None` is the wallet's setting ([`WalletService::share_card`]).
+    pub attach_card: Option<bool>,
 }
 
 /// What a [`WalletService::pay`] did.
@@ -2125,7 +2129,8 @@ impl<P: AccountProver> WalletService<P> {
     }
 
     /// The card to attach to the payment to `recipient` that `tell_sender`
-    /// does not already tell, if sharing is on: a fresh one, which takes
+    /// does not already tell, if `attach` says so, or sharing is on where it
+    /// says nothing: a fresh one, which takes
     /// introductions like the public card and names the courier the cards
     /// name now. None for an accepted contact, told or not as the user
     /// chose, and none where the card would name no courier. A contact
@@ -2133,8 +2138,12 @@ impl<P: AccountProver> WalletService<P> {
     /// card for it: that card goes in the contact's own introduction, and a
     /// payee that added this wallet from it would take that introduction
     /// for one from the contact it added.
-    async fn card_to_share(&mut self, recipient: &MailboxOpening) -> Result<Option<u32>, Error> {
-        if !self.share_card() {
+    async fn card_to_share(
+        &mut self,
+        recipient: &MailboxOpening,
+        attach: Option<bool>,
+    ) -> Result<Option<u32>, Error> {
+        if !attach.unwrap_or(self.share_card()) {
             return Ok(None);
         }
         if self
@@ -2476,6 +2485,7 @@ impl<P: AccountProver> WalletService<P> {
             destination: None,
             tell_sender: false,
             intent: None,
+            attach_card: None,
         };
         self.pay(vec![recipient], timeout, sleep).await
     }
@@ -2756,6 +2766,7 @@ impl<P: AccountProver> WalletService<P> {
                 destination: None,
                 tell_sender: false,
                 intent: None,
+                attach_card: None,
             };
             // A sweep is resumed from the gift account's saved state, not
             // by its payment's id: its failure is the cause itself.
@@ -3215,7 +3226,8 @@ impl<P: AccountProver> WalletService<P> {
             cards.push(if told {
                 None
             } else {
-                self.card_to_share(&recipient.to.opening).await?
+                self.card_to_share(&recipient.to.opening, recipient.attach_card)
+                    .await?
             });
         }
         let snapshot = self.wallet.clone();

@@ -214,6 +214,16 @@ test("a payment tells its payee who paid only when the payer opted in", async ()
   assert.deepEqual(seen.flat().map(({ tell_sender }) => tell_sender), [false, true, true, false]);
 });
 
+test("a payment carries the payer's choice to attach a card, and none where the wallet's setting decides", async () => {
+  const seen = [];
+  const b = sharedWallet({ pay: async (items) => { seen.push(items); return { ids: items.map((_, i) => i + 10) }; } });
+  const driver = createWalletDriver(b.options);
+  await driver.pay("alice", 3);
+  await driver.pay("alice", 3, { attachCard: true });
+  await driver.payMany([{ to: "alice", amount: 1, attachCard: false }, { to: "bob", amount: 2 }]);
+  assert.deepEqual(seen.flat().map(({ attach_card }) => attach_card), [undefined, true, false, undefined]);
+});
+
 test("the browser defers direct handoffs until sharing", async () => {
   const seen = [];
   const b = sharedWallet({ pay: async (items) => {

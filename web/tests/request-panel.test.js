@@ -94,7 +94,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
     rerender = React.useReducer(n => n + 1, 0)[1];
     return React.createElement(context.module.exports.RequestPanel, {
       request: "any-amount", shown: entry, book, price: 0,
-      header, foot, initialMode, onFoot() {}, faucet, actions: {}, onCourier() {}, onAsk: async () => {}, onPay: request => paid.push(request),
+      header, foot, initialMode, onFoot() {}, faucet, actions: {}, acceptCards: { on: true, toggle() {} }, onCourier() {}, onAsk: async () => {}, onPay: request => paid.push(request),
       onCreate: async (...args) => {
         requests.push(args);
         return create ? create(...args) : { request: `new-${requests.length}`, amount: args[0], memo: args[1] };

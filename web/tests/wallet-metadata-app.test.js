@@ -1004,7 +1004,7 @@ test("real App: returning to Send preserves the current wallet's scheduled payme
     assert.ok(app.button("Change the payment to alice…alice"));
     assert.ok(app.button("Change the payment to bob…bob"));
     await app.click("Slide to send 2 payments");
-    assert.deepEqual(paid, [[{ to: "alice", amount: 2 }, { to: "bob", amount: 3 }]]);
+    assert.deepEqual(paid, [[{ to: "alice", amount: 2, attachCard: false }, { to: "bob", amount: 3, attachCard: false }]]);
   } finally { await app.close(); }
 });
 
@@ -1024,7 +1024,7 @@ test("real App: entering a pasted list preserves review across tabs and sends on
     assert.equal(paid.length, 0);
     await app.click("3");
     await app.click("Slide to send 2 payments");
-    assert.deepEqual(paid, [[{ to: "alice", amount: 2 }, { to: "bob", amount: 3 }]]);
+    assert.deepEqual(paid, [[{ to: "alice", amount: 2, attachCard: false }, { to: "bob", amount: 3, attachCard: false }]]);
   } finally { await app.close(); }
 });
 
@@ -1834,7 +1834,7 @@ for (const selected of [null, "payee", "first", "second"]) {
           assert.equal(row.getAttribute("aria-current") === "true", payee === expected);
         }
         await app.click("Slide to send 2 payments");
-        assert.deepEqual(paid, [[{ to: "first", amount: 3 }, { to: "second", amount: 4 }]]);
+        assert.deepEqual(paid, [[{ to: "first", amount: 3, attachCard: false }, { to: "second", amount: 4, attachCard: false }]]);
       }
     } finally { await app.settle(() => finishRemoval?.()); await app.close(); }
   });
@@ -1915,7 +1915,7 @@ for (const lostReply of [false, true]) {
       await app.payTo("other-payee"); await app.click("3");
       await app.click("Activity"); await app.click("Send");
       await app.click("Slide to send 2 payments"); await app.click("Activity");
-      assert.deepEqual(paid, [[{ to: "payee", amount: 5, intent: "q-one" }, { to: "other-payee", amount: 3 }]], "the queued row is paid under its queue id");
+      assert.deepEqual(paid, [[{ to: "payee", amount: 5, intent: "q-one", attachCard: false }, { to: "other-payee", amount: 3, attachCard: false }]], "the queued row is paid under its queue id");
       assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), []);
       assert.equal(Boolean(app.button("Queued payment")), false, "a completed batch must retire the queued intent it paid");
     } finally { await app.close(); }
@@ -1981,7 +1981,7 @@ for (const selected of ["payee", "first", "second"]) {
           "the selected surviving payment remains on the pad, or the next one replaces a removed selection");
       }
       await app.click("Slide to send 2 payments");
-      assert.deepEqual(paid, [[{ to: "first", amount: 3 }, { to: "second", amount: 4 }]]);
+      assert.deepEqual(paid, [[{ to: "first", amount: 3, attachCard: false }, { to: "second", amount: 4, attachCard: false }]]);
     } finally { await app.close(); }
   });
 }
@@ -3006,6 +3006,40 @@ test("real App: a received payment that carries a card offers Add as contact, wi
     await app.fill("Name", "Payer");
     await app.click("Add");
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "add").args), '["Payer","tscsv1payer"]');
+  } finally { await app.close(); }
+});
+
+test("real App: with contact cards not accepted, a received payment that carries one offers no Add as contact", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  const payment = { id: "7", coin: "c".repeat(64), direction: "INCOMING", status: "COMPLETED", counterparty: "mine", amount: 5, created: "2026-01-03T00:00:00.000Z", payerCard: "tscsv1payer" };
+  app.wallet.getHistory = async () => ({ transfers: [payment], requested: [], contacts: app.book.contacts, introductions: [], publicationFailure: null });
+  try {
+    await app.activate("wallet-a");
+    await app.click("Request settings");
+    await app.click("Accept contact cards with payments");
+    await app.settle(() => {});
+    assert.equal(app.metadata.getItem("glass_accept_cards"), "false", "kept with this wallet's metadata");
+    await app.click("Close settings");
+    assert.match(app.host.textContent, /Received/);
+    assert.equal(app.host.querySelector("button[aria-expanded]"), null, "the card is not surfaced: the row has nothing to open");
+    assert.equal(app.button("Add as contact"), undefined);
+    await app.click("Request settings");
+    await app.click("Accept contact cards with payments");
+    await app.click("Close settings");
+    await app.expand("Received");
+    assert.ok(app.button("Add as contact"), "offered again once accepted");
+  } finally { await app.close(); }
+});
+
+test("real App: the pad's attach switch reaches the wallet's pay call", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [{ ...alice, pending: true }];
+  const paid = [];
+  app.wallet.pay = async (to, amount, options) => { paid.push({ to, amount, tell: options.tellSender, attach: options.attachCard }); };
+  try {
+    await app.activate("wallet-a"); await app.click("Send");
+    await app.click("Pay Alice"); await app.click("Attach my contact card"); await app.click("2"); await app.click("Slide to send");
+    assert.equal(JSON.stringify(paid), '[{"to":"alice-card","amount":2,"tell":false,"attach":true}]');
   } finally { await app.close(); }
 });
 

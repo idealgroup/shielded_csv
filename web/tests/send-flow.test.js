@@ -66,7 +66,7 @@ const decide = (book, requested, parse) => async text => {
 const PAYEE_ACTION = /^(?:Change|Remove) the payment to (.*)$/;
 const PAY = /^Pay (.*)$/;
 
-async function harness({ book = defaultBook, requested = [], start = {}, draft = { current: null }, isGiftSecret = () => false, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, onSend = () => ({ accepted: true }), parseRequest = async value => {
+async function harness({ book = defaultBook, requested = [], shareCard = false, faucet = null, start = {}, draft = { current: null }, isGiftSecret = () => false, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, onSend = () => ({ accepted: true }), parseRequest = async value => {
   if (value === "alice" || value === "original") return invoice(value);
   throw new Error("Not a payment request");
 }, recipient = decide(book, requested, parseRequest) } = {}) {
@@ -111,7 +111,7 @@ async function harness({ book = defaultBook, requested = [], start = {}, draft =
       if (name === "./contact-book.js") return require("../client/src/contact-book.js");
       if (name === "./given-gifts.js") return { createGivenGiftStore: () => ({ list: () => [] }) };
       if (name === "./captcha.js") return { GATED: true };
-      if (name.includes("press-depth")) return { PressDepth: ({ children, onClick, disabled, type, ...props }) => React.createElement("button", { type: type ?? "button", onClick, disabled, "aria-label": props["aria-label"], "aria-current": props["aria-current"] }, children) };
+      if (name.includes("press-depth")) return { PressDepth: ({ children, onClick, disabled, type, ...props }) => React.createElement("button", { type: type ?? "button", onClick, disabled, "aria-label": props["aria-label"], "aria-current": props["aria-current"], "aria-pressed": props["aria-pressed"] }, children) };
       if (name.includes("floating-label")) return { FloatingLabelInput: ({ label, value, onChange, inputRef }) => React.createElement("input", { "aria-label": label, value, ref: inputRef, onChange: event => onChange(event.target.value) }) };
       if (name.includes("segmented-control")) return { SegmentedControl: () => null };
       if (name.includes("slide-to-confirm")) return { SlideToConfirm: ({ onConfirm, label, confirmedLabel, disabled }) => {
@@ -137,7 +137,7 @@ async function harness({ book = defaultBook, requested = [], start = {}, draft =
   await act(async () => {
     root.render(React.createElement(context.module.exports.SendFlow, {
       start: { address: "", amount: 0, ...start }, draft, balance: 100, price: 0, header, foot, onFoot() {},
-      book, nameAtMailbox, actions: { shareCard: async () => false, setShareCard: async on => { shares.push(on); }, recipient },
+      book, nameAtMailbox, faucet, actions: { shareCard: async () => shareCard, setShareCard: async on => { shares.push(on); }, recipient },
       onSend: (payment, onRejected) => { sent.push(payment); return onSend(payment, onRejected); }, onGift: amount => { gifts.push(amount); return Promise.resolve("https://wallet.test/#gift=test"); },
       onGiftLink() {}, onDone: () => { done++; },
     }));
@@ -1294,16 +1294,16 @@ test("Send: an answer for a request replaced since names no pasted payment", asy
   } finally { await app.close(); }
 });
 
-test("Send: Settings, in the foot of the contacts, hold the share-my-card switch, a wallet setting", async () => {
+test("Send: Settings, in the foot of the contacts, hold the attach-by-default switch, a wallet setting", async () => {
   const app = await harness({ parseRequest: async value => invoice(value) });
   try {
-    assert.equal(app.button("Share my card with payments"), undefined, "the contacts card does not have it");
+    assert.equal(app.button("Attach my card by default"), undefined, "the contacts card does not have it");
     await app.click("Send settings");
     assert.ok(app.button("Close settings"));
     assert.equal(app.button("Pay Alice"), undefined, "the settings take the contacts card's place");
-    await app.click("Share my card with payments");
+    await app.click("Attach my card by default");
     assert.equal(JSON.stringify(app.shares), "[true]");
-    await app.click("Share my card with payments");
+    await app.click("Attach my card by default");
     assert.equal(JSON.stringify(app.shares), "[true,false]");
     await app.click("Close settings");
     assert.ok(app.button("Pay Alice"));
@@ -1311,8 +1311,79 @@ test("Send: Settings, in the foot of the contacts, hold the share-my-card switch
   const stranger = await harness({ parseRequest: async value => invoice(value) });
   try {
     await stranger.type("someone-else"); await stranger.click("5");
-    assert.equal(stranger.button("Share my card with payments"), undefined, "not on the pad");
+    assert.equal(stranger.button("Attach my card by default"), undefined, "not on the pad");
   } finally { await stranger.close(); }
+});
+
+test("Send: a payee that is no accepted contact gets the attach switch, starting as the setting says", async () => {
+  for (const shareCard of [false, true]) {
+    for (const flip of [false, true]) {
+      const app = await harness({ shareCard, parseRequest: async value => invoice(value) });
+      try {
+        await app.type("someone-else"); await app.click("5");
+        assert.equal(app.button("Attach my contact card").getAttribute("aria-pressed"), String(shareCard), "the setting is its default");
+        if (flip) await app.click("Attach my contact card");
+        await app.click("Slide to send");
+        assert.equal(app.sent[0].attach, shareCard !== flip);
+        assert.equal(JSON.stringify(app.shares), "[]", "the setting itself is not changed from the pad");
+      } finally { await app.close(); }
+    }
+  }
+  const pending = await harness({ book: { contacts: [{ ...alice, pending: true }], introductions: [] } });
+  try {
+    await pending.pay("Alice"); await pending.click("5");
+    assert.equal(pending.button("Tell Alice it was me"), undefined);
+    await pending.click("Attach my contact card");
+    await pending.click("Slide to send");
+    assert.equal(pending.sent[0].attach, true, "a contact that has not accepted yet is no different");
+  } finally { await pending.close(); }
+});
+
+test("Send: an accepted contact, a gift, a withdrawal and the faucet get no attach switch", async () => {
+  const contact = await harness({ shareCard: true });
+  try {
+    await contact.pay("Alice"); await contact.click("5");
+    assert.ok(contact.button("Tell Alice it was me"));
+    assert.equal(contact.button("Attach my contact card"), undefined);
+    await contact.click("Slide to send");
+    assert.equal(contact.sent[0].attach, false);
+  } finally { await contact.close(); }
+  const gift = await harness({ shareCard: true });
+  try {
+    await gift.click("Gift"); await gift.click("5");
+    assert.equal(gift.button("Attach my contact card"), undefined);
+  } finally { await gift.close(); }
+  const withdrawal = await harness({
+    shareCard: true, start: { withdraw: true, address: "lightning:LNTBS1AMOUNTLESS" },
+    withdrawals: { available: true, invoice: async value => lightningInvoice(value), status: async () => lightningBridge },
+  });
+  try {
+    assert.match(withdrawal.host.textContent, /Lightning ·/);
+    assert.equal(withdrawal.button("Attach my contact card"), undefined);
+  } finally { await withdrawal.close(); }
+  const faucet = await harness({ shareCard: true, faucet: { request: "faucet-request" }, parseRequest: async value => invoice(value) });
+  try {
+    await faucet.type("faucet-request"); await faucet.click("5");
+    assert.equal(faucet.button("Attach my contact card"), undefined);
+    await faucet.click("Slide to send");
+    assert.equal(faucet.sent[0].attach, false, "the faucet is sent no card whatever the setting");
+  } finally { await faucet.close(); }
+});
+
+test("Send: the attach switch belongs to its own payment among several", async () => {
+  const app = await harness({ parseRequest: async value => invoice(value) });
+  try {
+    await app.type("first"); await app.click("Attach my contact card"); await app.click("2");
+    await app.click("Add another payment");
+    await app.type("second"); await app.click("3");
+    assert.equal(app.button("Attach my contact card").getAttribute("aria-pressed"), "false", "the next payee starts from the setting");
+    await app.click("Add another payment");
+    await app.pay("Alice"); await app.click("1");
+    await app.click("Payment to first…first"); await app.click("Change the payment to first…first");
+    assert.equal(app.button("Attach my contact card").getAttribute("aria-pressed"), "true", "brought back as it was set");
+    await app.click("Slide to send 3 payments");
+    assert.equal(JSON.stringify(app.sent[0].batch.map(p => [p.address, p.attach])), '[["first",true],["second",false],["alice",false]]');
+  } finally { await app.close(); }
 });
 
 test("Send: + under the payees adds another, a payee's row opens Edit and Remove, and Cancel starts over", async () => {

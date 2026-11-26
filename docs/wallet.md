@@ -1386,7 +1386,10 @@ contact from the received payment. `pay` issues a fresh address as that card
 (before the payments are signed, so unmaking one does not unissue it), records its
 index with the contacts, and keeps it as the transfer's `sender_card` with
 `card_shared`. A contact that has not accepted yet gets a fresh card the same way;
-an accepted contact gets nothing (`tell_sender` decides, as before). The card for a
+an accepted contact gets nothing (`tell_sender` decides, as before).
+`Recipient::attach_card` decides it for one payee instead of the setting:
+`Some(true)` attaches as above, `Some(false)` attaches nothing, and `None`, which
+the CLI passes, is the setting. The card for a
 pending contact is not the one the wallet made for that contact: that card goes in
 the contact's own introductions, and a payee that had added the wallet from it, and
 been accepted, would take a later such introduction as a request from the contact

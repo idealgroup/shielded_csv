@@ -2039,12 +2039,14 @@ impl GlassWallet {
     }
 
     /// Pay every recipient on one sigil. `recipients` is an array of
-    /// `{ to, amount?, courier?, download?, manual?, tell_sender? }`. The signed
+    /// `{ to, amount?, courier?, download?, manual?, tell_sender?, attach_card? }`. The signed
     /// request supplies the default courier and may supply the amount.
     /// `download: true` hands back sealed bytes. `manual: true` leaves
     /// the handoff for a later share. `tell_sender: true` authenticates the
     /// handoff under this wallet's card for the payee when it is a contact
-    /// (`to` its card or the request it sent), anonymous otherwise. Asks the ledger for up to
+    /// (`to` its card or the request it sent), anonymous otherwise.
+    /// `attach_card` attaches a card of this wallet's for a payee that is no
+    /// accepted contact, or not (absent: `share_card`). Asks the ledger for up to
     /// `timeout_ms` (0: publish and return; the timer's `ratchet` and
     /// `deliver` finish the payments). A recipient's `intent` is the
     /// caller's name for it (a queued send): kept with its payment, so a
@@ -2067,6 +2069,9 @@ impl GlassWallet {
             /// The caller's name for this payment (a queued send).
             #[serde(default)]
             intent: Option<String>,
+            /// Attach a card for a payee that is no accepted contact; absent
+            /// is the wallet's setting.
+            attach_card: Option<bool>,
         }
         let inputs: Vec<RecipientInput> =
             serde_wasm_bindgen::from_value(recipients).map_err(error)?;
@@ -2087,6 +2092,7 @@ impl GlassWallet {
                     },
                     tell_sender: input.tell_sender,
                     intent: input.intent,
+                    attach_card: input.attach_card,
                 })
             })
             .collect::<Result<Vec<_>, glass_wallet::service::Error>>()
