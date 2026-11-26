@@ -2508,6 +2508,19 @@ A wallet signs one sigil at a time, so a claim arriving while the last payout
 is still landing waits for it, up to two minutes, with its token held in
 memory only: a restart during that wait does not count it.
 
+**Balance.** `/status` gives the faucet's balance without waiting for the
+wallet, from a copy the faucet keeps, which welcome admission also reserves
+against: the balance the wallet has committed to its keyfile
+(`WalletService::committed_balance`: what storage holds), never one only its
+memory holds, and the copy as it was while nothing is known committed (storage
+unreadable after a save that failed). The copy is read again after every payout
+and at the end of every background cycle, which publishes what payouts left,
+ratchets, and pulls the faucet's courier for coins sent to its own request:
+once, whatever each step returned and whether or not a ratchet is still pending.
+Each step can save: a pull can save a coin and then fail to fetch a later entry
+of the mailbox, and return that error, and a publish can save the debit of a
+payout whose own save failed while its sigil has yet to land.
+
 The wallet saves a coin before it publishes it, and the faucet can be stopped
 anywhere in between, so the token is on record before the coin is. Holding
 the wallet, a claim first writes its token out as being paid, naming the

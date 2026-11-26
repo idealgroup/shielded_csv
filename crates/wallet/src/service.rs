@@ -1184,6 +1184,8 @@ impl From<InvalidWindowBounds> for Error {
 /// has, nor one storage no longer holds.
 struct Committed {
     keyfile: Vec<u8>,
+    /// The balance it holds.
+    balance: Value,
     /// Whether a save that succeeded wrote it. A keyfile read when opening
     /// may be one a save that returned an error put there (renamed into
     /// place, its directory not synced), and so may one read back after a
@@ -1718,6 +1720,7 @@ impl<P: AccountProver> WalletService<P> {
         // first (ensure_saved).
         service.committed = Some(Committed {
             keyfile: bytes,
+            balance: service.wallet.balance(),
             durable: false,
         });
         // A failed save can leave a readable keyfile before its rename is
@@ -2418,6 +2421,19 @@ impl<P: AccountProver> WalletService<P> {
 
     pub fn balance(&self) -> Value {
         self.wallet.balance()
+    }
+
+    /// The balance the committed keyfile holds, the one storage holds: as of
+    /// the last save that succeeded, the keyfile opened, or the one read back
+    /// after a save that failed, never a change only memory has. `None` while
+    /// nothing is known committed (storage could not be read back after a
+    /// save that failed), until a save succeeds. An operation can commit a
+    /// change and still return an error (a pull that credits a coin and then
+    /// cannot fetch a later entry), or commit one while others wait (a publish
+    /// while a ratchet is pending), so a caller keeping a copy reads this
+    /// after every operation that can save, whatever it returned.
+    pub fn committed_balance(&self) -> Option<Value> {
+        self.committed.as_ref().map(|committed| committed.balance)
     }
 
     /// Whether a finalisation awaits its ratchet — every transition on the
@@ -6732,11 +6748,11 @@ impl<P: AccountProver> WalletService<P> {
         saved
     }
 
-    /// Save `snapshot`, the wallet's keyfile, and commit it once the save
-    /// succeeds. A save that fails says nothing of what storage holds (the
-    /// snapshot, the keyfile committed before, or, written by another
-    /// session, neither), so storage is read back, and what it holds is
-    /// committed, not known durable. When it cannot be read, holds no
+    /// Save `snapshot`, the wallet's keyfile as it is, and commit it once
+    /// the save succeeds. A save that fails says nothing of what storage
+    /// holds (the snapshot, the keyfile committed before, or, written by
+    /// another session, neither), so storage is read back, and what it holds
+    /// is committed, not known durable. When it cannot be read, holds no
     /// keyfile, or one that is no wallet under this service's prover (the one
     /// it opened the wallet with), nothing is known committed until a
     /// save succeeds: a backup waits, and a step that waits for a durable save
@@ -6749,21 +6765,23 @@ impl<P: AccountProver> WalletService<P> {
         self.committed = match &saved {
             Ok(()) => Some(Committed {
                 keyfile: snapshot.to_vec(),
+                balance: self.wallet.balance(),
                 durable: true,
             }),
             Err(_) => match self.storage.load().await {
-                Ok(Some(stored))
-                    if stored == snapshot
-                        || Wallet::from_keyfile_with_prover(
-                            &stored,
-                            self.wallet.prover().clone(),
-                        )
-                        .is_ok() =>
-                {
-                    Some(Committed {
-                        keyfile: stored,
-                        durable: false,
-                    })
+                Ok(Some(stored)) if stored == snapshot => Some(Committed {
+                    keyfile: stored,
+                    balance: self.wallet.balance(),
+                    durable: false,
+                }),
+                Ok(Some(stored)) => {
+                    Wallet::from_keyfile_with_prover(&stored, self.wallet.prover().clone())
+                        .ok()
+                        .map(|saved| Committed {
+                            balance: saved.balance(),
+                            keyfile: stored,
+                            durable: false,
+                        })
                 }
                 _ => None,
             },

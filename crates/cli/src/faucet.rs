@@ -606,8 +606,9 @@ fn undelivered(wallet: &WalletService) -> HashSet<MailboxDigest> {
 
 pub struct Faucet {
     wallet: Mutex<WalletService>,
-    /// The wallet's balance after its last payout, for `/status` to read
-    /// without waiting for a payout under way.
+    /// The balance the wallet has committed to its keyfile, as of its last
+    /// payout or background cycle ([`Self::note_balance`]), for `/status`
+    /// and welcome admission to read without waiting for a payout under way.
     balance: AtomicU64,
     /// The days claims are paid on, if a campaign is configured.
     campaign: Option<Campaign>,
@@ -1096,7 +1097,7 @@ impl Faucet {
         let mut welcomes = Welcomes::default();
         welcomes.record_paid(&wallet, 0);
         Ok(Self {
-            balance: AtomicU64::new(wallet.balance().0),
+            balance: AtomicU64::new(wallet.committed_balance().map_or(0, |balance| balance.0)),
             wallet: Mutex::new(wallet),
             campaign,
             live: std::sync::RwLock::new(live),
@@ -1456,7 +1457,7 @@ impl Faucet {
             let outcome = self
                 .try_claim(&mut wallet, &request, amount, nonce, kind)
                 .await;
-            self.balance.store(wallet.balance().0, Ordering::Relaxed);
+            self.note_balance(&wallet);
             match outcome {
                 Some(outcome) => return outcome,
                 None if Instant::now() >= deadline => return Redeemed::Busy,
@@ -1703,7 +1704,7 @@ impl Faucet {
                 welcomes.queued.remove(&to.mailbox().0);
             }
             welcomes.record_paid(&wallet, made);
-            self.balance.store(wallet.balance().0, Ordering::Relaxed);
+            self.note_balance(&wallet);
         }
         if wallet.history().len() == made {
             // No coin was made: give the batch back. If that cannot be
@@ -1748,14 +1749,26 @@ impl Faucet {
             eprintln!("faucet: ratcheting: {e}");
         }
         // Coins sent to the faucet's request.
-        if !wallet.ratchet_pending() {
-            match wallet.receive(Origin::Courier).await {
-                Ok(receipts) if !receipts.received.is_empty() => {
-                    self.balance.store(wallet.balance().0, Ordering::Relaxed);
-                }
-                Ok(_) => {}
-                Err(e) => eprintln!("faucet: receiving: {e}"),
-            }
+        if !wallet.ratchet_pending()
+            && let Err(e) = wallet.receive(Origin::Courier).await
+        {
+            eprintln!("faucet: receiving: {e}");
+        }
+        // Each step can save and still return an error (a pull that saves a
+        // coin and then fails on a later entry), or save while a ratchet is
+        // pending (a publish of a payout kept in memory): the balance is read
+        // back once the cycle is over, whatever each step did.
+        self.note_balance(&wallet);
+    }
+
+    /// Keep for `/status` the balance `wallet` has committed to its keyfile
+    /// ([`WalletService::committed_balance`]), not one only its memory holds,
+    /// or the copy as it was while nothing is known committed: called at the
+    /// end of every background cycle and after every payout, whatever they
+    /// returned, with the wallet held.
+    fn note_balance(&self, wallet: &WalletService) {
+        if let Some(balance) = wallet.committed_balance() {
+            self.balance.store(balance.0, Ordering::Relaxed);
         }
     }
 
