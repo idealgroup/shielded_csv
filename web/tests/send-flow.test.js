@@ -33,14 +33,15 @@ const deferred = () => {
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
 };
-const invoice = address => ({ address, courier: "https://courier.test" });
+const invoice = address => ({ address, mailbox: `mailbox-of-${address}`, courier: "https://courier.test" });
 const bridge = { owner: "wallet-a", min_value: 1, max_value: 100 };
 
 const lightningBridge = { ...bridge, lightning: { network: "signet", fees_paid_by: "bridge" } };
 const lightningInvoice = value => ({ invoice: value.toLowerCase(), expires_at: Math.floor(Date.now() / 1000) + 3_600 });
 
 const alice = { id: 1, name: "Alice", card: "alice", pending: false, courier: null, card_courier: "https://courier.test", applied_at: 0, sent_at: 0, requests: [] };
-const defaultBook = { contacts: [alice], introductions: [] };
+const defaultBook = { contacts: [alice], introductions: [], mailboxes: { "mailbox-of-alice": alice.id } };
+const nameAtMailbox = (mailbox) => defaultBook.contacts.find((c) => c.id === defaultBook.mailboxes[mailbox])?.name;
 
 async function harness({ book = defaultBook, requested = [], start = {}, draft = { current: null }, isGiftSecret = () => false, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, onSend = () => ({ accepted: true }), parseRequest = async value => {
   if (value === "alice" || value === "original") return invoice(value);
@@ -114,7 +115,7 @@ async function harness({ book = defaultBook, requested = [], start = {}, draft =
   await act(async () => {
     root.render(React.createElement(context.module.exports.SendFlow, {
       start: { address: "", amount: 0, ...start }, draft, balance: 100, price: 0, header, foot, onFoot() {},
-      book, requested, nameOf: address => (address === "alice" ? "Alice" : undefined), actions: {},
+      book, requested, nameAtMailbox, actions: {},
       onSend: (payment, onRejected) => { sent.push(payment); return onSend(payment, onRejected); }, onGift: amount => { gifts.push(amount); return Promise.resolve("https://wallet.test/#gift=test"); },
       onGiftLink() {}, onDone: () => { done++; },
     }));
@@ -175,6 +176,18 @@ test("Send: pasted ordinary requests are reviewed in order with fixed and open a
     assert.deepEqual(Array.from(app.sent[0].batch, ({ address, amount }) => [address, amount]), [
       ["alice-fixed", 7], ["bob", 2], ["cara", 3],
     ]);
+  } finally { await app.close(); }
+});
+
+test("Send: a contact's address under another mailbox is not named as the contact", async () => {
+  const app = await harness({
+    clipboard: async () => "forged\nbob",
+    parseRequest: async value => value === "forged" ? { ...invoice("alice"), mailbox: "mailbox-of-stranger" } : invoice(value),
+  });
+  try {
+    await app.pasteFromClipboard();
+    assert.equal(app.button("Change the payment to Alice"), undefined, "the forged mailbox is not Alice's");
+    assert.ok(app.button("Change the payment to alice…alice"));
   } finally { await app.close(); }
 });
 

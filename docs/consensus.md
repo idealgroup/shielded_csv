@@ -405,7 +405,7 @@ network identity also covers the consensus version, so each later version
 change gives a new genesis leaf and history. Nodes
 require sidecar format 23 and refuse incompatible data directories (exit 65),
 which are then re-synced.
-Wallets require keyfile format 33 and refuse older keyfiles without migration.
+Wallets require keyfile format 34 and refuse older keyfiles without migration.
 In both sequencing modes a wallet needs the network's `marker`, windows and
 sequencing mode, and its publisher key: under
 L1 sequencing the configured publisher key, and under validator sequencing
@@ -481,6 +481,8 @@ tag, the node merge included; it changes every hash, root and signature.
 Version 19 binds payment requests to the full deployment and requires
 recipient sealing for detached handoffs. Its genesis differs in both
 sequencing modes.
+Version 20 makes an address the account binding `H_bid(identity, blind)`
+alone: a coin pays it and the receive relation takes no key.
 Earlier-version data directories are refused (exit 65) and must be rebuilt;
 wallets and services must run matching versions. Existing MMR roots retain
 version 3's counted encoding; withdrawal hash domains are specified in
@@ -962,7 +964,7 @@ root. This allows pruned nodes to index complete L2 batches larger than
 retention, including after a crash/reopen, without retaining their sigils.
 Open requires the checkpointed prefix, refuses missing/short files, and
 truncates uncheckpointed tails. The sidecar still uses layout 23 and refuses
-checkpoints from before consensus version 19. Version 16 introduced compact BIP 458 publication bundles and
+checkpoints from before consensus version 20. Version 16 introduced compact BIP 458 publication bundles and
 anchor-and-nonce inclusion records. Version 14 changed every hash, root and signature (see
 [Consensus version](#consensus-version)) and added the network identity to
 the sidecar, which is why the sidecar format moved with it. Version 16 also carries each block in a batch as its anchor groups alone,
@@ -1009,6 +1011,8 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
+Consensus version 20 makes an address the account binding alone, and wallet
+keyfile and backup format 34 holds coins and history that pay it.
 Consensus version 19 binds signed payment requests and detached handoffs to
 the deployment. Wallet keyfile and backup format 33 holds its network and
 signed requests.
@@ -1020,9 +1024,10 @@ Consensus version 16 half-aggregates sigil signatures. Wallet keyfile and
 backup format 29 introduced its compact publication proofs. Format 30 stored
 the complete account proof statement in the wallet record under the same
 consensus version.
-Consensus version 15 commits each address to its own key,
+Consensus version 15 committed each address to its own key,
 `H_addr(Q, H_bid(identity, blind))`, with `Q` a free witness of the receive
-relation that is only hashed; wallet keyfile format 25 and later follow it.
+relation that was only hashed; version 20 drops `Q` from the address, which
+then names only the courier mailbox, and wallet keyfile format 34 follows it.
 Wallet keyfile and backup format 24 add the identity of the network the account
 was made on, under version 14's hashes. Format 23 added typed Lightning withdrawal openings and pending payout
 state; format 21 added the withdrawal token an

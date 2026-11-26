@@ -320,7 +320,7 @@ async fn l2_replacement_handoffs_complete_in_session_and_after_reopen() {
     assert_eq!(alice.history()[0].status, Status::Delivered);
     // A pull deletes what it consumes, so the entries are kept to be posted
     // again for a fresh session below.
-    let mailbox = bob.address();
+    let mailbox = bob.opening().mailbox();
     let envelopes = || -> Vec<Vec<u8>> {
         fixture
             .courier
@@ -345,7 +345,14 @@ async fn l2_replacement_handoffs_complete_in_session_and_after_reopen() {
     assert_eq!(old.nullifier(), replacement.nullifier());
     assert_ne!(old.prepared.sigil, replacement.prepared.sigil);
     alice.deliver_pending().await;
-    assert_eq!(fixture.courier.list(&bob.address(), 0).unwrap().len(), 1);
+    assert_eq!(
+        fixture
+            .courier
+            .list(&bob.opening().mailbox(), 0)
+            .unwrap()
+            .len(),
+        1
+    );
     held.extend(envelopes());
     let before_landing = bob.receive(Origin::Courier).await.unwrap();
     assert_eq!(before_landing.rejected, 1);
@@ -367,7 +374,11 @@ async fn l2_replacement_handoffs_complete_in_session_and_after_reopen() {
     for (age, envelope) in held.iter().enumerate() {
         fixture
             .courier
-            .post(&bob.address(), envelope, now - (held.len() - age) as u64)
+            .post(
+                &bob.opening().mailbox(),
+                envelope,
+                now - (held.len() - age) as u64,
+            )
             .unwrap();
     }
     let mut reopened = fixture.open(&saved, ReqwestTransport::shared()).await;
@@ -683,7 +694,7 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
     fixture
         .courier
         .post(
-            &bob.address(),
+            &bob.opening().mailbox(),
             &glass_wallet::message::seal_message(
                 "rscsv",
                 &bob.opening(),
@@ -712,7 +723,7 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
     fixture
         .courier
         .post(
-            &other.address(),
+            &other.mailbox(),
             &glass_wallet::message::seal_message(
                 "rscsv",
                 &other.opening,
@@ -778,7 +789,14 @@ async fn l2_completed_proof_follows_pending_delivery_for_an_offline_recipient() 
     assert!(alice.deliver_completed().await[0].1.is_ok());
     assert!(alice.history()[0].proof_delivered);
     assert!(alice.deliver_completed().await.is_empty());
-    assert_eq!(fixture.courier.list(&bob.address(), 0).unwrap().len(), 2);
+    assert_eq!(
+        fixture
+            .courier
+            .list(&bob.opening().mailbox(), 0)
+            .unwrap()
+            .len(),
+        2
+    );
     let receipts = bob.receive(Origin::Courier).await.unwrap();
     assert_eq!(receipts.received.len(), 1);
     assert_eq!(bob.balance(), Value(3));

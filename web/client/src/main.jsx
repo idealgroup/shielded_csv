@@ -17,7 +17,7 @@ import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useAnimate, useIsPresent, useReducedMotion } from "motion/react";
 import * as wallet from "./client-wallet.js";
-import { contactAddresses, contactOfRequest } from "./contact-book.js";
+import { contactAddresses, contactMailboxes, contactOfRequest } from "./contact-book.js";
 import { createRequestActions, createRequestHistory } from "./request-history.js";
 import { useRequestPayments } from "./use-request-payments.js";
 import { useKeypadKeyboard } from "./use-keypad-keyboard.js";
@@ -324,11 +324,12 @@ function historyDescription(tx) {
   return "";
 }
 
+// `nameOf(tx)`: the name of whom a transfer paid or came to, if known.
 function historyLabel(tx, nameOf) {
   if (tx.status === "QUEUED") return "Queued";
   if (tx.status === "GIFT") return tx.gift.status === "claimed" ? "Gift received" : tx.giftHere === false ? "Gift from before a restart" : tx.gift.status === "not_ready" ? "Gift on its way" : "Gift link";
   if (tx.withdrawal) return withdrawalLabel(tx.withdrawal);
-  const recipient = nameOf?.(tx.counterparty);
+  const recipient = nameOf?.(tx);
   if (tx.status === "PRECONFIRMED") return recipient ? `Preconfirmed from ${recipient}` : "Preconfirmed";
   if (tx.status === "PENDING") return "Pending";
   if (recipient) return tx.direction === "INCOMING" ? `Received from ${recipient}` : `Paid ${recipient}`;
@@ -1050,7 +1051,7 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
       }}
       className="flex flex-col gap-1"
     >
-      {introduction && <p className="pb-1 text-[12.5px] leading-snug">{shortAddress(introduction.address)} asked to be your contact. Name them to accept.</p>}
+      {introduction && <p className="pb-1 text-[12.5px] leading-snug">{shortAddress(introduction.mailbox)} asked to be your contact. Name them to accept.</p>}
       <FloatingLabelInput
         label="Name"
         value={name}
@@ -1284,11 +1285,11 @@ function ContactModal({ modal, book, nameField, actions, onClose }) {
           contacts={book.contacts}
           nameField={nameField}
           onAccept={async (name) => {
-            await actions.acceptIntroduction(shown.introduction.address, name);
+            await actions.acceptIntroduction(shown.introduction.mailbox, name);
             onClose();
           }}
           onDismiss={async () => {
-            await actions.dismissIntroduction(shown.introduction.address);
+            await actions.dismissIntroduction(shown.introduction.mailbox);
             onClose();
           }}
           onBack={onClose}
@@ -1347,7 +1348,7 @@ function filterSendDraft(saved, keep) {
 // actions go in the row above the tab bar (`foot`, which `onFoot` asks for).
 // The payments scheduled when Send last closed (`draft`, a ref the App
 // keeps) come back, unless Send opens with a request of its own.
-function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, requested: incoming, nameOf, actions, onSend, onGift, onGiftLink, onDone, onUnlocked }) {
+function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, requested: incoming, nameAtMailbox, actions, onSend, onGift, onGiftLink, onDone, onUnlocked }) {
   const reduced = useReducedMotion();
   const [restored] = useState(() => (!start.address && !start.withdraw && !start.unlock && draft.current) || null);
   // "to" (the first step), "pad" (the second), "scan", "gift" (the pad
@@ -2069,7 +2070,8 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, re
   const label = (p) => {
     if (p.recipient?.withdraw) return `${p.recipient.lightning ? "Lightning" : "Bitcoin"} · ${p.recipient.lightning?.address ?? shortAddress(p.recipient.withdraw)}`;
     const to = p.recipient?.address;
-    return p.recipient?.contact?.name || (to && nameOf(to)) || shortAddress(to || p.address);
+    const mailbox = p.recipient?.mailbox;
+    return p.recipient?.contact?.name || (mailbox && nameAtMailbox(mailbox)) || shortAddress(to || p.address);
   };
 
   // What its request is: the address it pays (its start and end), then the
@@ -3327,16 +3329,16 @@ function ContactRows({ contacts, introductions = [], empty, verb = "Ask", faucet
   return (
     <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">
       {introductions.map((intro) => (
-        <div key={intro.address} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
+        <div key={intro.mailbox} className="flex items-center gap-2 border-b border-black py-2 pl-3 pr-2 dark:border-white">
           <PressDepth
             depth={0}
             onClick={() => onIntroduction(intro)}
-            aria-label={`Review the introduction from ${shortAddress(intro.address)}`}
+            aria-label={`Review the introduction from ${shortAddress(intro.mailbox)}`}
             wrapperClassName="min-w-0 flex-1"
             className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
           >
             <span className="w-full truncate text-[14px] font-semibold">Wants to be your contact</span>
-            <span className="w-full truncate text-[11.5px] tabular-nums">{shortAddress(intro.address)} · {timeAgo(new Date(intro.timestamp * 1000).toISOString())}</span>
+            <span className="w-full truncate text-[11.5px] tabular-nums">{shortAddress(intro.mailbox)} · {timeAgo(new Date(intro.timestamp * 1000).toISOString())}</span>
           </PressDepth>
         </div>
       ))}
@@ -4111,7 +4113,7 @@ function History({ transfers, queued, gifts, requests, requested, price, nameOf,
                     <div className="min-w-0">
                       <div className="text-[14px] font-medium">
                         {tx.counterparty && !tx.withdrawal ? (
-                          <PayeeLabel tx={tx} nameOf={nameOf} contact={contactOf(tx.counterparty)} onPay={onPay} />
+                          <PayeeLabel tx={tx} nameOf={nameOf} contact={contactOf(tx)} onPay={onPay} />
                         ) : (
                           <Swap id={historyLabel(tx)}>{historyLabel(tx)}</Swap>
                         )}
@@ -4312,13 +4314,28 @@ export function App() {
   // The wallet's contacts and introductions, the requests contacts sent it,
   // and the addresses of its cards and requests for each contact, as the last
   // refresh read them. They are the wallet's, not this browser's.
-  const [book, setBook] = useState({ contacts: [], introductions: [], requested: [], addresses: {} });
+  const [book, setBook] = useState({ contacts: [], introductions: [], requested: [], addresses: {}, mailboxes: {} });
   const payeeOf = (address) => book.addresses[address] ?? payees[address];
-  const nameOf = (address) => {
-    const who = payeeOf(address);
+  // The contact a new request reaches, by its mailbox: one of the contact's
+  // cards or requests, or a request this browser paid them at. Never by its
+  // address alone, which anyone can pair with a mailbox of their own.
+  const nameAtMailbox = (mailbox) => {
+    const who = book.mailboxes[mailbox] ?? payees[`mailbox:${mailbox}`];
+    return book.contacts.find((c) => c.id === who)?.name;
+  };
+  // Whom a transfer paid or came to. A received coin pays one of this
+  // wallet's addresses, whose card or request says which contact it was
+  // given to. A sent payment is named by the mailbox its handoff went to,
+  // never by its address, which anyone can pair with a mailbox of their
+  // own; one made to no request names nobody.
+  const payeeOfTransfer = (tx) => tx.direction === "OUTGOING"
+    ? tx.recipientMailbox && (book.mailboxes[tx.recipientMailbox] ?? payees[`mailbox:${tx.recipientMailbox}`])
+    : payeeOf(tx.counterparty);
+  const nameOfTransfer = (tx) => {
+    const who = payeeOfTransfer(tx);
     return who === "faucet" ? "Faucet" : book.contacts.find((c) => c.id === who)?.name;
   };
-  const contactOf = (address) => book.contacts.find((c) => c.id === payeeOf(address));
+  const contactOfTransfer = (tx) => book.contacts.find((c) => c.id === payeeOfTransfer(tx));
   const shownRequested = book.requested;
   const [savedRequests, setRequests] = useState(() => readJson(REQUESTS_KEY, []));
   const requests = shownList(REQUESTS_KEY, savedRequests);
@@ -4510,11 +4527,12 @@ export function App() {
       const generation = walletGeneration.current;
       const { available } = await wallet.getBalance();
       const { transfers: history, requested: asking, contacts: listed, introductions, publicationFailure: publication } = await wallet.getHistory(20);
-      const known = await contactAddresses(listed, asking, wallet.parseRequest);
+      const known = await contactAddresses(listed, wallet.parseRequest);
+      const mailboxes = await contactMailboxes(listed, asking, wallet.parseRequest);
       if (!metadata.isCurrent(owner) || generation !== walletGeneration.current) return;
       setPublicationFailure(publication);
       // The wallet lists a contact's request once, newest last; Activity shows the newest first.
-      const next = { contacts: listed, introductions, requested: [...asking].reverse(), addresses: known };
+      const next = { contacts: listed, introductions, requested: [...asking].reverse(), addresses: known, mailboxes };
       setBook((previous) => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
       setBalance(available);
       setBalanceRead(true);
@@ -4843,12 +4861,15 @@ export function App() {
     if (missing.length) rememberPayees(Object.fromEntries(missing.map((address) => [address, "faucet"])));
   }, [screen, faucetContext, faucetContactAddress, requests, payees, rememberPayees]);
 
-  // Remembered, so the payment keeps its contact's name in Activity after the
-  // request it paid is gone.
+  // Remembered by the mailbox paid, under `mailbox:`, so the payment keeps
+  // its contact's name in Activity after the request it paid is gone, and a
+  // later request to the same mailbox keeps it in Send. Not by the address
+  // paid, which names nobody: a request can name any address, this
+  // wallet's own included.
   const remember = (payment) => {
     const contact = payment.contact ?? payment.recipient?.contact;
     if (!contact) return;
-    wallet.parseRequest(payment.address).then((parsed) => rememberPayees({ [parsed.address]: contact.id }), () => {});
+    wallet.parseRequest(payment.address).then((parsed) => parsed.mailbox && rememberPayees({ [`mailbox:${parsed.mailbox}`]: contact.id }), () => {});
   };
 
   // A synchronous acknowledgement accepts only the handoff. App owns the
@@ -5412,8 +5433,8 @@ export function App() {
                                   requests={requests}
                                   requested={shownRequested}
                                   price={price}
-                                  nameOf={nameOf}
-                                  contactOf={contactOf}
+                                  nameOf={nameOfTransfer}
+                                  contactOf={contactOfTransfer}
                                   onPay={(request) => openSend(request)}
                                   onResend={(q) => openSend(q.address, q.amount, q.id)}
                                   onRemove={(q) => removeQueued(q.id)}
@@ -5475,7 +5496,7 @@ export function App() {
                         onFoot={setSendHasFoot}
                         book={book}
                         requested={shownRequested}
-                        nameOf={nameOf}
+                        nameAtMailbox={nameAtMailbox}
                         actions={contactActions}
                         balance={balance}
                         price={price}

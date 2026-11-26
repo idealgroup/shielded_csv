@@ -6,8 +6,9 @@
 //! tscsv1…   = bech32m(hrp, tlv*)
 //! tlv       = type ‖ length ‖ value      (type, length: BigSize)
 //! 0 version   u8, required (1)
-//! 2 address   64 bytes, required: the opening Q ‖ b of the payee's address,
-//!             Q x-only; the payer pays H_addr(Q, b)
+//! 2 address   64 bytes, required: the mailbox opening Q ‖ b of the payee's
+//!             address, Q x-only; the payer pays b and posts the handoff to
+//!             the mailbox H_addr(Q, b)
 //! 3 courier   UTF-8 URL, https (http for a loopback host only), no userinfo,
 //!             query or fragment, in a courier's public-URL form (lowercase,
 //!             no default port, a plain path): where the payer delivers
@@ -50,7 +51,7 @@ use bech32::{Bech32m, Hrp};
 use glass_core::claim::sigil::Signature;
 use glass_core::courier::{PublicUrl, TAG_REQUEST, push_prefixed, sign, tagged_hash, verify};
 use glass_core::parameters::NetworkId;
-use glass_core::resource::id::{Address, AddressOpening, PrivateKey};
+use glass_core::resource::id::{MailboxId, MailboxOpening, PrivateKey};
 use glass_core::resource::value::Value;
 
 /// The chain family named by the request's human-readable part.
@@ -80,7 +81,7 @@ impl Chain {
     }
 }
 
-/// A payment request: the payee's address opening, a nonce and, once signed,
+/// A payment request: the payee's mailbox opening, a nonce and, once signed,
 /// the payee's signature over everything else. Only [`Self::encode`] and
 /// [`Self::request_hash`] need the signature to be there: a request a wallet
 /// builds is unsigned until [`Self::signed`].
@@ -88,7 +89,7 @@ impl Chain {
 pub struct PaymentRequest {
     pub chain: Chain,
     pub network: NetworkId,
-    pub opening: AddressOpening,
+    pub opening: MailboxOpening,
     /// Where the payer delivers the coin handoff; without one the payer
     /// delivers it directly.
     pub courier: Option<String>,
@@ -122,7 +123,7 @@ pub enum RequestError {
     UnknownRequiredType(u64),
     /// A malformed TLV stream or field.
     Malformed(&'static str),
-    /// The signature is not the address key's over the request.
+    /// The signature is not the mailbox key's over the request.
     BadSignature,
     /// Too long for bech32m.
     TooLong,
@@ -292,7 +293,7 @@ impl PaymentRequest {
     }
 
     /// An unsigned request for `opening` with no courier, amount or memo.
-    pub fn new(chain: Chain, network: NetworkId, opening: AddressOpening, nonce: [u8; 16]) -> Self {
+    pub fn new(chain: Chain, network: NetworkId, opening: MailboxOpening, nonce: [u8; 16]) -> Self {
         Self {
             chain,
             network,
@@ -306,9 +307,10 @@ impl PaymentRequest {
         }
     }
 
-    /// The address this request asks to be paid at.
-    pub fn address(&self) -> Address {
-        self.opening.address()
+    /// The courier mailbox of the address this request asks to be paid at
+    /// ([`MailboxOpening::mailbox`]); a coin pays `self.opening.address()`.
+    pub fn mailbox(&self) -> MailboxId {
+        self.opening.mailbox()
     }
 
     /// This request signed by `key`, which must be the key of its address.
@@ -437,7 +439,7 @@ impl PaymentRequest {
                     opening = Some(
                         <[u8; 64]>::try_from(value)
                             .ok()
-                            .and_then(|bytes| AddressOpening::from_bytes(&bytes).ok())
+                            .and_then(|bytes| MailboxOpening::from_bytes(&bytes).ok())
                             .ok_or(RequestError::Malformed("address is not an opening"))?,
                     );
                 }
@@ -554,11 +556,11 @@ mod tests {
     const DEPLOYMENT: NetworkId = NetworkId([0x45; 32]);
 
     fn key(seed: u8) -> PrivateKey {
-        IDSeed([seed; 32]).address_key(0)
+        IDSeed([seed; 32]).mailbox_key(0)
     }
 
-    fn opening(seed: u8) -> AddressOpening {
-        AddressOpening {
+    fn opening(seed: u8) -> MailboxOpening {
+        MailboxOpening {
             key: key(seed).derive_pubkey(),
             binding: [0x22; 32],
         }
@@ -783,7 +785,7 @@ mod tests {
 
     /// A request is signed by the key of its own address, over all of it.
     #[test]
-    fn only_the_address_key_signs_a_request() {
+    fn only_the_mailbox_key_signs_a_request() {
         let address = opening_bytes(7);
         let nonce = [0x33; 16];
         let ok = sealed(Chain::Test, &required(&address, &nonce), &key(7));
@@ -840,7 +842,7 @@ mod tests {
             );
         }
 
-        // A wallet signs for its own address key only, and an unsigned
+        // A wallet signs for its own mailbox key only, and an unsigned
         // request has no encoding.
         assert_eq!(
             PaymentRequest::new(Chain::Test, DEPLOYMENT, opening(7), [0; 16]).signed(&key(8)),

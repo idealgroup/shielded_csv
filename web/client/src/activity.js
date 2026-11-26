@@ -41,6 +41,9 @@ export function activityHistory({ history, receipt, incoming, requests, contacts
       status: transferProgress(t, receipt).status,
       courier: t.courier ?? null,
       counterparty: t.counterparty,
+      // For a payment made to a request, the mailbox its handoff went to,
+      // which names whom it paid: its address alone does not.
+      recipientMailbox: t.recipient_mailbox ?? null,
       // The key the sigil finalising a sent payment exposes: public, on
       // chain, and how the explorer finds this wallet's own sigils.
       nullifier: t.nullifier ?? null,

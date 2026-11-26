@@ -140,7 +140,7 @@ use glass_core::relations::state_transition::{
     incoming_coin::update_incoming_coin_accumulator,
     outgoing_coin::update_outgoing_coin_accumulator, ratchet, update_ledger_state,
 };
-use glass_core::resource::id::{Address, AddressOpening, IDSeed, PrivateKey, PublicKey};
+use glass_core::resource::id::{Address, IDSeed, MailboxId, MailboxOpening, PrivateKey, PublicKey};
 use glass_core::resource::value::Value;
 use glass_core::state::account::account_state::{
     received_coin_absence, received_coins_smt, sent_coin_opening, sent_coins_mmr,
@@ -243,6 +243,9 @@ impl std::fmt::Debug for Wallet {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+// Format 34 holds coins under consensus version 20's addresses: a coin's
+// recipient is the address binding alone, so a format 33 keyfile's coins
+// and history name addresses no relation opens.
 // Format 33 requires deployment-bound payment requests and version-19 ledger roots.
 // Format 32 holds state under consensus version 18's hashes: every
 // commitment, identifier and root a format 31 keyfile holds changed.
@@ -255,8 +258,8 @@ impl std::fmt::Debug for Wallet {
 // contact and restored lookahead courier routes.
 // Format 27 adds the contacts, the public card and the request tombstones,
 // and the card that tells a payee who paid.
-// Format 26 keeps the opening of the address each sent payment paid, which a
-// post to its courier carries. Format 25 follows the address-key preimage: old
+// Format 26 keeps the mailbox opening of the address each sent payment paid, which a
+// post to its courier carries. Format 25 follows the mailbox-key preimage: old
 // addresses no longer open.
 // Format 24 adds the identity of the network the account was made on, under
 // consensus version 14's hashes: the account commitment, coin identifiers and
@@ -270,10 +273,10 @@ impl std::fmt::Debug for Wallet {
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 33;
+const KEYFILE_FORMAT: u32 = 34;
 
 /// How many addresses beyond a backup's count a wallet restored from it
-/// collects: cards revealed after its last upload (spec: Address keys).
+/// collects: cards revealed after its last upload (spec: Mailbox keys).
 const RESTORE_LOOKAHEAD: u32 = 2;
 
 /// Retried display lookups never affect payment or proof validity.
@@ -770,7 +773,9 @@ impl Wallet {
         // Every pending incoming coin verifies and is addressed here.
         if wallet.incoming.iter().any(|incoming| {
             !incoming.pending.verify(wallet.uniqueness_window())
-                || wallet.index_of(incoming.pending.coin.recipient).is_none()
+                || wallet
+                    .index_of_address(incoming.pending.coin.recipient)
+                    .is_none()
         }) {
             return Err(WalletError::BadKeyfile);
         }
@@ -834,7 +839,7 @@ impl Wallet {
     }
 
     /// The opening of the first receiving address.
-    pub fn opening(&self) -> AddressOpening {
+    pub fn opening(&self) -> MailboxOpening {
         self.opening_at(0)
     }
 
@@ -844,24 +849,24 @@ impl Wallet {
         self.opening_at(index).address()
     }
 
-    /// The public opening `(Q, b)` of the address at `index`: what the
+    /// The mailbox opening `(Q, b)` of the address at `index`: what the
     /// wallet shares in place of the bare address.
-    pub fn opening_at(&self, index: u32) -> AddressOpening {
+    pub fn opening_at(&self, index: u32) -> MailboxOpening {
         let seed = IDSeed(self.seed);
-        AddressOpening {
-            key: seed.address_key(index).derive_pubkey(),
+        MailboxOpening {
+            key: seed.mailbox_key(index).derive_pubkey(),
             binding: Address::binding(&self.state.identity, &seed.address_blind(index)),
         }
     }
 
-    /// The secret key of the address at `index`: it signs the requests and
-    /// mailbox access of that address alone.
-    pub fn address_key(&self, index: u32) -> PrivateKey {
-        IDSeed(self.seed).address_key(index)
+    /// The secret mailbox key of the address at `index`: it signs the
+    /// requests and mailbox access of that address alone.
+    pub fn mailbox_key(&self, index: u32) -> PrivateKey {
+        IDSeed(self.seed).mailbox_key(index)
     }
 
     /// A request for the issued address at `index`, signed by that address's
-    /// key and carrying a fresh random nonce. Fails for an address this
+    /// mailbox key and carrying a fresh random nonce. Fails for an address this
     /// wallet has not issued: it signs requests for its own addresses only.
     pub fn signed_request(
         &self,
@@ -881,7 +886,7 @@ impl Wallet {
             memo,
             ..PaymentRequest::new(chain, self.network(), self.opening_at(index), nonce)
         }
-        .signed(&self.address_key(index))
+        .signed(&self.mailbox_key(index))
     }
 
     /// Issue a **fresh** diversified address, bumping the issued counter.
@@ -916,22 +921,25 @@ impl Wallet {
             .map_or(&[], |(_, couriers)| couriers.as_slice())
     }
 
-    /// The index of the issued address `address` is, if it is one of this
-    /// account's own: a scan over the issued indices (fine at demo scale; a
-    /// real wallet would index it). `None` means the address is not this
-    /// account's.
-    pub fn index_of(&self, address: Address) -> Option<u32> {
-        (0..self.addresses_issued).find(|&index| self.address_at(index) == address)
+    /// The index of the issued address whose courier mailbox is `mailbox`
+    /// ([`MailboxOpening::mailbox`]), if it is one of this account's own: a
+    /// scan over the issued indices (fine at demo scale; a real wallet would
+    /// index it). `None` means the mailbox is not this account's.
+    pub fn index_of_mailbox(&self, mailbox: MailboxId) -> Option<u32> {
+        (0..self.addresses_issued).find(|&index| self.opening_at(index).mailbox() == mailbox)
     }
 
-    /// The key and blind opening `address` as one of this account's own, the
-    /// witnesses [`AccountState::receive`] takes.
-    fn witness_for(&self, address: Address) -> Option<(PublicKey, Digest)> {
-        let index = self.index_of(address)?;
-        Some((
-            self.opening_at(index).key,
-            IDSeed(self.seed).address_blind(index),
-        ))
+    /// The index of the issued address a coin to `paid` pays, if it is one
+    /// of this account's own: as [`Self::index_of_mailbox`], by the address
+    /// itself.
+    pub fn index_of_address(&self, paid: Address) -> Option<u32> {
+        (0..self.addresses_issued).find(|&index| self.address_at(index) == paid)
+    }
+
+    /// The blind opening `paid` as one of this account's own addresses, the
+    /// witness [`AccountState::receive`] takes.
+    fn witness_for(&self, paid: Address) -> Option<Digest> {
+        Some(IDSeed(self.seed).address_blind(self.index_of_address(paid)?))
     }
 
     /// The current balance.
@@ -1098,13 +1106,13 @@ impl Wallet {
         if !coin.is_finalised() {
             return Err(WalletError::Unfinalised);
         }
-        let (key, blind) = self
+        let blind = self
             .witness_for(coin.recipient)
             .ok_or(WalletError::Balance(BalanceError::WrongRecipient))?;
         let absence = received_coin_absence(&self.received_coins, &coin.identifier)
             .ok_or(WalletError::Balance(BalanceError::AlreadyReceived))?;
         self.state
-            .receive(coin, &key, &blind, &absence)
+            .receive(coin, &blind, &absence)
             .map_err(WalletError::Balance)?;
         self.received_coins.push(*coin);
         self.record(Transfer {
@@ -1239,12 +1247,12 @@ impl Wallet {
 
     /// Name the courier the most recent transfer's coin proof is delivered
     /// to, and the one its payment request named (the same unless the payer
-    /// chose another destination), and the opening of the address it pays.
+    /// chose another destination), and the mailbox opening of the address it pays.
     pub fn route_last_transfer(
         &mut self,
         courier: Option<String>,
         requested: Option<String>,
-        recipient: AddressOpening,
+        recipient: MailboxOpening,
         sender_card: Option<u32>,
     ) {
         if let Some(last) = self.history.last_mut() {
@@ -1406,7 +1414,7 @@ impl Wallet {
             .placed_ledger_state(proof.time(), consistency)
             .ok_or(WalletError::UnchainableRoot)?;
         let coin = proof.credited();
-        let (key, blind) = self
+        let blind = self
             .witness_for(coin.recipient)
             .ok_or(WalletError::Balance(BalanceError::WrongRecipient))?;
         let absence = received_coin_absence(&self.received_coins, &coin.identifier)
@@ -1424,7 +1432,6 @@ impl Wallet {
                 account,
                 claimed,
                 proof.clone(),
-                key,
                 blind,
                 absence,
                 consistency.clone(),
@@ -1462,7 +1469,7 @@ impl Wallet {
         {
             return Err(WalletError::CoinProofRejected);
         }
-        if self.index_of(pending.coin.recipient).is_none() {
+        if self.index_of_address(pending.coin.recipient).is_none() {
             return Err(WalletError::Balance(BalanceError::WrongRecipient));
         }
         if self.has_received(&pending.coin.identifier) {
@@ -3449,7 +3456,6 @@ mod tests {
         let genesis_state = w.state.clone();
 
         // --- an incoming coin ------------------------------------------
-        let address_key = IDSeed(w.seed).address_key(0).derive_pubkey();
         let address_blind = IDSeed(w.seed).address_blind(0);
         // The sender's only sent coin, finalised; its validity proof is
         // anchored at root 1, the root the wallet will adopt as the coin's
@@ -3548,7 +3554,6 @@ mod tests {
             account,
             received_state,
             coin_proof,
-            address_key,
             address_blind,
             absence,
             genesis_to_root1,
@@ -3909,11 +3914,7 @@ mod tests {
         assert_eq!(a.state.identity, a.identity());
         assert_eq!(
             a.address(),
-            Address::open(
-                &IDSeed(seed).address_key(0).derive_pubkey(),
-                &a.identity(),
-                &IDSeed(seed).address_blind(0)
-            )
+            Address::open(&a.identity(), &IDSeed(seed).address_blind(0))
         );
 
         // Genesis-key stability: the accumulator is fixed at generate, so later
@@ -3969,7 +3970,6 @@ mod tests {
         assert_eq!(
             mallory.state.receive(
                 &coin,
-                &IDSeed(bob.seed).address_key(1).derive_pubkey(),
                 &IDSeed(bob.seed).address_blind(1),
                 &received_coin_absence(&[], &coin.identifier).unwrap()
             ),

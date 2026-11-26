@@ -452,7 +452,7 @@ async fn request(wallet: &mut WalletService) -> String {
         .get_or_init(Default::default)
         .lock()
         .unwrap()
-        .insert(account.address_at(index).0, account.address_key(index));
+        .insert(account.address_at(index).0, account.mailbox_key(index));
     request.encode().unwrap()
 }
 
@@ -462,7 +462,7 @@ fn posted_proof(body: &[u8]) -> Option<Box<glass_core::relations::coin::CoinProo
     use glass_core::relations::coin::CoinHandoff;
     use glass_wallet::message::{CourierMessage, open_message};
     let (opening, envelope) = body.split_first_chunk::<64>()?;
-    let opening = glass_core::resource::id::AddressOpening::from_bytes(opening).ok()?;
+    let opening = glass_core::resource::id::MailboxOpening::from_bytes(opening).ok()?;
     let key = *MAILBOX_KEYS
         .get()?
         .lock()
@@ -1106,7 +1106,7 @@ async fn welcome_status_reads_targets_without_admission_or_proof_redelivery() {
     );
     // The recipient's pull deleted what it credited; expire whatever else.
     nodes.courier.sweep(u64::MAX).unwrap();
-    assert!(nodes.courier.list(&parsed.address(), 0).unwrap().is_empty());
+    assert!(nodes.courier.list(&parsed.mailbox(), 0).unwrap().is_empty());
     for _ in 0..2 {
         assert_eq!(
             welcome_status(&listener, &to).await,
@@ -1116,7 +1116,7 @@ async fn welcome_status_reads_targets_without_admission_or_proof_redelivery() {
     // A paid address remains inspectable with no balance left, but reading it
     // must not restart delivery after the courier's stored proof has expired.
     faucet.settle().await;
-    assert!(nodes.courier.list(&parsed.address(), 0).unwrap().is_empty());
+    assert!(nodes.courier.list(&parsed.mailbox(), 0).unwrap().is_empty());
     let mut other = wallet(&nodes.network).await;
     assert_eq!(
         welcome_status(&listener, &request(&mut other).await).await,
@@ -1614,7 +1614,7 @@ async fn welcome_recovery_redelivers_expired_proof_without_another_payment() {
         glass_wallet::request::PaymentRequest::parse(&to, nodes.network.chain, nodes.network.id())
             .unwrap()
             .opening;
-    let address = opening.address();
+    let address = opening.mailbox();
     // The coin proof a stored envelope holds for the recipient.
     let proof_in =
         |envelope: &[u8]| posted_proof(&[&opening.to_bytes()[..], envelope].concat()).unwrap();

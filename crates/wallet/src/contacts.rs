@@ -6,7 +6,7 @@
 //! backup.
 
 use glass_core::hash::Digest;
-use glass_core::resource::id::{Address, AddressOpening, PublicKey};
+use glass_core::resource::id::{MailboxId, MailboxOpening, PublicKey};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 
 use crate::request::PaymentRequest;
@@ -58,7 +58,7 @@ pub struct SentRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PendingRotation {
     pub previous: u32,
-    pub recipient: AddressOpening,
+    pub recipient: MailboxOpening,
     pub time: u64,
     pub envelope: Vec<u8>,
     /// Return routes a peer might use until this rotation is acknowledged.
@@ -123,10 +123,10 @@ pub struct Contact {
     cancelled: Vec<Digest>,
     pub(crate) pending_rotation: Option<PendingRotation>,
     pub(crate) applied_rotation: Option<AppliedRotation>,
-    /// The address of the first card this wallet held for the contact. It
+    /// The mailbox of the first card this wallet held for the contact. It
     /// never changes, so it tells this peer from another that a diverged
     /// copy of the wallet gave the same id and card index.
-    pub(crate) origin: Address,
+    pub(crate) origin: MailboxId,
 }
 
 impl Contact {
@@ -147,8 +147,8 @@ impl Contact {
         std::iter::once(&self.card.0).chain(self.earlier.iter().map(|card| &card.0))
     }
 
-    fn holds(&self, address: Address) -> bool {
-        self.cards().any(|card| card.address() == address)
+    fn holds(&self, mailbox: MailboxId) -> bool {
+        self.cards().any(|card| card.mailbox() == mailbox)
     }
 
     fn keeps_mailbox(&self, index: u32) -> bool {
@@ -259,9 +259,10 @@ impl Contacts {
         self.contacts.iter_mut().find(|c| c.id == id)
     }
 
-    /// The contact one of whose cards, current or earlier, is at `address`.
-    pub fn holding(&self, address: Address) -> Option<&Contact> {
-        self.contacts.iter().find(|c| c.holds(address))
+    /// The contact one of whose cards, current or earlier, has the mailbox
+    /// `mailbox`.
+    pub fn holding(&self, mailbox: MailboxId) -> Option<&Contact> {
+        self.contacts.iter().find(|c| c.holds(mailbox))
     }
 
     /// What the mailbox of the address at blind index `index` is kept for.
@@ -297,7 +298,7 @@ impl Contacts {
         self.contacts.push(Contact {
             id,
             name,
-            origin: card.address(),
+            origin: card.mailbox(),
             card: Card(card),
             earlier: Vec::new(),
             pending,
@@ -332,12 +333,12 @@ impl Contacts {
         // which may have changed while it was pending.
         contact.due |= contact.pending;
         contact.pending = false;
-        if card.address() != contact.card.0.address() {
+        if card.mailbox() != contact.card.0.mailbox() {
             let old = std::mem::replace(&mut contact.card, Card(card));
-            let (new, old_address) = (contact.card.0.address(), old.0.address());
+            let (new, old_mailbox) = (contact.card.0.mailbox(), old.0.mailbox());
             contact
                 .earlier
-                .retain(|c| c.0.address() != new && c.0.address() != old_address);
+                .retain(|c| c.0.mailbox() != new && c.0.mailbox() != old_mailbox);
             contact.earlier.insert(0, old);
             contact.earlier.truncate(EARLIER_CARDS_KEPT);
         } else {
@@ -419,11 +420,11 @@ mod tests {
     use super::*;
     use crate::request::Chain;
     use glass_core::parameters::NetworkId;
-    use glass_core::resource::id::{AddressOpening, IDSeed};
+    use glass_core::resource::id::{IDSeed, MailboxOpening};
 
     fn card(n: u8) -> PaymentRequest {
-        let key = IDSeed([n; 32]).address_key(0);
-        let opening = AddressOpening {
+        let key = IDSeed([n; 32]).mailbox_key(0);
+        let opening = MailboxOpening {
             key: key.derive_pubkey(),
             binding: [n; 32],
         };

@@ -54,7 +54,7 @@ use secp256k1::XOnlyPublicKey;
 
 use glass_core::claim::withdrawal::{L1Network, script_of_address};
 use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE, UNIQUENESS_WINDOW};
-use glass_core::resource::id::Address;
+use glass_core::resource::id::MailboxId;
 use glass_core::resource::value::Value;
 use glass_node::config::Config;
 use glass_wallet::WithdrawalOutcome;
@@ -396,11 +396,11 @@ enum ContactCommand {
     List,
     /// Pull the courier and list the introductions waiting for a decision.
     Introductions,
-    /// Accept the introduction from a card's address (hex, from
+    /// Accept the introduction from a card's mailbox (hex, from
     /// `introductions`) as a contact.
-    Accept { address: String, name: String },
-    /// Dismiss the introduction from a card's address.
-    Dismiss { address: String },
+    Accept { mailbox: String, name: String },
+    /// Dismiss the introduction from a card's mailbox.
+    Dismiss { mailbox: String },
     /// Tell a contact, or every contact, which courier this wallet's cards
     /// for them name: `--courier`, none with `--no-courier`, else the
     /// wallet's configured courier. The card is kept, unless `--new-card`
@@ -683,8 +683,8 @@ fn parse_hash(hash: &str) -> anyhow::Result<[u8; 32]> {
         .context("a hash is 64 hex digits")
 }
 
-fn parse_address(address: &str) -> anyhow::Result<Address> {
-    Ok(Address(parse_hash(address)?))
+fn parse_mailbox(mailbox: &str) -> anyhow::Result<MailboxId> {
+    Ok(MailboxId(parse_hash(mailbox)?))
 }
 
 async fn contact(wallet: &mut WalletService, command: ContactCommand) -> anyhow::Result<()> {
@@ -723,23 +723,19 @@ async fn contact(wallet: &mut WalletService, command: ContactCommand) -> anyhow:
                 println!("no introductions waiting");
             }
             for i in wallet.introductions() {
-                println!(
-                    "{}  {}",
-                    hex::encode(i.card.address().to_bytes()),
-                    i.posted_at
-                );
+                println!("{}  {}", hex::encode(i.card.mailbox().0), i.posted_at);
             }
         }
-        ContactCommand::Accept { address, name } => {
-            let address = parse_address(&address)?;
+        ContactCommand::Accept { mailbox, name } => {
+            let mailbox = parse_mailbox(&mailbox)?;
             wallet.receive(Origin::Courier).await?;
-            let id = wallet.accept_introduction(address, name).await?;
+            let id = wallet.accept_introduction(mailbox, name).await?;
             println!("contact {id} added");
         }
-        ContactCommand::Dismiss { address } => {
-            let address = parse_address(&address)?;
+        ContactCommand::Dismiss { mailbox } => {
+            let mailbox = parse_mailbox(&mailbox)?;
             wallet.receive(Origin::Courier).await?;
-            wallet.dismiss_introduction(address).await?;
+            wallet.dismiss_introduction(mailbox).await?;
         }
         ContactCommand::Update {
             contact,
@@ -973,7 +969,10 @@ async fn create_coin(
     let amount = request.amount_to_pay(amount.map(Value))?;
     let sent = wallet.create_outgoing_coin(&request, amount).await?;
     println!("coin created");
-    println!("  to:        {}", hex::encode(request.address().to_bytes()));
+    println!(
+        "  to:        {}",
+        hex::encode(request.opening.address().to_bytes())
+    );
     println!("  amount:    {}", amount.0);
     match &request.courier {
         Some(courier) => println!("  courier:   {courier} (`deliver` sends the proof there)"),
@@ -1474,13 +1473,13 @@ mod tests {
         let network = args.network.network(&file).unwrap();
         assert_eq!(network.chain, Chain::Test);
         let seed = glass_core::resource::id::IDSeed([0x11; 32]);
-        let opening = glass_core::resource::id::AddressOpening {
-            key: seed.address_key(0).derive_pubkey(),
+        let opening = glass_core::resource::id::MailboxOpening {
+            key: seed.mailbox_key(0).derive_pubkey(),
             binding: [0x22; 32],
         };
         assert!(
             PaymentRequest::new(network.chain, network.id(), opening, [0; 16])
-                .signed(&seed.address_key(0))
+                .signed(&seed.mailbox_key(0))
                 .unwrap()
                 .encode()
                 .unwrap()

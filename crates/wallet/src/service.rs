@@ -75,7 +75,7 @@ use glass_core::parameters::{
 use glass_core::relations::coin::{CoinHandoff, PendingCoin};
 use glass_core::relations::prepare_sigil::PreparedSigil;
 use glass_core::resource::{
-    id::{Address, AddressOpening, PrivateKey, PublicKey},
+    id::{Address, MailboxId, MailboxOpening, PrivateKey, PublicKey},
     value::Value,
 };
 use glass_core::validator::AttestedRoot;
@@ -108,7 +108,7 @@ pub struct DeliveryBatch {
 struct PreparedDelivery {
     proof: CoinProof,
     client: CourierClient,
-    opening: AddressOpening,
+    opening: MailboxOpening,
     sender: Option<PrivateKey>,
 }
 
@@ -810,7 +810,7 @@ pub enum Error {
     NoSuchRequest,
     /// The card is for another network.
     WrongNetwork,
-    /// The payment made no request, so the opening of the address it paid,
+    /// The payment made no request, so the mailbox opening of the address it paid,
     /// which a post to a courier carries, is not known.
     NoOpening(u64),
     /// A courier other than the one the payee's request names.
@@ -1161,7 +1161,7 @@ pub struct Incoming {
 /// A payment request someone posted to one of this wallet's courier
 /// mailboxes, asking it to pay: a request for this wallet's network, found
 /// by a courier pull and kept for the session, listed once however often it
-/// was posted. Posting to a mailbox needs the opening of its address, and a
+/// was posted. Posting to a mailbox needs the mailbox opening of its address, and a
 /// request is sealed and authenticated under a card key of the contact that
 /// sent it, so it is named by that sender ([`Self::from`]); the courier
 /// cannot read it.
@@ -1173,7 +1173,7 @@ pub struct Requested {
     /// The contact whose card key authenticated it.
     pub from: ContactId,
     /// The mailbox it was posted to, at `courier`, as entry `entry`.
-    mailbox: Address,
+    mailbox: MailboxId,
     courier: String,
     entry: Digest,
 }
@@ -1395,7 +1395,9 @@ impl PreparedGiftSweep {
         } = self;
         service.check_request(to)?;
         match recipient {
-            Some(address) if address != to.address() => return Err(Error::GiftRecipientMismatch),
+            Some(address) if address != to.opening.address() => {
+                return Err(Error::GiftRecipientMismatch);
+            }
             Some(_) => {}
             None => {
                 let amount = to.amount_to_pay(Some(service.wallet.balance()))?;
@@ -1646,7 +1648,7 @@ impl WalletService {
     fn mailbox(&self, index: u32) -> Mailbox {
         Mailbox {
             opening: self.wallet.opening_at(index),
-            key: self.wallet.address_key(index),
+            key: self.wallet.mailbox_key(index),
         }
     }
 
@@ -1709,20 +1711,20 @@ impl WalletService {
     }
 
     /// The blind index of this wallet's acknowledged card for the contact whose
-    /// card, or whose request address, `recipient` is, whose key
+    /// card, or whose request's mailbox opening, `recipient` is, whose key
     /// authenticates a message to it. `None` sends it anonymously: the
     /// recipient is no contact, or one that has not accepted the
     /// introduction, whose public card takes anonymous messages only.
-    fn sender_card(&self, recipient: &AddressOpening) -> Option<u32> {
-        let address = recipient.address();
+    fn sender_card(&self, recipient: &MailboxOpening) -> Option<u32> {
+        let mailbox = recipient.mailbox();
         let contacts = self.wallet.contacts();
-        let contact = match contacts.holding(address) {
+        let contact = match contacts.holding(mailbox) {
             Some(contact) => contact,
             None => {
                 let listed = self
                     .requests
                     .iter()
-                    .find(|r| r.request.address() == address);
+                    .find(|r| r.request.mailbox() == mailbox);
                 contacts.get(listed?.from)?
             }
         };
@@ -1755,13 +1757,17 @@ impl WalletService {
         &self.requests
     }
 
-    /// Whether this wallet has sent a payment to `address`: a request on an
-    /// address of its own is paid once it has.
-    pub fn has_paid(&self, address: &Address) -> bool {
-        self.wallet
-            .history()
-            .iter()
-            .any(|t| t.direction == Direction::Sent && t.counterparty == *address)
+    /// Whether this wallet has sent a payment to the request whose opening
+    /// is `opening`: a payment to its address `b` and handoff to its mailbox.
+    /// A payment to the same `b` through another mailbox does not count,
+    /// since anyone can name `b` with a key of their own, and its handoff
+    /// never reached this request's mailbox.
+    pub fn has_paid(&self, opening: &MailboxOpening) -> bool {
+        self.wallet.history().iter().any(|t| {
+            t.direction == Direction::Sent
+                && t.counterparty == opening.address()
+                && t.recipient_opening == Some(*opening)
+        })
     }
 
     /// Whether the receipt for the pending sigil is held: every
@@ -1815,12 +1821,12 @@ impl WalletService {
     }
 
     /// The opening of the first receiving address.
-    pub fn opening(&self) -> AddressOpening {
+    pub fn opening(&self) -> MailboxOpening {
         self.wallet.opening_at(0)
     }
 
     /// The opening of the address at an already-issued blind index.
-    pub fn opening_at(&self, index: u32) -> Result<AddressOpening, Error> {
+    pub fn opening_at(&self, index: u32) -> Result<MailboxOpening, Error> {
         self.address_at(index)?;
         Ok(self.wallet.opening_at(index))
     }
@@ -1835,7 +1841,7 @@ impl WalletService {
     }
 
     /// A payment request on a fresh address, naming this wallet's courier,
-    /// signed by that address's key.
+    /// signed by that address's mailbox key.
     pub async fn new_request(
         &mut self,
         amount: Option<Value>,
@@ -1846,7 +1852,7 @@ impl WalletService {
     }
 
     /// A payment request on the already-issued address at `index`, naming
-    /// this wallet's courier, signed by that address's key. With no amount it
+    /// this wallet's courier, signed by that address's mailbox key. With no amount it
     /// is a contact card: a request for any amount a contact saves to reach
     /// this address.
     pub fn request_at(
@@ -1866,12 +1872,12 @@ impl WalletService {
     }
 
     /// `request`, one of this wallet's own, with the terms it now carries
-    /// signed again under a fresh nonce by its address's key.
+    /// signed again under a fresh nonce by its address's mailbox key.
     pub fn resign(&self, request: &PaymentRequest) -> Result<PaymentRequest, Error> {
         request.check_scope(self.network.chain, self.network.id())?;
         let index = self
             .wallet
-            .index_of(request.address())
+            .index_of_mailbox(request.mailbox())
             .ok_or(Error::NotOurAddress)?;
         Ok(self.wallet.signed_request(
             self.network.chain,
@@ -2233,7 +2239,7 @@ impl WalletService {
             .with_clock(default_clock(), Arc::default());
         let mailbox = Mailbox {
             opening: wallet.opening_at(0),
-            key: wallet.address_key(0),
+            key: wallet.mailbox_key(0),
         };
         let entries = client.list(std::slice::from_ref(&mailbox)).await?.remove(0);
         for entry in entries {
@@ -2337,7 +2343,7 @@ impl WalletService {
     /// is the courier its payment request named.
     fn create_coin(
         &mut self,
-        to: AddressOpening,
+        to: MailboxOpening,
         amount: Value,
         courier: Option<String>,
         requested: Option<String>,
@@ -4043,7 +4049,7 @@ impl WalletService {
                     .ok_or(Error::NoOpening(payment))?;
                 let sender = transfer
                     .sender_card
-                    .map(|index| self.wallet.address_key(index));
+                    .map(|index| self.wallet.mailbox_key(index));
                 let posted = self
                     .courier_client(&url)?
                     .send(
@@ -4087,7 +4093,7 @@ impl WalletService {
             .ok_or(Error::NoOpening(transfer.id))?;
         let sender = transfer
             .sender_card
-            .map(|index| self.wallet.address_key(index));
+            .map(|index| self.wallet.mailbox_key(index));
         DetachedHandoff::seal(self.network.id(), &opening, sender.as_ref(), handoff)
             .ok_or(Error::BadHandoff)
     }
@@ -4251,7 +4257,7 @@ impl WalletService {
                     Ok::<_, Error>(PreparedDelivery {
                         proof: wallet.delivery_proof(id)?,
                         client: wallet.courier_client(&courier)?,
-                        sender: sender_card.map(|index| wallet.wallet.address_key(index)),
+                        sender: sender_card.map(|index| wallet.wallet.mailbox_key(index)),
                         opening,
                     })
                 })();
@@ -4293,7 +4299,7 @@ impl WalletService {
     }
 
     /// Pull every issued address's mailbox, in one batch listing per
-    /// courier, open each entry under that address's key and act on it. An
+    /// courier, open each entry under that address's mailbox key and act on it. An
     /// entry on the mailbox of a card kept for a contact, or of a request
     /// sent to one, is opened in authenticated mode under that contact's
     /// card keys, current first, and else in anonymous mode; on any other
@@ -4477,7 +4483,7 @@ impl WalletService {
                         contact.cards().any(|card| {
                             verifies_attribution(
                                 hrp,
-                                mailbox.address(),
+                                mailbox.mailbox(),
                                 &mailbox.key,
                                 &card.opening.key,
                                 &handoff,
@@ -4524,7 +4530,7 @@ impl WalletService {
         match (sender, message) {
             (_, CourierMessage::Handoff { handoff }) => {
                 let mut received = self
-                    .take_handoff(handoff, mailbox.address(), entry.posted_at)
+                    .take_handoff(handoff, mailbox.opening, entry.posted_at)
                     .await?;
                 if let Some(received) = &mut received {
                     received.from = sender;
@@ -4551,7 +4557,7 @@ impl WalletService {
                         request,
                         posted_at: entry.posted_at,
                         from,
-                        mailbox: mailbox.address(),
+                        mailbox: mailbox.mailbox(),
                         courier: courier.to_string(),
                         entry: entry.id,
                     });
@@ -4571,9 +4577,13 @@ impl WalletService {
                 Ok(Taken::Done(None))
             }
             (Some(from), CourierMessage::ContactUpdate { card, time }) => {
-                if let Some(address) = self.apply_contact_update(from, card, time).await? {
-                    if self.send_rotation_ack(from, address, time).await.is_ok() {
-                        self.delete_entry(courier, mailbox.address(), &entry.id)
+                if let Some(mailbox_ack) = self.apply_contact_update(from, card, time).await? {
+                    if self
+                        .send_rotation_ack(from, mailbox_ack, time)
+                        .await
+                        .is_ok()
+                    {
+                        self.delete_entry(courier, mailbox.mailbox(), &entry.id)
                             .await;
                     }
                     // The same envelope may be reposted if its acknowledgement
@@ -4582,8 +4592,8 @@ impl WalletService {
                 }
                 Ok(Taken::Done(None))
             }
-            (Some(from), CourierMessage::CardRotationAck { address, time }) => {
-                self.finish_rotation(from, index, Some((address, time)), courier)
+            (Some(from), CourierMessage::CardRotationAck { mailbox, time }) => {
+                self.finish_rotation(from, index, Some((mailbox, time)), courier)
                     .await?;
                 Ok(Taken::Done(None))
             }
@@ -4592,11 +4602,11 @@ impl WalletService {
                     .check_scope(self.network.chain, self.network.id())
                     .is_err()
                     || card.courier.is_none()
-                    || self.wallet.index_of(card.address()).is_some()
+                    || self.wallet.index_of_mailbox(card.mailbox()).is_some()
                 {
                     return Err(Error::Courier(courier::ClientError::Malformed));
                 }
-                if self.wallet.contacts().holding(card.address()).is_some() {
+                if self.wallet.contacts().holding(card.mailbox()).is_some() {
                     return Ok(Taken::Done(None));
                 }
                 self.seen.insert(entry.id);
@@ -4604,7 +4614,7 @@ impl WalletService {
                     self.introductions.push(Introduction {
                         card,
                         posted_at: entry.posted_at,
-                        mailbox: mailbox.address(),
+                        mailbox: mailbox.mailbox(),
                         courier: courier.to_string(),
                         entry: entry.id,
                     });
@@ -4634,7 +4644,7 @@ impl WalletService {
     async fn take_handoff(
         &mut self,
         handoff: CoinHandoff,
-        mailbox: Address,
+        mailbox: MailboxOpening,
         posted_at: u64,
     ) -> Result<Option<Received>, Error> {
         if self.wallet.has_received(&handoff.coin().identifier) {
@@ -4670,7 +4680,7 @@ impl WalletService {
         &mut self,
         pending: PendingCoin,
         posted_at: Option<u64>,
-        mailbox: Option<Address>,
+        mailbox: Option<MailboxOpening>,
     ) -> Result<Option<Received>, Error> {
         let key = self.network.pinned_publisher().ok_or(Error::MissingConfig(
             "the network's publisher key, which signs receipts, is required to take a pending \
@@ -4794,15 +4804,26 @@ impl WalletService {
         .map(Some)
     }
 
-    /// Whether a coin paying `recipient` is for this wallet: an address it
-    /// issued, and, when it arrived in a mailbox, that mailbox's.
-    fn check_payee(&self, recipient: Address, mailbox: Option<Address>) -> Result<(), Error> {
-        if mailbox.is_some_and(|mailbox| mailbox != recipient)
-            || self.wallet.index_of(recipient).is_none()
-        {
-            return Err(WalletError::Balance(BalanceError::WrongRecipient).into());
+    /// Whether a coin paying `recipient` is for this wallet. One that
+    /// arrived in a mailbox must pay that mailbox's own address: `mailbox`
+    /// is the opening of a mailbox the wallet issued and collects, so the
+    /// address it opens to is one of the wallet's, and a coin for any other
+    /// is refused without scanning the issued addresses. One handed over
+    /// with no mailbox must pay an address the wallet issued.
+    fn check_payee(
+        &self,
+        recipient: Address,
+        mailbox: Option<MailboxOpening>,
+    ) -> Result<(), Error> {
+        let ours = match mailbox {
+            Some(opening) => opening.address() == recipient,
+            None => self.wallet.index_of_address(recipient).is_some(),
+        };
+        if ours {
+            Ok(())
+        } else {
+            Err(WalletError::Balance(BalanceError::WrongRecipient).into())
         }
-        Ok(())
     }
 
     /// Check the coin's opening and its prepared proof. Return whether the
@@ -5133,15 +5154,18 @@ impl WalletService {
 
     async fn receive_detached(&mut self, sealed: &DetachedHandoff) -> Result<Receipts, Error> {
         let network = self.network.id();
-        let (index, address) = (0..self.wallet.addresses_issued())
+        let (index, opening) = (0..self.wallet.addresses_issued())
             .find_map(|index| {
-                let address = self.wallet.address_at(index);
-                sealed.is_to(network, address).then_some((index, address))
+                let opening = self.wallet.opening_at(index);
+                sealed
+                    .is_to(network, opening.mailbox())
+                    .then_some((index, opening))
             })
             .ok_or(Error::BadHandoff)?;
-        let key = self.wallet.address_key(index);
+        let mailbox = opening.mailbox();
+        let key = self.wallet.mailbox_key(index);
         let (handoff, attribution) = sealed
-            .open(network, address, &key)
+            .open(network, &opening, &key)
             .ok_or(Error::BadHandoff)?;
         let sender = attribution.as_deref().and_then(|attribution| {
             let contacts = self.wallet.contacts();
@@ -5154,7 +5178,7 @@ impl WalletService {
                 .any(|card| {
                     sealed.verifies_attribution(
                         network,
-                        address,
+                        mailbox,
                         &key,
                         &card.opening.key,
                         &handoff,
@@ -5167,29 +5191,29 @@ impl WalletService {
             CoinHandoff::Pending(pending) => Handoff::Pending(pending),
             CoinHandoff::Proof(proof) => Handoff::Proof(proof),
         };
-        self.receive_by_hand(handoff, Some(address), sender).await
+        self.receive_by_hand(handoff, Some(opening), sender).await
     }
 
     async fn receive_by_hand(
         &mut self,
         handoff: Handoff,
-        recipient: Option<Address>,
+        mailbox: Option<MailboxOpening>,
         sender: Option<ContactId>,
     ) -> Result<Receipts, Error> {
         if let Handoff::Pending(pending) = handoff {
-            let received =
-                self.keep_pending(*pending, None, recipient)
-                    .await?
-                    .map(|mut received| {
-                        received.from = sender;
-                        received
-                    });
+            let received = self
+                .keep_pending(*pending, None, mailbox)
+                .await?
+                .map(|mut received| {
+                    received.from = sender;
+                    received
+                });
             let mut receipts = self.complete_incoming().await?;
             receipts.received.extend(received);
             receipts.pending = self.wallet.incoming().len();
             return Ok(receipts);
         }
-        let mut received = self.receive_handoff(handoff, recipient, None).await?;
+        let mut received = self.receive_handoff(handoff, mailbox, None).await?;
         received.from = sender;
         Ok(Receipts {
             received: vec![received],
@@ -5200,7 +5224,7 @@ impl WalletService {
     async fn receive_handoff(
         &mut self,
         handoff: Handoff,
-        mailbox: Option<Address>,
+        mailbox: Option<MailboxOpening>,
         attested: Option<AttestedRoot>,
     ) -> Result<Received, Error> {
         let proof = match handoff {
@@ -5228,7 +5252,7 @@ impl WalletService {
     async fn receive_proof(
         &mut self,
         proof: CoinProof,
-        mailbox: Option<Address>,
+        mailbox: Option<MailboxOpening>,
         attested: Option<AttestedRoot>,
     ) -> Result<Received, Error> {
         if self.network.validator.is_none() {
@@ -5609,6 +5633,23 @@ mod tests {
             ReqwestTransport::shared(),
             Box::new(MemoryStorage::new()),
         )
+    }
+
+    /// A coin is this wallet's to take when it pays an address the wallet
+    /// issued and, if it came through a mailbox, that mailbox's own address:
+    /// not the address of another of the wallet's mailboxes, and, handed
+    /// over directly, not an address it has yet to issue.
+    #[tokio::test]
+    async fn a_coin_is_taken_only_from_its_addresss_own_mailbox() {
+        let mut service = service();
+        service.new_address().await.unwrap();
+        let first = service.opening_at(0).unwrap();
+        let second = service.opening_at(1).unwrap();
+        assert!(service.check_payee(first.address(), None).is_ok());
+        assert!(service.check_payee(first.address(), Some(first)).is_ok());
+        assert!(service.check_payee(first.address(), Some(second)).is_err());
+        let unissued = service.wallet.opening_at(2);
+        assert!(service.check_payee(unissued.address(), None).is_err());
     }
 
     #[test]

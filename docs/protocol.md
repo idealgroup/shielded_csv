@@ -157,6 +157,11 @@ stores use format 2. Earlier files are refused. The version changes the network 
 and genesis root. L2 block and signature encodings and the ledger sidecar
 layout (format 23) remain the same, and nodes require a fresh version-17 history.
 
+Consensus version 20 makes a coin's recipient the address binding
+`b = H(0x14 ‖ identity ‖ blind)` alone; `H(0x04 ‖ Q ‖ b)` only names the
+courier mailbox, and the receive relation takes no key. Wallet keyfiles and
+backups use format 34. Nodes require a fresh version-20 history.
+
 Consensus version 18 replaces the hash function (see [Hashing](#hashing)). It
 changes every hash, root, signature and network identity. Wallet keyfiles and
 backups use format 32. No encoding changes, and nodes require a fresh
@@ -264,11 +269,11 @@ identity (`BalanceError::WrongRecipient`) rather than asserting it — a receive
 that stamped itself in would make any leaked code claimable by whoever holds it.
 The check is the spec's transition 4 ("verify recipient: Address belongs to current
 account") as an **identity-equality opening**: `coin.recipient` must equal
-`H(0x04 ‖ Q ‖ H(0x14 ‖ identity ‖ blind))` for the identity pinned in the state *being
-credited*, with only the key `Q` and the blind free (witnesses, hashed and never used in
-curve arithmetic). Knowing another account's identity digest and blinds therefore
+`H(0x14 ‖ identity ‖ blind)` for the identity pinned in the state *being
+credited*, with only the blind free (a witness, hashed). Knowing another account's
+identity digest and blinds therefore
 does not let you credit a coin addressed to them — knowledge is not the credential,
-the account being mutated is. (`Wallet::receive` finds the key and blind by scanning its
+the account being mutated is. (`Wallet::receive` finds the blind by scanning its
 issued indices.) Receiving the *same* coin twice stays a separate check, unaffected
 by which address was used.
 The code itself is plaintext and unsigned, so an interceptor can rewrite fields;
@@ -488,7 +493,7 @@ record `type ‖ length ‖ value` with type and length in Lightning's BigSize
 | Type | Field | Value |
 |---|---|---|
 | 0 | version | `u8`, required, `1` |
-| 2 | address | 64 bytes, required: the opening `Q ‖ b` of the payee's address, `Q` x-only; the payer pays `H(0x04 ‖ Q ‖ b)` |
+| 2 | address | 64 bytes, required: the mailbox opening `Q ‖ b` of the payee's address, `Q` x-only; the payer pays `b`, and posts the handoff to the mailbox `H(0x04 ‖ Q ‖ b)` |
 | 3 | courier | UTF-8 URL, `https` or, for a loopback host only, `http`, with no userinfo, query or fragment: where the payer delivers the coin handoff |
 | 5 | amount | `u64` big-endian; absent means the payer chooses |
 | 7 | memo | UTF-8 |
@@ -517,7 +522,7 @@ courier message to the card the contact gave it, where the contact's wallet find
 it ([incoming requests](wallet.md#contacts-and-authenticated-messages)).
 
 **Signed requests.** A request is signed by the key `Q` of the address it
-pays, `IDSeed::address_key(i) = H(0x15 ‖ seed ‖ i_le)`, with a BIP340
+pays, `IDSeed::mailbox_key(i) = H(0x15 ‖ seed ‖ i_le)`, with a BIP340
 signature (without auxiliary randomness, so the same request signs the same)
 over the **request hash**
 
@@ -532,9 +537,11 @@ pinned in tests). The signed records include the full deployment ID.
 Unknown odd records are signed and retained so the payer can re-encode the
 request to the signed bytes. A request whose signature does not verify is
 refused when read (`PaymentRequest::decode`), and the hash also names the
-request (`PaymentRequest::request_hash`). The signature shows that the owner of
-the paid address made the request with exactly these fields, and names no
-sender. A wallet signs requests for its own issued addresses only
+request (`PaymentRequest::request_hash`). The signature shows that the holder of
+the request's mailbox key `Q` made it with exactly these fields, and names no
+sender. It does not show who owns the paid address `b`: anyone can pair `b`
+with a key of their own and sign a valid request whose handoff goes to their
+mailbox, so a payer trusts a request for who sent it, not for its signature. A wallet signs requests for its own issued addresses only
 (`Wallet::signed_request`); a contact card is such a request for any amount.
 Editing a request's terms signs it again under a fresh nonce
 (`WalletService::resign`).

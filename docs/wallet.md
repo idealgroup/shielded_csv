@@ -152,9 +152,9 @@ format** (`crates/core/src/resource/id.rs`, documented side by side there):
 | identity | `H(0x01 ‖ accumulator ‖ P ‖ salt)` | binds the root and the first nullifier; what addresses commit to |
 | salt | `H(0x02 ‖ seed)` | hides the identity |
 | address blind | `H(0x03 ‖ seed ‖ i_le)` | per-index, so blinds are re-derivable |
-| address key | `H(0x15 ‖ seed ‖ i_le)` | per-index secret key `q_i`, used to sign requests |
-| address binding | `H(0x14 ‖ identity ‖ blind_i)` | binds an address to the account |
-| address | `H(0x04 ‖ Q_i ‖ binding_i)` | a diversified address, `Q_i` the public key of `q_i` |
+| mailbox key | `H(0x15 ‖ seed ‖ i_le)` | per-index secret key `q_i`, used to sign requests and mailbox access |
+| address | `H(0x14 ‖ identity ‖ blind_i)` | a diversified address, the binding of it to the account: what a coin pays |
+| mailbox | `H(0x04 ‖ Q_i ‖ address_i)` | the courier mailbox of an address, `Q_i` the public key of `q_i` |
 | key-schedule master | `H(0x05 ‖ seed ‖ accumulator)` | BIP32 master of every ephemeral key |
 | sigil message | `H(0x06 ‖ cm(σ) ‖ anchor)` | what a sigil's signature is over |
 | backup key | `H(0x08 ‖ seed)` | signs the account's backup; its public key names the backup at the courier |
@@ -625,19 +625,20 @@ genesis key and first nullifier, rather than a second instantiation of one.
 Reusing the same pair reproduces the same genesis nullifier, so duplicates
 collapse at finalization and only one can ever spend.
 
-**Addresses commit to the account ID and to an address key.** Varying `i`
-gives diversified addresses with independent-looking keys and blinds, all
-valid at once. The key and blind depend only on the seed and index. Distinct
-accounts using the same seed and index therefore share `Q_i` and `blind_i`.
-Their different account IDs give different blinded IDs and address
-commitments. Anyone comparing the public openings can link the addresses
+**Addresses commit to the account ID; the mailbox key is the wallet's.**
+Varying `i` gives diversified addresses with independent-looking keys and
+blinds, all valid at once. The key and blind depend only on the seed and
+index. Distinct accounts using the same seed and index therefore share `Q_i`
+and `blind_i`. Their different account IDs give different addresses.
+`Q_i` is bound to the address only by the signed request or card carrying
+both, and names, with it, the address's courier mailbox. Anyone comparing the mailbox openings can link the addresses
 by the repeated `Q_i`, while the blinded IDs still hide the account IDs.
 
 For address recovery the keyfile stores the issued counter
 (`addresses_issued`). The same seed, counter and ID accumulator restore
-every issued address. An address is `H_addr(Q_i, H_bid(identity, blind_i))`.
-The receive relation uses `Q_i` and the blind as witnesses and checks the
-commitment against `AccountState.identity`. The CLI command
+every issued address. An address is `H_bid(identity, blind_i)`. The receive
+relation uses the blind as a witness and checks the commitment against
+`AccountState.identity`. The CLI command
 `wallet address --new` issues an address through `Wallet::new_address`.
 
 A payee hands out an address inside a [payment request](protocol.md#payment-requests)
@@ -655,8 +656,8 @@ pulls its issued
 addresses' mailboxes from its own courier — `receive(Origin::Courier)` lists
 every issued address in one signed batch request (256 mailboxes at most per
 request), since a request carries no expiry and a payment may arrive on an old
-one. The courier answers each listing sealed to that address's key, and
-every entry is an HPKE envelope the wallet opens under that address's key
+one. The courier answers each listing sealed to that address's mailbox key, and
+every entry is an HPKE envelope the wallet opens under that address's mailbox key
 (anonymously, or authenticated under a contact's card keys; see
 [Contacts](#contacts-and-authenticated-messages)) into a
 [courier message](spec.md#courier-messages) (`CourierMessage`): a handoff is
@@ -876,7 +877,7 @@ that carries the account's secret.
   Making the wallet there is still allowed.
 - The courier keeps the gift's proof for its TTL, 7 days. A gift not swept by
   then cannot be swept at all, and the coin is gone. The gift link holds the
-  throwaway seed, so it derives the address key that signs the mailbox reads
+  throwaway seed, so it derives the mailbox key that signs the mailbox reads
   and opens the sealed entries; a pull deletes the entry once the coin is
   saved, so a second copy of the account can no longer pull it and is handed the
   coin by hand (the giver's `handoff_for`) to race the first. Until then only whoever
@@ -895,7 +896,7 @@ this way, and by a channel you trust.
 ## Contacts and authenticated messages
 
 Contacts, cards and the authenticated courier messages are the spec's
-[Contact cards](spec.md#address-keys) and [Courier messages](spec.md#courier-messages);
+[Contact cards](spec.md#mailbox-keys) and [Courier messages](spec.md#courier-messages);
 the state is `crates/wallet/src/contacts.rs` (persisted in the keyfile and its
 backup) and the flows are `WalletService`'s (`crates/wallet/src/service/contacts.rs`).
 
@@ -1095,9 +1096,9 @@ courier's URL, which is parsed into the origin and path prefix its signatures
 cover (`glass_core::courier::PublicUrl`, the node's own implementation), and
 the network's request prefix, which envelopes are bound to. Listing, reading and
 deleting a mailbox entry, and reading a backup, carry `Authorization: Mailbox …`,
-a signature by the address's key (the backup key, for a backup) over the
+a signature by the address's mailbox key (the backup key, for a backup) over the
 method, the target with its prefix, and the time `t`
-([API](../API.md#courier)). A post carries the address's opening and no signature.
+([API](../API.md#courier)). A post carries the address's mailbox opening and no signature.
 The time is the wallet's clock plus the courier's lead over it, which is kept
 across requests and learnt from the `Date` header of a `401`, after which the
 request is sent once more; a wallet with no clock starts at zero and learns the
@@ -1448,9 +1449,10 @@ the identity of the network the account was made on, under consensus version 14,
 identifier and root a keyfile holds. Format 29 introduced the compact
 publication proofs of consensus version 16, and format 30 stored the complete
 account proof statement. Format 31 added the consensus window to proof
-statements. Format 32 holds state under consensus version 18's hashes. The
-wallet requires format 33, which holds version-19 network state and
-deployment-bound requests. Older formats are refused and a wallet
+statements. Format 32 holds state under consensus version 18's hashes. Format
+33 holds version-19 network state and deployment-bound requests. The wallet
+requires format 34, whose coins pay consensus version 20's addresses. Older
+formats are refused and a wallet
 is created anew.
 
 **Post gate.** A bridge may admit a coin it holds no claim for only with a
@@ -1800,10 +1802,11 @@ it lets be made: `POST /welcome` with the wallet's payment request, on a
 listener of its own that binds only a loopback address (the faucet refuses to
 start otherwise), apart from the public API a proxy serves. The faucet checks
 the request as a claim's (this network, its own courier, no other amount) and
-queues it. A retry of an address already queued is accepted without another
-entry; a retry of an address in persisted sent history is accepted without
+queues it. Welcomes are keyed by the request's mailbox `H_addr(Q, b)`. A retry
+for a mailbox already queued is accepted without another entry; a retry for
+a mailbox in persisted sent history is accepted without
 another payment (a previous claim's payout also counts), and schedules re-delivery
-of that address’s existing transfer proofs. Settlement includes previously
+of that mailbox’s existing transfer proofs. Settlement includes previously
 Delivered transfers on this explicit request: a courier acknowledgement does
 not establish that the recipient received the coin, and its proof may have
 expired while the recipient was offline. Recovery reuses the transfer and coin
@@ -1813,13 +1816,14 @@ bytes after a later payout. Within one recovery request, each prepared proof is
 retained across failures, and each successful transfer is removed independently.
 Retries during an active recovery coalesce without restarting completed transfers
 or resetting its budget. The batch keeps only the transfers selected when that
-recovery starts; later payouts to the same address follow normal delivery.
-Requests coalesce by address (at most 1,000). A request ends after twelve upload rounds
+recovery starts; later payouts to the same mailbox follow normal delivery.
+Requests coalesce by the signed request's mailbox `H_addr(Q, b)`, not its
+address `b` (at most 1,000). A request ends after twelve upload rounds
 or two minutes from its first HTTP upload, whichever comes first, releasing
 capacity even when the courier keeps rejecting uploads. A queued request does
 not spend attempts or expire while waiting for its first turn. Each active
 recovery schedules its next attempt at least five seconds after the preceding
-attempt finishes; another address's request cannot advance that schedule.
+attempt finishes; another mailbox's request cannot advance that schedule.
 Ready recoveries run before the normal backlog, ordered by their own due times.
 Recovery gets a turn that starts uploads for up to five seconds per pass,
 allowing an in-flight upload to finish. Normal delivery yields after five
@@ -1865,10 +1869,15 @@ payout holds across its network calls. A batch moves its payees from the queue
 to the set under that lock, and a claim's payout adds its payee before it
 releases the wallet; a batch also skips any queued payee a login has paid
 since. Concurrent requests and a payout crossing the checks cannot pay twice. Deduplication uses
-the address, not the request text: changing its memo does not bypass it. The existing sent history
+the request's mailbox, not the request text: changing its memo does not bypass it. It is not
+keyed by the address alone, which anyone can name in a request signed under a key of their
+own; such a request is another payee, and neither pre-empts nor reads the welcome of the
+wallet whose address it names. The existing sent history
 preserves the decision across restarts, including pending publication and
 failed delivery. An unpaid queue lost on restart can be requested again. This
-is per address and per faucet wallet lifetime, not per person; resetting the
+is per request mailbox `H_addr(Q, b)` and per faucet wallet lifetime, not per
+person; any earlier payout to the mailbox, a claim included, suppresses a
+welcome, but claim tokens are each paid regardless; resetting the
 faucet wallet resets its history. It cannot tell
 the app from a script: the server's limit (three wallets a day per client
 address, then a proof-of-work captcha) is the only one for creation;
@@ -1932,7 +1941,7 @@ response always means a new admission, even if the browser remembers an old
 claim or recovery at that address.
 
 The optional `payment_coins` field lists every exact coin identifier the
-faucet has already paid to the requested address. The cache is rebuilt from
+faucet has already paid to the request's mailbox. The cache is rebuilt from
 saved sent history and read under the admission lock without waiting for the
 wallet. The list covers all payout kinds, not proof of welcome/claim
 provenance. An empty list means no payout existed at admission; an absent
@@ -2051,8 +2060,10 @@ and a separate HMAC domain prevents welcome-admission proofs from authorizing
 lookups. Invalid, expired and replayed proofs disclose no targets; the proxy
 does not contact the private listener until verification succeeds. Bounded
 replay tracking refuses lookups when full instead of evicting live proofs.
-This adds work per lookup and does not verify wallet ownership: knowing an
-address still permits reading its targets after solving the challenge.
+This adds work per lookup and does not verify wallet ownership: a lookup needs
+a valid signed request, which carries its mailbox opening, and a solved
+challenge, and anyone holding such a request can then read the targets for
+its mailbox. Knowing the address `b` alone is not enough.
 Inspection admits no payment, requests no redelivery, and spends no free
 creation. It is deduplicated by observed coin
 identities; reconnect or focus can retry a failed read. Dismissing a lookup
@@ -2069,10 +2080,15 @@ Unknown, malformed
 or oversized targets retain the row with a visible error. A failed target save
 reuses the read identities when storage recovers. An older faucet without the
 read-only endpoint remains safe: an explicit welcome retry can still obtain
-exact recovery targets. Targets establish receipt at this address, not payout
-purpose; a legacy claim can have suppressed the separate welcome payout.
-The faucet deduplicates every payout kind to an address, including historical claims,
-so recovery of an older shared address does not promise another welcome.
+exact recovery targets. Targets are the payouts the faucet's sent history
+records to this request's mailbox. They identify payouts, not their purpose,
+and do not establish receipt: recovery settles only once this wallet has
+verified and credited every listed coin; a legacy claim can have
+suppressed the separate welcome payout. Welcomes are deduplicated against
+every earlier payout to the mailbox, claims included, so recovery of an older
+shared request does not promise another welcome. Claims are not deduplicated
+that way: each valid claim token is paid on its own, and several can pay the
+same mailbox.
 Request acceptance or a duplicate proof creates no additional received entry.
 
 Welcome provenance is saved separately from contact labels as
@@ -2131,7 +2147,9 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 33 holds version-19 ledger roots and signed
+Wallet keyfile and backup format 34 holds coins and history that pay
+version-20 addresses, the blinded ID alone. Format 33 holds version-19 ledger
+roots and signed
 requests that bind the deployment. Format 31 recorded the configured
 uniqueness window in account proof and handoff statements, with version-17
 ledger roots. Opening or restoring a wallet through `WalletService` checks the
@@ -2142,8 +2160,8 @@ introduced the compact publication proof and version-16 ledger roots.
 Format 28 records pending and applied contact-card
 rotations and the known courier routes for restored lookahead addresses.
 Format 27 adds contacts, the public card and request tombstones, and the card that tells a payee who paid; format 26 keeps
-with each sent payment the opening of the address it paid, which a post to its
-courier carries; format 25 follows the address-key preimage (old addresses no
+with each sent payment the mailbox opening of the address it paid, which a post to its
+courier carries; format 25 follows the mailbox-key preimage (old addresses no
 longer open); format 24 adds the identity of the network the account
 was made on, under consensus version 14's hashes: a wallet opened or restored
 under another network's configuration is refused (`Error::OtherNetwork`). Format 23 added typed Lightning withdrawal openings and
@@ -2156,7 +2174,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 33.
+record and require format 34.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

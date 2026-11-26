@@ -50,7 +50,10 @@ pub const UNIQUENESS_WINDOW: u32 = 10000;
 // tag, the node merge included. It changes every hash, root and signature.
 // Version 19 scopes signed payment requests and detached handoffs to the
 // deployment. The consensus version also scopes the network's genesis.
-pub const CONSENSUS_VERSION: u32 = 19;
+// Version 20 makes an address the account binding alone, `H_bid(identity,
+// blind)`: a coin pays it and the receive relation takes no key. `H_addr(Q,
+// b)` only names the courier mailbox.
+pub const CONSENSUS_VERSION: u32 = 20;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);

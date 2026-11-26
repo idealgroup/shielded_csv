@@ -28,7 +28,7 @@ Outside the workspace, `web/` is the browser wallet app and block explorer:
 static files that load that package, served by a small Node.js static file
 server. Coin proofs, gifts, payment links and the wallet's encrypted backup
 all go through the node's courier (every message in a mailbox is sealed to the
-recipient's address key, and mailbox reads are signed by it), and the explorer reads the node's explorer service ([its
+recipient's mailbox key, and mailbox reads are signed by it), and the explorer reads the node's explorer service ([its
 README](../web/README.md)).
 
 The ledger sits in core rather than node because the relation checkers'

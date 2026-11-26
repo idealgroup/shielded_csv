@@ -16,7 +16,7 @@ pub struct Introduction {
     pub card: PaymentRequest,
     /// When the courier took it, in Unix seconds.
     pub posted_at: u64,
-    pub(super) mailbox: Address,
+    pub(super) mailbox: MailboxId,
     pub(super) courier: String,
     pub(super) entry: Digest,
 }
@@ -119,10 +119,10 @@ impl WalletService {
         if card.amount.is_some() || card.memo.is_some() {
             return Err(Error::NotACard);
         }
-        if self.wallet.index_of(card.address()).is_some() {
+        if self.wallet.index_of_mailbox(card.mailbox()).is_some() {
             return Err(Error::OwnCard);
         }
-        if let Some(contact) = self.wallet.contacts().holding(card.address()) {
+        if let Some(contact) = self.wallet.contacts().holding(card.mailbox()) {
             return Err(Error::AlreadyContact(contact.id));
         }
         Ok(())
@@ -168,19 +168,20 @@ impl WalletService {
         Ok(id)
     }
 
-    /// Accept the introduction from `card`'s address as contact `name`: issue
+    /// Accept the introduction from the card with mailbox `card` as contact
+    /// `name`: issue
     /// a fresh address as this wallet's card for them and send them a contact
     /// update carrying it, authenticated under the public card the
     /// introduction was sent to, which they apply as the first update.
     pub async fn accept_introduction(
         &mut self,
-        card: Address,
+        card: MailboxId,
         name: String,
     ) -> Result<ContactId, Error> {
         let introduction = self
             .introductions
             .iter()
-            .find(|i| i.card.address() == card)
+            .find(|i| i.card.mailbox() == card)
             .ok_or(Error::NoSuchIntroduction)?
             .clone();
         self.check_card(&introduction.card)?;
@@ -199,7 +200,7 @@ impl WalletService {
         self.courier_client(courier)?
             .send(
                 &introduction.card.opening,
-                Some(&self.wallet.address_key(public)),
+                Some(&self.wallet.mailbox_key(public)),
                 &update,
             )
             .await?;
@@ -222,13 +223,13 @@ impl WalletService {
         Ok(id)
     }
 
-    /// Dismiss the introduction from `card`'s address: it is deleted from the
-    /// courier and not offered again.
-    pub async fn dismiss_introduction(&mut self, card: Address) -> Result<(), Error> {
+    /// Dismiss the introduction from the card with mailbox `card`: it is
+    /// deleted from the courier and not offered again.
+    pub async fn dismiss_introduction(&mut self, card: MailboxId) -> Result<(), Error> {
         let at = self
             .introductions
             .iter()
-            .position(|i| i.card.address() == card)
+            .position(|i| i.card.mailbox() == card)
             .ok_or(Error::NoSuchIntroduction)?;
         let introduction = self.introductions.remove(at);
         self.delete_entry(
@@ -240,13 +241,14 @@ impl WalletService {
         Ok(())
     }
 
-    /// Delete entry `entry` of the mailbox of this wallet's address
-    /// `mailbox` at `courier`, if the wallet can: it is best effort, since a
+    /// Delete entry `entry` of this wallet's mailbox `mailbox` at
+    /// `courier`, if the wallet can: it is best effort, since a
     /// copy that stays is refused again.
-    pub(super) async fn delete_entry(&self, courier: &str, mailbox: Address, entry: &Digest) {
-        let (Some(index), Ok(client)) =
-            (self.wallet.index_of(mailbox), self.courier_client(courier))
-        else {
+    pub(super) async fn delete_entry(&self, courier: &str, mailbox: MailboxId, entry: &Digest) {
+        let (Some(index), Ok(client)) = (
+            self.wallet.index_of_mailbox(mailbox),
+            self.courier_client(courier),
+        ) else {
             return;
         };
         let _ = client.delete(&self.mailbox(index), entry).await;
@@ -286,7 +288,7 @@ impl WalletService {
         self.courier_client(card.courier.as_ref().ok_or(Error::NoCourier)?)?
             .send(
                 &card.opening,
-                Some(&self.wallet.address_key(contact.my_card())),
+                Some(&self.wallet.mailbox_key(contact.my_card())),
                 message,
             )
             .await?;
@@ -516,7 +518,7 @@ impl WalletService {
         let envelope = seal_message(
             self.network.chain.hrp(),
             &recipient,
-            Some(&self.wallet.address_key(previous)),
+            Some(&self.wallet.mailbox_key(previous)),
             &CourierMessage::ContactUpdate { card, time },
         )
         .ok_or(courier::ClientError::Unsendable)?;
@@ -605,21 +607,21 @@ impl WalletService {
         Ok(())
     }
 
-    /// Apply an incoming update, returning the address to acknowledge when
+    /// Apply an incoming update, returning the mailbox to acknowledge when
     /// it rotates an existing contact's card or repeats an applied rotation.
     pub(super) async fn apply_contact_update(
         &mut self,
         from: ContactId,
         card: PaymentRequest,
         time: u64,
-    ) -> Result<Option<Address>, Error> {
-        let address = card.address();
+    ) -> Result<Option<MailboxId>, Error> {
+        let mailbox = card.mailbox();
         let contact = self.contact(from)?;
         if contact.applied_rotation.as_ref().is_some_and(|applied| {
-            applied.matches(&card, time) && contact.card.0.address() == address
+            applied.matches(&card, time) && contact.card.0.mailbox() == mailbox
         }) {
             self.ensure_rotation_durable(from).await?;
-            return Ok(Some(address));
+            return Ok(Some(mailbox));
         }
         if card
             .check_scope(self.network.chain, self.network.id())
@@ -627,11 +629,11 @@ impl WalletService {
             || card.amount.is_some()
             || card.memo.is_some()
             || time <= contact.applied_at
-            || self.wallet.index_of(address).is_some()
+            || self.wallet.index_of_mailbox(mailbox).is_some()
             || self
                 .wallet
                 .contacts()
-                .holding(address)
+                .holding(mailbox)
                 .is_some_and(|c| c.id != from)
         {
             self.ensure_contact_durable(from).await?;
@@ -639,7 +641,7 @@ impl WalletService {
         }
 
         let rotation =
-            (!contact.pending && contact.card.0.address() != address).then(|| AppliedRotation {
+            (!contact.pending && contact.card.0.mailbox() != mailbox).then(|| AppliedRotation {
                 previous: contact.card.0.opening.key,
                 card: Card(card.clone()),
                 time,
@@ -655,16 +657,16 @@ impl WalletService {
                 .applied_rotation = Some(rotation);
         }
         self.persist_contact_state(from, before).await?;
-        Ok(acknowledge.then_some(address))
+        Ok(acknowledge.then_some(mailbox))
     }
 
     pub(super) async fn send_rotation_ack(
         &mut self,
         from: ContactId,
-        address: Address,
+        mailbox: MailboxId,
         time: u64,
     ) -> Result<(), Error> {
-        self.send_to_contact(from, &CourierMessage::CardRotationAck { address, time })
+        self.send_to_contact(from, &CourierMessage::CardRotationAck { mailbox, time })
             .await
     }
 
@@ -674,7 +676,7 @@ impl WalletService {
         &mut self,
         from: ContactId,
         mailbox: u32,
-        acknowledgement: Option<(Address, u64)>,
+        acknowledgement: Option<(MailboxId, u64)>,
         courier: &str,
     ) -> Result<(), Error> {
         let contact = self.contact(from)?;
@@ -687,8 +689,8 @@ impl WalletService {
             };
         };
         if contact.my_card() != mailbox
-            || acknowledgement.is_some_and(|(address, time)| {
-                address != self.wallet.address_at(mailbox) || time != rotation.time
+            || acknowledgement.is_some_and(|(acknowledged, time)| {
+                acknowledged != self.wallet.opening_at(mailbox).mailbox() || time != rotation.time
             })
         {
             return Ok(());

@@ -330,11 +330,11 @@ async fn courier_delivery_and_receive_through_the_binary() {
         .coin_proof(&code.parse().unwrap(), WINDOW)
         .unwrap();
     forged.anchor = StateRoot([0xab; 32]);
-    let first = nodes.courier.list(&bob.address(), 0).unwrap()[0].posted_at;
+    let first = nodes.courier.list(&bob.opening().mailbox(), 0).unwrap()[0].posted_at;
     nodes
         .courier
         .post(
-            &bob.address(),
+            &bob.opening().mailbox(),
             &glass_wallet::message::seal_message(
                 "rscsv",
                 &bob.opening_at(0),

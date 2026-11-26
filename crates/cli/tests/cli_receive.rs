@@ -18,7 +18,7 @@ use secp256k1::SecretKey;
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::claim::sigil::{AccountStateCommitment, Sigil, encode_bundle};
 use glass_core::ledger::StateRoot;
-use glass_core::resource::id::AddressOpening;
+use glass_core::resource::id::MailboxOpening;
 use glass_core::resource::value::Value;
 use glass_core::validator::{AttestedRoot, ValidatorKey};
 use glass_core::vrpc::{FullVrpc, VrpcConfig};
@@ -180,7 +180,7 @@ async fn glass(dir: &Path, keyfile: &Path, args: &[&str]) -> (bool, String, Stri
 fn pay(
     w: &mut Wallet,
     vrpc: &FullVrpc,
-    to: AddressOpening,
+    to: MailboxOpening,
     amount: Value,
 ) -> (
     glass_core::claim::coin::Coin,
@@ -549,7 +549,7 @@ async fn a_deferred_pull_explains_the_receivers_pending_ratchet() {
         Arc::new(CourierStore::open(dir.join("courier"), CourierLimits::default()).unwrap());
     courier
         .post(
-            &bob.address(),
+            &bob.opening().mailbox(),
             &glass_wallet::message::seal_message(
                 "rscsv",
                 &bob.opening_at(0),

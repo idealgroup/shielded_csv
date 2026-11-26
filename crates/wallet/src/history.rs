@@ -7,7 +7,7 @@ use crate::CoinCode;
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::StateRoot;
 use glass_core::resource::{
-    id::{Address, AddressOpening},
+    id::{Address, MailboxOpening},
     value::Value,
 };
 
@@ -103,10 +103,10 @@ pub struct Transfer {
     /// when the payer chose a file instead: the default for a `deliver` that
     /// names no destination. Nothing delivers to it on its own.
     pub request_courier: Option<String>,
-    /// For a sent payment made to a request, the opening of the address it
+    /// For a sent payment made to a request, the mailbox opening of the address it
     /// paid, used to seal the handoff through any transport. `None` for a
     /// received coin or a payment made to a bare address by the account API.
-    pub recipient_opening: Option<AddressOpening>,
+    pub recipient_opening: Option<MailboxOpening>,
     /// For a sent payment, the blind index of the payer's card for the payee
     /// whose key authenticates its handoff, telling a contact who paid.
     /// `None`: anonymous, as it always is to a payee that is no contact.
