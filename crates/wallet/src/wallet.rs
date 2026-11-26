@@ -78,7 +78,7 @@
 //! state it signed. [`Wallet::ratchet`] (the CLI's
 //! `ratchet`) takes up its publication: the account moves to the root the
 //! publication proof verifies under, every sent coin is finalised (the
-//! finalised index moves to the sent count), and the key schedule
+//! wallet's finalised count moves to the sent count), and the key schedule
 //! rotates. Until then, every transition on the
 //! state — `send`, `finalise`, receiving a coin, advancing the ledger state —
 //! is refused ([`WalletError::PublicationPending`]): the pending sigil
@@ -215,7 +215,7 @@ pub struct Wallet<P: AccountProver = Mock> {
     /// updated from, and what a fork rollback would read.
     received_coins: Vec<Coin>,
     /// Every coin sent, in order: the leaves of `state.sent`, from which a
-    /// coin proof's opening is made. Those below `state.finalised_index`
+    /// coin proof's opening is made. Those below [`Self::finalised_count`]
     /// are finalised.
     sent_coins: Vec<Coin>,
     /// The sent coins that are withdrawals ([`Self::withdraw`]), with the
@@ -245,6 +245,9 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+// Format 35 drops the finalised index from the account state, its commitment
+// and the account proof (consensus version 21); the finalised count is read
+// off the last finalisation.
 // Format 34 holds coins under consensus version 20's addresses: a coin's
 // recipient is the address binding alone, so a format 33 keyfile's coins
 // and history name addresses no relation opens.
@@ -275,7 +278,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 34;
+const KEYFILE_FORMAT: u32 = 35;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Mailbox keys).
@@ -724,13 +727,12 @@ impl<P: AccountProver> Wallet<P> {
             return Err(WalletError::BadKeyfile);
         }
         // The plaintext coins are the witnesses behind the state's roots, so
-        // the roots have to be theirs, and the watermark within the list.
+        // the roots have to be theirs.
         if p.state.received.digest()
             != glass_core::ledger::accumulator::Accumulator::get_root(&received_coins_smt(
                 &p.received_coins,
             ))
             || p.state.sent != sent_coins_mmr(&p.sent_coins).peaks()
-            || p.state.finalised_index as usize > p.sent_coins.len()
         {
             return Err(WalletError::BadKeyfile);
         }
@@ -799,12 +801,23 @@ impl<P: AccountProver> Wallet<P> {
             return Err(WalletError::BadKeyfile);
         }
         // The last finalisation is the one the state anchors at, and
-        // finalised exactly the coins below the watermark.
-        if let Some(finalisation) = &wallet.finalisation
-            && (finalisation.publication.root != wallet.state.anchor
-                || finalisation.prepared.sent_count != wallet.state.finalised_index
-                || !wallet.prover.verify_prepared(&finalisation.prepared))
-        {
+        // finalised a prefix of the coins the wallet holds.
+        if let Some(finalisation) = &wallet.finalisation {
+            let prepared = &finalisation.prepared;
+            let count =
+                usize::try_from(prepared.sent_count).map_err(|_| WalletError::BadKeyfile)?;
+            let prefix = wallet
+                .sent_coins
+                .get(..count)
+                .ok_or(WalletError::BadKeyfile)?;
+            if wallet.ratcheted.is_empty()
+                || finalisation.publication.root != wallet.state.anchor
+                || sent_coins_mmr(prefix).peaks().root() != prepared.sent_root.digest()
+                || !wallet.prover.verify_prepared(prepared)
+            {
+                return Err(WalletError::BadKeyfile);
+            }
+        } else if !wallet.ratcheted.is_empty() {
             return Err(WalletError::BadKeyfile);
         }
         // Bound persisted candidates too: keyfiles and backups are untrusted inputs.
@@ -1988,11 +2001,12 @@ impl<P: AccountProver> Wallet<P> {
         // publication proof verifies the block as that root's newest leaf
         // (`InclusionResponse::verify`) — which is where the key rotated in
         // became spendable. The key schedule shifts down one slot, to the
-        // keys at the next rotation index ([`Self::rotate_keys`]), and every
-        // coin sent so far is finalised: `send` is refused while a ratchet
-        // is pending, so the sent coins are exactly what the sigil committed
-        // to.
-        let first = self.state.finalised_index as usize;
+        // keys at the next rotation index ([`Self::rotate_keys`]). Every coin
+        // sent so far is finalised by this publication: `send` is refused
+        // while a ratchet is pending, so the list is exactly what the sigil
+        // committed to. The count the wallet treats as finalised moves to its
+        // end with the `Finalisation` recorded below.
+        let first = self.finalised_count();
         let mut ratcheted = self.state.clone();
         ratcheted.ratchet(
             IDSeed(self.seed)
@@ -2051,7 +2065,7 @@ impl<P: AccountProver> Wallet<P> {
     /// ([`Self::ratchet`]). `None` for a coin never sent by this account or
     /// still pending.
     fn finalised_coin_index(&self, code: &CoinCode) -> Option<usize> {
-        self.sent_coins[..self.state.finalised_index as usize]
+        self.sent_coins[..self.finalised_count()]
             .iter()
             .position(|c| c.identifier == code.identifier)
     }
@@ -2061,16 +2075,28 @@ impl<P: AccountProver> Wallet<P> {
         &self.received_coins
     }
 
-    /// Every coin this account has sent, in order; those below the state's
-    /// finalised index are finalised.
+    /// Every coin this account has sent, in order; those below
+    /// [`Self::finalised_count`] are finalised.
     pub fn sent_coins(&self) -> &[Coin] {
         &self.sent_coins
+    }
+
+    /// How many leading sent coins this account has finalised: the sent
+    /// count of the state its last ratcheted sigil committed to, zero before
+    /// the first ratchet. Wallet bookkeeping read off the kept
+    /// [`Finalisation`]; the account state holds no such field, and a coin
+    /// proof shows finalisation by opening a leaf below the count the
+    /// prepared sigil exposes.
+    pub fn finalised_count(&self) -> usize {
+        self.finalisation
+            .as_ref()
+            .map_or(0, |f| f.prepared.sent_count as usize)
     }
 
     /// The sent coins this account has finalised, timed at its anchor: the
     /// form a coin proof hands over and a receiver credits.
     pub fn finalised_coins(&self) -> impl Iterator<Item = Coin> + '_ {
-        self.sent_coins[..self.state.finalised_index as usize]
+        self.sent_coins[..self.finalised_count()]
             .iter()
             .map(|coin| coin.anchored(self.state.anchor))
     }
@@ -3908,7 +3934,7 @@ mod tests {
         // What `finalise` hands back is the coin as it now sits in
         // `finalisedOutgoingCoins` — the transferable form, time set.
         assert_eq!(handed_over, vec![coin.anchored(publication.root)]);
-        assert_eq!(w.state.finalised_index, 1);
+        assert_eq!(w.finalised_count(), 1);
         assert_eq!(
             w.finalised_coins().collect::<Vec<_>>(),
             vec![handed_over[0]]
@@ -3945,7 +3971,7 @@ mod tests {
         assert_eq!(accepted.state, w.state);
         assert_eq!(w.state.anchor, w.state.ledger_state);
         assert_eq!(w.sent_coins(), &[coin]);
-        assert_eq!(w.state.finalised_index, 1);
+        assert_eq!(w.finalised_count(), 1);
     }
 
     /// The sigil commits to Σ — the state it *finalises*, coin already in
@@ -4483,8 +4509,8 @@ mod tests {
                 hex::encode(glass_core::hash::hash_bytes(&keyfile))
             ),
             (
-                1785,
-                "5912cff170fbbc005838e8f16c0e419e6213c09391c41dcc14ebcbc67686a1c8".to_string()
+                1783,
+                "0aa41f34d05556a3aafc471653552269b504de9f50d6b5618e4f9a804ae0851b".to_string()
             )
         );
     }
@@ -4801,7 +4827,7 @@ mod tests {
         assert_eq!(proof.time(), root2);
         assert_eq!(proof.anchor, root2);
         // The old coin opens at its own index against the current two-coin
-        // sent root, below the finalised index, and the proof carries both.
+        // sent root, below the finalised count, and the proof carries both.
         assert_eq!(proof.sent_root, alice.state.sent_root());
         assert_eq!(proof.sent_count, 2);
         assert_eq!(proof.index, 0);
@@ -5056,6 +5082,39 @@ mod tests {
         assert_eq!(tampered(&persisted), Some(WalletError::BadKeyfile));
     }
 
+    #[test]
+    fn reopening_checks_the_finalised_prefix_and_requires_its_record() {
+        let mut wallet = wallet(1);
+        let mut archive = test_archive();
+        wallet.mint(Value(5)).unwrap();
+        let (_, tx) = pay(&mut wallet, Address([2; 32]), Value(1));
+        land(&mut wallet, &mut archive, 1, &tx);
+        wallet.send(Address([3; 32]), Value(1)).unwrap();
+        let bytes = wallet.to_keyfile();
+        assert_eq!(Wallet::from_keyfile(&bytes).unwrap().finalised_count(), 1);
+        for count in [Some(0), Some(2), None] {
+            let mut saved: Persisted<Mock> = glass_core::wire::decode_exact(&bytes).unwrap();
+            match count {
+                Some(count) => {
+                    saved
+                        .account
+                        .finalisation
+                        .as_mut()
+                        .unwrap()
+                        .prepared
+                        .sent_count = count
+                }
+                None => saved.account.finalisation = None,
+            }
+            let tampered = bincode::serde::encode_to_vec(&saved, bincode::config::standard())
+                .expect("serialises");
+            assert_eq!(
+                Wallet::from_keyfile(&tampered).err(),
+                Some(WalletError::BadKeyfile)
+            );
+        }
+    }
+
     /// A publication with nothing pending is a bare ratchet: legal, finalises
     /// no coins, and moves the anchor like any other.
     #[test]
@@ -5072,7 +5131,7 @@ mod tests {
         assert!(!w.ratchet_pending());
         assert_eq!(w.state.anchor, publication.root);
         assert!(w.sent_coins().is_empty());
-        assert_eq!(w.state.finalised_index, 0);
+        assert_eq!(w.finalised_count(), 0);
         assert_eq!(w.ratcheted().len(), 1);
         // And the account can go on to pay.
         w.mint(Value(5)).unwrap();

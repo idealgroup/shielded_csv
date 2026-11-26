@@ -183,7 +183,7 @@ Consensus version 19 introduces deployment-bound requests and sealed detached
 handoffs. The new consensus version derives a new network identity and genesis
 while retaining version 17's DA, Merkle and proof encodings. Use a fresh
 history and wallets, drain pending activity on the earlier demo deployment, and
-reissue requests and contact cards. Keyfiles and backups use format 33.
+reissue requests and contact cards. Version 19 used keyfile format 33. Version 20 uses keyfile format 34. Version 21 removes the finalised count from the account commitment and uses keyfile format 35. Start a fresh network history and wallet for version 21.
 
 The wallet's full **sigil** represents an **account-state transition**
 (`crates/core/src/claim/sigil/mod.rs`).
@@ -285,8 +285,8 @@ what a rewrite cannot survive is the pair of bindings over it. The `identifier` 
 state, whose hash binds the sender identity, balance and public key, and the
 authenticated append index.
 The account's two coin sets are **accumulators over coin leaves**,
-and `cm(σ)` binds their roots (`AccountState::{received_root, sent_root}`)
-and the **finalised index**, so the sigil signs a state's coins' terms onto
+and `cm(σ)` binds their roots (`AccountState::{received_root, sent_root}`),
+so the sigil signs a state's coins' terms onto
 DA through them. A coin has two leaf forms, both protocol format: its
 **outgoing leaf** `H(0x24 ‖ identifier ‖ payee ‖ amount)` (`Coin::outgoing_leaf`),
 immutable and untimed, which the sender's accumulator holds and a coin proof
@@ -298,9 +298,11 @@ whole leaf (`SmtAccumulator::insert`, the primitive the window SMT's
 `append` also goes through), so the root binds every received coin's terms
 and time — what a fork rollback needs to find the credits that sat in the
 rolled-back history. `sent_coins` is one append-only MMR over every coin the
-account has ever sent, in order, and `finalised_index` is the watermark:
-coins below it are finalised, and the rest are pending outgoing coins.
-A ratchet moves the watermark to the end of the list and
+account has ever sent, in order. The state records no finalised count: a
+coin is finalised once a sigil committing to a sent root that contains it is
+published, and a coin proof shows that by opening its leaf below the count
+the prepared sigil exposes. The wallet keeps the count its last ratcheted
+sigil committed to as bookkeeping (`Wallet::finalised_count`). A ratchet
 touches no leaf, so a coin's leaf is fixed when it is sent (its `anchor`
 field is the empty root in the sender's accumulator, always). The state
 holds **no coins**: `AccountState::received` is the SMT root,
@@ -727,7 +729,7 @@ the same values.
 
   | Tag | Preimage after the tag | Function |
   |---|---|---|
-  | `0x20` | identity ‖ balance_le ‖ pubkey ‖ nullifier_pubkey ‖ ledger_state ‖ anchor ‖ received_root ‖ sent_root ‖ finalised_index_le ‖ blind_le | `AccountState::commit`, the commitment `cm(σ)` a sigil signs |
+  | `0x20` | identity ‖ balance_le ‖ pubkey ‖ nullifier_pubkey ‖ ledger_state ‖ anchor ‖ received_root ‖ sent_root ‖ blind_le | `AccountState::commit`, the commitment `cm(σ)` a sigil signs |
   | `0x21` | identity ‖ balance_le ‖ pubkey | `AccountState::hash`, the base of coin identifiers |
   | `0x22` | account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le | `coin_identifier` |
   | `0x23` | identifier ‖ recipient ‖ amount_le ‖ anchor | `Coin::received_leaf` |
@@ -743,6 +745,7 @@ the same values.
   | `0x2d` | network ‖ root | the message a validator's root signature is over (`validator.rs`) |
   | `0x2e` | (anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖ nonce){count})+ | `block_body_digest`, a validator-sequenced block's body: the `0x26` preimage without the publisher and the response |
   | `0x2f` | left ‖ right | `hash_pair`, an internal node of the history and sent-coin MMRs and of a block's sigil tree (`hash.rs`) |
+  | `0x30` | txid ‖ vout_le32 | `deposit_coin_identifier`, a deposit coin's identifier `H_dep` ([spec](spec.md#deposit-coin)); `txid` in Bitcoin's internal byte order. Reserved: the ledger extracts no deposits yet |
 
   The withdrawal key (`0x0f`) hashes the same fields as the outgoing leaf
   (`0x24`); the tags keep the two apart. None of the untagged forms these

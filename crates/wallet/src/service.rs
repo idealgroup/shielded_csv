@@ -5180,7 +5180,7 @@ impl<P: AccountProver> WalletService<P> {
     /// coin's opening in the sent coins it committed to. The publication
     /// root is the coin's time, so the proof is built from the keyfile alone
     /// once the payment's publication has been ratcheted on; a coin still
-    /// pending sits at or beyond the finalised index and cannot be proven,
+    /// pending sits at or beyond the finalised count and cannot be proven,
     /// though it can be handed over pending ([`Self::deliver`]).
     pub async fn coin_proof(&self, code: CoinCode) -> Result<Proven<P>, Error> {
         Ok(Proven {

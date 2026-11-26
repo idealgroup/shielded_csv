@@ -65,6 +65,30 @@ pub fn coin_identifier(
     hash_bytes(&preimage)
 }
 
+/// Derive a deposit coin's identifier from its L1 outpoint: the spec's
+/// `H_dep(txid, vout)`.
+///
+/// ```text
+/// hash_bytes(0x30 ‖ txid ‖ vout_le32)   // 1 + 32 + 4 = 37 bytes
+/// ```
+///
+/// `txid` is the transaction's 32-byte double-SHA-256 hash in Bitcoin's
+/// internal byte order, the order an outpoint serialises it in, which is the
+/// reverse of the hex a block explorer displays. `vout` is the output index
+/// as an unsigned 32-bit little-endian integer, as in an outpoint.
+///
+/// This preimage is protocol format, reserved for the spec's deposit flow:
+/// the ledger extracts no deposits yet, so nothing calls it outside tests.
+/// Its tag differs from [`coin_identifier`]'s, so no account coin shares a
+/// deposit's identifier without a hash collision.
+pub fn deposit_coin_identifier(txid: [u8; 32], vout: u32) -> CoinId {
+    let mut preimage = [0u8; 37];
+    preimage[0] = tag::DEPOSIT_COIN_IDENTIFIER;
+    preimage[1..33].copy_from_slice(&txid);
+    preimage[33..].copy_from_slice(&vout.to_le_bytes());
+    hash_bytes(&preimage)
+}
+
 /// A coin: `amount` sent to `recipient`, identified by `identifier`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Coin {
@@ -72,12 +96,13 @@ pub struct Coin {
     pub recipient: Address,
     pub amount: Value,
     /// The coin's *time*: a ledger root containing the finalisation of the
-    /// account that sent it — the spec's `c.anchor`. In the sender's
-    /// sent-coin accumulator every coin is untimed (the empty root,
-    /// [`StateRoot::empty`]): a leaf never changes once appended, and
-    /// finalisation is recorded by the account's finalised index instead. A
-    /// coin proof times the coin with the sender's current anchor, and that
-    /// is the form a receiver credits and holds.
+    /// account that sent it — the spec's `c.anchor`. It belongs to the coin
+    /// as a receiver holds it ([`Self::received_leaf`]). The sender's leaf
+    /// ([`Self::outgoing_leaf`]) has no such field. A sender, a pending
+    /// handoff and a coin proof carry the coin with this field empty
+    /// ([`StateRoot::empty`]) by convention; the coin proof supplies the
+    /// time, the publication root of a sigil that finalises the coin
+    /// ([`CoinProof::credited`](crate::relations::coin::CoinProof::credited)).
     pub anchor: StateRoot,
 }
 
@@ -106,8 +131,8 @@ impl Coin {
     }
 
     /// Whether the coin carries a time — a real root, not the empty one. A
-    /// coin as a receiver holds it does; a coin in its sender's accumulator
-    /// never does.
+    /// coin as a receiver holds it does; one a sender or a coin proof
+    /// carries does not.
     pub fn is_finalised(&self) -> bool {
         self.anchor != StateRoot::empty()
     }
@@ -156,8 +181,9 @@ impl Coin {
     /// // 1 ‖  32        ‖ 32        ‖ 8
     /// ```
     ///
-    /// with no time, which a coin proof supplies instead. **Protocol
-    /// format.** The sent root binds every sent coin's terms, so
+    /// with no anchor: [`Self::anchor`] is not part of the preimage, and a
+    /// coin proof supplies the time instead. **Protocol format.** The sent
+    /// root binds every sent coin's terms, so
     /// [`AccountState::commit`](crate::account::AccountState::commit) does
     /// too, and a coin proof that opens a leaf pins all three.
     pub fn outgoing_leaf(&self) -> Digest {
@@ -169,8 +195,8 @@ impl Coin {
         hash_bytes(&bytes)
     }
 
-    /// This coin with its time set to `anchor` — what a ratchet finalises it
-    /// as (`check_advance` in `crate::relations::state_transition`).
+    /// This coin with its time set to `anchor`: what a receiver credits,
+    /// timed at the publication root its coin proof names.
     pub fn anchored(&self, anchor: StateRoot) -> Coin {
         Coin { anchor, ..*self }
     }
@@ -540,5 +566,48 @@ mod tests {
         let mut forged = proof.clone();
         forged.anchor = StateRoot([0xab; 32]);
         assert!(!forged.anchor_is_attested(&tip, &consistency.proof));
+    }
+
+    /// The txid of Bitcoin's genesis coinbase, as explorers display it.
+    const GENESIS_COINBASE_TXID_HEX: &str =
+        "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b";
+
+    fn internal_order(displayed: &str) -> [u8; 32] {
+        let mut txid: [u8; 32] = hex::decode(displayed).unwrap().try_into().unwrap();
+        txid.reverse();
+        txid
+    }
+
+    /// Pin the deposit identifiers of two outpoints of one real transaction,
+    /// so the preimage, the txid byte order and the vout encoding cannot
+    /// drift. Vout 0 encodes the same in either byte order; vout 1 pins the
+    /// little-endian encoding.
+    #[test]
+    fn deposit_coin_identifier_matches_its_test_vectors() {
+        let txid = internal_order(GENESIS_COINBASE_TXID_HEX);
+        assert_eq!(
+            hex::encode(deposit_coin_identifier(txid, 0)),
+            "788d300ad36c2924f7350e88d8336837463b1cf6a8b6d5812f81e3047079b4d1"
+        );
+        assert_eq!(
+            hex::encode(deposit_coin_identifier(txid, 1)),
+            "d9151cc00eb10b18cf2a114f68e9190b4a1032785855e9bf4f79363688d6e2f7"
+        );
+        let mut preimage = vec![0x30];
+        preimage.extend_from_slice(&txid);
+        preimage.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(preimage.len(), 37);
+        assert_eq!(deposit_coin_identifier(txid, 0), hash_bytes(&preimage));
+    }
+
+    #[test]
+    fn deposit_coin_identifiers_bind_the_txid_order_and_the_vout() {
+        let txid = internal_order(GENESIS_COINBASE_TXID_HEX);
+        let id = deposit_coin_identifier(txid, 0);
+        assert_ne!(id, deposit_coin_identifier(txid, 1));
+        assert_ne!(id, deposit_coin_identifier(txid, 1 << 24));
+        let mut displayed = txid;
+        displayed.reverse();
+        assert_ne!(id, deposit_coin_identifier(displayed, 0));
     }
 }

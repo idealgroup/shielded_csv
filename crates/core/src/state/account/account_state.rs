@@ -140,13 +140,6 @@ pub struct AccountState {
     /// bagged root ([`Self::sent_root`]); a coin proof opens one leaf against
     /// it. A leaf never changes once appended.
     pub sent: MmrPeaks,
-    /// How many leading sent coins are finalised: a ratchet sets it to the
-    /// sent count, and nothing else moves it. The coins at index
-    /// `< finalised_index` have been published on-chain in a sigil this
-    /// account has ratcheted on, and a coin proof shows a coin's index below
-    /// this to show it finalised; those at or beyond it are the spec's
-    /// unfinalised `sentCoins`.
-    pub finalised_index: u64,
 }
 
 impl AccountState {
@@ -174,7 +167,6 @@ impl AccountState {
             anchor: ledger_state,
             received: CoinAccumulatorRoot::empty(),
             sent: MmrPeaks::empty(),
-            finalised_index: 0,
         }
     }
 
@@ -196,7 +188,7 @@ impl AccountState {
 
     /// Commitment to this account state, hidden by `blind`. It binds the
     /// identity, balance, current and successor public keys, latest ledger
-    /// root, account anchor, received and sent coin roots, and finalised index.
+    /// root, account anchor, and received and sent coin roots.
     /// A sigil signs this commitment, and an account transition uses it in
     /// its output proof statement.
     ///
@@ -217,7 +209,6 @@ impl AccountState {
             + 32 // ledger_state
             + 32 // anchor
             + 2 * 32 // coin accumulator roots
-            + 8 // finalised_index
             + 16, // blind
         );
         preimage.push(tag::ACCOUNT_COMMITMENT);
@@ -229,7 +220,6 @@ impl AccountState {
         preimage.extend_from_slice(&self.anchor.digest());
         preimage.extend_from_slice(&self.received_root().digest());
         preimage.extend_from_slice(&self.sent_root().digest());
-        preimage.extend_from_slice(&self.finalised_index.to_le_bytes());
         preimage.extend_from_slice(&blind.to_le_bytes());
         AccountStateCommitment(hash_bytes(&preimage))
     }
@@ -257,7 +247,7 @@ impl AccountState {
     /// The ratchet once this state's sigil landed under `published_at`: the
     /// key schedule shifts down one slot (`pubkey` takes `nullifier_pubkey`,
     /// and `upcoming` follows it), `anchor` and `ledger_state` both move to
-    /// `published_at`, and every coin sent so far is finalised. The checks
+    /// `published_at`. The checks
     /// that make it a valid ratchet are
     /// [`ratchet`](crate::relations::state_transition::ratchet)'s.
     pub fn ratchet(&mut self, upcoming: PublicKey, published_at: StateRoot) {
@@ -265,7 +255,6 @@ impl AccountState {
         self.nullifier_pubkey = upcoming;
         self.anchor = published_at;
         self.ledger_state = published_at;
-        self.finalised_index = self.sent_count();
     }
 
     /// Credit `amount` to the balance out of thin air — a bootstrap for the demo
@@ -548,21 +537,15 @@ mod tests {
         assert_eq!(s.balance, Value(MAX_MONEY));
     }
 
-    /// The commitment binds every coin's fields through the roots, and the
-    /// finalised index.
+    /// The commitment binds every coin's fields through the roots.
     #[test]
     fn the_commitment_binds_the_coins_through_their_roots() {
         let mut s = state();
         s.mint(Value(10)).unwrap();
         s.send(Address([2u8; 32]), Value(1)).unwrap();
         s.send(Address([2u8; 32]), Value(2)).unwrap();
-        s.finalised_index = 1;
         let base = s.commit(7);
         assert_eq!(s.clone().commit(7), base);
-
-        let mut finalised = s.clone();
-        finalised.finalised_index = 2;
-        assert_ne!(finalised.commit(7), base);
 
         let mut resent = s.clone();
         resent.sent = MmrPeaks::empty().append(&coin(1, StateRoot::empty()).outgoing_leaf());

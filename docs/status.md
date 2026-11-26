@@ -16,8 +16,7 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   and its latest ledger root. The wallet runs the relation checks and stores
   the resulting account proof.
   Amount checks use `MAX_MONEY` and checked arithmetic. Received coins occupy
-  an SMT keyed by identifier; sent coins occupy an append-only MMR with a
-  `finalised_index`. See [relations](relations.md) and [coin formats](protocol.md).
+  an SMT keyed by identifier; sent coins occupy an append-only MMR. See [relations](relations.md) and [coin formats](protocol.md).
 - The spec's prepared sigils: `finalise` proves `PrepareSigil` over the
   sigil it signs, and once the receipt is held the sender hands each payee a
   `PendingCoin` (prepared sigil, coin opening, receipt) and may go offline.
@@ -95,7 +94,7 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 - **Recursive PCD remains a stub.** The only `AccountProver` is `Mock`, which
   checks each relation in the clear and returns stub proofs. `Account::verify`
   decides the stub with the prover and checks
-  the account's ledger root, anchor, sent root and finalised index. It does
+  the account's ledger root, anchor and sent root. It does
   not open the statement's commitment. A real verifier must authenticate the
   account and prepared-sigil proof statements. Its circuits must bind the
   complete predecessor state and enforce the transition constraints.
@@ -139,6 +138,21 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   bridge's UTXO set at the spammer's L1 fee cost alone. No minimum deposit value
   is specified; the alternatives are a consensus minimum or one deposit account
   per deposit output at one sigil per deposit.
+- **A bridge payout is a deposit output as specified.** The spec defines a
+  [deposit output](spec.md#deposit-coin) as an output paying `BRIDGE_SCRIPT` in
+  a transaction with exactly one `OP_RETURN` whose data is a single 32-byte
+  push. A payout, in the [spec's withdrawal flow](spec.md#withdrawal-flow) and
+  as built (`crates/node/src/payout.rs`), spends from the bridge script, returns
+  its change there, and carries one `OP_RETURN` with a single 32-byte push, the
+  withdrawal key. Its change output therefore meets the definition. Once
+  deposits exist, consensus would mint a deposit coin for every payout's
+  change, addressed to the withdrawal key, which opens as no account's
+  address, so the coin is unreceivable; and the audit that compares credited
+  deposits with payments to `BRIDGE_SCRIPT` would count bridge change as
+  inflow. Nothing is affected today, because deposits are not implemented and
+  the demo does not support them. Before they are, either the deposit-output
+  definition must exclude transactions that spend from `BRIDGE_SCRIPT`, or the
+  payout marker must stop being a lone 32-byte push.
 - **A consistency proof is as long as the history it spans.** It carries a
   hash for every block between its two roots, and the vRPC and the archive
   serve one over any gap: 32 bytes and a hash per block, for anyone who names
@@ -212,15 +226,16 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 
 - **Coin proof statements and handoffs.** The spec's account coin proof
   exposes the coin's public fields, the sent-coin descriptor and length, and
-  the publication root. The spec's MMR descriptor includes its peaks. The
-  implementation sends a count-bound bagged root and the count. Both pending
+  the publication root. The descriptor is the count-bound bagged MMR root and
+  the count, in the spec and the implementation alike. Both pending
   and completed handoffs carry the coin's index and opening so the receiver
   can redo the hash-only membership check. The pending handoff also carries
   the prepared sigil with the signed sigil, exclusion root and its ordinal.
   Recipients can compare the sent-coin commitment, count and publication root
-  to recognise coins proved under the same finalisation. Across finalisations,
-  a matching subtree hash that recipients can see or reconstruct at the same
-  position is evidence of shared sent-coin history. A pending coin's receipt
+  to recognise coins proved under the same finalisation. Across finalisations
+  an unchanged nonempty root directly links snapshots, and a later opening may reveal the peaks of an earlier root; a subtree hash that two membership paths
+  contain, or let their holders compute, at the same position is evidence of
+  shared sent-coin history. A pending coin's receipt
   is a promise checked under a pinned key. Publication evidence comes from
   the ledger. Anyone can sign a demo receipt because the demo publisher's
   secret key is public.
@@ -229,13 +244,14 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 
 | Topic | Current implementation | Spec / next decision |
 | --- | --- | --- |
-| Ephemeral keys | BIP32 children derived from `(seed, ID accumulator, index)`, the genesis key included | Spec requests freshly sampled keys; retain this difference explicitly until key generation is changed |
 | Mailbox keys and courier messages | Implemented in the wallet, node and core: an address is the blinded ID `H_bid(id, r)` and its courier mailbox is `H_addr(Q, H_bid(id, r))`, and requests carry the mailbox opening, a nonce and a signature covering the full deployment ID; mailbox list, read and delete are signed, one batch request lists many mailboxes, and list responses are sealed; every courier message is an HPKE envelope, base mode for introductions and recoverable handoffs, optional HPKE-authenticated handoff attribution, and authenticated control messages scoped to one contact; the wallet has a public card (rotatable), introductions with accept and dismiss, per-contact cards, contact updates (strictly later times, applied once, durable rotation retries and courier changes while awaiting peer confirmation, earlier cards kept for verifying attribution, courier-only changes keeping the card, a fresh card only on request, a fresh update to every contact after a restore, due per contact, and to one that accepts an introduction; requests, cancellations and updates open under the contact's current card, with exact applied rotation replays under the previous key accepted solely for re-acknowledgement), signed requests between contacts with cancellation and persisted tombstones (cancellations kept per contact) that also delete the entry from the courier, and a handoff that tells a contact who paid when the user opts in; the keyfile and backup record the issued count and which addresses are the public and contact cards, and a restore collects two addresses beyond the count at courier routes known to the backup and can receive attributed handoffs there without the original contact assignment; a card may name no courier (pay directly only, no messages); each contact's mailboxes are also collected at the courier its last card named, and an unopenable entry on a contact's mailbox is retried by later pulls | Remaining gaps: the backup records no deposit addresses, because the wallet issues none, so a wallet that gains deposit addresses must exclude them from collection; a pending coin credited later and a stored history row do not name an authenticated payer (only a coin credited at once does, `Received::from`); a wallet collects at its own courier (not required), the one set for its contacts, the one a contact's cards name and its session's collection couriers, which name nothing in a card, and a card left at a courier the wallet has since left is no longer collected there. A card-rotation acknowledgement can end collection at the old courier before the peer reads a later courier-only update. Contacts cannot yet be deleted or have a card edited by hand; the wallet sends a fresh update only after a restore, a courier change or the user's request |
 | Range proof naming | A lifetime range's per-window proofs are "tiles" (`RangeNonInclusion::tiles`, `tile_source`, `Checks::tiles`, the "N tiles" the CLI and web wallet print), after the `B`-grid the vRPC cuts them on | The spec calls them SMT snapshots. Rename to `snapshots` (the verb forms to "cover"); it touches about 20 files of code and docs with no wire or behaviour change, so it waits for a quiet moment rather than riding along with a protocol change |
 
 The specification already specifies the received SMT, immutable sent accumulator with
-a finalised watermark, proof-supplied coin time, the hash-bound genesis key,
-history MMR genesis leaf, and archive publication serving. These are not open divergences.
+a count-bound bagged root and no finalised watermark in the state, proof-supplied coin time, the hash-bound genesis key,
+ephemeral keys derived from the seed (BIP32 children of a master bound to
+`(seed, genesis root)`, by rotation index), history MMR genesis leaf, and archive
+publication serving. These are not open divergences.
 
 Archive storage still involves a deliberate tradeoff: it keeps 160-byte sigil
 records (nullifier, commitment, anchor, public nonce, publisher) plus block

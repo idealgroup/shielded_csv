@@ -1062,10 +1062,12 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
+Consensus version 21 removes the finalised index from the account
+commitment, and wallet keyfile and backup format 35 holds that state.
 Consensus version 20 makes an address the account binding alone, and wallet
 keyfile and backup format 34 holds coins and history that pay it.
 Consensus version 19 binds signed payment requests and detached handoffs to
-the deployment. Wallet keyfile and backup format 33 holds its network and
+the deployment. Wallet keyfile and backup format 33 introduced its network and
 signed requests.
 Consensus version 17 binds the configured uniqueness window in the account,
 prepared-sigil and coin proof statements and passes it through every
