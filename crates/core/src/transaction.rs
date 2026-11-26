@@ -62,8 +62,8 @@ impl Transaction {
     /// Deserialise a transaction received by a publisher; `Err` on malformed
     /// bytes or any trailing data after the transaction.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let (tx, read) = bincode::serde::decode_from_slice(bytes, bincode::config::standard())
-            .map_err(|e| e.to_string())?;
+        let (tx, read) =
+            crate::wire::decode_prefix(bytes).ok_or("malformed transaction".to_string())?;
         if read != bytes.len() {
             return Err(format!(
                 "{} trailing byte(s) after transaction",

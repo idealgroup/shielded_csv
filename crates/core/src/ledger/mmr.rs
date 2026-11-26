@@ -903,8 +903,7 @@ mod tests {
 
         // Survives a serde round-trip (the wire path).
         let bytes = bincode::serde::encode_to_vec(&proof, bincode::config::standard()).unwrap();
-        let (wire, _): (MmrConsistencyProof, _) =
-            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
+        let wire: MmrConsistencyProof = crate::wire::decode_exact(&bytes).unwrap();
         assert!(MmrAccumulator::verify_consistency(
             &new_root, &prev_root, &wire
         ));
