@@ -659,7 +659,9 @@ impl Sidecar {
                 ),
             )
         };
-        let (sidecar, _) = crate::wire::decode_prefix::<Self>(&bytes).ok_or_else(incompatible)?;
+        let sidecar: Self = bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
+            .map(|(sidecar, _)| sidecar)
+            .map_err(|_| incompatible())?;
         if sidecar.format != SIDECAR_FORMAT {
             return Err(incompatible());
         }

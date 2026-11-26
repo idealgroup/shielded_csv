@@ -582,7 +582,8 @@ mod tests {
         let absent = key_of(&item(42));
         let compiled = acc.get_non_inclusion_proof(&absent).compile(&absent);
         let bytes = bincode::serde::encode_to_vec(&compiled, bincode::config::standard()).unwrap();
-        let compiled: CompiledNonInclusionProof = crate::wire::decode_exact(&bytes).unwrap();
+        let (compiled, _): (CompiledNonInclusionProof, _) =
+            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
         assert!(SmtAccumulator::verify_compiled_non_inclusion(
             &root, &absent, &compiled
         ));
@@ -612,7 +613,8 @@ mod tests {
         // A stored item proves membership, across a serde round-trip.
         let compiled = acc.compiled_inclusion_proof(&item(3)).unwrap();
         let bytes = bincode::serde::encode_to_vec(&compiled, bincode::config::standard()).unwrap();
-        let compiled: CompiledInclusionProof = crate::wire::decode_exact(&bytes).unwrap();
+        let (compiled, _): (CompiledInclusionProof, _) =
+            bincode::serde::decode_from_slice(&bytes, bincode::config::standard()).unwrap();
         assert!(SmtAccumulator::verify_compiled_inclusion(
             &root,
             &item(3),

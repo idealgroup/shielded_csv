@@ -21,10 +21,7 @@ reads ([consensus](docs/consensus.md)).
 
 `/status` is JSON; proof endpoints return bincode `*Response` types
 (`crates/core/src/vrpc/mod.rs`, `crates/core/src/archive/mod.rs`) that name the
-root they verify under. In every bincode body, request or response, a string or
-byte-buffer length that the bytes received do not back fails the decode
-before anything is allocated for it
-([protocol](docs/protocol.md#bincode-values)). The vRPC and archive hold no key and sign nothing: a
+root they verify under. The vRPC and archive hold no key and sign nothing: a
 response is a hash-only proof, and the client has the root it names signed by
 the [validator](#validator) it pins. Each response that names a root is wrapped
 in an `AttestedResponse { response, consensus, attestation }` (`crates/core/src/validator.rs`):

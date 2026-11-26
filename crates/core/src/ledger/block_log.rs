@@ -67,7 +67,8 @@ fn encode<'a>(entries: impl Iterator<Item = &'a BlockEntry>) -> io::Result<Vec<u
 fn decode(mut bytes: &[u8]) -> Option<VecDeque<BlockEntry>> {
     let mut entries = VecDeque::new();
     while !bytes.is_empty() {
-        let (entry, read) = crate::wire::decode_prefix(bytes)?;
+        let (entry, read) =
+            bincode::serde::decode_from_slice(bytes, bincode::config::standard()).ok()?;
         entries.push_back(entry);
         bytes = &bytes[read..];
     }
