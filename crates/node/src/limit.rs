@@ -51,86 +51,73 @@ enum Budget {
     /// KiB a caller stores at the courier, posts and backups.
     Stored,
     /// Posts to one mailbox, over minutes and over a day.
-    Mailbox([u8; 32]),
-    MailboxDay([u8; 32]),
+    Mailbox,
+    MailboxDay,
 }
 
-/// A quota of `burst` cells, refilled at `per_second`.
-fn quota(burst: u32, per_second: f64) -> Quota {
-    Quota::with_period(Duration::from_secs_f64(1.0 / per_second))
-        .expect("a positive period")
-        .allow_burst(NonZeroU32::new(burst).expect("a positive burst"))
-}
+impl Budget {
+    /// Every budget, in declaration order: [`LIMITERS`]' order.
+    const ALL: [Budget; 9] = [
+        Budget::Reads,
+        Budget::Proofs,
+        Budget::SignedReads,
+        Budget::Listed,
+        Budget::Submits,
+        Budget::Writes,
+        Budget::Stored,
+        Budget::Mailbox,
+        Budget::MailboxDay,
+    ];
 
-struct Limiters {
-    reads: DefaultKeyedRateLimiter<Caller>,
-    proofs: DefaultKeyedRateLimiter<Caller>,
-    signed_reads: DefaultKeyedRateLimiter<Caller>,
-    listed: DefaultKeyedRateLimiter<Caller>,
-    submits: DefaultKeyedRateLimiter<Caller>,
-    writes: DefaultKeyedRateLimiter<Caller>,
-    stored: DefaultKeyedRateLimiter<Caller>,
-    mailbox: DefaultKeyedRateLimiter<(Caller, [u8; 32])>,
-    mailbox_day: DefaultKeyedRateLimiter<(Caller, [u8; 32])>,
-}
-
-impl Limiters {
-    fn new() -> Self {
-        Limiters {
-            reads: RateLimiter::keyed(quota(400, 100.0)),
-            proofs: RateLimiter::keyed(quota(20, 4.0)),
-            signed_reads: RateLimiter::keyed(quota(200, 30.0)),
-            listed: RateLimiter::keyed(quota(512, 64.0)),
-            submits: RateLimiter::keyed(quota(20, 2.0)),
-            writes: RateLimiter::keyed(quota(30, 2.0)),
+    /// Its burst, refilled at a rate per second.
+    fn quota(self) -> (u32, f64) {
+        match self {
+            Budget::Reads => (400, 100.0),
+            Budget::Proofs => (20, 4.0),
+            Budget::SignedReads => (200, 30.0),
+            Budget::Listed => (512, 64.0),
+            Budget::Submits => (20, 2.0),
+            Budget::Writes => (30, 2.0),
             // 32 MiB, refilled in an hour.
-            stored: RateLimiter::keyed(quota(32 * 1024, 32.0 * 1024.0 / 3600.0)),
-            mailbox: RateLimiter::keyed(quota(8, 1.0 / 5.0)),
-            mailbox_day: RateLimiter::keyed(quota(32, 32.0 / 86400.0)),
+            Budget::Stored => (32 * 1024, 32.0 * 1024.0 / 3600.0),
+            Budget::Mailbox => (8, 1.0 / 5.0),
+            Budget::MailboxDay => (32, 32.0 / 86400.0),
         }
-    }
-
-    /// Spend `cost` of `budget` for `caller`; the seconds to wait if it is
-    /// spent. A cost above the budget's burst is charged the burst: it goes
-    /// through once the budget is full.
-    fn spend(&self, caller: Caller, budget: Budget, cost: u32) -> Result<(), u64> {
-        let cost = NonZeroU32::new(cost.max(1)).expect("at least 1");
-        let checked = match budget {
-            Budget::Reads => self.reads.check_key_n(&caller, cost),
-            Budget::Proofs => self.proofs.check_key_n(&caller, cost),
-            Budget::SignedReads => self.signed_reads.check_key_n(&caller, cost),
-            Budget::Listed => self.listed.check_key_n(&caller, cost),
-            Budget::Submits => self.submits.check_key_n(&caller, cost),
-            Budget::Writes => self.writes.check_key_n(&caller, cost),
-            Budget::Stored => self.stored.check_key_n(&caller, cost),
-            Budget::Mailbox(id) => self.mailbox.check_key_n(&(caller, id), cost),
-            Budget::MailboxDay(id) => self.mailbox_day.check_key_n(&(caller, id), cost),
-        };
-        match checked {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(not_until)) => Err(not_until
-                .wait_time_from(DefaultClock::default().now())
-                .as_secs()
-                + 1),
-            Err(capacity) => self.spend(caller, budget, capacity.0),
-        }
-    }
-
-    /// Forget callers whose budgets are full again.
-    fn retain_recent(&self) {
-        self.reads.retain_recent();
-        self.proofs.retain_recent();
-        self.signed_reads.retain_recent();
-        self.listed.retain_recent();
-        self.submits.retain_recent();
-        self.writes.retain_recent();
-        self.stored.retain_recent();
-        self.mailbox.retain_recent();
-        self.mailbox_day.retain_recent();
     }
 }
 
-static LIMITERS: LazyLock<Limiters> = LazyLock::new(Limiters::new);
+/// What a request spends: an amount of a budget, kept per caller, or per
+/// caller and mailbox for the mailbox budgets.
+type Cost = (Budget, Option<[u8; 32]>, u32);
+
+type Limiter = DefaultKeyedRateLimiter<(Caller, Option<[u8; 32]>)>;
+
+/// A limiter per budget, indexed by it.
+static LIMITERS: LazyLock<[Limiter; 9]> = LazyLock::new(|| {
+    Budget::ALL.map(|budget| {
+        let (burst, per_second) = budget.quota();
+        let quota = Quota::with_period(Duration::from_secs_f64(1.0 / per_second))
+            .expect("a positive period")
+            .allow_burst(NonZeroU32::new(burst).expect("a positive burst"));
+        RateLimiter::keyed(quota)
+    })
+});
+
+/// Spend `cost` for `caller`; the seconds to wait if its budget is spent. An
+/// amount above the budget's burst is charged the burst: it goes through
+/// once the budget is full.
+fn spend(caller: Caller, (budget, mailbox, amount): Cost) -> Result<(), u64> {
+    let amount = NonZeroU32::new(amount.max(1)).expect("at least 1");
+    match LIMITERS[budget as usize].check_key_n(&(caller, mailbox), amount) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(not_until)) => Err(not_until
+            .wait_time_from(DefaultClock::default().now())
+            .as_secs()
+            + 1),
+        Err(capacity) => spend(caller, (budget, mailbox, capacity.0)),
+    }
+}
+
 /// The largest request body a refusal reads, to keep its connection, and
 /// the longest it waits for it.
 const DRAIN_BYTES: usize = 64 * 1024;
@@ -178,7 +165,7 @@ fn mailbox(segment: &str) -> Option<[u8; 32]> {
 
 /// What a request costs, by its method, path (as the service receives it)
 /// and headers. A body of unknown length is charged as the largest.
-fn costs(method: &Method, path: &str, headers: &HeaderMap) -> Vec<(Budget, u32)> {
+fn costs(method: &Method, path: &str, headers: &HeaderMap) -> Vec<Cost> {
     let length = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
@@ -195,30 +182,32 @@ fn costs(method: &Method, path: &str, headers: &HeaderMap) -> Vec<(Budget, u32)>
         .any(|s| *s == "non-inclusion-range" || *s == "consistency-roots");
     let read = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
     match (method, segments.as_slice()) {
-        (&Method::POST, ["tx"]) => vec![(Budget::Submits, 1)],
+        (&Method::POST, ["tx"]) => vec![(Budget::Submits, None, 1)],
         // A time, then 128 bytes per mailbox.
         (&Method::POST, ["list"]) => {
             let listed = length.map_or(256, |l| l.saturating_sub(8) / 128);
-            vec![(Budget::Listed, listed.clamp(1, 256) as u32)]
+            vec![(Budget::Listed, None, listed.clamp(1, 256) as u32)]
         }
-        (&Method::PUT, ["backup", _]) => vec![(Budget::Writes, 1), (Budget::Stored, stored)],
+        (&Method::PUT, ["backup", _]) => {
+            vec![(Budget::Writes, None, 1), (Budget::Stored, None, stored)]
+        }
         // The caller's own budgets first, so that a refused post makes no
         // entry for its mailbox: one per mailbox would let a caller fill
         // the limiters' memory by naming new mailboxes.
         (&Method::POST, [segment]) => match mailbox(segment) {
             Some(id) => vec![
-                (Budget::Writes, 1),
-                (Budget::Stored, stored),
-                (Budget::Mailbox(id), 1),
-                (Budget::MailboxDay(id), 1),
+                (Budget::Writes, None, 1),
+                (Budget::Stored, None, stored),
+                (Budget::Mailbox, Some(id), 1),
+                (Budget::MailboxDay, Some(id), 1),
             ],
-            None => vec![(Budget::Writes, 1)],
+            None => vec![(Budget::Writes, None, 1)],
         },
-        _ if proof => vec![(Budget::Proofs, 1)],
+        _ if proof => vec![(Budget::Proofs, None, 1)],
         // Signed courier reads and deletes; the header moves nothing else.
-        (&Method::GET | &Method::DELETE, _) if signed => vec![(Budget::SignedReads, 1)],
-        _ if read => vec![(Budget::Reads, 1)],
-        _ => vec![(Budget::Writes, 1)],
+        (&Method::GET | &Method::DELETE, _) if signed => vec![(Budget::SignedReads, None, 1)],
+        _ if read => vec![(Budget::Reads, None, 1)],
+        _ => vec![(Budget::Writes, None, 1)],
     }
 }
 
@@ -233,14 +222,12 @@ pub async fn limit(request: Request, next: Next) -> Response {
     let Some(caller) = caller(peer, request.headers()) else {
         return next.run(request).await;
     };
+    // Forget callers whose budgets are full again, every so often.
     if SEEN.fetch_add(1, Ordering::Relaxed).is_multiple_of(10_000) {
-        LIMITERS.retain_recent();
+        LIMITERS.iter().for_each(Limiter::retain_recent);
     }
     let costs = costs(request.method(), request.uri().path(), request.headers());
-    let Some(wait) = costs
-        .into_iter()
-        .find_map(|(budget, cost)| LIMITERS.spend(caller, budget, cost).err())
-    else {
+    let Some(wait) = costs.into_iter().find_map(|cost| spend(caller, cost).err()) else {
         return next.run(request).await;
     };
     // Answered here, outside the routers' CORS layers, so a browser could
@@ -297,37 +284,26 @@ mod tests {
 
     #[test]
     fn a_budget_refuses_past_its_burst_per_caller() {
-        let limiters = Limiters::new();
         for _ in 0..20 {
-            limiters.spend(caller(1), Budget::Submits, 1).unwrap();
+            spend(caller(1), (Budget::Submits, None, 1)).unwrap();
         }
-        assert!(limiters.spend(caller(1), Budget::Submits, 1).is_err());
+        assert!(spend(caller(1), (Budget::Submits, None, 1)).is_err());
         // Another caller has its own budget.
-        limiters.spend(caller(2), Budget::Submits, 1).unwrap();
-        // A cost above the burst is charged the burst.
-        limiters.spend(caller(3), Budget::Listed, 10_000).unwrap();
-        assert!(limiters.spend(caller(3), Budget::Listed, 1).is_err());
+        spend(caller(2), (Budget::Submits, None, 1)).unwrap();
+        // An amount above the burst is charged the burst.
+        spend(caller(3), (Budget::Listed, None, 10_000)).unwrap();
+        assert!(spend(caller(3), (Budget::Listed, None, 1)).is_err());
     }
 
     #[test]
     fn a_mailbox_takes_few_posts_from_one_caller() {
-        let limiters = Limiters::new();
+        let post = |n, id| spend(caller(n), (Budget::Mailbox, Some([id; 32]), 1));
         for _ in 0..8 {
-            limiters
-                .spend(caller(1), Budget::Mailbox([7; 32]), 1)
-                .unwrap();
+            post(4, 7).unwrap();
         }
-        assert!(
-            limiters
-                .spend(caller(1), Budget::Mailbox([7; 32]), 1)
-                .is_err()
-        );
-        limiters
-            .spend(caller(1), Budget::Mailbox([8; 32]), 1)
-            .unwrap();
-        limiters
-            .spend(caller(2), Budget::Mailbox([7; 32]), 1)
-            .unwrap();
+        assert!(post(4, 7).is_err());
+        post(4, 8).unwrap();
+        post(5, 7).unwrap();
     }
 
     #[test]
@@ -336,28 +312,28 @@ mod tests {
         let id = "ab".repeat(32);
         assert_eq!(
             costs(&Method::POST, "/tx", &headers),
-            vec![(Budget::Submits, 1)]
+            vec![(Budget::Submits, None, 1)]
         );
         assert_eq!(
             costs(&Method::GET, "/status", &headers),
-            vec![(Budget::Reads, 1)]
+            vec![(Budget::Reads, None, 1)]
         );
         let range = format!("/non-inclusion-range/{id}/{id}");
         assert_eq!(
             costs(&Method::GET, &range, &headers),
-            vec![(Budget::Proofs, 1)]
+            vec![(Budget::Proofs, None, 1)]
         );
         headers.insert(header::CONTENT_LENGTH, (8 + 128 * 256).into());
         assert_eq!(
             costs(&Method::POST, "/list", &headers),
-            vec![(Budget::Listed, 256)]
+            vec![(Budget::Listed, None, 256)]
         );
         headers.insert(header::CONTENT_LENGTH, 1000.into());
         let post = vec![
-            (Budget::Writes, 1),
-            (Budget::Stored, 4),
-            (Budget::Mailbox([0xab; 32]), 1),
-            (Budget::MailboxDay([0xab; 32]), 1),
+            (Budget::Writes, None, 1),
+            (Budget::Stored, None, 4),
+            (Budget::Mailbox, Some([0xab; 32]), 1),
+            (Budget::MailboxDay, Some([0xab; 32]), 1),
         ];
         assert_eq!(costs(&Method::POST, &format!("/{id}"), &headers), post);
         // A percent-encoded mailbox is the same mailbox to the courier.
@@ -365,19 +341,19 @@ mod tests {
         assert_eq!(costs(&Method::POST, &encoded, &headers), post);
         assert_eq!(
             costs(&Method::OPTIONS, &format!("/{id}"), &headers),
-            vec![(Budget::Reads, 1)]
+            vec![(Budget::Reads, None, 1)]
         );
         headers.insert(header::AUTHORIZATION, "Mailbox 00".parse().unwrap());
         let read = costs(&Method::GET, &format!("/{id}"), &headers);
-        assert_eq!(read, vec![(Budget::SignedReads, 1)]);
+        assert_eq!(read, vec![(Budget::SignedReads, None, 1)]);
         // The header buys no other budget.
         assert_eq!(
             costs(&Method::GET, &range, &headers),
-            vec![(Budget::Proofs, 1)]
+            vec![(Budget::Proofs, None, 1)]
         );
         assert_eq!(
             costs(&Method::POST, "/claim", &headers),
-            vec![(Budget::Writes, 1)]
+            vec![(Budget::Writes, None, 1)]
         );
     }
 
