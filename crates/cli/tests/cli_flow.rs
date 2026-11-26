@@ -637,6 +637,7 @@ async fn a_withdrawal_goes_through_the_binary() {
             nodes.index.clone(),
             None,
         )
+        .await
         .unwrap(),
     );
     let bridge_url = serve(bridge::router(bridge.clone())).await;

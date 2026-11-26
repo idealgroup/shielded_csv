@@ -11,7 +11,12 @@
 # scan start height, where it skips the old network's batches.
 # A version change shows as 65 and then 66, so each is handled at most once.
 # Any other failure, a damaged log among them, fails here with the data
-# untouched. The courier's data and the bridge's claim log are never moved.
+# untouched. That includes status 78: a bridge claim log holding a record
+# the node's verifier cannot decode or does not decide, whether written under
+# another verifier or corrupted (the node unit does not restart on it). No
+# ledger rebuild changes that, and the log records payouts, so it is left to
+# an operator. The courier's data and the
+# bridge's claim log are never moved.
 set -euo pipefail
 stage=$1
 data_dir=${2:-/var/lib/glass-faucet-test}

@@ -1055,6 +1055,7 @@ mod tests {
             Default::default(),
             Some(&dir),
         )
+        .await
         .unwrap()
         .with_gate(gate)
         .unwrap();

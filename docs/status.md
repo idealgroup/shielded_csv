@@ -92,16 +92,27 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 
 ## Missing security and functionality
 
-- **Recursive PCD remains a stub.** `Account::verify` calls the stub and checks
+- **Recursive PCD remains a stub.** The only `AccountProver` is `Mock`, which
+  checks each relation in the clear and returns stub proofs. `Account::verify`
+  decides the stub with the prover and checks
   the account's ledger root, anchor, sent root and finalised index. It does
   not open the statement's commitment. A real verifier must authenticate the
   account and prepared-sigil proof statements. Its circuits must bind the
   complete predecessor state and enforce the transition constraints.
-  Account, prepared-sigil and coin proof wrappers check their declared
-  window against the verifier's configuration. A serialized stub proof can
+  `Mock`'s decide methods check the account, prepared-sigil and coin proof
+  statements' declared window against its own, built from the verifier's
+  configuration. A serialized stub proof can
   claim any window, so a real proof backend still needs to bind the configured
   window to every recursive verification and to the exclusion coverage checks.
-  See the [proof boundary](relations.md#proof-boundary).
+  See the [proof boundary](relations.md#proof-boundary). The wallet and
+  `WalletService` are generic over the prover (`*_with_prover`
+  constructors), and so is the node's bridge (`Bridge<S, P = Mock>`,
+  `Bridge::open_with_prover`), whose claim log stores claims of its prover
+  (the `Mock` encoding is unchanged) and is refused on reopen by a prover
+  that does not verify them. The bridge holds handoffs to its ledger's window
+  whatever window its prover holds, and the wallet service checks a new
+  wallet against the network before saving it. The node, CLI and WASM wallet build
+  `Mock` only.
 - **Window consensus is not lifetime account validity.** The ledger enforces
   uniqueness within `B`. The wallet checks a range from its own account anchor;
   the publisher cannot authenticate a client-chosen account anchor without PCD.

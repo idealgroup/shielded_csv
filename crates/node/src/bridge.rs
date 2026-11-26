@@ -100,6 +100,7 @@ use glass_core::hash::Digest;
 use glass_core::ledger::serving::{WithLedger, consistency_between_roots};
 use glass_core::ledger::{SigilStore, StateRoot};
 use glass_core::relations::coin::CoinProof;
+use glass_core::relations::{AccountProver, Mock};
 use glass_core::resource::id::PublicKey;
 use glass_core::vrpc::{self, InclusionStart, VrpcService};
 use std::collections::HashSet;
@@ -118,7 +119,9 @@ const LOCK_WAIT: Duration = Duration::from_secs(1);
 const LOCK_POLL: Duration = Duration::from_millis(2);
 /// Version 1 introduces typed withdrawal destinations and durable LN intent.
 /// Version 2 records the proof's consensus uniqueness window in each claim.
-const STORE_FORMAT: u32 = 2;
+/// Version 3 keeps the coin proof a pending coin's settlement completed, so
+/// its payout is re-decided with the verifier that holds the log.
+const STORE_FORMAT: u32 = 3;
 const FORMAT_FILE: &str = "withdrawals.format";
 /// Largest claim body accepted: a handoff with its Merkle paths, and room
 /// for a PCD-sized proof.
@@ -200,11 +203,11 @@ pub enum ClaimState {
     Rejected { reason: String },
 }
 
-/// A claim the bridge holds.
+/// A claim the bridge holds, its handoff proved by `P`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Record {
+pub struct Record<P: AccountProver = Mock> {
     pub key: Digest,
-    pub claim: WithdrawalClaim,
+    pub claim: WithdrawalClaim<P>,
     pub acknowledgement: Signature,
     /// Unix seconds when the claim was acknowledged.
     pub received_at: u64,
@@ -215,7 +218,57 @@ pub struct Record {
     /// Node identity written before the first outbound payment.
     pub lightning_node: Option<String>,
     pub lightning_fee_limit_sats: Option<u64>,
+    /// The coin proof settlement completed from a pending handoff: the
+    /// evidence that authorised its payout, decided again by the bridge's
+    /// prover on every reopen and before any payment. `None` for a
+    /// completed-proof handoff, whose own proof is that evidence.
+    pub completed: Option<CoinProof<P>>,
 }
+
+impl<P: AccountProver> Record<P> {
+    /// Whether `prover` decides this record under the ledger's consensus
+    /// window `uniqueness_window`: its claim's handoff and, once a pending
+    /// coin's settlement authorised a payout, the coin proof it completed.
+    fn decided(&self, prover: &P, uniqueness_window: u32) -> bool {
+        if !decides(&self.claim, prover, uniqueness_window) {
+            return false;
+        }
+        let payout = match &self.state {
+            ClaimState::Recorded { payout } | ClaimState::LightningPending { payout, .. } => payout,
+            _ => return true,
+        };
+        let CoinHandoff::Pending(pending) = &self.claim.handoff else {
+            return true;
+        };
+        self.completed.as_ref().is_some_and(|proof| {
+            proof.uniqueness_window == uniqueness_window
+                && proof.coin == pending.coin
+                && hex::encode(proof.anchor.digest()) == payout.anchor
+                && prover.verify_coin(proof)
+        })
+    }
+}
+
+/// A current-format claim log holding a record this bridge's prover cannot
+/// decode, or does not decide under its consensus window. Either the log was
+/// written under another verifier (proof system, encoding or window) or its
+/// bytes were corrupted under this one; the node cannot tell which, and one
+/// such record prevents startup. No rebuild of the ledger changes that, so a
+/// node reports it apart from a stale data directory; the operator restores
+/// the log or the verifier it was written under, or moves the log aside
+/// knowing it records payouts.
+#[derive(Debug)]
+pub struct ClaimLogOfAnotherVerifier;
+
+impl std::fmt::Display for ClaimLogOfAnotherVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "a stored claim or its completed coin proof does not decode or verify under this bridge's prover and consensus window",
+        )
+    }
+}
+
+impl std::error::Error for ClaimLogOfAnotherVerifier {}
 
 /// One line of the log.
 #[derive(Serialize, Deserialize)]
@@ -237,6 +290,11 @@ enum LogEntry {
         key: String,
         #[serde(flatten)]
         state: ClaimState,
+        /// The coin proof settlement completed from a pending handoff, in
+        /// its hex form; written with the settlement that authorises the
+        /// payout and kept by later settlements.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completed: Option<String>,
     },
     LightningAttempt {
         key: String,
@@ -252,9 +310,8 @@ enum LogEntry {
     },
 }
 
-#[derive(Default)]
-struct Store {
-    records: Vec<Record>,
+struct Store<P: AccountProver = Mock> {
+    records: Vec<Record<P>>,
     file: Option<File>,
     write_failed: bool,
     signing_order: Vec<Digest>,
@@ -264,6 +321,20 @@ struct Store {
     lightning_hashes: std::collections::HashMap<Digest, Digest>,
     // Drop after the log handle; never unlink a lock file another opener can use.
     _lock: Option<File>,
+}
+
+impl<P: AccountProver> Default for Store<P> {
+    fn default() -> Self {
+        Self {
+            records: Vec::new(),
+            file: None,
+            write_failed: false,
+            signing_order: Vec::new(),
+            spent: HashSet::new(),
+            lightning_hashes: Default::default(),
+            _lock: None,
+        }
+    }
 }
 
 /// Takes the exclusive store lock, waiting up to [`LOCK_WAIT`] for a release.
@@ -286,8 +357,12 @@ fn lock_exclusive(lock: &File, dir: &Path) -> io::Result<()> {
     }
 }
 
-impl Store {
-    fn open(dir: Option<&Path>) -> io::Result<Self> {
+impl<P: AccountProver> Store<P> {
+    /// Open the log under `dir`, refusing it unless `prover` decides every
+    /// stored claim's handoff under `uniqueness_window`: a log is bound to the
+    /// verifier that admitted its claims. A record is never dropped, since
+    /// it carries payout recovery and duplicate-payment protection.
+    fn open(dir: Option<&Path>, prover: &P, uniqueness_window: u32) -> io::Result<Self> {
         let Some(dir) = dir else {
             return Ok(Self::default());
         };
@@ -361,6 +436,13 @@ impl Store {
                 complete += read as u64;
             }
         }
+        if store
+            .records
+            .iter()
+            .any(|record| !record.decided(prover, uniqueness_window))
+        {
+            return Err(io::Error::other(ClaimLogOfAnotherVerifier));
+        }
         let file = OpenOptions::new().append(true).create(true).open(&path)?;
         if torn {
             file.set_len(complete)?;
@@ -387,7 +469,12 @@ impl Store {
                 token,
             } => {
                 let key = parse_digest(&key).ok_or_else(|| invalid("bad key"))?;
-                let claim: WithdrawalClaim = claim.parse().map_err(|_| invalid("bad claim"))?;
+                // The store format matched, so a claim that does not decode
+                // was written under another prover's proof encoding or its
+                // bytes are corrupt; the two look the same here.
+                let claim: WithdrawalClaim<P> = claim
+                    .parse()
+                    .map_err(|_| io::Error::other(ClaimLogOfAnotherVerifier))?;
                 if claim.opening.lightning_invoice().is_some() {
                     let hash =
                         lightning_hash(&claim).ok_or_else(|| invalid("bad Lightning invoice"))?;
@@ -422,6 +509,7 @@ impl Store {
                     transaction: None,
                     lightning_node: None,
                     lightning_fee_limit_sats: None,
+                    completed: None,
                 });
             }
             LogEntry::LightningAttempt {
@@ -467,14 +555,25 @@ impl Store {
                 record.transaction = Some(SignedPayout { tx, fee });
                 self.signing_order.push(key);
             }
-            LogEntry::Settled { key, state } => {
+            LogEntry::Settled {
+                key,
+                state,
+                completed,
+            } => {
                 let key = parse_digest(&key).ok_or_else(|| invalid("bad key"))?;
+                let completed = completed
+                    .map(|text| text.parse::<CoinProof<P>>())
+                    .transpose()
+                    .map_err(|_| io::Error::other(ClaimLogOfAnotherVerifier))?;
                 let record = self
                     .records
                     .iter_mut()
                     .find(|r| r.key == key)
                     .ok_or_else(|| invalid("settlement of an unknown claim"))?;
                 record.state = state;
+                if completed.is_some() {
+                    record.completed = completed;
+                }
             }
         }
         Ok(())
@@ -502,7 +601,7 @@ impl Store {
         Ok(())
     }
 
-    fn put(&mut self, record: Record) {
+    fn put(&mut self, record: Record<P>) {
         if let Some(hash) = lightning_hash(&record.claim) {
             self.lightning_hashes.insert(hash, record.key);
         }
@@ -513,12 +612,34 @@ impl Store {
         }
     }
 
-    fn find(&self, key: &Digest) -> Option<&Record> {
+    fn find(&self, key: &Digest) -> Option<&Record<P>> {
         self.records.iter().find(|r| r.key == *key)
     }
 }
 
-fn lightning_hash(claim: &WithdrawalClaim) -> Option<Digest> {
+/// The consensus uniqueness window a claim's handoff states.
+fn handoff_window<P: AccountProver>(handoff: &CoinHandoff<P>) -> u32 {
+    match handoff {
+        CoinHandoff::Proof(proof) => proof.uniqueness_window,
+        CoinHandoff::Pending(pending) => pending.prepared.uniqueness_window,
+    }
+}
+
+/// Whether `prover` decides `claim`'s handoff, stated under the ledger's
+/// consensus window `uniqueness_window`.
+fn decides<P: AccountProver>(
+    claim: &WithdrawalClaim<P>,
+    prover: &P,
+    uniqueness_window: u32,
+) -> bool {
+    handoff_window(&claim.handoff) == uniqueness_window
+        && match &claim.handoff {
+            CoinHandoff::Proof(proof) => prover.verify_coin(proof),
+            CoinHandoff::Pending(pending) => pending.verify(prover),
+        }
+}
+
+fn lightning_hash<P: AccountProver>(claim: &WithdrawalClaim<P>) -> Option<Digest> {
     claim
         .opening
         .lightning_invoice()
@@ -638,12 +759,37 @@ pub struct Settled {
     pub waiting: usize,
 }
 
-/// The bridge over this node's own ledger view and publication index.
-pub struct Bridge<S: SigilStore> {
+/// A prover a served bridge can hold: an [`AccountProver`] whose proofs can
+/// cross the bridge's tasks.
+pub trait BridgeProver:
+    AccountProver<AccountProof: Send + Sync, SigilProof: Send + Sync, CoinProof: Send + Sync>
+    + Send
+    + Sync
+    + 'static
+{
+}
+
+impl<P> BridgeProver for P where
+    P: AccountProver<AccountProof: Send + Sync, SigilProof: Send + Sync, CoinProof: Send + Sync>
+        + Send
+        + Sync
+        + 'static
+{
+}
+
+/// The bridge over this node's own ledger view and publication index,
+/// deciding every handoff it is given with the prover `P` it holds.
+pub struct Bridge<S: SigilStore, P: AccountProver = Mock> {
     config: BridgeConfig,
+    /// Decides claims on submission and completes and decides pending
+    /// coins on settlement; built once, for the network's consensus window.
+    prover: P,
+    /// The ledger's consensus uniqueness window, read when the bridge opens.
+    /// Every handoff must state it, whatever window `prover` holds.
+    uniqueness_window: u32,
     ledger: Arc<Mutex<VrpcService<S>>>,
     index: PublicationIndex,
-    store: std::sync::Mutex<Store>,
+    store: std::sync::Mutex<Store<P>>,
     /// The L1 key payouts are made from; without one they are recorded only.
     payer: Option<Payer>,
     lightning: Option<Lnd>,
@@ -663,22 +809,64 @@ pub struct Bridge<S: SigilStore> {
 }
 
 /// A shared bridge handle.
-pub type SharedBridge<S> = Arc<Bridge<S>>;
+pub type SharedBridge<S, P = Mock> = Arc<Bridge<S, P>>;
 
 impl<S: SigilStore> Bridge<S> {
     /// A bridge whose log lives under `dir`, reloading what it holds; in
-    /// memory only without one.
-    pub fn open(
+    /// memory only without one. It holds the mock prover for `ledger`'s
+    /// consensus window. A node that knows its consensus passes its prover
+    /// itself ([`Bridge::open_with_prover`]).
+    pub async fn open(
         config: BridgeConfig,
         ledger: Arc<Mutex<VrpcService<S>>>,
         index: PublicationIndex,
         dir: Option<&Path>,
     ) -> io::Result<Self> {
+        let uniqueness_window = ledger_window(&ledger).await;
+        Self::open_with_prover(config, Mock { uniqueness_window }, ledger, index, dir).await
+    }
+}
+
+/// `ledger`'s consensus uniqueness window, read once its lock is free: a
+/// node's scanner may hold it while the bridge opens.
+async fn ledger_window<S: SigilStore>(ledger: &Mutex<VrpcService<S>>) -> u32 {
+    ledger
+        .lock()
+        .await
+        .ledger()
+        .lock()
+        .unwrap()
+        .config()
+        .consensus
+        .uniqueness_window
+}
+
+impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
+    /// [`Bridge::open`], deciding handoffs with `prover`, the prover for
+    /// `ledger`'s consensus. The uniqueness window is read from `ledger`
+    /// itself, waiting for its lock, so it cannot differ from the ledger the
+    /// bridge settles against. Whatever window `prover` holds, a handoff
+    /// stating another window is refused at admission and rejected at
+    /// settlement. A log holding a claim `prover` cannot decode, or does not
+    /// decide under that window, is refused with a
+    /// [`ClaimLogOfAnotherVerifier`] error; a log of another store format
+    /// with an [`io::ErrorKind::InvalidData`] one.
+    pub async fn open_with_prover(
+        config: BridgeConfig,
+        prover: P,
+        ledger: Arc<Mutex<VrpcService<S>>>,
+        index: PublicationIndex,
+        dir: Option<&Path>,
+    ) -> io::Result<Self> {
+        let uniqueness_window = ledger_window(&ledger).await;
+        let store = Store::open(dir, &prover, uniqueness_window)?;
         Ok(Self {
             config,
+            prover,
+            uniqueness_window,
             ledger,
             index,
-            store: std::sync::Mutex::new(Store::open(dir)?),
+            store: std::sync::Mutex::new(store),
             payer: None,
             lightning: None,
             lnurl: None,
@@ -880,11 +1068,11 @@ impl<S: SigilStore> Bridge<S> {
 
     /// The claims held, oldest first: a copy of every record with its
     /// claim, so not for a path that runs per request or per pass.
-    pub fn records(&self) -> Vec<Record> {
+    pub fn records(&self) -> Vec<Record<P>> {
         self.store.lock().unwrap().records.clone()
     }
 
-    pub fn record(&self, key: &Digest) -> Option<Record> {
+    pub fn record(&self, key: &Digest) -> Option<Record<P>> {
         self.store.lock().unwrap().find(key).cloned()
     }
 
@@ -918,7 +1106,7 @@ impl<S: SigilStore> Bridge<S> {
     /// script's dust limit ([`Payer::minimum_value`]) is refused
     /// ([`SubmitError::Unpayable`]), since it would be recorded and
     /// no transaction could ever pay it.
-    pub async fn submit(&self, claim: WithdrawalClaim) -> Result<Acknowledged, SubmitError> {
+    pub async fn submit(&self, claim: WithdrawalClaim<P>) -> Result<Acknowledged, SubmitError> {
         self.submit_with(claim, None).await
     }
 
@@ -930,7 +1118,7 @@ impl<S: SigilStore> Bridge<S> {
     /// spend a token without a claim or admit a claim without one.
     pub async fn submit_with(
         &self,
-        claim: WithdrawalClaim,
+        claim: WithdrawalClaim<P>,
         token: Option<&[u8]>,
     ) -> Result<Acknowledged, SubmitError> {
         let nonce = match (&self.gate, token) {
@@ -941,17 +1129,12 @@ impl<S: SigilStore> Bridge<S> {
         // opening and receipt checks, but defer a policy refusal until we
         // know whether the bridge already holds a claim for this coin: one
         // it admitted earlier stays payable and recoverable.
-        let uniqueness_window = self
-            .ledger
-            .lock()
-            .await
-            .ledger()
-            .lock()
-            .unwrap()
-            .config()
-            .consensus
-            .uniqueness_window;
-        let policy_error = match claim.verify(&self.config.policy, uniqueness_window) {
+        // The ledger's consensus, not the prover's configuration, says which
+        // window a handoff must be stated under.
+        if handoff_window(&claim.handoff) != self.uniqueness_window {
+            return Err(SubmitError::Claim(ClaimError::HandoffRejected));
+        }
+        let policy_error = match claim.verify(&self.config.policy, &self.prover) {
             Ok(()) => {
                 // Part of the admission policy, whatever `min_value` says
                 // and whether or not this bridge has a payer: a recorded
@@ -1105,6 +1288,7 @@ impl<S: SigilStore> Bridge<S> {
             transaction: None,
             lightning_node: None,
             lightning_fee_limit_sats: None,
+            completed: None,
         });
         Ok(Acknowledged {
             key,
@@ -1137,7 +1321,7 @@ impl<S: SigilStore> Bridge<S> {
         let mut settled = Settled::default();
         // Only these are copied: a pass costs what is unsettled, not what
         // the log has ever held.
-        let pending: Vec<Record> = self
+        let pending: Vec<Record<P>> = self
             .store
             .lock()
             .unwrap()
@@ -1150,24 +1334,22 @@ impl<S: SigilStore> Bridge<S> {
             return Ok(settled);
         }
         let ledger = self.ledger.lock().await;
-        let uniqueness_window = ledger
-            .ledger()
-            .lock()
-            .unwrap()
-            .config()
-            .consensus
-            .uniqueness_window;
+        let prover = &self.prover;
         let scanned = ledger.tip_height();
         for record in pending {
             let outcome = match &record.claim.handoff {
-                CoinHandoff::Proof(proof) if proof.verify(uniqueness_window) => {
+                handoff if handoff_window(handoff) != self.uniqueness_window => Outcome::Rejected(
+                    "the handoff is not under this ledger's consensus window".into(),
+                ),
+                CoinHandoff::Proof(proof) if prover.verify_coin(proof) => {
                     Outcome::Proven(proof.clone())
                 }
                 CoinHandoff::Proof(_) => {
                     Outcome::Rejected("completed proof does not verify".into())
                 }
-                CoinHandoff::Pending(pending) => pending_outcome(ledger.ledger(), pending),
+                CoinHandoff::Pending(pending) => pending_outcome(ledger.ledger(), pending, prover),
             };
+            let mut completed = None;
             let state = match outcome {
                 Outcome::Waiting => {
                     settled.waiting += 1;
@@ -1215,6 +1397,9 @@ impl<S: SigilStore> Bridge<S> {
                         recorded_at: now(),
                         lightning: None,
                     };
+                    if let CoinHandoff::Pending(_) = &record.claim.handoff {
+                        completed = Some(*proof);
+                    }
                     if record.claim.opening.lightning_invoice().is_some() {
                         ClaimState::LightningPending {
                             payout,
@@ -1235,6 +1420,7 @@ impl<S: SigilStore> Bridge<S> {
             store.append(&LogEntry::Settled {
                 key: hex::encode(record.key),
                 state: state.clone(),
+                completed: completed.as_ref().map(ToString::to_string),
             })?;
             let held = store
                 .records
@@ -1242,6 +1428,9 @@ impl<S: SigilStore> Bridge<S> {
                 .find(|r| r.key == record.key)
                 .expect("held");
             held.state = state.clone();
+            if completed.is_some() {
+                held.completed = completed;
+            }
             match state {
                 ClaimState::Recorded { .. } => settled.recorded.push(record.key),
                 ClaimState::Expired => settled.expired.push(record.key),
@@ -1277,6 +1466,10 @@ impl<S: SigilStore> Bridge<S> {
                 let ClaimState::LightningPending { payout, .. } = &record.state else {
                     return None;
                 };
+                // Never pay a claim this bridge's prover does not decide.
+                if !record.decided(&self.prover, self.uniqueness_window) {
+                    return None;
+                }
                 Some(LightningClaim {
                     key: record.key,
                     invoice: record
@@ -1387,6 +1580,7 @@ impl<S: SigilStore> Bridge<S> {
                     store.append(&LogEntry::Settled {
                         key: hex::encode(record.key),
                         state: state.clone(),
+                        completed: None,
                     })?;
                     store
                         .records
@@ -1434,6 +1628,7 @@ impl<S: SigilStore> Bridge<S> {
         store.append(&LogEntry::Settled {
             key: hex::encode(record.key),
             state: state.clone(),
+            completed: None,
         })?;
         store
             .records
@@ -1475,6 +1670,8 @@ impl<S: SigilStore> Bridge<S> {
             .filter(|r| {
                 matches!(r.state, ClaimState::Recorded { .. })
                     && r.claim.opening.onchain_script().is_some()
+                    // Never sign a payout this bridge's prover does not decide.
+                    && (r.transaction.is_some() || r.decided(&self.prover, self.uniqueness_window))
             })
             .map(|r| RecordedClaim {
                 key: r.key,
@@ -1706,8 +1903,14 @@ impl<S: SigilStore> Bridge<S> {
     }
 }
 
-/// Settle pending evidence against the canonical local history.
-fn pending_outcome<S: SigilStore>(ledger: &impl WithLedger<S>, pending: &PendingCoin) -> Outcome {
+/// Settle pending evidence against the canonical local history, completing
+/// and deciding the proof with `prover`, the one the bridge holds for the
+/// ledger's consensus window.
+fn pending_outcome<S: SigilStore, P: AccountProver>(
+    ledger: &impl WithLedger<S>,
+    pending: &PendingCoin<P>,
+    prover: &P,
+) -> Outcome<P> {
     let end = pending.prepared.end;
     let start = InclusionStart::After(end);
     let (first, consensus, leaf_count) = ledger.with_ledger(|ledger| {
@@ -1756,13 +1959,11 @@ fn pending_outcome<S: SigilStore>(ledger: &impl WithLedger<S>, pending: &Pending
     else {
         return Outcome::Waiting;
     };
-    match pending.clone().complete(
-        publication,
-        published_at,
-        chain,
-        consensus.uniqueness_window,
-    ) {
-        Ok(proof) if proof.verify(consensus.uniqueness_window) => Outcome::Proven(Box::new(proof)),
+    match pending
+        .clone()
+        .complete(publication, published_at, chain, prover)
+    {
+        Ok(proof) if prover.verify_coin(&proof) => Outcome::Proven(Box::new(proof)),
         Ok(_) => Outcome::Rejected("completed proof does not verify".into()),
         Err(e) => Outcome::Rejected(format!("{e:?}")),
     }
@@ -1798,11 +1999,11 @@ struct RecordedClaim {
     transaction: Option<SignedPayout>,
 }
 
-enum Outcome {
+enum Outcome<P: AccountProver> {
     Waiting,
     Expired,
     Rejected(String),
-    Proven(Box<CoinProof>),
+    Proven(Box<CoinProof<P>>),
 }
 
 // ---- HTTP
@@ -1901,7 +2102,7 @@ struct TransactionResponse {
 }
 
 impl TransactionResponse {
-    fn of(record: &Record) -> Option<Self> {
+    fn of<P: AccountProver>(record: &Record<P>) -> Option<Self> {
         record.transaction.as_ref().map(|signed| Self {
             txid: signed.txid().to_string(),
             fee: record.claim.coin().amount.0 - signed.paid(),
@@ -1994,7 +2195,7 @@ struct PayoutResponse {
     transaction: Option<TransactionResponse>,
 }
 
-fn record_response(record: &Record) -> RecordResponse {
+fn record_response<P: AccountProver>(record: &Record<P>) -> RecordResponse {
     RecordResponse {
         key: hex::encode(record.key),
         script: hex::encode(record.claim.opening.onchain_script().unwrap_or_default()),
@@ -2008,25 +2209,29 @@ fn record_response(record: &Record) -> RecordResponse {
 }
 
 /// The bridge's HTTP API.
-pub fn router<S>(bridge: SharedBridge<S>) -> Router
+pub fn router<S, P>(bridge: SharedBridge<S, P>) -> Router
 where
     S: SigilStore + Send + 'static,
+    P: BridgeProver,
 {
     Router::new()
-        .route("/health", get(health::<S>))
-        .route("/status", get(status::<S>))
-        .route("/claims", post(submit::<S>))
-        .route("/gated-claims", post(submit_gated::<S>))
-        .route("/tokens", post(tokens::<S>))
-        .route("/tokens/check", post(check_token::<S>))
-        .route("/lightning/check", post(check_lightning::<S>))
-        .route("/lightning/address/{address}", get(lightning_address::<S>))
+        .route("/health", get(health::<S, P>))
+        .route("/status", get(status::<S, P>))
+        .route("/claims", post(submit::<S, P>))
+        .route("/gated-claims", post(submit_gated::<S, P>))
+        .route("/tokens", post(tokens::<S, P>))
+        .route("/tokens/check", post(check_token::<S, P>))
+        .route("/lightning/check", post(check_lightning::<S, P>))
+        .route(
+            "/lightning/address/{address}",
+            get(lightning_address::<S, P>),
+        )
         .route(
             "/lightning/address/{address}/invoice/{sats}",
-            get(lightning_address_invoice::<S>),
+            get(lightning_address_invoice::<S, P>),
         )
-        .route("/claims/{key}", get(claim::<S>))
-        .route("/payouts", get(payouts::<S>))
+        .route("/claims/{key}", get(claim::<S, P>))
+        .route("/payouts", get(payouts::<S, P>))
         .with_state(bridge)
         .layer(DefaultBodyLimit::max(MAX_CLAIM_BYTES))
         .layer(crate::rpc::timeout())
@@ -2035,9 +2240,10 @@ where
 
 /// Serve the bridge on `addr`, as every service of a node is served
 /// ([`crate::rpc::serve`]).
-pub async fn serve<S>(bridge: SharedBridge<S>, addr: &str) -> io::Result<()>
+pub async fn serve<S, P>(bridge: SharedBridge<S, P>, addr: &str) -> io::Result<()>
 where
     S: SigilStore + Send + 'static,
+    P: BridgeProver,
 {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     serve_on(listener, bridge, crate::rpc::HEADER_TIMEOUT).await
@@ -2046,21 +2252,23 @@ where
 /// Serve the bridge on `listener`, closing a connection that takes longer
 /// than `header_timeout` to send the head of a request: the node's services
 /// share its file descriptors, so idle connections to one would stop all.
-async fn serve_on<S>(
+async fn serve_on<S, P>(
     listener: tokio::net::TcpListener,
-    bridge: SharedBridge<S>,
+    bridge: SharedBridge<S, P>,
     header_timeout: Duration,
 ) -> io::Result<()>
 where
     S: SigilStore + Send + 'static,
+    P: BridgeProver,
 {
     crate::rpc::serve_with(listener, router(bridge), header_timeout).await
 }
 
 /// Run a settlement pass every [`SETTLE_SECS`], and a payout pass after it.
-pub fn spawn_settler<S>(bridge: SharedBridge<S>)
+pub fn spawn_settler<S, P>(bridge: SharedBridge<S, P>)
 where
     S: SigilStore + Send + 'static,
+    P: BridgeProver,
 {
     tokio::spawn(async move {
         loop {
@@ -2088,9 +2296,10 @@ where
     });
 }
 
-async fn health<S>(State(bridge): State<SharedBridge<S>>) -> impl IntoResponse
+async fn health<S, P>(State(bridge): State<SharedBridge<S, P>>) -> impl IntoResponse
 where
     S: SigilStore + Send + 'static,
+    P: BridgeProver,
 {
     if bridge.store.lock().unwrap().write_failed {
         (
@@ -2102,9 +2311,10 @@ where
     }
 }
 
-async fn status<S>(State(bridge): State<SharedBridge<S>>) -> impl IntoResponse
+async fn status<S, P>(State(bridge): State<SharedBridge<S, P>>) -> impl IntoResponse
 where
     S: SigilStore + Send + 'static,
+    P: BridgeProver,
 {
     let store = bridge.store.lock().unwrap();
     let records = &store.records;
@@ -2154,9 +2364,10 @@ where
     })
 }
 
-async fn submit<S>(State(bridge): State<SharedBridge<S>>, body: Bytes) -> Response
+async fn submit<S, P>(State(bridge): State<SharedBridge<S, P>>, body: Bytes) -> Response
 where
     S: SigilStore + Send + 'static,
+    P: BridgeProver,
 {
     admit(&bridge, &body, None).await
 }
@@ -2164,9 +2375,10 @@ where
 /// `POST /gated-claims`: a withdrawal token and then the claim, in one
 /// body. The token is the RFC's `Token` structure, a fixed length, so the
 /// claim starts right after it.
-async fn submit_gated<S>(State(bridge): State<SharedBridge<S>>, body: Bytes) -> Response
+async fn submit_gated<S, P>(State(bridge): State<SharedBridge<S, P>>, body: Bytes) -> Response
 where
     S: SigilStore + Send + 'static,
+    P: BridgeProver,
 {
     if body.len() < TOKEN_LEN {
         return (
@@ -2181,9 +2393,10 @@ where
 
 /// `POST /tokens/check`: whether a withdrawal token would admit a new coin
 /// now. `204` if so, and on a bridge with no gate; `403` with the reason.
-async fn check_token<S>(State(bridge): State<SharedBridge<S>>, body: Bytes) -> Response
+async fn check_token<S, P>(State(bridge): State<SharedBridge<S, P>>, body: Bytes) -> Response
 where
     S: SigilStore + Send + 'static,
+    P: BridgeProver,
 {
     match bridge.check_token(&body).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -2197,12 +2410,13 @@ struct LightningCheck {
     amount: u64,
 }
 
-async fn check_lightning<S>(
-    State(bridge): State<SharedBridge<S>>,
+async fn check_lightning<S, P>(
+    State(bridge): State<SharedBridge<S, P>>,
     Json(request): Json<LightningCheck>,
 ) -> Response
 where
     S: SigilStore + Send + 'static,
+    P: BridgeProver,
 {
     match bridge
         .check_lightning(&request.invoice, request.amount)
@@ -2214,12 +2428,13 @@ where
 }
 
 /// `GET /lightning/address/{address}`: what the address's service takes.
-async fn lightning_address<S>(
-    State(bridge): State<SharedBridge<S>>,
+async fn lightning_address<S, P>(
+    State(bridge): State<SharedBridge<S, P>>,
     RoutePath(address): RoutePath<String>,
 ) -> Response
 where
     S: SigilStore + Send + 'static,
+    P: BridgeProver,
 {
     match bridge.lightning_address(&address).await {
         Ok(pay) => Json(pay).into_response(),
@@ -2232,12 +2447,13 @@ where
 /// invoice is single-use, and one a shared cache handed two wallets asking
 /// the same amount of the same address would let both spend a coin for a
 /// payout only one claim can have.
-async fn lightning_address_invoice<S>(
-    State(bridge): State<SharedBridge<S>>,
+async fn lightning_address_invoice<S, P>(
+    State(bridge): State<SharedBridge<S, P>>,
     RoutePath((address, sats)): RoutePath<(String, u64)>,
 ) -> Response
 where
     S: SigilStore + Send + 'static,
+    P: BridgeProver,
 {
     let no_store = [(header::CACHE_CONTROL, "no-store")];
     match bridge.lightning_address_invoice(&address, sats).await {
@@ -2253,13 +2469,14 @@ where
 
 /// `POST /tokens`: the withdrawal tokens a post earns. A lookup of the post
 /// is counted against the request's [`Caller`].
-async fn tokens<S>(
-    State(bridge): State<SharedBridge<S>>,
+async fn tokens<S, P>(
+    State(bridge): State<SharedBridge<S, P>>,
     caller: Caller,
     Json(request): Json<TokensRequest>,
 ) -> Response
 where
     S: SigilStore + Send + 'static,
+    P: BridgeProver,
 {
     let Some(gate) = bridge.gate() else {
         return (StatusCode::NOT_FOUND, "this bridge has no post gate").into_response();
@@ -2288,11 +2505,12 @@ where
     }
 }
 
-async fn admit<S>(bridge: &SharedBridge<S>, body: &[u8], token: Option<&[u8]>) -> Response
+async fn admit<S, P>(bridge: &SharedBridge<S, P>, body: &[u8], token: Option<&[u8]>) -> Response
 where
     S: SigilStore + Send + 'static,
+    P: BridgeProver,
 {
-    let Some(claim) = glass_core::wire::decode_exact::<WithdrawalClaim>(body) else {
+    let Some(claim) = glass_core::wire::decode_exact::<WithdrawalClaim<P>>(body) else {
         return (StatusCode::BAD_REQUEST, "not a withdrawal claim").into_response();
     };
     match bridge.submit_with(claim, token).await {
@@ -2325,12 +2543,13 @@ where
     }
 }
 
-async fn claim<S>(
-    State(bridge): State<SharedBridge<S>>,
+async fn claim<S, P>(
+    State(bridge): State<SharedBridge<S, P>>,
     RoutePath(key): RoutePath<String>,
 ) -> Response
 where
     S: SigilStore + Send + 'static,
+    P: BridgeProver,
 {
     let key = match parse_hex32(&key, "key") {
         Ok(key) => key,
@@ -2342,9 +2561,10 @@ where
     }
 }
 
-async fn payouts<S>(State(bridge): State<SharedBridge<S>>) -> impl IntoResponse
+async fn payouts<S, P>(State(bridge): State<SharedBridge<S, P>>) -> impl IntoResponse
 where
     S: SigilStore + Send + 'static,
+    P: BridgeProver,
 {
     // Read in place: this route is open to anyone, and a copy of every
     // record with its claim per request would be theirs to ask for.
@@ -2373,8 +2593,7 @@ mod tests {
     use glass_core::claim::sigil::Nullifier;
     use glass_core::claim::sigil::PublisherKey;
     use glass_core::claim::withdrawal::{WithdrawalOpening, verify_acknowledgement};
-    use glass_core::relations::prepare_sigil::prepare_sigil;
-    use glass_core::relations::state_transition::genesis::genesis;
+    use glass_core::relations::{AccountProver, Mock};
     use glass_core::resource::id::IDSeed;
     use glass_core::resource::value::Value;
     use glass_core::state::account::account_state::sent_coin_opening;
@@ -2386,6 +2605,9 @@ mod tests {
     use secp256k1::SecretKey;
 
     const B: u32 = glass_core::parameters::UNIQUENESS_WINDOW;
+    const MOCK: Mock = Mock {
+        uniqueness_window: B,
+    };
 
     async fn mock_lightning() -> (Lnd, Arc<std::sync::atomic::AtomicUsize>) {
         mock_lightning_paying(Some("5000")).await
@@ -2469,6 +2691,7 @@ mod tests {
         let index = PublicationIndex::default();
         let dir = temp_dir("lightning-recovery");
         let bridge = Bridge::open(config(2), ledger.clone(), index.clone(), Some(&dir))
+            .await
             .unwrap()
             .with_lightning(lnd.clone())
             .unwrap();
@@ -2513,6 +2736,7 @@ mod tests {
         assert_eq!(waiting.lightning_node.as_deref(), Some(lnd.node_id()));
         drop(bridge);
         let bridge = Bridge::open(config(2), ledger, index, Some(&dir))
+            .await
             .unwrap()
             .with_lightning(lnd)
             .unwrap();
@@ -2577,6 +2801,7 @@ mod tests {
         let index = PublicationIndex::default();
         let dir = temp_dir("lightning-amounted");
         let bridge = Bridge::open(config(2), ledger.clone(), index.clone(), Some(&dir))
+            .await
             .unwrap()
             .with_lightning(lnd)
             .unwrap();
@@ -2670,6 +2895,7 @@ mod tests {
             PublicationIndex::default(),
             Some(&dir),
         )
+        .await
         .unwrap()
         .with_lnurl(lnurl.clone());
         assert!(matches!(
@@ -2680,6 +2906,7 @@ mod tests {
         let (lnd, _) = mock_lightning_paying(None).await;
         let bridge = Arc::new(
             Bridge::open(config(2), ledger, PublicationIndex::default(), Some(&dir))
+                .await
                 .unwrap()
                 .with_lightning(lnd)
                 .unwrap()
@@ -2757,6 +2984,7 @@ mod tests {
         let index = PublicationIndex::default();
         let dir = temp_dir("lightning-expiry");
         let bridge = Bridge::open(config(1), ledger.clone(), index.clone(), Some(&dir))
+            .await
             .unwrap()
             .with_lightning(lnd.clone())
             .unwrap();
@@ -2773,6 +3001,7 @@ mod tests {
         assert_eq!(sends.load(Ordering::SeqCst), 0);
         drop(bridge);
         let reopened = Bridge::open(config(1), ledger, index, Some(&dir))
+            .await
             .unwrap()
             .with_lightning(lnd)
             .unwrap();
@@ -2789,11 +3018,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(LOG_FILE), b"{}\n").unwrap();
         assert!(
-            matches!(Store::open(Some(&dir)), Err(error) if error.kind() == io::ErrorKind::InvalidData && error.to_string().contains("older bridge store format"))
+            matches!(Store::<Mock>::open(Some(&dir), &MOCK, B), Err(error) if error.kind() == io::ErrorKind::InvalidData && error.to_string().contains("older bridge store format"))
         );
         std::fs::write(dir.join(FORMAT_FILE), b"1\n").unwrap();
         assert!(
-            matches!(Store::open(Some(&dir)), Err(error) if error.kind() == io::ErrorKind::InvalidData && error.to_string().contains("incompatible bridge store format"))
+            matches!(Store::<Mock>::open(Some(&dir), &MOCK, B), Err(error) if error.kind() == io::ErrorKind::InvalidData && error.to_string().contains("incompatible bridge store format"))
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -2829,13 +3058,28 @@ mod tests {
     }
 
     fn sender_on<S: SigilStore>(
-        mut vrpc: VrpcService<S>,
+        vrpc: VrpcService<S>,
         coins: &[Coin],
         index: usize,
     ) -> (VrpcService<S>, PendingCoin, Vec<u8>) {
+        let window = vrpc.uniqueness_window();
+        sender_under(vrpc, coins, index, window)
+    }
+
+    /// [`sender_on`], proved under `window` whatever the ledger's.
+    fn sender_under<S: SigilStore>(
+        mut vrpc: VrpcService<S>,
+        coins: &[Coin],
+        index: usize,
+        window: u32,
+    ) -> (VrpcService<S>, PendingCoin, Vec<u8>) {
         let seed = IDSeed([5; 32]);
         let (id, state) = genesis_account_state_at(seed, StateRoot::genesis());
-        let mut account = genesis(seed.salt(), state, 0, vrpc.uniqueness_window()).unwrap();
+        let mut account = Mock {
+            uniqueness_window: window,
+        }
+        .genesis(seed.salt(), state, 0)
+        .unwrap();
         for coin in coins {
             account.state.sent = account.state.sent.append(&coin.outgoing_leaf());
         }
@@ -2850,14 +3094,16 @@ mod tests {
         let ancestry = vrpc
             .root_consistency_between(&account.state.ledger_state, &range.root)
             .unwrap();
-        let prepared = prepare_sigil(
+        let prepared = Mock {
+            uniqueness_window: window,
+        }
+        .prepare_sigil(
             &account,
             7,
             signed,
             range.root,
             &range.range,
             &ancestry.proof,
-            vrpc.uniqueness_window(),
         )
         .unwrap();
         let pending = PendingCoin {
@@ -2897,25 +3143,49 @@ mod tests {
                 );
             }
             assert!(matches!(
-                pending_outcome(vrpc.ledger(), &pending),
+                pending_outcome(
+                    vrpc.ledger(),
+                    &pending,
+                    &Mock {
+                        uniqueness_window: vrpc.uniqueness_window(),
+                    },
+                ),
                 Outcome::Waiting
             ));
             if competitor_at_deadline {
                 competitor(&mut vrpc, deadline);
                 assert!(matches!(
-                    pending_outcome(vrpc.ledger(), &pending),
+                    pending_outcome(
+                        vrpc.ledger(),
+                        &pending,
+                        &Mock {
+                            uniqueness_window: vrpc.uniqueness_window(),
+                        },
+                    ),
                     Outcome::Rejected(_)
                 ));
             } else {
                 let root = vrpc.ledger().lock().unwrap().root();
                 vrpc.ingest_block(deadline, [bundle(&[sigil_anchored(600_000, root)])]);
                 assert!(matches!(
-                    pending_outcome(vrpc.ledger(), &pending),
+                    pending_outcome(
+                        vrpc.ledger(),
+                        &pending,
+                        &Mock {
+                            uniqueness_window: vrpc.uniqueness_window(),
+                        },
+                    ),
                     Outcome::Expired
                 ));
                 competitor(&mut vrpc, deadline + 1);
                 assert!(matches!(
-                    pending_outcome(vrpc.ledger(), &pending),
+                    pending_outcome(
+                        vrpc.ledger(),
+                        &pending,
+                        &Mock {
+                            uniqueness_window: vrpc.uniqueness_window(),
+                        },
+                    ),
                     Outcome::Expired
                 ));
             }
@@ -2953,7 +3223,13 @@ mod tests {
                 .is_none()
         );
         assert!(matches!(
-            pending_outcome(vrpc.ledger(), &pending),
+            pending_outcome(
+                vrpc.ledger(),
+                &pending,
+                &Mock {
+                    uniqueness_window: vrpc.uniqueness_window(),
+                },
+            ),
             Outcome::Expired
         ));
     }
@@ -3014,6 +3290,7 @@ mod tests {
             transaction: None,
             lightning_node: None,
             lightning_fee_limit_sats: None,
+            completed: None,
         });
     }
 
@@ -3038,6 +3315,7 @@ mod tests {
             PublicationIndex::default(),
             None,
         )
+        .await
         .unwrap();
         assert!(
             matches!(bridge.with_payer(payer()), Err(e) if e.kind() == io::ErrorKind::InvalidInput)
@@ -3049,6 +3327,7 @@ mod tests {
             PublicationIndex::default(),
             Some(&dir),
         )
+        .await
         .unwrap();
         assert!(bridge.with_payer(payer()).is_ok());
         std::fs::remove_dir_all(dir).unwrap();
@@ -3096,7 +3375,9 @@ mod tests {
         let nullifier = pending.nullifier();
         let vrpc = Arc::new(Mutex::new(vrpc));
         let index = PublicationIndex::default();
-        let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir)).unwrap();
+        let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir))
+            .await
+            .unwrap();
         let claim = WithdrawalClaim {
             handoff: CoinHandoff::Pending(Box::new(pending)),
             opening,
@@ -3131,6 +3412,7 @@ mod tests {
             .unwrap();
         drop(bridge); // crash after sync, before broadcast
         let bridge = Bridge::open(config(1), vrpc, index, Some(&dir))
+            .await
             .unwrap()
             .with_payer(payer())
             .unwrap();
@@ -3267,7 +3549,9 @@ mod tests {
         let (vrpc, _, sigil_bundle) = sender(&coins, 0);
         let vrpc = Arc::new(Mutex::new(vrpc));
         let index = PublicationIndex::default();
-        let bridge = Bridge::open(policy.clone(), vrpc.clone(), index.clone(), Some(&dir)).unwrap();
+        let bridge = Bridge::open(policy.clone(), vrpc.clone(), index.clone(), Some(&dir))
+            .await
+            .unwrap();
         let mut claims = Vec::new();
         for (i, (opening, _)) in withdrawals.into_iter().enumerate() {
             let (_, pending, _) = sender(&coins, i);
@@ -3339,6 +3623,7 @@ mod tests {
         }
         drop(bridge);
         let bridge = Bridge::open(policy.clone(), vrpc, index, Some(&dir))
+            .await
             .unwrap()
             .with_payer(payer())
             .unwrap();
@@ -3488,6 +3773,7 @@ mod tests {
         let vrpc = Arc::new(Mutex::new(vrpc));
         let index = PublicationIndex::default();
         let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir))
+            .await
             .unwrap()
             .with_payer(Payer::new(
                 SecretKey::from_slice(&[7; 32]).unwrap(),
@@ -3593,19 +3879,19 @@ mod tests {
         const CHILD_DIR: &str = "GLASS_TEST_BRIDGE_LOCK_DIR";
         if let Some(dir) = std::env::var_os(CHILD_DIR) {
             assert!(
-                matches!(Store::open(Some(Path::new(&dir))), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+                matches!(Store::<Mock>::open(Some(Path::new(&dir)), &MOCK, B), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
             );
             return;
         }
         let dir = temp_dir("exclusive-store");
-        let mut first = Store::open(Some(&dir)).unwrap();
+        let mut first = Store::<Mock>::open(Some(&dir), &MOCK, B).unwrap();
         // The second opener must not replay or truncate an incomplete write
         // belonging to the active owner, even from a different process.
         let tail = b"{\"event\":";
         first.file.as_mut().unwrap().write_all(tail).unwrap();
         first.file.as_mut().unwrap().sync_data().unwrap();
         assert!(
-            matches!(Store::open(Some(&dir)), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+            matches!(Store::<Mock>::open(Some(&dir), &MOCK, B), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
         );
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -3623,7 +3909,7 @@ mod tests {
         );
         assert_eq!(std::fs::read(dir.join(LOG_FILE)).unwrap(), tail);
         drop(first);
-        let reopened = Store::open(Some(&dir)).unwrap();
+        let reopened = Store::<Mock>::open(Some(&dir), &MOCK, B).unwrap();
         assert_eq!(std::fs::metadata(dir.join(LOG_FILE)).unwrap().len(), 0);
         drop(reopened);
         assert!(
@@ -3652,9 +3938,9 @@ mod tests {
                 })
             })
             .collect();
-        drop(Store::open(Some(&dir)).unwrap());
+        drop(Store::<Mock>::open(Some(&dir), &MOCK, B).unwrap());
         for _ in 0..300 {
-            drop(Store::open(Some(&dir)).unwrap());
+            drop(Store::<Mock>::open(Some(&dir), &MOCK, B).unwrap());
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         for spawner in spawners {
@@ -3669,10 +3955,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(LOG_FILE), b"invalid\n").unwrap();
         assert!(
-            matches!(Store::open(Some(&dir)), Err(error) if error.kind() == io::ErrorKind::InvalidData)
+            matches!(Store::<Mock>::open(Some(&dir), &MOCK, B), Err(error) if error.kind() == io::ErrorKind::InvalidData)
         );
         std::fs::write(dir.join(LOG_FILE), b"").unwrap();
-        drop(Store::open(Some(&dir)).unwrap());
+        drop(Store::<Mock>::open(Some(&dir), &MOCK, B).unwrap());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3686,7 +3972,7 @@ mod tests {
             opening,
         };
         {
-            let mut store = Store::open(Some(&dir)).unwrap();
+            let mut store = Store::<Mock>::open(Some(&dir), &MOCK, B).unwrap();
             store
                 .append(&LogEntry::Claimed {
                     key: hex::encode(claim.key()),
@@ -3699,7 +3985,7 @@ mod tests {
                 })
                 .unwrap();
         }
-        let store = Store::open(Some(&dir)).unwrap();
+        let store = Store::<Mock>::open(Some(&dir), &MOCK, B).unwrap();
         assert_eq!(store.records.len(), 1);
         assert!(store.spent.contains(&"aa".repeat(32)));
         drop(store);
@@ -3709,7 +3995,7 @@ mod tests {
     #[test]
     fn claim_log_recovers_only_an_unterminated_tail() {
         let dir = temp_dir("torn");
-        let mut store = Store::open(Some(&dir)).unwrap();
+        let mut store = Store::<Mock>::open(Some(&dir), &MOCK, B).unwrap();
         store
             .file
             .as_mut()
@@ -3717,12 +4003,12 @@ mod tests {
             .write_all(b"{\"event\":")
             .unwrap();
         drop(store);
-        let recovered = Store::open(Some(&dir)).unwrap();
+        let recovered = Store::<Mock>::open(Some(&dir), &MOCK, B).unwrap();
         assert_eq!(std::fs::metadata(dir.join(LOG_FILE)).unwrap().len(), 0);
         drop(recovered);
         std::fs::write(dir.join(LOG_FILE), b"invalid\n").unwrap();
         assert!(
-            matches!(Store::open(Some(&dir)), Err(e) if e.kind() == io::ErrorKind::InvalidData)
+            matches!(Store::<Mock>::open(Some(&dir), &MOCK, B), Err(e) if e.kind() == io::ErrorKind::InvalidData)
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3734,7 +4020,9 @@ mod tests {
         let nullifier = pending.nullifier();
         let vrpc = Arc::new(Mutex::new(vrpc));
         let index = PublicationIndex::default();
-        let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), None).unwrap();
+        let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), None)
+            .await
+            .unwrap();
         let claim = WithdrawalClaim {
             handoff: CoinHandoff::Pending(Box::new(pending)),
             opening,
@@ -3778,8 +4066,6 @@ mod tests {
 
     #[tokio::test]
     async fn equal_terms_from_independent_withdrawals_settle_once_each() {
-        use glass_core::relations::state_transition::outgoing_coin::update_outgoing_coin_accumulator;
-
         let opening = WithdrawalOpening::Onchain {
             script: p2wpkh(1),
             salt: [1; 32],
@@ -3796,7 +4082,7 @@ mod tests {
             account.state.mint(amount).unwrap();
             let mut debited = account.state.clone();
             let coin = debited.send(opening.commitment(), amount).unwrap();
-            let account = update_outgoing_coin_accumulator(account, debited, coin, B).unwrap();
+            let account = MOCK.send(account, debited, coin).unwrap();
             let range = vrpc
                 .range_non_inclusion(Nullifier::from(account.state.pubkey), &genesis)
                 .unwrap();
@@ -3807,16 +4093,9 @@ mod tests {
                 .root_consistency_between(&genesis, &range.root)
                 .unwrap();
             let pending = PendingCoin {
-                prepared: prepare_sigil(
-                    &account,
-                    7,
-                    signed,
-                    range.root,
-                    &range.range,
-                    &chain.proof,
-                    B,
-                )
-                .unwrap(),
+                prepared: MOCK
+                    .prepare_sigil(&account, 7, signed, range.root, &range.range, &chain.proof)
+                    .unwrap(),
                 coin,
                 index: 0,
                 opening: sent_coin_opening(&[coin], 0).unwrap(),
@@ -3833,7 +4112,9 @@ mod tests {
         let vrpc = Arc::new(Mutex::new(vrpc));
         let index = PublicationIndex::default();
         let dir = temp_dir("independent-withdrawals");
-        let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir)).unwrap();
+        let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir))
+            .await
+            .unwrap();
         for claim in &claims {
             assert!(bridge.submit(claim.clone()).await.unwrap().new);
         }
@@ -3888,7 +4169,9 @@ mod tests {
         let nullifier = pending.nullifier();
         let vrpc = Arc::new(Mutex::new(vrpc));
         let index = PublicationIndex::default();
-        let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), None).unwrap();
+        let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), None)
+            .await
+            .unwrap();
         let claim = WithdrawalClaim {
             handoff: CoinHandoff::Pending(Box::new(pending)),
             opening,
@@ -3919,7 +4202,9 @@ mod tests {
         let vrpc = Arc::new(Mutex::new(vrpc));
         let index = PublicationIndex::default();
         let dir = temp_dir("pays");
-        let bridge = Bridge::open(config(2), vrpc.clone(), index.clone(), Some(&dir)).unwrap();
+        let bridge = Bridge::open(config(2), vrpc.clone(), index.clone(), Some(&dir))
+            .await
+            .unwrap();
         let claim = WithdrawalClaim {
             handoff: CoinHandoff::Pending(Box::new(pending)),
             opening,
@@ -3996,7 +4281,7 @@ mod tests {
                     .proof;
                 (**pending)
                     .clone()
-                    .complete(publication, root, chain, B)
+                    .complete(publication, root, chain, &MOCK)
                     .unwrap()
             }
             _ => unreachable!(),
@@ -4017,7 +4302,9 @@ mod tests {
 
         // Reopened from its log, the bridge holds the same record.
         drop(bridge);
-        let reopened = Bridge::open(config(2), vrpc, index, Some(&dir)).unwrap();
+        let reopened = Bridge::open(config(2), vrpc, index, Some(&dir))
+            .await
+            .unwrap();
         assert_eq!(reopened.record(&claim.key()).unwrap(), record);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -4037,9 +4324,12 @@ mod tests {
         let pruned = Arc::new(Mutex::new(pruned));
         let index = PublicationIndex::default();
         let dir = temp_dir("pruned-claim");
-        let archived_bridge = Bridge::open(config(1), full.clone(), index.clone(), None).unwrap();
-        let pruned_bridge =
-            Bridge::open(config(1), pruned.clone(), index.clone(), Some(&dir)).unwrap();
+        let archived_bridge = Bridge::open(config(1), full.clone(), index.clone(), None)
+            .await
+            .unwrap();
+        let pruned_bridge = Bridge::open(config(1), pruned.clone(), index.clone(), Some(&dir))
+            .await
+            .unwrap();
         let claim = WithdrawalClaim {
             handoff: CoinHandoff::Pending(Box::new(pending.clone())),
             opening: opening.clone(),
@@ -4065,7 +4355,14 @@ mod tests {
             .proof;
         let completed = pending
             .clone()
-            .complete(publication, original_root, chain, window.uniqueness_window)
+            .complete(
+                publication,
+                original_root,
+                chain,
+                &Mock {
+                    uniqueness_window: window.uniqueness_window,
+                },
+            )
             .unwrap();
 
         let recurrence_height = 2 + window.uniqueness_window;
@@ -4110,7 +4407,9 @@ mod tests {
         );
         drop(pruned_bridge);
 
-        let reopened = Bridge::open(config(1), pruned, index, Some(&dir)).unwrap();
+        let reopened = Bridge::open(config(1), pruned, index, Some(&dir))
+            .await
+            .unwrap();
         assert_eq!(reopened.settle().await.unwrap().waiting, 1);
         let completed_claim = WithdrawalClaim {
             handoff: CoinHandoff::Proof(Box::new(completed)),
@@ -4151,7 +4450,9 @@ mod tests {
         );
 
         let vrpc = Arc::new(Mutex::new(vrpc));
-        let bridge = Bridge::open(config(1), vrpc.clone(), index, None).unwrap();
+        let bridge = Bridge::open(config(1), vrpc.clone(), index, None)
+            .await
+            .unwrap();
         let claim = WithdrawalClaim {
             handoff: CoinHandoff::Pending(Box::new(pending)),
             opening,
@@ -4188,7 +4489,9 @@ mod tests {
         let vrpc = Arc::new(Mutex::new(vrpc));
         let index = PublicationIndex::default();
         let dir = temp_dir("paid-policy-change");
-        let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir)).unwrap();
+        let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir))
+            .await
+            .unwrap();
         let claim = WithdrawalClaim {
             handoff: CoinHandoff::Pending(Box::new(pending.clone())),
             opening,
@@ -4208,7 +4511,7 @@ mod tests {
             .proof;
         let proven = WithdrawalClaim {
             handoff: CoinHandoff::Proof(Box::new(
-                pending.complete(publication, root, chain, B).unwrap(),
+                pending.complete(publication, root, chain, &MOCK).unwrap(),
             )),
             opening: claim.opening.clone(),
         };
@@ -4220,11 +4523,12 @@ mod tests {
         let mut scripts = config(1);
         scripts.policy.scripts = vec![ScriptType::P2tr];
         for changed in [minimum, scripts] {
-            let bridge =
-                Bridge::open(changed.clone(), vrpc.clone(), index.clone(), Some(&dir)).unwrap();
+            let bridge = Bridge::open(changed.clone(), vrpc.clone(), index.clone(), Some(&dir))
+                .await
+                .unwrap();
             for retry in [&claim, &proven] {
                 assert!(matches!(
-                    retry.verify(&changed.policy, B),
+                    retry.verify(&changed.policy, &MOCK),
                     Err(ClaimError::Policy(_))
                 ));
                 let recovered = bridge.submit(retry.clone()).await.unwrap();
@@ -4280,9 +4584,235 @@ mod tests {
                 log_len
             );
         }
-        let reopened = Bridge::open(config(1), vrpc, index, Some(&dir)).unwrap();
+        let reopened = Bridge::open(config(1), vrpc, index, Some(&dir))
+            .await
+            .unwrap();
         assert_eq!(reopened.record(&claim.key()).unwrap(), paid_record);
         drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_bridge_opens_while_a_scanner_holds_the_ledger() {
+        // A node starts its scanner before its bridge: the ledger may be
+        // locked while the bridge opens, which must not fail the opening.
+        let ledger = Arc::new(Mutex::new(range_vrpc()));
+        let held = ledger.lock().await;
+        let dir = temp_dir("busy-ledger-open");
+        let opening = tokio::spawn({
+            let (ledger, dir) = (ledger.clone(), dir.clone());
+            async move {
+                Bridge::open_with_prover(
+                    config(1),
+                    MOCK,
+                    ledger,
+                    PublicationIndex::default(),
+                    Some(&dir),
+                )
+                .await
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(!opening.is_finished());
+        drop(held);
+        let bridge = opening.await.unwrap().unwrap();
+        assert_eq!(bridge.uniqueness_window, B);
+        drop(bridge);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_ledger_window_binds_a_bridge_whatever_its_prover() {
+        // A bridge on a ledger with window B, opened with a prover for B + 1.
+        let other = Mock {
+            uniqueness_window: B + 1,
+        };
+        let (opening, coin) = withdrawal(p2wpkh(61), 61, 5_000, 61);
+        let (vrpc, pending, sigil_bundle) = sender_under(range_vrpc(), &[coin], 0, B + 1);
+        assert_eq!(vrpc.uniqueness_window(), B);
+        let nullifier = pending.nullifier();
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending)),
+            opening,
+        };
+        assert_eq!(claim.verify(&WithdrawalPolicy::default(), &other), Ok(()));
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let index = PublicationIndex::default();
+        let bridge = Bridge::open_with_prover(config(1), other, vrpc.clone(), index.clone(), None)
+            .await
+            .unwrap();
+        // The window is the ledger's, not the prover's.
+        assert_eq!(bridge.uniqueness_window, B);
+        // Refused at admission.
+        assert_eq!(
+            bridge.submit(claim.clone()).await,
+            Err(SubmitError::Claim(ClaimError::HandoffRejected))
+        );
+        // Held from an earlier log, it is rejected at settlement, not paid.
+        hold(&bridge, &claim);
+        let root = {
+            let mut vrpc = vrpc.lock().await;
+            vrpc.ingest_block(2, [sigil_bundle]);
+            vrpc.inclusion(nullifier).unwrap().root
+        };
+        land(&index, 2, root, nullifier);
+        let settled = bridge.settle().await.unwrap();
+        assert_eq!(settled.rejected, vec![claim.key()]);
+        assert!(bridge.payouts().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_log_whose_claims_do_not_decode_is_of_another_verifier() {
+        // A log of this store format whose claim bytes do not decode here,
+        // whether another prover's encoding wrote them or they are corrupt
+        // (as this test makes them): an operator's problem, not a stale data
+        // directory a ledger rebuild would repair.
+        let (opening, coin) = withdrawal(p2wpkh(62), 62, 5_000, 62);
+        let (vrpc, pending, _) = sender(&[coin], 0);
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending)),
+            opening,
+        };
+        let ledger = Arc::new(Mutex::new(vrpc));
+        let index = PublicationIndex::default();
+        let dir = temp_dir("undecodable-claim-log");
+        let bridge = Bridge::open(config(1), ledger.clone(), index.clone(), Some(&dir))
+            .await
+            .unwrap();
+        bridge.submit(claim).await.unwrap();
+        drop(bridge);
+        let log = std::fs::read_to_string(dir.join(LOG_FILE)).unwrap();
+        let mut rewritten = String::new();
+        for line in log.lines() {
+            let mut entry: serde_json::Value = serde_json::from_str(line).unwrap();
+            if entry["event"] == "claimed" {
+                let claim = &mut entry["claim"];
+                *claim = serde_json::Value::String("00".into());
+            }
+            rewritten.push_str(&entry.to_string());
+            rewritten.push('\n');
+        }
+        assert_ne!(rewritten, log);
+        std::fs::write(dir.join(LOG_FILE), rewritten).unwrap();
+        let refused = Bridge::open(config(1), ledger, index, Some(&dir)).await;
+        assert!(matches!(
+            refused,
+            Err(error) if error
+                .get_ref()
+                .is_some_and(|inner| inner.is::<ClaimLogOfAnotherVerifier>())
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_log_reopens_only_under_a_prover_that_decides_its_claims() {
+        use glass_core::testing::Shim;
+        use std::sync::atomic::Ordering;
+        let accepting = Shim {
+            mock: MOCK,
+            rejects: false,
+            reblind: false,
+            rejects_coins: false,
+            refuses_genesis: false,
+        };
+        let rejecting = Shim {
+            rejects: true,
+            ..accepting
+        };
+        let (lnd, sends) = mock_lightning().await;
+        let invoice = glass_core::testing::lightning_invoice(
+            bitcoin::Network::Signet,
+            [8u8; 32],
+            now(),
+            3_600,
+            None,
+        );
+        let opening = WithdrawalOpening::Lightning {
+            invoice,
+            salt: [8; 32],
+        };
+        let coin = Coin {
+            identifier: [8; 32],
+            recipient: opening.commitment(),
+            amount: Value(5_000),
+            anchor: StateRoot::empty(),
+        };
+        let (ledger, pending, sigil_bundle) = sender(&[coin], 0);
+        let nullifier = pending.nullifier();
+        let ledger = Arc::new(Mutex::new(ledger));
+        let index = PublicationIndex::default();
+        let dir = temp_dir("prover-bound-log");
+        let mock = Bridge::open(config(1), ledger.clone(), index.clone(), Some(&dir))
+            .await
+            .unwrap()
+            .with_lightning(lnd.clone())
+            .unwrap();
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending)),
+            opening,
+        };
+        mock.submit(claim.clone()).await.unwrap();
+        let root = {
+            let mut ledger = ledger.lock().await;
+            ledger.ingest_block(2, [sigil_bundle]);
+            ledger.inclusion(nullifier).unwrap().root
+        };
+        land(&index, 2, root, nullifier);
+        mock.settle().await.unwrap();
+        assert!(matches!(
+            mock.record(&claim.key()).unwrap().state,
+            ClaimState::LightningPending { .. }
+        ));
+        drop(mock);
+
+        // A wire-compatible verifier that rejects the stored proof cannot
+        // reopen the log, so it can never pay from it.
+        let refused = Bridge::open_with_prover(
+            config(1),
+            rejecting,
+            ledger.clone(),
+            index.clone(),
+            Some(&dir),
+        )
+        .await;
+        let of_another_verifier = |error: &io::Error| {
+            error
+                .get_ref()
+                .is_some_and(|inner| inner.is::<ClaimLogOfAnotherVerifier>())
+        };
+        assert!(matches!(refused, Err(error) if of_another_verifier(&error)));
+        // Its settlement is bound to the coin proof it completed: a verifier
+        // that decides the prepared sigil and opening, but not that proof,
+        // cannot reopen the log either.
+        let coin_rejecting = Shim {
+            rejects_coins: true,
+            ..accepting
+        };
+        let refused = Bridge::open_with_prover(
+            config(1),
+            coin_rejecting,
+            ledger.clone(),
+            index.clone(),
+            Some(&dir),
+        )
+        .await;
+        assert!(matches!(refused, Err(error) if of_another_verifier(&error)));
+
+        // Nor does a bridge pay a claim its prover has since come to reject,
+        // the completed coin proof included.
+        let mut accepted =
+            Bridge::open_with_prover(config(1), accepting, ledger, index, Some(&dir))
+                .await
+                .unwrap()
+                .with_lightning(lnd)
+                .unwrap();
+        assert!(accepted.record(&claim.key()).unwrap().completed.is_some());
+        for prover in [rejecting, coin_rejecting] {
+            accepted.prover = prover;
+            accepted.pay_lightning().await.unwrap();
+            assert_eq!(sends.load(Ordering::SeqCst), 0);
+        }
+        drop(accepted);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -4300,14 +4830,16 @@ mod tests {
             .proof;
         let proof = pending
             .clone()
-            .complete(publication, root, chain, B)
+            .complete(publication, root, chain, &MOCK)
             .unwrap();
         let index = PublicationIndex::default();
         land(&index, 2, root, nullifier);
 
         // A bridge on another ledger never had the root: refused.
         let elsewhere = Arc::new(Mutex::new(range_vrpc()));
-        let stranger = Bridge::open(config(1), elsewhere, index.clone(), None).unwrap();
+        let stranger = Bridge::open(config(1), elsewhere, index.clone(), None)
+            .await
+            .unwrap();
         let claim = WithdrawalClaim {
             handoff: CoinHandoff::Proof(Box::new(proof)),
             opening,
@@ -4319,8 +4851,9 @@ mod tests {
 
         // The bridge whose ledger carried it pays at depth 1 at once.
         let dir = temp_dir("proof-repair");
-        let bridge =
-            Bridge::open(config(1), Arc::new(Mutex::new(vrpc)), index, Some(&dir)).unwrap();
+        let bridge = Bridge::open(config(1), Arc::new(Mutex::new(vrpc)), index, Some(&dir))
+            .await
+            .unwrap();
         let mut wrong_pending = pending;
         wrong_pending.prepared.uniqueness_window = B + 1;
         let wrong_pending = WithdrawalClaim {
@@ -4350,7 +4883,11 @@ mod tests {
         if let CoinHandoff::Proof(proof) = &mut equivalent.handoff {
             proof.sent_count += 1;
         }
-        assert!(equivalent.verify(&WithdrawalPolicy::default(), B).is_ok());
+        assert!(
+            equivalent
+                .verify(&WithdrawalPolicy::default(), &MOCK)
+                .is_ok()
+        );
         assert!(bridge.submit(equivalent).await.is_err());
         assert_eq!(
             std::fs::metadata(dir.join(LOG_FILE)).unwrap().len(),
@@ -4382,8 +4919,9 @@ mod tests {
         let (opening, coin) = withdrawal(p2wpkh(3), 3, 5_000, 3);
         let (vrpc, pending, _) = sender(&[coin], 0);
         let vrpc = Arc::new(Mutex::new(vrpc));
-        let bridge =
-            Bridge::open(config(1), vrpc.clone(), PublicationIndex::default(), None).unwrap();
+        let bridge = Bridge::open(config(1), vrpc.clone(), PublicationIndex::default(), None)
+            .await
+            .unwrap();
 
         // Someone else's receipt.
         let mut forged = pending.clone();
@@ -4463,13 +5001,14 @@ mod tests {
         );
         let mut low = config(1);
         low.policy.min_value = Value(400);
-        assert_eq!(small.verify(&low.policy, B), Ok(()));
+        assert_eq!(small.verify(&low.policy, &MOCK), Ok(()));
         let bridge = Bridge::open(
             low,
             Arc::new(Mutex::new(vrpc)),
             PublicationIndex::default(),
             None,
         )
+        .await
         .unwrap();
         assert_eq!(
             bridge.submit(small).await,
@@ -4503,7 +5042,7 @@ mod tests {
         let honest = claim_at(stated);
         // Every one of them verifies as a handoff and carries the receipt.
         assert_eq!(
-            claim_at(u64::MAX).verify(&WithdrawalPolicy::default(), B),
+            claim_at(u64::MAX).verify(&WithdrawalPolicy::default(), &MOCK),
             Ok(())
         );
         let dir = temp_dir("stated-ordinal");
@@ -4514,6 +5053,7 @@ mod tests {
             PublicationIndex::default(),
             Some(&dir),
         )
+        .await
         .unwrap();
         let claimed = || {
             std::fs::read_to_string(dir.join(LOG_FILE))
@@ -4546,6 +5086,7 @@ mod tests {
             PublicationIndex::default(),
             None,
         )
+        .await
         .unwrap();
         assert_eq!(
             behind.submit(honest.clone()).await,
@@ -4594,7 +5135,11 @@ mod tests {
         let nullifier = pending.nullifier();
         let vrpc = Arc::new(Mutex::new(vrpc));
         let index = PublicationIndex::default();
-        let bridge = Arc::new(Bridge::open(config(1), vrpc.clone(), index.clone(), None).unwrap());
+        let bridge = Arc::new(
+            Bridge::open(config(1), vrpc.clone(), index.clone(), None)
+                .await
+                .unwrap(),
+        );
         let claim = WithdrawalClaim {
             handoff: CoinHandoff::Pending(Box::new(pending)),
             opening,
@@ -4672,6 +5217,7 @@ mod tests {
                 PublicationIndex::default(),
                 None,
             )
+            .await
             .unwrap(),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4704,7 +5250,11 @@ mod tests {
         let nullifier = pending.nullifier();
         let vrpc = Arc::new(Mutex::new(vrpc));
         let index = PublicationIndex::default();
-        let bridge = Arc::new(Bridge::open(config(1), vrpc.clone(), index.clone(), None).unwrap());
+        let bridge = Arc::new(
+            Bridge::open(config(1), vrpc.clone(), index.clone(), None)
+                .await
+                .unwrap(),
+        );
         let url = crate::testing::spawn_router(router(bridge.clone())).await;
         let http = reqwest::Client::new();
         let claim = WithdrawalClaim {
@@ -4880,16 +5430,16 @@ mod tests {
                     .root_consistency_between(&StateRoot::genesis(), &range.root)
                     .unwrap();
                 let new = PendingCoin {
-                    prepared: prepare_sigil(
-                        &account,
-                        7,
-                        signed,
-                        range.root,
-                        &range.range,
-                        &ancestry.proof,
-                        B,
-                    )
-                    .unwrap(),
+                    prepared: MOCK
+                        .prepare_sigil(
+                            &account,
+                            7,
+                            signed,
+                            range.root,
+                            &range.range,
+                            &ancestry.proof,
+                        )
+                        .unwrap(),
                     coin,
                     index: 0,
                     opening: old.opening.clone(),
@@ -4897,8 +5447,9 @@ mod tests {
                 };
                 assert_eq!(new.nullifier(), old.nullifier());
                 let vrpc = Arc::new(Mutex::new(vrpc));
-                let bridge =
-                    Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir)).unwrap();
+                let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir))
+                    .await
+                    .unwrap();
                 bridge.submit(old_claim.clone()).await.unwrap();
                 match mode {
                     "expired" => {
@@ -4947,19 +5498,23 @@ mod tests {
                         .unwrap()
                         .proof;
                     replacement.handoff = CoinHandoff::Proof(Box::new(
-                        new.clone().complete(publication, root, chain, B).unwrap(),
+                        new.clone()
+                            .complete(publication, root, chain, &MOCK)
+                            .unwrap(),
                     ));
                     land(&index, replacement_height, root, new.nullifier());
                 }
                 assert_eq!(replacement.key(), old_claim.key());
-                let bridge =
-                    Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir)).unwrap();
+                let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir))
+                    .await
+                    .unwrap();
                 assert!(bridge.submit(replacement.clone()).await.unwrap().new);
                 assert!(!bridge.submit(replacement.clone()).await.unwrap().new);
                 assert_eq!(bridge.records().len(), 1);
                 drop(bridge);
-                let bridge =
-                    Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir)).unwrap();
+                let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir))
+                    .await
+                    .unwrap();
                 assert_eq!(
                     bridge.record(&replacement.key()).unwrap().claim,
                     replacement
@@ -4977,7 +5532,9 @@ mod tests {
                     vec![replacement.key()]
                 );
                 drop(bridge);
-                let bridge = Bridge::open(config(1), vrpc, index, Some(&dir)).unwrap();
+                let bridge = Bridge::open(config(1), vrpc, index, Some(&dir))
+                    .await
+                    .unwrap();
                 let duplicate = bridge.submit(replacement).await.unwrap();
                 assert!(!duplicate.new);
                 assert!(matches!(duplicate.state, ClaimState::Recorded { .. }));
@@ -5001,7 +5558,9 @@ mod tests {
         };
         let index = PublicationIndex::default();
         let vrpc = Arc::new(Mutex::new(vrpc));
-        let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), None).unwrap();
+        let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), None)
+            .await
+            .unwrap();
         bridge.submit(old_claim.clone()).await.unwrap();
         // Leave a gap in DA heights so only the L2 block count can drive expiry.
         let mut height = 10;
@@ -5045,16 +5604,16 @@ mod tests {
                 .root_consistency_between(&StateRoot::genesis(), &range.root)
                 .unwrap();
             let new = PendingCoin {
-                prepared: prepare_sigil(
-                    &account,
-                    7,
-                    signed,
-                    range.root,
-                    &range.range,
-                    &ancestry.proof,
-                    B,
-                )
-                .unwrap(),
+                prepared: MOCK
+                    .prepare_sigil(
+                        &account,
+                        7,
+                        signed,
+                        range.root,
+                        &range.range,
+                        &ancestry.proof,
+                    )
+                    .unwrap(),
                 coin,
                 index: 0,
                 opening: old.opening.clone(),
@@ -5085,8 +5644,11 @@ mod tests {
             .root_consistency_between(&new.prepared.end, &root)
             .unwrap()
             .proof;
-        let proof = new.clone().complete(publication, root, chain, B).unwrap();
-        assert!(proof.verify(B));
+        let proof = new
+            .clone()
+            .complete(publication, root, chain, &MOCK)
+            .unwrap();
+        assert!(MOCK.verify_coin(&proof));
         let proven = WithdrawalClaim {
             handoff: CoinHandoff::Proof(Box::new(proof)),
             opening,
@@ -5112,6 +5674,7 @@ mod tests {
             PublicationIndex::default(),
             Some(&dir),
         )
+        .await
         .unwrap();
         bridge
             .submit(WithdrawalClaim {
@@ -5127,8 +5690,9 @@ mod tests {
             .unwrap();
         f.write_all(b"{\"event\":\"settled\",\"key\":\"ab").unwrap();
         drop(f);
-        let reopened =
-            Bridge::open(config(1), vrpc, PublicationIndex::default(), Some(&dir)).unwrap();
+        let reopened = Bridge::open(config(1), vrpc, PublicationIndex::default(), Some(&dir))
+            .await
+            .unwrap();
         assert_eq!(reopened.records().len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -5174,16 +5738,16 @@ mod tests {
                     .root_consistency_between(&StateRoot::genesis(), &range.root)
                     .unwrap();
                 let new = PendingCoin {
-                    prepared: prepare_sigil(
-                        &account,
-                        7,
-                        signed,
-                        range.root,
-                        &range.range,
-                        &ancestry.proof,
-                        B,
-                    )
-                    .unwrap(),
+                    prepared: MOCK
+                        .prepare_sigil(
+                            &account,
+                            7,
+                            signed,
+                            range.root,
+                            &range.range,
+                            &ancestry.proof,
+                        )
+                        .unwrap(),
                     coin,
                     index: 0,
                     opening: old.opening.clone(),
@@ -5191,8 +5755,9 @@ mod tests {
                 };
                 let vrpc = Arc::new(Mutex::new(vrpc));
                 // The original policy admits and acknowledges the claim.
-                let bridge =
-                    Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir)).unwrap();
+                let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir))
+                    .await
+                    .unwrap();
                 assert!(bridge.submit(old_claim.clone()).await.unwrap().new);
                 if mode == "expired" {
                     assert_eq!(
@@ -5226,7 +5791,9 @@ mod tests {
                         .unwrap()
                         .proof;
                     replacement.handoff = CoinHandoff::Proof(Box::new(
-                        new.clone().complete(publication, root, chain, B).unwrap(),
+                        new.clone()
+                            .complete(publication, root, chain, &MOCK)
+                            .unwrap(),
                     ));
                 }
 
@@ -5234,11 +5801,12 @@ mod tests {
                 let mut tightened = config(1);
                 tightened.policy.min_value = Value(6_000);
                 assert!(matches!(
-                    replacement.verify(&tightened.policy, B),
+                    replacement.verify(&tightened.policy, &MOCK),
                     Err(ClaimError::Policy(_))
                 ));
-                let bridge =
-                    Bridge::open(tightened, vrpc.clone(), index.clone(), Some(&dir)).unwrap();
+                let bridge = Bridge::open(tightened, vrpc.clone(), index.clone(), Some(&dir))
+                    .await
+                    .unwrap();
                 // Holding the key relaxes nothing but the policy.
                 let mut wrong_opening = replacement.clone();
                 match &mut wrong_opening.opening {
@@ -5285,7 +5853,9 @@ mod tests {
         let vrpc = Arc::new(Mutex::new(vrpc));
         let index = PublicationIndex::default();
         let dir = temp_dir("held-policy-acknowledged");
-        let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir)).unwrap();
+        let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir))
+            .await
+            .unwrap();
         let claim = WithdrawalClaim {
             handoff: CoinHandoff::Pending(Box::new(pending)),
             opening,
@@ -5295,7 +5865,9 @@ mod tests {
         let log_len = std::fs::metadata(dir.join(LOG_FILE)).unwrap().len();
         let mut tightened = config(1);
         tightened.policy.scripts = vec![ScriptType::P2tr];
-        let bridge = Bridge::open(tightened, vrpc.clone(), index.clone(), Some(&dir)).unwrap();
+        let bridge = Bridge::open(tightened, vrpc.clone(), index.clone(), Some(&dir))
+            .await
+            .unwrap();
         let again = bridge.submit(claim.clone()).await.unwrap();
         assert!(!again.new);
         assert_eq!(again.acknowledgement, acknowledged.acknowledgement);

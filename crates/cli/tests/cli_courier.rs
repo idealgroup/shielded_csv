@@ -326,9 +326,7 @@ async fn courier_delivery_and_receive_through_the_binary() {
             .parse::<glass_wallet::message::DetachedHandoff>()
             .is_ok()
     );
-    let mut forged = load(&alice_key)
-        .coin_proof(&code.parse().unwrap(), WINDOW)
-        .unwrap();
+    let mut forged = load(&alice_key).coin_proof(&code.parse().unwrap()).unwrap();
     forged.anchor = StateRoot([0xab; 32]);
     let first = nodes.courier.list(&bob.opening().mailbox(), 0).unwrap()[0].posted_at;
     nodes

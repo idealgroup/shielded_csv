@@ -1,12 +1,21 @@
 //! Ratchet: the transition run once the sigil finalising Σ_i is published.
 //! Shifts the key schedule down one slot and moves Σ_i's outgoing coins into
 //! the finalised set.
-
-use crate::{
-    account::AccountState,
-    ledger::SigilInclusion,
-    relations::{RelationError, ensure, prepare_sigil::PreparedSigil},
-};
+//!
+//! [`AccountProver::ratchet`](crate::relations::AccountProver::ratchet)
+//! checks that `ratcheted` is `finalised` (Σ_i) correctly ratcheted, from the
+//! prepared sigil (ξ_i) that published it, with `blind` opening ξ_i's
+//! commitment to Σ_i's plaintext fields. The output statement uses the
+//! account's proof blind to commit to `ratcheted`.
+//!
+//! PCD must verify `prepared` as Ratchet's recursive predecessor and open its
+//! exact sigil commitment to the input state. The host also runs its existing
+//! account sanity check. `publication` is the evidence that ξ_i landed,
+//! checked against the prover's consensus window `B` (a public input) by
+//! `verify_sigil`, which `check_advance` runs. `sigil_chain` proves the
+//! publication root extends the root the exclusion evidence ended at, and
+//! `ledger_consistency` that it extends Σ_i's ledger state; a wallet signs
+//! against the ledger state it holds, so it passes one proof twice.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RatchetProof;
@@ -22,59 +31,11 @@ impl RatchetProof {
     }
 }
 
-/// Check that `claimed` is `finalised` (Σ_i) correctly ratcheted, from the
-/// prepared sigil (ξ_i) that published it, with `blind` opening ξ_i's
-/// commitment to Σ_i's plaintext fields. The output statement uses the
-/// account's proof blind to commit to `ratcheted`.
-///
-/// PCD must verify `prepared` as Ratchet's recursive predecessor and open its
-/// exact sigil commitment to the input state. The host also runs its existing
-/// account sanity check. `publication` is the evidence that ξ_i
-/// landed, checked against the consensus window `uniqueness_window` (`B`, a
-/// public input) by `verify_sigil`, which `check_advance` runs. `sigil_chain`
-/// proves the publication root extends the root the exclusion evidence ended
-/// at, and `ledger_consistency` that it extends Σ_i's ledger state; a wallet
-/// signs against the ledger state it holds, so it passes one proof twice.
-#[allow(clippy::too_many_arguments)]
-pub fn ratchet(
-    finalised: super::Account,
-    ratcheted: AccountState,
-    blind: u128,
-    prepared: &PreparedSigil,
-    publication: &SigilInclusion,
-    sigil_chain: impl Into<crate::ledger::mmr::MmrConsistencyProof>,
-    ledger_consistency: impl Into<crate::ledger::mmr::MmrConsistencyProof>,
-    uniqueness_window: u32,
-) -> Result<super::Account, RelationError> {
-    ensure(
-        finalised.verify(uniqueness_window),
-        "finalised account validity proof does not verify",
-    )?;
-
-    super::check_advance(
-        &finalised.state,
-        &ratcheted,
-        prepared,
-        publication,
-        blind,
-        &sigil_chain.into(),
-        &ledger_consistency.into(),
-        uniqueness_window,
-    )?;
-    Ok(super::Account::from_transition(
-        ratcheted,
-        finalised.blind,
-        super::RelationProof::Ratchet(RatchetProof),
-        uniqueness_window,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::claim::coin::Coin;
     use crate::claim::sigil::{Nullifier, Sigil};
-    use crate::relations::prepare_sigil::prepare_sigil;
+    use crate::relations::{AccountProver, Mock, prepare_sigil::PreparedSigil};
     use crate::vrpc::{InclusionResponse, RangeNonInclusionResponse};
     use crate::{
         ledger::StateRoot,
@@ -83,6 +44,9 @@ mod tests {
     };
 
     const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
+    const MOCK: Mock = Mock {
+        uniqueness_window: B,
+    };
 
     /// A coin this account has sent but not yet finalised.
     fn unfinalised_coin() -> Coin {
@@ -128,14 +92,13 @@ mod tests {
         let ledger_consistency = vrpc
             .root_consistency_between(&finalised.state.ledger_state, &range.root)
             .expect("the exclusion root extends the account's ledger state");
-        prepare_sigil(
+        MOCK.prepare_sigil(
             finalised,
             blind,
             sigil,
             range.root,
             &range.range,
             &ledger_consistency.proof,
-            B,
         )
         .unwrap()
     }
@@ -217,19 +180,19 @@ mod tests {
             published_at,
         );
 
-        let account = ratchet(
-            finalised,
-            claimed.clone(),
-            7,
-            &prepared,
-            &publication.inclusion,
-            sigil_chain,
-            consistency,
-            B,
-        )
-        .unwrap();
+        let account = MOCK
+            .ratchet(
+                finalised,
+                claimed.clone(),
+                7,
+                &prepared,
+                &publication.inclusion,
+                sigil_chain,
+                consistency,
+            )
+            .unwrap();
 
-        assert!(account.proof.verify(B));
+        assert!(MOCK.verify_account(&account.proof));
         assert_eq!(account.state.ledger_state, published_at);
         assert_eq!(account.state.anchor, published_at);
     }
@@ -280,17 +243,17 @@ mod tests {
             published_at,
         );
 
-        let account = ratchet(
-            finalised,
-            claimed,
-            7,
-            &prepared,
-            &publication.inclusion,
-            consistency.proof.clone(),
-            consistency,
-            B,
-        )
-        .unwrap();
+        let account = MOCK
+            .ratchet(
+                finalised,
+                claimed,
+                7,
+                &prepared,
+                &publication.inclusion,
+                consistency.proof.clone(),
+                consistency,
+            )
+            .unwrap();
 
         assert_eq!(account.state.anchor, published_at);
         // The proof carries the same anchor: the coins' time.
@@ -308,7 +271,7 @@ mod tests {
             publication.root,
         );
 
-        ratchet(
+        MOCK.ratchet(
             finalised,
             claimed,
             7,
@@ -316,7 +279,6 @@ mod tests {
             &publication.inclusion,
             sigil_chain,
             crate::ledger::mmr::MmrConsistencyProof::identity(),
-            B,
         )
         .unwrap();
     }
@@ -345,7 +307,9 @@ mod tests {
         let (id, first) = crate::testing::genesis_account_at(seed, root);
         let mut twin = first.state.clone();
         twin.nullifier_pubkey = id.ephemeral_privkey(7).derive_pubkey();
-        let twin = super::super::genesis::genesis(seed.salt(), twin, 0, uniqueness_window).unwrap();
+        let twin = Mock { uniqueness_window }
+            .genesis(seed.salt(), twin, 0)
+            .unwrap();
         assert_eq!(twin.state.identity, first.state.identity);
         assert_eq!(twin.state.pubkey, first.state.pubkey);
 
@@ -396,16 +360,16 @@ mod tests {
         let ledger_consistency = vrpc
             .root_consistency_between(&twin.state.ledger_state, &range.root)
             .expect("the exclusion root extends the account's ledger state");
-        prepare_sigil(
-            &twin,
-            blind,
-            twin_sigil,
-            range.root,
-            &range.range,
-            &ledger_consistency.proof,
-            uniqueness_window,
-        )
-        .unwrap();
+        Mock { uniqueness_window }
+            .prepare_sigil(
+                &twin,
+                blind,
+                twin_sigil,
+                range.root,
+                &range.range,
+                &ledger_consistency.proof,
+            )
+            .unwrap();
     }
 
     /// An account's first publication is an ordinary ratchet, whatever
@@ -435,18 +399,18 @@ mod tests {
         let sigil_chain = vrpc
             .root_consistency_between(&prepared.end, &publication_root)
             .expect("a real gap");
-        let account = ratchet(
-            finalised,
-            claimed.clone(),
-            7,
-            &prepared,
-            &publication.inclusion,
-            sigil_chain,
-            chain,
-            B,
-        )
-        .unwrap();
-        assert!(account.verify(B));
+        let account = MOCK
+            .ratchet(
+                finalised,
+                claimed.clone(),
+                7,
+                &prepared,
+                &publication.inclusion,
+                sigil_chain,
+                chain,
+            )
+            .unwrap();
+        assert!(account.verify(&MOCK));
         assert_eq!(account.state, claimed);
     }
 
@@ -488,14 +452,16 @@ mod tests {
             let ledger_consistency = vrpc
                 .root_consistency_between(&finalised.state.ledger_state, &range.root)
                 .expect("the exclusion root extends the account's ledger state");
-            let prepared = prepare_sigil(
+            let prepared = Mock {
+                uniqueness_window: b,
+            }
+            .prepare_sigil(
                 &finalised,
                 blind,
                 sigil,
                 range.root,
                 &range.range,
                 &ledger_consistency.proof,
-                b,
             )
             .unwrap();
             for k in 0..fillers {
@@ -534,7 +500,10 @@ mod tests {
         let sigil_chain = vrpc
             .root_consistency_between(&prepared.end, &publication_root)
             .expect("a real gap");
-        let account = ratchet(
+        let account = Mock {
+            uniqueness_window: b,
+        }
+        .ratchet(
             finalised.clone(),
             claimed.clone(),
             blind,
@@ -542,7 +511,6 @@ mod tests {
             &publication.inclusion,
             sigil_chain,
             ledger_consistency,
-            b,
         )
         .unwrap();
         assert_eq!(account.state, claimed);
@@ -578,19 +546,19 @@ mod tests {
         let sigil_chain = vrpc
             .root_consistency_between(&prepared.end, &publication_root)
             .expect("a real gap");
-        let account = ratchet(
-            finalised.clone(),
-            claimed.clone(),
-            blind,
-            &prepared,
-            &publication.inclusion,
-            sigil_chain,
-            ledger_consistency,
-            B,
-        )
-        .unwrap();
+        let account = MOCK
+            .ratchet(
+                finalised.clone(),
+                claimed.clone(),
+                blind,
+                &prepared,
+                &publication.inclusion,
+                sigil_chain,
+                ledger_consistency,
+            )
+            .unwrap();
 
-        assert!(account.proof.verify(B));
+        assert!(MOCK.verify_account(&account.proof));
         assert_eq!(account.state, claimed);
         assert_eq!(account.proof.anchor, publication_root);
         assert_eq!(claimed.pubkey, finalised.state.nullifier_pubkey);
@@ -638,7 +606,7 @@ mod tests {
         let sigil_chain = vrpc
             .root_consistency_between(&prepared.end, &publication_root)
             .expect("a real gap");
-        ratchet(
+        MOCK.ratchet(
             finalised,
             claimed,
             blind,
@@ -646,7 +614,6 @@ mod tests {
             &publication.inclusion,
             sigil_chain,
             ledger_consistency,
-            B,
         )
         .unwrap();
     }
@@ -679,7 +646,7 @@ mod tests {
             .expect("a real gap");
         // Opened with a different blind than the one the sigil was prepared
         // over.
-        ratchet(
+        MOCK.ratchet(
             finalised,
             claimed,
             7,
@@ -687,7 +654,6 @@ mod tests {
             &publication.inclusion,
             sigil_chain,
             ledger_consistency,
-            B,
         )
         .unwrap();
     }

@@ -1958,6 +1958,17 @@ const EXIT_STALE_DATA: i32 = 65;
 /// it; those exit 1 and are left for an operator.
 const EXIT_LOG_OF_ANOTHER_VERSION: i32 = 66;
 
+/// Exit status (sysexits' `EX_CONFIG`) for a bridge claim log that holds a
+/// claim, or a pending coin's completed proof, this node's prover cannot
+/// decode or does not decide under its consensus window
+/// ([`bridge::ClaimLogOfAnotherVerifier`]): either the node is configured with
+/// another verifier than the one that wrote the log, or the log's bytes are
+/// corrupt, and one such record prevents startup. A ledger rebuild cannot
+/// repair it and a supervisor must not try: the log records payouts, so an
+/// operator restores the log or its verifier, or sets the log aside. A claim log of an older store format exits 65 instead,
+/// with every other stale data directory.
+const EXIT_CLAIM_LOG_OF_ANOTHER_VERIFIER: i32 = 78;
+
 /// The status to exit with when the publisher's log does not open, if the
 /// failure has one of its own. Every other failure, a damaged log among
 /// them, is an ordinary error (status 1).
@@ -1990,12 +2001,32 @@ fn finish_startup(result: anyhow::Result<()>) -> anyhow::Result<()> {
     result
 }
 
+/// The status a data store that does not open exits with, if its failure
+/// has one: a claim log its verifier cannot decode or decide (another
+/// verifier's, or corrupt) its own, any other unreadable
+/// or older-format store the stale-data status.
+fn resume_exit_status(error: &std::io::Error) -> Option<i32> {
+    if error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<bridge::ClaimLogOfAnotherVerifier>())
+    {
+        Some(EXIT_CLAIM_LOG_OF_ANOTHER_VERIFIER)
+    } else if error.kind() == std::io::ErrorKind::InvalidData {
+        Some(EXIT_STALE_DATA)
+    } else {
+        None
+    }
+}
+
 fn resume<T>(opened: std::io::Result<T>, what: &'static str) -> anyhow::Result<T> {
     match opened {
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-            eprintln!("fatal: {what}: {e}");
-            std::process::exit(EXIT_STALE_DATA);
-        }
+        Err(e) => match resume_exit_status(&e) {
+            Some(status) => {
+                eprintln!("fatal: {what}: {e}");
+                std::process::exit(status);
+            }
+            None => Err(e).context(what),
+        },
         opened => opened.context(what),
     }
 }
@@ -2007,7 +2038,7 @@ fn die(e: std::io::Error) -> ! {
 
 /// Spawn every enabled service's HTTP server into `set`; the node exits when
 /// any of them stops.
-fn spawn_servers<D>(
+async fn spawn_servers<D>(
     set: &mut JoinSet<std::io::Result<()>>,
     services: &Services<D>,
     s: &Settings,
@@ -2095,6 +2126,10 @@ where
             depth: cfg.depth,
             policy: cfg.policy.clone(),
         };
+        // The prover every claim is decided with, for this node's consensus.
+        let prover = glass_core::relations::Mock {
+            uniqueness_window: s.consensus.uniqueness_window,
+        };
         let addr = cfg.addr.clone();
         println!(
             "bridge listening on http://{addr} (pubkey {}, depth {}, {})",
@@ -2143,7 +2178,14 @@ where
             WindowHandle::Pruned(v) => {
                 let bridge = paying(
                     resume(
-                        Bridge::open(config, v, services.index.clone(), cfg.data_dir.as_deref()),
+                        Bridge::open_with_prover(
+                            config,
+                            prover,
+                            v,
+                            services.index.clone(),
+                            cfg.data_dir.as_deref(),
+                        )
+                        .await,
                         "opening bridge claim log",
                     )?,
                     payer,
@@ -2156,7 +2198,14 @@ where
             WindowHandle::Full(v) => {
                 let bridge = paying(
                     resume(
-                        Bridge::open(config, v, services.index.clone(), cfg.data_dir.as_deref()),
+                        Bridge::open_with_prover(
+                            config,
+                            prover,
+                            v,
+                            services.index.clone(),
+                            cfg.data_dir.as_deref(),
+                        )
+                        .await,
                         "opening bridge claim log",
                     )?,
                     payer,
@@ -2346,7 +2395,8 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
         Some(explorer::bundles_from_memory(da)),
         None,
         None,
-    )?;
+    )
+    .await?;
     join_servers(set).await
 }
 
@@ -2415,7 +2465,8 @@ async fn run_bitcoin(
         Some(explorer::bundles_from_chain(da)),
         payer,
         lightning,
-    )?;
+    )
+    .await?;
     join_servers(set).await
 }
 
@@ -2427,6 +2478,21 @@ mod publication_recovery_tests;
 mod tests {
     use super::*;
     use glass_core::testing::{bundle, sigil, sigil_anchored, test_publisher};
+
+    #[test]
+    fn a_claim_log_of_another_verifier_is_not_a_stale_data_directory() {
+        // A rebuild answers 65; it cannot change the verifier a claim log
+        // was written under, so that refusal has a status of its own.
+        let other = std::io::Error::other(bridge::ClaimLogOfAnotherVerifier);
+        assert_eq!(resume_exit_status(&other), Some(78));
+        let stale = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "older bridge store format; use a fresh data directory",
+        );
+        assert_eq!(resume_exit_status(&stale), Some(65));
+        let busy = std::io::Error::new(std::io::ErrorKind::WouldBlock, "busy");
+        assert_eq!(resume_exit_status(&busy), None);
+    }
 
     #[test]
     fn payout_funding_key_rejects_both_parities_of_the_da_key() {

@@ -15,6 +15,7 @@ use glass_core::ledger::StateRoot;
 use glass_core::parameters::{
     CONSENSUS_VERSION, Consensus, ConsensusMismatch, InvalidWindowBounds, MAX_MONEY,
 };
+use glass_core::relations::{AccountProver, Mock};
 use glass_core::resource::id::MailboxOpening;
 use glass_core::resource::value::Value;
 use glass_core::validator::ValidatorKey;
@@ -41,6 +42,9 @@ use glass_wallet::{Direction, Network, Status, WalletError, WalletService};
 /// The consensus window every node runs: the smallest window a
 /// network may configure, the maximum anchor age `A`.
 const B: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
+const MOCK: Mock = Mock {
+    uniqueness_window: B,
+};
 
 /// The consensus every node and wallet runs.
 const CONSENSUS: Consensus = Consensus::new(glass_core::parameters::MAX_ANCHOR_AGE, B);
@@ -372,7 +376,7 @@ async fn pays_and_receives_through_the_service() {
     assert_eq!(older.proof.index, 0);
     assert_eq!(older.proof.sent_count, 2);
     assert_eq!(older.proof.anchor, ratcheted.anchored_at);
-    assert!(older.proof.verify(B));
+    assert!(MOCK.verify_coin(&older.proof));
 }
 
 #[tokio::test]
@@ -2338,7 +2342,7 @@ async fn a_junk_handoff_with_a_genuine_receipt_does_not_block_the_genuine_one() 
     // statement whose endpoint is not the sigil's: it fails verification.
     let mut junk = genuine.clone();
     junk.prepared.end = StateRoot([9; 32]);
-    assert!(!junk.prepared.verify(B));
+    assert!(!MOCK.verify_prepared(&junk.prepared));
     assert!(junk.opens_under(&junk.prepared.sent_root, junk.prepared.sent_count));
     // Listed before the genuine handoff, which the payer's pay posted.
     let now = unix_now();
@@ -4207,7 +4211,7 @@ async fn a_failing_courier_entry_does_not_block_the_ones_after_it() {
     // being confused with a proof-service verification failure.
     let mut invalid = proof.clone();
     invalid.coin.amount = Value(1);
-    assert!(!invalid.verify(B));
+    assert!(!MOCK.verify_coin(&invalid));
     courier
         .post(
             &to,
@@ -5162,6 +5166,72 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
         status(&network, &gift).await.unwrap(),
         GiftStatus::Ready { amount: Value(4) }
     );
+    // A configured prover reads the mailbox with its own handoff decoder.
+    let prover = glass_core::testing::Shim {
+        mock: glass_core::relations::Mock {
+            uniqueness_window: network.consensus.uniqueness_window,
+        },
+        rejects: false,
+        reblind: false,
+        rejects_coins: false,
+        refuses_genesis: false,
+    };
+    assert_eq!(
+        WalletService::gift_status_with_prover(&network, ReqwestTransport::shared(), &gift, prover)
+            .await
+            .unwrap(),
+        GiftStatus::Ready { amount: Value(4) }
+    );
+    // Status needs no genesis: a prover that verifies but proves no fresh
+    // account still reads the gift.
+    let genesis_refusing = glass_core::testing::Shim {
+        refuses_genesis: true,
+        ..prover
+    };
+    assert_eq!(
+        WalletService::gift_status_with_prover(
+            &network,
+            ReqwestTransport::shared(),
+            &gift,
+            genesis_refusing
+        )
+        .await
+        .unwrap(),
+        GiftStatus::Ready { amount: Value(4) }
+    );
+    // Nor does reopening a saved gift account; only a new one is proved.
+    let saved = WalletService::open_gift_with_prover(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        &gift,
+        prover,
+    )
+    .await
+    .unwrap();
+    let storage = MemoryStorage::new();
+    storage.save(&saved.wallet().to_keyfile()).await.unwrap();
+    let reopened = WalletService::open_gift_with_prover(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage),
+        &gift,
+        genesis_refusing,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened.address(), gift.address);
+    assert!(
+        WalletService::open_gift_with_prover(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+            &gift,
+            genesis_refusing,
+        )
+        .await
+        .is_err()
+    );
     let junk_only = Gift::generate(&network);
     courier_store
         .post(
@@ -5274,8 +5344,20 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
     ));
 
     // A sweep that does not wait leaves its payment published; sweeping
-    // again, from the saved account, finishes that payment.
+    // again, from the saved account, finishes that payment. The gift is
+    // given from a wallet whose prover proves no fresh account: giving
+    // derives the gift's address without proving its genesis.
     let gift = Gift::generate(&network);
+    let storage = MemoryStorage::new();
+    storage.save(&alice.wallet().to_keyfile()).await.unwrap();
+    let mut alice = WalletService::open_with_prover(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage),
+        genesis_refusing,
+    )
+    .await
+    .unwrap();
     alice
         .give(
             &gift,
@@ -6545,6 +6627,7 @@ async fn a_withdrawal_is_claimed_and_the_bridge_records_its_payout() {
             nodes.index.clone(),
             None,
         )
+        .await
         .unwrap(),
     );
     nodes.network.bridge = Some(spawn_router(glass_node::bridge::router(bridge.clone())).await);
@@ -7806,6 +7889,7 @@ async fn an_expired_withdrawal_reclaims_after_failure_and_reload_without_another
             nodes.index.clone(),
             None,
         )
+        .await
         .unwrap(),
     );
     nodes.network.bridge = Some(spawn_router(glass_node::bridge::router(bridge.clone())).await);
@@ -7946,6 +8030,7 @@ async fn withdrawal_claim_failures_preserve_the_result_and_ratchet() {
                 nodes.index.clone(),
                 None,
             )
+            .await
             .unwrap(),
         );
         let attempts = Arc::new(AtomicUsize::new(0));
@@ -8877,6 +8962,7 @@ async fn withdrawal_publication_errors_keep_the_existing_payment_recoverable() {
                 nodes.index.clone(),
                 None,
             )
+            .await
             .unwrap(),
         );
         nodes.network.bridge = Some(spawn_router(glass_node::bridge::router(bridge.clone())).await);
@@ -9018,6 +9104,7 @@ async fn a_recorded_withdrawal_recovers_after_a_lost_acknowledgement_and_reload(
                 nodes.index.clone(),
                 None,
             )
+            .await
             .unwrap(),
         );
         let lose_ack = Arc::new(AtomicBool::new(true));
@@ -9399,6 +9486,7 @@ async fn a_gated_bridge_admits_one_withdrawal_per_token_from_a_post() {
                 nodes.index.clone(),
                 Some(&dir),
             )
+            .await
             .unwrap()
             .with_gate(gate)
             .unwrap(),
@@ -10263,6 +10351,7 @@ async fn a_withdrawal_that_cannot_be_saved_makes_no_coin_and_keeps_its_token() {
             nodes.index.clone(),
             None,
         )
+        .await
         .unwrap(),
     );
     nodes.network.bridge = Some(spawn_router(glass_node::bridge::router(bridge.clone())).await);

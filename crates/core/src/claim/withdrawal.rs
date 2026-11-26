@@ -43,6 +43,7 @@ use crate::{
         sigil::Signature,
     },
     hash::{Digest, hash_bytes},
+    relations::{AccountProver, Mock},
     resource::{
         id::{Address, PublicKey, tag},
         value::Value,
@@ -529,8 +530,9 @@ impl WithdrawalPolicy {
 /// Serialises to a hex string, like a handoff, for the submission; see the
 /// `Display`/`FromStr` impls.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WithdrawalClaim {
-    pub handoff: CoinHandoff,
+#[serde(bound = "")]
+pub struct WithdrawalClaim<P: AccountProver = Mock> {
+    pub handoff: CoinHandoff<P>,
     pub opening: WithdrawalOpening,
 }
 
@@ -562,7 +564,7 @@ impl std::fmt::Display for ClaimError {
 
 impl std::error::Error for ClaimError {}
 
-impl WithdrawalClaim {
+impl<P: AccountProver> WithdrawalClaim<P> {
     /// The coin claimed, untimed as its sender holds it.
     pub fn coin(&self) -> &Coin {
         self.handoff.coin()
@@ -572,24 +574,23 @@ impl WithdrawalClaim {
     pub fn key(&self) -> Digest {
         withdrawal_key(self.coin())
     }
+}
 
+impl<P: AccountProver> WithdrawalClaim<P> {
     /// What the bridge checks on submission, besides the receipt (checked
     /// against the key its network pins, which no relation holds) and its
     /// paid set: the handoff verifies as a payee would verify it, the
     /// opening is of the coin's recipient, and the destination and value pass
-    /// `policy`. The handoff is checked against the bridge's consensus window.
+    /// `policy`. The handoff is decided by `prover`, the one the bridge holds
+    /// for its network's consensus window.
     /// Lightning syntax, canonical encoding and safe value conversion
     /// are checked here; runtime admission separately checks network and expiry.
     /// This is necessary proof/policy validation, not evidence that a payout
     /// has succeeded or that a Lightning route remains available.
-    pub fn verify(
-        &self,
-        policy: &WithdrawalPolicy,
-        uniqueness_window: u32,
-    ) -> Result<(), ClaimError> {
+    pub fn verify(&self, policy: &WithdrawalPolicy, prover: &P) -> Result<(), ClaimError> {
         let verifies = match &self.handoff {
-            CoinHandoff::Proof(proof) => proof.verify(uniqueness_window),
-            CoinHandoff::Pending(pending) => pending.verify(uniqueness_window),
+            CoinHandoff::Proof(proof) => prover.verify_coin(proof),
+            CoinHandoff::Pending(pending) => pending.verify(prover),
         };
         if !verifies {
             return Err(ClaimError::HandoffRejected);
@@ -626,13 +627,13 @@ impl std::fmt::Display for ParseClaimError {
 
 impl std::error::Error for ParseClaimError {}
 
-impl std::fmt::Display for WithdrawalClaim {
+impl<P: AccountProver> std::fmt::Display for WithdrawalClaim<P> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&hex::encode(crate::wire::encode(self)))
     }
 }
 
-impl std::str::FromStr for WithdrawalClaim {
+impl<P: AccountProver> std::str::FromStr for WithdrawalClaim<P> {
     type Err = ParseClaimError;
 
     fn from_str(s: &str) -> Result<Self, ParseClaimError> {
@@ -713,13 +714,15 @@ mod tests {
     use crate::{
         claim::{coin::PendingCoin, sigil::Nullifier},
         ledger::StateRoot,
-        relations::prepare_sigil::prepare_sigil,
         resource::id::IDSeed,
         state::account::account_state::sent_coin_opening,
         testing::{bundle, sigil},
     };
 
     const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
+    const MOCK: Mock = Mock {
+        uniqueness_window: B,
+    };
 
     fn invoice(currency: Currency, amount: Option<u64>, expiry: u64) -> String {
         let mut builder = lightning_invoice::InvoiceBuilder::new(currency)
@@ -916,12 +919,22 @@ mod tests {
             ..WithdrawalPolicy::default()
         };
         assert_eq!(
-            claim.verify(&policy, B),
+            claim.verify(
+                &policy,
+                &Mock {
+                    uniqueness_window: B
+                }
+            ),
             Ok(()),
             "Lightning has no L1 dust floor"
         );
         assert_eq!(
-            claim.verify(&WithdrawalPolicy::default(), B),
+            claim.verify(
+                &WithdrawalPolicy::default(),
+                &Mock {
+                    uniqueness_window: B
+                }
+            ),
             Err(ClaimError::Policy(PolicyError::BelowMinimum {
                 min: Value(1_000)
             }))
@@ -938,7 +951,15 @@ mod tests {
             handoff: CoinHandoff::Pending(Box::new(pending(&coins, 0))),
             opening: amounted,
         };
-        assert_eq!(claim.verify(&policy, B), Ok(()));
+        assert_eq!(
+            claim.verify(
+                &policy,
+                &Mock {
+                    uniqueness_window: B
+                }
+            ),
+            Ok(())
+        );
         for (text, value, expected) in [
             (
                 invoice(Currency::Signet, Some(1_000), 3_600),
@@ -971,7 +992,12 @@ mod tests {
                 opening,
             };
             assert_eq!(
-                claim.verify(&policy, B),
+                claim.verify(
+                    &policy,
+                    &Mock {
+                        uniqueness_window: B
+                    }
+                ),
                 Err(ClaimError::Lightning(expected))
             );
         }
@@ -1035,16 +1061,16 @@ mod tests {
         let ancestry = vrpc
             .root_consistency_between(&account.state.ledger_state, &range.root)
             .unwrap();
-        let prepared = prepare_sigil(
-            &account,
-            7,
-            signed,
-            range.root,
-            &range.range,
-            &ancestry.proof,
-            B,
-        )
-        .unwrap();
+        let prepared = MOCK
+            .prepare_sigil(
+                &account,
+                7,
+                signed,
+                range.root,
+                &range.range,
+                &ancestry.proof,
+            )
+            .unwrap();
         PendingCoin {
             prepared,
             coin: coins[index],
@@ -1160,9 +1186,22 @@ mod tests {
             handoff: CoinHandoff::Pending(Box::new(pending(&coins, 1))),
             opening: opening.clone(),
         };
-        assert_eq!(claim.verify(&policy, B), Ok(()));
         assert_eq!(
-            claim.verify(&policy, B + 1),
+            claim.verify(
+                &policy,
+                &Mock {
+                    uniqueness_window: B
+                }
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            claim.verify(
+                &policy,
+                &Mock {
+                    uniqueness_window: B + 1
+                }
+            ),
             Err(ClaimError::HandoffRejected)
         );
         assert_eq!(claim.coin(), &coins[1]);
@@ -1179,7 +1218,15 @@ mod tests {
             handoff: CoinHandoff::Pending(Box::new(pending(&coins, 0))),
             opening: opening.clone(),
         };
-        assert_eq!(not_ours.verify(&policy, B), Err(ClaimError::WrongOpening));
+        assert_eq!(
+            not_ours.verify(
+                &policy,
+                &Mock {
+                    uniqueness_window: B
+                }
+            ),
+            Err(ClaimError::WrongOpening)
+        );
 
         // Another salt for the same script opens nothing either.
         let other_salt = WithdrawalClaim {
@@ -1189,7 +1236,15 @@ mod tests {
             },
             ..claim.clone()
         };
-        assert_eq!(other_salt.verify(&policy, B), Err(ClaimError::WrongOpening));
+        assert_eq!(
+            other_salt.verify(
+                &policy,
+                &Mock {
+                    uniqueness_window: B
+                }
+            ),
+            Err(ClaimError::WrongOpening)
+        );
 
         // A script the bridge does not pay fails the policy, with the right
         // opening.
@@ -1203,7 +1258,12 @@ mod tests {
             opening: legacy,
         };
         assert_eq!(
-            unpayable.verify(&policy, B),
+            unpayable.verify(
+                &policy,
+                &Mock {
+                    uniqueness_window: B
+                }
+            ),
             Err(ClaimError::Policy(PolicyError::ScriptNotPayable))
         );
 
@@ -1213,7 +1273,15 @@ mod tests {
         if let CoinHandoff::Pending(pending) = &mut forged.handoff {
             pending.coin.amount = Value(3_000);
         }
-        assert_eq!(forged.verify(&policy, B), Err(ClaimError::HandoffRejected));
+        assert_eq!(
+            forged.verify(
+                &policy,
+                &Mock {
+                    uniqueness_window: B
+                }
+            ),
+            Err(ClaimError::HandoffRejected)
+        );
     }
 
     #[test]

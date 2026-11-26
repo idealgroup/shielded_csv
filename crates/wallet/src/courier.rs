@@ -6,13 +6,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use crate::message::{CourierMessage, seal_message};
+use crate::message::{CourierMessage, seal_message_for};
 use crate::transport::{Response, SharedTransport, TransportError};
 use glass_core::claim::sigil::Signature;
 use glass_core::courier::{
     PublicUrl, Purpose, authorization, envelope_info, mailbox_message, open, sign,
 };
 use glass_core::hash::Digest;
+use glass_core::relations::AccountProver;
 use glass_core::resource::id::{MailboxId, MailboxOpening, PrivateKey, PublicKey};
 use serde::Deserialize;
 
@@ -238,14 +239,14 @@ impl CourierClient {
 
     /// Post a message sealed to the address `to` opens. For a handoff,
     /// `sender` adds authenticated attribution inside the base envelope.
-    pub async fn send(
+    pub async fn send<P: AccountProver>(
         &self,
         to: &MailboxOpening,
         sender: Option<&PrivateKey>,
-        message: &CourierMessage,
+        message: &CourierMessage<P>,
     ) -> Result<Delivered, ClientError> {
         let envelope =
-            seal_message(self.hrp, to, sender, message).ok_or(ClientError::Unsendable)?;
+            seal_message_for(self.hrp, to, sender, message).ok_or(ClientError::Unsendable)?;
         self.post(to, &envelope).await
     }
 

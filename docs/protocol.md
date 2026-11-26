@@ -153,7 +153,8 @@ startup.
 Consensus version 17 binds the configured uniqueness window in the account,
 prepared-sigil and coin proof statements. It changes the proof and handoff
 encodings. Wallet keyfiles and backups took format 31 with it, and bridge
-stores use format 2. Earlier files are refused. The version changes the network identity
+stores format 2 (now 3, which also keeps a settled pending coin's completed
+proof). Earlier files are refused. The version changes the network identity
 and genesis root. L2 block and signature encodings and the ledger sidecar
 layout (format 23) remain the same, and nodes require a fresh version-17 history.
 
@@ -210,8 +211,8 @@ publication awaits `ratchet`, every transition on the account — a new coin,
 commits to the state as it stands). It returns a
 `CoinCode { identifier, recipient, amount, nullifier }` for the sender to use
 with `deliver` once the sigil is published. When `publish` signs the sigil,
-it runs the spec's **PrepareSigil** relation (`prepare_sigil` in
-`crates/core/src/relations/prepare_sigil.rs`). Preparation checks the
+it runs the spec's **PrepareSigil** relation (`AccountProver::prepare_sigil`,
+documented in `crates/core/src/relations/prepare_sigil.rs`). Preparation checks the
 commitment to the account state and verifies that the key is unpublished from
 the account anchor through the exclusion endpoint `ℓ_t`. That endpoint must
 equal the sigil's signed anchor. The wallet keeps the resulting statement
@@ -229,7 +230,7 @@ uniqueness_window: B, proof }`, which both handoffs use (`crates/core/src/relati
   `R`, `N`, the **publication root** `ℓ_pub` and the uniqueness window `B`.
   The publication root is the coin's time
   (`CoinProof::time`); `CoinProof::credited` produces the timed received coin.
-  `CoinProof::prove` is the spec's account coin case: verify the prepared
+  `AccountProver::coin_proof` is the spec's account coin case: verify the prepared
   sigil, `verify_sigil` (the publication proof places the exact sigil under
   `ℓ_pub`, `ℓ_pub` extends `ℓ_t`, `1 ≤ n − t ≤ B`), and open the coin below
   `N`. Whoever holds the prepared sigil and the publication proof can prove

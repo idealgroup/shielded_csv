@@ -19,7 +19,7 @@ use crate::{
         mmr::{MmrAccumulator, MmrConsistencyProof, MmrInclusionProof},
     },
     relations::{
-        RelationError,
+        AccountProver, Mock, RelationError,
         coin::{CoinProof, CoinWitness},
         prepare_sigil::PreparedSigil,
     },
@@ -176,7 +176,7 @@ impl Coin {
     }
 }
 
-impl CoinProof {
+impl<P: AccountProver> CoinProof<P> {
     /// Whether the coin's `anchor` is a root the ledger's validator stands
     /// behind: `consistency` must prove the attested `tip` an append-only
     /// extension of it — the identity proof when the two are the same root.
@@ -206,8 +206,9 @@ impl CoinProof {
 /// party admits one sigil per nullifier, but it is a promise, not evidence:
 /// nothing is credited until the publication proof completes the coin proof.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingCoin {
-    pub prepared: PreparedSigil,
+#[serde(bound = "")]
+pub struct PendingCoin<P: AccountProver = Mock> {
+    pub prepared: PreparedSigil<P>,
     /// The coin, untimed, at `index` in the sent coins `prepared` exposes.
     pub coin: Coin,
     pub index: u64,
@@ -215,13 +216,13 @@ pub struct PendingCoin {
     pub receipt: Signature,
 }
 
-impl PendingCoin {
-    /// What a payee checks on delivery: the prepared sigil verifies and the
-    /// coin opens under the sent coins it exposes, below their count. The
-    /// receipt is checked by the payee against the key its network pins,
+impl<P: AccountProver> PendingCoin<P> {
+    /// What a payee checks on delivery: `prover` decides the prepared sigil
+    /// and the coin opens under the sent coins it exposes, below their count.
+    /// The receipt is checked by the payee against the key its network pins,
     /// which no relation holds.
-    pub fn verify(&self, uniqueness_window: u32) -> bool {
-        self.prepared.verify(uniqueness_window)
+    pub fn verify(&self, prover: &P) -> bool {
+        prover.verify_prepared(&self.prepared)
             && self.opens_under(&self.prepared.sent_root, self.prepared.sent_count)
     }
 
@@ -247,8 +248,8 @@ impl PendingCoin {
 
     /// The coin proof, once the sigil landed: `publication` proves it under
     /// `published_at`, which `chain` proves an extension of the exclusion
-    /// evidence's root ([`CoinProof::prove`]). The publication must match
-    /// the signed sigil, signature included
+    /// evidence's root, proved with `prover` ([`AccountProver::coin_proof`]).
+    /// The publication must match the signed sigil, signature included
     /// ([`InclusionResponse::matches_sigil`]): the relation reads only the
     /// published fields, so this public helper makes the match itself.
     pub fn complete(
@@ -256,25 +257,22 @@ impl PendingCoin {
         publication: InclusionResponse,
         published_at: StateRoot,
         chain: MmrConsistencyProof,
-        uniqueness_window: u32,
-    ) -> Result<CoinProof, RelationError> {
+        prover: &P,
+    ) -> Result<CoinProof<P>, RelationError> {
         if !publication.matches_sigil(&self.prepared.sigil) {
             return Err(RelationError::Violated(
                 "publication proof does not match the signed sigil",
             ));
         }
-        CoinProof::prove(
-            CoinWitness {
-                prepared: self.prepared,
-                publication: publication.inclusion,
-                published_at,
-                chain,
-                coin: self.coin,
-                index: self.index,
-                opening: self.opening,
-            },
-            uniqueness_window,
-        )
+        prover.coin_proof(CoinWitness {
+            prepared: self.prepared,
+            publication: publication.inclusion,
+            published_at,
+            chain,
+            coin: self.coin,
+            index: self.index,
+            opening: self.opening,
+        })
     }
 }
 
@@ -282,20 +280,22 @@ impl PendingCoin {
 /// the payee completes. One wire encoding covers both, tagged, so neither
 /// can be read as the other. Boxed: either carries whole Merkle paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum CoinHandoff {
-    Proof(Box<CoinProof>),
-    Pending(Box<PendingCoin>),
+#[serde(bound = "")]
+pub enum CoinHandoff<P: AccountProver = Mock> {
+    Proof(Box<CoinProof<P>>),
+    Pending(Box<PendingCoin<P>>),
 }
 
 /// [`CoinHandoff`] by reference, encoding identically, so a proof or pending
 /// coin can be written without cloning it.
 #[derive(Serialize)]
-enum CoinHandoffRef<'a> {
-    Proof(&'a CoinProof),
-    Pending(&'a PendingCoin),
+#[serde(bound = "")]
+enum CoinHandoffRef<'a, P: AccountProver> {
+    Proof(&'a CoinProof<P>),
+    Pending(&'a PendingCoin<P>),
 }
 
-impl CoinHandoff {
+impl<P: AccountProver> CoinHandoff<P> {
     /// The coin handed over.
     pub fn coin(&self) -> &Coin {
         match self {
@@ -319,13 +319,13 @@ fn write_hex<T: Serialize>(value: &T, f: &mut std::fmt::Formatter<'_>) -> std::f
     f.write_str(&hex::encode(crate::wire::encode(value)))
 }
 
-impl std::fmt::Display for CoinHandoff {
+impl<P: AccountProver> std::fmt::Display for CoinHandoff<P> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write_hex(self, f)
     }
 }
 
-impl std::str::FromStr for CoinHandoff {
+impl<P: AccountProver> std::str::FromStr for CoinHandoff<P> {
     type Err = ParseCoinProofError;
 
     fn from_str(s: &str) -> Result<Self, ParseCoinProofError> {
@@ -334,13 +334,13 @@ impl std::str::FromStr for CoinHandoff {
     }
 }
 
-impl std::fmt::Display for CoinProof {
+impl<P: AccountProver> std::fmt::Display for CoinProof<P> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write_hex(&CoinHandoffRef::Proof(self), f)
+        write_hex(&CoinHandoffRef::<P>::Proof(self), f)
     }
 }
 
-impl std::str::FromStr for CoinProof {
+impl<P: AccountProver> std::str::FromStr for CoinProof<P> {
     type Err = ParseCoinProofError;
 
     fn from_str(s: &str) -> Result<Self, ParseCoinProofError> {
@@ -351,13 +351,13 @@ impl std::str::FromStr for CoinProof {
     }
 }
 
-impl std::fmt::Display for PendingCoin {
+impl<P: AccountProver> std::fmt::Display for PendingCoin<P> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write_hex(&CoinHandoffRef::Pending(self), f)
+        write_hex(&CoinHandoffRef::<P>::Pending(self), f)
     }
 }
 
-impl std::str::FromStr for PendingCoin {
+impl<P: AccountProver> std::str::FromStr for PendingCoin<P> {
     type Err = ParseCoinProofError;
 
     fn from_str(s: &str) -> Result<Self, ParseCoinProofError> {
@@ -371,7 +371,7 @@ impl std::str::FromStr for PendingCoin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::relations::coin::tests::{B, coin, landed};
+    use crate::relations::coin::tests::{MOCK, coin, landed};
     use crate::testing::{attested, bundle, sigil, validator_key, with_bad_response};
 
     /// A pending coin is checked on delivery the way its proof will be, and
@@ -380,24 +380,24 @@ mod tests {
     fn a_pending_coin_completes_into_the_coin_proof() {
         let landed = landed(&[coin(5), coin(4)]);
         let pending = landed.pending(1);
-        assert!(pending.verify(B));
+        assert!(pending.verify(&MOCK));
         assert_eq!(pending.nullifier(), landed.prepared.sigil.nullifier());
         let mut beyond = pending.clone();
         beyond.index = 5;
-        assert!(!beyond.verify(B));
+        assert!(!beyond.verify(&MOCK));
         let mut swapped = pending.clone();
         swapped.coin = coin(5);
-        assert!(!swapped.verify(B));
+        assert!(!swapped.verify(&MOCK));
 
         let completed = pending
             .complete(
                 landed.publication.clone(),
                 landed.publication.root,
                 landed.chain.clone(),
-                B,
+                &MOCK,
             )
             .unwrap();
-        assert_eq!(completed, CoinProof::prove(landed.witness(1), B).unwrap());
+        assert_eq!(completed, MOCK.coin_proof(landed.witness(1)).unwrap());
     }
 
     /// Completion matches the signed sigil, not only its published fields: a
@@ -409,7 +409,7 @@ mod tests {
         let landed = landed(&[coin(4)]);
         let mut forged = landed.pending(0);
         forged.prepared.sigil = with_bad_response(forged.prepared.sigil);
-        assert!(forged.prepared.verify(B));
+        assert!(MOCK.verify_prepared(&forged.prepared));
         assert!(
             landed
                 .publication
@@ -423,7 +423,7 @@ mod tests {
                     landed.publication.clone(),
                     landed.publication.root,
                     landed.chain.clone(),
-                    B,
+                    &MOCK,
                 )
                 .is_err()
         );
@@ -434,7 +434,7 @@ mod tests {
     #[test]
     fn handoffs_round_trip_and_are_told_apart() {
         let landed = landed(&[coin(4)]);
-        let proof = CoinProof::prove(landed.witness(0), B).unwrap();
+        let proof = MOCK.coin_proof(landed.witness(0)).unwrap();
         let pending = landed.pending(0);
 
         assert_eq!(proof.to_string().parse::<CoinProof>().unwrap(), proof);
@@ -468,7 +468,7 @@ mod tests {
     fn a_consistency_proof_is_served_by_root() {
         let key = validator_key(5);
         let mut landed = landed(&[coin(4)]);
-        let proof = CoinProof::prove(landed.witness(0), B).unwrap();
+        let proof = MOCK.coin_proof(landed.witness(0)).unwrap();
         landed.vrpc.ingest_block(3, [bundle(&[sigil(3)])]);
         let tip = landed.vrpc.non_inclusion(Nullifier::RESERVED);
 
@@ -508,7 +508,7 @@ mod tests {
     fn the_anchor_is_attested_by_a_signed_root_that_contains_it() {
         let key = validator_key(5);
         let mut landed = landed(&[coin(4)]);
-        let proof = CoinProof::prove(landed.witness(0), B).unwrap();
+        let proof = MOCK.coin_proof(landed.witness(0)).unwrap();
         let at_anchor = proof.anchor;
 
         // The anchor is the signed root itself; a stranger's signature

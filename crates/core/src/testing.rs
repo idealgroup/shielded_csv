@@ -71,7 +71,7 @@ pub fn sigil_anchored(i: u128, anchor: StateRoot) -> Sigil {
 /// A well-formed genesis `(ID, AccountState)` pair for `seed` at
 /// `ledger_state`, built via the wallet's own (canonical, un-inlined)
 /// derivations — the witness a real prover would present to
-/// [`crate::relations::state_transition::genesis::genesis`].
+/// [`crate::relations::AccountProver::genesis`].
 pub fn genesis_account_state_at(seed: IDSeed, ledger_state: StateRoot) -> (ID, AccountState) {
     let id = ID {
         randomness: seed,
@@ -99,11 +99,13 @@ pub fn genesis_account_at(
     ledger_state: StateRoot,
 ) -> (ID, crate::relations::state_transition::Account) {
     let (id, state) = genesis_account_state_at(seed, ledger_state);
-    let account = crate::relations::state_transition::genesis::genesis(
+    let account = crate::relations::AccountProver::genesis(
+        &crate::relations::Mock {
+            uniqueness_window: crate::parameters::UNIQUENESS_WINDOW,
+        },
         seed.salt(),
         state,
         0,
-        crate::parameters::UNIQUENESS_WINDOW,
     )
     .expect("fixture satisfies Genesis");
     (id, account)
@@ -120,7 +122,7 @@ pub fn refresh_account_stub(account: &mut crate::relations::state_transition::Ac
     account.proof.finalised_index = account.state.finalised_index;
 }
 
-/// The state [`crate::relations::state_transition::ratchet::ratchet`] should
+/// The state [`crate::relations::AccountProver::ratchet`] should
 /// accept as the claimed successor of `finalised`, once the finalising sigil
 /// actually landed under `publication_root` and `new_nullifier` was freshly
 /// drawn for the next slot — the witness a real prover would present to it.
@@ -240,4 +242,242 @@ pub fn rebodied(block: &L2Block, sigils: Vec<Sigil>) -> L2Block {
 /// fixture wherever a test feeds a block to a ledger.
 pub fn bundle(sigils: &[Sigil]) -> Vec<u8> {
     encode_bundle(&test_publisher().sign(sigils.to_vec()))
+}
+
+/// A test prover with [`crate::relations::Mock`]'s wire format and proofs,
+/// tweaked: with `rejects`, it decides no prepared sigil or coin proof (a
+/// wire-compatible verifier that refuses Mock's proofs); with `reblind`, every
+/// account it returns is opened by a fresh blind (the given one plus one),
+/// as a prover that rerandomizes its output commitment would; with
+/// `rejects_coins`, it decides prepared sigils but no coin proof; with
+/// `refuses_genesis`, it proves no genesis account but verifies as Mock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shim {
+    pub mock: crate::relations::Mock,
+    pub rejects: bool,
+    pub reblind: bool,
+    pub rejects_coins: bool,
+    pub refuses_genesis: bool,
+}
+
+impl Shim {
+    /// Mock's behaviour, with every switch off.
+    pub fn new(mock: crate::relations::Mock) -> Self {
+        Self {
+            mock,
+            rejects: false,
+            reblind: false,
+            rejects_coins: false,
+            refuses_genesis: false,
+        }
+    }
+}
+
+mod shim {
+    use super::Shim;
+    use crate::account::AccountState;
+    use crate::claim::{coin::Coin, sigil::Sigil};
+    use crate::hash::Digest;
+    use crate::ledger::{
+        RangeNonInclusion, SigilInclusion, StateRoot, mmr::MmrConsistencyProof,
+        smt::CompiledNonInclusionProof,
+    };
+    use crate::relations::{
+        AccountProver, Mock, RelationError,
+        coin::{CoinProof, CoinWitness},
+        prepare_sigil::PreparedSigil,
+        state_transition::{Account, AccountValidityProof},
+    };
+
+    fn to_mock(account: &Account<Shim>) -> Account<Mock> {
+        let proof = account.proof.with_relation::<Mock>(account.proof.relation);
+        Account::new(account.state.clone(), account.blind, proof)
+    }
+
+    fn sigil_to<F: AccountProver, T: AccountProver>(
+        prepared: &PreparedSigil<F>,
+        proof: T::SigilProof,
+    ) -> PreparedSigil<T> {
+        PreparedSigil {
+            sigil: prepared.sigil,
+            end: prepared.end,
+            end_ordinal: prepared.end_ordinal,
+            sent_root: prepared.sent_root,
+            sent_count: prepared.sent_count,
+            uniqueness_window: prepared.uniqueness_window,
+            proof,
+        }
+    }
+
+    fn coin_to<F: AccountProver, T: AccountProver>(
+        coin: &CoinProof<F>,
+        proof: T::CoinProof,
+    ) -> CoinProof<T> {
+        CoinProof {
+            coin: coin.coin,
+            index: coin.index,
+            opening: coin.opening.clone(),
+            sent_root: coin.sent_root,
+            sent_count: coin.sent_count,
+            anchor: coin.anchor,
+            uniqueness_window: coin.uniqueness_window,
+            proof,
+        }
+    }
+
+    impl Shim {
+        fn output(&self, account: Account<Mock>) -> Account<Shim> {
+            let blind = if self.reblind {
+                account.blind.wrapping_add(1)
+            } else {
+                account.blind
+            };
+            Account::from_transition(
+                account.state,
+                blind,
+                account.proof.relation,
+                account.proof.uniqueness_window,
+            )
+        }
+    }
+
+    impl AccountProver for Shim {
+        type AccountProof = <Mock as AccountProver>::AccountProof;
+        type SigilProof = <Mock as AccountProver>::SigilProof;
+        type CoinProof = <Mock as AccountProver>::CoinProof;
+
+        fn genesis(
+            &self,
+            salt: Digest,
+            state: AccountState,
+            blind: u128,
+        ) -> Result<Account<Self>, RelationError> {
+            if self.refuses_genesis {
+                return Err(RelationError::Violated("this prover proves no genesis"));
+            }
+            let account = self.mock.genesis(salt, state, blind)?;
+            Ok(self.output(account))
+        }
+
+        fn update_ledger(
+            &self,
+            prior: Account<Self>,
+            claimed: AccountState,
+            consistency: impl Into<MmrConsistencyProof>,
+        ) -> Result<Account<Self>, RelationError> {
+            let account = self
+                .mock
+                .update_ledger(to_mock(&prior), claimed, consistency)?;
+            Ok(self.output(account))
+        }
+
+        fn send(
+            &self,
+            state: Account<Self>,
+            claimed: AccountState,
+            coin: Coin,
+        ) -> Result<Account<Self>, RelationError> {
+            let account = self.mock.send(to_mock(&state), claimed, coin)?;
+            Ok(self.output(account))
+        }
+
+        fn receive(
+            &self,
+            state: Account<Self>,
+            claimed: AccountState,
+            coin_proof: CoinProof<Self>,
+            blind: Digest,
+            absence: CompiledNonInclusionProof,
+            ledger_consistency: impl Into<MmrConsistencyProof>,
+        ) -> Result<Account<Self>, RelationError> {
+            let coin_proof = coin_to::<Self, Mock>(&coin_proof, coin_proof.proof);
+            let account = self.mock.receive(
+                to_mock(&state),
+                claimed,
+                coin_proof,
+                blind,
+                absence,
+                ledger_consistency,
+            )?;
+            Ok(self.output(account))
+        }
+
+        fn ratchet(
+            &self,
+            finalised: Account<Self>,
+            ratcheted: AccountState,
+            blind: u128,
+            prepared: &PreparedSigil<Self>,
+            publication: &SigilInclusion,
+            sigil_chain: impl Into<MmrConsistencyProof>,
+            ledger_consistency: impl Into<MmrConsistencyProof>,
+        ) -> Result<Account<Self>, RelationError> {
+            let account = self.mock.ratchet(
+                to_mock(&finalised),
+                ratcheted,
+                blind,
+                &sigil_to::<Self, Mock>(prepared, prepared.proof),
+                publication,
+                sigil_chain,
+                ledger_consistency,
+            )?;
+            Ok(self.output(account))
+        }
+
+        fn prepare_sigil(
+            &self,
+            account: &Account<Self>,
+            blind: u128,
+            sigil: Sigil,
+            end: StateRoot,
+            range: &RangeNonInclusion,
+            ledger_consistency: &MmrConsistencyProof,
+        ) -> Result<PreparedSigil<Self>, RelationError> {
+            self.mock
+                .prepare_sigil(
+                    &to_mock(account),
+                    blind,
+                    sigil,
+                    end,
+                    range,
+                    ledger_consistency,
+                )
+                .map(|prepared| sigil_to::<Mock, Self>(&prepared, prepared.proof))
+        }
+
+        fn coin_proof(&self, witness: CoinWitness<Self>) -> Result<CoinProof<Self>, RelationError> {
+            let witness = CoinWitness {
+                prepared: sigil_to::<Self, Mock>(&witness.prepared, witness.prepared.proof),
+                publication: witness.publication,
+                published_at: witness.published_at,
+                chain: witness.chain,
+                coin: witness.coin,
+                index: witness.index,
+                opening: witness.opening,
+            };
+            self.mock
+                .coin_proof(witness)
+                .map(|proof| coin_to::<Mock, Self>(&proof, proof.proof))
+        }
+
+        fn verify_account(&self, proof: &AccountValidityProof<Self>) -> bool {
+            self.mock
+                .verify_account(&proof.with_relation::<Mock>(proof.relation))
+        }
+
+        fn verify_prepared(&self, prepared: &PreparedSigil<Self>) -> bool {
+            !self.rejects
+                && self
+                    .mock
+                    .verify_prepared(&sigil_to::<Self, Mock>(prepared, prepared.proof))
+        }
+
+        fn verify_coin(&self, proof: &CoinProof<Self>) -> bool {
+            !self.rejects
+                && !self.rejects_coins
+                && self
+                    .mock
+                    .verify_coin(&coin_to::<Self, Mock>(proof, proof.proof))
+        }
+    }
 }

@@ -10,6 +10,7 @@ use glass_core::claim::coin::CoinHandoff;
 use glass_core::courier::{ENC_BYTES, Purpose, envelope_info, open, seal, tagged_hash};
 use glass_core::hash::{Digest, hash_bytes};
 use glass_core::parameters::NetworkId;
+use glass_core::relations::{AccountProver, Mock};
 use glass_core::resource::id::{MailboxId, MailboxOpening, PrivateKey, PublicKey};
 use glass_core::wire;
 use rand::RngExt;
@@ -19,11 +20,11 @@ use crate::request::PaymentRequest;
 
 /// What a wallet sends another through a courier.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CourierMessage {
+pub enum CourierMessage<P: AccountProver = Mock> {
     /// To a public card: the sender's card for the recipient.
     Introduction { card: PaymentRequest },
     /// A coin, with the evidence to credit it.
-    Handoff { handoff: CoinHandoff },
+    Handoff { handoff: CoinHandoff<P> },
     /// A payment request the recipient is asked to pay.
     Request { request: PaymentRequest },
     /// The request hash of a request its sender sent earlier.
@@ -32,7 +33,7 @@ pub enum CourierMessage {
     ContactUpdate { card: PaymentRequest, time: u64 },
     /// A base-mode handoff with a separate authenticated commitment to it.
     AttributedHandoff {
-        handoff: CoinHandoff,
+        handoff: CoinHandoff<P>,
         attribution: Vec<u8>,
     },
     /// An acknowledgement of a durably applied contact-card rotation.
@@ -41,12 +42,13 @@ pub enum CourierMessage {
 
 /// [`CourierMessage`] as it is encoded: cards and requests as their text.
 #[derive(Serialize, Deserialize)]
-enum Wire {
+#[serde(bound = "")]
+enum Wire<P: AccountProver> {
     Introduction {
         card: String,
     },
     Handoff {
-        handoff: CoinHandoff,
+        handoff: CoinHandoff<P>,
     },
     Request {
         request: String,
@@ -59,7 +61,7 @@ enum Wire {
         time: u64,
     },
     AttributedHandoff {
-        handoff: CoinHandoff,
+        handoff: CoinHandoff<P>,
         attribution: Vec<u8>,
     },
     CardRotationAck {
@@ -68,13 +70,13 @@ enum Wire {
     },
 }
 
-impl CourierMessage {
+impl<P: AccountProver> CourierMessage<P> {
     /// The message's wire encoding. `None` if a card or request it carries
     /// cannot be encoded (it is unsigned or too long).
     pub fn encode(&self) -> Option<Vec<u8>> {
         let text = |request: &PaymentRequest| request.encode().ok();
         Some(wire::encode(&match self {
-            Self::Introduction { card } => Wire::Introduction { card: text(card)? },
+            Self::Introduction { card } => Wire::<P>::Introduction { card: text(card)? },
             Self::Handoff { handoff } => Wire::Handoff {
                 handoff: handoff.clone(),
             },
@@ -106,7 +108,7 @@ impl CourierMessage {
     /// card and request in it valid and signed.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let card = |text: &str| PaymentRequest::decode(text).ok();
-        Some(match wire::decode_exact(bytes)? {
+        Some(match wire::decode_exact::<Wire<P>>(bytes)? {
             Wire::Introduction { card: text } => Self::Introduction { card: card(&text)? },
             Wire::Handoff { handoff } => Self::Handoff { handoff },
             Wire::Request { request } => Self::Request {
@@ -140,6 +142,16 @@ pub fn seal_message(
     sender: Option<&PrivateKey>,
     message: &CourierMessage,
 ) -> Option<Vec<u8>> {
+    seal_message_for(hrp, to, sender, message)
+}
+
+/// [`seal_message`] for a message whose handoff `P` proved.
+pub fn seal_message_for<P: AccountProver>(
+    hrp: &str,
+    to: &MailboxOpening,
+    sender: Option<&PrivateKey>,
+    message: &CourierMessage<P>,
+) -> Option<Vec<u8>> {
     let mut rng = rand::make_rng::<rand::rngs::StdRng>();
     let mailbox = to.mailbox();
     let info = envelope_info(hrp, Purpose::Message, &mailbox);
@@ -158,25 +170,25 @@ pub fn seal_message(
 
 /// Verify the optional attribution against the exact handoff and mailbox.
 /// The caller chooses a sender key belonging to this mailbox's contact.
-pub fn verifies_attribution(
+pub fn verifies_attribution<P: AccountProver>(
     hrp: &str,
     mailbox: MailboxId,
     key: &PrivateKey,
     sender: &PublicKey,
-    handoff: &CoinHandoff,
+    handoff: &CoinHandoff<P>,
     attribution: &[u8],
 ) -> bool {
     let info = envelope_info(hrp, Purpose::Attribution, &mailbox);
     verifies_handoff_attribution(&info, key, sender, handoff, attribution)
 }
 
-fn attributed_handoff(
+fn attributed_handoff<P: AccountProver>(
     to: &MailboxOpening,
     sender: &PrivateKey,
     info: &Digest,
-    handoff: CoinHandoff,
+    handoff: CoinHandoff<P>,
     rng: &mut impl rand::Rng,
-) -> CourierMessage {
+) -> CourierMessage<P> {
     let attribution = seal(
         &to.key,
         Some(sender),
@@ -190,11 +202,11 @@ fn attributed_handoff(
     }
 }
 
-fn verifies_handoff_attribution(
+fn verifies_handoff_attribution<P: AccountProver>(
     info: &Digest,
     key: &PrivateKey,
     sender: &PublicKey,
-    handoff: &CoinHandoff,
+    handoff: &CoinHandoff<P>,
     attribution: &[u8],
 ) -> bool {
     open(key, Some(sender), info, attribution)
@@ -211,6 +223,17 @@ pub fn open_message(
     sender: Option<&PublicKey>,
     envelope: &[u8],
 ) -> Option<CourierMessage> {
+    open_message_for(hrp, opening, key, sender, envelope)
+}
+
+/// [`open_message`] for a message whose handoff `P` proved.
+pub fn open_message_for<P: AccountProver>(
+    hrp: &str,
+    opening: &MailboxOpening,
+    key: &PrivateKey,
+    sender: Option<&PublicKey>,
+    envelope: &[u8],
+) -> Option<CourierMessage<P>> {
     let info = envelope_info(hrp, Purpose::Message, &opening.mailbox());
     CourierMessage::decode(&open(key, sender, &info, envelope)?)
 }
@@ -237,11 +260,11 @@ impl DetachedHandoff {
     pub const MAX_TEXT_BYTES: usize =
         DIRECT_PREFIX.len() + 2 * (DIRECT_HEADER + MAX_CIPHERTEXT_BYTES) + 2;
 
-    pub(crate) fn seal(
+    pub(crate) fn seal<P: AccountProver>(
         network: NetworkId,
         to: &MailboxOpening,
         sender: Option<&PrivateKey>,
-        handoff: CoinHandoff,
+        handoff: CoinHandoff<P>,
     ) -> Option<Self> {
         if handoff.coin().recipient != to.address() {
             return None;
@@ -277,12 +300,12 @@ impl DetachedHandoff {
         direct_hash("scsv/direct-selector/v1", network, mailbox, &self.salt) == self.selector
     }
 
-    pub(crate) fn open(
+    pub(crate) fn open<P: AccountProver>(
         &self,
         network: NetworkId,
         to: &MailboxOpening,
         key: &PrivateKey,
-    ) -> Option<(CoinHandoff, Option<Vec<u8>>)> {
+    ) -> Option<(CoinHandoff<P>, Option<Vec<u8>>)> {
         let mailbox = to.mailbox();
         if !self.is_to(network, mailbox) {
             return None;
@@ -300,13 +323,13 @@ impl DetachedHandoff {
         (handoff.coin().recipient == to.address()).then_some((handoff, attribution))
     }
 
-    pub(crate) fn verifies_attribution(
+    pub(crate) fn verifies_attribution<P: AccountProver>(
         &self,
         network: NetworkId,
         mailbox: MailboxId,
         key: &PrivateKey,
         sender: &PublicKey,
-        handoff: &CoinHandoff,
+        handoff: &CoinHandoff<P>,
         attribution: &[u8],
     ) -> bool {
         let info = direct_hash("scsv/direct-attribution/v1", network, mailbox, &self.salt);
@@ -465,20 +488,26 @@ mod tests {
             assert_eq!(CourierMessage::decode(&bytes), Some(message));
             let mut truncated = bytes.clone();
             truncated.pop();
-            assert_eq!(CourierMessage::decode(&truncated), None);
-            assert_eq!(CourierMessage::decode(&[bytes, vec![0]].concat()), None);
+            assert_eq!(CourierMessage::<Mock>::decode(&truncated), None);
+            assert_eq!(
+                CourierMessage::<Mock>::decode(&[bytes, vec![0]].concat()),
+                None
+            );
         }
         // An unsigned card is not sent, and a card whose text is changed is
         // not read.
         let unsigned = PaymentRequest::new(Chain::Local, card.network, card.opening, [1; 16]);
-        assert_eq!(CourierMessage::Request { request: unsigned }.encode(), None);
-        let mut forged = wire::encode(&Wire::Request {
+        assert_eq!(
+            CourierMessage::<Mock>::Request { request: unsigned }.encode(),
+            None
+        );
+        let mut forged = wire::encode(&Wire::<Mock>::Request {
             request: card.encode().unwrap(),
         });
         let last = forged.len() - 1;
         forged[last] = if forged[last] == b'q' { b'p' } else { b'q' };
-        assert_eq!(CourierMessage::decode(&forged), None);
-        assert_eq!(CourierMessage::decode(b"garbage"), None);
+        assert_eq!(CourierMessage::<Mock>::decode(&forged), None);
+        assert_eq!(CourierMessage::<Mock>::decode(b"garbage"), None);
     }
 
     #[test]
@@ -545,11 +574,23 @@ mod tests {
                 .parse::<DetachedHandoff>()
                 .is_err()
         );
-        assert!(parsed.open(network, &to.opening, &other_key).is_none());
-        assert!(parsed.open(another_network, &to.opening, &key).is_none());
-        assert!(parsed.open(network, &other.opening, &other_key).is_none());
+        assert!(
+            parsed
+                .open::<Mock>(network, &to.opening, &other_key)
+                .is_none()
+        );
+        assert!(
+            parsed
+                .open::<Mock>(another_network, &to.opening, &key)
+                .is_none()
+        );
+        assert!(
+            parsed
+                .open::<Mock>(network, &other.opening, &other_key)
+                .is_none()
+        );
 
-        let (opened, attribution) = parsed.open(network, &to.opening, &key).unwrap();
+        let (opened, attribution) = parsed.open::<Mock>(network, &to.opening, &key).unwrap();
         assert_eq!(opened, handoff);
         let attribution = attribution.unwrap();
         assert!(parsed.verifies_attribution(
@@ -571,7 +612,7 @@ mod tests {
 
         let mut corrupted = parsed.clone();
         *corrupted.ciphertext.last_mut().unwrap() ^= 1;
-        assert!(corrupted.open(network, &to.opening, &key).is_none());
+        assert!(corrupted.open::<Mock>(network, &to.opening, &key).is_none());
         corrupted = parsed;
         corrupted.selector = direct_hash(
             "scsv/direct-selector/v1",
@@ -579,7 +620,11 @@ mod tests {
             to.opening.mailbox(),
             &corrupted.salt,
         );
-        assert!(corrupted.open(another_network, &to.opening, &key).is_none());
+        assert!(
+            corrupted
+                .open::<Mock>(another_network, &to.opening, &key)
+                .is_none()
+        );
     }
 
     #[test]
@@ -630,7 +675,7 @@ mod tests {
     fn an_envelope_opens_for_its_recipient_in_its_mode_only() {
         let (to, key) = card(1);
         let (_, other) = card(2);
-        let message = CourierMessage::Cancel {
+        let message = CourierMessage::<Mock>::Cancel {
             request_hash: [9; 32],
         };
         let hrp = Chain::Local.hrp();

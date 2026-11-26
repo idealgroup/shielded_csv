@@ -201,7 +201,10 @@ See [withdrawals](docs/wallet.md#withdrawals) for the wallet's side.
 A claim is a `WithdrawalClaim` (bincode, the hex form decoded): the coin's
 `CoinHandoff`, as the sender would hand a payee, plus the opening of its
 `recipient` field — the raw `scriptPubKey` and a 32-byte salt. The bridge
-verifies the handoff as a payee would, that the opening commits to the coin's
+verifies the handoff as a payee would, under the window of the node's own
+ledger consensus (a handoff stating another window is refused; a stored claim
+under another window prevents the node starting, with exit status 78, as
+described below), that the opening commits to the coin's
 recipient, that the script's type and the value pass its policy, and that a
 pending coin's receipt is the network's receipt key's; a completed proof's
 anchor must be a root the node's own ledger has had. It answers with its
@@ -216,7 +219,11 @@ index, so under validator sequencing once the batch landed) records the on-chain
 payout or marks the claim `lightning_pending`. Every record is appended to
 `withdrawals.jsonl` under `[bridge] data_dir` and synced before it takes effect.
 Startup truncates only an unterminated final record. Corrupt complete records
-still fail startup.
+still fail startup, as does a stored claim whose handoff the bridge's prover
+does not verify under the ledger's window: a log is bound to the verifier that
+admitted its claims, and no record is dropped, so payout recovery and
+duplicate-payment protection are kept. No Lightning payment is sent for a claim
+the prover rejects.
 
 | Route | Returns |
 |---|---|
@@ -524,10 +531,20 @@ their evidence with its opaque withdrawal key at `GET /claims/{key}`.
 Invoice expiry after spending leaves an unpaid claim requiring bridge-operator
 recovery. There is no automatic refund or replacement invoice. Routing failures
 retain the same claim and can be retried while the invoice is valid. A timed-out
-request never proves payment failed. The bridge store is format 2, whose
-claims carry window-bound coin proofs; the bridge re-verifies a stored
-completed proof under its configured window before paying it. Stores of any
-other format are refused, including format-1 stores (even with no claims) and
+request never proves payment failed. The bridge store is format 3, whose
+claims carry window-bound coin proofs and whose settlement of a pending coin
+keeps the coin proof it completed. On every open and before paying, the
+bridge re-decides each stored claim with its prover under its consensus
+window, and for a settled pending coin the completed proof that authorised the
+payout too. A format-3 log with any claim its prover does not decide, or whose
+claims or completed proofs do not decode under its proof encoding, stops the
+node with exit status 78 (`EX_CONFIG`). That has two causes the node cannot
+tell apart: the log was written under another verifier (a different proof
+system, encoding or consensus window), or its claim bytes were corrupted under
+this one. Either way a single such record prevents startup, including a claim
+proved under a window other than the ledger's, and no ledger rebuild changes
+that: an operator restores the log or runs the verifier that wrote it. Stores of any other format are refused with the stale-data
+status 65, including format-1 and format-2 stores (even with no claims) and
 logs created before format 1's typed openings; use a fresh data directory
 rather than deleting individual payment records.
 
