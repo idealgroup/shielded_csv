@@ -1601,6 +1601,30 @@ pub struct WalletService<P: AccountProver = Mock> {
     /// ([`Submission`]): held on the escrow account a take-back runs, whose
     /// owner backs itself up first.
     pub(crate) submission: Submission,
+    /// Sent payments whose last courier delivery this session was refused
+    /// for a full mailbox or a rate limit, which the automatic delivery
+    /// passes wait out.
+    refused: HashMap<u64, Refusal>,
+}
+
+/// A courier refusing a payment's delivery for a full mailbox or a rate
+/// limit, in a row. Retried on every pass, a delivery to a full mailbox
+/// would spend the courier's per-mailbox budget for this address in
+/// minutes and then wait for it after the mailbox has room, so the passes
+/// back off: 15 s after the first refusal, doubling to 30 minutes.
+#[derive(Debug, Clone, Copy)]
+struct Refusal {
+    /// Whether the mailbox was full when the courier last said why.
+    mailbox_full: bool,
+    refusals: u32,
+    /// When the passes try again, in Unix seconds; at once with no clock.
+    due: Option<u64>,
+}
+
+impl Refusal {
+    fn backoff(refusals: u32) -> u64 {
+        (15u64 << refusals.saturating_sub(1).min(7)).min(30 * 60)
+    }
 }
 
 /// Which signed sigil [`WalletService::publish`] may hand the publisher.
@@ -2232,6 +2256,7 @@ impl<P: AccountProver> WalletService<P> {
             sign_in_doubt: None,
             range_page_tiles: NonZeroU32::new(RANGE_PAGE_TILES).expect("nonzero"),
             submission: Submission::Any,
+            refused: HashMap::new(),
         }
     }
 
@@ -5842,6 +5867,7 @@ impl<P: AccountProver> WalletService<P> {
         let due: Vec<(u64, String)> = self
             .wallet
             .unhanded_pending_payments()
+            .filter(|t| self.delivery_due(t.id))
             .filter_map(|t| Some((t.id, t.courier.clone()?)))
             .collect();
         for (id, courier) in due {
@@ -5857,6 +5883,7 @@ impl<P: AccountProver> WalletService<P> {
         let due: Vec<_> = self
             .wallet
             .undelivered_payments()
+            .filter(|t| self.delivery_due(t.id))
             .filter_map(|t| Some((t.id, t.courier.clone()?)))
             .collect();
         let mut deliveries = Vec::new();
@@ -6860,6 +6887,7 @@ impl<P: AccountProver> WalletService<P> {
                 match posted {
                     Ok(_) => Delivered::Courier,
                     Err(e) => {
+                        self.record_refusal(payment, &e);
                         self.record_delivery(payment, false).await?;
                         return Err(e.into());
                     }
@@ -6878,6 +6906,40 @@ impl<P: AccountProver> WalletService<P> {
         };
         self.record_delivery(payment, true).await?;
         Ok(delivered)
+    }
+
+    fn record_refusal(&mut self, payment: u64, error: &courier::ClientError) {
+        let full = error.is_mailbox_full();
+        if !full && !error.is_rate_limited() {
+            self.refused.remove(&payment);
+            return;
+        }
+        let last = self.refused.get(&payment);
+        let refusals = last.map_or(0, |r| r.refusals) + 1;
+        let refusal = Refusal {
+            // A rate limit does not say whether the mailbox has room yet.
+            mailbox_full: full || last.is_some_and(|r| r.mailbox_full),
+            refusals,
+            due: self.now().map(|now| now + Refusal::backoff(refusals)),
+        };
+        self.refused.insert(payment, refusal);
+    }
+
+    /// Whether sent payment `payment`'s courier last refused its delivery
+    /// this session because the recipient's mailbox was full (or rate
+    /// limited this wallet after saying so). The payment stays
+    /// `DeliveryFailed` and is delivered again like any other.
+    pub fn mailbox_full(&self, payment: u64) -> bool {
+        self.refused.get(&payment).is_some_and(|r| r.mailbox_full)
+    }
+
+    /// Whether the automatic delivery passes ([`Self::deliver_pending`],
+    /// [`Self::deliver_completed`]) try payment `payment` now: false while
+    /// they back off after its courier refused it for a full mailbox or a
+    /// rate limit (see [`Self::mailbox_full`]).
+    pub fn delivery_due(&self, payment: u64) -> bool {
+        let due = self.refused.get(&payment).and_then(|r| r.due);
+        due.is_none_or(|due| self.now().is_none_or(|now| now >= due))
     }
 
     fn seal_handoff(
@@ -6955,6 +7017,9 @@ impl<P: AccountProver> WalletService<P> {
             .transfer(payment)
             .filter(|t| t.direction == Direction::Sent)
             .ok_or(Error::NoSuchPayment(payment))?;
+        if delivered {
+            self.refused.remove(&payment);
+        }
         // Only a successfully persisted transition leaves this status in
         // memory. Recovery acknowledges no new state and needs no keyfile write.
         if transfer.proof_delivered

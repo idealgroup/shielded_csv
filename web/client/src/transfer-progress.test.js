@@ -21,6 +21,10 @@ test("delivery failure retains its independent confirmation progress", () => {
     { status: "COMPLETED", memo: "Not delivered, retrying" });
 });
 
+test("a full recipient mailbox says so instead of retrying", () => {
+  assert.deepEqual(transferProgress({ status: "delivery_failed", confirmation: "published", mailbox_full: true }, true),
+    { status: "PENDING", memo: "Preconfirmed · Receiver Mailbox full on courier service." });
+});
 
 test("a failed proof upload preserves the successful pending handoff label", () => {
   assert.deepEqual(transferProgress({ status: "delivery_failed", confirmation: "confirmed", handoff_delivered: true, proof_delivered: false }, false),

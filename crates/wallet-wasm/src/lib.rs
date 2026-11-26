@@ -850,6 +850,14 @@ struct TransferView {
     /// the keyfile and the backup, so it labels the payment after a reload
     /// or a restore from a backup.
     tip_via: Option<TipViaView>,
+    /// For a sent payment, whether its last courier delivery this session
+    /// was refused because the recipient's mailbox was full, and whether the
+    /// automatic deliveries are backing off from it (`WalletService::
+    /// mailbox_full`, `delivery_due`). Only in `history()`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mailbox_full: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivery_deferred: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -926,6 +934,8 @@ impl From<&Transfer> for TransferView {
             lightning: None,
             tip: t.tip.clone(),
             tip_via: None,
+            mailbox_full: None,
+            delivery_deferred: None,
         }
     }
 }
@@ -1729,6 +1739,8 @@ impl GlassWallet {
                     .find(|p| p.payment == Some(t.id))
                     .map(LightningView::new),
                 tip_via,
+                mailbox_full: Some(service.mailbox_full(t.id)),
+                delivery_deferred: Some(!service.delivery_due(t.id)),
                 ..t.into()
             })
             .collect();

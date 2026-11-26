@@ -401,6 +401,65 @@ async fn l2_replacement_handoffs_complete_in_session_and_after_reopen() {
 }
 
 #[tokio::test]
+async fn l2_a_full_mailbox_is_reported_and_backed_off_until_a_delivery_lands() {
+    let fixture = Payments::start("mailbox-full").await;
+    let mut alice = fixture.wallet().await;
+    let bob = fixture.wallet().await;
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let ahead = Arc::new(AtomicU64::new(0));
+    let clock = ahead.clone();
+    alice.set_clock(Box::new(move || now() + clock.load(Ordering::SeqCst)));
+    alice.mint(Value(10)).await.unwrap();
+    let mailbox = bob.opening().mailbox();
+    for n in 0..CourierLimits::default().mailbox_cap {
+        fixture
+            .courier
+            .post(&mailbox, &[n as u8; 32], now())
+            .unwrap();
+    }
+    let paid = alice
+        .pay(
+            vec![Recipient {
+                to: fixture.request(&bob),
+                amount: Some(Value(3)),
+                destination: None,
+                tell_sender: false,
+                intent: None,
+                attach_card: None,
+                expect: None,
+                require_unpaid: false,
+                listed: None,
+                note: None,
+            }],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert!(matches!(&paid.deliveries[..], [(0, Err(Error::Courier(e)))] if e.is_mailbox_full()));
+    assert_eq!(alice.history()[0].status, Status::DeliveryFailed);
+    assert!(alice.mailbox_full(0));
+    for entry in fixture.courier.list(&mailbox, now()).unwrap() {
+        fixture.courier.delete(&mailbox, &entry.id, now()).unwrap();
+    }
+    // The automatic pass waits out the backoff, even though there is room.
+    assert!(!alice.delivery_due(0));
+    alice.deliver_pending().await;
+    assert_eq!(alice.history()[0].status, Status::DeliveryFailed);
+    ahead.store(15, Ordering::SeqCst);
+    assert!(alice.delivery_due(0));
+    alice.deliver_pending().await;
+    assert_eq!(alice.history()[0].status, Status::Delivered);
+    assert!(!alice.mailbox_full(0));
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn l2_failed_pending_delivery_retries_after_reopen_before_ratchet() {
     let fixture = Payments::start("retry").await;
     let mut alice = fixture.wallet().await;

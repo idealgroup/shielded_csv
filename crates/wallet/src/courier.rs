@@ -107,6 +107,20 @@ impl std::fmt::Display for ClientError {
     }
 }
 impl std::error::Error for ClientError {}
+impl ClientError {
+    /// Whether the courier refused a post because the mailbox holds all the
+    /// entries it takes (`507 mailbox full`) until its owner reads them or
+    /// they expire.
+    pub fn is_mailbox_full(&self) -> bool {
+        matches!(self, Self::Rejected { status: 507, message } if message.starts_with("mailbox full"))
+    }
+
+    /// Whether the courier refused the request because this address sent it
+    /// too many (`429`); it says when to ask again in `Retry-After`.
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(self, Self::Rejected { status: 429, .. })
+    }
+}
 impl From<TransportError> for ClientError {
     fn from(e: TransportError) -> Self {
         Self::Http(e)
