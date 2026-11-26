@@ -324,8 +324,11 @@ struct Inner {
 }
 
 /// A shared, cloneable index handle.
+///
+/// It also carries the scan's rewind guard ([`PublicationIndex::hold_rewinds`]),
+/// since the index is what the scan and its readers already share.
 #[derive(Clone, Default)]
-pub struct PublicationIndex(Arc<Mutex<Inner>>);
+pub struct PublicationIndex(Arc<Mutex<Inner>>, Arc<tokio::sync::Mutex<()>>);
 
 impl std::fmt::Debug for PublicationIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -382,7 +385,21 @@ impl PublicationIndex {
             sync_dir(dir)?;
         }
         inner.file = Some(file);
-        Ok(Self(Arc::new(Mutex::new(inner))))
+        Ok(Self(Arc::new(Mutex::new(inner)), Default::default()))
+    }
+
+    /// Hold off reorganisation rewinds while held. The scan holds it across
+    /// a rewind's two steps, the index's and then the scan trail's, which
+    /// take different locks: between them the index has lost the abandoned
+    /// blocks' carriers while the trail still counts the abandoned blocks.
+    /// It releases it before anything that waits on the DA layer, since a
+    /// holder waiting here holds up its own payout passes.
+    /// A reader that turns depth into something durable (the bridge
+    /// recording a payout) holds it from reading the depth to writing what
+    /// it decided, so no rewind is half done while it reads or lands while
+    /// it writes. Ordinary commits only add depth, and are not held off.
+    pub async fn hold_rewinds(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.1.clone().lock_owned().await
     }
 
     /// Record a committed block, appending it to the file when persisted.

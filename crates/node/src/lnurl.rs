@@ -240,7 +240,8 @@ fn client<R: reqwest::dns::Resolve + 'static>(resolver: Arc<R>) -> reqwest::Clie
 }
 
 /// `name@domain` (with an optional `lightning:`), lower-cased: a LUD-16
-/// name and a domain name whose last label is letters, so never an IP.
+/// name other than `.` and `..`, and a domain name whose last label is
+/// letters, so never an IP.
 pub fn parse_address(text: &str) -> Option<(String, String)> {
     let text = text.trim();
     let text = match text.get(..10) {
@@ -249,8 +250,13 @@ pub fn parse_address(text: &str) -> Option<(String, String)> {
     }
     .to_ascii_lowercase();
     let (name, domain) = text.split_once('@')?;
+    // The name becomes a path segment, and `.` and `..` are not names: a
+    // URL parser resolves them away, to another path. Three dots or more
+    // it keeps, and LUD-16 allows them.
     let name_ok = !name.is_empty()
         && name.len() <= 64
+        && name != "."
+        && name != ".."
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.+".contains(&b));
@@ -519,6 +525,10 @@ mod tests {
             parse_address(" LIGHTNING:a.b+c_d-e@Ex-ample.co "),
             Some(("a.b+c_d-e".into(), "ex-ample.co".into()))
         );
+        assert_eq!(
+            parse_address("...@x.com"),
+            Some(("...".into(), "x.com".into()))
+        );
         for text in [
             "refund@",
             "@x.com",
@@ -530,6 +540,8 @@ mod tests {
             "a@-x.com",
             "a@x.c0m",
             "a@x.com:443",
+            ".@x.com",
+            "..@x.com",
         ] {
             assert_eq!(parse_address(text), None, "{text}");
         }
