@@ -1170,7 +1170,7 @@ canonical encodings.
 
 The publisher receives sigils from senders and returns their receipts. Under L1 sequencing it is the admitting party (see [Preconfirmations](#preconfirmations)). It collects admitted sigils into bundles, signs them and submits them to the DA layer. It retains the sigils and bundles durably and resubmits a bundle the DA layer loses. It may be a separate party from the validator. Under validator sequencing the validator is the publisher: the publisher service posts nothing, runs with the validator, submits each sigil to it and returns the validator’s receipt. There is no separate publisher key; ledger leaves attribute sigils to the validator key, which signs ledger roots, L2 blocks and receipts.
 
-Under L1 sequencing, the publisher counts every outstanding bundle when admitting a sigil. It may send several bundles in one flush provided every outstanding receipt’s anchor stays admissible in any landing order.
+Under L1 sequencing, the publisher counts every outstanding bundle that can still add an L2 block when admitting a sigil: a bundle whose sigils’ anchors are all inadmissible for the next block adds none. It may send several bundles in one flush provided the anchor of every outstanding receipt that is still live stays admissible in any landing order. A sigil whose anchor is already inadmissible has no live receipt (see [Preconfirmations](#preconfirmations)) and constrains neither. The publisher still resubmits the bundle that carries it, unchanged, and does not sign such a sigil into a new bundle.
 
 In the initial iteration, the publisher and validator are the same party.
 

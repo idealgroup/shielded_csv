@@ -327,6 +327,145 @@ config:
 The mode and the pinned validator are part of a data directory's identity,
 like the consensus and the publisher.
 
+### Publisher admission
+
+`Publisher::submit` answers `POST /tx` in both modes. It admits a sigil only
+if consensus would accept it in the next block and it can still be accepted
+when its turn comes, and then signs the receipt. The checks run in this
+order, and the first that fails is the answer
+([`POST /tx`](../API.md#publisher)):
+
+1. **Signature.** An invalid one is refused.
+2. **Landed.** If a block of the current uniqueness window, the last `B`
+   blocks, accepted exactly this sigil, the answer is `in-ledger`
+   (`SubmitError::Landed`), whatever the anchor's age and whatever is held
+   under the key. A wallet resending a sigil whose first answer was lost thus
+   learns that it landed, and is not sent to prove a published sigil dead.
+   The current window reaches one block further back than
+   `Ledger::nullifier_is_spent`, which answers for the next block and leaves
+   out the oldest of the `B`, so the answer holds through the last block that
+   still has the sigil, even with `A = B = 1`. Once that block has left the
+   window the ledger no longer holds the nullifier, and the later checks
+   answer. The lookup runs under the publisher and ledger locks, so it is
+   bounded: only when the window holds the nullifier, it reads the records of
+   the at most `A` blocks the sigil's anchor lets it be in
+   (`Ledger::accepted_between`), and builds no proof.
+3. **The sigils held under its nullifier**, queued or in flight (in a signed
+   L1 bundle the ledger has not ingested). A held sigil is *live* until it is
+   *dead*: its anchor is a root this ledger had and is no longer among its
+   last `A`. That is final, since roots only age and the ledger never rolls
+   back, so no order in which the outstanding bundles land can make consensus
+   accept a dead sigil. A held sigil whose anchor the ledger does not know is
+   live: a ledger still catching up, as after a rebuild, may not have reached
+   that root. The live sigil sent again gets its receipt again; a different
+   sigil under a live one's nullifier is `conflict`. Dead sigils are passed
+   over, so a dead sigil does not block its
+   [replacement](spec.md#signing-and-retries) and is no longer answered with
+   a receipt.
+4. **Anchor known.** A root this ledger never had is `behind`.
+5. **Spent.** A nullifier another sigil holds against the next block is
+   `in-ledger` (`SubmitError::Spent`).
+6. **Anchor fresh.** One older than the last `A` roots is `stale`.
+7. **Capacity.** The ephemeral history budget, the admission bound (the
+   blocks that can land ahead of it must leave its anchor among the last `A`)
+   and `max_queue`. Only what can still reach the ledger is counted: the
+   live queued sigils, and the bundles in flight that hold at least one
+   sigil that is not dead. A bundle dead throughout appends no block when it
+   lands.
+
+A refusal changes nothing. Queued sigils leave the queue, and its file, with
+the block that leaves them dead: when the publisher ingests a scanned block,
+when it sequences one, and at startup. The queue, and `/pending`, therefore
+hold only receipts that can still be kept, and a queue left past the
+admission bound by a restart with a smaller `max_bundle_size` is not
+published as bundles consensus would refuse whole. On a node whose shared
+ledger another service advanced, the same is done before the next L1 bundle
+is signed or block sequenced, and an admission drops every dead sigil from
+the queue, the one the new sigil replaces among them, in the queue-file
+write that adds it.
+
+A dead sigil in flight stays where it is: its bundle is
+signed and logged, its aggregate covers that sigil, and the bundle is still
+published again byte for byte until a copy lands. Consensus then refuses that
+one sigil for its anchor and judges the rest of the bundle as usual, and the
+replacement, in a later bundle, lands before or after it. While both are
+outstanding `/pending` lists the nullifier under two bundles, told apart by
+each bundle's `id`, and names the dead sigils of a bundle in its `expired`,
+so that a reader counts as pending only what can still land. It gives the
+location of an expired nullifier's landed replacement to every reader
+(`landed`), so that no wallet has to name such a key to the server. The
+replacement is the first sigil under the nullifier that a block at or after
+the newest expired anchor listed for it accepted, by ledger ordinal, and its
+carrier is the one the publication index holds under the root after that
+block. The publication index keeps, by nullifier, every root a sigil under
+it was accepted under, as its scan verified against the ledger. A lookup
+checks the indexed roots for that key against the current ledger history.
+It can find a replacement after it leaves the uniqueness window. If a DA
+reorganisation removes its last carrier, the index retains the acceptance
+root and omits the location until it verifies another carrier of that root
+and key. A replacement can land at a DA height at or below its anchor's
+block after a reorganisation. A later carrier of an earlier use of the key
+still refers to the earlier acceptance.
+
+A bundle that is dead throughout and gave the ledger nothing is watched and
+retried like any other, but a DA backend that cannot say whether it has the
+bundle, or refuses it, as one that takes the smaller replacement and not the
+larger carrier, does not end the flush: the round logs the failure, sends
+the bundles behind it and tries the dead one again next time. Every other
+watched payload ends the round on either failure. One with a live sigil
+does, since later bundles must not overtake a receipt it could not protect.
+So does one a block accepted a sigil of, however old its anchors, when a DA
+reorganisation has disconnected it: a node rebuilding the ledger needs it
+back ahead of the bundles that build on it, and the DA height it lands at is
+committed in the block's history leaf. That a bundle gave nothing must be
+certain (`Publisher::is_dead_payload`). When a block accepts a sigil of the
+bundle, the publisher logs so (`accepted` on an `ingested` event, the ledger
+root after that block), at its first ingestion or at a later copy's, since a
+first copy refused for a time, its anchor not reached yet or its key spent
+until the window passed, can be followed by one accepted. A record under a
+root the ledger lacks, another history's, as after a ledger rebuild, counts
+for nothing, and a copy the current ledger accepts is recorded again; and a bundle with that record
+never counts as having given nothing while the ledger has the root, however
+much it has pruned since. Otherwise it may have logged that the ledger
+refused the bundle whole for good (`refused`, the root after that block):
+no acceptance is on record, every anchor had expired at that root, and no
+block in which a sigil of it could have landed accepted one. If an earlier spend leaves the uniqueness window while the
+anchor is still fresh, a later copy can land, and a ledger catching up after
+a rebuild can accept a later copy once it reaches an unknown anchor, so
+neither refusal is recorded. The record counts only while the ledger's
+history holds its root. Without either, the publisher checks every block in
+which a sigil could have landed (`Ledger::accepted_none_between`), for a
+bundle in flight too; when the ledger has pruned some of them, a bundle in
+flight, never ingested since it was signed, has given nothing. A
+reorganisation rewinds the scan cursor, possibly below the landing an
+accepted bundle was ingested from, while the ledger keeps the block, and
+startup then puts the bundle back in flight; signing the same bytes again
+puts it in flight too. Either way it keeps its acceptance on record, so its
+retry keeps its priority.
+The publication check that
+keeps a new bundle from ageing out an outstanding receipt ignores dead
+sigils, which have nothing left to lose, so a dead bundle does not hold back
+the bundle that carries the replacement. At startup the queue keeps a sigil
+that differs from the outstanding one under its nullifier, which can only be
+such a replacement. The queue format is unchanged, and the log's two
+additions, the optional `refused` and `accepted` on `ingested`, are ignored
+by a release that does not know them and absent from older logs, whose
+bundles are judged by the ledger's retained blocks alone. The derived index is
+format 8, which a node rebuilds from the log on startup. A release from
+before replacements reads such a queue differently, however: see the
+downgrade note under
+[sequencer recovery](#sequencer-recovery-indexing-and-service-limits).
+
+Under validator sequencing nothing is in flight: a block is in the ledger
+once it is sequenced. A queued sigil dies there when more blocks are
+sequenced ahead of it than its receipt allowed for, as after a restart with a
+smaller `max_bundle_size`.
+
+A dead sigil's receipt was a promise the publisher did not keep. Admitting
+the replacement breaks no second promise: the replacement can land only in a
+block more than `A` after the dead sigil's anchor, outside the blocks in
+which a different sigil under the key would show a broken receipt.
+
 ### Consensus version
 
 A network's rules are its `Consensus` (`crates/core/src/parameters.rs`):
@@ -889,7 +1028,7 @@ with its index changes, after the audit log has been synced. Normal startup
 seeks to that offset and streams only subsequent complete events, applying
 them in one index transaction. A missing
 derived index is rebuilt by streaming the full event
-log. The derived SQLite cache is schema 6. The node itself empties a cache of
+log. The derived SQLite cache is format 8. The node itself empties a cache of
 any other schema, older or newer, and rebuilds it from the log the same way,
 so an upgrade needs no operator step; there are no migrations between cache
 schemas, and the signed audit log and queue are never changed by this. A file
@@ -902,6 +1041,12 @@ Upgrading a publisher resumes its existing queue and signed log. Before
 downgrading an L1 publisher to a release that tracks only the newest bundle,
 pause submissions and let the queue and all outstanding bundles land. The
 older release can otherwise miss conflicts with sigils in earlier bundles.
+Do the same before downgrading an L1 publisher to a release from before
+[replacements of dead sigils](#publisher-admission). Such a release drops,
+at startup, every queued sigil whose nullifier an outstanding bundle holds,
+and rewrites `queue.bin` without it: a replacement admitted beside the
+bundle that holds the dead sigil it replaces would be lost, receipt and all.
+With the queue empty and no bundle outstanding there is nothing to lose.
 An unterminated
 log tail is discarded; a missing committed prefix or conflicting signed block
 refuses startup. Keep the audit log and queue during any reset, with the one
@@ -944,13 +1089,17 @@ bundle ingested afterwards. In both modes, two transactions carrying the
 same payload in one block produce two landing events and a single ingestion
 event when the payload first lands. Startup first drops every landing above the
 checkpoint’s scan cursor. An outstanding bundle with a landing left was
-scanned and checkpointed, so startup records its ingestion, including a
+scanned and checkpointed, so startup records its ingestion, with any
+acceptance the retained blocks show, as it does for a bundle ingested before
+whose later copy landed in the checkpointed block, including a
 bundle in which the ledger refused a sigil: that block is not scanned again,
-and a bundle left outstanding would hold back every later one once its
-anchor expired. Startup restores the remaining bundles for resubmission and
+and a bundle left outstanding would be watched and counted against the
+admission bound for good. Startup restores the remaining bundles for resubmission and
 conflict checks. In both modes the queue loses every
 sigil whose nullifier the ledger already holds as spent. Under L1 sequencing
-it also loses sigils already signed into outstanding bundles. The publisher
+it also loses sigils already signed into outstanding bundles; a queued sigil
+that differs from the outstanding one under its nullifier is that one's
+replacement and stays ([Publisher admission](#publisher-admission)). The publisher
 writes the log before the queue file, so a crash in between
 leaves a block's or bundle's sigils in both; an older queue file can hold
 sigils ingested long before. Dropping them at startup means `POST /tx`
@@ -1051,7 +1200,7 @@ hash, as version 18 does, changes the digest a receipt signs, and an earlier
 receipt then fails verification outright. The L1-sequenced demo, which
 starts its whole data directory over for status 65 or 66 under the same
 publisher key, has the same property for receipts. Publisher index format 7 stores compact bundle bodies and indexes outstanding bundles in publication
-order. The node rebuilds an older index from the log on startup. Version 5 introduced the DA-order candidate-selection rule; version 6 added
+order; format 8 adds the root under which an ingested bundle was refused whole for good. The node rebuilds an older index from the log on startup. Version 5 introduced the DA-order candidate-selection rule; version 6 added
 durable replay-chain context and stable publication ordinals to persisted node
 state. Version 9 enforces the explicit scan origin during deferred replay and
 refuses earlier histories, which may already contain pre-origin publications.

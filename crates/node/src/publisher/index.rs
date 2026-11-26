@@ -27,7 +27,7 @@ const RECONCILE_ABOVE_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM batches WHERE m
 const RECONCILE_ANY_QUERY: &str =
     "SELECT EXISTS(SELECT 1 FROM batches WHERE max_landing IS NOT NULL)";
 
-const INDEX_FORMAT: u32 = 7;
+const INDEX_FORMAT: u32 = 8;
 
 /// The connection, the sequencing mode, and the id [`Index::watched`] last
 /// paged to.
@@ -101,7 +101,7 @@ impl Index {
                 INSERT INTO progress VALUES (1,0);
                 CREATE TABLE blocks (ordinal INTEGER PRIMARY KEY, body BLOB NOT NULL, batch TEXT);
                 CREATE INDEX unposted ON blocks(batch,ordinal);
-                CREATE TABLE batches (id INTEGER PRIMARY KEY, bid TEXT UNIQUE, body BLOB, handles TEXT NOT NULL DEFAULT '[]', landed TEXT NOT NULL DEFAULT '[]', ingested INTEGER NOT NULL DEFAULT 0, on_chain INTEGER NOT NULL DEFAULT 1, max_landing INTEGER);
+                CREATE TABLE batches (id INTEGER PRIMARY KEY, bid TEXT UNIQUE, body BLOB, handles TEXT NOT NULL DEFAULT '[]', landed TEXT NOT NULL DEFAULT '[]', ingested INTEGER NOT NULL DEFAULT 0, refused TEXT, accepted TEXT, on_chain INTEGER NOT NULL DEFAULT 1, max_landing INTEGER);
                 CREATE INDEX unconfirmed ON batches(id) WHERE ingested=0;
                 CREATE INDEX watched_active ON batches(id) WHERE ingested=0 OR on_chain=0;
                 CREATE INDEX landed_height ON batches(max_landing) WHERE max_landing IS NOT NULL;
@@ -241,11 +241,13 @@ impl Index {
                     // flight again, and must travel in a new transaction. Its
                     // earlier landings belong to the earlier publication, and
                     // would otherwise pass for this one having been scanned.
+                    // An acceptance on record stays: the same bytes are the
+                    // same records, and the ledger's root still proves them.
                     Some(id) => {
                         let newest: i64 =
                             io(tx.query_row("SELECT MAX(id)+1 FROM batches", [], |r| r.get(0)))?;
                         io(tx.execute(
-                            "UPDATE batches SET id=?,ingested=0,handles='[]',landed='[]',max_landing=NULL,on_chain=1 WHERE id=?",
+                            "UPDATE batches SET id=?,ingested=0,refused=NULL,handles='[]',landed='[]',max_landing=NULL,on_chain=1 WHERE id=?",
                             params![newest, id],
                         ))?;
                         io(tx.execute(
@@ -302,8 +304,15 @@ impl Index {
                     ))?;
                 }
             }
-            Event::Ingested { bid } => {
-                io(tx.execute("UPDATE batches SET ingested=1 WHERE bid=?", [bid]))?;
+            Event::Ingested {
+                bid,
+                refused,
+                accepted,
+            } => {
+                io(tx.execute(
+                    "UPDATE batches SET ingested=1,refused=?,accepted=COALESCE(?,accepted) WHERE bid=?",
+                    params![refused, accepted, bid],
+                ))?;
             }
             Event::Reorg { fork }
             | Event::Reconciled {
@@ -518,6 +527,53 @@ impl Index {
             .expect("batch lookup")
             .unwrap_or(false)
     }
+    /// The root under which this payload's ingestion was logged with the
+    /// evidence that the ledger refused all of it for good
+    /// ([`Event::Ingested`]): `None` when it accepted a sigil, and when
+    /// nothing is known, as for an ingestion logged at startup.
+    pub fn refused_under(&self, bid: Digest) -> Option<Digest> {
+        let root: Option<String> = self
+            .0
+            .query_row(
+                "SELECT refused FROM batches WHERE bid=? AND ingested=1",
+                [hex::encode(bid)],
+                |r| r.get(0),
+            )
+            .optional()
+            .expect("batch lookup")
+            .flatten();
+        root.and_then(|root| <[u8; 32]>::try_from(hex::decode(root).ok()?).ok())
+    }
+    /// The root under which an ingestion of this payload was logged as
+    /// having had a sigil accepted ([`Event::Ingested`]), if one was.
+    pub fn accepted_under(&self, bid: Digest) -> Option<Digest> {
+        let root: Option<String> = self
+            .0
+            .query_row(
+                "SELECT accepted FROM batches WHERE bid=?",
+                [hex::encode(bid)],
+                |r| r.get(0),
+            )
+            .optional()
+            .expect("batch lookup")
+            .flatten();
+        root.and_then(|root| <[u8; 32]>::try_from(hex::decode(root).ok()?).ok())
+    }
+    /// The bodies of the ingested payloads a copy of which landed in DA
+    /// block `height`.
+    pub fn ingested_landed_at(&self, height: u32) -> Vec<Vec<u8>> {
+        let mut stmt = self
+            .0
+            .prepare(
+                "SELECT body FROM batches WHERE ingested=1 AND body IS NOT NULL
+                AND max_landing>=?1 AND EXISTS (SELECT 1 FROM json_each(batches.landed) WHERE value=?1)",
+            )
+            .expect("unaccepted landing query");
+        stmt.query_map([height], |r| r.get(0))
+            .expect("unaccepted landings")
+            .map(|row| row.expect("unaccepted landing"))
+            .collect()
+    }
     pub fn ingested(&self, bid: Digest) -> Option<bool> {
         self.0
             .query_row(
@@ -612,7 +668,14 @@ mod tests {
             index.apply(landed, 0).unwrap();
             if i + 1 < total {
                 index
-                    .apply(Event::<String>::Ingested { bid: bid(i) }, 0)
+                    .apply(
+                        Event::<String>::Ingested {
+                            bid: bid(i),
+                            refused: None,
+                            accepted: None,
+                        },
+                        0,
+                    )
                     .unwrap();
             }
         }
@@ -678,7 +741,14 @@ mod tests {
                     .unwrap();
                 if i + 1 < total {
                     index
-                        .apply(Event::<String>::Ingested { bid: bid(i) }, 0)
+                        .apply(
+                            Event::<String>::Ingested {
+                                bid: bid(i),
+                                refused: None,
+                                accepted: None,
+                            },
+                            0,
+                        )
                         .unwrap();
                 }
             }
@@ -723,7 +793,7 @@ mod tests {
     /// found, and neither touches the signed log or the queue.
     #[test]
     fn an_incompatible_index_is_emptied_and_a_corrupt_one_refused_without_touching_signed_state() {
-        for version in [0, 1, 2, 4, 5, 6, 99] {
+        for version in [0, 1, 2, 4, 5, 6, 7, 99] {
             let (dir, _, _) = populated_index(&format!("refuse-{version}"));
             let log = dir.join(LOG_FILE);
             let queue = dir.join(QUEUE_FILE);

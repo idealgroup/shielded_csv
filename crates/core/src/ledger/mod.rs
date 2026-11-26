@@ -1558,6 +1558,60 @@ impl<I: SigilStore> Ledger<I> {
         self.root_after(deque_start + idx as u64)
     }
 
+    /// Whether a retained block with a history ordinal in `first..=last`
+    /// accepted exactly `record`: [`Self::accepted_root`] for a caller that
+    /// knows where the sigil can have landed, reading the records of those
+    /// blocks only and proving nothing. A sigil anchored at the root with
+    /// leaf count `c` can only be in blocks `c..c + A`. Blocks of the range
+    /// that are not retained are not looked at.
+    pub fn accepted_between(&self, record: &SigilRecord, first: u64, last: u64) -> bool {
+        if self
+            .config
+            .pinned_publisher()
+            .is_some_and(|key| key != record.publisher)
+        {
+            return false;
+        }
+        // Narrowed to the retained blocks before anything is converted:
+        // on a 32-bit target a wide range does not fit `usize`, while the
+        // blocks it names always do.
+        let retained = self.first_retained_ordinal();
+        let first = first.max(retained);
+        let last = last.min(self.history_leaf_count() - 1);
+        if first > last {
+            return false;
+        }
+        self.blocks
+            .iter()
+            .skip((first - retained) as usize)
+            .take((last - first + 1) as usize)
+            .any(|entry| entry.records.contains(record))
+    }
+
+    /// Whether it is certain that no block with a history ordinal in
+    /// `first..=last` accepted any of `records`: every block of the range
+    /// is retained and none holds one of them. `false` when a record is
+    /// found, and also when part of the range is no longer retained, where
+    /// a record cannot be ruled out.
+    pub fn accepted_none_between(&self, records: &[SigilRecord], first: u64, last: u64) -> bool {
+        let retained = self.first_retained_ordinal();
+        let last = last.min(self.history_leaf_count() - 1);
+        if first < retained {
+            return false;
+        }
+        if first > last {
+            return true;
+        }
+        let nullifiers: HashSet<Nullifier> = records.iter().map(|r| r.nullifier).collect();
+        !self
+            .blocks
+            .iter()
+            .skip((first - retained) as usize)
+            .take((last - first + 1) as usize)
+            .flat_map(|entry| &entry.records)
+            .any(|record| nullifiers.contains(&record.nullifier) && records.contains(record))
+    }
+
     /// Whether `records` are the complete ordered contents of the block
     /// whose publication root is `root`. Matching individual records does
     /// not establish that every committed sigil is available at a DA location.
@@ -3564,6 +3618,55 @@ mod tests {
         let other = SigilRecord::of(&sigil_anchored(1, after), test_publisher().public());
         assert_eq!(other.nullifier, record.nullifier);
         assert_eq!(node.accepted_root(&other), None);
+    }
+
+    /// The bounded lookup finds a record only in the blocks it is given.
+    #[test]
+    fn accepted_between_reads_only_the_named_blocks() {
+        use crate::testing::{sigil_anchored, test_publisher};
+        let mut node = archival_test_node(4);
+        node.ingest_block(1, [block(&[1])]);
+        let after = node.root();
+        node.ingest_block(2, [block(&[2])]);
+        node.ingest_block(3, [block(&[3])]);
+
+        let record = SigilRecord::of(&sigil(2), test_publisher().public());
+        assert!(node.accepted_between(&record, 2, 2));
+        assert!(node.accepted_between(&record, 1, 3));
+        assert!(node.accepted_between(&record, 0, u64::MAX));
+        assert!(!node.accepted_between(&record, 1, 1));
+        assert!(!node.accepted_between(&record, 3, 3));
+        assert!(!node.accepted_between(&record, 3, 2));
+        assert!(!node.accepted_between(&record, 9, 12));
+        // A start beyond the tip names no block, however far: nothing is
+        // narrowed into a retained one, on a 32-bit target either.
+        let far = node.first_retained_ordinal() + (1 << 32);
+        assert!(!node.accepted_between(&record, far, u64::MAX));
+        assert!(!node.accepted_between(&record, node.history_leaf_count(), u64::MAX));
+        let other = SigilRecord::of(&sigil_anchored(2, after), test_publisher().public());
+        assert!(!node.accepted_between(&other, 0, u64::MAX));
+    }
+
+    /// A record is ruled out only over blocks that are all still retained.
+    #[test]
+    fn accepted_none_between_needs_the_whole_range_retained() {
+        use crate::testing::test_publisher;
+        let mut node = Ledger::<Pruned>::new_for_testing(LedgerConfig::with_retention(2, 2));
+        for i in 1..=4 {
+            node.ingest_block(i as u32, [block(&[i])]);
+        }
+        let record = |i| SigilRecord::of(&sigil(i), test_publisher().public());
+        assert_eq!(node.first_retained_ordinal(), 3);
+        assert!(node.accepted_none_between(&[record(9)], 3, 4));
+        assert!(node.accepted_none_between(&[record(9)], 3, u64::MAX));
+        assert!(!node.accepted_none_between(&[record(9), record(4)], 3, 4));
+        assert!(node.accepted_none_between(&[record(4)], 3, 3));
+        // Block 2 is gone: nothing can be said of it.
+        assert!(!node.accepted_none_between(&[record(9)], 2, 4));
+        // Blocks beyond the tip do not exist, so none accepted anything.
+        let far = node.first_retained_ordinal() + (1 << 32);
+        assert!(node.accepted_none_between(&[record(4)], far, u64::MAX));
+        assert!(node.accepted_none_between(&[record(4)], 5, u64::MAX));
     }
 
     /// The consensus and the DA marker are part of the checkpoint: reopening

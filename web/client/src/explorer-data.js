@@ -84,6 +84,71 @@ export function createBlockRefresh(get, pageSize) {
 // given. `partial` says some pending nullifier is not listed, so one absent
 // from the lists is not thereby known to have landed. Before the first answer
 // (`unread`) nothing is listed at all, which is partial too.
+// What tells one listed bundle from another: the digest of its signed bytes.
+// Two bundles in flight can open with the same nullifier, a sigil whose
+// anchor expired and its replacement, so that cannot. A node from before
+// bundles had an id never lists two such bundles.
+export function pendingBundleKey(bundle) {
+  return bundle.id ?? bundle.nullifiers[0];
+}
+
+// The nullifiers a listed bundle carries that can still land. A sigil whose
+// anchor expired stays in its signed bundle, which is shown as it is, but it
+// is not pending: its replacement may be queued, in flight or landed. A node
+// from before `expired` lists none.
+export function pendingLive(bundle) {
+  const expired = new Set(bundle.expired ?? []);
+  return expired.size ? bundle.nullifiers.filter((n) => !expired.has(n)) : bundle.nullifiers;
+}
+
+// How the publisher's lists bear on a wallet's keys. `queued` and `flying`
+// hold what can still land, for what is shown: the queue lists only such
+// sigils, a bundle also those that expired in it. `listed` holds every
+// nullifier the lists name, expired ones too: the publisher already says it
+// holds those, so asking the server about one would only tell it which
+// wallet the key belongs to, and no lookup is sent for it. `landed` is where
+// the server, unasked, puts the replacement of an expired one.
+export function pendingKeys(pending) {
+  const queued = pending.queued ?? [];
+  const { bundles } = pendingSummary(pending);
+  return {
+    queued: new Set(queued),
+    flying: new Set(bundles.flatMap(pendingLive)),
+    listed: new Set([...queued, ...bundles.flatMap((bundle) => bundle.nullifiers)]),
+    landed: pending.landed ?? {},
+  };
+}
+
+// What to say of a wallet key no block shown here holds. A key the lists
+// name only as expired is expired, unless the lists are cut short: its
+// replacement may then be queued or in a bundle that is not listed, so
+// nothing is known of it yet.
+export function pendingState({ queued, flying, listed }, nullifier, partial) {
+  if (flying.has(nullifier)) return "In the mempool";
+  if (queued.has(nullifier)) return "Preconfirmed";
+  if (partial) return "Not located yet";
+  return listed.has(nullifier) ? "Expired" : "Not landed yet";
+}
+
+// A block listing or saved lookup can describe an earlier use of the key.
+// For a listed key, only the publisher identifies its landed replacement.
+export function walletPublication(keys, nullifier, loaded, lookup, sequencing) {
+  if (keys.listed.has(nullifier)) {
+    if (keys.queued.has(nullifier) || keys.flying.has(nullifier)) return undefined;
+    return publicationPosition(keys.landed[nullifier], sequencing);
+  }
+  return loaded[nullifier] ?? lookup.position(nullifier, sequencing);
+}
+
+// Whether a row stands open, so that its publication is read. A row the
+// reader opened does. The row a wallet link opens by itself does too, except
+// when its location is the one `/pending` gave for an expired key's
+// replacement: reading that publication would name its transaction, and
+// with it the key, to the server without the reader having asked for it.
+export function standsOpen(nullifier, open, chosen, shared) {
+  return open === nullifier && (chosen === nullifier || !shared);
+}
+
 export function pendingSummary(pending) {
   const queued = pending.queued ?? [];
   const bundles = pending.in_flight ? [pending.in_flight, ...(pending.additional_in_flight ?? [])] : [];
@@ -91,7 +156,7 @@ export function pendingSummary(pending) {
   const atLeast = (pending.in_flight_count ?? 0) > bundles.length;
   return {
     bundles,
-    count: queuedCount + bundles.reduce((count, bundle) => count + bundle.nullifiers.length, 0),
+    count: queuedCount + bundles.reduce((count, bundle) => count + pendingLive(bundle).length, 0),
     atLeast,
     partial: Boolean(pending.unread) || atLeast || queuedCount > queued.length,
   };

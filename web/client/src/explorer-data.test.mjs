@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {createBlockRefresh, refreshExplorer, createPublicationLookup, pendingSummary, readPublications, publicationPosition, publicationNotice, bundleParts, sigilParts} from './explorer-data.js';
+import {createBlockRefresh, refreshExplorer, createPublicationLookup, pendingSummary, pendingBundleKey, pendingLive, pendingKeys, pendingState, standsOpen, readPublications, publicationPosition, walletPublication, publicationNotice, bundleParts, sigilParts} from './explorer-data.js';
 
 const rows = (tip, oldest = 1, state = 'sequenced') => Array.from({length: tip - oldest + 1}, (_, i) => ({number: tip - i, state}));
 const pageFrom = (chain, url, byteLimit = Infinity) => {
@@ -350,6 +350,82 @@ test('a truncated pending list is a lower bound and is marked partial', () => {
   // An older node gives no counts: what it lists is taken as everything.
   const old = pendingSummary({queued: ['q'], in_flight: bundle('a')});
   assert.deepEqual({count: old.count, atLeast: old.atLeast, partial: old.partial}, {count: 2, atLeast: false, partial: false});
+});
+
+test('pending bundles that open with the same nullifier have their own keys', () => {
+  const dead = {id: 'aa', txids: ['t1'], nullifiers: ['n', 'm']};
+  const replacement = {id: 'bb', txids: ['t2'], nullifiers: ['n']};
+  assert.notEqual(pendingBundleKey(dead), pendingBundleKey(replacement));
+  // A node from before bundles had an id.
+  assert.equal(pendingBundleKey({txids: [], nullifiers: ['n']}), 'n');
+});
+
+test('an expired sigil in a bundle in flight is not pending', () => {
+  const carrier = {id: 'aa', txids: ['t1'], nullifiers: ['n', 'm'], expired: ['n']};
+  assert.deepEqual(pendingLive(carrier), ['m']);
+  // Its replacement in another bundle is.
+  const replacement = {id: 'bb', txids: ['t2'], nullifiers: ['n'], expired: []};
+  assert.deepEqual(pendingLive(replacement), ['n']);
+  const summary = pendingSummary({queued: [], queued_count: 0, in_flight: carrier, additional_in_flight: [replacement], in_flight_count: 2});
+  assert.equal(summary.count, 2);
+  assert.equal(summary.bundles.length, 2, 'the carrier is still listed');
+  // A node from before `expired`.
+  assert.deepEqual(pendingLive({txids: [], nullifiers: ['n']}), ['n']);
+});
+
+test('expired keys are not shown as pending and are never looked up', () => {
+  const carrier = {id: 'aa', txids: [], nullifiers: ['n', 'm'], expired: ['n', 'm']};
+  const replacement = {id: 'bb', txids: ['t2'], nullifiers: ['m'], expired: []};
+  const pending = {
+    queued: ['q'], queued_count: 1,
+    in_flight: carrier, additional_in_flight: [replacement], in_flight_count: 2,
+    landed: {n: {txid: 't9', height: 9, number: 4}},
+  };
+  const keys = pendingKeys(pending);
+  assert.deepEqual([...keys.queued], ['q']);
+  assert.deepEqual([...keys.flying], ['m']);
+  // Every listed key suppresses a lookup, expired or not, broadcast or not.
+  assert.deepEqual([...keys.listed].sort(), ['m', 'n', 'q']);
+  assert.equal(keys.landed.n.txid, 't9');
+  // One queued sigil and one live sigil in flight.
+  assert.equal(pendingSummary(pending).count, 2);
+
+  assert.equal(pendingState(keys, 'm', false), 'In the mempool');
+  assert.equal(pendingState(keys, 'q', false), 'Preconfirmed');
+  assert.equal(pendingState(keys, 'n', false), 'Expired');
+  assert.equal(pendingState(keys, 'z', false), 'Not landed yet');
+  // With the lists cut short, its replacement may be among what is left out.
+  assert.equal(pendingState(keys, 'n', true), 'Not located yet');
+  assert.equal(pendingState(keys, 'z', true), 'Not located yet');
+  assert.equal(pendingState(keys, 'm', true), 'In the mempool');
+
+  // A node from before these fields.
+  const old = pendingKeys({queued: ['q'], in_flight: {txids: [], nullifiers: ['n']}});
+  assert.deepEqual([[...old.queued], [...old.flying], [...old.listed].sort(), old.landed], [['q'], ['n'], ['n', 'q'], {}]);
+});
+
+test('a wallet link does not read a publication the reader did not open', () => {
+  // The linked row, located by a loaded block or the wallet's own lookup.
+  assert.equal(standsOpen('n', 'n', null, false), true);
+  // Located only by the shared replacement location: not until it is chosen.
+  assert.equal(standsOpen('n', 'n', null, true), false);
+  assert.equal(standsOpen('n', 'n', 'n', true), true);
+  assert.equal(standsOpen('n', 'm', 'm', true), false);
+});
+
+test('a listed key shows only the carrier of its current replacement', () => {
+  const earlier = {txid: 'earlier', height: 1, number: 1};
+  const replacement = {txid: 'replacement', height: 5, number: 4};
+  const loaded = {n: earlier};
+  const lookup = {position: () => earlier};
+  const expired = {id: 'a', txids: [], nullifiers: ['n'], expired: ['n']};
+  const pending = {in_flight: expired, landed: {n: replacement}};
+  const where = (view) => walletPublication(pendingKeys(view), 'n', loaded, lookup, 'l1');
+  assert.deepEqual(where(pending), replacement);
+  assert.equal(where({...pending, landed: {}}), undefined);
+  assert.equal(where({...pending, queued: ['n']}), undefined);
+  assert.equal(where({...pending, additional_in_flight: [{id: 'b', nullifiers: ['n']}]}), undefined);
+  assert.deepEqual(where({}), earlier);
 });
 
 test('a pending list not read yet is partial', () => {

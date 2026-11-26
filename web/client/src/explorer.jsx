@@ -16,7 +16,7 @@
 // DA blocks since), and opening one lays out the batch that carries it, or
 // the block alone until one does.
 
-import { createBlockRefresh, refreshExplorer, createPublicationLookup, pendingSummary, readPublications, publicationNotice, bundleParts, sigilParts } from "./explorer-data.js";
+import { createBlockRefresh, refreshExplorer, createPublicationLookup, pendingSummary, pendingBundleKey, pendingKeys, pendingState, standsOpen, readPublications, walletPublication, publicationNotice, bundleParts, sigilParts } from "./explorer-data.js";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useReducedMotion } from "motion/react";
@@ -476,9 +476,9 @@ function Pending({ pending, mine }) {
       <ul className="relative">
         <AnimatePresence initial={false} mode="popLayout">
           {bundles.map((bundle) => (
-            <Row key={`mempool-${bundle.nullifiers[0]}`}>
+            <Row key={`mempool-${pendingBundleKey(bundle)}`}>
               {bundle.txids.length ? (
-                <Opener open={open === bundle.nullifiers[0]} onToggle={() => setOpen(open === bundle.nullifiers[0] ? null : bundle.nullifiers[0])}>
+                <Opener open={open === pendingBundleKey(bundle)} onToggle={() => setOpen(open === pendingBundleKey(bundle) ? null : pendingBundleKey(bundle))}>
                   <span className="flex items-baseline justify-between gap-2">
                     <span className="text-[14px] font-medium">In the mempool</span>
                     <span className="text-[12px]">{sigils(bundle.nullifiers.length)}</span>
@@ -493,7 +493,7 @@ function Pending({ pending, mine }) {
               <div className="mt-1.5 flex flex-col gap-0.5">
                 {bundle.txids.length ? (
                   bundle.txids.map((txid, i) => (
-                    <Tx key={txid} txid={txid} nullifiers={i === 0 ? bundle.nullifiers : []} mine={mine} open={open === bundle.nullifiers[0]} />
+                    <Tx key={txid} txid={txid} nullifiers={i === 0 ? bundle.nullifiers : []} mine={mine} open={open === pendingBundleKey(bundle)} />
                   ))
                 ) : (
                   <YoursMark nullifiers={bundle.nullifiers} mine={mine} />
@@ -527,10 +527,14 @@ function Yours({ mine, blocks, pending, focus, sequencing }) {
   // The row open (the one the wallet linked to, at first), and the payloads
   // read for them, by the path read.
   const [open, setOpen] = useState(focus || null);
+  // The row the reader opened by hand, as against the one a link opened.
+  const [chosen, setChosen] = useState(null);
   const [bundles, setBundles] = useState({});
-  const queued = new Set(pending.queued);
-  const { bundles: listed, partial } = pendingSummary(pending);
-  const flying = new Set(listed.flatMap((bundle) => bundle.nullifiers));
+  const { partial } = pendingSummary(pending);
+  // What is shown as pending is what can still land. Every key the lists
+  // name, expired ones too, is kept from the lookups below.
+  const keys = pendingKeys(pending);
+  const { listed } = keys;
   const list = [...mine];
   const loaded = useMemo(() => {
     const at = {};
@@ -542,7 +546,7 @@ function Yours({ mine, blocks, pending, focus, sequencing }) {
     }
     return at;
   }, [blocks]);
-  const where = (n) => loaded[n] ?? lookup.current.position(n, sequencing);
+  const where = (n) => walletPublication(keys, n, loaded, lookup.current, sequencing);
   // Each is asked once, so its answer is kept whenever it comes. Asking
   // names the nullifier to the server, which is not done for one the
   // publisher may still hold: while `/pending` leaves some out, a key absent
@@ -555,7 +559,7 @@ function Yours({ mine, blocks, pending, focus, sequencing }) {
   useLayoutEffect(() => {
     if (partial) return;
     let stopped = false;
-    const missing = list.filter((n) => !where(n) && !queued.has(n) && !flying.has(n));
+    const missing = list.filter((n) => !where(n) && !listed.has(n));
     readPublications(lookup.current, missing, () => stopped, () => setLookupRevision((revision) => revision + 1));
     return () => {
       stopped = true;
@@ -564,17 +568,18 @@ function Yours({ mine, blocks, pending, focus, sequencing }) {
   const state = (n) =>
     where(n)
       ? [where(n).number ? `Block ${formatDigits(where(n).number)}` : `DA block ${formatDigits(where(n).height)}`, where(n).label].filter(Boolean).join(" · ")
-      : flying.has(n)
-        ? "In the mempool"
-        : queued.has(n)
-          ? "Preconfirmed"
-          : partial
-            ? "Not located yet"
-            : "Not landed yet";
+      : pendingState(keys, n, partial);
   // Where a sigil's payload is read: the annex of the transaction carrying
   // it, or the validator's block while no transaction does.
   const pathOf = (n) => (where(n)?.txid ? `/bundle/${where(n).txid}` : where(n)?.label ? `/block/${where(n).number}` : undefined);
-  const path = open ? pathOf(open) : undefined;
+  // A location only `/pending` gave is shown, and its publication read once
+  // the reader opens the row: see `standsOpen`.
+  const shown = (n) => standsOpen(n, open, chosen, listed.has(n) && Boolean(where(n)));
+  const toggle = (n) => {
+    setChosen(shown(n) ? null : n);
+    setOpen(shown(n) ? null : n);
+  };
+  const path = open && shown(open) ? pathOf(open) : undefined;
   useEffect(() => {
     if (!path || path in bundles) return;
     get(path).then((read) => setBundles((all) => ({ ...all, [path]: read })), () => {});
@@ -599,7 +604,7 @@ function Yours({ mine, blocks, pending, focus, sequencing }) {
         <AnimatePresence initial={false} mode="popLayout">
           {list.map((n) => (
             <Row key={n}>
-              <Opener open={open === n} onToggle={() => setOpen(open === n ? null : n)}>
+              <Opener open={shown(n)} onToggle={() => toggle(n)}>
                 <span className={`flex items-baseline justify-between gap-2 ${n === focus ? "font-semibold" : ""}`}>
                   <span className="text-[12.5px]">
                     <Short hex={n} inButton />
@@ -615,7 +620,7 @@ function Yours({ mine, blocks, pending, focus, sequencing }) {
                 </div>
               )}
               <AnimatePresence initial={false}>
-                {open === n && ready(n) && (
+                {shown(n) && ready(n) && (
                   <Collapse key="sigil">
                     {publicationNotice(bundles[pathOf(n)]) && <p className="mt-2 text-[12px]">{publicationNotice(bundles[pathOf(n)])}</p>}
                     <Parts parts={sigilParts(n, bundles[pathOf(n)])} />
