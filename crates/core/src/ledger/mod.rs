@@ -52,7 +52,7 @@ mod snapshots;
 pub mod state;
 mod store;
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -563,6 +563,62 @@ impl BlockEntry {
     }
 }
 
+/// Which retained blocks hold each nullifier: its history ordinals, oldest
+/// first (a nullifier may be spent again once its last occurrence leaves the
+/// window, and retention reaches further back than the window). It makes
+/// looking a nullifier up in the retained blocks cost one hash lookup, hit
+/// or miss, where reading every retained record would hold the ledger for
+/// as long as retention is deep. Derived from the retained blocks and kept
+/// in memory only: built when a ledger opens, never written. Only a ledger
+/// without a sigil log keeps one: a log already indexes every nullifier it
+/// holds, the retained ones among them, and an archive retains its whole
+/// history, so a second index there would double that memory for nothing.
+#[derive(Default)]
+struct RetainedIndex(HashMap<Nullifier, Vec<u64>>);
+
+impl RetainedIndex {
+    /// The index of `blocks`, the first of them at history ordinal `first`.
+    fn of(blocks: &VecDeque<BlockEntry>, first: u64) -> Self {
+        let mut index = Self::default();
+        for (ordinal, entry) in (first..).zip(blocks) {
+            index.retain(ordinal, &entry.records);
+        }
+        index
+    }
+
+    /// Record the block at `ordinal`, newer than every block recorded.
+    fn retain(&mut self, ordinal: u64, records: &[SigilRecord]) {
+        for record in records {
+            let ordinals = self.0.entry(record.nullifier).or_default();
+            if ordinals.last() != Some(&ordinal) {
+                ordinals.push(ordinal);
+            }
+        }
+    }
+
+    /// Forget the block at `ordinal`, the oldest recorded.
+    fn release(&mut self, ordinal: u64, records: &[SigilRecord]) {
+        for record in records {
+            if let Some(ordinals) = self.0.get_mut(&record.nullifier) {
+                if ordinals.first() == Some(&ordinal) {
+                    ordinals.remove(0);
+                }
+                if ordinals.is_empty() {
+                    self.0.remove(&record.nullifier);
+                }
+            }
+        }
+    }
+
+    /// The first retained block at or after ordinal `start` that holds
+    /// `nullifier`.
+    fn first_from(&self, nullifier: &Nullifier, start: u64) -> Option<u64> {
+        let ordinals = self.0.get(nullifier)?;
+        let at = ordinals.partition_point(|ordinal| *ordinal < start);
+        ordinals.get(at).copied()
+    }
+}
+
 /// On-disk checkpoint of the state outside the append-only files: the scan
 /// cursor, and how far to keep each of those files on reopen.
 #[derive(Serialize, Deserialize)]
@@ -720,6 +776,9 @@ pub struct Ledger<I: SigilStore> {
     /// (`config.consensus.uniqueness_window`) but stays retained here up to
     /// `config.retention` entries, for rebuilding historical windows.
     blocks: VecDeque<BlockEntry>,
+    /// Where each nullifier sits in `blocks`; `None` on a ledger whose sigil
+    /// log answers that ([`Self::first_retained_holding`]).
+    retained: Option<RetainedIndex>,
     /// How many front entries of `blocks` are already expired from the SMT
     /// (they are retention-only history).
     expired_prefix: usize,
@@ -789,12 +848,14 @@ impl<I: SigilStore> Ledger<I> {
             config.retention >= config.consensus.uniqueness_window,
             "retention must cover at least the consensus window"
         );
+        let sigils = I::default();
         let mut ledger = Self {
             config,
             network: config.network(),
             window: WindowState::default(),
             openings: LeafOpenings::Memory(Vec::new()),
-            sigils: I::default(),
+            retained: sigils.archival_log().is_none().then(RetainedIndex::default),
+            sigils,
             blocks: VecDeque::new(),
             expired_prefix: 0,
             last_height: None,
@@ -996,6 +1057,10 @@ impl<I: SigilStore> Ledger<I> {
             network: config.network(),
             window,
             openings: LeafOpenings::Disk(openings),
+            retained: sigils
+                .archival_log()
+                .is_none()
+                .then(|| RetainedIndex::of(&blocks, history_leaves - blocks.len() as u64)),
             sigils,
             blocks,
             expired_prefix,
@@ -1638,6 +1703,10 @@ impl<I: SigilStore> Ledger<I> {
         // The block's sigil tree: one leaf per accepted sigil, in order.
         let leaves: Vec<Digest> = records.iter().map(SigilRecord::inclusion_leaf).collect();
         let sigil_root = block_tree::root(&leaves);
+        let ordinal = self.history_leaf_count();
+        if let Some(retained) = &mut self.retained {
+            retained.retain(ordinal, &records);
+        }
         self.blocks.push_back(BlockEntry {
             height,
             sigil_root,
@@ -1658,7 +1727,12 @@ impl<I: SigilStore> Ledger<I> {
         self.window.apply(&nullifiers);
         // Retention: drop history-only entries beyond `retention`.
         while self.blocks.len() > self.config.retention as usize {
-            self.blocks.pop_front().expect("blocks is non-empty");
+            // The new block is in `blocks` and its leaf is not recorded yet.
+            let oldest = self.history_leaf_count() + 1 - self.blocks.len() as u64;
+            let dropped = self.blocks.pop_front().expect("blocks is non-empty");
+            if let Some(retained) = &mut self.retained {
+                retained.release(oldest, &dropped.records);
+            }
             self.expired_prefix -= 1;
         }
         // The post-expiry SMT root: the block's history-leaf snapshot.
@@ -2289,34 +2363,53 @@ impl<I: SigilStore> Ledger<I> {
 
     /// First retained occurrence at or after `start`. A positive result is
     /// useful even if the requested start predates retention. A miss only
-    /// shows absence from the retained blocks.
+    /// shows absence from the retained blocks. The block is found through
+    /// an index of nullifiers ([`Self::first_retained_holding`]), so a miss
+    /// reads no block and a hit reads one, however many are retained.
     pub fn recent_nullifier_inclusion_from(
         &self,
         nullifier: &Nullifier,
         start: u64,
     ) -> Option<SigilInclusion> {
         let deque_start = self.first_retained_ordinal();
-        let skip = usize::try_from(start.saturating_sub(deque_start)).ok()?;
-        for (idx, entry) in self.blocks.iter().enumerate().skip(skip) {
-            let Some(position) = entry
-                .records
-                .iter()
-                .position(|record| &record.nullifier == nullifier)
-            else {
-                continue;
-            };
-            let leaves: Vec<Digest> = entry
-                .records
-                .iter()
-                .map(SigilRecord::inclusion_leaf)
-                .collect();
-            return Some(SigilInclusion {
-                record: entry.records[position],
-                block_proof: block_tree::prove(&leaves, position)?,
-                block: self.retained_block_commitment(deque_start + idx as u64)?,
-            });
+        let ordinal = self.first_retained_holding(nullifier, start)?;
+        let entry = self
+            .blocks
+            .get(usize::try_from(ordinal.checked_sub(deque_start)?).ok()?)?;
+        let position = entry
+            .records
+            .iter()
+            .position(|record| &record.nullifier == nullifier)?;
+        let leaves: Vec<Digest> = entry
+            .records
+            .iter()
+            .map(SigilRecord::inclusion_leaf)
+            .collect();
+        Some(SigilInclusion {
+            record: entry.records[position],
+            block_proof: block_tree::prove(&leaves, position)?,
+            block: self.retained_block_commitment(ordinal)?,
+        })
+    }
+
+    /// The first retained block at or after ordinal `start` that holds
+    /// `nullifier`: from the index of retained nullifiers, or on a ledger
+    /// with a sigil log from the log's own index, which covers the retained
+    /// blocks and is searched from the first of them.
+    /// A `start` past the tip holds nothing, and is answered before either
+    /// index is read: the log turns an ordinal into a file offset.
+    fn first_retained_holding(&self, nullifier: &Nullifier, start: u64) -> Option<u64> {
+        if start >= self.history_leaf_count() {
+            return None;
         }
-        None
+        match &self.retained {
+            Some(retained) => retained.first_from(nullifier, start),
+            None => {
+                let start = start.max(self.first_retained_ordinal());
+                let (ordinal, _, _) = self.sigils.archival_log()?.find_from(nullifier, start)?;
+                Some(ordinal)
+            }
+        }
     }
 
     /// The [`BlockCommitment`] of the retained block at history `ordinal`,
@@ -2708,6 +2801,70 @@ mod tests {
         assert_eq!(recent.ordinal, 1);
         assert_eq!(archived.ordinal, 1);
         assert_eq!(recent, archived);
+    }
+
+    /// The retained-block lookup goes through an index of nullifiers. It
+    /// answers as reading every retained block would: for nullifiers that
+    /// recur within retention, from every start, after blocks have left
+    /// retention, and on a ledger reopened from disk, whose index is rebuilt.
+    /// The same on a ledger with a sigil log, which keeps no index of its
+    /// own and asks the log's.
+    #[test]
+    fn the_retained_lookup_matches_a_read_of_every_retained_block() {
+        check::<Pruned>("pruned");
+        check::<Archival>("archival");
+    }
+
+    fn check<I: SigilStore>(shape: &str) {
+        fn read_all<I: SigilStore>(
+            node: &Ledger<I>,
+            nullifier: &Nullifier,
+            start: u64,
+        ) -> Option<(SigilRecord, u64)> {
+            let first = node.first_retained_ordinal();
+            (first..).zip(&node.blocks).find_map(|(ordinal, entry)| {
+                let record = entry.records.iter().find(|r| &r.nullifier == nullifier)?;
+                (ordinal >= start).then_some((*record, ordinal))
+            })
+        }
+        let dir = std::env::temp_dir().join(format!("scsv_retained_index_test_{shape}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        // B = 2, five blocks retained: a nullifier spent every fourth block
+        // sits in two retained blocks at once.
+        let config = LedgerConfig::with_retention(2, 5);
+        let mut hits = 0;
+        for height in 1..=14u32 {
+            let mut node = Ledger::<I>::open_for_testing(config, dir.clone()).unwrap();
+            let spent = [1 + u128::from(height % 4), 10 + u128::from(height)];
+            let outcome = node
+                .commit_block(height, [height as u8; 32], [block(&spent)])
+                .unwrap();
+            assert_eq!(outcome.accepted, 2);
+            let reopened = Ledger::<I>::open_for_testing(config, dir.clone()).unwrap();
+            assert_eq!(
+                node.retained.is_some(),
+                node.sigils.archival_log().is_none()
+            );
+            for node in [&node, &reopened] {
+                for n in (1..=4).chain(10..=25).chain([999]) {
+                    let nullifier = sigil(n).nullifier();
+                    for start in (0..=node.history_leaf_count() + 1).chain([u64::MAX]) {
+                        let found = node.recent_nullifier_inclusion_from(&nullifier, start);
+                        let expected = read_all(node, &nullifier, start);
+                        assert_eq!(
+                            found
+                                .as_ref()
+                                .map(|found| (found.record, found.block.ordinal)),
+                            expected,
+                            "{shape}: nullifier {n} from {start} at height {height}"
+                        );
+                        hits += usize::from(found.is_some());
+                    }
+                }
+            }
+        }
+        assert!(hits > 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

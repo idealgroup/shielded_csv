@@ -39,10 +39,15 @@ fn main() -> anyhow::Result<()> {
     // from them, which the derived arguments flatten.
     let matches = Cli::command().get_matches();
     match Cli::from_arg_matches(&matches)?.command {
-        Command::Node(args) => tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?
-            .block_on(glass_node::cli::run(args)),
+        Command::Node(args) => {
+            // A panic in one of the node's tasks ends the node: see
+            // `exit_on_panic` for what it would otherwise leave running.
+            glass_node::cli::exit_on_panic();
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(glass_node::cli::run(args))
+        }
         Command::Faucet(args) => tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?

@@ -9,6 +9,23 @@ pub async fn spawn_router(router: axum::Router) -> String {
     format!("http://{addr}")
 }
 
+/// `GET /health` at `base` over a plain socket, or `None` if no answer
+/// comes in five seconds. It needs no runtime thread to give up waiting, so
+/// it tells a stopped runtime from a slow one.
+pub fn health(base: &str) -> Option<String> {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(base.strip_prefix("http://")?).ok()?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .ok()?;
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
+        .ok()?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).ok()?;
+    Some(answer)
+}
+
 /// A courier router for `store` on an ephemeral local port, not yet serving:
 /// the bound listener, the router (which verifies signatures against the
 /// URL the listener will be reached at, so wrap it in layers here), and

@@ -180,7 +180,7 @@ pub struct ValidatorSection {
     /// A validator elsewhere (e.g. `http://127.0.0.1:8120`) whose signatures
     /// this node's vRPC and archive fetch and serve beside their proofs.
     /// Only for a node that does not run the validator: one that does signs
-    /// in-process.
+    /// in-process. Needs `pubkey`: only that key's signatures are relayed.
     pub url: Option<String>,
     /// Under validator sequencing, the minimum time between ledger blocks
     /// `T_L2`, in milliseconds; default 2000. Local to the validator: no

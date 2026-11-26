@@ -37,7 +37,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::rpc::parse_nullifier;
+use crate::rpc::{parse_nullifier, reading};
 use glass_core::claim::sigil::decode_bundle;
 use glass_core::hash::{Digest, hash_bytes};
 use glass_core::ledger::batch::{Batch, CarriedBlock};
@@ -712,13 +712,18 @@ async fn publication(
         Ok(nullifier) => nullifier,
         Err(response) => return response,
     };
-    let location = match query.root {
-        Some(root) => match parse_nullifier(&root) {
-            Ok(root) => index.publication_under_root(&StateRoot(root), &nullifier),
-            Err(response) => return response,
-        },
-        None => index.publication(&nullifier),
+    let root = match query.root.as_deref().map(parse_nullifier) {
+        Some(Ok(root)) => Some(StateRoot(root)),
+        Some(Err(response)) => return response,
+        None => None,
     };
+    // The scan holds the index while it syncs a record to disk, so the
+    // index is read off the async runtime, as the ledger is.
+    let location = reading(move || match root {
+        Some(root) => index.publication_under_root(&root, &nullifier),
+        None => index.publication(&nullifier),
+    })
+    .await;
     match location {
         Some(location) => Json(location).into_response(),
         None => (
@@ -737,7 +742,7 @@ async fn publications_at(
         Ok(root) => StateRoot(root),
         Err(response) => return response,
     };
-    match index.publications_at(&root) {
+    match reading(move || index.publications_at(&root)).await {
         Some(block) => Json(block).into_response(),
         None => (StatusCode::NOT_FOUND, "no indexed block produced this root").into_response(),
     }

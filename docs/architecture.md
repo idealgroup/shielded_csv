@@ -54,7 +54,13 @@ binding empty; see [target validation](../CONTRIBUTING.md#browser-target).
 
 `glass node` runs one shared `Ledger<S>`, one DA scan loop, one committer. Config sections
 toggle roles (`[publisher] enable = true`, `[vrpc]`, `[archive]`, `[validator]`), bitcoin.conf
-style. The ledger takes the most capable shape any enabled role needs:
+style. A panic on any thread of the node ends the process with status 101
+(`cli::exit_on_panic`, installed by the `glass node` binary): the scan, flush
+and sequencing loops and the request handlers are tasks, and a task that
+panicked would otherwise leave the servers listening over a dead loop and a
+poisoned ledger lock. A failed ledger or publisher-index write is such a
+panic, so like every other persistence failure it stops the node for its
+supervisor to restart. The ledger takes the most capable shape any enabled role needs:
 
 - **Publisher** (`crates/node/src/publisher`) — under validator sequencing it also sequences
   its queue into ledger blocks the validator signs and posts them in batches
@@ -124,8 +130,12 @@ style. The ledger takes the most capable shape any enabled role needs:
   over its root when they have it (`glass_node::validator::Attestations`) — signed in-process when
   the node runs the validator, else fetched from `[validator] url` and cached per root — and the
   wallet takes a relayed signature only if it is the pinned key's over exactly that root, asking the
-  validator otherwise. A relayed signature is a convenience, not a trust path: a vRPC can withhold
-  one, never forge one. Everything
+  validator otherwise. A relaying node holds what the URL answers to the validator key it pins itself
+  (`[validator] pubkey`, without which a node with `[validator] url` refuses to start): a signature
+  by any other key is logged with both public keys, not cached and not served, under either
+  sequencing mode. Under L1 sequencing that pin is the only thing naming the validator to the node,
+  since the network identity does not commit its key. A relayed signature is a convenience, not a
+  trust path: a vRPC can withhold one, never forge one. Everything
   that signs or verifies a root is in those three `validator` modules, and outside `glass-core` a
   root is signed only through `ValidatorKey::attest`. The wallet's flows and the relations' receive
   check handle an `AttestedRoot`, not a signature, so replacing the signature with a chain-state

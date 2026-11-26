@@ -4,10 +4,10 @@
 //! `node` binary), so the API layer only needs shared read access to the
 //! [`VrpcService`].
 //!
-//! The proofs that search the retained blocks or are as long as the history
-//! they span (inclusion, range non-inclusion, consistency) are made off the
-//! async runtime ([`crate::rpc::reading`], [`crate::rpc::proving`]), from
-//! the service's ledger and not under the service's own lock, which the scan
+//! Every route that reads the ledger does it off the async runtime
+//! ([`crate::rpc::reading`]; [`crate::rpc::proving`] for the proofs as long
+//! as the history they span: range non-inclusion, consistency), from the
+//! service's ledger and not under the service's own lock, which the scan
 //! loop also takes.
 //!
 //! Each proof that names a root is served inside an
@@ -42,7 +42,7 @@
 //!   and a root's block sit on the DA layer (JSON); see
 //!   [`PublicationIndex`].
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use axum::{
     Json, Router,
@@ -59,7 +59,8 @@ use crate::rpc::{ConsistencyQuery, parse_nullifier, proving, reading};
 use crate::validator::Attestations;
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::{SharedLedger, SigilStore, StateRoot};
-use glass_core::vrpc::{self, VrpcService};
+use glass_core::parameters::Consensus;
+use glass_core::vrpc::{self, NonInclusionResponse, VrpcService};
 
 #[derive(Serialize)]
 struct StatusResponse {
@@ -83,6 +84,8 @@ struct StatusResponse {
 struct VrpcState<S: SigilStore> {
     vrpc: Arc<Mutex<VrpcService<S>>>,
     attestations: Attestations,
+    /// The consensus the ledger runs, once read: it never changes.
+    consensus: Arc<OnceLock<Consensus>>,
 }
 
 impl<S: SigilStore> Clone for VrpcState<S> {
@@ -90,11 +93,12 @@ impl<S: SigilStore> Clone for VrpcState<S> {
         Self {
             vrpc: self.vrpc.clone(),
             attestations: self.attestations.clone(),
+            consensus: self.consensus.clone(),
         }
     }
 }
 
-impl<S: SigilStore> VrpcState<S> {
+impl<S: SigilStore + Send + 'static> VrpcState<S> {
     /// The ledger the service serves from, to make a proof from without
     /// holding the service.
     async fn ledger(&self) -> SharedLedger<S> {
@@ -104,15 +108,14 @@ impl<S: SigilStore> VrpcState<S> {
     /// `response`, which verifies under `root`, as a proof route's body,
     /// carrying the consensus the ledger runs ([`Attestations::serve`]).
     async fn serve<T: Serialize>(&self, response: &T, root: &StateRoot) -> Response {
-        let consensus = self
-            .vrpc
-            .lock()
-            .await
-            .ledger()
-            .lock()
-            .unwrap()
-            .config()
-            .consensus;
+        let consensus = match self.consensus.get() {
+            Some(consensus) => *consensus,
+            None => {
+                let ledger = self.ledger().await;
+                let read = reading(move || ledger.lock().unwrap().config().consensus).await;
+                *self.consensus.get_or_init(|| read)
+            }
+        };
         self.attestations.serve(response, root, consensus).await
     }
 }
@@ -150,7 +153,11 @@ where
             "/consistency-roots/{from}/{to}",
             get(consistency_roots::<S>),
         )
-        .with_state(VrpcState { vrpc, attestations })
+        .with_state(VrpcState {
+            vrpc,
+            attestations,
+            consensus: Arc::default(),
+        })
         .merge(index.router())
         .layer(crate::rpc::timeout())
         .layer(crate::rpc::cors())
@@ -178,8 +185,12 @@ async fn status<S>(State(state): State<VrpcState<S>>) -> impl IntoResponse
 where
     S: SigilStore + Send + 'static,
 {
-    let vrpc = state.vrpc.lock().await;
-    let config = *vrpc.ledger().lock().unwrap().config();
+    let ledger = state.ledger().await;
+    let (config, tip_height) = reading(move || {
+        let ledger = ledger.lock().unwrap();
+        (*ledger.config(), ledger.last_height())
+    })
+    .await;
     Json(StatusResponse {
         consensus_version: config.consensus.version,
         uniqueness_window: config.consensus.uniqueness_window,
@@ -187,7 +198,7 @@ where
         sequencing: config.consensus.sequencing.name(),
         marker: config.marker,
         scan_start_height: config.scan_start_height,
-        tip_height: vrpc.tip_height(),
+        tip_height,
     })
 }
 
@@ -202,7 +213,17 @@ where
         Ok(nullifier) => Nullifier(nullifier),
         Err(response) => return response,
     };
-    let response = state.vrpc.lock().await.non_inclusion(nullifier);
+    let ledger = state.ledger().await;
+    let response = reading(move || {
+        let ledger = ledger.lock().unwrap();
+        NonInclusionResponse {
+            nullifier,
+            proof: ledger.tip_non_inclusion(&nullifier),
+            root: ledger.root(),
+            tip_height: ledger.last_height(),
+        }
+    })
+    .await;
     state.serve(&response, &response.root).await
 }
 
@@ -366,30 +387,18 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::testing::health;
     use glass_core::testing::{bundle, sigil, test_vrpc};
 
-    /// `GET /health` over a plain socket, or `None` if no answer comes in
-    /// five seconds.
-    fn health(base: &str) -> Option<String> {
-        use std::io::{Read, Write};
-        let mut stream = std::net::TcpStream::connect(base.strip_prefix("http://")?).ok()?;
-        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-        stream
-            .write_all(b"GET /health HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n")
-            .ok()?;
-        let mut answer = String::new();
-        stream.read_to_string(&mut answer).ok()?;
-        Some(answer)
-    }
-
-    /// A proof route waits for the ledger, and hashes, off the runtime's
-    /// threads. With the ledger held, as it is while a block is committed,
-    /// and a single runtime thread, every proof route of the vRPC and the
-    /// archive is asked; `/health` is still answered, where a handler that
-    /// locked the ledger itself would have the only thread stopped until the
-    /// ledger came free. Once it does, every proof is served.
+    /// A route that reads the ledger waits for it, and hashes, off the
+    /// runtime's threads. With the ledger held, as it is while a block is
+    /// committed, and a single runtime thread, every such route of the
+    /// vRPC, the archive and the validator is asked; `/health` is still
+    /// answered, where a handler that locked the ledger itself would have
+    /// the only thread stopped until the ledger came free. Once it does,
+    /// every request is served.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn proof_routes_do_not_stop_the_runtime_while_the_ledger_is_held() {
+    async fn ledger_routes_do_not_stop_the_runtime_while_the_ledger_is_held() {
         // Twelve blocks: more than one window of 8, and all within the 16
         // the fixture retains, so each route has a proof to serve.
         let mut service = test_vrpc();
@@ -420,6 +429,11 @@ mod tests {
             Default::default(),
         ))
         .await;
+        let validator = serve(crate::validator::router(
+            glass_core::testing::validator_key(3),
+            crate::validator::ValidatorLedger::Full(ledger.clone()),
+        ))
+        .await;
 
         // Another service holds the ledger until told to let go.
         let (let_go, held_until) = std::sync::mpsc::channel::<()>();
@@ -440,12 +454,18 @@ mod tests {
             .into_iter()
             .flat_map(|base| {
                 [
+                    format!("{base}/status"),
                     format!("{base}/inclusion/{landed}"),
                     format!("{base}/non-inclusion-range/{fresh}/{genesis}"),
                     format!("{base}/non-inclusion-range/{fresh}/{genesis}/{tip}"),
                     format!("{base}/consistency-roots/{genesis}/{tip}"),
                 ]
             })
+            .chain([
+                format!("{vrpc}/non-inclusion/{fresh}"),
+                format!("{archive}/tip"),
+                format!("{validator}/root/{tip}"),
+            ])
             .map(get)
             .collect();
         // Long enough for every request to have reached its handler. This
@@ -454,7 +474,7 @@ mod tests {
         // stopped runtime stops its timers too.
         std::thread::sleep(Duration::from_millis(300));
         assert!(proofs.iter().all(|proof| !proof.is_finished()));
-        for base in [&vrpc, &archive] {
+        for base in [&vrpc, &archive, &validator] {
             let answer = health(base).expect("answered while the ledger is held");
             assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
         }

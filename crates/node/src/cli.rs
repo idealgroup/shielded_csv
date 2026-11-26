@@ -52,6 +52,7 @@ use crate::publications::{PublicationIndex, PublicationLedger, PublishedBlock};
 use crate::publisher::server as publisher_server;
 use crate::publisher::{LogOfAnotherVersion, Publisher, PublisherConfig, server::SharedPublisher};
 use crate::publisher::{MAX_BUNDLE_SIGILS, MAX_QUEUE_SIGILS};
+use crate::rpc::in_place;
 use crate::scan_journal::{PendingScan, ScanJournal};
 use crate::validator::{self as validator_server, Attestations, ValidatorLedger};
 use crate::vrpc as vrpc_server;
@@ -142,8 +143,9 @@ struct Settings {
     courier: Option<CourierSettings>,
     validator: Option<ValidatorSettings>,
     /// A validator elsewhere whose signatures the proof services relay, when
-    /// this node does not run one.
-    validator_url: Option<String>,
+    /// this node does not run one, and the key the node pins it to: only
+    /// that key's signatures are relayed.
+    validator_relay: Option<(String, secp256k1::XOnlyPublicKey)>,
     /// The explorer API's address, when it runs.
     explorer: Option<String>,
     bridge: Option<BridgeSettings>,
@@ -427,6 +429,23 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
              itself and signs its proofs' roots in-process — remove one of the two"
         );
     }
+
+    // A relay hands wallets what `[validator] url` answers as the
+    // validator's signatures, so it needs the key to hold that answer to.
+    // Under L1 sequencing nothing else names the validator: the network
+    // identity signatures are made under does not commit its key.
+    let validator_relay = match &file.validator.url {
+        Some(url) => {
+            let hex = file.validator.pubkey.as_deref().context(
+                "[validator] pubkey is required with [validator] url: the node relays only \
+                 signatures made by the validator key it pins",
+            )?;
+            let pinned = secp256k1::XOnlyPublicKey::from_str(hex)
+                .context("parsing [validator] pubkey as an x-only key")?;
+            Some((url.clone(), pinned))
+        }
+        None => None,
+    };
 
     let validator_enabled = file.validator.enable.unwrap_or(false);
     let validator_pubkey = match sequencing {
@@ -758,7 +777,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                     .unwrap_or_else(|| "127.0.0.1:8120".into()),
                 key: ValidatorKey::new(validator_secret),
             }),
-        validator_url: file.validator.url,
+        validator_relay,
         courier,
         explorer: file.explorer.enable.unwrap_or(false).then(|| {
             file.explorer
@@ -974,12 +993,27 @@ impl<I: SigilStore> ScanTrail for Ledger<I> {
 }
 
 impl<D: NullifierDa> Committer<D> {
+    // Each of these waits for the service as a task, then for the ledger
+    // and the disk as blocking work ([`in_place`]): the scan loop and the
+    // explorer's handlers call them on the runtime's threads.
     async fn cursor(&self) -> Option<Cursor> {
         match self {
-            Self::PublisherPruned(p) => p.lock().await.cursor(),
-            Self::PublisherFull(p) => p.lock().await.cursor(),
-            Self::VrpcPruned(v) => v.lock().await.cursor(),
-            Self::VrpcFull(v) => v.lock().await.cursor(),
+            Self::PublisherPruned(p) => {
+                let p = p.lock().await;
+                in_place(|| p.cursor())
+            }
+            Self::PublisherFull(p) => {
+                let p = p.lock().await;
+                in_place(|| p.cursor())
+            }
+            Self::VrpcPruned(v) => {
+                let v = v.lock().await;
+                in_place(|| v.cursor())
+            }
+            Self::VrpcFull(v) => {
+                let v = v.lock().await;
+                in_place(|| v.cursor())
+            }
             Self::Archive(a) => a.lock().await.cursor(),
         }
     }
@@ -987,11 +1021,26 @@ impl<D: NullifierDa> Committer<D> {
     /// Run `f` on the shared ledger's scan trail.
     async fn with_trail<R>(&self, f: impl FnOnce(&mut dyn ScanTrail) -> R) -> R {
         match self {
-            Self::PublisherPruned(p) => f(&mut *p.lock().await.validator().lock().unwrap()),
-            Self::PublisherFull(p) => f(&mut *p.lock().await.validator().lock().unwrap()),
-            Self::VrpcPruned(v) => f(&mut *v.lock().await.ledger().lock().unwrap()),
-            Self::VrpcFull(v) => f(&mut *v.lock().await.ledger().lock().unwrap()),
-            Self::Archive(a) => f(a.lock().await.ledger_mut()),
+            Self::PublisherPruned(p) => {
+                let p = p.lock().await;
+                in_place(|| f(&mut *p.validator().lock().unwrap()))
+            }
+            Self::PublisherFull(p) => {
+                let p = p.lock().await;
+                in_place(|| f(&mut *p.validator().lock().unwrap()))
+            }
+            Self::VrpcPruned(v) => {
+                let v = v.lock().await;
+                in_place(|| f(&mut *v.ledger().lock().unwrap()))
+            }
+            Self::VrpcFull(v) => {
+                let v = v.lock().await;
+                in_place(|| f(&mut *v.ledger().lock().unwrap()))
+            }
+            Self::Archive(a) => {
+                let mut a = a.lock().await;
+                in_place(|| f(a.ledger_mut()))
+            }
         }
     }
 
@@ -1003,27 +1052,25 @@ impl<D: NullifierDa> Committer<D> {
     ) -> std::io::Result<glass_core::ledger::BlockOutcome> {
         match self {
             Self::PublisherPruned(p) => {
-                p.lock()
-                    .await
-                    .commit_block(height, block_hash, payloads.iter())
+                let mut p = p.lock().await;
+                in_place(|| p.commit_block(height, block_hash, payloads.iter()))
             }
             Self::PublisherFull(p) => {
-                p.lock()
-                    .await
-                    .commit_block(height, block_hash, payloads.iter())
+                let mut p = p.lock().await;
+                in_place(|| p.commit_block(height, block_hash, payloads.iter()))
             }
-            Self::VrpcPruned(v) => v
-                .lock()
-                .await
-                .commit_block(height, block_hash, payloads.iter()),
-            Self::VrpcFull(v) => v
-                .lock()
-                .await
-                .commit_block(height, block_hash, payloads.iter()),
-            Self::Archive(a) => a
-                .lock()
-                .await
-                .commit_block(height, block_hash, payloads.iter()),
+            Self::VrpcPruned(v) => {
+                let mut v = v.lock().await;
+                in_place(|| v.commit_block(height, block_hash, payloads.iter()))
+            }
+            Self::VrpcFull(v) => {
+                let mut v = v.lock().await;
+                in_place(|| v.commit_block(height, block_hash, payloads.iter()))
+            }
+            Self::Archive(a) => {
+                let mut a = a.lock().await;
+                in_place(|| a.commit_block(height, block_hash, payloads.iter()))
+            }
         }
     }
 }
@@ -1565,12 +1612,19 @@ async fn scan_loop<D: NullifierDa>(
             };
             // The publisher logs the fork before the trail forgets it, so a
             // restart in between still knows which bundles to watch.
+            // The log entry is synced to disk before the call returns.
             match &services.publisher {
-                Some(PubHandle::Pruned(p)) => p.lock().await.reorganised(fork),
-                Some(PubHandle::Full(p)) => p.lock().await.reorganised(fork),
+                Some(PubHandle::Pruned(p)) => {
+                    let mut p = p.lock().await;
+                    in_place(|| p.reorganised(fork));
+                }
+                Some(PubHandle::Full(p)) => {
+                    let mut p = p.lock().await;
+                    in_place(|| p.reorganised(fork));
+                }
                 None => {}
             }
-            if let Err(e) = services.index.rewind_after(fork) {
+            if let Err(e) = in_place(|| services.index.rewind_after(fork)) {
                 die(e);
             }
             if let Err(e) = services
@@ -1667,13 +1721,17 @@ async fn reconcile_replay_chain<D: NullifierDa>(
         // Keep the same durable ordering as the normal reorg path: publisher
         // log, publication index, then ledger scan checkpoint. A crash retries.
         match &services.publisher {
-            Some(PubHandle::Pruned(p)) => p.lock().await.reorganised(fork.height),
-            Some(PubHandle::Full(p)) => p.lock().await.reorganised(fork.height),
+            Some(PubHandle::Pruned(p)) => {
+                let mut p = p.lock().await;
+                in_place(|| p.reorganised(fork.height));
+            }
+            Some(PubHandle::Full(p)) => {
+                let mut p = p.lock().await;
+                in_place(|| p.reorganised(fork.height));
+            }
             None => {}
         }
-        services
-            .index
-            .rewind_after(fork.height)
+        in_place(|| services.index.rewind_after(fork.height))
             .context("rewinding replay publications")?;
         let from = services
             .committer
@@ -1756,10 +1814,8 @@ async fn recover_publications<D: NullifierDa>(services: &Services<D>) -> std::io
     // Empty/replayed blocks may not checkpoint the trail. Their index writes
     // can be ahead of the durable cursor and must be replayed too: the DA
     // chain could have changed beyond that cursor while the node was down.
-    services
-        .index
-        .rewind_to(cursor.map(|cursor| cursor.height))?;
-    let Some(pending) = services.journal.pending()? else {
+    in_place(|| services.index.rewind_to(cursor.map(|cursor| cursor.height)))?;
+    let Some(pending) = in_place(|| services.journal.pending())? else {
         return Ok(());
     };
     if cursor
@@ -1770,7 +1826,7 @@ async fn recover_publications<D: NullifierDa>(services: &Services<D>) -> std::io
     {
         index_scanned(services, &pending).await?;
     }
-    services.journal.finish()
+    in_place(|| services.journal.finish())
 }
 
 async fn index_scanned<D: NullifierDa>(
@@ -1791,19 +1847,24 @@ async fn index_scanned<D: NullifierDa>(
             )
         })
         .await;
-    for indexed in indexed {
-        services.index.record(indexed)?;
-    }
-    Ok(())
+    // Each record is appended and synced under the index's lock.
+    in_place(|| {
+        for indexed in indexed {
+            services.index.record(indexed)?;
+        }
+        Ok(())
+    })
 }
 
 /// The journal is durable before the ledger advances; the index is durable
 /// before the journal is cleared. Either crash boundary can therefore retry.
+/// The journal and the index sync to disk as the ledger does, so each write
+/// is blocking work too ([`in_place`]).
 async fn commit_scanned<D: NullifierDa>(
     services: &Services<D>,
     pending: &PendingScan,
 ) -> std::io::Result<()> {
-    services.journal.begin(pending)?;
+    in_place(|| services.journal.begin(pending))?;
     let payloads: Vec<_> = pending
         .publications
         .iter()
@@ -1811,7 +1872,7 @@ async fn commit_scanned<D: NullifierDa>(
         .collect();
     commit_all(services, pending.height, pending.block_hash, &payloads).await;
     index_scanned(services, pending).await?;
-    services.journal.finish()
+    in_place(|| services.journal.finish())
 }
 
 /// Run [`scan`] in the background; the node stops if it gives up, with the
@@ -2036,6 +2097,48 @@ fn die(e: std::io::Error) -> ! {
     std::process::exit(1);
 }
 
+/// Exit status of a node that stopped because some thread panicked
+/// ([`exit_on_panic`]): the status a Rust program whose main thread panics
+/// exits with. A supervisor restarts on it.
+pub const EXIT_PANIC: i32 = 101;
+
+/// Make a panic on any thread end the process with [`EXIT_PANIC`], after the
+/// usual panic message. The `glass node` binary calls this before it starts
+/// the runtime.
+///
+/// A node's scan, flush and sequencing loops and its request handlers run
+/// as tasks, and the runtime contains a task's panic: the task ends and
+/// everything else carries on. For a node that is the wrong outcome. A
+/// ledger or publisher-index write that fails (a full disk, an I/O error)
+/// panics inside the loop that made it, with the shared ledger's lock held:
+/// the loop is gone, the lock is poisoned so every later use of the ledger
+/// panics too, and the HTTP servers keep listening and answering `/health`
+/// while nothing is scanned, published or sequenced. Ending the process
+/// hands the failure to the supervisor like every other persistence
+/// failure ([`die`], the publisher's `fatal`), and the restarted node's
+/// `Ledger::open` cuts the files back to the last checkpoint.
+///
+/// A hook covers what the alternatives leave open. Returning errors from
+/// the ledger's appends would reach only the failures that are I/O errors
+/// today, through the consensus code of `glass-core`. Watching the three
+/// loops' tasks would miss a panic under the ledger lock in a request
+/// handler, which poisons the lock just the same, and acts only after the
+/// unwinding. The hook runs before any unwinding, on whichever thread
+/// panicked. It is installed by the binary and not by [`run`], so
+/// `glass-core` and the wallets (wasm included) behave as before and tests
+/// that drive a node in-process keep their panics.
+pub fn exit_on_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        report(panic);
+        eprintln!(
+            "fatal: a node thread panicked; exiting with status {EXIT_PANIC} so the node is \
+             restarted from its last checkpoint"
+        );
+        std::process::exit(EXIT_PANIC);
+    }));
+}
+
 /// Spawn every enabled service's HTTP server into `set`; the node exits when
 /// any of them stops.
 async fn spawn_servers<D>(
@@ -2069,10 +2172,10 @@ where
     // one at `[validator] url`, if any.
     let attestations = match (&services.validator, &s.validator) {
         (Some(ledger), Some(cfg)) => Attestations::local(cfg.key.clone(), ledger.clone()),
-        _ => match &s.validator_url {
-            Some(url) => {
-                println!("proofs relay the signatures of the validator at {url}");
-                Attestations::remote(url, s.consensus, s.marker, s.network())
+        _ => match &s.validator_relay {
+            Some((url, validator)) => {
+                println!("proofs relay the signatures of the validator {validator} at {url}");
+                Attestations::remote(url, *validator, s.consensus, s.marker, s.network())
             }
             None => Attestations::None,
         },
@@ -2293,7 +2396,8 @@ async fn join_servers(mut set: JoinSet<std::io::Result<()>>) -> anyhow::Result<(
 
 /// Under validator sequencing, spawn the loop that sequences the
 /// publisher's queue into a ledger block every minimum block time; a no-op
-/// under L1 sequencing.
+/// under L1 sequencing. Like the flush and scan loops it never returns, and
+/// a panic in it ends the node ([`exit_on_panic`]).
 fn spawn_sequencing_loop<D, S>(publisher: SharedPublisher<D, S>, settings: &PublisherSettings)
 where
     D: NullifierDa + Send + 'static,
@@ -2306,7 +2410,12 @@ where
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(block_time).await;
-            if let Some(block) = publisher.lock().await.sequence() {
+            // Sequencing appends to the ledger and writes the block to disk.
+            let block = {
+                let mut publisher = publisher.lock().await;
+                in_place(|| publisher.sequence())
+            };
+            if let Some(block) = block {
                 println!(
                     "sequenced block {} with {} sigils",
                     block.ordinal,
@@ -2735,6 +2844,17 @@ payout_secret = "{}"
             unnamed.contains("[validator] pubkey is required"),
             "{unnamed}"
         );
+        // A relay with no pinned key would hand wallets whatever key its
+        // upstream signs with: refused under either sequencing mode.
+        let unpinned_relay = run_with(
+            "[vrpc]\nenable = true\n[validator]\nurl = \"http://127.0.0.1:8120\"\n",
+            "unpinned-relay",
+        )
+        .await;
+        assert!(
+            unpinned_relay.contains("[validator] pubkey is required with [validator] url"),
+            "{unpinned_relay}"
+        );
         let unknown = run_with(
             "sequencing = \"l2\"\n[publisher]\nenable = true\n",
             "unknown-mode",
@@ -3024,7 +3144,7 @@ payout_secret = "{}"
             archive: None,
             courier: None,
             validator: None,
-            validator_url: None,
+            validator_relay: None,
             explorer: None,
             bridge: None,
             bitcoind: crate::da::network::RpcConfig::new("http://127.0.0.1:18443"),
@@ -3311,6 +3431,131 @@ payout_secret = "{}"
         let at_root = services.index.publications_at(&root(&services)).unwrap();
         assert_eq!(at_root.height, 3);
         assert_eq!(at_root.txids.len(), 1);
+    }
+
+    /// A panic in a background loop, with the shared ledger's lock held,
+    /// brings the node down: no listening process is left behind with a
+    /// dead loop and a poisoned ledger. This test runs itself as a child
+    /// process that installs [`exit_on_panic`] as the `glass node` binary
+    /// does, serves `/health`, and runs a loop that panics under the ledger
+    /// lock; the child must exit with [`EXIT_PANIC`] and say why. The loop
+    /// panics when this test tells it to, on the child's standard input,
+    /// once `/health` has answered: no timer decides whether the probe
+    /// comes first. Either side gives the other thirty seconds.
+    #[test]
+    fn a_panicking_loop_brings_the_node_down() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::{Command, Stdio};
+
+        const ROLE: &str = "GLASS_TEST_PANICKING_NODE";
+        const PATIENCE: Duration = Duration::from_secs(30);
+        if std::env::var_os(ROLE).is_some() {
+            exit_on_panic();
+            let node = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            node.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let base = format!("http://{}", listener.local_addr().unwrap());
+                let app =
+                    axum::Router::new().route("/health", axum::routing::get(|| async { "OK" }));
+                let mut set = JoinSet::new();
+                set.spawn(crate::rpc::serve(listener, app));
+                let ledger = glass_core::ledger::share(glass_core::ledger::Ledger::<
+                    glass_core::ledger::Pruned,
+                >::new(
+                    glass_core::ledger::LedgerConfig::new(200),
+                ));
+                // The parent says when to fail: a line on standard input.
+                let (told, tell) = tokio::sync::oneshot::channel();
+                std::thread::spawn(move || {
+                    let mut line = String::new();
+                    if matches!(std::io::stdin().read_line(&mut line), Ok(n) if n > 0) {
+                        let _ = told.send(());
+                    }
+                });
+                // The loop: one round that works, then one that fails as a
+                // ledger append does, mid-write and holding the ledger.
+                tokio::spawn(async move {
+                    println!("listening {base}");
+                    if !matches!(tokio::time::timeout(PATIENCE, tell).await, Ok(Ok(()))) {
+                        // The parent went away or never asked.
+                        std::process::exit(2);
+                    }
+                    let _ledger = ledger.lock().unwrap();
+                    let failed = std::io::Error::other("no space left on device");
+                    panic!("persist history opening: {failed:?}");
+                });
+                // What `run` does from here on: wait for the servers.
+                let _ = join_servers(set).await;
+            });
+            unreachable!("the servers do not stop");
+        }
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::tests::a_panicking_loop_brings_the_node_down",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ROLE, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // While the loop is alive the node answers. The child's output is
+        // read on a thread, so a child that never starts cannot hold the
+        // test past its patience.
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let (found, listening) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            loop {
+                let mut line = String::new();
+                if !matches!(stdout.read_line(&mut line), Ok(n) if n > 0) {
+                    return;
+                }
+                if let Some((_, base)) = line.split_once("listening ") {
+                    let _ = found.send(base.trim().to_string());
+                    return;
+                }
+            }
+        });
+        let Ok(base) = listening.recv_timeout(PATIENCE) else {
+            child.kill().unwrap();
+            panic!("the child did not start listening");
+        };
+        let answer = crate::testing::health(&base).expect("answered before the panic");
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        child.stdin.take().unwrap().write_all(b"panic\n").unwrap();
+
+        let deadline = std::time::Instant::now() + PATIENCE;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > deadline {
+                child.kill().unwrap();
+                panic!("the node kept running after its loop panicked");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert_eq!(status.code(), Some(EXIT_PANIC), "{stderr}");
+        assert!(stderr.contains("persist history opening"), "{stderr}");
+        assert!(stderr.contains("fatal: a node thread panicked"), "{stderr}");
+        assert!(
+            crate::testing::health(&base).is_none(),
+            "nothing listens any more"
+        );
     }
 }
 

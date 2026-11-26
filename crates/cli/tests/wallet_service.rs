@@ -106,6 +106,7 @@ impl Nodes {
                     index.clone(),
                     Attestations::remote(
                         &validator_url,
+                        vpub,
                         CONSENSUS,
                         "",
                         glass_core::parameters::NetworkId::unbound(),
@@ -959,6 +960,7 @@ async fn l1_payment_stays_published_after_failed_consistency_fetch_and_reopen() 
         nodes.index.clone(),
         Attestations::remote(
             nodes.network.validator_url.as_deref().unwrap(),
+            nodes.network.validator.unwrap(),
             CONSENSUS,
             "",
             nodes.network.id(),

@@ -5,6 +5,7 @@
 use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
@@ -120,7 +121,8 @@ static PROOFS: Semaphore = Semaphore::const_new(PROOFS_AT_ONCE);
 /// The ledger's lock is one the publisher and the scan hold while they write
 /// to disk; waiting for it in a handler stops a runtime thread that every
 /// service's connections share, and the request timeout cannot interrupt
-/// code that never yields. For work whose length does not grow with the
+/// code that never yields. Every handler that reads the ledger does it
+/// here, a `/status` included. For work whose length does not grow with the
 /// history, such as finding one sigil: it takes no turn among the proofs
 /// that do, so a wallet asking whether its sigil has landed does not wait
 /// behind them.
@@ -128,6 +130,71 @@ pub async fn reading<T: Send + 'static>(read: impl FnOnce() -> T + Send + 'stati
     match tokio::task::spawn_blocking(read).await {
         Ok(read) => read,
         Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
+}
+
+/// Work on a service behind an async lock without stopping a runtime
+/// thread. For a handler whose service takes the ledger or writes to disk
+/// itself, as the publisher does to admit a sigil.
+///
+/// The work runs in a task of its own, which waits for the service and,
+/// once it has it, does `work` in the same poll, where it runs
+/// ([`in_place`]: the runtime thread's other tasks are handed to another
+/// thread first). So the service is never held by work that waits for a
+/// thread, and the blocking pool that proofs and Bitcoin Core calls share
+/// carries no queue of waiters. The request only awaits that task, so it
+/// still yields and its deadline ([`timeout`]) still answers it.
+///
+/// A request dropped while the task is suspended waiting for the service (a
+/// timeout while the service is busy) cancels the task: the service is not
+/// taken and `work` never runs; so is one dropped during a poll that
+/// returns still waiting, which Tokio then cancels before it is polled
+/// again. An abort cannot interrupt a poll in progress, so a request
+/// dropped during the poll that takes the service cannot stop it: `work`
+/// begins in that poll, finishes with the service held, and its result is
+/// discarded. Nor can one dropped once `work` has begun. Near the deadline a dropped request may
+/// therefore have done its work or not, and the caller cannot tell which.
+pub async fn holding<S, T>(
+    service: &Arc<tokio::sync::Mutex<S>>,
+    work: impl FnOnce(&mut S) -> T + Send + 'static,
+) -> T
+where
+    S: Send + 'static,
+    T: Send + 'static,
+{
+    /// Aborts the task when the request is dropped. An abort takes effect
+    /// only where the task yields, and it yields only while it waits for
+    /// the service: the poll that takes the service also does `work`, so
+    /// an abort that arrives during that poll is seen only after `work` has
+    /// finished, and begun work is never cut short.
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let service = service.clone();
+    let mut task = AbortOnDrop(tokio::spawn(async move {
+        let mut service = service.lock_owned().await;
+        in_place(|| work(&mut service))
+    }));
+    match (&mut task.0).await {
+        Ok(done) => done,
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
+}
+
+/// Run `work`, which may wait for the ledger or the disk, where it is, on a
+/// multi-threaded runtime first handing the thread's other tasks to another
+/// thread. For the node's own loops (scan, sequencing), whose state is
+/// borrowed and cannot move to the blocking pool: each would otherwise stop
+/// a runtime thread for as long as a block takes to reach disk. A
+/// single-threaded runtime, as tests use, has no thread to hand over to.
+pub fn in_place<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|runtime| runtime.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
     }
 }
 
@@ -426,5 +493,92 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// Work [`holding`] has begun does not keep its request from being
+    /// answered at the deadline, and still finishes. The work says when it
+    /// has begun and then waits for the ledger, which the test holds until
+    /// it has seen the request yield and time out. Work done in the
+    /// request's own task would answer only once the ledger came free: the
+    /// holder lets go after ten seconds regardless, so that fails rather
+    /// than hangs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn begun_work_does_not_outlast_the_request_deadline() {
+        let ledger = Arc::new(std::sync::Mutex::new(0u32));
+        let service = Arc::new(tokio::sync::Mutex::new(ledger.clone()));
+        let (held_tx, held) = tokio::sync::oneshot::channel();
+        let (let_go, held_until) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let ledger = ledger.clone();
+            std::thread::spawn(move || {
+                let _ledger = ledger.lock().unwrap();
+                held_tx.send(()).unwrap();
+                let _ = held_until.recv_timeout(Duration::from_secs(10));
+            })
+        };
+        held.await.unwrap();
+
+        let (begun_tx, begun) = tokio::sync::oneshot::channel();
+        let mut request = Box::pin(holding(&service, move |ledger| {
+            begun_tx.send(()).unwrap();
+            *ledger.lock().unwrap() += 1;
+        }));
+        tokio::select! {
+            biased;
+            _ = begun => {}
+            _ = &mut request => panic!("answered only once the ledger came free"),
+        }
+        let answered = tokio::time::timeout(Duration::from_millis(50), &mut request).await;
+        assert!(
+            answered.is_err(),
+            "the request was not answered at its deadline"
+        );
+        drop(request);
+        assert!(
+            service.try_lock().is_err(),
+            "the begun work holds the service"
+        );
+
+        let_go.send(()).unwrap();
+        holder.join().unwrap();
+        let _service = service.lock().await;
+        assert_eq!(*ledger.lock().unwrap(), 1, "the begun work finished");
+    }
+
+    /// A request dropped before its work begins leaves nothing behind. On a
+    /// single-threaded runtime nothing else runs until the test yields: the
+    /// request is polled once, which spawns its task, and is dropped before
+    /// the task has run. The task must neither take the service nor do the
+    /// work. Then the same with the service busy, as a request that times
+    /// out waiting for it finds it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn work_not_begun_is_cancelled_with_its_request() {
+        let count = Arc::new(std::sync::Mutex::new(0u32));
+        let service = Arc::new(tokio::sync::Mutex::new(count.clone()));
+        let mut request = Box::pin(holding(&service, |count| *count.lock().unwrap() += 1));
+        let polled = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(request.as_mut().poll(cx).is_pending())
+        })
+        .await;
+        assert!(polled, "the work had not begun at the first poll");
+        drop(request);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(service.try_lock().is_ok(), "the service was not taken");
+        assert_eq!(*count.lock().unwrap(), 0, "the work never ran");
+
+        let busy = service.clone().lock_owned().await;
+        let request = holding(&service, |count| *count.lock().unwrap() += 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), request)
+                .await
+                .is_err()
+        );
+        drop(busy);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(*count.lock().unwrap(), 0, "the work never ran");
     }
 }

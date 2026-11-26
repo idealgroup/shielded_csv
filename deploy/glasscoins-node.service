@@ -13,6 +13,8 @@ Restart=always
 # Every service's connections are descriptors; systemd's default limit is 1024.
 LimitNOFILE=65536
 RestartSec=2
+# 101: a thread panicked (a failed ledger write, say); restarting resumes
+# from the last checkpoint.
 # 65: the data directory cannot be resumed; 66: the publisher log is of
 # another consensus version. Restarting will not fix either, so stop and
 # leave it to the deploy job, which starts over from fresh ledger data and
