@@ -42,7 +42,7 @@ impl UpdateLedgerStateProof {
 /// hash-only against the history the account already holds.
 ///
 /// `to == from` is the no-move case: `consistency` must then be the identity
-/// ([`HistoryExtension::identity`]), which is what
+/// ([`HistoryExtension::default`]), which is what
 /// [`History::verify_consistency`] accepts between equal roots.
 ///
 /// Otherwise `consistency` must be [`History::verify_consistency`]

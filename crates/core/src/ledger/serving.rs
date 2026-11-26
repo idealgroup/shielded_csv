@@ -466,7 +466,7 @@ mod tests {
             // out of order or unknown are no range at all.
             assert_eq!(
                 consistency_between_roots(&ledger, &tip, &tip, 0),
-                Ok(MmrConsistencyProof::identity())
+                Ok(MmrConsistencyProof::default())
             );
             for (from, to) in [(tip, genesis), ([7; 32], tip), (genesis, [7; 32])] {
                 assert_eq!(

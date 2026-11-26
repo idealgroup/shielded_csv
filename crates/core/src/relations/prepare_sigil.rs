@@ -301,7 +301,7 @@ mod tests {
                 sigil,
                 range.root,
                 &range.range,
-                &HistoryExtension::identity(),
+                &HistoryExtension::default(),
             )
             .unwrap();
         assert_eq!(prepared.end, range.root);
@@ -350,7 +350,7 @@ mod tests {
                 .sign_account_state(&divergent.state.commit(7), range.root.digest());
             // The exclusion path itself remains valid. Only the missing
             // account-history binding should reject this preparation.
-            for witness in [&honest_ancestry.proof, &HistoryExtension::identity()] {
+            for witness in [&honest_ancestry.proof, &HistoryExtension::default()] {
                 assert_eq!(
                     MOCK.prepare_sigil(&divergent, 7, sigil, range.root, &range.range, witness),
                     Err(RelationError::Violated(
@@ -371,7 +371,7 @@ mod tests {
                 sigil,
                 range.root,
                 &range.range,
-                &HistoryExtension::identity()
+                &HistoryExtension::default()
             ),
             Err(RelationError::Violated(
                 "exclusion root does not extend the account's ledger state"
@@ -517,7 +517,7 @@ mod tests {
                 &prepared,
                 &publication.inclusion,
                 &publication.root,
-                &HistoryExtension::identity(),
+                &HistoryExtension::default(),
                 &MOCK
             ),
             Err(RelationError::Violated(

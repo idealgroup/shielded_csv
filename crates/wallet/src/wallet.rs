@@ -2918,7 +2918,7 @@ impl<P: AccountProver> Wallet<P> {
                 exclusion.root,
                 &exclusion.range,
                 // finalise requires the exclusion endpoint to equal ledgerState.
-                &HistoryExtension::identity(),
+                &HistoryExtension::default(),
             )
             .map_err(WalletError::Relation)?;
         self.pending = Some(Pending {
@@ -4028,7 +4028,7 @@ mod tests {
             Wallet::generate_at_with_prover(&mut rng, StateRoot::genesis(), prover).unwrap();
         assert_eq!(w.proof.commitment, w.state.commit(w.state_blind));
         let genesis_blind = w.state_blind;
-        w.update_ledger_state(w.state.ledger_state, &HistoryExtension::identity())
+        w.update_ledger_state(w.state.ledger_state, &HistoryExtension::default())
             .unwrap();
         assert_eq!(w.state_blind, genesis_blind.wrapping_add(1));
         assert_eq!(w.proof.commitment, w.state.commit(w.state_blind));
@@ -4989,7 +4989,7 @@ mod tests {
                 first_sigil,
                 first_exclusion.root,
                 &first_exclusion.range,
-                &HistoryExtension::identity(),
+                &HistoryExtension::default(),
             )
             .unwrap();
         let account = MOCK
@@ -5062,7 +5062,7 @@ mod tests {
                 second_sigil,
                 second_exclusion.root,
                 &second_exclusion.range,
-                &HistoryExtension::identity(),
+                &HistoryExtension::default(),
             )
             .unwrap();
         let account = MOCK
@@ -5167,7 +5167,7 @@ mod tests {
                 sigil,
                 exclusion.root,
                 &exclusion.range,
-                &HistoryExtension::identity(),
+                &HistoryExtension::default(),
             )
             .unwrap();
         let accepted = MOCK
@@ -5339,7 +5339,7 @@ mod tests {
         w.set_ledger_state(root(9));
         w.update_ledger_state(
             root(9),
-            &glass_core::ledger::mmr::MmrConsistencyProof::identity(),
+            &glass_core::ledger::mmr::MmrConsistencyProof::default(),
         )
         .unwrap();
         assert_eq!(w.next_nullifier(), nullifier);
@@ -5493,7 +5493,7 @@ mod tests {
         assert_eq!(
             w.clone().update_ledger_state(
                 StateRoot([9u8; 32]),
-                &glass_core::ledger::mmr::MmrConsistencyProof::identity()
+                &glass_core::ledger::mmr::MmrConsistencyProof::default()
             ),
             Err(WalletError::UnchainableRoot)
         );
@@ -5518,7 +5518,7 @@ mod tests {
         assert_eq!(
             cold.update_ledger_state(
                 root2,
-                &glass_core::ledger::mmr::MmrConsistencyProof::identity()
+                &glass_core::ledger::mmr::MmrConsistencyProof::default()
             ),
             Err(WalletError::UnchainableRoot)
         );
@@ -5623,7 +5623,7 @@ mod tests {
         assert_eq!(w.anchor(), root1);
         w.update_ledger_state(
             root1,
-            &glass_core::ledger::mmr::MmrConsistencyProof::identity(),
+            &glass_core::ledger::mmr::MmrConsistencyProof::default(),
         )
         .unwrap();
         assert_eq!(w.anchor(), root1);
@@ -5745,7 +5745,7 @@ mod tests {
         w.mint(Value(10)).unwrap();
         w.update_ledger_state(
             anchor,
-            &glass_core::ledger::mmr::MmrConsistencyProof::identity(),
+            &glass_core::ledger::mmr::MmrConsistencyProof::default(),
         )
         .unwrap();
 
@@ -5911,11 +5911,11 @@ mod tests {
         );
         assert!(wire.anchor_is_attested(
             &attest(publication.root),
-            &glass_core::ledger::mmr::MmrConsistencyProof::identity()
+            &glass_core::ledger::mmr::MmrConsistencyProof::default()
         ));
         assert!(!wire.anchor_is_attested(
             &attest(StateRoot::genesis()),
-            &glass_core::ledger::mmr::MmrConsistencyProof::identity()
+            &glass_core::ledger::mmr::MmrConsistencyProof::default()
         ));
         bob.receive(&wire.credited()).unwrap();
         assert_eq!(bob.balance(), Value(3));
@@ -6082,7 +6082,7 @@ mod tests {
             w.ratchet(
                 &publication,
                 &attest(publication.root),
-                &HistoryExtension::identity(),
+                &HistoryExtension::default(),
             ),
             Err(WalletError::NotOurPublication)
         );
@@ -6107,7 +6107,7 @@ mod tests {
             w.ratchet(
                 &publication,
                 &attest(StateRoot::genesis()),
-                &HistoryExtension::identity(),
+                &HistoryExtension::default(),
             ),
             Err(WalletError::PublicationRejected)
         );
@@ -6116,7 +6116,7 @@ mod tests {
             w.ratchet(
                 &someone_elses,
                 &attest(someone_elses.root),
-                &HistoryExtension::identity(),
+                &HistoryExtension::default(),
             ),
             Err(WalletError::PublicationRejected)
         );
@@ -6163,11 +6163,7 @@ mod tests {
         assert_eq!(again.root, publication.root);
         // Refused before any consistency proof is read.
         assert_eq!(
-            alice.ratchet(
-                &again,
-                &attest(again.root),
-                &HistoryExtension::identity(),
-            ),
+            alice.ratchet(&again, &attest(again.root), &HistoryExtension::default(),),
             Err(WalletError::AlreadyRatcheted)
         );
         assert_eq!(alice.ratcheted().len(), 1);
@@ -6379,7 +6375,7 @@ mod tests {
             w.ratchet(
                 &publication,
                 &attest(publication.root),
-                &HistoryExtension::identity(),
+                &HistoryExtension::default(),
             ),
             Err(WalletError::UnchainableRoot)
         );
@@ -6471,7 +6467,7 @@ mod tests {
             .unwrap();
         assert_eq!(bob.state.anchor, publication_b.root);
         assert_eq!(bob.state.anchor, proof.time());
-        bob.receive_proof(&proof, &HistoryExtension::identity())
+        bob.receive_proof(&proof, &HistoryExtension::default())
             .unwrap();
         assert_eq!(bob.balance(), Value(7));
     }
@@ -6512,7 +6508,7 @@ mod tests {
         assert_eq!(
             bob.receive_proof(
                 &proof,
-                &glass_core::ledger::mmr::MmrConsistencyProof::identity()
+                &glass_core::ledger::mmr::MmrConsistencyProof::default()
             ),
             Err(WalletError::UnchainableRoot)
         );
@@ -6577,7 +6573,7 @@ mod tests {
         assert_eq!(
             bob.receive_proof(
                 &proof,
-                &glass_core::ledger::mmr::MmrConsistencyProof::identity()
+                &glass_core::ledger::mmr::MmrConsistencyProof::default()
             ),
             Err(WalletError::UnchainableRoot)
         );
@@ -6633,7 +6629,7 @@ mod tests {
         carol
             .receive_proof(
                 &proof_c,
-                &glass_core::ledger::mmr::MmrConsistencyProof::identity(),
+                &glass_core::ledger::mmr::MmrConsistencyProof::default(),
             )
             .unwrap();
         assert_eq!(carol.balance(), Value(2));
@@ -6707,7 +6703,7 @@ mod tests {
             .unwrap();
         assert!(alice.ratchet_pending());
         bob.set_ledger_state(publication.root);
-        bob.receive_proof(&proof, &HistoryExtension::identity())
+        bob.receive_proof(&proof, &HistoryExtension::default())
             .unwrap();
         assert_eq!(bob.balance(), Value(3));
         assert!(
@@ -6907,7 +6903,7 @@ mod tests {
             .complete(publication.clone(), publication.root, chain, &MOCK)
             .unwrap();
         bob.set_ledger_state(publication.root);
-        bob.receive_proof(&proof, &HistoryExtension::identity())
+        bob.receive_proof(&proof, &HistoryExtension::default())
             .unwrap();
         assert!(bob.incoming().is_empty());
         assert_eq!(bob.balance(), Value(3));
@@ -7506,7 +7502,7 @@ mod tests {
         assert_eq!(
             w.clone().update_ledger_state(
                 root3,
-                &glass_core::ledger::mmr::MmrConsistencyProof::identity()
+                &glass_core::ledger::mmr::MmrConsistencyProof::default()
             ),
             Err(WalletError::UnchainableRoot)
         );
@@ -7522,7 +7518,7 @@ mod tests {
         // An unchanged root needs only the identity.
         w.update_ledger_state(
             root3,
-            &glass_core::ledger::mmr::MmrConsistencyProof::identity(),
+            &glass_core::ledger::mmr::MmrConsistencyProof::default(),
         )
         .unwrap();
         assert_eq!(w.state.ledger_state, root3);

@@ -436,7 +436,7 @@ impl Proofs {
         max: Option<u64>,
     ) -> Result<Reach, Error> {
         let (consistency, via) = if tip.root() == *held {
-            (HistoryExtension::identity(), Source::Vrpc)
+            (HistoryExtension::default(), Source::Vrpc)
         } else if let Some(max) = max {
             match self.consistency_within(held, &tip.root(), max).await? {
                 Some(chain) => chain,
@@ -895,7 +895,7 @@ impl Proofs {
             .attested(&proof.root, response.attestation.as_ref())
             .await?;
         let chained = if start.root() == proof.root {
-            Ok(Some(HistoryExtension::identity()))
+            Ok(Some(HistoryExtension::default()))
         } else if let Some(max) = max_gap {
             self.consistency_within(&start.root(), &proof.root, max.into())
                 .await

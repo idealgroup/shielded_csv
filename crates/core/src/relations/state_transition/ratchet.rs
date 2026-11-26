@@ -278,7 +278,7 @@ mod tests {
             &prepared,
             &publication.inclusion,
             sigil_chain,
-            crate::ledger::mmr::MmrConsistencyProof::identity(),
+            crate::ledger::mmr::MmrConsistencyProof::default(),
         )
         .unwrap();
     }

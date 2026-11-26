@@ -1821,7 +1821,10 @@ impl<I: SigilStore> Ledger<I> {
             .root_after_updates(removals.chain(additions));
         let leaves: Vec<Digest> = records.iter().map(SigilRecord::inclusion_leaf).collect();
         let leaf = history_leaf(height, &smt_root, &block_tree::root(&leaves));
-        StateRoot(self.window.history().peaks().append(&leaf).root())
+        let history = self.window.history();
+        let (root, _) = History::root_after_append(&history.get_root(), &leaf, &history.frontier())
+            .expect("a tree's frontier is its root's");
+        StateRoot(root)
     }
 
     /// Checks available without the predecessor state, which are all a
@@ -2558,7 +2561,7 @@ impl<I: SigilStore> Ledger<I> {
         let from_leaves = self.history_leaf_count_of(from)?;
         let to_leaves = self.history_leaf_count_of(to)?;
         if from_leaves == to_leaves {
-            return Some(MmrConsistencyProof::identity());
+            return Some(MmrConsistencyProof::default());
         }
         self.history_consistency_proof(from_leaves, to_leaves)
     }

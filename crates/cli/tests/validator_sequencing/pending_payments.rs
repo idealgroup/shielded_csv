@@ -276,7 +276,7 @@ impl Transport for ProofFault {
                 self.hits.fetch_add(1, Ordering::SeqCst);
                 let mut proof: RootConsistencyResponse =
                     glass_core::wire::decode_exact(&response.body).unwrap();
-                proof.proof = glass_core::ledger::mmr::MmrConsistencyProof::identity();
+                proof.proof = glass_core::ledger::mmr::MmrConsistencyProof::default();
                 response.body = glass_core::wire::encode(&proof);
             }
             Ok(response)

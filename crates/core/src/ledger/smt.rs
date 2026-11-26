@@ -340,6 +340,10 @@ impl NonInclusionAccumulator for SmtAccumulator {
         key_of(item)
     }
 
+    fn insert(&mut self, key: &Digest, item: &Digest) {
+        SmtAccumulator::insert(self, key, item)
+    }
+
     /// The same path recomputed with the new leaf. The all-zero `item`
     /// marks an absent key, and cannot be stored.
     fn root_after_insert(
