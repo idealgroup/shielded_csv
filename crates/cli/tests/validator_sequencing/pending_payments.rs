@@ -2,7 +2,7 @@
 //! All clocks advance through signed L2 blocks, with no batch posted to DA.
 
 use super::*;
-use glass_core::relations::coin::CoinHandoff;
+use glass_core::claim::coin::CoinHandoff;
 use glass_core::validator::AttestedResponse;
 use glass_core::vrpc::{CandidateExpiryResponse, RootConsistencyResponse};
 use glass_node::courier::{CourierLimits, CourierStore};
@@ -188,7 +188,7 @@ impl Payments {
     }
 }
 
-async fn pending(sender: &WalletService, id: u64) -> Box<glass_core::relations::coin::PendingCoin> {
+async fn pending(sender: &WalletService, id: u64) -> Box<glass_core::claim::coin::PendingCoin> {
     let CoinHandoff::Pending(pending) = sender.handoff_for(id).await.unwrap() else {
         panic!("expected a pending handoff");
     };
@@ -700,7 +700,7 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
                 &bob.opening(),
                 None,
                 &glass_wallet::message::CourierMessage::Handoff {
-                    handoff: glass_core::relations::coin::CoinHandoff::Pending(handoff),
+                    handoff: glass_core::claim::coin::CoinHandoff::Pending(handoff),
                 },
             )
             .unwrap(),

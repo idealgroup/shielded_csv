@@ -838,7 +838,7 @@ impl Proofs {
         }
         let provenance = Publication {
             via: service.source(),
-            height: proof.block.height,
+            height: proof.inclusion.block.height,
             tip_height: proof.tip_height,
         };
         Ok(Some(LocatedPublication {

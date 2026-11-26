@@ -6,10 +6,10 @@
 //! ([`glass_core::wire`]): a variant tag, then its fields. A card or request
 //! is carried as its bech32m text, which holds its own signature.
 
+use glass_core::claim::coin::CoinHandoff;
 use glass_core::courier::{ENC_BYTES, Purpose, envelope_info, open, seal, tagged_hash};
 use glass_core::hash::{Digest, hash_bytes};
 use glass_core::parameters::NetworkId;
-use glass_core::relations::coin::CoinHandoff;
 use glass_core::resource::id::{MailboxId, MailboxOpening, PrivateKey, PublicKey};
 use glass_core::wire;
 use rand::RngExt;

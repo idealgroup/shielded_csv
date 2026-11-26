@@ -135,11 +135,7 @@ pub fn advanced_account_state(
     publication_root: StateRoot,
 ) -> AccountState {
     let mut state = finalised.clone();
-    state.pubkey = state.nullifier_pubkey;
-    state.nullifier_pubkey = new_nullifier;
-    state.anchor = publication_root;
-    state.ledger_state = publication_root;
-    state.finalised_index = state.sent_count();
+    state.ratchet(new_nullifier, publication_root);
     state
 }
 
@@ -148,6 +144,17 @@ pub fn advanced_account_state(
 /// used, for tests of what a publication has to match.
 pub fn sigil_committing_to_key(key: &PrivateKey, commitment: AccountStateCommitment) -> Sigil {
     key.sign_account_state(&commitment, StateRoot::genesis().digest())
+}
+
+/// `sigil` with its signature's response scalar changed: the same public
+/// nonce and published fields, a signature that no longer verifies.
+pub fn with_bad_response(mut sigil: Sigil) -> Sigil {
+    let mut bytes = sigil.sig.0.serialize();
+    bytes[63] ^= 1;
+    sigil.sig = crate::claim::sigil::Signature(
+        secp256k1::schnorr::Signature::from_slice(&bytes).expect("64 bytes"),
+    );
+    sigil
 }
 
 /// A deterministic [`ValidatorKey`] from a single seed byte.

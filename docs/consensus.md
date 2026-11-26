@@ -65,8 +65,9 @@ Three structures hang off that one root:
    only against the root right after its block, and keeps verifying under
    that root once the ledger has advanced.
 
-An inclusion proof is therefore two levels (`vrpc::InclusionResponse`, the one
-inclusion proof type, which the `Claim` seam also names): a
+An inclusion proof is therefore two levels (`ledger::SigilInclusion`, which
+`vrpc::InclusionResponse`, the one inclusion response type the `Claim` seam
+also names, carries with the root it is served under): a
 path from the sigil's leaf to its block's `sigil_root`, then the block's
 `BlockCommitment` — height, ordinal, both roots, and an MMR path. The path is
 bound at that ordinal and the block must be the newest leaf under the root
@@ -688,7 +689,7 @@ a ratchet.
 sigil landed in.** A publication proof (`InclusionResponse`) is served under
 that root, not the tip at query time — `Ledger::root_after`, with the block's
 history path generated at that size (`MmrAccumulator::tip_inclusion_proof`)
-— and `InclusionResponse::verify_against_root` requires the block to be the
+— and `SigilInclusion::verify` requires the block to be the
 root's *newest* leaf (`BlockCommitment::verify_tip`), so a proof re-signed at
 a later tip fails. `relations::state_transition::check_advance` follows the
 spec's `σ.anchor = σ.ledgerState = Π_publish.ledgerState` with that root, and

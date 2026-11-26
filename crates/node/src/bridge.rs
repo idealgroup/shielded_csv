@@ -91,6 +91,7 @@ use crate::publications::{BlockPublications, PublicationIndex};
 use crate::rpc::{Caller, parse_hex32};
 use ::bitcoin::Txid;
 use ::bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
+use glass_core::claim::coin::{CoinHandoff, PendingCoin};
 use glass_core::claim::sigil::{Signature, verify_receipt};
 use glass_core::claim::withdrawal::{
     BridgeKey, ClaimError, ScriptType, WithdrawalClaim, WithdrawalPolicy, parse_lightning_invoice,
@@ -98,7 +99,7 @@ use glass_core::claim::withdrawal::{
 use glass_core::hash::Digest;
 use glass_core::ledger::serving::{WithLedger, consistency_between_roots};
 use glass_core::ledger::{SigilStore, StateRoot};
-use glass_core::relations::coin::{CoinHandoff, CoinProof, PendingCoin};
+use glass_core::relations::coin::CoinProof;
 use glass_core::resource::id::PublicKey;
 use glass_core::vrpc::{self, InclusionStart, VrpcService};
 use std::collections::HashSet;
@@ -1725,7 +1726,7 @@ fn pending_outcome<S: SigilStore>(ledger: &impl WithLedger<S>, pending: &Pending
     };
     let nullifier = pending.nullifier();
     let publication = vrpc::canonical_inclusion_from(ledger, nullifier, start).filter(|proof| {
-        (first..=deadline).contains(&proof.block.ordinal) && proof.verify(&nullifier)
+        (first..=deadline).contains(&proof.inclusion.block.ordinal) && proof.verify(&nullifier)
     });
     let Some(publication) = publication else {
         // A missing publication can also mean pruned or unreadable records.
@@ -2853,7 +2854,8 @@ mod tests {
             &account,
             7,
             signed,
-            &range,
+            range.root,
+            &range.range,
             &ancestry.proof,
             vrpc.uniqueness_window(),
         )
@@ -3805,7 +3807,16 @@ mod tests {
                 .root_consistency_between(&genesis, &range.root)
                 .unwrap();
             let pending = PendingCoin {
-                prepared: prepare_sigil(&account, 7, signed, &range, &chain.proof, B).unwrap(),
+                prepared: prepare_sigil(
+                    &account,
+                    7,
+                    signed,
+                    range.root,
+                    &range.range,
+                    &chain.proof,
+                    B,
+                )
+                .unwrap(),
                 coin,
                 index: 0,
                 opening: sent_coin_opening(&[coin], 0).unwrap(),
@@ -3864,6 +3875,40 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// The relation completing a pending coin reads no signature: the
+    /// bridge matches the signed sigil to the publication itself, so a
+    /// handoff whose sigil's response scalar alone was altered is never
+    /// paid.
+    #[tokio::test]
+    async fn a_pending_claim_whose_sigil_has_a_bad_signature_is_refused() {
+        let (opening, coin) = withdrawal(p2wpkh(2), 2, 5_000, 2);
+        let (vrpc, mut pending, sigil_bundle) = sender(&[coin], 0);
+        pending.prepared.sigil = glass_core::testing::with_bad_response(pending.prepared.sigil);
+        pending.receipt = publisher().receipt(&pending.prepared.sigil);
+        let nullifier = pending.nullifier();
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let index = PublicationIndex::default();
+        let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), None).unwrap();
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending)),
+            opening,
+        };
+        bridge.submit(claim.clone()).await.unwrap();
+        let root = {
+            let mut vrpc = vrpc.lock().await;
+            vrpc.ingest_block(2, [sigil_bundle]);
+            vrpc.inclusion(nullifier).unwrap().root
+        };
+        land(&index, 2, root, nullifier);
+        let settled = bridge.settle().await.unwrap();
+        assert!(settled.recorded.is_empty());
+        assert_eq!(settled.rejected, vec![claim.key()]);
+        assert!(matches!(
+            bridge.record(&claim.key()).unwrap().state,
+            ClaimState::Rejected { reason } if reason.starts_with("superseded by another sigil")
+        ));
+    }
+
     #[tokio::test]
     async fn a_claim_is_acknowledged_then_paid_once_its_sigil_has_depth() {
         let (opening, coin) = withdrawal(p2wpkh(1), 1, 5_000, 1);
@@ -3912,7 +3957,7 @@ mod tests {
             vrpc.ingest_block(publication_height, [sigil_bundle]);
             let publication = vrpc.inclusion(nullifier).unwrap();
             assert_eq!(
-                publication.block.ordinal,
+                publication.inclusion.block.ordinal,
                 end_ordinal + u64::from(max_anchor_age)
             );
             publication.root
@@ -4835,8 +4880,16 @@ mod tests {
                     .root_consistency_between(&StateRoot::genesis(), &range.root)
                     .unwrap();
                 let new = PendingCoin {
-                    prepared: prepare_sigil(&account, 7, signed, &range, &ancestry.proof, B)
-                        .unwrap(),
+                    prepared: prepare_sigil(
+                        &account,
+                        7,
+                        signed,
+                        range.root,
+                        &range.range,
+                        &ancestry.proof,
+                        B,
+                    )
+                    .unwrap(),
                     coin,
                     index: 0,
                     opening: old.opening.clone(),
@@ -4992,7 +5045,16 @@ mod tests {
                 .root_consistency_between(&StateRoot::genesis(), &range.root)
                 .unwrap();
             let new = PendingCoin {
-                prepared: prepare_sigil(&account, 7, signed, &range, &ancestry.proof, B).unwrap(),
+                prepared: prepare_sigil(
+                    &account,
+                    7,
+                    signed,
+                    range.root,
+                    &range.range,
+                    &ancestry.proof,
+                    B,
+                )
+                .unwrap(),
                 coin,
                 index: 0,
                 opening: old.opening.clone(),
@@ -5112,8 +5174,16 @@ mod tests {
                     .root_consistency_between(&StateRoot::genesis(), &range.root)
                     .unwrap();
                 let new = PendingCoin {
-                    prepared: prepare_sigil(&account, 7, signed, &range, &ancestry.proof, B)
-                        .unwrap(),
+                    prepared: prepare_sigil(
+                        &account,
+                        7,
+                        signed,
+                        range.root,
+                        &range.range,
+                        &ancestry.proof,
+                        B,
+                    )
+                    .unwrap(),
                     coin,
                     index: 0,
                     opening: old.opening.clone(),

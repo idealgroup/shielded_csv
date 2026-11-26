@@ -459,7 +459,7 @@ async fn request(wallet: &mut WalletService) -> String {
 /// The coin proof a courier post carries, if it is a handoff to a mailbox
 /// `request` issued: the opening, then the sealed message.
 fn posted_proof(body: &[u8]) -> Option<Box<glass_core::relations::coin::CoinProof>> {
-    use glass_core::relations::coin::CoinHandoff;
+    use glass_core::claim::coin::CoinHandoff;
     use glass_wallet::message::{CourierMessage, open_message};
     let (opening, envelope) = body.split_first_chunk::<64>()?;
     let opening = glass_core::resource::id::MailboxOpening::from_bytes(opening).ok()?;

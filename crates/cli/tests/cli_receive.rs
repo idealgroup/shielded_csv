@@ -517,7 +517,7 @@ async fn a_bare_coin_code_is_refused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deferred_pull_explains_the_receivers_pending_ratchet() {
-    use glass_core::relations::coin::CoinHandoff;
+    use glass_core::claim::coin::CoinHandoff;
     use glass_node::courier::{CourierLimits, CourierStore};
     let (vrpc, _, url, validator, validator_url) = spawn_vrpc().await;
     let dir = scratch("receive-pending-ratchet");

@@ -11,8 +11,14 @@ each other, returning the first violated constraint as a `RelationError`
 naming it, so a wallet can run them on its own transitions. `state_transition` holds
 the five account transitions (genesis, update ledgerState, ratchet, incoming
 coin, outgoing coin); `prepare_sigil` holds the spec's PrepareSigil and
-`verifySigil`, `coin` the coin proof and the pending coin a payee completes
-it from, and `exclusion` and `publication` the evidence checks they share.
+`verifySigil`, `coin` the coin proof, and `exclusion` and `publication` the
+evidence checks they share. The relations hold only the checks a proof system
+will arithmetize. The claimed state they check is built by an `AccountState`
+method (`send`, `receive`, `update_ledger_state`, `ratchet`), which the ledger-state
+and ratchet relations also build their expected state with. Everything else belongs to
+the wallet and its services: the handoffs and the pending coin a payee completes
+(`claim::coin`), signatures, receipts, validator attestations, vRPC responses and
+the mailbox key.
 
 Publication-gap arithmetic uses checked subtraction throughout: an exclusion
 endpoint at `u64::MAX` is rejected rather than panicking or wrapping in release.
@@ -38,9 +44,15 @@ guarantees that an admitted publication can use the original preparation,
 and receiver expiry uses the same anchor as sender recovery. Older or newer
 sigil anchors are rejected; the account anchor remains private.
 
-The publication check matches the full wallet sigil to the compact inclusion
-leaf by key, commitment, anchor and public nonce. It verifies the supplied
-BIP340 signature so a different response scalar cannot open the same leaf.
+The publication check matches the sigil's published fields to the compact
+inclusion leaf: key, commitment, anchor and public nonce
+(`SigilInclusion::matches_published`). It reads no signature. Every
+caller that runs a relation over a publication first matches the signed
+sigil to it, BIP340 signature included (`InclusionResponse::matches_sigil`),
+so a different response scalar cannot open the same leaf: `Wallet::ratchet`,
+`Wallet::coin_proof`, `PendingCoin::complete` (so every pending-coin
+completion, the wallet service's and the bridge's included) and the bridge's
+settlement.
 
 **No relation verifies a validator signature.** This design keeps BIP340 root
 authentication outside the hash-only relation checks. Every root checked by a
@@ -53,9 +65,13 @@ a consistency proof, and preparation binds the sigil's own `anchor` to `ℓ_t`;
 `prepare_sigil` checks a private `ledger_consistency` proof that the committed
 state's `ledger_state` is a prefix of `ℓ_t`; and
 `check_ledger_state_advance` proves the target root an append-only extension
-of what the account already held. The vRPC response types carry a `verify_against_root` for this; their
-`verify` is the same check under the root the response names, and neither
-involves a signature. Whether a root was ever signed is the wallet's
+of what the account already held. The relations take the protocol objects,
+not the vRPC responses that carry them: the exclusion check takes the
+`RangeNonInclusion` with the root it is checked under, and the publication
+checks take the `SigilInclusion` (record, block-tree path and block), whose
+`verify` checks it under a root its caller names. A response's own `verify`
+is the same check under the root the response names, and neither involves a
+signature. Whether a root was ever signed is the wallet's
 question, settled out of circuit with the validator (`crates/core/src/validator.rs`). The genesis leaf gives a new wallet
 a root from which it can verify extension. Consistency alone does not establish
 consensus validity; the [validator trust boundary](status.md) still applies.

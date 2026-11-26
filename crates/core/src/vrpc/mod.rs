@@ -35,18 +35,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::archive::ArchiveApi;
 use crate::claim::sigil::Nullifier;
-use crate::claim::sigil::{AccountStateCommitment, inclusion_leaf};
-use crate::hash::Digest;
-use crate::ledger::block_tree::{self, BlockTreeProof};
 use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
 use crate::ledger::serving::{self, ConsistencyRefusal, WithLedger};
-use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::{
-    Archival, BlockCommitment, BlockOutcome, Cursor, HistoricalNonInclusion, Ledger, LedgerConfig,
-    Pruned, RangeNonInclusion, SharedLedger, SigilStore, StateRoot, share, tiles_cover,
+    Archival, BlockOutcome, Cursor, HistoricalNonInclusion, Ledger, LedgerConfig, Pruned,
+    RangeNonInclusion, SharedLedger, SigilInclusion, SigilStore, StateRoot, share, tiles_cover,
 };
 use crate::parameters::Consensus;
-use crate::resource::id::PublicKey;
 
 /// The most history leaves a consistency proof served to a client spans:
 /// the blocks between its two roots. No bound yet.
@@ -354,7 +349,7 @@ pub fn recent_inclusion_from<I: SigilStore>(
 ) -> Option<InclusionResponse> {
     ledger.with_ledger(|ledger| {
         let located = ledger.recent_nullifier_inclusion_from(&nullifier, start.ordinal(ledger)?)?;
-        inclusion_response(ledger, nullifier, located)
+        inclusion_response(ledger, located)
     })
 }
 
@@ -367,7 +362,7 @@ pub fn canonical_inclusion_from<I: SigilStore>(
     ledger.with_ledger(|ledger| {
         let located =
             ledger.canonical_nullifier_inclusion_from(&nullifier, start.ordinal(ledger)?)?;
-        inclusion_response(ledger, nullifier, located)
+        inclusion_response(ledger, located)
     })
 }
 
@@ -443,18 +438,11 @@ pub fn candidate_expiry<I: SigilStore>(
 /// had right after that block.
 fn inclusion_response<I: SigilStore>(
     ledger: &Ledger<I>,
-    nullifier: Nullifier,
-    (record, block_proof, block): (SigilRecord, BlockTreeProof, BlockCommitment),
+    inclusion: SigilInclusion,
 ) -> Option<InclusionResponse> {
     Some(InclusionResponse {
-        nullifier,
-        commitment: record.commitment,
-        anchor: record.anchor,
-        nonce: record.nonce,
-        publisher: record.publisher,
-        block_proof,
-        root: ledger.root_after(block.ordinal)?,
-        block,
+        root: ledger.root_after(inclusion.block.ordinal)?,
+        inclusion,
         tip_height: ledger.last_height(),
     })
 }
@@ -466,8 +454,7 @@ pub fn recent_inclusion<I: SigilStore>(
     nullifier: Nullifier,
 ) -> Option<InclusionResponse> {
     ledger.with_ledger(|ledger| {
-        let located = ledger.recent_nullifier_inclusion(&nullifier)?;
-        inclusion_response(ledger, nullifier, located)
+        inclusion_response(ledger, ledger.recent_nullifier_inclusion(&nullifier)?)
     })
 }
 
@@ -480,8 +467,7 @@ pub fn full_inclusion(
     nullifier: Nullifier,
 ) -> Option<InclusionResponse> {
     ledger.with_ledger(|ledger| {
-        let located = ledger.prove_nullifier_inclusion(&nullifier)?;
-        inclusion_response(ledger, nullifier, located)
+        inclusion_response(ledger, ledger.prove_nullifier_inclusion(&nullifier)?)
     })
 }
 
@@ -761,36 +747,24 @@ impl CandidateExpiryResponse {
 /// over any gap; one response type, one verification path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InclusionResponse {
-    /// The nullifier this proves was accepted.
-    pub nullifier: Nullifier,
-    /// The account-state commitment the accepted sigil produced.
-    pub commitment: AccountStateCommitment,
-    /// The signed anchor and public nonce committed by the block.
-    pub anchor: Digest,
-    pub nonce: Digest,
-    /// The publisher whose signed bundle carried it onto the DA layer.
-    pub publisher: PublicKey,
-    /// Path from the sigil's leaf to `block.sigil_root`.
-    pub block_proof: BlockTreeProof,
-    /// The accepting block, authenticated at its history ordinal.
-    pub block: BlockCommitment,
+    /// The accepted sigil's record, its block-tree path and its block.
+    pub inclusion: SigilInclusion,
     /// The root the proof verifies against: the root the ledger had right
-    /// after `block`, of which the block is the newest leaf
-    /// ([`Self::verify_against_root`] checks exactly that). An account
-    /// anchoring at this root is anchored at the block its sigil landed in.
+    /// after `inclusion.block`, of which the block is the newest leaf
+    /// ([`Self::verify`] checks exactly that). An account anchoring at this
+    /// root is anchored at the block its sigil landed in.
     pub root: StateRoot,
     /// The server's last ingested DA height (freshness), or `None`.
     pub tip_height: Option<u32>,
 }
 
 impl InclusionResponse {
-    /// Match the signed wallet submission to the compact statement proved on DA.
+    /// Match the signed wallet submission to the compact statement proved on
+    /// DA: its published fields ([`SigilInclusion::matches_published`]) and
+    /// its BIP340 signature, so a different response scalar cannot open the
+    /// same leaf.
     pub fn matches_sigil(&self, sigil: &crate::claim::sigil::Sigil) -> bool {
-        self.nullifier == sigil.nullifier()
-            && self.commitment == sigil.msg
-            && self.anchor == sigil.anchor
-            && self.nonce == sigil.published().nonce
-            && sigil.verify(&sigil.sig)
+        self.inclusion.matches_published(&sigil.published()) && sigil.verify(&sigil.sig)
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -804,46 +778,10 @@ impl InclusionResponse {
     }
 
     /// Verify this response proves `expected_nullifier` was accepted, under
-    /// [`Self::root`] (hash-only, with the request binding of
-    /// [`NonInclusionResponse::verify`]).
-    ///
-    /// The block-tree path is checked against the leaf recomputed from all
-    /// three components, so a server cannot pair a genuine path with a
-    /// different commitment, anchor or public nonce; the block's history
-    /// leaf is checked as the newest leaf at its claimed ordinal, so it
-    /// cannot relocate the block in history or serve the proof under a
-    /// later root either.
+    /// [`Self::root`] ([`SigilInclusion::verify`]), with the request binding
+    /// of [`NonInclusionResponse::verify`].
     pub fn verify(&self, expected_nullifier: &Nullifier) -> bool {
-        self.verify_against_root(&self.root, expected_nullifier)
-    }
-
-    /// [`Self::verify`] against a `root` the caller holds rather than the
-    /// one this response names.
-    pub fn verify_against_root(&self, root: &StateRoot, expected_nullifier: &Nullifier) -> bool {
-        if &self.nullifier != expected_nullifier {
-            return false;
-        }
-        let leaf = inclusion_leaf(
-            &self.nullifier,
-            &self.commitment,
-            &self.anchor,
-            &self.nonce,
-            &self.publisher,
-        );
-        block_tree::verify(&self.block.sigil_root, &leaf, &self.block_proof)
-            && self.block.verify_tip(&root.digest())
-    }
-
-    /// The accepted transition as a [`SigilRecord`] — the leaf preimage, for a
-    /// caller that wants to chain it (what the account-chain PCD consumes).
-    pub fn record(&self) -> SigilRecord {
-        SigilRecord {
-            nullifier: self.nullifier,
-            commitment: self.commitment,
-            anchor: self.anchor,
-            nonce: self.nonce,
-            publisher: self.publisher,
-        }
+        self.inclusion.verify(&self.root, expected_nullifier)
     }
 }
 
@@ -1109,7 +1047,7 @@ mod tests {
         let inclusive =
             canonical_inclusion_from(service.ledger(), nullifier, InclusionStart::At(old))
                 .expect("account lookup includes the account anchor's block");
-        assert_eq!(inclusive.block.ordinal, 1);
+        assert_eq!(inclusive.inclusion.block.ordinal, 1);
         assert!(
             canonical_inclusion_from(service.ledger(), nullifier, InclusionStart::After(old))
                 .is_none()
@@ -1129,8 +1067,8 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(recent, archive);
-        assert_eq!(archive.block.ordinal, 8);
-        assert_eq!(archive.block.height, 9);
+        assert_eq!(archive.inclusion.block.ordinal, 8);
+        assert_eq!(archive.inclusion.block.height, 9);
         let expiry = candidate_expiry(service.ledger(), nullifier, &endpoint).unwrap();
         assert_eq!(expiry.root, deadline);
         assert_eq!(expiry.tiles.last().unwrap().block.ordinal, 7);
@@ -1170,6 +1108,22 @@ mod tests {
             max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
             retention,
         })
+    }
+
+    /// The wire bytes of an inclusion response, pinned by length and digest:
+    /// a wallet sends and persists it, and nothing else pins it.
+    #[test]
+    fn the_inclusion_response_encoding_is_pinned() {
+        let mut vrpc = vrpc(4, 8);
+        vrpc.ingest_block(1, [bundle(&[sigil(1), sigil(2)])]);
+        let bytes = vrpc.inclusion(sigil(2).nullifier()).unwrap().to_bytes();
+        assert_eq!(
+            (bytes.len(), hex::encode(crate::hash::hash_bytes(&bytes))),
+            (
+                330,
+                "44dce22973c4b3ce8b7301b3787f1cf17f8cc4a2f365800328498f932df58604".to_string()
+            )
+        );
     }
 
     #[test]

@@ -11,9 +11,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     account::AccountState,
     claim::{coin::CoinAccumulatorRoot, sigil::AccountStateCommitment},
-    ledger::{StateRoot, mmr::MmrConsistencyProof},
+    ledger::{SigilInclusion, StateRoot, mmr::MmrConsistencyProof},
     relations::{RelationError, ensure, prepare_sigil::PreparedSigil},
-    vrpc::InclusionResponse,
 };
 
 /// The proof produced by whichever state-transition relation last advanced an
@@ -204,7 +203,7 @@ fn check_advance(
     finalised: &AccountState,
     claimed: &AccountState,
     prepared: &PreparedSigil,
-    publication: &InclusionResponse,
+    publication: &SigilInclusion,
     blind: u128,
     sigil_chain: &MmrConsistencyProof,
     ledger_consistency: &MmrConsistencyProof,
@@ -230,29 +229,21 @@ fn check_advance(
         uniqueness_window,
     )?;
 
-    let mut expected = finalised.clone();
-    // σ_{i+1}.pubkey = Σ_i.nullifier — the key ξ_i just exposed moves to the
-    // front of the schedule.
-    expected.pubkey = finalised.nullifier_pubkey;
-    // The next nullifier key is picked at random: unconstrained, so the claim
-    // passes through.
-    expected.nullifier_pubkey = claimed.nullifier_pubkey;
     // Both ledger fields end at the root the claim anchors at. That root is
     // a witness like any other: what constrains it is the publication proof
     // verifying under it (`verify_sigil`, above) and the append-only advance
     // below.
-    let published_at = claimed.anchor;
-    let ledger_state = update_ledger_state::check_ledger_state_advance(
+    let published_at = update_ledger_state::check_ledger_state_advance(
         finalised.ledger_state,
-        published_at,
+        claimed.anchor,
         ledger_consistency,
     )?;
-    expected.anchor = published_at;
-    expected.ledger_state = ledger_state;
-    // Every coin sent so far is finalised by this publication: the sigil
-    // committed to the whole sent accumulator, so the watermark moves to its
-    // count.
-    expected.finalised_index = expected.sent_count();
+    // σ_{i+1}.pubkey = Σ_i.nullifier, both ledger fields at the publication
+    // root, every sent coin finalised ([`AccountState::ratchet`]). The next
+    // nullifier key is picked at random: unconstrained, so the claim passes
+    // through.
+    let mut expected = finalised.clone();
+    expected.ratchet(claimed.nullifier_pubkey, published_at);
 
     ensure(
         *claimed == expected,

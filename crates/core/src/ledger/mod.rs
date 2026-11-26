@@ -414,6 +414,49 @@ impl BlockCommitment {
     }
 }
 
+/// A sigil's inclusion in the ledger: its record, the record's path in its
+/// block's sigil tree and the block's commitment at its history ordinal — so
+/// it attests *which transition* landed, *who submitted it*, and *in which
+/// block*. It names no root: what it verifies under is its holder's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SigilInclusion {
+    /// The block-tree leaf's preimage.
+    pub record: SigilRecord,
+    /// Path from the record's leaf to `block.sigil_root`.
+    pub block_proof: BlockTreeProof,
+    /// The accepting block, authenticated at its history ordinal.
+    pub block: BlockCommitment,
+}
+
+impl SigilInclusion {
+    /// Whether this proves `nullifier` was accepted in the newest block of
+    /// `root`. Hash-only. The block-tree path is checked against the leaf
+    /// recomputed from the whole record, so a genuine path cannot be paired
+    /// with a different commitment, anchor, public nonce or publisher; the
+    /// block's history leaf is checked as the newest leaf at its claimed
+    /// ordinal, so the block cannot be relocated in history or the proof
+    /// served under a later root.
+    pub fn verify(&self, root: &StateRoot, nullifier: &Nullifier) -> bool {
+        &self.record.nullifier == nullifier
+            && block_tree::verify(
+                &self.block.sigil_root,
+                &self.record.inclusion_leaf(),
+                &self.block_proof,
+            )
+            && self.block.verify_tip(&root.digest())
+    }
+
+    /// Whether the accepted transition is `sigil`'s: the same key,
+    /// commitment, anchor and public nonce, its published fields. No
+    /// signature is read.
+    pub fn matches_published(&self, sigil: &PublishedSigil) -> bool {
+        self.record.nullifier == sigil.nullifier()
+            && self.record.commitment == sigil.msg
+            && self.record.anchor == sigil.anchor
+            && self.record.nonce == sigil.nonce
+    }
+}
+
 /// Parse a DA payload as a publisher-signed [`Bundle`]. A payload is rejected
 /// **whole** — as one unit, exactly like an undecodable one — if it is
 /// malformed (bad encoding, trailing bytes), carries no sigils, its
@@ -2114,10 +2157,7 @@ impl Ledger<Archival> {
     /// transition* landed, *who submitted it*, and *in which block*. The
     /// block's history path is the one under [`Self::root_after`] the block:
     /// the block is that root's newest leaf.
-    pub fn prove_nullifier_inclusion(
-        &self,
-        nullifier: &Nullifier,
-    ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
+    pub fn prove_nullifier_inclusion(&self, nullifier: &Nullifier) -> Option<SigilInclusion> {
         self.archived_nullifier_inclusion_from(nullifier, 0)
     }
 }
@@ -2128,7 +2168,7 @@ impl<I: SigilStore> Ledger<I> {
         &self,
         nullifier: &Nullifier,
         start: u64,
-    ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
+    ) -> Option<SigilInclusion> {
         if self.sigils.archival_log().is_some() {
             self.archived_nullifier_inclusion_from(nullifier, start)
         } else {
@@ -2140,7 +2180,7 @@ impl<I: SigilStore> Ledger<I> {
         &self,
         nullifier: &Nullifier,
         start: u64,
-    ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
+    ) -> Option<SigilInclusion> {
         let log = self.sigils.archival_log()?;
         let (ordinal, index, record) = log.find_from(nullifier, start)?;
         let (height, smt_root) = log.block_meta(ordinal)?;
@@ -2160,7 +2200,11 @@ impl<I: SigilStore> Ledger<I> {
         if self.window.history().retrieve(&ordinal) != Some(block.leaf()) {
             return None;
         }
-        Some((record, block_proof, block))
+        Some(SigilInclusion {
+            record,
+            block_proof,
+            block,
+        })
     }
 }
 
@@ -2209,10 +2253,7 @@ impl<I: SigilStore> Ledger<I> {
     ///
     /// Every shape serves this: the retained blocks carry their records, so
     /// recent inclusion needs no sigil log.
-    pub fn recent_nullifier_inclusion(
-        &self,
-        nullifier: &Nullifier,
-    ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
+    pub fn recent_nullifier_inclusion(&self, nullifier: &Nullifier) -> Option<SigilInclusion> {
         self.recent_nullifier_inclusion_from(nullifier, self.first_retained_ordinal())
     }
 
@@ -2255,7 +2296,7 @@ impl<I: SigilStore> Ledger<I> {
         &self,
         nullifier: &Nullifier,
         start: u64,
-    ) -> Option<(SigilRecord, BlockTreeProof, BlockCommitment)> {
+    ) -> Option<SigilInclusion> {
         let deque_start = self.first_retained_ordinal();
         let skip = usize::try_from(start.saturating_sub(deque_start)).ok()?;
         for (idx, entry) in self.blocks.iter().enumerate().skip(skip) {
@@ -2271,11 +2312,11 @@ impl<I: SigilStore> Ledger<I> {
                 .iter()
                 .map(SigilRecord::inclusion_leaf)
                 .collect();
-            return Some((
-                entry.records[position],
-                block_tree::prove(&leaves, position)?,
-                self.retained_block_commitment(deque_start + idx as u64)?,
-            ));
+            return Some(SigilInclusion {
+                record: entry.records[position],
+                block_proof: block_tree::prove(&leaves, position)?,
+                block: self.retained_block_commitment(deque_start + idx as u64)?,
+            });
         }
         None
     }
@@ -2570,7 +2611,11 @@ mod tests {
 
         // The attribution is durable: the sigil log records it per sigil, and
         // the block-tree leaf commits to it.
-        let (record, block_proof, block_commitment) = node
+        let SigilInclusion {
+            record,
+            block_proof,
+            block: block_commitment,
+        } = node
             .prove_nullifier_inclusion(&sigil(2).nullifier())
             .unwrap();
         assert_eq!(record.publisher, bob.public());
@@ -2660,8 +2705,8 @@ mod tests {
         assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
 
         let nullifier = sigil(5).nullifier();
-        let (_, _, recent) = node.recent_nullifier_inclusion(&nullifier).unwrap();
-        let (_, _, archived) = node.prove_nullifier_inclusion(&nullifier).unwrap();
+        let recent = node.recent_nullifier_inclusion(&nullifier).unwrap().block;
+        let archived = node.prove_nullifier_inclusion(&nullifier).unwrap().block;
         assert_eq!(recent.ordinal, 1);
         assert_eq!(archived.ordinal, 1);
         assert_eq!(recent, archived);
@@ -2838,7 +2883,11 @@ mod tests {
         // Inclusion of the first accepted sigil: block-tree path to the sigil
         // root, then the block's history leaf at its ordinal. The tree leaf is
         // the sigil commitment, not the bare nullifier.
-        let (record, block_proof, block_commitment) = node
+        let SigilInclusion {
+            record,
+            block_proof,
+            block: block_commitment,
+        } = node
             .prove_nullifier_inclusion(&sigil(1).nullifier())
             .expect("accepted sigil");
         assert_eq!(block_commitment.ordinal, 1);
@@ -4522,7 +4571,11 @@ mod tests {
         // recompute.
         assert_eq!(node.sigils().log().len(), 3);
         assert_eq!(node.sigils().log().blocks(), 3);
-        let (record, block_proof, block_commitment) = node
+        let SigilInclusion {
+            record,
+            block_proof,
+            block: block_commitment,
+        } = node
             .prove_nullifier_inclusion(&sigil(3).nullifier())
             .expect("archived sigil");
         assert_eq!(

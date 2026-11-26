@@ -38,9 +38,11 @@ use secp256k1::{Keypair, Message, SECP256K1, SecretKey, XOnlyPublicKey};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    claim::{coin::Coin, sigil::Signature},
+    claim::{
+        coin::{Coin, CoinHandoff},
+        sigil::Signature,
+    },
     hash::{Digest, hash_bytes},
-    relations::coin::CoinHandoff,
     resource::{
         id::{Address, PublicKey, tag},
         value::Value,
@@ -709,9 +711,9 @@ impl std::fmt::Debug for BridgeKey {
 mod tests {
     use super::*;
     use crate::{
-        claim::sigil::Nullifier,
+        claim::{coin::PendingCoin, sigil::Nullifier},
         ledger::StateRoot,
-        relations::{coin::PendingCoin, prepare_sigil::prepare_sigil},
+        relations::prepare_sigil::prepare_sigil,
         resource::id::IDSeed,
         state::account::account_state::sent_coin_opening,
         testing::{bundle, sigil},
@@ -1033,7 +1035,16 @@ mod tests {
         let ancestry = vrpc
             .root_consistency_between(&account.state.ledger_state, &range.root)
             .unwrap();
-        let prepared = prepare_sigil(&account, 7, signed, &range, &ancestry.proof, B).unwrap();
+        let prepared = prepare_sigil(
+            &account,
+            7,
+            signed,
+            range.root,
+            &range.range,
+            &ancestry.proof,
+            B,
+        )
+        .unwrap();
         PendingCoin {
             prepared,
             coin: coins[index],

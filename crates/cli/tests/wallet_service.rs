@@ -9,12 +9,12 @@ use secp256k1::SecretKey;
 use tokio::sync::Mutex;
 
 use glass_core::archive::Archive;
+use glass_core::claim::coin::CoinHandoff;
 use glass_core::claim::sigil::{Nullifier, PublisherKey};
 use glass_core::ledger::StateRoot;
 use glass_core::parameters::{
     CONSENSUS_VERSION, Consensus, ConsensusMismatch, InvalidWindowBounds, MAX_MONEY,
 };
-use glass_core::relations::coin::CoinHandoff;
 use glass_core::resource::id::MailboxOpening;
 use glass_core::resource::value::Value;
 use glass_core::validator::ValidatorKey;
@@ -6333,7 +6333,7 @@ async fn pays_under_validator_sequencing_before_anything_is_posted() {
 /// though an ordinary zero-timeout payment can hand its coin over immediately.
 #[tokio::test]
 async fn deferred_pay_keeps_receipt_backed_handoffs_and_earlier_proofs_off_the_network() {
-    use glass_core::relations::coin::CoinHandoff;
+    use glass_core::claim::coin::CoinHandoff;
     use glass_wallet::service::DeliveryBatch;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -7114,9 +7114,9 @@ async fn a_pruned_handoff_waits_for_its_original_publication_after_the_nullifier
     let mnemonic = alice.wallet().mnemonic().unwrap();
     let seed = IDSeed(mnemonic.to_seed("")[..32].try_into().unwrap());
     let key = seed.genesis_privkey(&StateRoot::genesis().digest());
-    let recurrence_height = original.block.height + B;
+    let recurrence_height = original.inclusion.block.height + B;
     let mut root = original.root;
-    for height in original.block.height + 1..=recurrence_height {
+    for height in original.inclusion.block.height + 1..=recurrence_height {
         let sigil = if height == recurrence_height {
             let sigil = key.sign_account_state(&AccountStateCommitment([7; 32]), root.digest());
             assert_eq!(sigil.nullifier(), nullifier);
@@ -7141,9 +7141,15 @@ async fn a_pruned_handoff_waits_for_its_original_publication_after_the_nullifier
     {
         let vrpc = nodes.vrpc.lock().await;
         let recent = vrpc.inclusion(nullifier).unwrap();
-        assert_eq!(recent.block.ordinal, original.block.ordinal + u64::from(B));
+        assert_eq!(
+            recent.inclusion.block.ordinal,
+            original.inclusion.block.ordinal + u64::from(B)
+        );
         assert!(!recent.matches_sigil(&candidate));
-        assert!(vrpc.ledger().lock().unwrap().first_retained_ordinal() > original.block.ordinal);
+        assert!(
+            vrpc.ledger().lock().unwrap().first_retained_ordinal()
+                > original.inclusion.block.ordinal
+        );
     }
 
     let storage = SavedPendingStorage(Arc::new(MemoryStorage::new()));

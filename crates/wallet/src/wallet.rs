@@ -125,6 +125,7 @@ use serde::{Deserialize, Serialize};
 
 use glass_core::account::{AccountState, BalanceError};
 use glass_core::claim::coin::{Coin, CoinId};
+use glass_core::claim::coin::{CoinHandoff, PendingCoin};
 use glass_core::claim::sigil::{AccountStateCommitment, Nullifier, Sigil, Signature};
 use glass_core::claim::withdrawal::{WithdrawalClaim, WithdrawalOpening, withdrawal_key};
 use glass_core::hash::Digest;
@@ -133,7 +134,7 @@ use glass_core::ledger::mmr::MmrInclusionProof;
 use glass_core::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
 use glass_core::parameters::{NetworkId, UNIQUENESS_WINDOW};
 use glass_core::relations::RelationError;
-use glass_core::relations::coin::{CoinHandoff, CoinWitness, PendingCoin};
+use glass_core::relations::coin::CoinWitness;
 use glass_core::relations::prepare_sigil::{PreparedSigil, prepare_sigil};
 use glass_core::relations::state_transition::{
     Account, AccountValidityProof, genesis::genesis,
@@ -817,8 +818,9 @@ impl Wallet {
     /// `(seed, id_accumulator, index)`, where the spec draws a fresh key per
     /// finalisation.
     ///
-    /// Called from exactly two places: [`Self::build`], which re-derives what
-    /// the index already implies, and [`Self::ratchet`], which bumps it first.
+    /// Called from [`Self::build`], which re-derives what the index already
+    /// implies; [`Self::ratchet`] reaches the same keys through
+    /// [`AccountState::ratchet`] before it bumps the index.
     fn rotate_keys(&mut self) {
         let seed = IDSeed(self.seed);
         self.state.pubkey = self.ephemeral_privkey().derive_pubkey();
@@ -1065,7 +1067,7 @@ impl Wallet {
             return Err(WalletError::UnchainableRoot);
         }
         let mut advanced = self.state.clone();
-        advanced.ledger_state = new_root;
+        advanced.update_ledger_state(new_root);
         let uniqueness_window = self.uniqueness_window();
         self.advance(advanced, |account, claimed| {
             update_ledger_state::update_ledger_state(
@@ -1426,7 +1428,7 @@ impl Wallet {
         );
         self.receive(&coin)?;
         let mut credited = std::mem::replace(&mut self.state, before.0.clone());
-        credited.ledger_state = placed;
+        credited.update_ledger_state(placed);
         let checked = self.advance(credited, |account, claimed| {
             update_incoming_coin_accumulator(
                 account,
@@ -1851,7 +1853,8 @@ impl Wallet {
             &self.account(),
             self.state_blind,
             sigil,
-            &exclusion,
+            exclusion.root,
+            &exclusion.range,
             // finalise requires the exclusion endpoint to equal ledgerState.
             &MmrConsistencyProof::identity(),
             uniqueness_window,
@@ -1897,17 +1900,20 @@ impl Wallet {
         // A sigil ratchets the account exactly once. Ratcheting again on the
         // same publication would rotate the keys a second time and re-time
         // nothing, so it is refused outright.
-        if self.ratcheted.contains(&publication.nullifier) {
+        if self
+            .ratcheted
+            .contains(&publication.inclusion.record.nullifier)
+        {
             return Err(WalletError::AlreadyRatcheted);
         }
         let Some(pending) = self.pending.as_ref() else {
             return Err(WalletError::NothingToRatchet);
         };
         // The publication must be of the pending sigil itself — its key,
-        // its commitment and its signature, as the relations'
-        // `check_publication` matches them — not merely a transition under
-        // the same key, which a node could serve once the nullifier has aged
-        // out of the window.
+        // commitment, anchor, nonce and signature; the ratchet relation
+        // matches all but the signature — not merely a transition under the
+        // same key, which a node could serve once the nullifier has aged out
+        // of the window.
         let nullifier = self.next_nullifier();
         if publication.root != attested.root() || !publication.verify(&nullifier) {
             return Err(WalletError::PublicationRejected);
@@ -1930,37 +1936,33 @@ impl Wallet {
         // The account anchors at the root right after the sigil's block — the
         // publication proof verifies the block as that root's newest leaf
         // (`InclusionResponse::verify`) — which is where the key rotated in
-        // became spendable.
-        let finalised_state = self.state.clone();
-        let index = self.index;
-        self.index += 1;
-        self.rotate_keys();
-        self.state.anchor = published_at;
-        self.state.ledger_state = published_at;
-        // Every coin sent so far is finalised by this publication: `send` is
-        // refused while a ratchet is pending, so the list is exactly what
-        // the sigil committed to, and the watermark moves to its end.
+        // became spendable. The key schedule shifts down one slot, to the
+        // keys at the next rotation index ([`Self::rotate_keys`]), and every
+        // coin sent so far is finalised: `send` is refused while a ratchet
+        // is pending, so the sent coins are exactly what the sigil committed
+        // to.
         let first = self.state.finalised_index as usize;
-        self.state.finalised_index = self.sent_coins.len() as u64;
-        let ratcheted = std::mem::replace(&mut self.state, finalised_state);
+        let mut ratcheted = self.state.clone();
+        ratcheted.ratchet(
+            IDSeed(self.seed)
+                .ephemeral_privkey(&self.id_accumulator, self.index + 2)
+                .derive_pubkey(),
+            published_at,
+        );
         let blind = self.state_blind;
-        let checked = self.advance(ratcheted, |account, claimed| {
+        self.advance(ratcheted, |account, claimed| {
             ratchet::ratchet(
                 account,
                 claimed,
                 blind,
                 &prepared,
-                publication.clone(),
+                &publication.inclusion,
                 consistency.clone(),
                 consistency.clone(),
                 uniqueness_window,
             )
-        });
-        if let Err(e) = checked {
-            self.index = index;
-            self.rotate_keys();
-            return Err(e);
-        }
+        })?;
+        self.index += 1;
         self.pending = None;
         self.finalisation = Some(Finalisation {
             prepared,
@@ -2060,11 +2062,21 @@ impl Wallet {
             .finalisation
             .as_ref()
             .ok_or(WalletError::NotFinalised)?;
+        // The relation matches the sigil's published fields only; its
+        // signature is matched here, as the ratchet matched it.
+        if !finalisation
+            .publication
+            .matches_sigil(&finalisation.prepared.sigil)
+        {
+            return Err(WalletError::Relation(RelationError::Violated(
+                "publication proof does not match the signed sigil",
+            )));
+        }
         let (coin, opening) = self.sent_coin_under(&finalisation.prepared, index);
         CoinProof::prove(
             CoinWitness {
                 prepared: finalisation.prepared.clone(),
-                publication: finalisation.publication.clone(),
+                publication: finalisation.publication.inclusion.clone(),
                 published_at: finalisation.publication.root,
                 chain: finalisation.chain.clone(),
                 coin,
@@ -3568,7 +3580,8 @@ mod tests {
             &account,
             blind,
             first_sigil,
-            &first_exclusion,
+            first_exclusion.root,
+            &first_exclusion.range,
             &MmrConsistencyProof::identity(),
             glass_core::parameters::UNIQUENESS_WINDOW,
         )
@@ -3578,7 +3591,7 @@ mod tests {
             first_ratcheted_state.clone(),
             blind,
             &first_prepared,
-            first_publication,
+            &first_publication.inclusion,
             first_consistency.proof.clone(),
             first_consistency,
             glass_core::parameters::UNIQUENESS_WINDOW,
@@ -3640,7 +3653,8 @@ mod tests {
             &account,
             blind,
             second_sigil,
-            &second_exclusion,
+            second_exclusion.root,
+            &second_exclusion.range,
             &MmrConsistencyProof::identity(),
             glass_core::parameters::UNIQUENESS_WINDOW,
         )
@@ -3650,7 +3664,7 @@ mod tests {
             w.state.clone(),
             blind,
             &second_prepared,
-            second_publication,
+            &second_publication.inclusion,
             second_consistency.proof.clone(),
             second_consistency,
             glass_core::parameters::UNIQUENESS_WINDOW,
@@ -3751,7 +3765,8 @@ mod tests {
             &prior,
             w.state_blind,
             sigil,
-            &exclusion,
+            exclusion.root,
+            &exclusion.range,
             &MmrConsistencyProof::identity(),
             glass_core::parameters::UNIQUENESS_WINDOW,
         )
@@ -3761,7 +3776,7 @@ mod tests {
             w.state.clone(),
             w.state_blind,
             &prepared,
-            publication,
+            &publication.inclusion,
             advance.proof.clone(),
             advance,
             glass_core::parameters::UNIQUENESS_WINDOW,
@@ -4251,6 +4266,79 @@ mod tests {
         );
     }
 
+    /// The relations read no signature: the wallet matches the signed sigil
+    /// to the publication itself, at the ratchet and at every coin proof, so
+    /// a sigil whose response scalar alone was altered is refused by both.
+    #[test]
+    fn a_sigil_with_a_bad_signature_is_refused_by_the_wallet() {
+        use glass_core::testing::with_bad_response;
+
+        let mut archive = test_archive();
+        let (mut alice, bob) = (wallet(1), wallet(2));
+        alice.mint(Value(10)).unwrap();
+        let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
+        archive.ingest_block(1, [glass_core::testing::bundle(&[tx.sigil])]);
+        let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
+        let chain = chain(&archive, &alice, &publication);
+
+        let mut forged = alice.clone();
+        let pending = forged.pending.as_mut().unwrap();
+        pending.prepared.sigil = with_bad_response(pending.prepared.sigil);
+        assert_eq!(
+            forged.ratchet(
+                &publication,
+                &attest(publication.root),
+                &chain,
+                archive.window()
+            ),
+            Err(WalletError::NotOurPublication)
+        );
+
+        alice
+            .ratchet(
+                &publication,
+                &attest(publication.root),
+                &chain,
+                archive.window(),
+            )
+            .unwrap();
+        let code = CoinCode::new(&coin);
+        assert!(alice.coin_proof(&code, archive.window()).is_ok());
+        let finalisation = alice.finalisation.as_mut().unwrap();
+        finalisation.prepared.sigil = with_bad_response(finalisation.prepared.sigil);
+        assert_eq!(
+            alice.coin_proof(&code, archive.window()),
+            Err(WalletError::Relation(RelationError::Violated(
+                "publication proof does not match the signed sigil"
+            )))
+        );
+    }
+
+    /// The keyfile of a wallet holding both a finalisation and a pending
+    /// sigil, pinned by length and digest: it persists a prepared sigil, a
+    /// publication, a consistency proof and an account proof.
+    #[test]
+    fn a_keyfile_with_a_pending_and_a_finalisation_is_pinned() {
+        let mut archive = test_archive();
+        let mut w = wallet(1);
+        w.mint(Value(10)).unwrap();
+        let (_, tx) = pay(&mut w, wallet(2).address(), Value(3));
+        land(&mut w, &mut archive, 1, &tx);
+        pay_on(&mut w, &archive, wallet(2).address(), Value(2));
+        assert!(w.pending.is_some() && w.finalisation.is_some());
+        let keyfile = w.to_keyfile();
+        assert_eq!(
+            (
+                keyfile.len(),
+                hex::encode(glass_core::hash::hash_bytes(&keyfile))
+            ),
+            (
+                1785,
+                "5912cff170fbbc005838e8f16c0e419e6213c09391c41dcc14ebcbc67686a1c8".to_string()
+            )
+        );
+    }
+
     /// The range catches exactly what the window `B` cannot: a spend of this
     /// key that happened longer than `B` blocks ago.
     #[test]
@@ -4464,7 +4552,7 @@ mod tests {
         // Garbage does not parse.
         assert_eq!(
             "not hex".parse::<CoinProof>().err(),
-            Some(glass_core::relations::coin::ParseCoinProofError)
+            Some(glass_core::claim::coin::ParseCoinProofError)
         );
     }
 
@@ -4490,7 +4578,7 @@ mod tests {
         archive.ingest_block(3, [bundle(&[sigil(3)])]);
 
         let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
-        assert_eq!(publication.block.ordinal, 1);
+        assert_eq!(publication.inclusion.block.ordinal, 1);
         alice
             .ratchet(
                 &publication,

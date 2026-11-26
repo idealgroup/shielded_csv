@@ -3,7 +3,9 @@
 //! returning the first violated constraint as a [`RelationError`].
 //!
 //! The recursive `*Proof::verify` step is the one stub; every other check
-//! here — signatures, Merkle and MMR openings, hash derivations — is real.
+//! here — Merkle and MMR openings, hash derivations — is real. No relation
+//! verifies a signature, reads a receipt or attestation, or takes a vRPC
+//! response: those checks are its callers' (`docs/relations.md`).
 
 pub mod coin;
 

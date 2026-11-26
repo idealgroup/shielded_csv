@@ -3,14 +3,32 @@
 //! A coin has a unique `identifier` (derived from the sending account state),
 //! a `recipient` [`Address`], and an `amount`. The account-side balance
 //! mechanics live on [`AccountState`](crate::account::AccountState).
+//!
+//! The handoffs a sender gives a payee — a [`CoinProof`], or a
+//! [`PendingCoin`] the payee completes into one once the sigil lands — and
+//! their tagged hex encoding ([`CoinHandoff`]) are here too: transport, not
+//! part of any relation.
+
+use serde::{Deserialize, Serialize};
 
 use crate::{
+    claim::sigil::{Nullifier, Signature},
     hash::{Digest, hash_bytes},
-    ledger::StateRoot,
+    ledger::{
+        StateRoot,
+        mmr::{MmrAccumulator, MmrConsistencyProof, MmrInclusionProof},
+    },
+    relations::{
+        RelationError,
+        coin::{CoinProof, CoinWitness},
+        prepare_sigil::PreparedSigil,
+    },
     resource::{
         id::{Address, tag},
         value::Value,
     },
+    validator::AttestedRoot,
+    vrpc::InclusionResponse,
 };
 
 /// A coin's unique identifier (a 32-byte digest).
@@ -155,5 +173,372 @@ impl Coin {
     /// as (`check_advance` in `crate::relations::state_transition`).
     pub fn anchored(&self, anchor: StateRoot) -> Coin {
         Coin { anchor, ..*self }
+    }
+}
+
+impl CoinProof {
+    /// Whether the coin's `anchor` is a root the ledger's validator stands
+    /// behind: `consistency` must prove the attested `tip` an append-only
+    /// extension of it — the identity proof when the two are the same root.
+    ///
+    /// This is a receiver's own check, made outside the relations: it rests
+    /// on a validator's attestation, which none of them do. The relations tie
+    /// the anchor to the receiving account's own ledger state instead
+    /// ([`crate::relations::state_transition::incoming_coin`]).
+    pub fn anchor_is_attested(
+        &self,
+        tip: &AttestedRoot,
+        consistency: &MmrConsistencyProof,
+    ) -> bool {
+        MmrAccumulator::verify_consistency(&tip.root().digest(), &self.anchor.digest(), consistency)
+    }
+}
+
+/// What a sender hands a payee before its sigil lands: everything but the
+/// publication proof, which the payee fetches once the sigil is published
+/// and completes the coin proof with ([`Self::complete`]). The sender can
+/// go offline as soon as it is delivered.
+///
+/// The receipt is the admitting party's signature over the sigil
+/// ([`crate::claim::sigil::verify_receipt`]), its promise that the sigil
+/// will land: with it the payee holds the same preconfirmation the sender
+/// does. It settles which sigil will land under the key, since the admitting
+/// party admits one sigil per nullifier, but it is a promise, not evidence:
+/// nothing is credited until the publication proof completes the coin proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingCoin {
+    pub prepared: PreparedSigil,
+    /// The coin, untimed, at `index` in the sent coins `prepared` exposes.
+    pub coin: Coin,
+    pub index: u64,
+    pub opening: MmrInclusionProof,
+    pub receipt: Signature,
+}
+
+impl PendingCoin {
+    /// What a payee checks on delivery: the prepared sigil verifies and the
+    /// coin opens under the sent coins it exposes, below their count. The
+    /// receipt is checked by the payee against the key its network pins,
+    /// which no relation holds.
+    pub fn verify(&self, uniqueness_window: u32) -> bool {
+        self.prepared.verify(uniqueness_window)
+            && self.opens_under(&self.prepared.sent_root, self.prepared.sent_count)
+    }
+
+    /// Whether the coin opens under the sent-coin root `root` of length
+    /// `count`, at an index below it: the part of [`Self::verify`] that needs
+    /// no proof, so a payee holding the `R` and `N` of a prepared sigil it
+    /// verified can check another handoff on that sigil against them.
+    pub fn opens_under(&self, root: &CoinAccumulatorRoot, count: u64) -> bool {
+        !self.coin.is_finalised()
+            && self.index < count
+            && MmrAccumulator::verify_inclusion_at(
+                &root.digest(),
+                &self.coin.outgoing_leaf(),
+                self.index,
+                &self.opening,
+            )
+    }
+
+    /// The key the sigil exposes: what the payee looks up on the ledger.
+    pub fn nullifier(&self) -> Nullifier {
+        self.prepared.sigil.nullifier()
+    }
+
+    /// The coin proof, once the sigil landed: `publication` proves it under
+    /// `published_at`, which `chain` proves an extension of the exclusion
+    /// evidence's root ([`CoinProof::prove`]). The publication must match
+    /// the signed sigil, signature included
+    /// ([`InclusionResponse::matches_sigil`]): the relation reads only the
+    /// published fields, so this public helper makes the match itself.
+    pub fn complete(
+        self,
+        publication: InclusionResponse,
+        published_at: StateRoot,
+        chain: MmrConsistencyProof,
+        uniqueness_window: u32,
+    ) -> Result<CoinProof, RelationError> {
+        if !publication.matches_sigil(&self.prepared.sigil) {
+            return Err(RelationError::Violated(
+                "publication proof does not match the signed sigil",
+            ));
+        }
+        CoinProof::prove(
+            CoinWitness {
+                prepared: self.prepared,
+                publication: publication.inclusion,
+                published_at,
+                chain,
+                coin: self.coin,
+                index: self.index,
+                opening: self.opening,
+            },
+            uniqueness_window,
+        )
+    }
+}
+
+/// What a sender hands over for one coin: the proof, or the pending coin
+/// the payee completes. One wire encoding covers both, tagged, so neither
+/// can be read as the other. Boxed: either carries whole Merkle paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CoinHandoff {
+    Proof(Box<CoinProof>),
+    Pending(Box<PendingCoin>),
+}
+
+/// [`CoinHandoff`] by reference, encoding identically, so a proof or pending
+/// coin can be written without cloning it.
+#[derive(Serialize)]
+enum CoinHandoffRef<'a> {
+    Proof(&'a CoinProof),
+    Pending(&'a PendingCoin),
+}
+
+impl CoinHandoff {
+    /// The coin handed over.
+    pub fn coin(&self) -> &Coin {
+        match self {
+            Self::Proof(proof) => &proof.coin,
+            Self::Pending(pending) => &pending.coin,
+        }
+    }
+}
+
+/// The handoff was not a hex-encoded coin proof or pending coin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseCoinProofError;
+impl std::fmt::Display for ParseCoinProofError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("not a valid coin proof")
+    }
+}
+impl std::error::Error for ParseCoinProofError {}
+
+fn write_hex<T: Serialize>(value: &T, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(&hex::encode(crate::wire::encode(value)))
+}
+
+impl std::fmt::Display for CoinHandoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write_hex(self, f)
+    }
+}
+
+impl std::str::FromStr for CoinHandoff {
+    type Err = ParseCoinProofError;
+
+    fn from_str(s: &str) -> Result<Self, ParseCoinProofError> {
+        let bytes = hex::decode(s.trim()).map_err(|_| ParseCoinProofError)?;
+        crate::wire::decode_exact(&bytes).ok_or(ParseCoinProofError)
+    }
+}
+
+impl std::fmt::Display for CoinProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write_hex(&CoinHandoffRef::Proof(self), f)
+    }
+}
+
+impl std::str::FromStr for CoinProof {
+    type Err = ParseCoinProofError;
+
+    fn from_str(s: &str) -> Result<Self, ParseCoinProofError> {
+        match s.parse()? {
+            CoinHandoff::Proof(proof) => Ok(*proof),
+            CoinHandoff::Pending(_) => Err(ParseCoinProofError),
+        }
+    }
+}
+
+impl std::fmt::Display for PendingCoin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write_hex(&CoinHandoffRef::Pending(self), f)
+    }
+}
+
+impl std::str::FromStr for PendingCoin {
+    type Err = ParseCoinProofError;
+
+    fn from_str(s: &str) -> Result<Self, ParseCoinProofError> {
+        match s.parse()? {
+            CoinHandoff::Pending(pending) => Ok(*pending),
+            CoinHandoff::Proof(_) => Err(ParseCoinProofError),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::relations::coin::tests::{B, coin, landed};
+    use crate::testing::{attested, bundle, sigil, validator_key, with_bad_response};
+
+    /// A pending coin is checked on delivery the way its proof will be, and
+    /// completes into exactly the proof the sender would have made.
+    #[test]
+    fn a_pending_coin_completes_into_the_coin_proof() {
+        let landed = landed(&[coin(5), coin(4)]);
+        let pending = landed.pending(1);
+        assert!(pending.verify(B));
+        assert_eq!(pending.nullifier(), landed.prepared.sigil.nullifier());
+        let mut beyond = pending.clone();
+        beyond.index = 5;
+        assert!(!beyond.verify(B));
+        let mut swapped = pending.clone();
+        swapped.coin = coin(5);
+        assert!(!swapped.verify(B));
+
+        let completed = pending
+            .complete(
+                landed.publication.clone(),
+                landed.publication.root,
+                landed.chain.clone(),
+                B,
+            )
+            .unwrap();
+        assert_eq!(completed, CoinProof::prove(landed.witness(1), B).unwrap());
+    }
+
+    /// Completion matches the signed sigil, not only its published fields: a
+    /// handoff whose sigil carries an invalid signature does not complete,
+    /// even though the publication proves the same published fields
+    /// (the public nonce included).
+    #[test]
+    fn a_pending_coin_with_an_invalid_signature_does_not_complete() {
+        let landed = landed(&[coin(4)]);
+        let mut forged = landed.pending(0);
+        forged.prepared.sigil = with_bad_response(forged.prepared.sigil);
+        assert!(forged.prepared.verify(B));
+        assert!(
+            landed
+                .publication
+                .inclusion
+                .matches_published(&forged.prepared.sigil.published())
+        );
+
+        assert!(
+            forged
+                .complete(
+                    landed.publication.clone(),
+                    landed.publication.root,
+                    landed.chain.clone(),
+                    B,
+                )
+                .is_err()
+        );
+    }
+
+    /// The two handoffs share one tagged encoding: each round-trips, and
+    /// neither reads as the other.
+    #[test]
+    fn handoffs_round_trip_and_are_told_apart() {
+        let landed = landed(&[coin(4)]);
+        let proof = CoinProof::prove(landed.witness(0), B).unwrap();
+        let pending = landed.pending(0);
+
+        assert_eq!(proof.to_string().parse::<CoinProof>().unwrap(), proof);
+        assert_eq!(pending.to_string().parse::<PendingCoin>().unwrap(), pending);
+        assert_eq!(
+            proof.to_string().parse::<CoinHandoff>().unwrap(),
+            CoinHandoff::Proof(Box::new(proof.clone()))
+        );
+        assert_eq!(
+            pending.to_string().parse::<CoinHandoff>().unwrap(),
+            CoinHandoff::Pending(Box::new(pending.clone()))
+        );
+        assert_eq!(
+            proof.to_string(),
+            CoinHandoff::Proof(Box::new(proof.clone())).to_string()
+        );
+        assert!(proof.to_string().parse::<PendingCoin>().is_err());
+        assert!(pending.to_string().parse::<CoinProof>().is_err());
+        assert!("zz".parse::<CoinHandoff>().is_err());
+        assert!(
+            hex::encode(crate::wire::encode(&proof))
+                .parse::<CoinHandoff>()
+                .is_err()
+        );
+    }
+
+    /// A receiver holds roots, not their points, and asks the ledger for a
+    /// consistency proof by root: a root the ledger has had is answered with
+    /// the proof that attests it, and one it never had is not.
+    #[test]
+    fn a_consistency_proof_is_served_by_root() {
+        let key = validator_key(5);
+        let mut landed = landed(&[coin(4)]);
+        let proof = CoinProof::prove(landed.witness(0), B).unwrap();
+        landed.vrpc.ingest_block(3, [bundle(&[sigil(3)])]);
+        let tip = landed.vrpc.non_inclusion(Nullifier::RESERVED);
+
+        let served = landed
+            .vrpc
+            .root_consistency_between(&proof.anchor, &tip.root)
+            .expect("the anchor is in this ledger's history");
+        assert!(proof.anchor_is_attested(&attested(&key, tip.root), &served.proof));
+
+        // The same root twice is the identity.
+        let same = landed
+            .vrpc
+            .root_consistency_between(&tip.root, &tip.root)
+            .expect("a root chains to itself");
+        assert_eq!(same.proof, MmrConsistencyProof::identity());
+
+        // A root the ledger never had cannot be chained, and the order is
+        // fixed.
+        assert!(
+            landed
+                .vrpc
+                .root_consistency_between(&StateRoot([0xab; 32]), &tip.root)
+                .is_none()
+        );
+        assert!(
+            landed
+                .vrpc
+                .root_consistency_between(&tip.root, &proof.anchor)
+                .is_none()
+        );
+    }
+
+    /// The anchor is attested once a root the pinned validator signed either
+    /// is that anchor or provably extends it; a forged anchor, a stranger's
+    /// signature, or a missing consistency proof all fail.
+    #[test]
+    fn the_anchor_is_attested_by_a_signed_root_that_contains_it() {
+        let key = validator_key(5);
+        let mut landed = landed(&[coin(4)]);
+        let proof = CoinProof::prove(landed.witness(0), B).unwrap();
+        let at_anchor = proof.anchor;
+
+        // The anchor is the signed root itself; a stranger's signature
+        // attests nothing.
+        assert!(
+            proof.anchor_is_attested(&attested(&key, at_anchor), &MmrConsistencyProof::identity())
+        );
+        assert!(
+            key.sign(&crate::parameters::NetworkId::unbound(), at_anchor)
+                .attested(
+                    &validator_key(6).public(),
+                    &crate::parameters::NetworkId::unbound()
+                )
+                .is_none()
+        );
+
+        // The ledger moves on: the tip is signed, and extends the anchor.
+        landed.vrpc.ingest_block(3, [bundle(&[sigil(3)])]);
+        let tip = attested(&key, landed.vrpc.non_inclusion(Nullifier::RESERVED).root);
+        let consistency = landed
+            .vrpc
+            .root_consistency_between(&at_anchor, &tip.root())
+            .expect("a real gap");
+        let identity = MmrConsistencyProof::identity();
+        assert!(proof.anchor_is_attested(&tip, &consistency.proof));
+        assert!(!proof.anchor_is_attested(&tip, &identity));
+
+        // An anchor the ledger never had is not extended by any real proof.
+        let mut forged = proof.clone();
+        forged.anchor = StateRoot([0xab; 32]);
+        assert!(!forged.anchor_is_attested(&tip, &consistency.proof));
     }
 }
