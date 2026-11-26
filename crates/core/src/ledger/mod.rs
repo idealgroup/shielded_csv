@@ -65,14 +65,13 @@ use crate::claim::sigil::{
 };
 use crate::hash::Digest;
 use crate::ledger::accumulator::{
-    Accumulator, AppendOnlyAccumulator, BlockSigils, History, HistoryOpening, InclusionAccumulator,
-    NonInclusionAccumulator, SigilOpening, Window, WindowAbsence,
+    Accumulator, AppendOnlyAccumulator, BlockSigils, History, HistoryExtension, HistoryOpening,
+    InclusionAccumulator, NonInclusionAccumulator, RemovableAccumulator, SigilOpening, Window,
+    WindowAbsence,
 };
 use crate::ledger::batch::{Batch, CarriedBlock, L2Block};
 use crate::ledger::block_log::{BlockLog, BlockLogCheckpoint};
-use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
 use crate::ledger::sigil_log::SigilRecord;
-use crate::ledger::smt::{SmtAccumulator, key_of};
 use crate::ledger::snapshots::{ProofContext, SnapshotCache, SnapshotStore};
 use crate::parameters::{Consensus, InvalidWindowBounds, MAX_ANCHOR_AGE, NetworkId, Sequencing};
 use crate::resource::id::PublicKey;
@@ -285,7 +284,7 @@ impl StateRoot {
     /// that network's history from birth: every later root proves itself an
     /// append-only extension of this one, and no other network has it.
     pub fn genesis_of(network: &NetworkId) -> Self {
-        let mut history = MmrAccumulator::new();
+        let mut history = History::default();
         history.append(genesis_leaf(network));
         Self(history.get_root())
     }
@@ -364,7 +363,7 @@ pub fn history_leaf(height: u32, smt_root: &Digest, sigil_root: &Digest) -> Dige
 /// can equal the identity, the two being hashes under different tags.
 /// **Consensus format.**
 pub fn genesis_leaf(network: &NetworkId) -> Digest {
-    history_leaf(0, &SmtAccumulator::new().get_root(), &network.0)
+    history_leaf(0, &Window::default().get_root(), &network.0)
 }
 
 /// One nullifier-bearing block's history leaf, opened for a verifier: the
@@ -489,7 +488,7 @@ pub const SCAN_TRAIL_LEN: usize = 25;
 
 /// Basename of the bincode sidecar holding a node's cursor and checkpoints.
 /// The MMR, the sigil log, and the retained blocks live in their own files
-/// (see [`MmrAccumulator::open`] and `BlockLog`).
+/// (see [`History`] and `BlockLog`).
 const SIDECAR_FILE: &str = "state.bin";
 
 /// The sidecar's on-disk format version. [`Sidecar::load`] refuses any other
@@ -1490,7 +1489,7 @@ impl<I: SigilStore> Ledger<I> {
         (earliest_fresh_leaves..=tip_leaves)
             .map(|leaves| {
                 history
-                    .root_at_leaf_count(leaves)
+                    .get_root_as_of(leaves)
                     .expect("within recorded history")
             })
             .collect()
@@ -1534,7 +1533,7 @@ impl<I: SigilStore> Ledger<I> {
     pub fn root_after(&self, ordinal: u64) -> Option<StateRoot> {
         self.window
             .history()
-            .root_at_leaf_count(ordinal + 1)
+            .get_root_as_of(ordinal + 1)
             .map(StateRoot)
     }
 
@@ -1637,8 +1636,9 @@ impl<I: SigilStore> Ledger<I> {
         {
             return false;
         }
-        let leaves: Vec<_> = records.iter().map(SigilRecord::inclusion_leaf).collect();
-        block_tree::root(&leaves) == sigil_root
+        let mut sigils = BlockSigils::default();
+        sigils.batch_append(records.iter().map(SigilRecord::inclusion_leaf));
+        sigils.get_root() == sigil_root
     }
 
     pub fn last_height(&self) -> Option<u32> {
@@ -1757,8 +1757,9 @@ impl<I: SigilStore> Ledger<I> {
         debug_assert!(!records.is_empty(), "only nullifier-bearing blocks append");
         let nullifiers: Vec<Nullifier> = records.iter().map(|record| record.nullifier).collect();
         // The block's sigil tree: one leaf per accepted sigil, in order.
-        let leaves: Vec<Digest> = records.iter().map(SigilRecord::inclusion_leaf).collect();
-        let sigil_root = block_tree::root(&leaves);
+        let mut sigils = BlockSigils::default();
+        sigils.batch_append(records.iter().map(SigilRecord::inclusion_leaf));
+        let sigil_root = sigils.get_root();
         let ordinal = self.history_leaf_count();
         if let Some(retained) = &mut self.retained {
             retained.retain(ordinal, &records);
@@ -1811,16 +1812,12 @@ impl<I: SigilStore> Ledger<I> {
         let removals = self
             .leaving_window()
             .into_iter()
-            .map(|nullifier| (key_of(&nullifier.0), crate::hash::ZERO_DIGEST));
-        let additions = records
-            .iter()
-            .map(|record| (key_of(&record.nullifier.0), record.nullifier.0));
-        let smt_root = self
-            .window
-            .smt()
-            .root_after_updates(removals.chain(additions));
-        let leaves: Vec<Digest> = records.iter().map(SigilRecord::inclusion_leaf).collect();
-        let leaf = history_leaf(height, &smt_root, &block_tree::root(&leaves));
+            .map(|nullifier| Window::key_of(&nullifier.0));
+        let additions = records.iter().map(|record| record.nullifier.0);
+        let smt_root = self.window.smt().get_root_after(removals, additions);
+        let mut sigils = BlockSigils::default();
+        sigils.batch_append(records.iter().map(SigilRecord::inclusion_leaf));
+        let leaf = history_leaf(height, &smt_root, &sigils.get_root());
         let history = self.window.history();
         let (root, _) = History::root_after_append(&history.get_root(), &leaf, &history.frontier())
             .expect("a tree's frontier is its root's");
@@ -2325,18 +2322,22 @@ impl<I: SigilStore> Ledger<I> {
         let log = self.sigils.archival_log()?;
         let (ordinal, index, record) = log.find_from(nullifier, start)?;
         let (height, smt_root) = log.block_meta(ordinal)?;
-        let leaves: Vec<Digest> = log
-            .block_records(ordinal)?
-            .iter()
-            .map(SigilRecord::inclusion_leaf)
-            .collect();
-        let block_proof = block_tree::prove(&leaves, index as usize)?;
+        let mut sigils = BlockSigils::default();
+        sigils.batch_append(
+            log.block_records(ordinal)?
+                .iter()
+                .map(SigilRecord::inclusion_leaf),
+        );
+        let block_proof = sigils.get_inclusion_proof(&u64::from(index))?;
         let block = BlockCommitment {
             height,
             ordinal,
             smt_root,
-            sigil_root: block_tree::root(&leaves),
-            history_proof: self.window.history().tip_inclusion_proof(ordinal)?,
+            sigil_root: sigils.get_root(),
+            history_proof: self
+                .window
+                .history()
+                .get_inclusion_proof_as_of(ordinal, ordinal + 1)?,
         };
         if self.window.history().retrieve(&ordinal) != Some(block.leaf()) {
             return None;
@@ -2372,7 +2373,7 @@ impl<I: SigilStore> Ledger<I> {
     /// [`HistoricalNonInclusion::verify_tip`]). There is always a tip leaf,
     /// the genesis leaf at the least.
     pub fn tip_non_inclusion(&self, nullifier: &Nullifier) -> HistoricalNonInclusion {
-        let key = key_of(&nullifier.0);
+        let key = Window::key_of(&nullifier.0);
         HistoricalNonInclusion {
             block: self
                 .tip_block_commitment()
@@ -2414,12 +2415,9 @@ impl<I: SigilStore> Ledger<I> {
             if entry.records.iter().any(|r| &r.nullifier == nullifier) {
                 return false;
             }
-            let leaves: Vec<_> = entry
-                .records
-                .iter()
-                .map(SigilRecord::inclusion_leaf)
-                .collect();
-            let sigil_root = block_tree::root(&leaves);
+            let mut sigils = BlockSigils::default();
+            sigils.batch_append(entry.records.iter().map(SigilRecord::inclusion_leaf));
+            let sigil_root = sigils.get_root();
             sigil_root == entry.sigil_root
                 && self.window.history().retrieve(&ordinal)
                     == Some(history_leaf(entry.height, &entry.smt_root, &sigil_root))
@@ -2445,14 +2443,11 @@ impl<I: SigilStore> Ledger<I> {
             .records
             .iter()
             .position(|record| &record.nullifier == nullifier)?;
-        let leaves: Vec<Digest> = entry
-            .records
-            .iter()
-            .map(SigilRecord::inclusion_leaf)
-            .collect();
+        let mut sigils = BlockSigils::default();
+        sigils.batch_append(entry.records.iter().map(SigilRecord::inclusion_leaf));
         Some(SigilInclusion {
             record: entry.records[position],
-            block_proof: block_tree::prove(&leaves, position)?,
+            block_proof: sigils.get_inclusion_proof(&(position as u64))?,
             block: self.retained_block_commitment(ordinal)?,
         })
     }
@@ -2498,7 +2493,10 @@ impl<I: SigilStore> Ledger<I> {
             ordinal,
             smt_root,
             sigil_root,
-            history_proof: self.window.history().tip_inclusion_proof(ordinal)?,
+            history_proof: self
+                .window
+                .history()
+                .get_inclusion_proof_as_of(ordinal, ordinal + 1)?,
         })
     }
 
@@ -2531,15 +2529,15 @@ impl<I: SigilStore> Ledger<I> {
     /// genuine extension of the client's anchored root at `from_leaves`. Lets
     /// a light client verify a new root is a real successor of one it already
     /// trusts, rather than a stale or forged root (see
-    /// [`MmrAccumulator::verify_consistency`]).
+    /// [`AppendOnlyAccumulator::verify_consistency`]).
     pub fn history_consistency_proof(
         &self,
         from_leaves: u64,
         to_leaves: u64,
-    ) -> Option<MmrConsistencyProof> {
+    ) -> Option<HistoryExtension> {
         self.window
             .history()
-            .consistency_proof_between(from_leaves, to_leaves)
+            .get_extension_proof(from_leaves, to_leaves)
     }
 
     /// The leaf count at which the history MMR had `root` — the point a
@@ -2557,11 +2555,11 @@ impl<I: SigilStore> Ledger<I> {
         &self,
         from: &Digest,
         to: &Digest,
-    ) -> Option<MmrConsistencyProof> {
+    ) -> Option<HistoryExtension> {
         let from_leaves = self.history_leaf_count_of(from)?;
         let to_leaves = self.history_leaf_count_of(to)?;
         if from_leaves == to_leaves {
-            return Some(MmrConsistencyProof::default());
+            return Some(HistoryExtension::default());
         }
         self.history_consistency_proof(from_leaves, to_leaves)
     }
@@ -2582,6 +2580,7 @@ impl<I: SigilStore> Ledger<I> {
 mod tests {
     use super::*;
     use crate::hash::ZERO_DIGEST;
+    use crate::ledger::mmr::MmrAccumulator;
     use crate::ledger::snapshots::SNAPSHOT_CACHE_ENTRIES;
     use crate::testing::{bundle, sigil};
 

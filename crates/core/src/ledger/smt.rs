@@ -25,7 +25,7 @@ use sparse_merkle_tree::{
 
 use super::accumulator::{Accumulator, NonInclusionAccumulator, RemovableAccumulator};
 use super::compact_store::CompactStore;
-use crate::hash::{Digest, KeccakSmtHasher, hash_bytes};
+use crate::hash::{Digest, KeccakSmtHasher, ZERO_DIGEST, hash_bytes};
 use crate::resource::id::tag;
 
 type Smt = SparseMerkleTree<KeccakSmtHasher, H256, CompactStore>;
@@ -308,6 +308,16 @@ impl RemovableAccumulator for SmtAccumulator {
         self.tree
             .update(to_h256(key), H256::zero())
             .expect("in-memory store");
+    }
+
+    fn get_root_after<R, A>(&self, removed: R, added: A) -> Digest
+    where
+        R: IntoIterator<Item = Digest>,
+        A: IntoIterator<Item = Digest>,
+    {
+        let removals = removed.into_iter().map(|key| (key, ZERO_DIGEST));
+        let additions = added.into_iter().map(|item| (key_of(&item), item));
+        self.root_after_updates(removals.chain(additions))
     }
 }
 

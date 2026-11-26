@@ -23,9 +23,9 @@ use std::sync::{Arc, Mutex};
 use super::{BlockCommitment, BlockEntry, HistoricalNonInclusion, history_leaf};
 use crate::claim::sigil::Nullifier;
 use crate::hash::Digest;
-use crate::ledger::accumulator::{Accumulator, NonInclusionAccumulator};
-use crate::ledger::mmr::{MmrAccumulator, MmrInclusionProof};
-use crate::ledger::smt::{SmtAccumulator, key_of};
+use crate::ledger::accumulator::{
+    Accumulator, AppendOnlyAccumulator, History, HistoryOpening, NonInclusionAccumulator, Window,
+};
 
 /// Subdirectory holding persisted grid snapshots.
 pub(super) const SNAPSHOTS_DIR: &str = "snapshots";
@@ -79,7 +79,7 @@ impl SnapshotStore {
         ordinal: u64,
         height: u32,
         sigil_root: &Digest,
-        smt: &SmtAccumulator,
+        smt: &Window,
     ) -> io::Result<()> {
         let path = self.path(ordinal);
         let bytes = crate::wire::encode(&(height, *sigil_root, smt.to_snapshot_bytes()));
@@ -95,15 +95,11 @@ impl SnapshotStore {
     /// Load the snapshot at `ordinal` with its recorded height and sigil root,
     /// or `None` if absent or undecodable. The caller must authenticate the
     /// result against the history MMR — the file is not self-certifying.
-    fn load(&self, ordinal: u64) -> Option<(u32, Digest, SmtAccumulator)> {
+    fn load(&self, ordinal: u64) -> Option<(u32, Digest, Window)> {
         let bytes = std::fs::read(self.path(ordinal)).ok()?;
         let (height, sigil_root, smt_bytes): (u32, Digest, Vec<u8>) =
             crate::wire::decode_exact(&bytes)?;
-        Some((
-            height,
-            sigil_root,
-            SmtAccumulator::from_snapshot_bytes(&smt_bytes)?,
-        ))
+        Some((height, sigil_root, Window::from_snapshot_bytes(&smt_bytes)?))
     }
 }
 
@@ -134,13 +130,13 @@ pub(super) struct SnapshotCache {
     /// `(ordinal, block height, sigil root, snapshot)`, most recently used at
     /// the back. A snapshot is shared with whoever is proving from it, which
     /// they do without the ledger.
-    entries: VecDeque<(u64, u32, Digest, Arc<SmtAccumulator>)>,
+    entries: VecDeque<(u64, u32, Digest, Arc<Window>)>,
 }
 
 impl SnapshotCache {
     /// The cached snapshot at `ordinal` (with the height and sigil root its
     /// history leaf binds), now the most recently used.
-    fn get(&mut self, ordinal: u64) -> Option<(u32, Digest, Arc<SmtAccumulator>)> {
+    fn get(&mut self, ordinal: u64) -> Option<(u32, Digest, Arc<Window>)> {
         let i = self.entries.iter().position(|(o, ..)| *o == ordinal)?;
         let entry = self.entries.remove(i).expect("position is in bounds");
         self.entries.push_back(entry);
@@ -212,8 +208,8 @@ fn window_nullifiers(
 /// tier chain in [`tile_source`] has one signature instead of five.
 pub(super) struct ProofContext<'a> {
     pub(super) blocks: &'a VecDeque<BlockEntry>,
-    pub(super) history: &'a MmrAccumulator,
-    pub(super) live_smt: &'a SmtAccumulator,
+    pub(super) history: &'a History,
+    pub(super) live_smt: &'a Window,
     pub(super) store: Option<&'a SnapshotStore>,
     pub(super) uniqueness_window: u32,
 }
@@ -224,14 +220,14 @@ pub(super) struct Held {
     ordinal: u64,
     height: u32,
     sigil_root: Digest,
-    history_proof: MmrInclusionProof,
-    snapshot: Arc<SmtAccumulator>,
+    history_proof: HistoryOpening,
+    snapshot: Arc<Window>,
 }
 
 impl Held {
     /// The tile: `nullifier` absent from the snapshot's window.
     pub(super) fn tile(self, nullifier: &Nullifier) -> HistoricalNonInclusion {
-        let key = key_of(&nullifier.0);
+        let key = Window::key_of(&nullifier.0);
         HistoricalNonInclusion {
             block: BlockCommitment {
                 height: self.height,
@@ -250,7 +246,7 @@ impl Held {
 pub(super) struct Missing {
     ordinal: u64,
     recorded_leaf: Digest,
-    history_proof: MmrInclusionProof,
+    history_proof: HistoryOpening,
     /// The disk store, if the ledger keeps one: where the snapshot is loaded
     /// from, and where a rebuilt grid snapshot is saved.
     store: Option<SnapshotStore>,
@@ -281,7 +277,7 @@ impl Missing {
         let (height, sigil_root, snapshot) = match self.rebuild {
             // Rebuild tier: replay the window's nullifiers.
             Some((height, sigil_root, nullifiers)) => {
-                let mut snapshot = SmtAccumulator::new();
+                let mut snapshot = Window::default();
                 snapshot.batch_append(nullifiers);
                 // Backfill the store (grid ordinals only), over a file that
                 // failed its check if there was one, so this rebuild never
@@ -364,7 +360,7 @@ pub(super) fn tile_source(
     // directly. This matters: the tip moves every block, so it can never be
     // pre-persisted, and rebuilding it would put an O(B) cost on every range.
     if ordinal == tip_ordinal {
-        let key = key_of(&nullifier.0);
+        let key = Window::key_of(&nullifier.0);
         let entry = ctx.blocks.back()?;
         let smt_root = ctx.live_smt.get_root();
         debug_assert_eq!(
@@ -378,14 +374,18 @@ pub(super) fn tile_source(
                 ordinal,
                 smt_root,
                 sigil_root: entry.sigil_root,
-                history_proof: ctx.history.inclusion_proof_as_of(ordinal, as_of_leaves)?,
+                history_proof: ctx
+                    .history
+                    .get_inclusion_proof_as_of(ordinal, as_of_leaves)?,
             },
             smt_proof: ctx.live_smt.get_non_inclusion_proof(&key),
         }));
     }
 
     let recorded_leaf = ctx.history.retrieve(&ordinal)?;
-    let history_proof = ctx.history.inclusion_proof_as_of(ordinal, as_of_leaves)?;
+    let history_proof = ctx
+        .history
+        .get_inclusion_proof_as_of(ordinal, as_of_leaves)?;
     if let Some((height, sigil_root, snapshot)) = cache.get(ordinal) {
         return Some(TileSource::Snapshot(Held {
             ordinal,
