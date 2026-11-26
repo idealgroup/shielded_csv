@@ -27,6 +27,7 @@ use crate::claim::sigil::{
     verify_aggregate,
 };
 use crate::hash::Digest;
+use crate::ledger::accumulator::AppendOnlyAccumulator;
 use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::{Ledger, SigilStore, StateRoot};
 use crate::parameters::{NetworkId, Sequencing};
@@ -232,7 +233,7 @@ impl<I: SigilStore> Ledger<I> {
         let root = StateRoot(
             self.window
                 .history()
-                .root_at_leaf_count(block.ordinal.checked_add(1)?)?,
+                .get_root_as_of(block.ordinal.checked_add(1)?)?,
         );
         let validator = self.config.validator?;
         if block.root != root

@@ -22,11 +22,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::claim::sigil::Nullifier;
 use crate::hash::Digest;
-use crate::ledger::accumulator::{Accumulator, RemovableAccumulator};
+use crate::ledger::accumulator::{
+    Accumulator, AppendOnlyAccumulator, History, NonInclusionAccumulator, RemovableAccumulator,
+    Window,
+};
 use crate::ledger::history_leaf;
-use crate::ledger::mmr::MmrAccumulator;
 use crate::ledger::sigil_log::{SigilLog, SigilRecord};
-use crate::ledger::smt::{SmtAccumulator, key_of};
 
 /// Subdirectory holding the history MMR's files.
 const HISTORY_DIR: &str = "history";
@@ -35,8 +36,8 @@ const HISTORY_DIR: &str = "history";
 /// history MMR over the per-block leaves. Every node shape maintains both.
 #[derive(Default)]
 pub struct WindowState {
-    smt: SmtAccumulator,
-    history: MmrAccumulator,
+    smt: Window,
+    history: History,
     /// Every root the history MMR has had, by root — what lets a client
     /// address history by root alone. Complete from the moment a ledger is
     /// open: [`Self::truncate_history`], which every open ends its restore
@@ -60,7 +61,7 @@ struct RootIndex {
 
 impl WindowState {
     pub(crate) fn check_history_files(dir: &Path, leaves: u64, nodes: u64) -> io::Result<()> {
-        MmrAccumulator::check_files(&dir.join(HISTORY_DIR), leaves, nodes)
+        History::check_files(&dir.join(HISTORY_DIR), leaves, nodes)
     }
 
     /// Open the disk-backed part (the history MMR). The SMT is bounded by
@@ -68,8 +69,8 @@ impl WindowState {
     /// [`Self::apply`], so it is never persisted.
     pub fn open(dir: &Path) -> io::Result<Self> {
         Ok(Self {
-            smt: SmtAccumulator::new(),
-            history: MmrAccumulator::open(&dir.join(HISTORY_DIR))?,
+            smt: Window::default(),
+            history: History::open(&dir.join(HISTORY_DIR))?,
             roots: std::sync::Mutex::default(),
         })
     }
@@ -83,13 +84,13 @@ impl WindowState {
     /// Drop nullifiers whose block aged out of the consensus window.
     pub fn expire(&mut self, nullifiers: &[Nullifier]) {
         for nullifier in nullifiers {
-            self.smt.remove(&key_of(&nullifier.0));
+            self.smt.remove(&Window::key_of(&nullifier.0));
         }
     }
 
     /// Whether `nullifier` is in the current consensus window.
     pub fn is_spent(&self, nullifier: &Nullifier) -> bool {
-        self.smt.retrieve(&key_of(&nullifier.0)).is_some()
+        self.smt.retrieve(&Window::key_of(&nullifier.0)).is_some()
     }
 
     /// Record the block's history leaf — its height, the post-block SMT root,
@@ -118,7 +119,7 @@ impl WindowState {
         for leaves in roots.indexed + 1..=tip {
             let historical = self
                 .history
-                .root_at_leaf_count(leaves)
+                .get_root_as_of(leaves)
                 .expect("a leaf count within the history");
             roots.by_root.insert(historical, leaves);
         }
@@ -155,12 +156,12 @@ impl WindowState {
 
     /// The live window SMT — the newest snapshot, and what grid-snapshot
     /// persistence reads at commit time.
-    pub fn smt(&self) -> &SmtAccumulator {
+    pub fn smt(&self) -> &Window {
         &self.smt
     }
 
     /// The history MMR — the ledger accumulator the validator signs.
-    pub fn history(&self) -> &MmrAccumulator {
+    pub fn history(&self) -> &History {
         &self.history
     }
 }

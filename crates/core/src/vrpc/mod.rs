@@ -35,8 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::archive::ArchiveApi;
 use crate::claim::sigil::Nullifier;
-use crate::ledger::accumulator::{AppendOnlyAccumulator, History};
-use crate::ledger::mmr::MmrConsistencyProof;
+use crate::ledger::accumulator::{AppendOnlyAccumulator, History, HistoryExtension};
 use crate::ledger::serving::{self, ConsistencyRefusal, WithLedger};
 use crate::ledger::{
     Archival, BlockOutcome, Cursor, HistoricalNonInclusion, Ledger, LedgerConfig, Pruned,
@@ -539,16 +538,16 @@ pub struct TipResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootConsistencyResponse {
     /// The proof that the later root extends the earlier.
-    pub proof: MmrConsistencyProof,
+    pub proof: HistoryExtension,
 }
 
-impl From<RootConsistencyResponse> for MmrConsistencyProof {
+impl From<RootConsistencyResponse> for HistoryExtension {
     fn from(response: RootConsistencyResponse) -> Self {
         response.proof
     }
 }
 
-impl From<&RootConsistencyResponse> for MmrConsistencyProof {
+impl From<&RootConsistencyResponse> for HistoryExtension {
     fn from(response: &RootConsistencyResponse) -> Self {
         response.proof.clone()
     }
@@ -670,7 +669,7 @@ pub struct CandidateExpiryResponse {
     /// none when `root` is the candidate's own root.
     pub tiles: Vec<HistoricalNonInclusion>,
     /// That `root` extends the candidate's root, by the blocks covered.
-    pub consistency: MmrConsistencyProof,
+    pub consistency: HistoryExtension,
     /// The root the proof verifies against: the one after the candidate's
     /// last admissible block, or the tip while that is earlier, or while it
     /// is later and the service can only prove from its tip.

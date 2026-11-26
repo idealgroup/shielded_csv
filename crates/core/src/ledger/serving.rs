@@ -13,7 +13,7 @@
 //! under the next. Truncation happens in [`Ledger::open`] alone, before the
 //! ledger is shared.
 
-use super::mmr::{ConsistencyParts, MmrConsistencyProof};
+use super::accumulator::{AppendOnlyAccumulator, History, HistoryExtension, HistoryExtensionParts};
 use super::snapshots::{Held, TileSource, range_ordinals, tile_source};
 use super::{
     BlockCommitment, HistoricalNonInclusion, Ledger, RangeNonInclusion, SharedLedger, SigilStore,
@@ -82,21 +82,21 @@ impl<I: SigilStore> Ledger<I> {
     /// What a consistency proof between two roots this history has had
     /// takes from the ledger, spanning at most `max_leaves` appended leaves:
     /// two index lookups, one read of the leaves and the paths that place
-    /// them, with no hashing ([`ConsistencyParts::into_proof`] does that).
+    /// them, with no hashing ([`AppendOnlyAccumulator::finish_extension`] does that).
     /// The identity's parts when the roots are the same.
     pub fn history_consistency_parts(
         &self,
         from: &Digest,
         to: &Digest,
         max_leaves: u64,
-    ) -> Result<ConsistencyParts, ConsistencyRefusal> {
+    ) -> Result<HistoryExtensionParts, ConsistencyRefusal> {
         let leaves_at = |root| {
             self.history_leaf_count_of(root)
                 .ok_or(ConsistencyRefusal::NoSuchRoots)
         };
         let (from_leaves, to_leaves) = (leaves_at(from)?, leaves_at(to)?);
         if from_leaves == to_leaves {
-            return Ok(ConsistencyParts::identity());
+            return Ok(HistoryExtensionParts::default());
         }
         let leaves = to_leaves
             .checked_sub(from_leaves)
@@ -109,7 +109,7 @@ impl<I: SigilStore> Ledger<I> {
         }
         self.window
             .history()
-            .consistency_parts(from_leaves, to_leaves)
+            .get_extension_parts(from_leaves, to_leaves)
             .ok_or(ConsistencyRefusal::NoSuchRoots)
     }
 }
@@ -122,10 +122,10 @@ pub fn consistency_between_roots<I: SigilStore>(
     from: &Digest,
     to: &Digest,
     max_leaves: u64,
-) -> Result<MmrConsistencyProof, ConsistencyRefusal> {
+) -> Result<HistoryExtension, ConsistencyRefusal> {
     let parts =
         ledger.with_ledger(|ledger| ledger.history_consistency_parts(from, to, max_leaves))?;
-    Ok(parts.into_proof())
+    Ok(History::finish_extension(parts))
 }
 
 /// A range non-inclusion proof as served: with the root it ends at and
@@ -415,7 +415,7 @@ fn range_tiles<I: SigilStore>(
 mod tests {
     use super::*;
     use crate::ledger::accumulator::AppendOnlyAccumulator;
-    use crate::ledger::mmr::MmrAccumulator;
+    use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
     use crate::ledger::{Archival, LedgerConfig, StateRoot, share};
     use crate::testing::{bundle, sigil};
 

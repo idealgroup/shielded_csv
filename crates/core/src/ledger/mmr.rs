@@ -608,8 +608,10 @@ pub struct MmrConsistencyProof {
 /// ([`Self::into_proof`]). The two are apart so that a node serving the
 /// proof from a ledger other services are using reads under the ledger's
 /// lock and hashes after letting it go: the proof carries one hash per
-/// appended leaf, so the hashing is as long as the history proved.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// appended leaf, so the hashing is as long as the history proved. Its
+/// default is the parts of the proof that a root extends itself
+/// ([`MmrConsistencyProof::default`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConsistencyParts {
     mmr_size: u64,
     items: Vec<Digest>,
@@ -618,16 +620,6 @@ pub struct ConsistencyParts {
 }
 
 impl ConsistencyParts {
-    /// The parts of the proof that a root extends itself
-    /// ([`MmrConsistencyProof::default`]).
-    pub fn identity() -> Self {
-        Self {
-            mmr_size: 0,
-            items: Vec::new(),
-            leaves: Vec::new(),
-        }
-    }
-
     /// The proof: each appended leaf hashed to the node value the MMR
     /// stores for it.
     pub fn into_proof(self) -> MmrConsistencyProof {
@@ -684,6 +676,23 @@ impl MmrAccumulator {
 impl AppendOnlyAccumulator for MmrAccumulator {
     type ExtensionProof = MmrConsistencyProof;
     type Frontier = MmrPeaks;
+    type ExtensionParts = ConsistencyParts;
+
+    fn leaf_count(&self) -> u64 {
+        MmrAccumulator::leaf_count(self)
+    }
+
+    fn get_root_as_of(&self, count: u64) -> Option<Digest> {
+        self.root_at_leaf_count(count)
+    }
+
+    fn get_extension_parts(&self, from: u64, to: u64) -> Option<ConsistencyParts> {
+        self.consistency_parts(from, to)
+    }
+
+    fn finish_extension(parts: ConsistencyParts) -> MmrConsistencyProof {
+        parts.into_proof()
+    }
 
     /// A [`MmrConsistencyProof`]: that `new_root` (the current, trusted
     /// root) extends `prev_root` by the proof's appended leaves.
@@ -747,6 +756,10 @@ impl AppendOnlyAccumulator for MmrAccumulator {
 
     fn frontier_len(frontier: &MmrPeaks) -> u64 {
         frontier.leaf_count()
+    }
+
+    fn get_inclusion_proof_as_of(&self, index: u64, count: u64) -> Option<MmrInclusionProof> {
+        self.inclusion_proof_as_of(index, count)
     }
 
     fn root_after_append(

@@ -106,6 +106,32 @@ pub trait AppendOnlyAccumulator: InclusionAccumulator {
     /// What an append needs beside the root; its default is the empty
     /// tree's.
     type Frontier: Default;
+    /// What an extension proof takes from the tree, with the work that
+    /// needs no tree still to do ([`Self::finish_extension`]); its default
+    /// is the parts of the proof of no leaves.
+    type ExtensionParts: Default;
+
+    /// The number of leaves in this tree.
+    fn leaf_count(&self) -> u64;
+
+    /// The root this tree had after its first `count` leaves; `None` if it
+    /// holds fewer.
+    fn get_root_as_of(&self, count: u64) -> Option<Self::Root>;
+
+    /// The parts of the proof that the tree after its first `to` leaves
+    /// extends the tree after its first `from`; `None` unless
+    /// `from < to <= ` [`Self::leaf_count`].
+    fn get_extension_parts(&self, from: u64, to: u64) -> Option<Self::ExtensionParts>;
+
+    /// The extension proof `parts` are of.
+    fn finish_extension(parts: Self::ExtensionParts) -> Self::ExtensionProof;
+
+    /// Proof that the tree after its first `to` leaves extends the tree
+    /// after its first `from`; `None` as [`Self::get_extension_parts`].
+    fn get_extension_proof(&self, from: u64, to: u64) -> Option<Self::ExtensionProof> {
+        self.get_extension_parts(from, to)
+            .map(Self::finish_extension)
+    }
 
     /// The number of leaves `new_root` extends `prev_root` by, if `proof`
     /// shows it an append-only extension of it; `Some(0)` for equal roots
@@ -151,6 +177,11 @@ pub trait AppendOnlyAccumulator: InclusionAccumulator {
     /// The number of leaves in the tree `frontier` is the frontier of.
     fn frontier_len(frontier: &Self::Frontier) -> u64;
 
+    /// Inclusion of leaf `index` in this tree as it stood after its first
+    /// `count` leaves, so that it verifies under the root of that time.
+    /// `None` unless `index < count` and the tree holds `count` leaves.
+    fn get_inclusion_proof_as_of(&self, index: u64, count: u64) -> Option<Self::InclusionProof>;
+
     /// The root after appending `item` to the tree `root` commits to, and
     /// the frontier after it, given `frontier`, that tree's frontier; `None`
     /// if `frontier` is not the frontier of the tree `root` commits to.
@@ -171,6 +202,13 @@ pub trait RemovableAccumulator: Accumulator {
     /// Remove the item stored under `key`. Removing a key that holds no item is
     /// a no-op. Read the new commitment with [`Accumulator::get_root`].
     fn remove(&mut self, key: &Self::Key);
+
+    /// The root after removing the item under each key of `removed`, then
+    /// appending each item of `added`, without changing this tree.
+    fn get_root_after<R, A>(&self, removed: R, added: A) -> Self::Root
+    where
+        R: IntoIterator<Item = Self::Key>,
+        A: IntoIterator<Item = Self::Item>;
 }
 
 /// An accumulator that can prove and verify non-inclusion of a key.
@@ -217,6 +255,8 @@ pub type History = MmrAccumulator;
 pub type HistoryOpening = <History as InclusionAccumulator>::InclusionProof;
 /// Proof that one history root extends another.
 pub type HistoryExtension = <History as AppendOnlyAccumulator>::ExtensionProof;
+/// What a [`HistoryExtension`] takes from the history.
+pub type HistoryExtensionParts = <History as AppendOnlyAccumulator>::ExtensionParts;
 
 /// An account's sent coins, in sending order: one leaf a coin
 /// ([`crate::claim::coin::Coin::outgoing_leaf`]).
