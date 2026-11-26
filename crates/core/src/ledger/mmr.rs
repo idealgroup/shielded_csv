@@ -35,7 +35,7 @@ use ckb_merkle_mountain_range::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::accumulator::{Accumulator, AppendOnlyAccumulator, InclusionAccumulator};
+use super::accumulator::{Accumulator, AppendOnlyAccumulator, InclusionAccumulator, TruncateError};
 use super::store::FileStore;
 use crate::hash::{Digest, ZERO_DIGEST, hash_bytes, hash_pair};
 use crate::resource::id::tag;
@@ -791,6 +791,11 @@ impl AppendOnlyAccumulator for MmrAccumulator {
 
     fn get_inclusion_proof_as_of(&self, index: u64, count: u64) -> Option<MmrInclusionProof> {
         self.inclusion_proof_as_of(index, count)
+    }
+
+    fn truncate_to(&mut self, count: u64) -> Result<(), TruncateError> {
+        self.truncate(count, 2 * count - u64::from(count.count_ones()))
+            .map_err(|_| TruncateError)
     }
 
     fn root_after_append(
