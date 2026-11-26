@@ -649,7 +649,6 @@ mod tests {
                     &state.anchor.digest(),
                     &state.received_root().digest(),
                     &state.sent_root().digest(),
-                    &state.finalised_index.to_le_bytes(),
                     &blind.to_le_bytes(),
                 ]
             )

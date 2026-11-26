@@ -230,10 +230,6 @@ fn a_newtype_prover_proves_and_decides_a_genesis_account() {
     assert_eq!(account.blind(), 12);
     assert_eq!(account.proof.anchor(), account.state.anchor);
     assert_eq!(account.proof.sent_root(), account.state.sent_root());
-    assert_eq!(
-        account.proof.finalised_index(),
-        account.state.finalised_index
-    );
 
     let other_window = Wrapped(Mock {
         uniqueness_window: window + 1,

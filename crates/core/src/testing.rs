@@ -119,7 +119,6 @@ pub fn refresh_account_stub(account: &mut crate::relations::state_transition::Ac
     account.proof.ledger_state = account.state.ledger_state;
     account.proof.anchor = account.state.anchor;
     account.proof.sent_root = account.state.sent_root();
-    account.proof.finalised_index = account.state.finalised_index;
 }
 
 /// The state [`crate::relations::AccountProver::ratchet`] should
@@ -129,8 +128,8 @@ pub fn refresh_account_stub(account: &mut crate::relations::state_transition::Ac
 ///
 /// Both ledger fields end at `publication_root`, the publication proof's own
 /// ledger state — the spec's
-/// `σ.anchor = σ.ledgerState = Π_publish.ledgerState` — and every sent coin
-/// is finalised.
+/// `σ.anchor = σ.ledgerState = Π_publish.ledgerState`. The sent coins are
+/// unchanged.
 pub fn advanced_account_state(
     finalised: &AccountState,
     new_nullifier: PublicKey,

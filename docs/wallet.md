@@ -129,7 +129,7 @@ keys and address from its secret alone, and the configured prover proves a
 genesis only when `open_gift` creates the account in empty storage. The wallet persists the latest account proof, whose statement
 carries the complete output commitment and latest ledger root of that
 transition. With recursive verification stubbed, `Wallet::build` checks the
-stored proof's ledger root, anchor, sent root and finalised index against the
+stored proof's ledger root, anchor and sent root against the
 state, and does not open its commitment.
 The demo's `mint` changes the balance directly and keeps the last proof.
 The next checked transition records its own output commitment and ledger root.
@@ -615,7 +615,7 @@ is also refused if the wallet found under the lock is not the one it was asked
 of ([the web app](../web/README.md)). The 12 words alone restore the wallet only through its backup
 ([Backup and restore](#backup-and-restore)): they cannot re-derive the ID
 accumulator the account binds. `Wallet::build` reconstructs identity and
-keys, checks coin roots and the finalised watermark, and refuses a pending sigil
+keys, checks coin roots, and refuses a pending sigil
 whose pubkey, commitment, anchor, exclusion root or sent coins differ from
 the stored state, a finalisation whose publication root is not the state's
 anchor, and a pending incoming coin that does not verify or is not addressed
@@ -1475,8 +1475,9 @@ identifier and root a keyfile holds. Format 29 introduced the compact
 publication proofs of consensus version 16, and format 30 stored the complete
 account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
-33 holds version-19 network state and deployment-bound requests. The wallet
-requires format 34, whose coins pay consensus version 20's addresses. Older
+33 holds version-19 network state and deployment-bound requests, and format
+34 holds coins that pay consensus version 20's addresses. The wallet requires
+format 35 for consensus version 21. Older
 formats are refused and a wallet
 is created anew.
 
@@ -2172,9 +2173,11 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 34 holds coins and history that pay
-version-20 addresses, the blinded ID alone. Format 33 holds version-19 ledger
-roots and signed
+Wallet keyfile and backup format 35 drops the finalised index from the
+account state, its commitment and the account proof; the wallet reads the
+finalised count off the last finalisation it keeps. Format 34 holds coins and
+history that pay version-20 addresses, the blinded ID alone. Format 33 holds
+version-19 ledger roots and signed
 requests that bind the deployment. Format 31 recorded the configured
 uniqueness window in account proof and handoff statements, with version-17
 ledger roots. Opening or restoring a wallet through `WalletService` checks the

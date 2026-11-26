@@ -53,7 +53,8 @@ pub const UNIQUENESS_WINDOW: u32 = 10000;
 // Version 20 makes an address the account binding alone, `H_bid(identity,
 // blind)`: a coin pays it and the receive relation takes no key. `H_addr(Q,
 // b)` only names the courier mailbox.
-pub const CONSENSUS_VERSION: u32 = 20;
+// Version 21 removes the finalised index from account commitments.
+pub const CONSENSUS_VERSION: u32 = 21;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);

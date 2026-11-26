@@ -308,11 +308,10 @@ The client generates each nullifier key. Every key must be unpredictable to anyo
 | $\mathsf{balance}$ | Integer balance, bounded by $\mathsf{MAX\_MONEY}$. |
 | $\mathsf{receivedCoins}$ | Root of an authenticated map of received coins, keyed by $\mathsf{coinID}$. |
 | $\mathsf{sentCoins}$ | Root $R$ of an append-only Merkle mountain range of outgoing leaves, in sending order, together with its length $N$. $R$ binds $N$: it is $\mathsf{H}(0x0d\,\|\,N_{\mathrm{le64}}\,\|\,p)$, where $p$ is the 32-byte digest of the bagged peaks, and the canonical empty root when $N=0$. The peaks are not part of the state; the client keeps them to append and to open leaves. |
-| $\mathsf{finalisedIndex}$ | Number of leading entries of $\mathsf{sentCoins}$ that have been finalised. Entries at zero-based indices $i<\mathsf{finalisedIndex}$ are finalised; the rest are pending. |
 
 The client retains the data needed for $\mathsf{receivedCoins}$ non-inclusion and update proofs, and the outgoing coins and membership-proof data for $\mathsf{sentCoins}$. An outgoing leaf never changes after it is appended.
 
-Every valid account state satisfies $0\le\mathsf{finalisedIndex}\le N$. $\mathsf{Ratchet}$ sets $\mathsf{finalisedIndex}$ to $N$; all other transitions preserve it.
+A sent coin is **finalised** once a sigil committing to a state whose $\mathsf{sentCoins}$ contains it is published as the first publication of its key at or after the account anchor. That is what a [coin proof](#coin-proofs) shows, from the prepared-sigil statement’s $R$ and $N$ and the sigil’s publication. The account state records no count of finalised coins: no constraint would read one.
 
 <a id="anchor-prefix-invariant"></a>
 
@@ -446,7 +445,7 @@ Consider an L1 block with at least one deposit output, whose deposits enter the 
 * $\mathsf{id}:=\mathsf{H}_{\mathsf{id}}(\ell,P_{\mathsf{dep}}(\ell),\mathsf{salt}_{\mathsf{dep}})$, where $\mathsf{salt}_{\mathsf{dep}}$ is a protocol constant.
 * $\mathsf{anchor}:=\mathsf{ledgerState}:=\ell$.
 * $\mathsf{balance}:=0$ and $\mathsf{receivedCoins}$ the canonical empty root.
-* $\mathsf{sentCoins}$ contains the block’s deposit coins in order, with $N$ their number, and $\mathsf{finalisedIndex}:=N$.
+* $\mathsf{sentCoins}$ contains the block’s deposit coins in order, with $N$ their number.
 
 Its commitment $\mathsf{cm}(\Sigma_{\mathsf{dep}})$ uses a protocol-constant blinding, so every party computes the same value. The account hides nothing, and anyone can prove its coins. It has no account-validity proof and needs none, since it is never the input of a transition. The deposit coin proof establishes it through the deposit sigil instead.
 
@@ -733,7 +732,6 @@ $\mathsf{Genesis}$ requires no on-chain publication. The account may receive coi
 6. Set $\sigma.\mathsf{nullifier}$ to the supplied next key.
 7. Set $\mathsf{receivedCoins}$ to its canonical empty root.
 8. Set $\mathsf{sentCoins}$ to its canonical empty root, with $N=0$.
-9. Set $\sigma.\mathsf{finalisedIndex}:=0$.
 
 No transition changes $\mathsf{id}$. Only $\mathsf{Ratchet}$ changes $\mathsf{pubkey}$ or $\mathsf{anchor}$. Hence the ID fixes both the account’s first publication key and the start of its first exclusion interval.
 
@@ -801,7 +799,7 @@ $P$ may have been published before $\ell$. Every sigil committing to this accoun
    $\mathsf{H}$ is the protocol’s [byte-string hash](protocol.md#hashing). The constants are one-byte tags. The account ID, x-only public key, recipient and digest $d$ are each 32 bytes. The balance, index and value are unsigned 64-bit integers with the indicated byte order.
 5. Prove that the outgoing leaf $(c.\mathsf{coinID},c.\mathsf{recipient},c.\mathsf{value})$ is appended at index $N$ to $\mathsf{sentCoins}$, preserving every existing leaf.
 6. Set the new authenticated length to $N+1$, without overflow.
-7. Preserve all other account fields, including $\mathsf{finalisedIndex}$.
+7. Preserve all other account fields.
 
 The outgoing leaf has no anchor, so $\mathsf{Send}$ constrains none. A coin’s anchor is supplied by its [coin proof](#coin-proofs).
 
@@ -835,8 +833,7 @@ $\mathsf{Ratchet}$ applies a successful publication. Its predecessor proof is th
 3. Set $\sigma'.\mathsf{anchor}:=\ell_{\mathsf{pub}}$.
 4. Set $\sigma'.\mathsf{pubkey}:=\Sigma.\mathsf{nullifier}$.
 5. Set $\sigma'.\mathsf{nullifier}$ to the supplied next key, an ephemeral public key the client has not used before.
-6. Set $\sigma'.\mathsf{finalisedIndex}:=\Sigma.\mathsf{sentCoins}.N$.
-7. Preserve $\mathsf{id}$, $\mathsf{balance}$, $\mathsf{receivedCoins}$, and $\mathsf{sentCoins}$, both root and length.
+6. Preserve $\mathsf{id}$, $\mathsf{balance}$, $\mathsf{receivedCoins}$, and $\mathsf{sentCoins}$, both root and length.
 
 The input must be the exact state committed by the published sigil. Changes to a candidate state require a different commitment; they cannot be applied under an existing signature.
 
@@ -1039,7 +1036,7 @@ A recipient holding $\pi_{\mathsf{prep}}$ also learns the exact sigil $\xi$ and 
 > 5. Constrain $0\le i<N$.
 > 6. Check that the supplied anchor equals $\ell_{\mathsf{pub}}$.
 >
-> Every coin accepted in this case lies in the state committed by a sigil that is the first publication of its key at or after the account anchor. These are exactly the coins the sender’s $\mathsf{Ratchet}$ on that sigil finalises. The statement’s $R$, $N$ and anchor equal the $\mathsf{sentCoins}$, $\mathsf{finalisedIndex}$ and $\mathsf{anchor}$ of the state that $\mathsf{Ratchet}$ produces, but the proof does not depend on it.
+> Every coin accepted in this case lies in the state committed by a sigil that is the first publication of its key at or after the account anchor. These are exactly the coins that publication finalises: every leaf of the committed $\mathsf{sentCoins}$, at indices below $N$. The statement’s $R$, $N$ and anchor equal the $\mathsf{sentCoins}$ root and length and the $\mathsf{anchor}$ of the state the sender’s $\mathsf{Ratchet}$ on that sigil produces, but the proof does not depend on it.
 >
 > ---
 >

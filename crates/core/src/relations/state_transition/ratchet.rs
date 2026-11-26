@@ -565,57 +565,15 @@ mod tests {
         assert_eq!(claimed.nullifier_pubkey, new_nullifier);
         assert_eq!(claimed.anchor, publication_root);
         assert_eq!(claimed.ledger_state, publication_root);
-        // The coin stays where it was sent; the watermark moves past it, and
-        // it is timed at the publication root from here on — the same root,
-        // sent root and count a coin proof built from the prepared sigil
-        // states.
+        // The coin stays where it was sent, and it is timed at the
+        // publication root from here on — the same root, sent root and
+        // count a coin proof built from the prepared sigil states.
         assert_eq!(claimed.sent_count(), 1);
         assert_eq!(claimed.sent_root(), prepared.sent_root);
-        assert_eq!(claimed.finalised_index, prepared.sent_count);
-        assert_eq!(account.proof.finalised_index, 1);
+        assert_eq!(claimed.sent_count(), prepared.sent_count);
         assert_eq!(account.proof.sent_root, claimed.sent_root());
         assert_eq!(account.proof.ledger_state, publication_root);
         assert_eq!(account.proof.commitment, claimed.commit(finalised.blind));
-    }
-
-    #[test]
-    #[should_panic(expected = "transition's constraints")]
-    fn rejects_a_claimed_state_that_keeps_sent_coins_unfinalised() {
-        let seed = IDSeed([5u8; 32]);
-        let root = StateRoot::genesis();
-        let (id, mut finalised) = crate::testing::genesis_account_at(seed, root);
-        let coin = unfinalised_coin();
-        finalised.state.sent = finalised.state.sent.append(&coin.outgoing_leaf());
-        crate::testing::refresh_account_stub(&mut finalised);
-
-        let (mut vrpc, range) =
-            exclusion_over_one_filler_block(Nullifier::from(finalised.state.pubkey));
-        let blind = 7u128;
-        let prepared = prepare(&id, &finalised, blind, &range, &vrpc);
-        let (publication, ledger_consistency) =
-            land(&mut vrpc, 2, prepared.sigil, &StateRoot::genesis());
-        let publication_root = publication.root;
-
-        let mut claimed = crate::testing::advanced_account_state(
-            &finalised.state,
-            id.ephemeral_privkey(2).derive_pubkey(),
-            publication_root,
-        );
-        claimed.finalised_index = 0;
-
-        let sigil_chain = vrpc
-            .root_consistency_between(&prepared.end, &publication_root)
-            .expect("a real gap");
-        MOCK.ratchet(
-            finalised,
-            claimed,
-            blind,
-            &prepared,
-            &publication.inclusion,
-            sigil_chain,
-            ledger_consistency,
-        )
-        .unwrap();
     }
 
     /// The ratchet's input state has to be the one the prepared sigil is

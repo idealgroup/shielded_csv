@@ -71,8 +71,8 @@ mod tests {
         assert!(MOCK.verify_account(&MOCK.genesis(salt, state, BLIND).unwrap().proof));
     }
 
-    /// The current host verifier checks the account's ledger root, anchor,
-    /// sent root and finalised index.
+    /// The current host verifier checks the account's ledger root, anchor
+    /// and sent root.
     #[test]
     fn rejects_a_mismatched_ledger_root_or_legacy_verifier_metadata() {
         let (salt, state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
@@ -82,7 +82,6 @@ mod tests {
             account.proof.sent_root,
             crate::claim::coin::CoinAccumulatorRoot::empty()
         );
-        assert_eq!(account.proof.finalised_index, 0);
         assert_eq!(account.proof.uniqueness_window, B);
         assert!(account.verify(&MOCK));
         assert!(!account.verify(&Mock {
@@ -97,9 +96,6 @@ mod tests {
         let mut restated = account.clone();
         restated.proof.sent_root = crate::claim::coin::CoinAccumulatorRoot([7u8; 32]);
         assert!(!restated.verify(&MOCK));
-        let mut finalised = account.clone();
-        finalised.proof.finalised_index = 1;
-        assert!(!finalised.verify(&MOCK));
         let mut moved = account.clone();
         moved.proof.anchor = StateRoot([7u8; 32]);
         assert!(!moved.verify(&MOCK));

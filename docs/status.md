@@ -16,8 +16,7 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   and its latest ledger root. The wallet runs the relation checks and stores
   the resulting account proof.
   Amount checks use `MAX_MONEY` and checked arithmetic. Received coins occupy
-  an SMT keyed by identifier; sent coins occupy an append-only MMR with a
-  `finalised_index`. See [relations](relations.md) and [coin formats](protocol.md).
+  an SMT keyed by identifier; sent coins occupy an append-only MMR. See [relations](relations.md) and [coin formats](protocol.md).
 - The spec's prepared sigils: `finalise` proves `PrepareSigil` over the
   sigil it signs, and once the receipt is held the sender hands each payee a
   `PendingCoin` (prepared sigil, coin opening, receipt) and may go offline.
@@ -95,7 +94,7 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 - **Recursive PCD remains a stub.** The only `AccountProver` is `Mock`, which
   checks each relation in the clear and returns stub proofs. `Account::verify`
   decides the stub with the prover and checks
-  the account's ledger root, anchor, sent root and finalised index. It does
+  the account's ledger root, anchor and sent root. It does
   not open the statement's commitment. A real verifier must authenticate the
   account and prepared-sigil proof statements. Its circuits must bind the
   complete predecessor state and enforce the transition constraints.
@@ -249,7 +248,7 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 | Range proof naming | A lifetime range's per-window proofs are "tiles" (`RangeNonInclusion::tiles`, `tile_source`, `Checks::tiles`, the "N tiles" the CLI and web wallet print), after the `B`-grid the vRPC cuts them on | The spec calls them SMT snapshots. Rename to `snapshots` (the verb forms to "cover"); it touches about 20 files of code and docs with no wire or behaviour change, so it waits for a quiet moment rather than riding along with a protocol change |
 
 The specification already specifies the received SMT, immutable sent accumulator with
-a finalised watermark and a count-bound bagged root, proof-supplied coin time, the hash-bound genesis key,
+a count-bound bagged root and no finalised watermark in the state, proof-supplied coin time, the hash-bound genesis key,
 ephemeral keys derived from the seed (BIP32 children of a master bound to
 `(seed, genesis root)`, by rotation index), history MMR genesis leaf, and archive
 publication serving. These are not open divergences.

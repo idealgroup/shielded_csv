@@ -73,10 +73,6 @@ impl AccountProver for Mock {
             "genesis account has received coins",
         )?;
         ensure(state.sent_count() == 0, "genesis account has sent coins")?;
-        ensure(
-            state.finalised_index == 0,
-            "genesis account has finalised coins",
-        )?;
 
         Ok(Account::from_transition(
             state,

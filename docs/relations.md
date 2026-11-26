@@ -118,7 +118,7 @@ backend proof representation is internal. The recursive verifier is currently
 a stub. The Rust `Account::verify` check decides the proof with the prover
 (`verify_account`, which compares the statement's `uniqueness_window` with the
 prover's window) and compares the statement's `ledger_state` and the existing
-`anchor`, `sent_root`, and `finalised_index` metadata with the input state. It does not open the commitment, because the
+`anchor` and `sent_root` metadata with the input state. It does not open the commitment, because the
 demo `mint` changes the balance without a transition.
 
 In real PCD, an account transition must prove that both public statement

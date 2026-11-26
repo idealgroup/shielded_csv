@@ -67,7 +67,6 @@ pub struct AccountValidityProof<P: AccountProver = Mock> {
     pub ledger_state: StateRoot,
     pub(crate) anchor: StateRoot,
     pub(crate) sent_root: CoinAccumulatorRoot,
-    pub(crate) finalised_index: u64,
     /// The consensus uniqueness window the proof chain was verified under.
     pub uniqueness_window: u32,
 }
@@ -91,7 +90,6 @@ impl<P: AccountProver> AccountValidityProof<P> {
             ledger_state: self.ledger_state,
             anchor: self.anchor,
             sent_root: self.sent_root,
-            finalised_index: self.finalised_index,
             uniqueness_window: self.uniqueness_window,
         }
     }
@@ -105,11 +103,6 @@ impl<P: AccountProver> AccountValidityProof<P> {
     /// Legacy stub metadata: the output state's sent-coin root.
     pub fn sent_root(&self) -> CoinAccumulatorRoot {
         self.sent_root
-    }
-
-    /// Legacy stub metadata: the output state's finalised index.
-    pub fn finalised_index(&self) -> u64 {
-        self.finalised_index
     }
 }
 
@@ -159,7 +152,6 @@ impl<P: AccountProver> Account<P> {
             ledger_state: state.ledger_state,
             anchor: state.anchor,
             sent_root: state.sent_root(),
-            finalised_index: state.finalised_index,
             uniqueness_window,
         };
         Self::new(state, blind, proof)
@@ -174,8 +166,8 @@ impl<P: AccountProver> Account<P> {
 
     /// Decide the proof with `prover` ([`AccountProver::verify_account`])
     /// and check the state against the proof: its ledger root against the
-    /// statement's, and its anchor, sent root and finalised index against the
-    /// stub's legacy metadata. The statement's commitment is not opened here,
+    /// statement's, and its anchor and sent root against the stub's legacy
+    /// metadata. The statement's commitment is not opened here,
     /// since the demo mint changes the balance without a transition. When a
     /// relation recursively consumes an account proof, PCD must also require
     /// that its input state opens the verified commitment.
@@ -184,7 +176,6 @@ impl<P: AccountProver> Account<P> {
             && self.proof.ledger_state == self.state.ledger_state
             && self.proof.anchor == self.state.anchor
             && self.proof.sent_root == self.state.sent_root()
-            && self.proof.finalised_index == self.state.finalised_index
     }
 }
 
@@ -207,7 +198,7 @@ impl<P: AccountProver> Account<P> {
 /// prepared.
 ///
 /// The state constraints follow: key schedule shifted down one slot, state
-/// anchored where ξ actually landed, every sent coin finalised.
+/// anchored where ξ actually landed.
 ///
 /// `claimed.nullifier_pubkey` is picked at random and so has no formula to
 /// check against: it is copied from `claimed` into the expected state before
@@ -232,8 +223,9 @@ impl<P: AccountProver> Account<P> {
 /// root; a wallet signs against the ledger state it holds, so the two are
 /// one proof.
 ///
-/// Finalising the sent coins is one assignment: `finalisedIndex` becomes
-/// the sent count, read off the accumulator's peaks. The accumulator does
+/// Finalising the sent coins changes nothing in the state: the published
+/// sigil committed to the whole sent accumulator, and a coin proof opens a
+/// leaf below the count the prepared sigil exposes. The accumulator does
 /// not move — a coin's leaf is fixed when it is sent — and the coins take the
 /// publication root as their time from the proof that hands them over.
 ///
@@ -280,8 +272,8 @@ pub(crate) fn check_advance(
         claimed.anchor,
         ledger_consistency,
     )?;
-    // σ_{i+1}.pubkey = Σ_i.nullifier, both ledger fields at the publication
-    // root, every sent coin finalised ([`AccountState::ratchet`]). The next
+    // σ_{i+1}.pubkey = Σ_i.nullifier and both ledger fields at the
+    // publication root ([`AccountState::ratchet`]). The next
     // nullifier key is picked at random: unconstrained, so the claim passes
     // through.
     let mut expected = finalised.clone();

@@ -98,8 +98,7 @@ pub struct Coin {
     /// The coin's *time*: a ledger root containing the finalisation of the
     /// account that sent it — the spec's `c.anchor`. It belongs to the coin
     /// as a receiver holds it ([`Self::received_leaf`]). The sender's leaf
-    /// ([`Self::outgoing_leaf`]) has no such field, and finalisation is
-    /// recorded there by the account's finalised index. A sender, a pending
+    /// ([`Self::outgoing_leaf`]) has no such field. A sender, a pending
     /// handoff and a coin proof carry the coin with this field empty
     /// ([`StateRoot::empty`]) by convention; the coin proof supplies the
     /// time, the publication root of a sigil that finalises the coin
