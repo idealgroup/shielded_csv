@@ -494,7 +494,7 @@ impl AccountState {
     /// [`InclusionAccumulator::verify_inclusion_at`](crate::ledger::accumulator::InclusionAccumulator::verify_inclusion_at). `None`
     /// unless `index < count <= ` the sent count.
     pub fn sent_opening(&self, index: u64, count: u64) -> Option<SentOpening> {
-        self.trees().sent.inclusion_proof_as_of(index, count)
+        self.trees().sent.get_inclusion_proof_as_of(index, count)
     }
 
     /// The sent root as it stood after the first `count` coins — the root a
@@ -577,10 +577,9 @@ impl AccountState {
         let sent = prior.sent_count();
         if sent < self.record.sent_count() {
             self.sent_coins.truncate(sent as usize);
-            let nodes = 2 * sent - u64::from(sent.count_ones());
             trees
                 .sent
-                .truncate(sent, nodes)
+                .truncate_to(sent)
                 .expect("an in-memory tree truncates to an earlier size");
         }
         if prior.received != self.record.received {

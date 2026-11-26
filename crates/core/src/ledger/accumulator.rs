@@ -182,6 +182,10 @@ pub trait AppendOnlyAccumulator: InclusionAccumulator {
     /// `None` unless `index < count` and the tree holds `count` leaves.
     fn get_inclusion_proof_as_of(&self, index: u64, count: u64) -> Option<Self::InclusionProof>;
 
+    /// Drop every leaf after the first `count`. An error if the tree holds
+    /// fewer, or its storage cannot be cut back.
+    fn truncate_to(&mut self, count: u64) -> Result<(), TruncateError>;
+
     /// The root after appending `item` to the tree `root` commits to, and
     /// the frontier after it, given `frontier`, that tree's frontier; `None`
     /// if `frontier` is not the frontier of the tree `root` commits to.
@@ -191,6 +195,10 @@ pub trait AppendOnlyAccumulator: InclusionAccumulator {
         frontier: &Self::Frontier,
     ) -> Option<(Self::Root, Self::Frontier)>;
 }
+
+/// [`AppendOnlyAccumulator::truncate_to`] could not cut the tree back.
+#[derive(Debug)]
+pub struct TruncateError;
 
 /// An accumulator that supports removing previously appended items.
 ///
