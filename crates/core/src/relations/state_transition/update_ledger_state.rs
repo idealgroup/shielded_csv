@@ -1,4 +1,4 @@
-//! Update ledgerState: advance the account's local copy of the ledger's MMR
+//! Update ledgerState: advance the account's local copy of the ledger's history tree
 //! accumulator. Can run at any time, including while a coin proof is being
 //! assembled.
 //!

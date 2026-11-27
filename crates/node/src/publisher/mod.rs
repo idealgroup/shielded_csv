@@ -280,7 +280,7 @@ struct HeldScan {
 }
 
 /// A publisher backed by the DA layer `D`, over any ledger shape (its
-/// `is_spent` checks only need the window SMT, which every shape carries).
+/// `is_spent` checks only need the window, which every shape carries).
 /// The default shape is [`Pruned`]; a node sharing one ledger across services
 /// hands in e.g. an [`Archival`](glass_core::ledger::Archival) handle via
 /// [`Publisher::with_ledger`].
@@ -4164,8 +4164,8 @@ mod tests {
                 );
             }
 
-            // The scanned publications landed in the window SMT: each
-            // nullifier's non-inclusion proof must fail against the live SMT
+            // The scanned publications landed in the window: each
+            // nullifier's non-inclusion proof must fail against the live window
             // root, which the signed root's tip history leaf commits to.
             let validator = publisher.validator().lock().unwrap();
             let (window, root) = (validator.window(), validator.root());

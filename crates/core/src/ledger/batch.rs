@@ -58,7 +58,7 @@ pub const MAX_BLOCK_SIGILS: usize = u16::MAX as usize;
 /// One validator-sequenced ledger block, as the validator signed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct L2Block {
-    /// The block's leaf index in the history MMR: the first block after
+    /// The block's leaf index in the history tree: the first block after
     /// genesis is ordinal 1. Under validator sequencing it is also the
     /// block's height, the height component of its history leaf.
     pub ordinal: u64,

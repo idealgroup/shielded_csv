@@ -3,7 +3,7 @@
 //! returning the first violated constraint as a [`RelationError`].
 //!
 //! The recursive proofs are the one stub; every other check here — Merkle
-//! and MMR openings, hash derivations — is real. No relation verifies a
+//! and tree openings, hash derivations — is real. No relation verifies a
 //! signature, reads a receipt or attestation, or takes a vRPC response:
 //! those checks are its callers' (`docs/relations.md`).
 //!

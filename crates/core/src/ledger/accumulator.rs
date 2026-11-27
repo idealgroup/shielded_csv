@@ -97,7 +97,7 @@ pub trait InclusionAccumulator: Accumulator {
 /// verified from root to root: a later root extends an earlier one, an
 /// opening is of the newest leaf, and a root advances by an append.
 ///
-/// An append needs the tree's *frontier* (its newest path, or its peaks)
+/// An append needs the tree's *frontier* (the path of its first free position)
 /// beside the root. The prover keeps it; a party whose state holds only the
 /// root takes it as a witness, which [`Self::root_after_append`] checks
 /// against the root.

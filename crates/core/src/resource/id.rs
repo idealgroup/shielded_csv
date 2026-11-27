@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 pub struct ID {
     pub randomness: IDSeed,
     /// The ledger accumulator the account was created against, which its
-    /// [`identity`] binds: the signed history-MMR root
+    /// [`identity`] binds: the signed history-tree root
     /// ([`StateRoot::digest`](crate::ledger::StateRoot::digest)) at that
     /// point — append-only, so the bound root stays provably an ancestor of
     /// every later signed root.
@@ -167,10 +167,8 @@ pub(crate) mod tag {
     ///
     /// [`bundle_signing_message`]: crate::claim::sigil::bundle_signing_message
     pub const BUNDLE_MESSAGE: Label = Label(0x26);
-    /// [`history_leaf`] — a block's leaf in the history MMR.
-    ///
-    /// [`history_leaf`]: crate::ledger::history_leaf
-    pub const HISTORY_LEAF: Label = Label(0x27);
+    // 0x27 is retired: a block's leaf is a proven record
+    // ([`kind::BLOCK`](crate::hash::kind::BLOCK)). Never reuse it.
     // 0x28, 0x2a and 0x2b are retired: the sparse Merkle tree's nodes, the
     // MMR's leaves and the bound sigil root. Tree nodes are proven
     // ([`node`](crate::hash::node)). Never reuse them.
@@ -731,10 +729,7 @@ mod tests {
 
         assert_eq!(
             history_leaf(4, &[5; 32], &[6; 32]),
-            tagged(
-                tag::HISTORY_LEAF,
-                &[&4u32.to_le_bytes(), &[5; 32], &[6; 32]]
-            )
+            hash(kind::BLOCK, &[&[5; 32], &[6; 32], &4u64.to_le_bytes()])
         );
         assert_eq!(Window::key_of(&[8; 32]), tagged(tag::GAP_KEY, &[&[8; 32]]));
     }

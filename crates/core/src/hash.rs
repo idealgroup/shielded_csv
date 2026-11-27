@@ -100,6 +100,8 @@ pub mod kind {
     /// [`StateRoot`](crate::ledger::StateRoot)
     /// ([`bound_root`](crate::ledger::tree::bound_root)).
     pub const LEDGER: Kind = Kind(0x01);
+    /// A ledger leaf: one block ([`history_leaf`](crate::ledger::history_leaf)).
+    pub const BLOCK: Kind = Kind(0x02);
     /// A gap-tree leaf `(key, next)`: the window's and the received set's
     /// ([`gap_leaf`](crate::ledger::tree::gap_leaf)).
     pub const GAP: Kind = Kind(0x04);
@@ -301,6 +303,10 @@ mod tests {
         kat(
             hash(kind::LEDGER, &[&[1; 32], &1001u64.to_le_bytes()]),
             "1396052d005caa2dee13b38b18b1e4e307f2b64ebb0c5f50d1936de6fc7b8b71",
+        );
+        kat(
+            hash(kind::BLOCK, &[&[1; 32], &[2; 32], &1002u64.to_le_bytes()]),
+            "0cb2b7aaa493e906b4d81de1b73f3092bc408a892185c2117ff0f2709a87067d",
         );
         kat(
             hash(kind::GAP, &[&[1; 32], &[2; 32]]),

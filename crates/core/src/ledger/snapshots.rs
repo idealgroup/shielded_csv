@@ -1,8 +1,8 @@
 //! The historical-window serving tier: materialized snapshots of the window
-//! SMT at past history ordinals, and the range prover tiled over them.
+//! at past history ordinals, and the range prover tiled over them.
 //!
 //! A window snapshot's content is a pure function of its ordinal, so serving
-//! runs through tiers of decreasing speed — the live SMT (the tip snapshot),
+//! runs through tiers of decreasing speed — the live window (the tip snapshot),
 //! a small protected-LRU RAM cache, a disk store of grid-aligned
 //! snapshots (archive-only), and last an O(B) rebuild from the retained
 //! blocks. Every served tile is authenticated against the recorded history
@@ -32,11 +32,12 @@ pub(super) const SNAPSHOTS_DIR: &str = "snapshots";
 
 /// Disk store of materialized window snapshots, one file per *grid*
 /// history ordinal (`ordinal ≡ B−1 (mod B)`, the tile grid of
-/// [`range_ordinals`]). Saved as the grid block is appended, when the live SMT
+/// [`range_ordinals`]). Saved as the grid block is appended, when the live window
 /// *is* the newest snapshot — persisting costs serialization only, no
-/// hashing — and loaded on a RAM-cache miss, which beats an O(B) rebuild by
-/// orders of magnitude (each SMT insert is dozens of hashes; a reload hashes
-/// nothing).
+/// hashing — and loaded on a RAM-cache miss. A snapshot is the window's
+/// nullifiers in accepted order ([`Window::to_snapshot_bytes`]), which a load
+/// rebuilds the tree from: about `4/3` of a hash a nullifier, the rebuild
+/// tier's work, but for a window the retained blocks no longer hold.
 ///
 /// A snapshot's content is a function of the history up to its ordinal, and
 /// a file can outlive the history it was saved for: a block appended and
@@ -44,11 +45,11 @@ pub(super) const SNAPSHOTS_DIR: &str = "snapshots";
 /// by a different block at the same ordinal (a DA reorganisation in between,
 /// or a validator sequencing its queue afresh). So [`Self::save`] replaces
 /// whatever file is there, and loads are authenticated against the history
-/// MMR before use ([`Missing::materialise`]): a stale or foreign file degrades to
+/// tree before use ([`Missing::materialise`]): a stale or foreign file degrades to
 /// a miss, never a wrong proof, and the rebuild that then serves the tile
 /// saves the right one over it.
 ///
-/// The store is append-only and unbounded (like the archival MMR): grid
+/// The store is append-only and unbounded (like the archival history tree): grid
 /// windows are disjoint, so its total size is one copy of the full nullifier
 /// history plus tree overhead. That growth is why it is an *archive*
 /// capability, enabled by [`LedgerConfig::persist_snapshots`](super::LedgerConfig::persist_snapshots)
@@ -94,7 +95,7 @@ impl SnapshotStore {
 
     /// Load the snapshot at `ordinal` with its recorded height and sigil root,
     /// or `None` if absent or undecodable. The caller must authenticate the
-    /// result against the history MMR — the file is not self-certifying.
+    /// result against the history tree — the file is not self-certifying.
     fn load(&self, ordinal: u64) -> Option<(u32, Digest, Window)> {
         let bytes = std::fs::read(self.path(ordinal)).ok()?;
         let (height, sigil_root, smt_bytes): (u32, Digest, Vec<u8>) =
@@ -103,7 +104,7 @@ impl SnapshotStore {
     }
 }
 
-/// How many materialized historical window SMTs a ledger keeps in RAM for
+/// How many materialized historical windows a ledger keeps in RAM for
 /// serving historical/range non-inclusion proofs. Each entry holds up to `B`
 /// blocks of nullifiers. Grid-aligned range tiling (see [`range_ordinals`]) means
 /// every client's range request addresses the same snapshots, so a handful
@@ -174,7 +175,7 @@ impl SnapshotCache {
 }
 
 /// The nullifiers of the window as of the retained block at `idx`: what
-/// rebuilding its SMT takes, the O(B) materialization the snapshot cache
+/// rebuilding its window takes, the O(B) materialization the snapshot cache
 /// amortizes. Copied out so the rebuild itself needs no ledger. `None` if
 /// the window at that time (the `B` entries ending at `idx`) is no longer
 /// fully retained.
@@ -203,7 +204,7 @@ fn window_nullifiers(
 }
 
 /// The read-side inputs of the historical/range provers: the retained blocks,
-/// the history MMR, the live window SMT (which *is* the newest snapshot),
+/// the history tree, the live window (which *is* the newest snapshot),
 /// the optional disk snapshot store, and the consensus window. Bundled so the
 /// tier chain in [`tile_source`] has one signature instead of five.
 pub(super) struct ProofContext<'a> {
@@ -304,7 +305,7 @@ impl Missing {
                 (height, sigil_root, snapshot)
             }
             // Disk tier: a persisted grid snapshot, accepted only if its
-            // claimed (height, sigil root, SMT root) hash to the
+            // claimed (height, sigil root, window root) hash to the
             // consensus-recorded history leaf — a stale or foreign file
             // degrades to a miss, never a wrong snapshot.
             None => self.store.as_ref()?.load(self.ordinal).filter(
@@ -325,7 +326,7 @@ impl Missing {
 
 /// What the ledger has towards the tile at an ordinal.
 pub(super) enum TileSource {
-    /// The tile itself: the tip's, proved from the live SMT.
+    /// The tile itself: the tip's, proved from the live window.
     Tile(HistoricalNonInclusion),
     /// The snapshot, from the cache.
     Snapshot(Held),
@@ -334,7 +335,7 @@ pub(super) enum TileSource {
 }
 
 /// What the ledger has towards the tile at `ordinal`, with its history path
-/// generated against the MMR as of `as_of_leaves` leaves, so it verifies
+/// generated against the history tree as of `as_of_leaves` leaves, so it verifies
 /// under that root rather than only the current one;
 /// `ordinal < as_of_leaves <= leaf_count`. Cheap whatever the answer: no
 /// snapshot is loaded or rebuilt here.
@@ -356,7 +357,7 @@ pub(super) fn tile_source(
     }
     let tip_ordinal = leaf_count - 1;
 
-    // Tip tile: the live SMT is exactly the newest snapshot — serve it
+    // Tip tile: the live window is exactly the newest snapshot — serve it
     // directly. This matters: the tip moves every block, so it can never be
     // pre-persisted, and rebuilding it would put an O(B) cost on every range.
     if ordinal == tip_ordinal {
@@ -366,7 +367,7 @@ pub(super) fn tile_source(
         debug_assert_eq!(
             ctx.history.retrieve(&ordinal),
             Some(history_leaf(entry.height, &smt_root, &entry.sigil_root)),
-            "live SMT must match the recorded tip history leaf"
+            "live window must match the recorded tip history leaf"
         );
         return Some(TileSource::Tile(HistoricalNonInclusion {
             block: BlockCommitment {

@@ -13,8 +13,8 @@
 //! Every enabled ledger role reads and commits to **one shared ledger** of the most
 //! capable shape they require (`build_services` picks it): a publisher and/or
 //! vRPC share a pruned non-inclusion ledger; adding the archive upgrades it to
-//! a full ledger with unbounded retention (the archive needs the history MMR
-//! and every SMT checkpoint). Exactly one committer (the publisher when
+//! a full ledger with unbounded retention (the archive needs the history tree
+//! and every window checkpoint). Exactly one committer (the publisher when
 //! enabled, else the vRPC, else the archive) ingests each scanned block, so
 //! there is a single cursor and no cross-service divergence. The validator
 //! is the only role holding the root-signing key: it reads that same ledger
@@ -1177,7 +1177,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     );
 
     if a_cfg.is_some() {
-        // The archive needs the MMR + all history: the shared ledger is
+        // The archive needs the history tree + all history: the shared ledger is
         // Archival with unbounded retention.
         let ledger: SharedLedger<Archival> = share(match &data_dir {
             Some(dir) => resume(

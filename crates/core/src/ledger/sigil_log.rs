@@ -1,15 +1,15 @@
-//! The accepted-sigil log behind the history MMR's leaves, block by block.
+//! The accepted-sigil log behind the history tree's leaves, block by block.
 //!
 //! A history leaf commits to a block's sigils only through the block's sigil
 //! tree root (see [`history_leaf`](super::history_leaf)), so a node that
 //! serves inclusion proofs must keep the preimages: the records of block
 //! ordinal `b` are the leaves of the sigil tree whose root that history leaf
 //! binds, in accepted order. Alongside each block the log keeps the other two
-//! leaf components — the block's DA height and post-block window SMT root —
+//! leaf components — the block's DA height and post-block window root —
 //! so a served proof can open the leaf without rebuilding old windows.
 //!
 //! Only [`Archival`](super::Archival) keeps one — a pruned node keeps no
-//! records at all. The log grows with the history MMR and is truncated with
+//! records at all. The log grows with the history tree and is truncated with
 //! it at the crash-consistency checkpoint (see
 //! [`SigilStore::restore`](super::SigilStore::restore)), so the two can never
 //! disagree about which blocks were accepted.
@@ -36,7 +36,7 @@ use crate::resource::id::PublicKey;
 /// nullifier ‖ commitment ‖ anchor ‖ public nonce ‖ publisher.
 const RECORD_LEN: usize = 5 * 32;
 
-/// Bytes per block-meta record: height ‖ post-block SMT root ‖ cumulative
+/// Bytes per block-meta record: height ‖ post-block window root ‖ cumulative
 /// record count after the block.
 const BLOCK_LEN: usize = 4 + 32 + 8;
 
@@ -146,7 +146,7 @@ impl BlockMeta {
     }
 }
 
-/// Block-structured log of accepted sigils, one entry per history MMR leaf:
+/// Block-structured log of accepted sigils, one entry per history tree leaf:
 /// in memory (the default) or flat files (disk-backed nodes).
 enum Backing {
     Mem {
@@ -256,7 +256,7 @@ impl SigilLog {
         }
     }
 
-    /// Number of blocks recorded — equal to the history MMR's leaf count.
+    /// Number of blocks recorded — equal to the history tree's leaf count.
     pub fn blocks(&self) -> u64 {
         match &self.backing {
             Backing::Mem { blocks, .. } => blocks.len() as u64,
@@ -289,7 +289,7 @@ impl SigilLog {
         }
     }
 
-    /// The block's DA height and post-block window SMT root — the history-leaf
+    /// The block's DA height and post-block window root — the history-leaf
     /// components the records themselves do not carry.
     pub fn block_meta(&self, ordinal: u64) -> Option<(u32, Digest)> {
         self.meta(ordinal).map(|meta| (meta.height, meta.smt_root))
@@ -369,7 +369,7 @@ impl SigilLog {
     }
 
     /// Append one nullifier-bearing block's accepted sigils, with the height
-    /// and post-block SMT root its history leaf binds.
+    /// and post-block window root its history leaf binds.
     pub fn push_block(&mut self, height: u32, smt_root: &Digest, records: &[SigilRecord]) {
         let start = self.len();
         let meta = BlockMeta {
@@ -396,7 +396,7 @@ impl SigilLog {
     }
 
     /// Truncate to `records` sigils in `blocks` blocks — the crash-consistency
-    /// rollback that keeps the log in step with the history MMR.
+    /// rollback that keeps the log in step with the history tree.
     pub fn truncate(&mut self, records: u64, blocks: u64) -> io::Result<()> {
         if records > self.len() || blocks > self.blocks() {
             return Err(io::Error::new(

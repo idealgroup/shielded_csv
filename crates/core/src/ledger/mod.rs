@@ -1,12 +1,14 @@
 //! The ledger: consumes DA blocks, validates sigils, and maintains the
 //! consensus accumulator. A *full node* is a service that runs one of these.
 //!
-//! The one accumulator is the **history MMR** ([`WindowState`]): one leaf per
+//! The one accumulator is the **history tree** ([`WindowState`]): one leaf per
 //! nullifier-bearing block, committing that block's height, its post-block
-//! window SMT root, and the root of its per-block sigil tree
+//! window root, and the root of its per-block sigil tree
 //! ([`history_leaf`]). It therefore transitively commits to every accepted
 //! sigil *and* every historical window root, and [`StateRoot`] — what the
-//! validator signs — is just its root. Every shape maintains it; ledgers
+//! validator signs — is its root bound to its leaf count,
+//! `H_LEDGER(root ‖ N)`; the pair itself is a [`LedgerRef`], what a proven
+//! object names a ledger by. Every shape maintains it; ledgers
 //! differ only in their [`SigilStore`], so sigil inclusion proofs are a
 //! compile-time capability rather than a runtime `Option`:
 //!
@@ -27,7 +29,7 @@
 //! 3. rejects nullifiers already seen within the window (double spends),
 //!    including duplicates inside the same block — the window a candidate
 //!    block `n` is checked against is nullifier-bearing blocks `(n − B, n]`,
-//!    so the oldest block still in the SMT, which this block would push out,
+//!    so the oldest block still in the window, which this block would push out,
 //!    no longer counts ([`Ledger::nullifier_is_spent`]),
 //! 4. appends accepted nullifiers to the accumulators, and
 //! 5. if the block contributed at least one nullifier, enters it into the
@@ -84,8 +86,8 @@ pub struct LedgerConfig {
     /// nullifier-bearing block `n` only if it appears in none of blocks
     /// `(n − B, n]`, so a nullifier published in block `j` is spendable
     /// again in block `j + B`. Blocks without accepted nullifiers do not
-    /// occupy a window slot. The SMT always expires after `B` blocks, so all
-    /// nodes agree on the SMT root. Whether the ledger keeps sigil records is
+    /// occupy a window slot. The window always expires after `B` blocks, so all
+    /// nodes agree on the window root. Whether the ledger keeps sigil records is
     /// chosen at the type level by its [`SigilStore`] parameter; the
     /// accumulators `B` governs are maintained by every shape.
     ///
@@ -109,8 +111,8 @@ pub struct LedgerConfig {
     pub scan_start_height: Option<u32>,
     /// How many nullifier-bearing block entries to *retain* (`>= B`).
     /// Retention does not affect consensus: entries past `B` are already
-    /// expired from the SMT, but keeping them lets the node rebuild the
-    /// window SMT as of a recent historical block and serve non-inclusion
+    /// expired from the window, but keeping them lets the node rebuild the
+    /// window as of a recent historical block and serve non-inclusion
     /// proofs against historical roots (what a vRPC does over `B'`).
     pub retention: u32,
     /// Whether a disk-backed ledger persists grid window snapshots (see
@@ -138,7 +140,7 @@ impl LedgerConfig {
     /// a pair that passes [`Consensus::check_bounds`] before building a ledger.
     ///
     /// # Panics
-    /// If `uniqueness_window == 0` (a degenerate window; the SMT/expiry and range
+    /// If `uniqueness_window == 0` (a degenerate window; the window expiry and range
     /// arithmetic assume `B >= 1`).
     pub const fn new(uniqueness_window: u32) -> Self {
         assert!(uniqueness_window >= 1, "consensus window B must be >= 1");
@@ -258,23 +260,25 @@ impl std::fmt::Display for InvalidLedgerBounds {
 
 impl std::error::Error for InvalidLedgerBounds {}
 
-/// Commitment to a node's ledger state: the root of the history MMR, whose
-/// leaves commit each nullifier-bearing block's height, window SMT root, and
-/// sigil-tree root ([`history_leaf`]). Every node shape maintains the same MMR
-/// and signs an identical `StateRoot` over the same history. Append-only, so
-/// any older root is provably an ancestor via an MMR consistency proof.
+/// Commitment to a node's ledger state: the history tree's root bound to its
+/// leaf count, `H_LEDGER(root ‖ N)` ([`bound_root`](tree::bound_root)), whose
+/// leaves commit each nullifier-bearing block's height, window root, and
+/// sigil-tree root ([`history_leaf`]). Every node shape maintains the same
+/// history tree and signs an identical `StateRoot` over the same history.
+/// Append-only, so any older root is provably a prefix of it
+/// ([`HistoryExtension`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateRoot(pub Digest);
 
 impl StateRoot {
     /// The all-zero digest, which is no ledger's root: every history starts
-    /// at its network's [`Self::genesis_of`], and an MMR root is a Keccak
+    /// at its network's [`Self::genesis_of`], and a history root is a SHA3
     /// digest. It marks a [`Coin`](crate::claim::coin::Coin) not yet timed.
     pub fn empty() -> Self {
         Self(crate::hash::ZERO_DIGEST)
     }
 
-    /// The root `network`'s ledger starts from: the history MMR holding only
+    /// The root `network`'s ledger starts from: the history tree holding only
     /// its genesis leaf ([`genesis_leaf`]). A constant of the network, so a
     /// wallet configured for it binds the root offline and is anchored in
     /// that network's history from birth: every later root proves itself an
@@ -293,12 +297,29 @@ impl StateRoot {
         Self(*ROOT.get_or_init(|| Self::genesis_of(&NetworkId::unbound()).0))
     }
 
+    /// The signed form of the ledger `at` names.
+    pub fn of(at: &LedgerRef) -> Self {
+        Self(tree::bound_root(&at.root, at.n))
+    }
+
     /// The 32-byte root digest — e.g. a sigil's anchor (see
     /// [`crate::claim::sigil::Sigil::anchor`]) or the accumulator an account
     /// ID binds.
     pub fn digest(&self) -> Digest {
         self.0
     }
+}
+
+/// A ledger as a proven object holds it: the history tree's raw root and its
+/// leaf count `N`, the block at `N − 1` its newest. Its signed form is
+/// [`StateRoot::of`] it; a ledger opens one of its own roots to the pair
+/// ([`Ledger::ledger_ref_of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerRef {
+    /// The history tree's root.
+    pub root: Digest,
+    /// Its leaf count.
+    pub n: u64,
 }
 
 /// Per-block ingestion summary.
@@ -317,15 +338,15 @@ pub struct BlockOutcome {
     pub root: StateRoot,
 }
 
-/// The history MMR leaf for one nullifier-bearing block:
+/// The history leaf for one nullifier-bearing block, the proven record
 ///
 /// ```text
-/// leaf = H(0x27 ‖ height_le ‖ smt_root ‖ sigil_root)   // 1 + 4 + 32 + 32 = 69 bytes
+/// leaf = H_BLOCK(smt_root ‖ sigil_root ‖ height as u64)   // bytes 0–31, 32–63, 64–71
 /// ```
 ///
-/// under the tag [`tag::HISTORY_LEAF`](crate::resource::id::tag::HISTORY_LEAF).
+/// (MORPS `shielded-csv.md` §3.1, whose `daHeight` it is).
 ///
-/// `height` names the block, `smt_root` is the window SMT after it (what
+/// `height` names the block, `smt_root` is the window after it (what
 /// historical non-inclusion verifies against), and `sigil_root` is the root of
 /// the block's sigil tree ([`BlockSigils`]) — so the one leaf commits both the
 /// block's window state and every sigil it accepted. **This preimage and its
@@ -335,17 +356,17 @@ pub struct BlockOutcome {
 /// accepted sigils leave no leaf, so it can lag the last ingested DA height.
 pub fn history_leaf(height: u32, smt_root: &Digest, sigil_root: &Digest) -> Digest {
     crate::hash::hash(
-        crate::resource::id::tag::HISTORY_LEAF,
-        &[&height.to_le_bytes(), smt_root, sigil_root],
+        crate::hash::kind::BLOCK,
+        &[smt_root, sigil_root, &u64::from(height).to_le_bytes()],
     )
 }
 
-/// The history MMR's first leaf, at ordinal 0: a synthetic block at height
+/// The history tree's first leaf, at ordinal 0: a synthetic block at height
 /// 0 with the empty window and no sigils, whose sigil-root field holds the
 /// network's identity instead,
 ///
 /// ```text
-/// genesis_leaf = history_leaf(0, empty SMT root, network)
+/// genesis_leaf = history_leaf(0, empty window root, network)
 /// ```
 ///
 /// It gives every root a newest leaf and every account a real block to
@@ -361,16 +382,16 @@ pub fn genesis_leaf(network: &NetworkId) -> Digest {
 }
 
 /// One nullifier-bearing block's history leaf, opened for a verifier: the
-/// leaf's preimage plus the MMR path binding it at `ordinal`.
+/// leaf's preimage plus the history-tree path binding it at `ordinal`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockCommitment {
     /// The block's DA height; 0 for the genesis block.
     pub height: u32,
-    /// The block's 0-based leaf index in the history MMR — its position among
+    /// The block's 0-based leaf index in the history tree — its position among
     /// all nullifier-bearing blocks, bound by `history_proof` (see
     /// [`InclusionAccumulator::verify_inclusion_at`]).
     pub ordinal: u64,
-    /// The window SMT root after this block (post-apply, post-expiry).
+    /// The window root after this block (post-apply, post-expiry).
     pub smt_root: Digest,
     /// The root of the block's sigil tree ([`BlockSigils`]). The genesis
     /// block has no sigils, and this field of it is the network's identity
@@ -399,7 +420,7 @@ impl BlockCommitment {
     /// Verify, additionally requiring this block to be the **newest** history
     /// leaf under `history_root` — what binds a current-window statement to
     /// the signed root's present, so a stale snapshot cannot pose as current.
-    pub fn verify_tip(&self, history_root: &Digest) -> bool {
+    pub fn newest(&self, history_root: &Digest) -> bool {
         History::verify_tip_inclusion(
             history_root,
             &self.leaf(),
@@ -438,7 +459,7 @@ impl SigilInclusion {
                 &self.record.inclusion_leaf(),
                 &self.block_proof,
             )
-            && self.block.verify_tip(&root.digest())
+            && self.block.newest(&root.digest())
     }
 
     /// Whether the accepted transition is `sigil`'s: the same key,
@@ -481,7 +502,7 @@ pub struct Cursor {
 pub const SCAN_TRAIL_LEN: usize = 25;
 
 /// Basename of the bincode sidecar holding a node's cursor and checkpoints.
-/// The MMR, the sigil log, and the retained blocks live in their own files
+/// The history tree, the sigil log, and the retained blocks live in their own files
 /// (see [`History`] and `BlockLog`).
 const SIDECAR_FILE: &str = "state.bin";
 
@@ -543,7 +564,7 @@ pub(super) struct BlockEntry {
     height: u32,
     /// The block's sigil-tree root (a [`history_leaf`] component).
     sigil_root: Digest,
-    /// The post-block window SMT root (the other [`history_leaf`] component),
+    /// The post-block window root (the other [`history_leaf`] component),
     /// so a retained block can open its history leaf when served.
     smt_root: Digest,
     /// The block's accepted sigils, in tree-leaf order. Retention of the full
@@ -622,7 +643,7 @@ struct Sidecar {
     /// depends on the rest of the layout.
     format: u32,
     /// The retained blocks' crash-consistency checkpoint (see [`BlockLog`]),
-    /// from which the window SMT is rebuilt.
+    /// from which the window is rebuilt.
     block_log: BlockLogCheckpoint,
     last_height: Option<u32>,
     trail: VecDeque<Cursor>,
@@ -632,7 +653,7 @@ struct Sidecar {
     /// log state *and* the old cursor, so re-ingesting the block cannot
     /// double-append. `None` only in a freshly defaulted (never saved) sidecar.
     sigils: Option<SigilCheckpoint>,
-    /// Same crash-consistency checkpoint for the history MMR.
+    /// Same crash-consistency checkpoint for the history tree.
     history_counts: Option<(u64, u64)>,
     /// The consensus this checkpoint was written under. The window deque and
     /// the recorded history leaves are only meaningful for that `B`, and `A`
@@ -767,14 +788,14 @@ pub struct Ledger<I: SigilStore> {
     /// The sigil records, in whichever shape this node keeps.
     sigils: I,
     /// Retained nullifier-bearing blocks, oldest first. An entry is expired
-    /// *from the SMT* once it slides past the consensus window
+    /// *from the window* once it slides past the consensus window
     /// (`config.consensus.uniqueness_window`) but stays retained here up to
     /// `config.retention` entries, for rebuilding historical windows.
     blocks: VecDeque<BlockEntry>,
     /// Where each nullifier sits in `blocks`; `None` on a ledger whose sigil
     /// log answers that ([`Self::first_retained_holding`]).
     retained: Option<RetainedIndex>,
-    /// How many front entries of `blocks` are already expired from the SMT
+    /// How many front entries of `blocks` are already expired from the window
     /// (they are retention-only history).
     expired_prefix: usize,
 
@@ -789,7 +810,7 @@ pub struct Ledger<I: SigilStore> {
     dir: Option<PathBuf>,
     /// The retained blocks on disk; `None` for an in-memory node.
     block_log: Option<BlockLog>,
-    /// Materialized historical window SMTs for historical/range proofs (see
+    /// Materialized historical windows for historical/range proofs (see
     /// [`SnapshotCache`]). Interior mutability because the query surface takes
     /// `&self`; the ledger itself is shared behind [`SharedLedger`]'s mutex,
     /// so this inner lock is uncontended.
@@ -896,7 +917,7 @@ impl<I: SigilStore> Ledger<I> {
     }
 
     /// Open a disk-backed node under `dir`, reloading persisted state (the
-    /// history MMR, sigil log, and retained blocks from their own files, cut
+    /// history tree, sigil log, and retained blocks from their own files, cut
     /// back to the sidecar's checkpoints, plus the cursor from the sidecar)
     /// and rebuilding the sliding window. Later [`Ledger::commit_block`]
     /// calls checkpoint back to `dir`. Reused by any service that owns a full
@@ -1014,7 +1035,7 @@ impl<I: SigilStore> Ledger<I> {
             if *blocks != history_leaves {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "sigil checkpoint block count differs from the history MMR; \
+                    "sigil checkpoint block count differs from the history tree; \
                      this data directory cannot be resumed — re-sync into a fresh directory",
                 ));
             }
@@ -1358,7 +1379,7 @@ impl<I: SigilStore> Ledger<I> {
     }
 
     /// Persist the newest window snapshot if it sits on the tile grid (see
-    /// [`SnapshotStore`]): right after a block is appended the live SMT *is*
+    /// [`SnapshotStore`]): right after a block is appended the live window *is*
     /// the snapshot at the just-recorded tip ordinal, so saving costs
     /// serialization only. [`Self::append_block`] calls this for every
     /// block, since one DA block may append several under validator
@@ -1397,7 +1418,7 @@ impl<I: SigilStore> Ledger<I> {
     /// Checkpoint the state: append newly
     /// retained blocks to the block log (or rewrite it, see [`BlockLog`]),
     /// then save the sidecar with the cursor and every file's checkpoint. The
-    /// history MMR and sigil log persist themselves as they append. For an
+    /// history tree and sigil log persist themselves as they append. For an
     /// in-memory node, record only that its scan boundary is initialized.
     /// Fails if a grid snapshot of a block appended since the last
     /// checkpoint could not be saved.
@@ -1454,7 +1475,7 @@ impl<I: SigilStore> Ledger<I> {
         self.network
     }
 
-    /// The accumulators (window SMT + history MMR), which every shape has.
+    /// The accumulators (window + history tree), which every shape has.
     pub fn window(&self) -> &WindowState {
         &self.window
     }
@@ -1470,13 +1491,13 @@ impl<I: SigilStore> Ledger<I> {
 
     /// The roots recent enough to name as a sigil's `anchor` under the
     /// configured `A`: the last `A` roots of this history, the current one
-    /// included — historical views of the same unpruned MMR node store
+    /// included — historical views of the same unpruned history tree
     /// `consistency_proof_between` relies on. `A` is small, so a handful of
     /// root computations is cheaper than consulting the root index.
     fn fresh_anchors(&self) -> Vec<Digest> {
         let history = self.window.history();
         let tip_leaves = history.leaf_count();
-        // Leaf count 0 is the MMR before its genesis leaf: never a root this
+        // Leaf count 0 is the history tree before its genesis leaf: never a root this
         // ledger had, so never fresh.
         let earliest_fresh_leaves = tip_leaves
             .saturating_sub(u64::from(self.config.consensus.max_anchor_age).saturating_sub(1))
@@ -1522,7 +1543,7 @@ impl<I: SigilStore> Ledger<I> {
     }
 
     /// Whether the next nullifier-bearing block would refuse `nullifier` as
-    /// spent: it is in the SMT and not in the block about to leave the
+    /// spent: it is in the window and not in the block about to leave the
     /// window. The rule [`Self::ingest_block`]
     /// applies, for a publisher to refuse ahead of time.
     pub fn nullifier_is_spent(&self, nullifier: &Nullifier) -> bool {
@@ -1710,8 +1731,10 @@ impl<I: SigilStore> Ledger<I> {
     /// The candidates the next block would accept, in order, under the
     /// state-dependent rules, after its caller authenticates each candidate
     /// individually or with a bundle's or batch's aggregate: a nullifier neither reserved,
-    /// spent in the window nor repeated in this block, and a fresh anchor.
-    /// Computed against the history as it stands entering the block.
+    /// spent in the window nor repeated in this block, and a fresh anchor,
+    /// while the block's sigil tree, the window and the history have room
+    /// ([`Self::room`]). Computed against the history as it stands entering
+    /// the block.
     fn accept<S: Copy>(
         &self,
         candidates: &[(S, PublicKey)],
@@ -1719,6 +1742,7 @@ impl<I: SigilStore> Ledger<I> {
     ) -> Accepted<S> {
         let fresh_anchors = self.fresh_anchors();
         let leaving = self.leaving_window();
+        let room = self.room(leaving.len());
         let mut seen: HashSet<Nullifier> = HashSet::new();
         let mut accepted = Accepted {
             records: Vec::new(),
@@ -1732,6 +1756,7 @@ impl<I: SigilStore> Ledger<I> {
             // The all-zero nullifier is reserved for absent accumulator
             // leaves and can never be spent.
             let valid = nullifier != Nullifier::RESERVED
+                && accepted.records.len() < room
                 && (leaving.contains(&nullifier) || !self.window.is_spent(&nullifier))
                 && !seen.contains(&nullifier)
                 && fresh_anchors.contains(&sigil.anchor);
@@ -1749,6 +1774,19 @@ impl<I: SigilStore> Ledger<I> {
             }
         }
         accepted
+    }
+
+    /// How many sigils the next block may accept: its sigil tree's leaves,
+    /// the window's capacity less the nullifiers that stay in it once
+    /// `leaving` leave, and none once the history is full. **Consensus
+    /// rule**: a sigil past them is refused.
+    fn room(&self, leaving: usize) -> usize {
+        let history = 1u64 << (2 * crate::parameters::LEDGER_DEPTH);
+        if self.history_leaf_count() + 1 >= history {
+            return 0;
+        }
+        let staying = self.window.smt().len() - leaving;
+        (1usize << (2 * crate::parameters::SIGIL_DEPTH)).min(Window::CAPACITY - staying)
     }
 
     /// Append one nullifier-bearing block of accepted `records`, its history
@@ -1800,13 +1838,13 @@ impl<I: SigilStore> Ledger<I> {
             }
             self.expired_prefix -= 1;
         }
-        // The post-expiry SMT root: the block's history-leaf snapshot.
+        // The post-expiry window root: the block's history-leaf snapshot.
         let smt_root = self.window.smt().get_root();
         self.blocks.back_mut().expect("just pushed").smt_root = smt_root;
         self.openings.append(height, smt_root, sigil_root);
         self.window.record_history(height, &sigil_root);
         self.sigils.append_block(height, &smt_root, &records);
-        // The live SMT is this block's snapshot only until the next append,
+        // The live window is this block's snapshot only until the next append,
         // and several can follow before anything commits.
         if let Err(error) = self.persist_grid_snapshot() {
             self.snapshot_error.get_or_insert(error);
@@ -2130,12 +2168,12 @@ impl std::error::Error for BlockViolation {}
 
 /// A historical non-inclusion proof: `nullifier` was absent from the
 /// consensus window *as of* the nullifier-bearing block in `block`. The
-/// snapshot's SMT root is authenticated by the block's history leaf, whose MMR
+/// snapshot's window root is authenticated by the block's history leaf, whose
 /// root the validator signs as the current [`StateRoot`] — so old proofs
 /// verify against the *current* signed root.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoricalNonInclusion {
-    /// The window snapshot, authenticated against the history MMR.
+    /// The window snapshot, authenticated against the history tree.
     /// [`RangeNonInclusion`] uses its `ordinal` to check that a range's tiles
     /// overlap with no gap.
     pub block: BlockCommitment,
@@ -2155,7 +2193,7 @@ impl HistoricalNonInclusion {
     /// leaf — the current-window statement "unspent *now*". Without the tip
     /// bind, a snapshot from before a recent spend would pass as current.
     pub fn verify_tip(&self, history_root: &Digest, nullifier: &Nullifier) -> bool {
-        self.block.verify_tip(history_root) && self.verify_smt(nullifier)
+        self.block.newest(history_root) && self.verify_smt(nullifier)
     }
 
     fn verify_smt(&self, nullifier: &Nullifier) -> bool {
@@ -2205,7 +2243,7 @@ impl RangeNonInclusion {
     /// # Precondition (soundness)
     ///
     /// `uniqueness_window` **must be the protocol's `B`**, held by the caller as a
-    /// consensus rule rather than taken from wire data: an SMT root does not
+    /// consensus rule rather than taken from wire data: an window root does not
     /// reveal how many blocks it aggregated, so a `B` larger than consensus
     /// accepts a gapped range. A smaller one only over-rejects.
     ///
@@ -2225,7 +2263,7 @@ impl RangeNonInclusion {
         anchor: &StateRoot,
         uniqueness_window: u32,
     ) -> bool {
-        if !self.anchor_block.verify_tip(&anchor.digest()) {
+        if !self.anchor_block.newest(&anchor.digest()) {
             return false;
         }
         tiles_cover(
@@ -2290,7 +2328,7 @@ pub fn tiles_cover(
     }
     // Coverage runs contiguously from `start`, so ending at the root's
     // newest leaf covers the whole range up to it.
-    last.block.verify_tip(history_root)
+    last.block.newest(history_root)
 }
 
 /// Full-history sigil queries, available only on a ledger that keeps the
@@ -2363,11 +2401,11 @@ impl<I: SigilStore> Ledger<I> {
     }
 }
 
-/// Window queries, available on *every* ledger shape: the SMT answers the
-/// window queries, the history MMR the historical/range ones, and both are
+/// Window queries, available on *every* ledger shape: the window answers the
+/// window queries, the history tree the historical/range ones, and both are
 /// maintained regardless of whether a node keeps sigil records.
 impl<I: SigilStore> Ledger<I> {
-    /// The newest block's [`BlockCommitment`] — the live SMT *is* its window
+    /// The newest block's [`BlockCommitment`] — the live window *is* its window
     /// snapshot. `None` while the ledger has no nullifier-bearing block.
     fn tip_block_commitment(&self) -> Option<BlockCommitment> {
         let ordinal = self.window.history().leaf_count().checked_sub(1)?;
@@ -2530,14 +2568,14 @@ impl<I: SigilStore> Ledger<I> {
         serving::range_non_inclusion(self, nullifier, anchor, Some(end)).map(|served| served.range)
     }
 
-    /// The number of leaves in the history MMR: the genesis leaf plus one per
+    /// The number of leaves in the history tree: the genesis leaf plus one per
     /// nullifier-bearing block ever ingested. Clients address history by
     /// root; this is the position behind the current one.
     pub fn history_leaf_count(&self) -> u64 {
         self.window.history().leaf_count()
     }
 
-    /// An append-only consistency proof for the history MMR from
+    /// An append-only consistency proof for the history tree from
     /// `from_leaves` to `to_leaves` — that the signed root at `to_leaves` is a
     /// genuine extension of the client's anchored root at `from_leaves`. Lets
     /// a light client verify a new root is a real successor of one it already
@@ -2553,7 +2591,17 @@ impl<I: SigilStore> Ledger<I> {
             .get_extension_proof(from_leaves, to_leaves)
     }
 
-    /// The leaf count at which the history MMR had `root` — the point a
+    /// The [`LedgerRef`] behind a root this history has had; `None` for any
+    /// other root.
+    pub fn ledger_ref_of(&self, root: &StateRoot) -> Option<LedgerRef> {
+        let (root, n) = self
+            .window
+            .history()
+            .reference_at(self.history_leaf_count_of(&root.digest())?)?;
+        Some(LedgerRef { root, n })
+    }
+
+    /// The leaf count at which the history tree had `root` — the point a
     /// client holding only a root needs to ask for a consistency proof from.
     /// `None` for a root this history never had. Constant-time against the
     /// index every [`WindowState`] keeps of its own roots.
@@ -2616,6 +2664,24 @@ mod tests {
         StateRoot(node.window().history().get_root_as_of(leaves).unwrap())
     }
 
+    /// Every root the history has had opens to its pair, the pair signs as
+    /// that root, and the genesis leaf is the newest of the genesis root.
+    #[test]
+    fn roots_open_to_their_ledger_refs() {
+        let mut node = archival_test_node(2);
+        node.ingest_block(1, [block(&[1])]);
+        node.ingest_block(2, [block(&[2])]);
+        for leaves in 1..=3 {
+            let root = root_at(&node, leaves);
+            let at = node.ledger_ref_of(&root).unwrap();
+            assert_eq!((at.n, StateRoot::of(&at)), (leaves, root));
+        }
+        assert_eq!(node.ledger_ref_of(&StateRoot([7; 32])), None);
+        let genesis = node.retained_block_commitment(0).unwrap();
+        assert!(genesis.newest(&StateRoot::genesis().digest()));
+        assert!(!genesis.newest(&node.root().digest()));
+    }
+
     /// A signed DA payload carrying the fixture sigils for `indices`.
     fn block(indices: &[u128]) -> Vec<u8> {
         bundle(&indices.iter().map(|i| sigil(*i)).collect::<Vec<_>>())
@@ -2625,7 +2691,7 @@ mod tests {
         Ledger::new_for_testing(LedgerConfig::new(uniqueness_window))
     }
 
-    /// The tip history leaf carries the *live* window SMT root: the leaf is
+    /// The tip history leaf carries the *live* window root: the leaf is
     /// recorded after the block's nullifiers are applied and after expiry, so
     /// the snapshot is current, not lagging the window by `B`. What reaches `B`
     /// back is a snapshot's non-inclusion *coverage*, not its age.
@@ -2662,7 +2728,7 @@ mod tests {
     }
 
     /// Blocks without accepted sigils advance `last_height` but not the
-    /// history MMR, so the tip leaf's height is the last *nullifier-bearing*
+    /// history tree, so the tip leaf's height is the last *nullifier-bearing*
     /// height — what a verifier must reconstruct the leaf with.
     #[test]
     fn tip_leaf_carries_the_bearing_height_not_the_last_height() {
@@ -2835,14 +2901,14 @@ mod tests {
         // One more nullifier-bearing block makes the next one block `1 + B`
         // (B=2): the window `(n − B, n]` for that block no longer holds block
         // 1, so its nullifier is spendable again exactly `B` blocks on, even
-        // though the SMT still holds it until the block is recorded.
+        // though the window still holds it until the block is recorded.
         node.ingest_block(1001, [block(&[2])]);
         assert!(node.window().is_spent(&sigil(1).nullifier()));
         assert!(!node.nullifier_is_spent(&sigil(1).nullifier()));
         assert!(node.nullifier_is_spent(&sigil(2).nullifier()));
         let outcome = node.ingest_block(1002, [block(&[1, 2])]);
         assert_eq!((outcome.accepted, outcome.rejected), (1, 1));
-        // The committed SMT at that block holds exactly the last B blocks.
+        // The committed window at that block holds exactly the last B blocks.
         assert!(node.window().is_spent(&sigil(1).nullifier()));
         assert!(node.window().is_spent(&sigil(2).nullifier()));
         assert_eq!(node.sigils().log().blocks(), 4);
@@ -2979,7 +3045,7 @@ mod tests {
 
     #[test]
     fn rejects_a_sigil_whose_anchor_is_a_or_more_blocks_stale() {
-        // `uniqueness_window` well above `A` so nothing expires from the SMT
+        // `uniqueness_window` well above `A` so nothing expires from the window
         // mid-test — this is about the anchor-freshness check, not the
         // uniqueness window.
         let mut node = archival_test_node(MAX_ANCHOR_AGE * 2);
@@ -3349,7 +3415,7 @@ mod tests {
         assert!(!gapped.verify(&history_root, &fresh, &StateRoot::genesis(), 2));
 
         // A tile whose claimed ordinal is moved (to fake coverage) fails,
-        // because the ordinal is bound into its history-MMR proof.
+        // because the ordinal is bound into its history-tree proof.
         let mut forged = node
             .range_non_inclusion(&fresh, &StateRoot::genesis(), &node.root())
             .unwrap();
@@ -3535,7 +3601,7 @@ mod tests {
 
     /// `anchor_is_fresh` is the ingest rule asked ahead of time: the last
     /// `A` roots are fresh, the one before them is not, and a root the
-    /// ledger never had — the all-zero root of an MMR without its genesis
+    /// ledger never had — the all-zero root of a history tree without its genesis
     /// leaf included — never is.
     #[test]
     fn anchor_freshness_matches_the_ingest_rule() {
@@ -3740,7 +3806,7 @@ mod tests {
         // sigil-root field is the network's identity.
         let opened = node.retained_block_commitment(0).unwrap();
         assert_eq!(opened.sigil_root, config.network().0);
-        assert!(opened.verify_tip(&genesis.digest()));
+        assert!(opened.newest(&genesis.digest()));
         node.commit_block(
             1,
             [1u8; 32],
@@ -3813,9 +3879,9 @@ mod tests {
         let opened = node.retained_block_commitment(0).unwrap();
         assert_eq!(opened.sigil_root, config.network().0);
         assert_eq!(opened.leaf(), genesis_leaf(&config.network()));
-        assert!(opened.verify_tip(&genesis.digest()));
+        assert!(opened.newest(&genesis.digest()));
         let first = node.retained_block_commitment(1).unwrap();
-        assert!(first.verify_tip(&node.root_after(1).unwrap().digest()));
+        assert!(first.newest(&node.root_after(1).unwrap().digest()));
         // A pruned ledger serves nothing past its retention.
         let mut pruned = Ledger::<Pruned>::new_for_testing(config);
         for height in 1..=4u32 {
@@ -3826,7 +3892,7 @@ mod tests {
         assert!(pruned.retained_block_commitment(3).is_some());
     }
 
-    /// The layout is unchanged by count-bound MMR roots. The saved consensus
+    /// The layout is unchanged by count-bound history roots. The saved consensus
     /// must reject old-root data before restoration can trim its crash tail.
     #[test]
     fn old_root_consensus_is_refused_before_restoring_same_format_files() {
@@ -4835,7 +4901,7 @@ mod tests {
             (node.root(), node.cursor().unwrap())
         };
 
-        // Reopen from disk: spent nullifiers, the cursor, and the MMR/SMT roots
+        // Reopen from disk: spent nullifiers, the cursor, and the history and window roots
         // all survive.
         let node = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
         assert!(node.window().is_spent(&sigil(1).nullifier()));
@@ -5172,7 +5238,7 @@ mod tests {
     #[test]
     fn open_rejects_a_changed_consensus_window() {
         // Reopening a checkpointed ledger under a different B would silently
-        // rebuild an SMT root that diverges from consensus; open must refuse.
+        // rebuild an window root that diverges from consensus; open must refuse.
         let dir = std::env::temp_dir().join("scsv_ledger_window_change_test");
         let _ = std::fs::remove_dir_all(&dir);
 
@@ -5207,7 +5273,7 @@ mod tests {
             ledger.root()
         };
 
-        // Simulate a crash: ingest block 2 into the MMR files WITHOUT
+        // Simulate a crash: ingest block 2 into the history files WITHOUT
         // checkpointing (ingest_block does not update the sidecar).
         {
             let mut ledger = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
@@ -5215,7 +5281,7 @@ mod tests {
         }
 
         // Reopen: the un-checkpointed block-2 append is truncated away, so the
-        // MMR/SMT roots match the checkpointed 1-block state — and the sigil
+        // history and window roots match the checkpointed 1-block state — and the sigil
         // log rolled back with the history leaves rather than keeping a block
         // the tree no longer commits to.
         let mut reopened = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
@@ -5229,7 +5295,7 @@ mod tests {
         );
 
         // Re-ingesting block 2 now yields a clean 2-block state — no double
-        // append (which would diverge the MMR root).
+        // append (which would diverge the history root).
         reopened.commit_block(2, [2u8; 32], [block(&[2])]).unwrap();
         let mut clean = Ledger::<Archival>::new_for_testing(config);
         clean.ingest_block(1, [block(&[1])]);
@@ -5241,13 +5307,13 @@ mod tests {
 
     #[test]
     fn open_discards_mmr_appends_from_a_crash_before_the_first_checkpoint() {
-        // A crash during the very FIRST commit_block can leave the MMR files
+        // A crash during the very FIRST commit_block can leave the history files
         // fsync'd but no sidecar written. Reopen must not trust those files.
         let dir = std::env::temp_dir().join("scsv_ledger_first_crash_test");
         let _ = std::fs::remove_dir_all(&dir);
         let config = LedgerConfig::new(8);
 
-        // Ingest block 1 into the MMR/history files WITHOUT ever checkpointing
+        // Ingest block 1 into the history files WITHOUT ever checkpointing
         // (no sidecar is written) — i.e. a crash before the first save.
         {
             let mut ledger = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
@@ -5494,7 +5560,7 @@ mod tests {
     }
 
     /// A reopened ledger matches one fed the same blocks in memory: the
-    /// signed root, the window SMT, and the retained blocks.
+    /// signed root, the window, and the retained blocks.
     fn assert_same_ledger<I: SigilStore, J: SigilStore>(disk: &Ledger<I>, mem: &Ledger<J>) {
         assert_eq!(disk.root(), mem.root());
         assert_eq!(

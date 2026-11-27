@@ -1,5 +1,5 @@
-//! Every node shape keeps the same [`WindowState`] — the non-inclusion SMT
-//! over the last `B` nullifier-bearing blocks and the history MMR over their
+//! Every node shape keeps the same [`WindowState`] — the non-inclusion window
+//! over the last `B` nullifier-bearing blocks and the history tree over their
 //! per-block leaves — so every shape signs an identical
 //! [`StateRoot`](super::StateRoot). Shapes differ only in whether they keep
 //! the **sigil records** behind those leaves:
@@ -28,16 +28,16 @@ use crate::ledger::accumulator::{
 use crate::ledger::history_leaf;
 use crate::ledger::sigil_log::{SigilLog, SigilRecord};
 
-/// Subdirectory holding the history MMR's files.
+/// Subdirectory holding the history tree's files.
 const HISTORY_DIR: &str = "history";
 
-/// The window side of a ledger's state: the sliding non-inclusion SMT and the
-/// history MMR over the per-block leaves. Every node shape maintains both.
+/// The window side of a ledger's state: the sliding non-inclusion window and the
+/// history tree over the per-block leaves. Every node shape maintains both.
 #[derive(Default)]
 pub struct WindowState {
     smt: Window,
     history: History,
-    /// Every root the history MMR has had, by root — what lets a client
+    /// Every root the history tree has had, by root — what lets a client
     /// address history by root alone. Complete from the moment a ledger is
     /// open: [`Self::truncate_history`], which every open ends its restore
     /// with, indexes the history it keeps, and [`Self::record_history`]
@@ -50,7 +50,7 @@ pub struct WindowState {
     roots: std::sync::Mutex<RootIndex>,
 }
 
-/// The roots the history MMR has had, keyed by root, and the leaf count the
+/// The roots the history tree has had, keyed by root, and the leaf count the
 /// index is complete up to.
 #[derive(Default)]
 struct RootIndex {
@@ -63,7 +63,7 @@ impl WindowState {
         History::check_files(&dir.join(HISTORY_DIR), leaves, nodes)
     }
 
-    /// Open the disk-backed part (the history MMR). The SMT is bounded by
+    /// Open the disk-backed part (the history tree). The window is bounded by
     /// the consensus window and rebuilt from the retained blocks via
     /// [`Self::apply`], so it is never persisted.
     pub fn open(dir: &Path) -> io::Result<Self> {
@@ -92,8 +92,8 @@ impl WindowState {
         self.smt.retrieve(&Window::key_of(&nullifier.0)).is_some()
     }
 
-    /// Record the block's history leaf — its height, the post-block SMT root,
-    /// and its sigil-tree root — into the history MMR. Called once per
+    /// Record the block's history leaf — its height, the post-block window root,
+    /// and its sigil-tree root — into the history tree. Called once per
     /// nullifier-bearing block, after apply + expiry.
     pub fn record_history(&mut self, height: u32, sigil_root: &Digest) {
         self.history
@@ -125,7 +125,7 @@ impl WindowState {
         roots.indexed = tip;
     }
 
-    /// The leaf count at which the history MMR had `root` — the point a
+    /// The leaf count at which the history tree had `root` — the point a
     /// client holding only a root needs to ask for a consistency proof from.
     /// `None` for a root this history never had. A map lookup on an open
     /// ledger, whose index is complete; a state opened without the restore
@@ -135,13 +135,13 @@ impl WindowState {
         self.roots.lock().unwrap().by_root.get(root).copied()
     }
 
-    /// The history MMR's `(leaf_count, node_count)`, for the
+    /// The history tree's `(leaf_count, node_count)`, for the
     /// crash-consistency checkpoint.
     pub fn history_counts(&self) -> (u64, u64) {
         (self.history.leaf_count(), self.history.node_count())
     }
 
-    /// Truncate the history MMR back to a checkpoint, and index the roots
+    /// Truncate the history tree back to a checkpoint, and index the roots
     /// of the history kept. This is the last step of restoring a ledger
     /// that is being opened, before anything is served from it, so the pass
     /// over the history is made here and not by whoever first asks about a
@@ -153,13 +153,13 @@ impl WindowState {
         Ok(())
     }
 
-    /// The live window SMT — the newest snapshot, and what grid-snapshot
+    /// The live window — the newest snapshot, and what grid-snapshot
     /// persistence reads at commit time.
     pub fn smt(&self) -> &Window {
         &self.smt
     }
 
-    /// The history MMR — the ledger accumulator the validator signs.
+    /// The history tree — the ledger accumulator the validator signs.
     pub fn history(&self) -> &History {
         &self.history
     }
@@ -186,13 +186,13 @@ pub enum SigilCheckpoint {
     Log { records: u64, blocks: u64 },
 }
 
-/// The sigil records a node keeps behind the history MMR's leaves. Every shape
+/// The sigil records a node keeps behind the history tree's leaves. Every shape
 /// maintains the same accumulators and signs the same root; this axis only
 /// decides whether the node can *serve* sigil inclusion proofs, which is a
 /// compile-time capability rather than a runtime `Option`.
 pub trait SigilStore: Default + Sized {
     /// Record a nullifier-bearing block's accepted sigils, with the height and
-    /// post-block SMT root its history leaf binds.
+    /// post-block window root its history leaf binds.
     fn append_block(&mut self, height: u32, smt_root: &Digest, sigils: &[SigilRecord]);
 
     /// Whether this shape still keeps the block at `ordinal` once it has
@@ -215,12 +215,12 @@ pub trait SigilStore: Default + Sized {
     /// including a crash during the very first commit, which can leave files
     /// fsync'd but no sidecar — so the state must reset to empty rather than
     /// trust on-disk files that would be re-ingested and double-appended.
-    /// `history_leaves` is the restored history MMR leaf count the store must
+    /// `history_leaves` is the restored history tree leaf count the store must
     /// match block-for-block.
     ///
     /// Errors if the checkpoint was written by a *different* shape: switching
     /// shapes over one data directory would silently strand (or fabricate)
-    /// sigil records the history MMR commits to.
+    /// sigil records the history tree commits to.
     fn restore(
         &mut self,
         checkpoint: Option<SigilCheckpoint>,
@@ -329,7 +329,7 @@ impl SigilStore for Archival {
         if blocks != history_leaves {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "sigil checkpoint block count differs from the history MMR; \
+                "sigil checkpoint block count differs from the history tree; \
                  this data directory cannot be resumed — re-sync into a fresh directory",
             ));
         }
@@ -342,7 +342,7 @@ impl SigilStore for Archival {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "sigil log has {} blocks over {} records, but the history MMR has \
+                    "sigil log has {} blocks over {} records, but the history tree has \
                      {history_leaves} leaves; this data directory cannot be resumed — re-sync \
                      from the DA layer into a fresh directory",
                     self.log.blocks(),

@@ -1,4 +1,4 @@
-//! Exclusion proofs: a nullifier is absent from the uniqueness-window SMTs
+//! Exclusion proofs: a nullifier is absent from the uniqueness windows
 //! covering the range from `Σ.anchor` to some later root of the account's
 //! own history.
 //!

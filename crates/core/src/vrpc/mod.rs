@@ -3,21 +3,21 @@
 //! verifies under.
 //!
 //! A wallet building a transaction must show its nullifier has not already
-//! been spent — a non-inclusion proof against the ledger's sliding SMT
-//! window, anchored at the tip leaf of the history MMR. The vRPC runs
+//! been spent — a non-inclusion proof against the ledger's sliding
+//! window, anchored at the tip leaf of the history tree. The vRPC runs
 //! a pruned [`Ledger<Pruned>`]: it scans the DA layer (like the publisher)
 //! but keeps no sigil records, so it is cheap to run and can be replicated.
 //!
 //! # Consensus window `B` vs. retention `B'`
 //!
 //! There is ONE consensus window `B` ([`VrpcConfig::uniqueness_window`]) — every
-//! node expires nullifiers from the SMT after `B` nullifier-bearing blocks,
-//! so all nodes agree on the SMT root. What distinguishes a vRPC is
+//! node expires nullifiers from the window after `B` nullifier-bearing blocks,
+//! so all nodes agree on the window root. What distinguishes a vRPC is
 //! *retention* `B'` ([`VrpcConfig::retention`]): it keeps exactly the
 //! last `B'` nullifier-bearing blocks. A proof is servable while its
 //! ingredient blocks remain — sigil inclusion over the whole deque, and
 //! lifetime-uniqueness range tiles for every grid window still fully
-//! retained, however long ago those windows expired from the live SMT. See
+//! retained, however long ago those windows expired from the live window. See
 //! [`RangeNonInclusionResponse`].
 //!
 //! # Trust
@@ -81,7 +81,7 @@ pub struct VrpcConfig {
 
 /// A verifiable-RPC service, generic over its ledger shape: pruned
 /// ([`Vrpc`], the common standalone form) or full ([`FullVrpc`], sharing one
-/// ledger with an archive — the MMR history rides along in the same state).
+/// ledger with an archive — the history tree rides along in the same state).
 pub struct VrpcService<S: SigilStore> {
     config: VrpcConfig,
     ledger: SharedLedger<S>,
@@ -113,7 +113,7 @@ impl<S: SigilStore> VrpcService<S> {
     }
 
     /// A vRPC whose window + scan cursor persist to (and reload from) `dir`, so
-    /// it resumes after a restart. The SMT itself is rebuilt from the retained
+    /// it resumes after a restart. The window itself is rebuilt from the retained
     /// window on open.
     pub fn open(config: VrpcConfig, dir: PathBuf) -> io::Result<Self> {
         Ok(Self::with_ledger(
@@ -594,8 +594,8 @@ impl NonInclusionResponse {
 /// A [`RangeNonInclusion`] bundled with the root it verifies against:
 /// `nullifier` was absent from the consensus window across every
 /// nullifier-bearing block from the account's anchor to that root — provable
-/// however long ago the anchor was, because each tile's historical SMT root is
-/// committed in the root's history MMR.
+/// however long ago the anchor was, because each tile's historical window root is
+/// committed in the root's history tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RangeNonInclusionResponse {
     /// The nullifier this proves was absent across the range.
@@ -1121,7 +1121,7 @@ mod tests {
             ),
             (
                 2569,
-                "cd9398d64987c50b58fb2966e711c5127baabc2dbe71491b4411c3b777e31024".to_string()
+                "63a80220692da93ea348e4240fc544d4d390346d0e8e45c6a48ded78fb5bdce9".to_string()
             )
         );
     }
@@ -1260,7 +1260,7 @@ mod tests {
         // Window side: spent, so no non-inclusion, and inclusion serves.
         assert!(!vrpc.non_inclusion(nullifier).verify(&nullifier));
         assert!(vrpc.inclusion(nullifier).unwrap().verify(&nullifier));
-        // History side (MMR, via the archive API) — same ledger, same ingest.
+        // History side (the history tree, via the archive API) — same ledger, same ingest.
         assert!(
             ArchiveApi::inclusion(&vrpc, nullifier)
                 .unwrap()

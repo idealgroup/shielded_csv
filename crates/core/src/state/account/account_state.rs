@@ -134,21 +134,20 @@ pub struct AccountRecord {
     /// existed any earlier than, per the ID binding.
     pub anchor: StateRoot,
     /// The root of the received-coins accumulator — the spec's
-    /// `incomingCoinAccumulator`: a sparse Merkle tree keyed by coin
-    /// identifier and holding each coin's whole leaf, so a repeated
+    /// `incomingCoinAccumulator`: an indexed Merkle tree of the coin
+    /// identifiers' keys in arrival order ([`ReceivedCoins`]), so a repeated
     /// identifier is refused by non-inclusion whatever payee or time it is
-    /// presented with, and every received coin's terms and time stay bound: a
-    /// fork rollback has to find which credits sat in the rolled-back
-    /// history, and it is the coin's time that says so. Updated from a
-    /// non-inclusion proof ([`Self::receive`]); the coins themselves are the
-    /// [`AccountState`]'s.
+    /// presented with. It binds the identifiers only: a coin's terms and
+    /// time are the [`AccountState`]'s, which holds the coins. Updated from
+    /// a proven insert ([`Self::receive`]).
     pub received: ReceivedCoinsRoot,
     /// The sent-coins accumulator — the spec's `sentCoins` and
-    /// `finalisedOutgoingCoins` in one append-only MMR over every coin this
-    /// account has sent, in sending order — reduced to its frontier
-    /// ([`SentFrontier`], the MMR's peaks): the root in the form that admits
-    /// an append, so a coin is added without the list ([`Self::send`]). The commitment binds the
-    /// bagged root ([`Self::sent_root`]); a coin proof opens one leaf against
+    /// `finalisedOutgoingCoins` in one append-only tree over every coin this
+    /// account has sent, in sending order ([`SentCoins`]) — reduced to its
+    /// frontier ([`SentFrontier`], the path of its first free position): the
+    /// root in the form that admits an append, so a coin is added without
+    /// the list ([`Self::send`]). The commitment binds the root, which binds
+    /// the count ([`Self::sent_root`]); a coin proof opens one leaf against
     /// it. A leaf never changes once appended.
     pub sent: SentFrontier,
 }
@@ -186,8 +185,8 @@ impl AccountRecord {
         self.received
     }
 
-    /// The root of the sent-coins accumulator: the peaks bagged. The empty
-    /// root when nothing has been sent.
+    /// The root of the sent-coins accumulator, bound to its count. The empty
+    /// tree's root when nothing has been sent.
     pub fn sent_root(&self) -> SentCoinsRoot {
         SentCoinsRoot(SentCoins::frontier_root(&self.sent))
     }

@@ -826,7 +826,7 @@ impl Proofs {
                     return Ok(None);
                 };
                 let opening = &range.response.range.anchor_block;
-                if range.response.root != *end || !opening.verify_tip(&end.digest()) {
+                if range.response.root != *end || !opening.newest(&end.digest()) {
                     return Err(Error::InvalidProof(
                         "a range non-inclusion proof does not open the root asked for",
                     ));

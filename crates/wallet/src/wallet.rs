@@ -28,7 +28,7 @@
 //!   transition and which the identity binds.
 //!
 //! The ID's accumulator is the **ledger's [`StateRoot`] digest** at creation —
-//! the history MMR root, the one append-only, consistency-provable commitment
+//! the history tree root, the one append-only, consistency-provable commitment
 //! every node shape signs (see [`Wallet::generate_at`]). Because it is a
 //! creation *lower bound* rather than a freshness requirement, `generate`
 //! never needs connectivity: it takes the best root the device knows
@@ -849,7 +849,7 @@ impl Wallet {
     /// `root`'s digest — the best accumulator the device knows, cached from a
     /// prior sync or fetched now.
     ///
-    /// The ID binds the ledger accumulator (the history MMR root): it is
+    /// The ID binds the ledger accumulator (the history tree root): it is
     /// append-only, so the bound root stays provable as an ancestor of any
     /// later signed root by a consistency proof — the spec's *Update Global
     /// Accumulator* check — and every node shape signs it.
@@ -5773,7 +5773,7 @@ mod tests {
             ),
             (
                 8228,
-                "1d8f454a2c9f7cc4846352abba72833224d87f641b72bdff57356f03aa9886de".to_string()
+                "8845bbe9a6f57f9ca28dee649190af0509c782d5f224da91e831d854397c6645".to_string()
             )
         );
     }

@@ -153,7 +153,7 @@ pub struct ArchiveSection {
     pub enable: Option<bool>,
     /// Address the archive binds its REST API on.
     pub addr: Option<String>,
-    /// Directory to persist the MMR + scan cursor in.
+    /// Directory to persist the history tree + scan cursor in.
     pub data_dir: Option<PathBuf>,
     /// Whether to persist materialized grid window snapshots under `data_dir`
     /// (default `true`). They make historical/range proofs cheap to serve but

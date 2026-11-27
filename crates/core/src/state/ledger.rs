@@ -5,7 +5,7 @@
 //! [`Ledger<Archival>`] with the [`ValidatorKey`] that attests its roots, and
 //! wires the pair into the `Claim`/`State` abstraction: it implements
 //! [`State`] for [`Sigil`] claims with real [`SignedRoot`] validity proofs and
-//! real inclusion (MMR) / non-inclusion (SMT) proofs against its roots.
+//! real inclusion (history tree) / non-inclusion (gap tree) proofs against its roots.
 
 use crate::claim::sigil::PublisherKey;
 use crate::{
@@ -115,7 +115,7 @@ impl State for Validator {
     }
 
     /// Prove the sigil's nullifier is *not* included in the ledger's recent
-    /// window (SMT), i.e. it is unique — the tip window tile.
+    /// window (gap tree), i.e. it is unique — the tip window tile.
     fn prove_claim_uniqueness(
         &self,
         pubkey: &PublicKey,
@@ -196,7 +196,7 @@ mod tests {
         let nullifier = spent.nullifier();
         assert!(proof.verify(&nullifier));
 
-        // The MMR leaf commits to the whole sigil, so swapping in a *different*
+        // The history leaf commits to the whole sigil, so swapping in a *different*
         // account-state commitment breaks the proof even though the nullifier
         // and the Merkle path are untouched — an inclusion proof attests
         // which transition was accepted, not merely that a nullifier appeared.

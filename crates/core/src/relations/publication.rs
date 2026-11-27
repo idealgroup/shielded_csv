@@ -1,6 +1,6 @@
 //! Publication proofs: a sigil is included in the consensus accumulator.
 //!
-//! [`SigilInclusion::verify`] does the local merkle/MMR work,
+//! [`SigilInclusion::verify`] does the local Merkle-path work,
 //! hash-only, against the `ledger_state` its caller supplies — the root the
 //! publication is claimed under, `ℓ_pub`, which the caller
 //! ([`super::prepare_sigil::verify_sigil`]) separately proves an append-only

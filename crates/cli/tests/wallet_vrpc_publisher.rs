@@ -325,7 +325,7 @@ async fn publish_pending(
 #[tokio::test]
 async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     // A deliberately tiny consensus window B=2, with A = B, so history
-    // expires from the SMT quickly; the vRPC retains B'=4 and the archive
+    // expires from the window quickly; the vRPC retains B'=4 and the archive
     // keeps everything.
     const B: u32 = 2;
     let da = MemoryDa::default();
@@ -522,7 +522,7 @@ async fn publish_scan_ingest_attributes_the_configured_publisher() {
     assert_eq!(outcome.publishers, vec![identity]);
 
     // ...and an inclusion proof carries that attribution to the client, bound
-    // into the MMR leaf: re-labelling it breaks verification.
+    // into the history leaf: re-labelling it breaks verification.
     let response = archive.inclusion(nullifier).unwrap();
     assert!(response.verify(&nullifier));
     assert_eq!(response.inclusion.record.publisher, identity);

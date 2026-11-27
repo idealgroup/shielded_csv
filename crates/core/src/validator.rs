@@ -421,7 +421,7 @@ mod tests {
         assert_eq!(message.as_ref(), &hash(crate::hash::Untagged, &[&preimage]));
         assert_eq!(
             hex::encode(message.as_ref()),
-            "f70fbdb42b71dbc7ab050a2365c4edb2f20f1b4022881a6cb5de3737635a863a"
+            "1b60c8430ae8a994ced610d75367266406fca71c3b2b05c1cc3b655c7b7a343e"
         );
     }
 
