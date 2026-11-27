@@ -87,7 +87,7 @@ use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
     Binding, Checks, Delivered, Destination, Disclosure, Event, Gift, GiftStatus,
     LedgerStateAdvance, Listed, Origin, PaymentOutcome, PreparedGiftSweep, Publication,
-    RatchetOutcome, Ratcheted, Recipient,
+    RatchetOutcome, Ratcheted, Recipient, RequestPaid,
 };
 use glass_wallet::storage::{MemoryStorage, Storage, StorageError};
 use glass_wallet::transport::{
@@ -1594,6 +1594,51 @@ impl GlassWallet {
         let service = self.service()?;
         let request = service.parse_request(&request).map_err(error)?;
         Ok(request.courier.is_some() && service.can_attach_card(&request.opening))
+    }
+
+    /// How this wallet's own `request` (text) stands, from its history
+    /// (`WalletService::request_status`): `{ received, payments: [{ id,
+    /// amount }], pending, status }`, `received` what confirmed payments at
+    /// its address brought, `pending` what coins handed over to it pending
+    /// their sigil would bring, and `status` `open`, `partly_paid` or
+    /// `paid`, by confirmed payments alone. The amounts are decimal
+    /// strings: what an address reused for many payments received can pass
+    /// what a JavaScript number holds exactly. Front ends show this rather
+    /// than sums of their own, which a restored wallet's history may not
+    /// bear out.
+    pub fn request_status(&self, request: String) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct Payment {
+            id: u64,
+            amount: String,
+        }
+        #[derive(Serialize)]
+        struct View {
+            received: String,
+            payments: Vec<Payment>,
+            pending: String,
+            status: &'static str,
+        }
+        let service = self.service()?;
+        let request = service.parse_request(&request).map_err(error)?;
+        let status = service.request_status(&request);
+        to_js(&View {
+            received: status.received.0.to_string(),
+            payments: status
+                .payments
+                .into_iter()
+                .map(|(id, amount)| Payment {
+                    id,
+                    amount: amount.0.to_string(),
+                })
+                .collect(),
+            pending: status.pending.0.to_string(),
+            status: match status.state {
+                RequestPaid::Open => "open",
+                RequestPaid::PartlyPaid => "partly_paid",
+                RequestPaid::Paid => "paid",
+            },
+        })
     }
 
     /// Whether the publisher's receipt for the pending sigil is held, which

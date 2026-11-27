@@ -1732,6 +1732,26 @@ impl<P: AccountProver> Wallet<P> {
         &self.incoming
     }
 
+    /// What the coins waiting to be received at `address` would bring: each
+    /// coin once, however many sigil candidates hand it over (a replacement
+    /// shares the coin, [`Self::incoming`]).
+    pub fn pending_at(&self, address: Address) -> Value {
+        let mut coins = Vec::new();
+        Value(
+            self.incoming
+                .iter()
+                .filter(|i| i.pending.coin.recipient == address)
+                .filter(|i| {
+                    let code = CoinCode::new(&i.pending.coin);
+                    let fresh = !coins.contains(&code);
+                    coins.push(code);
+                    fresh
+                })
+                .map(|i| i.pending.coin.amount.0)
+                .sum(),
+        )
+    }
+
     /// Drop only this sigil's candidates. A replacement shares its nullifier.
     pub fn drop_incoming(&mut self, sigil: &Sigil) -> Vec<IncomingCoin<P>> {
         let (dropped, kept) = std::mem::take(&mut self.incoming)
@@ -6135,6 +6155,8 @@ mod tests {
         assert!(!bob.receive_pending(old.clone(), None).unwrap());
         let mut bob = Wallet::from_keyfile(&bob.to_keyfile()).unwrap();
         assert_eq!(bob.incoming().len(), 2);
+        // Two candidates, one coin: it would bring its amount once.
+        assert_eq!(bob.pending_at(bob.address()), Value(3));
         bob.drop_incoming_coin(&old);
         assert_eq!(bob.incoming()[0].pending, replacement);
         bob.receive_pending(old.clone(), None).unwrap();

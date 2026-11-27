@@ -582,6 +582,32 @@ pub struct Disclosure {
     pub attach_card: bool,
 }
 
+/// How a request of this wallet's own stands
+/// ([`WalletService::request_status`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestStatus {
+    /// What the confirmed payments at its address brought, together.
+    pub received: Value,
+    /// Those payments: their history ids and amounts, oldest first.
+    pub payments: Vec<(u64, Value)>,
+    /// What coins handed over to its address, pending their sigil, would
+    /// bring: announced, not yet received.
+    pub pending: Value,
+    pub state: RequestPaid,
+}
+
+/// Whether a request of this wallet's own is answered, by confirmed
+/// payments alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestPaid {
+    /// Nothing received.
+    Open,
+    /// Less than its amount received.
+    PartlyPaid,
+    /// Its amount received, or anything for a request of any amount.
+    Paid,
+}
+
 /// What a [`WalletService::pay`] did.
 #[derive(Debug)]
 pub struct Paid {
@@ -2395,6 +2421,39 @@ impl<P: AccountProver> WalletService<P> {
     /// The transfer history, oldest first.
     pub fn history(&self) -> &[Transfer] {
         self.wallet.history()
+    }
+
+    /// How this wallet's own `request` stands ([`RequestStatus`]): the
+    /// coins received at its address, which a verified proof credited,
+    /// and those handed over pending their sigil, from this wallet's own
+    /// history, whatever was recorded of it elsewhere. A request issued
+    /// again at the same address shares its payments.
+    pub fn request_status(&self, request: &PaymentRequest) -> RequestStatus {
+        let address = request.opening.address();
+        let payments: Vec<(u64, Value)> = self
+            .wallet
+            .history()
+            .iter()
+            .filter(|t| t.direction == Direction::Received && t.counterparty == address)
+            .map(|t| (t.id, t.amount))
+            .collect();
+        let received = Value(payments.iter().map(|(_, amount)| amount.0).sum());
+        // Each coin once, under however many sigil candidates it waits.
+        let pending = self.wallet.pending_at(address);
+        // Nothing received is open, whatever it asks (a request for zero
+        // included); otherwise paid once what it asks has come in.
+        let state = match request.amount {
+            _ if received.0 == 0 => RequestPaid::Open,
+            Some(asked) if received.0 >= asked.0 => RequestPaid::Paid,
+            None => RequestPaid::Paid,
+            _ => RequestPaid::PartlyPaid,
+        };
+        RequestStatus {
+            received,
+            payments,
+            pending,
+            state,
+        }
     }
 
     /// Payments handed to this wallet pending their sigil's publication,

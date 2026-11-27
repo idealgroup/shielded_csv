@@ -34,7 +34,8 @@ use glass_wallet::publisher::PublisherStatus;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
     Binding, Delivered, Destination, Disclosure, Error, Event, Gift, GiftStatus, Handoff,
-    LedgerStateAdvance, Listed, Origin, PaymentOutcome, RatchetOutcome, Recipient, Source,
+    LedgerStateAdvance, Listed, Origin, PaymentOutcome, RatchetOutcome, Recipient, RequestPaid,
+    Source,
 };
 use glass_wallet::storage::{MemoryStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
@@ -229,6 +230,31 @@ async fn pays_and_receives_through_the_service() {
     let (mut bob, _) = nodes.wallet().await;
     assert_eq!(alice.mint(Value(10)).await.unwrap(), Value(10));
     let to = bob.new_request(None, None).await.unwrap();
+    // The same address asked for an amount, as a request issued there again
+    // asks: its payments are the address's.
+    let five = PaymentRequest {
+        amount: Some(Value(5)),
+        ..to.clone()
+    };
+    let status = |bob: &WalletService, request| {
+        let status = bob.request_status(request);
+        (
+            status.received,
+            status.payments,
+            status.pending,
+            status.state,
+        )
+    };
+    assert_eq!(
+        status(&bob, &five),
+        (Value(0), vec![], Value(0), RequestPaid::Open)
+    );
+    // Nothing received is open, a request for zero included.
+    let zero = PaymentRequest {
+        amount: Some(Value(0)),
+        ..to.clone()
+    };
+    assert_eq!(status(&bob, &zero).3, RequestPaid::Open);
 
     // Send: offline, the coin pending its finalisation.
     let sent = alice.create_outgoing_coin(&to, Value(3)).await.unwrap();
@@ -293,6 +319,18 @@ async fn pays_and_receives_through_the_service() {
     );
     // The receiver links the coin to the sender's sigil at the coin's time.
     assert_eq!(bob.history()[0].txid, Some(fake_txid(0)));
+    // Received, by a verified proof: part of five, and all an any-amount
+    // request asks.
+    assert_eq!(
+        status(&bob, &five),
+        (
+            Value(3),
+            vec![(0, Value(3))],
+            Value(0),
+            RequestPaid::PartlyPaid
+        )
+    );
+    assert_eq!(status(&bob, &to).3, RequestPaid::Paid);
 
     // The same coin is refused a second time; a bare code never credits.
     let again: Handoff = proven.proof.to_string().parse().unwrap();
@@ -345,12 +383,31 @@ async fn pays_and_receives_through_the_service() {
     assert_eq!(receipts.pending, 1);
     assert_eq!(bob.incoming().count(), 1);
     assert_eq!(bob.balance(), Value(3));
+    // Handed over pending its sigil: announced, not received.
+    assert_eq!(
+        status(&bob, &five),
+        (
+            Value(3),
+            vec![(0, Value(3))],
+            Value(2),
+            RequestPaid::PartlyPaid
+        )
+    );
 
     // The sigil lands; Bob's next ledger-state update completes the coin.
     nodes.flush_and_scan().await;
     bob.update_ledger_state().await.unwrap();
     assert_eq!(bob.balance(), Value(5));
     assert_eq!(bob.incoming().count(), 0);
+    assert_eq!(
+        status(&bob, &five),
+        (
+            Value(5),
+            vec![(0, Value(3)), (1, Value(2))],
+            Value(0),
+            RequestPaid::Paid
+        )
+    );
     assert!(alice.ratchet_pending());
 
     // Alice's own ratchet follows; the payment stays delivered, and the

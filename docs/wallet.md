@@ -1650,7 +1650,17 @@ to `Declined`, `Cancelled` or `Dismissed`, so a replayed message changes nothing
 a payment settles any. A payment unmade as interrupted puts the records back as
 they were before it (`PaymentAttempt`), with the tombstones. The wallet's own QR
 requests (`new_request`) are not tracked by the wallet: the web app keeps its own
-list.
+list. How one stands is the wallet's to say all the same: `request_status(request)`
+(wasm `request_status`) reads the history for the coins received at its address,
+credited by a verified proof (`received`, and each as `payments`), and those
+handed over pending their sigil (`pending`, announced and not yet received), and
+calls it `Open`, `PartlyPaid` or `Paid` by the confirmed payments alone (anything
+received pays a request of any amount; nothing received is `Open`, a request
+for zero included). A coin waiting under more than one sigil candidate counts
+once in `pending`. A request issued again at the same address
+shares its payments. The web app shows that, not a sum it keeps: a wallet restored
+from an older backup, whose history lacks a payment, shows the request as that
+history has it.
 
 **Declines.** `dismiss_request(hash)` on a request open for one or more contacts
 also owes each of them a decline, and sends it at once, authenticated like a
@@ -1813,7 +1823,8 @@ payment to it tells who paid, `{ contact, name }`, or `null`; see **Names**),
 `set_contacts_courier(id, courier)`, `new_contact_card(id)`, and `pay` with
 `tell_sender`, `disclosure` (`{ tell, attach }`, `Recipient::expect`; a refusal
 carries `disclosureChanged` and `disclosureIndex`) and `require_unpaid` (a refusal
-carries `requestAlreadySettled`), and `can_attach_card(request)`.
+carries `requestAlreadySettled`), `can_attach_card(request)` and
+`request_status(request)`.
 
 
 ## Courier client
