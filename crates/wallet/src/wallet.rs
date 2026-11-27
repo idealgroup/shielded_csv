@@ -258,7 +258,8 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
 // Format 41 adds the keyfile's instance ([`Wallet::instance`]), which a
 // restore or an import makes afresh, so a copy put in place of another of the
-// same seed is told apart from it.
+// same seed is told apart from it, and the requests dismissed with an
+// introduction, by its card and their hashes.
 // Format 40 records the courier each card given with a payment names, and
 // keeps one record of each request a contact sent, with where its messages
 // were found, in place of the bounded received history, its decline queue
@@ -4981,8 +4982,8 @@ mod tests {
                 hex::encode(glass_core::hash::hash_bytes(&keyfile))
             ),
             (
-                1812,
-                "318e8e48632419ab96a767f4aa22df52bb4b86d784797f2be842b4af1bbf0b6e".to_string()
+                1813,
+                "cfcfa0de8f61b05d0845baea8d147e38ae142fa7fc1ab566b1af59b0303c0829".to_string()
             )
         );
     }

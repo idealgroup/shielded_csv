@@ -142,6 +142,34 @@ that closed, or whose queue write failed, before it marked a queued send
 done. A payment unmade as interrupted takes its transfers, and so its
 intents, with it, so asking again pays once.
 
+A `Recipient` may also carry `require_unpaid`, set for a request paid from where
+it was listed as open (an Activity row): before making any coin, `pay` checks the
+signed request's hash against the wallet's paid and dismissed records, and refuses
+a batch that names that request twice, with `Error::RequestAlreadySettled`. A
+listing left open in another tab, whose request this tab paid since, is refused
+rather than paid again. `Recipient::listed` names the listing itself
+(`Listed::Received`, a contact's request by its record id, or
+`Listed::Introduced`, one an introduction carried, by the introduction's card
+mailbox and the request hash), and `pay` refuses the same way unless that very
+listing still holds the request open: the contact's record still `Open`
+(not cancelled by the contact, declined or paid), or the introduction still
+waiting and still carrying it, and not recorded as dismissed from that introduction's
+card. A row left showing a request that was since cancelled, or whose introduction was
+dismissed (which records the request as dismissed from that card, and saves that, before
+it deletes the entries), is not paid from, in this copy of the wallet or another. Naming a listing asks for the
+`require_unpaid` check too, whatever the caller sets: a request listed as open is one
+paid from where it was listed.
+
+A failed `pay`, `give` or `withdraw` says what it did (`Error::payment_outcome`,
+the wasm's `paymentOutcome`): `Made` once its coins were saved
+(`PaymentAfterSpend`, `WithdrawalAfterSpend`), never to be made again, `Unknown`
+where storage could not confirm the outcome (`PaymentOutcomeUncertain`), and
+`NotMade` for every other failure, which made nothing in that call: a refusal
+before any coin (`IntentPaid`, `PaymentInterrupted`, `DisclosureChanged`,
+`RequestAlreadySettled`, a bad request or amount) or coins unmade. Front ends
+read the outcome there, not from the history, which another caller of the
+wallet may change between two reads.
+
 A failure to save the completed attempt reports an uncertain outcome. The browser
 keeps the queued intent for reconciliation. Nothing is awaited between that save
 and the return, so a caller cannot be stopped after the record is gone and before
@@ -1329,6 +1357,17 @@ introduction carries exactly the requests `hashes` (those the caller showed the 
 introduction with no request), checked in the same call that deletes the entries: a request that
 arrived after the caller looked makes it return false and delete nothing, so a dismissal never takes
 a request the user was not shown, and the caller shows the introduction again for a fresh decision.
+Before anything is deleted, the requests it carried are recorded as dismissed from that
+introduction (by its card's mailbox and each request's hash) and saved: another copy of the wallet
+that still shows the introduction (another tab) reads the record once the save reaches it, pays
+none of them from that listing (`Recipient::listed`), and lists none of them from that card again.
+The record is the introduction's alone: the same request a contact sent, which the introducer
+forwarded, stays open and payable from the contact's row. It holds once the introducer is
+accepted, from a later introduction: the dismissed request arriving again from that card, in
+another introduction or as the contact's own request to the card this wallet gave it (however
+many cards the contact has moved on since: its first card's mailbox is kept for good), is not
+listed as the new contact's either. A later copy of the wallet must keep every such record to
+replace the backup (`preserves_requests`), as it keeps the tombstones.
 The CLI's `contact introductions` lists each request's hash after the introduction's count, and
 `contact dismiss <mailbox> [<hash>...]` names them, refusing with an error if the pull it makes
 first found any other.
@@ -1405,7 +1444,28 @@ an accepted contact gets nothing (`tell_sender` decides, as before).
 the CLI passes, is the setting. `can_attach_card(recipient)` says whether a card
 could go at all (no accepted contact as payee, one awaiting confirmation of this
 wallet's acceptance included, and a courier for the card to name); front ends
-offer the choice only where it holds, and send the choice they showed. The card for a
+offer the choice only where it holds, and send the choice they showed. A card
+goes only with a coin handed over through a courier: a handoff file carries
+none. A payment handed over by file (`Destination::Manual` or
+`FileDownload`, or to a request naming no courier) that was to carry one,
+reviewed or asked for with `Some(true)`, is refused before anything is made
+(`Error::CardNeedsCourier`), and the setting gives such a payment none, so no
+card is issued and recorded that the payee never gets; the wasm
+`can_attach_card(request)` is false for a request naming no courier. A
+payment may carry what its payer reviewed (`Recipient::expect`, a `Disclosure`:
+`tell`, the contact told who paid as `attribution` named it with Tell on, or
+`None` for an anonymous payment, and `attach_card`), which then decides whom it
+tells and whether it carries a card, in place of `tell_sender` and `attach_card`.
+`pay` decides both again under its lock, before any coin or card is made, and
+refuses the whole payment with `Error::DisclosureChanged { index }` (the
+recipient's place in the batch) where it can no longer do what was reviewed: a
+contact to tell that `attribution` no longer names (another tab changed the
+contact, or the acceptance is not confirmed yet), or a card where
+`can_attach_card` no longer holds (another tab accepted the payee's introduction,
+say). The payer then reviews it again. It never discloses more than was
+reviewed: an anonymous payment stays anonymous, and one reviewed without a card
+carries none, whatever the sharing setting. `None`, which the CLI passes, asks
+for no check. The card for a
 pending contact is not the one the wallet made for that contact: that card goes in
 the contact's own introductions, and a payee that had added the wallet from it, and
 been accepted, would take a later such introduction as a request from the contact
@@ -1751,7 +1811,9 @@ payment to it tells who paid, `{ contact, name }`, or `null`; see **Names**),
 `history` (each sent payment's `payee`, the contact `payee(transfer)` names, and
 `pay_again_to`, the contact `pay_again_to(transfer)` names, or `null`),
 `set_contacts_courier(id, courier)`, `new_contact_card(id)`, and `pay` with
-`tell_sender`, and `can_attach_card(request)`.
+`tell_sender`, `disclosure` (`{ tell, attach }`, `Recipient::expect`; a refusal
+carries `disclosureChanged` and `disclosureIndex`) and `require_unpaid` (a refusal
+carries `requestAlreadySettled`), and `can_attach_card(request)`.
 
 
 ## Courier client

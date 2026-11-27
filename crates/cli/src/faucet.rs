@@ -1515,6 +1515,9 @@ impl Faucet {
             tell_sender: false,
             intent: None,
             attach_card: None,
+            expect: None,
+            require_unpaid: false,
+            listed: None,
         };
         let result = wallet.pay_deferred(vec![recipient]).await;
         let paid = wallet.history().len() > made;
@@ -1679,6 +1682,9 @@ impl Faucet {
                     tell_sender: false,
                     intent: None,
                     attach_card: None,
+                    expect: None,
+                    require_unpaid: false,
+                    listed: None,
                 })
                 .collect()
         };
