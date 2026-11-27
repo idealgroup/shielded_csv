@@ -6619,6 +6619,33 @@ async fn a_recipients_choice_overrides_the_sharing_setting() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A gift carries no card, whatever the wallet's sharing setting says.
+#[tokio::test]
+async fn a_gift_carries_no_card() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    alice.mint(Value(10)).await.unwrap();
+    alice.set_share_card(true).await.unwrap();
+    let issued = alice.wallet().addresses_issued();
+    let gift = Gift::generate(&network);
+    alice
+        .give(
+            &gift,
+            network.courier.clone().unwrap(),
+            Value(4),
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    let transfer = &alice.history()[0];
+    assert!(!transfer.card_shared);
+    assert_eq!(transfer.sender_card, None);
+    assert_eq!(alice.wallet().addresses_issued(), issued);
+    let _ = courier;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A card given with a payment keeps the courier it named: a delivery
 /// retried after the courier changed, or was cleared, carries the same
 /// card, and the card's mailbox is still collected there. Rotating the

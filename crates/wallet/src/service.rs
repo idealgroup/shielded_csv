@@ -2485,7 +2485,9 @@ impl<P: AccountProver> WalletService<P> {
             destination: None,
             tell_sender: false,
             intent: None,
-            attach_card: None,
+            // A gift carries no card: whoever opens it is no payee who
+            // could add this wallet as a contact.
+            attach_card: Some(false),
         };
         self.pay(vec![recipient], timeout, sleep).await
     }
@@ -2766,7 +2768,7 @@ impl<P: AccountProver> WalletService<P> {
                 destination: None,
                 tell_sender: false,
                 intent: None,
-                attach_card: None,
+                attach_card: Some(false),
             };
             // A sweep is resumed from the gift account's saved state, not
             // by its payment's id: its failure is the cause itself.
