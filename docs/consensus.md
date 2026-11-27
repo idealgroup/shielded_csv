@@ -1510,7 +1510,7 @@ hash, as version 18 does, changes the digest a receipt signs, and an earlier
 receipt then fails verification outright. The L1-sequenced demo, which
 starts its whole data directory over for status 65 or 66 under the same
 publisher key, has the same property for receipts. Publisher index format 7 stores compact bundle bodies and indexes outstanding bundles in publication
-order; format 8 adds the root under which an ingested bundle was refused whole for good; format 9 keys each carrier by its txid and payload together, with the generation it was sent or scanned for and its standing scan, indexed by batch; format 10 is the index under consensus version 23. The node rebuilds an older index from the log on startup. Version 5 introduced the DA-order candidate-selection rule; version 6 added
+order; format 8 adds the root under which an ingested bundle was refused whole for good; format 9 keys each carrier by its txid and payload together, with the generation it was sent or scanned for and its standing scan, indexed by batch; format 10 holds bundle ids under consensus version 23's unproven hash, which changed their values. The node rebuilds an older index from the log on startup. Version 5 introduced the DA-order candidate-selection rule; version 6 added
 durable replay-chain context and stable publication ordinals to persisted node
 state. Version 9 enforces the explicit scan origin during deferred replay and
 refuses earlier histories, which may already contain pre-origin publications.

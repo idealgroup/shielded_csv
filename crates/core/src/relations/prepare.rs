@@ -19,7 +19,8 @@
 //! refuses the other: [`Ratchet`](super::state_transition::ratchet) takes a
 //! prepared sigil only, a coin either. The prepare proof is not a
 //! transition: it produces no account state. Its public input is the
-//! prover's consensus window `B`.
+//! statement's one digest; the prover's consensus window `B` is carried
+//! beside it.
 
 use serde::{Deserialize, Serialize};
 

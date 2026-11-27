@@ -17,9 +17,9 @@ Read [wallet lifecycle](../../../docs/wallet.md) and the relevant part of
    mutation while pending is refused. `UnknownAnchor` keeps it pending;
    `StaleAnchor` requires authenticated death evidence before replacement.
    Never clear pending state merely because a request timed out.
-3. Trace receipt through `CoinProof`, the pinned validator and history proof,
-   recipient opening, and identifier-based replay check. A `CoinCode` is only
-   the sender's handle. A coin's time comes from the proof's account anchor.
+3. Trace receipt through `SentCoin::check`, the pinned validator and history
+   proof, recipient opening, and coin-ID replay check. A `CoinCode` is only
+   the sender's handle. A coin's time is its finalisation's publication ledger.
 4. For recovery changes, preserve the persisted pending sigil and its
    exclusion range, the account proof, coin witnesses, and counters. The seed
    does not restore the full wallet. `Wallet::build` reconstructs keys and
