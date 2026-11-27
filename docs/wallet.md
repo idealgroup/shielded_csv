@@ -1107,7 +1107,14 @@ that carries the account's secret.
   entry whose sweep has saved its account there is never set aside: that
   sweep found the gift, and every page opening resumes it.
   A claim takes its destination request before it waits for the gift, and
-  the wallet that issued it can be replaced or removed meanwhile. The browser
+  the wallet that issued it can be replaced or removed meanwhile. A claim is
+  the receiving wallet's that was open as it began (its view token,
+  `web/client/src/wallet-view.js`): every turn of that wallet's it takes, the
+  destination, the signature and the credit check, runs only while that wallet
+  is still the one open, so a wallet another tab installs before the
+  signature, another copy of the same seed included, stops the claim before
+  any destination is chosen in it, and the gift stays saved for a claim begun
+  in the wallet open then. The browser
   prepares the gift and checks its proofs before taking the receiving wallet's
   lock. Under that lock, it checks the destination against the current keyfile,
   signs the sweep and saves the pending sigil. Publication, ratcheting and
