@@ -185,7 +185,7 @@ pub(crate) mod tests {
             )))),
             (
                 6521,
-                "afb8a8484f92e9ed49238913f32cc2604731c372a0c1c57a0cece7597a374999".to_owned()
+                "b1eddf983cbcf74fbe36ee736307a568c3ef73b6d1faf21a062583c327aa20e8".to_owned()
             )
         );
         assert_eq!(
@@ -194,7 +194,7 @@ pub(crate) mod tests {
             )))),
             (
                 1070,
-                "20e9d8aa78a2ce58b1f9aa27afc6d40c4e06f8c91df0558d3ce277c1dca35427".to_owned()
+                "fa72395f490b89d155f0c21dd3d525e2ac7bdb8449b69fe7e7cf1b3b57014ff8".to_owned()
             )
         );
     }

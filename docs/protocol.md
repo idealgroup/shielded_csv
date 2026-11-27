@@ -209,8 +209,8 @@ history. Fork recovery and account rollback are not implemented.
 
 **Coins are not posted to DA.** A coin is the value object that moves between
 accounts: `create_outgoing_coin` emits one, through one Send of sixteen slots,
-the payment in one and fillers (amount 0, recipient and tag zero) in the rest
-(`AccountState::send`, `Coin::filler`), signing nothing — any number of Sends
+the payment in one and fillers (amount 0, recipient zero, a tag derived like
+the payment's) in the rest (`AccountState::send`, `AccountRecord::coins_for`), signing nothing — any number of Sends
 accumulate in the pending tree until `publish` signs the one sigil that
 finalises them together; while a publication awaits `ratchet`, every
 transition on the account — a new coin, `publish`, `receive`, an exclusion —
@@ -255,8 +255,8 @@ The wallet encrypts it for the recipient in courier messages and in
 and count of the pending tree: the coins sent since the last finalisation,
 fillers included, so `N` is a multiple of 16 and the batch's size, not a
 lifetime count. Every coin one sigil finalises shares `R`, `N` and the time, so
-payees can tell they were paid together, and each sees which of its path's
-siblings are fillers (a filler's leaf is a constant). One prepare proof serves
+payees can tell they were paid together; a filler's tag is derived like a
+payment's, so no path shows which siblings are fillers. One prepare proof serves
 every coin it finalises. A Ratchet empties the pending tree, so two
 finalisations of one account share no leaf, and their roots and paths do not
 link them.

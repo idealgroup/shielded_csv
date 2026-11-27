@@ -243,9 +243,11 @@ impl AccountRecord {
         )
     }
 
-    /// The coins a Send of `payments` appends: one coin a payment, its tag
-    /// [`coin_identifier`] of this state's hash and the coin's index in the
-    /// pending tree, and fillers in the slots left.
+    /// The coins a Send of `payments` appends: one coin a payment and
+    /// fillers in the slots left, each tagged [`coin_identifier`] of this
+    /// state's hash and its index in the pending tree. A filler's tag is
+    /// derived like a payment's, so a recipient's path cannot tell its leaf
+    /// from a payment's.
     ///
     /// # Panics
     ///
@@ -257,13 +259,11 @@ impl AccountRecord {
         );
         let (hash, start) = (self.hash(), self.pending_root().n);
         let mut coins = [Coin::filler(); SEND_SLOTS];
-        for (slot, ((recipient, amount), coin)) in payments.iter().zip(&mut coins).enumerate() {
-            *coin = Coin {
-                tag: coin_identifier(hash, start + slot as u64, *recipient, *amount),
-                recipient: *recipient,
-                amount: *amount,
-                ..Coin::filler()
-            };
+        for (&(recipient, amount), coin) in payments.iter().zip(&mut coins) {
+            (coin.recipient, coin.amount) = (recipient, amount);
+        }
+        for (slot, coin) in coins.iter_mut().enumerate() {
+            coin.tag = coin_identifier(hash, start + slot as u64, coin.recipient, coin.amount);
         }
         coins
     }
@@ -787,8 +787,15 @@ mod tests {
         assert_eq!(s, minted);
         let first = s.send(&[to(2, 1), to(3, 2)]).unwrap();
         assert_eq!(first[0].amount, Value(1));
-        assert_eq!(first[2..], [Coin::filler(); SEND_SLOTS - 2]);
-        assert_ne!(first[0].tag, first[1].tag);
+        // Fillers carry derived tags, so no two leaves of the Send are equal.
+        for filler in &first[2..] {
+            assert_eq!(
+                (filler.recipient, filler.amount),
+                (Coin::filler().recipient, Value(0))
+            );
+        }
+        let leaves: std::collections::BTreeSet<_> = first.iter().map(Coin::outgoing_leaf).collect();
+        assert_eq!(leaves.len(), SEND_SLOTS);
         assert_eq!(s.record().balance, Value(7));
         assert_eq!(s.record().pending_root().n, SEND_SLOTS as u64);
         let one = s.clone();

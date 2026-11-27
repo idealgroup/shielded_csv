@@ -240,8 +240,8 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   preimage of its digest beside it: the sigil's nullifier digest, commitment
   and anchor and the pending tree `(R, N)`, or the finalisation. Recipients can
   compare `R`, `N` and the time to recognise coins paid in the same
-  finalisation, learn the batch's size, and see which sibling slots of their
-  path hold fillers. The pending tree is emptied at every finalisation, so
+  finalisation and learn the batch's size. A filler's tag is derived like a
+  payment's, so a path does not show which sibling slots hold fillers. The pending tree is emptied at every finalisation, so
   nothing in it links two finalisations of one account. A pending coin's
   receipt is a promise checked under a pinned key. Publication evidence comes
   from the ledger. Anyone can sign a demo receipt because the demo publisher's

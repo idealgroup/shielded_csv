@@ -136,8 +136,10 @@ impl PendingRoot {
 }
 
 impl Coin {
-    /// An unused slot of a Send: amount 0, recipient and tag zero. No
-    /// address is zero, so no account receives one.
+    /// An unused slot of a Send: amount 0 and recipient zero. No address is
+    /// zero, so no account receives one. The Send gives it a tag like any
+    /// coin's ([`AccountRecord::coins_for`](crate::account::AccountRecord::coins_for));
+    /// this one's is zero.
     pub fn filler() -> Self {
         Self {
             tag: ZERO_DIGEST,
