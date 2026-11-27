@@ -6,8 +6,17 @@ missing proof system; preserve that distinction in code, tests, and explanations
 
 ## Environment
 
-- Rust 1.89 or newer, with `rustfmt` and `clippy` (workspace MSRV in
-  [Cargo.toml](Cargo.toml)). CI uses stable Rust.
+- The Rust toolchain is pinned in [rust-toolchain.toml](rust-toolchain.toml),
+  with `rustfmt`, `clippy` and the wasm32 target. With rustup, the first `cargo`
+  command in the repository installs it; CI and the Nix shell read the same file.
+  It is separate from the minimum supported Rust, 1.89 (`rust-version` in
+  [Cargo.toml](Cargo.toml)): Clippy's `incompatible_msrv` lint flags
+  standard-library APIs newer than that outside test code, but no CI job builds
+  with 1.89 itself.
+- To move to a newer Rust, change `channel` in rust-toolchain.toml in a PR of its
+  own that also fixes whatever new lints and formatting the checks below report.
+  Nothing else names the version. If `nix develop` cannot find it, update
+  rust-overlay (`nix flake update rust-overlay`) in the same PR.
 - Native tests use in-memory DA and local HTTP servers. They need loopback sockets
   and temporary storage, but no Bitcoin node, funded key, or external service.
 - The first Cargo run needs registry access unless dependencies are cached.
@@ -79,7 +88,6 @@ Native tests do not compile the WASM binding's target-specific code. Changes to
 core, wallet portability, or the binding should also build the browser package:
 
 ```sh
-rustup target add wasm32-unknown-unknown
 scripts/build-wasm.sh
 ```
 
@@ -87,10 +95,10 @@ scripts/build-wasm.sh
 compiler and libc headers, and installs the `wasm-bindgen-cli` version matching
 [the binding crate](crates/wallet-wasm/Cargo.toml) when the one on `PATH` differs.
 With Nix it runs inside the repository's [flake](flake.nix), whose `nix develop`
-shell has everything this guide uses: stable Rust with the wasm32 target, the
+shell has everything this guide uses: the pinned Rust with the wasm32 target, the
 wasm C compiler and headers, `wasm-bindgen-cli`, binaryen, Node.js 22 and Python.
-Outside Nix, add the target with rustup as above and set the documented
-compiler/header variables.
+Outside Nix, rustup adds the wasm32 target with the pinned toolchain; set the
+documented compiler/header variables.
 `scripts/build-wasm.sh web/client/pkg` builds the package the [web app](web/README.md)
 loads; CI builds it and the app bundle on every pull request. Report a
 missing toolchain as an unrun check. A build alone is not a browser runtime test.

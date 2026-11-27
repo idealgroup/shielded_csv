@@ -1,0 +1,9 @@
+# The Rust toolchain CI, the Nix shell and rustup users build with, so a new
+# stable release cannot change lints or behaviour without a deliberate bump.
+# It is not the minimum supported Rust (`rust-version` in Cargo.toml). Bump it
+# as CONTRIBUTING.md#environment describes; CI reads `channel` from here.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]
