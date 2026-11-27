@@ -1,0 +1,81 @@
+# Dependabot's Rust toolchain pull requests change only rust-toolchain.toml,
+# but CI's wasm build runs in the Nix shell, which looks the pinned version up
+# in the rust-overlay that flake.lock locks. This adds the matching
+# rust-overlay update to such a pull request, so the wasm compiler stays
+# pinned by hash without anyone running Nix by hand.
+#
+# GitHub holds the CI run for a commit pushed with this workflow's token until
+# a maintainer approves it on the pull request; that one click is deliberate.
+name: Rust toolchain lock
+
+on:
+  pull_request:
+    paths: [rust-toolchain.toml]
+
+permissions: {}
+
+jobs:
+  # Runs Nix with a read-only token on a fresh GitHub-hosted machine, never
+  # on the persistent self-hosted runners.
+  update:
+    # Only Dependabot's own pull request and pushes: a push by anyone else
+    # changes the actor, and this one's own push does too.
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.lock.outputs.changed }}
+      lock: ${{ steps.lock.outputs.lock }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+        with:
+          # Spares Nix's GitHub fetches the shared anonymous rate limit.
+          github_access_token: ${{ github.token }}
+      - id: lock
+        run: |
+          nix flake update rust-overlay
+          # Fails before anything is pushed if rust-overlay does not have the
+          # pinned version yet (or no longer evaluates with the locked nixpkgs).
+          nix eval --raw .#devShells.x86_64-linux.default.drvPath > /dev/null
+          if git diff --quiet -- flake.lock; then
+            echo changed=false >> "$GITHUB_OUTPUT"
+          else
+            # Its own assignment, so a failure stops the step.
+            lock=$(base64 -w0 flake.lock)
+            echo changed=true >> "$GITHUB_OUTPUT"
+            echo "lock=$lock" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Holds the write token but runs nothing from the pull request or from a
+  # third-party action: it writes the new flake.lock and pushes it.
+  push:
+    needs: update
+    if: needs.update.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - env:
+          LOCK: ${{ needs.update.outputs.lock }}
+          BRANCH: ${{ github.head_ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          printf '%s' "$LOCK" | base64 -d > flake.lock
+          python3 -c 'import json; json.load(open("flake.lock"))'
+          git add flake.lock
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -q -m 'Update rust-overlay for the new Rust pin'
+          # Lands only if the branch still points at the commit this run
+          # started from. A plain push would also recreate a deleted branch
+          # or fast-forward one reset to an ancestor, restoring what a
+          # maintainer discarded; any change since makes this one fail.
+          git push --force-with-lease="refs/heads/$BRANCH:$HEAD_SHA" origin "HEAD:refs/heads/$BRANCH"

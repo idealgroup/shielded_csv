@@ -13,10 +13,9 @@ missing proof system; preserve that distinction in code, tests, and explanations
   [Cargo.toml](Cargo.toml)): Clippy's `incompatible_msrv` lint flags
   standard-library APIs newer than that outside test code, but no CI job builds
   with 1.89 itself.
-- To move to a newer Rust, change `channel` in rust-toolchain.toml in a PR of its
-  own that also fixes whatever new lints and formatting the checks below report.
-  Nothing else names the version. If `nix develop` cannot find it, update
-  rust-overlay (`nix flake update rust-overlay`) in the same PR.
+- A newer Rust is a change to `channel` in rust-toolchain.toml; nothing else
+  names the version. Dependabot opens that PR for each stable release, and
+  [Rust toolchain bumps](#rust-toolchain-bumps) says how to land it.
 - Native tests use in-memory DA and local HTTP servers. They need loopback sockets
   and temporary storage, but no Bitcoin node, funded key, or external service.
 - The first Cargo run needs registry access unless dependencies are cached.
@@ -102,6 +101,110 @@ documented compiler/header variables.
 `scripts/build-wasm.sh web/client/pkg` builds the package the [web app](web/README.md)
 loads; CI builds it and the app bundle on every pull request. Report a
 missing toolchain as an unrun check. A build alone is not a browser runtime test.
+
+## Rust toolchain bumps
+
+After each stable Rust release, [Dependabot](.github/dependabot.yml) opens a PR
+that changes `channel` in rust-toolchain.toml, and the
+[Rust toolchain lock](.github/workflows/rust-toolchain-lock.yml) workflow pushes
+the matching rust-overlay update in `flake.lock` to it, which the Nix shell and
+so CI's wasm build need. Landing it takes someone with write access. Until it is
+merged nothing else changes: `main`, other PRs and deploys keep the current pin,
+so a stuck bump is not urgent.
+
+Every bump:
+
+1. If the PR's merge box shows **Awaiting approval**, select it, then **Approve
+   workflows to run**. GitHub holds CI for a commit the lock workflow pushed.
+   When `flake.lock` needed no change the workflow pushes nothing, so there is
+   no prompt and CI has already run on Dependabot's commit.
+2. Let the lock workflow finish before pushing to the branch: it pushes only
+   onto the commit it started from. Then, if `check` fails on new lints or
+   formatting, fix them on the same branch. Keep the 1.89 minimum: a
+   suggested replacement can be newer, such as `try_update` in place of
+   `fetch_update`. Clippy's `incompatible_msrv` catches that outside tests
+   only, so check fixes with `cargo +1.89.0 check --all-targets --locked`.
+3. When CI passes, merge by hand. Merging deploys `main`.
+
+Once anyone else has pushed to the branch, Dependabot stops rebasing it; if
+`main` moves on, rebase it yourself (`@dependabot recreate` would drop those
+commits).
+
+If the lock workflow fails, read its log:
+
+- `error: Stable 1.x.y is not available`: rust-overlay has not caught up with
+  the release. If nobody has pushed to the branch since, re-run the
+  failed jobs from the run's page a day later. A re-run starts from the same
+  commit as the first run, so once the branch has moved, update the lock by
+  hand instead.
+- The push was rejected as `stale info`: the branch moved while the workflow
+  ran. Update the lock by hand.
+- A download failed (for example `unable to download` or an HTTP error while
+  fetching an input): re-run the failed jobs; nothing needs changing.
+- An evaluation error inside rust-overlay's code, such as an attribute or
+  function it expects from nixpkgs that is missing: the new rust-overlay needs a
+  newer nixpkgs than `flake.lock` has. Refresh nixpkgs.
+- Anything else: diagnose it from the log before changing nixpkgs, since a
+  refresh changes the compilers that build the wallet.
+
+### Updating the Nix lock by hand
+
+This and the nixpkgs refresh below need Nix (Linux or macOS) with its
+`nix-command` and `flakes` features. Some installers turn them on; otherwise add
+`experimental-features = nix-command flakes` to `~/.config/nix/nix.conf`, or
+pass `--extra-experimental-features 'nix-command flakes'` to each `nix` command,
+as scripts/build-wasm.sh does. Work from the repository root on the PR's branch
+at its current tip (`gh pr checkout <number>`, or `git pull` on the branch):
+
+```sh
+# Each step runs only if the one before it succeeded.
+nix flake update rust-overlay &&
+  nix develop --command true &&
+  git commit -m 'Update rust-overlay for the new Rust pin' flake.lock &&
+  git push
+```
+
+`nix develop --command true` checks that the shell still evaluates with the new
+pin; if it fails, nothing is committed.
+
+CI runs on your own push without the approval step.
+
+### Refreshing nixpkgs
+
+nixpkgs supplies the C compiler, wasi-libc headers, `wasm-bindgen-cli` and
+binaryen that build the browser wallet, so a refresh changes the wallet code
+users run once it deploys; test it as a compiler upgrade. Do it on the bump PR's
+branch when the lock workflow needs it, or in a PR of its own at any time to
+keep the gap small. It needs the Nix setup above.
+
+1. `nix flake update nixpkgs rust-overlay`.
+2. `nix develop --command true` checks that the shell still evaluates. If
+   `wasm-bindgen-cli_0_2_127` is missing, nixpkgs has dropped that copy: name
+   the one matching the `wasm-bindgen` version in Cargo.lock
+   (`cargo pkgid -p wasm-bindgen`) in [flake.nix](flake.nix), or upgrade
+   `wasm-bindgen` in its own PR first. Other errors name the attribute that
+   moved.
+3. Delete `web/node_modules` if an `npm ci` made it, enter the shell with
+   `nix develop`, and run the build and tests of CI's `web` job
+   ([ci.yml](.github/workflows/ci.yml)) in it. The shell links
+   `web/node_modules` to the npm packages Nix built from
+   `web/package-lock.json`, so there is no `npm ci`; over an existing install
+   it prints `cowardly refusing to link` and keeps the old packages.
+
+   ```sh
+   scripts/build-wasm.sh web/client/pkg
+   cd web
+   node --test tests/*.test.js client/src/*.test.mjs client/src/transfer-progress.test.js
+   npm run build
+   ```
+
+   If ci.yml's commands have changed, use those. If the C dependencies stop
+   compiling on a wasi-libc header error, newer headers may require
+   `-D__wasi__=1` in flake.nix's `CFLAGS_wasm32_unknown_unknown`.
+4. Run the wallet locally ([web app: Run](web/README.md#run)) and make a
+   payment in a browser. A passing build does not show that the new compilers
+   produce a working wallet.
+5. Commit `flake.lock` and any flake.nix change to the branch and push.
 
 ## Changes and handoffs
 
