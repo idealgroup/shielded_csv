@@ -6,49 +6,61 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 
 ## Implemented checks
 
-- The block-structured history MMR, window SMT, per-block sigil tree, SHA3-256
-  commitments, BIP340 verification, and Merkle/MMR openings are executable.
-  MMR roots bind their leaf count, so the block ordinals proofs name are
-  bound by the signed root. All ledger shapes maintain the same root. Persistence has checkpoint/reopen
-  and crash-recovery tests. See [consensus](consensus.md).
-- The account relations check concrete witnesses and output states in Rust.
-  Each account proof statement carries the complete output-state commitment
-  and its latest ledger root. The wallet runs the relation checks and stores
-  the resulting account proof.
-  Amount checks use `MAX_MONEY` and checked arithmetic. Received coins occupy
-  an SMT keyed by identifier; sent coins occupy an append-only MMR. See [relations](relations.md) and [coin formats](protocol.md).
-- The spec's prepared sigils: `finalise` proves `PrepareSigil` over the
-  sigil it signs, and once the receipt is held the sender hands each payee a
-  `PendingCoin` (prepared sigil, coin opening, receipt) and may go offline.
-  The payee keeps it and completes the `CoinProof` itself once the sigil
-  lands (`PendingCoin::complete`, the spec's account coin case: `verify_sigil`
-  plus the opening below the exposed sent count), without the sender's
-  ratchet; the sender's `coin_proof` after its ratchet is the same proof. The
-  publication root supplies the coin's time. The receiver verifies the
-  opening, recipient, absence, and history tie. `CoinCode` alone cannot
-  credit a receiver. The wallet records ratcheted keys and refuses a keyfile
-  whose rotation index differs from that count.
-- `prepare_sigil` checks a private MMR consistency proof from the committed
-  state's `ledger_state` to the exclusion endpoint. Combined with the
-  publication consistency proof, this binds the sender's entire ledger view
-  to the coin's publication history; checking the account anchor alone would
-  leave received value from another history unbound. Root authentication
+- The fixed-depth 4-ary trees laid out as MORPS opens them (the history, the
+  window, the per-block sigil tree, an account's pending, finalisations and
+  received trees), the proven and unproven SHA3-256 hash families, BIP340
+  verification, Merkle openings and prefix proofs are executable. Ledger roots
+  bind their leaf count, `H_LEDGER(root ‖ N)`, so the block ordinals proofs
+  name are bound by the signed root. The tree depths are enforced as limits:
+  ingest refuses sigils past a block's sigil tree or the window, and an account
+  step past one of its trees is refused with a typed error. All ledger shapes
+  maintain the same root. Persistence has checkpoint/reopen and crash-recovery
+  tests. See [consensus](consensus.md).
+- The account relations are the spec's account and prepare proofs, checked on
+  concrete witnesses and output states in Rust. Each proof exposes one digest:
+  an account proof the complete output-state commitment, a prepare proof
+  `H_PREP(ξd ‖ R ‖ N)` or a finalisation `H_FIN`. The wallet runs the relation
+  checks and stores the resulting account proof. Amount checks use
+  `MAX_MONEY` and checked arithmetic. Received coins occupy an indexed tree of
+  coin IDs; the coins sent since the last finalisation occupy a pending tree,
+  sixteen slots a Send, and each Ratchet appends the pending tree's
+  finalisation to a finalisations tree. See [relations](relations.md) and
+  [coin formats](protocol.md).
+- The spec's prepare proofs: `finalise` catches the account up with Exclude
+  and proves Prepare (`f = false`) over the state it signs, and once the
+  receipt is held the sender hands each payee a `PendingCoin` (prepare proof,
+  coin opening, signed sigil, receipt) and may go offline. The payee keeps it
+  and completes the coin itself once the sigil lands
+  (`PendingCoin::complete`, then `SentCoin::check`: the publication check plus
+  the opening below the stated pending count), without the sender's ratchet.
+  After its ratchet the sender re-delivers any coin it finalised with a prepare
+  proof of that finalisation (`f = true`, `Wallet::coin_proof`), which needs
+  no publication; it keeps no proof of an earlier state. The publication
+  ledger supplies the coin's time. The receiver verifies the opening,
+  recipient, absence, and history tie. `CoinCode` alone cannot credit a
+  receiver. The wallet records ratcheted keys and refuses a keyfile whose
+  rotation index differs from that count. The bridge proves nothing: it runs
+  the same `SentCoin::check`.
+- The account anchor moves: Exclude steps of three window tiles show the
+  current key absent from every block after it and move it to the ledger they
+  open under, with one prefix proof ordering that ledger against the account's
+  ledger state. A dormant account runs several steps; catching up is a step to
+  a newer ledger. There is no standalone ledger update. Root authentication
   remains external, and recursive proof verification remains a stub.
-- Prepared sigils bind the signed sigil anchor to the exclusion endpoint.
-  Receivers authenticate that endpoint before persisting a pending handoff,
+- Prepare binds the signed sigil anchor to the account anchor.
+  Receivers authenticate that anchor before persisting a pending handoff,
   retain replacement candidates separately, and drop only the candidate whose
   expiry or refusal was established. Incoming storage has count, per-coin and
   byte limits. Landed handoffs bypass a full queue after the same publication
   and history checks; unlanded overflow remains retryable without marking
   courier entries seen.
   Delivery is independent of confirmation progress. An online sender sends the
-  completed proof after ratcheting even if its pending handoff was delivered;
+  coin again after ratcheting even if its pending handoff was delivered;
   a persisted flag tracks that second delivery and retries after reopening. Recursive verification
   remains a stub; these checks do not establish payment security.
 - Nodes, `WalletService` and the CLI refuse a maximum anchor age `A` above the
   uniqueness window `B`: a sigil may land up to `A` blocks after its anchor, and
-  the wallet cannot ratchet one landing more than `B` blocks after its stored
-  range. See [consensus](consensus.md#system-parameters-and-the-two-windows).
+  the wallet cannot ratchet one landing more than `B` blocks after its anchor. See [consensus](consensus.md#system-parameters-and-the-two-windows).
 - Historical replay is opt-in: fresh nodes with `scan_start_height` set replay
   from that inclusive height (`0` means DA genesis) before serving or publishing.
   With no origin configured they seed at the live tip, skipping earlier
@@ -100,16 +112,15 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 
 - **Recursive PCD remains a stub.** The only `AccountProver` is `Mock`, which
   checks each relation in the clear and returns stub proofs. `Account::verify`
-  decides the stub with the prover and checks
-  the account's ledger root, anchor and sent root. It does
-  not open the statement's commitment. A real verifier must authenticate the
-  account and prepared-sigil proof statements. Its circuits must bind the
-  complete predecessor state and enforce the transition constraints.
-  `Mock`'s decide methods check the account, prepared-sigil and coin proof
+  decides the stub with the prover and opens
+  the statement's commitment with the state and blind. A real verifier must
+  authenticate the account and prepare proof statements. Its circuits must bind
+  the complete predecessor state and enforce the transition constraints.
+  `Mock`'s decide methods check the account and prepare proof
   statements' declared window against its own, built from the verifier's
   configuration. A serialized stub proof can
   claim any window, so a real proof backend still needs to bind the configured
-  window to every recursive verification and to the exclusion coverage checks.
+  window to every recursive verification and to Exclude's tile spacing.
   See the [proof boundary](relations.md#proof-boundary). The wallet and
   `WalletService` are generic over the prover (`*_with_prover`
   constructors), and so is the node's bridge (`Bridge<S, P = Mock>`,
@@ -122,12 +133,12 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 - **Window consensus is not lifetime account validity.** The ledger enforces
   uniqueness within `B`. The wallet checks a range from its own account anchor;
   the publisher cannot authenticate a client-chosen account anchor without PCD.
-  Tiled range evidence is an unbounded `Vec`; recursive folding into a fixed-size
-  proof is future work. See [lifetime uniqueness](consensus.md#lifetime-uniqueness-range-non-inclusion).
+  The account folds the range's tiles in, three a step, by Exclude, whose
+  proof is the stub. See [lifetime uniqueness](consensus.md#lifetime-uniqueness-range-non-inclusion).
 - **No deposits, no backed L1 payouts, no fees.** The [spec's deposit flow](spec.md#deposit-flow) (per-block
-  deposit account, consensus-inserted deposit sigil, deposit case of the coin
-  proof) is not implemented; the ledger has no deposit extraction and
-  `CoinProof` has no deposit case. The bridge records the payout a withdrawal
+  deposit account, consensus-inserted deposit sigil, Receive of a deposit
+  coin) is not implemented; the ledger has no deposit extraction and the
+  relations have no deposit coin. The bridge records the payout a withdrawal
   earns, and broadcasts it only when given a funded key of its own: nothing
   backs the ledger's value, so such a payout spends whatever was sent to that
   key, for value that was minted, and the multisig that would sign is outside
@@ -135,10 +146,10 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   reorganisation, the fee rate is fixed at 1 sat/vB, and the wallet does not
   record the payout's txid; the bridge's API reports it. `mint` creates demo value without a deposit. **TODO:** remove `mint` once deposits land. Publishers have no accounts or fee-coin completion flow.
   Publisher attribution is present, but payment to that publisher is not
-  implemented. A fee flow needs the recipient-completed coin proof below:
-  the publisher is paid in the state its sigil commits to and must finish
-  the fee coin's proof itself, from the prepared-sigil proof and its own
-  publication, since the sender may be offline.
+  implemented. A fee flow needs the recipient-completed coin below:
+  the publisher is paid in the state its sigil commits to and must complete
+  the fee coin itself, from the prepare proof and its own publication, since
+  the sender may be offline.
 - **Deposit dust is unbounded.** The spec's deposit account holds every deposit
   of a DA block, so a recipient rebuilds an accumulator with one leaf per
   deposit in that block, and spam outputs to `BRIDGE_SCRIPT` grow it and the
@@ -160,24 +171,16 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   the demo does not support them. Before they are, either the deposit-output
   definition must exclude transactions that spend from `BRIDGE_SCRIPT`, or the
   payout marker must stop being a lone 32-byte push.
-- **A consistency proof is as long as the history it spans.** It carries a
-  hash for every block between its two roots, and the vRPC and the archive
-  serve one over any gap: 32 bytes and a hash per block, for anyone who names
-  an old root. The services can refuse past a bound (`MAX_CONSISTENCY_LEAVES`,
-  answered `422`), but it is set to none, because a wallet crosses a gap in
-  one proof or not at all. Receiving a payment chains the sender's anchor to
-  the tip in one proof, so a bound would make every payment whose publication
-  is older than it unreceivable until the sender ratchets and hands off
-  again; an account bound to an old root (one made offline, or a gift, binds
-  the genesis root) could not advance either. Bounding the proof needs a way
-  for wallets to catch up in bounded steps first: intermediate roots they
-  accept, or a proof that does not carry every leaf. Both are wire changes.
-  Until then a long proof costs the node its bandwidth and one of four
-  proving turns, not the ledger lock. The lifetime range proof from an old
-  root has the same shape, one tile per `B` blocks, and is not bounded
-  either. A caller can bound its own request (`?max_leaves=`): the wallet
-  does where it accepts only a short extension, when it checks a pending
-  coin's publication against the anchor-age limit.
+- **A lifetime range is as long as the history it spans.** It carries one
+  tile per `B` blocks from the account's anchor, and the vRPC and the archive
+  serve one over any gap. A prefix proof between two roots is fixed-size
+  whatever the gap: two paths of the 16-level history tree, about 3 KB. The
+  services can refuse a prefix proof past a bound (`MAX_CONSISTENCY_LEAVES`,
+  answered `422`), but it is set to none, so a wallet can cross any gap in
+  one proof; a caller can bound its own request (`?max_leaves=`), as the
+  wallet does where it accepts only a short extension, when it checks a
+  pending coin's publication against the anchor-age limit. An account
+  dormant for `T` blocks folds its range in by `⌈T/(3B)⌉` Exclude steps.
 - **DA reorganisations do not roll the ledger back.** The node detects a
   reorganisation from its scan trail and rescans from the fork point; ledger
   blocks from orphaned DA blocks stay, and rescanned bundles change nothing.
@@ -227,24 +230,21 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   inputs, both histories have the same genesis root. Old wallets pass the
   network check and open without the browser's previous-network recovery
   offer. With the same validator key, signatures on abandoned roots still
-  verify. A consistency proof can establish that one root extends another.
+  verify. A prefix proof can establish that one root extends another.
   A root signature alone cannot establish continuity. Clients still trust the
   validator to enforce consensus and avoid equivocation.
 
-- **Coin proof statements and handoffs.** The spec's account coin proof
-  exposes the coin's public fields, the sent-coin descriptor and length, and
-  the publication root. The descriptor is the count-bound bagged MMR root and
-  the count, in the spec and the implementation alike. Both pending
-  and completed handoffs carry the coin's index and opening so the receiver
-  can redo the hash-only membership check. The pending handoff also carries
-  the prepared sigil with the signed sigil, exclusion root and its ordinal.
-  Recipients can compare the sent-coin commitment, count and publication root
-  to recognise coins proved under the same finalisation. Across finalisations
-  an unchanged nonempty root directly links snapshots, and a later opening may reveal the peaks of an earlier root; a subtree hash that two membership paths
-  contain, or let their holders compute, at the same position is evidence of
-  shared sent-coin history. A pending coin's receipt
-  is a promise checked under a pinned key. Publication evidence comes from
-  the ledger. Anyone can sign a demo receipt because the demo publisher's
+- **Coins and handoffs.** A coin is the spec's: a prepare proof, the coin's
+  leaf and its path and index in the pending tree the proof states, and for a
+  prepared sigil its publication. The prepare proof's statement holds the
+  preimage of its digest beside it: the sigil's nullifier digest, commitment
+  and anchor and the pending tree `(R, N)`, or the finalisation. Recipients can
+  compare `R`, `N` and the time to recognise coins paid in the same
+  finalisation, learn the batch's size, and see which sibling slots of their
+  path hold fillers. The pending tree is emptied at every finalisation, so
+  nothing in it links two finalisations of one account. A pending coin's
+  receipt is a promise checked under a pinned key. Publication evidence comes
+  from the ledger. Anyone can sign a demo receipt because the demo publisher's
   secret key is public.
 
 ## Deliberate differences and unresolved work
@@ -252,17 +252,17 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 | Topic | Current implementation | Spec / next decision |
 | --- | --- | --- |
 | Mailbox keys and courier messages | Implemented in the wallet, node and core: an address is the blinded ID `H_bid(id, r)` and its courier mailbox is `H_addr(Q, H_bid(id, r))`, and requests carry the mailbox opening, a nonce and a signature covering the full deployment ID; mailbox list, read and delete are signed, one batch request lists many mailboxes, and list responses are sealed; every courier message is an HPKE envelope, base mode for introductions (each carrying HPKE-authenticated attribution under its card's key, so a request in it, sent when asking a contact that has not accepted, is provably from the card's holder) recoverable handoffs, and an opt-in carded handoff (a payer's card for a non-contact payee, attributed under the card's key), optional HPKE-authenticated handoff attribution, and authenticated control messages scoped to one contact; the wallet has a public card (rotatable), introductions with accept and dismiss, per-contact cards, contact updates (strictly later times, applied once, durable rotation retries and courier changes while awaiting peer confirmation, earlier cards kept for verifying attribution, courier-only changes keeping the card, a fresh card only on request, a fresh update to every contact after a restore, due per contact, and to one that accepts an introduction; requests, cancellations, declines and updates open under the contact's current card, with exact applied rotation replays under the previous key accepted solely for re-acknowledgement), signed requests between contacts with cancellation, decline and persisted outcomes (sent and listed requests kept as open, paid, declined, cancelled or dismissed), and persisted tombstones (cancellations kept per contact) that also delete the entry from the courier, and a handoff that tells a contact who paid when the user opts in; the keyfile and backup record the issued count and which addresses are the public and contact cards, and a restore collects two addresses beyond the count at courier routes known to the backup and can receive attributed handoffs there without the original contact assignment; a card may name no courier (pay directly only, no messages); each contact's mailboxes are also collected at the courier its last card named, and an unopenable entry on a contact's mailbox is retried by later pulls | Remaining gaps: the backup records no deposit addresses, because the wallet issues none, so a wallet that gains deposit addresses must exclude them from collection; a pending coin credited later and a stored history row do not name an authenticated payer (only a coin credited at once does, `Received::from`); a wallet collects at its own courier (not required), the one set for its contacts, the one a contact's cards name and its session's collection couriers, which name nothing in a card, and a card left at a courier the wallet has since left is no longer collected there. A card-rotation acknowledgement can end collection at the old courier before the peer reads a later courier-only update. Contacts cannot yet be deleted or have a card edited by hand; the wallet sends a fresh update only after a restore, a courier change or the user's request |
-| Range proof naming | A lifetime range's per-window proofs are "tiles" (`RangeNonInclusion::tiles`, `tile_source`, `Checks::tiles`, the "N tiles" the CLI and web wallet print), after the `B`-grid the vRPC cuts them on | The spec calls them SMT snapshots. Rename to `snapshots` (the verb forms to "cover"); it touches about 20 files of code and docs with no wire or behaviour change, so it waits for a quiet moment rather than riding along with a protocol change |
 
-The specification already specifies the received SMT, immutable sent accumulator with
-a count-bound bagged root and no finalised watermark in the state, proof-supplied coin time, the hash-bound genesis key,
-ephemeral keys derived from the seed (BIP32 children of a master bound to
-`(seed, genesis root)`, by rotation index), history MMR genesis leaf, and archive
-publication serving. These are not open divergences.
+The specification already specifies the 4-ary trees and their depths, the
+indexed received set of coin IDs, the pending and finalisations trees with no
+finalised watermark in the state, the moving anchor, coin time established by
+the coin's check, the hash-bound genesis key, ephemeral keys derived from the
+seed (BIP32 children of a master bound to `(seed, genesis root)`, by rotation
+index), the history's genesis leaf, and archive publication serving. These are not open divergences.
 
-Archive storage still involves a deliberate tradeoff: it keeps 160-byte sigil
-records (nullifier, commitment, anchor, public nonce, publisher) plus block
-metadata so it can reconstruct publication proofs from a nullifier alone. A
+Archive storage still involves a deliberate tradeoff: it keeps 168-byte sigil
+records (nullifier, commitment, anchor root and count, public nonce, publisher)
+plus block metadata so it can reconstruct publication proofs from a nullifier alone. A
 64-byte `(nullifier, leaf_hash)` log would require the requester to supply the
 missing preimage. Revisit only if disk pressure or settled proof query patterns
 justify giving up recovery from a nullifier-only request.

@@ -7,7 +7,7 @@ Read for bundle, sigil, coin, or hashing changes. See the local
 
 The spec calls non-inclusion proofs **exclusion proofs**, inclusion proofs
 **publication proofs**, and the old Finalise relation **Ratchet**. Ledger and
-HTTP APIs retain `non_inclusion` / `inclusion`; relation and coin-proof types use
+HTTP APIs retain `non_inclusion` / `inclusion`; relation and coin types use
 the spec's vocabulary. Keep these names at their existing boundaries until an
 API change warrants a coordinated migration. The wallet SDK's `publish` signs
 and submits the sigil; its `ratchet` applies the published transition and
@@ -183,159 +183,154 @@ Consensus version 19 introduces deployment-bound requests and sealed detached
 handoffs. The new consensus version derives a new network identity and genesis
 while retaining version 17's DA, Merkle and proof encodings. Use a fresh
 history and wallets, drain pending activity on the earlier demo deployment, and
-reissue requests and contact cards. Version 19 used keyfile format 33. Version 20 uses keyfile format 34. Version 21 removes the finalised count from the account commitment and uses keyfile format 35 (and 36). Version 22 removes the Lightning withdrawal opening and uses keyfile format 42. Start a fresh network history and wallet for version 22.
+reissue requests and contact cards. Version 19 used keyfile format 33. Version 20 uses keyfile format 34. Version 21 removes the finalised count from the account commitment and uses keyfile format 35 (and 36). Version 22 removes the Lightning withdrawal opening and uses keyfile format 42. Version 23 moves every proven object onto MORPS's layouts: one tagged hash in two families, fixed-depth 4-ary trees (the history, the window of depth 15, the sigil tree, the account's pending, finalisations and received trees), ledgers as `(root, N)` pairs, the account's keys, ledger and coins records, coin IDs `H_SEND(tag)`, Sends of sixteen slots, and the account and prepare proofs. It changes every hash, root, proof and handoff encoding, and uses keyfile format 43, ledger sidecar format 24, bridge store format 5 and publisher index format 10. Start a fresh network history and wallet for version 23.
 
 The wallet's full **sigil** represents an **account-state transition**
 (`crates/core/src/claim/sigil/mod.rs`).
 It carries the **nullifier** of the state it spends —
 the old ephemeral x-only pubkey `P` — a **commitment to the account state being
-finalised** `cm(Σ)` (the spec's `ξ = (Σ.pubkey, cm(Σ), sig, anchor)`), an
-**anchor** (the signer's most recent `StateRoot::digest()`), and a BIP340 Schnorr
-signature by `P` over `H(0x06 ‖ cm(Σ) ‖ anchor)`. The commitment is to Σ — the
-state `P` belongs to, with the outgoing coin already in its `sentCoins` — *not*
-the successor: it is what `check_advance` opens against the finalised state.
-`Wallet::finalise` therefore
-commits the state it signs; the keys rotate at the ratchet. Publishing it atomically
-nullifies the old state (by exposing `P`) and finalises it; the publisher
-bundles sigils onto the DA layer and consensus tracks their nullifiers. A sigil's
-nullifier is therefore *always* an x-only pubkey. The anchor is checked at
-ingest for **freshness** — it must name one of the last `A` roots of this
-ledger's own history. Fork recovery and account rollback are not implemented.
+finalised** `cm(Σ)` (the spec's `ξ = (P, cm(Σ), anchor, sig)`), an
+**anchor** (the signed root of the account's anchor, `StateRoot::of(anchor)`,
+which is also its ledger state when it signs), and a BIP340 Schnorr signature by
+`P` over `H(0x06 ‖ cm(Σ) ‖ anchor)`. The commitment is to Σ — the state `P`
+belongs to, with the outgoing coins already in its pending tree — *not* the
+successor: it is what the ratchet opens against the finalised state.
+`Wallet::finalise` therefore commits the state it signs; the keys rotate at the
+ratchet. Publishing it atomically nullifies the old state (by exposing `P`) and
+finalises it; the publisher bundles sigils onto the DA layer and consensus
+tracks their nullifiers. A sigil's nullifier is therefore *always* an x-only
+pubkey on the wire, in the publication index and over the vRPC. Proven objects
+hold its digest instead, `nf = H(0x29 ‖ P)` (`Nullifier::digest`), and name a
+sigil without its signature by the sigil digest
+`ξd = H_XI(nf ‖ cm(Σ) ‖ anchor.root ‖ anchor.n)` (`sigil_digest`), the anchor
+as the ledger pair ingest opens it to. The anchor is checked at ingest for
+**freshness** — it must name one of the last `A` roots of this ledger's own
+history. Fork recovery and account rollback are not implemented.
 
 **Coins are not posted to DA.** A coin is the value object that moves between
-accounts: `create_outgoing_coin` emits one (the spec's outgoing-coin
-transition, signing nothing — any number accumulate on the current state
-until `publish` signs the one sigil that publishes them together; while a
-publication awaits `ratchet`, every transition on the account — a new coin,
-`publish`, `receive`, updating the ledger state — is refused, since the sigil
-commits to the state as it stands). It returns a
-`CoinCode { identifier, recipient, amount, nullifier }` for the sender to use
-with `deliver` once the sigil is published. When `publish` signs the sigil,
-it runs the spec's **PrepareSigil** relation (`AccountProver::prepare_sigil`,
-documented in `crates/core/src/relations/prepare_sigil.rs`). Preparation checks the
-commitment to the account state and verifies that the key is unpublished from
-the account anchor through the exclusion endpoint `ℓ_t`. That endpoint must
-equal the sigil's signed anchor. The wallet keeps the resulting statement
-`PreparedSigil { sigil, end: ℓ_t, end_ordinal: t, sent_root: R, sent_count: N,
-uniqueness_window: B, proof }`, which both handoffs use (`crates/core/src/relations/coin.rs`).
+accounts: `create_outgoing_coin` emits one, through one Send of sixteen slots,
+the payment in one and fillers (amount 0, recipient and tag zero) in the rest
+(`AccountState::send`, `Coin::filler`), signing nothing — any number of Sends
+accumulate in the pending tree until `publish` signs the one sigil that
+finalises them together; while a publication awaits `ratchet`, every
+transition on the account — a new coin, `publish`, `receive`, an exclusion —
+is refused, since the sigil commits to the state as it stands. It returns a
+`CoinCode { identifier, recipient, amount }` (the identifier is the coin's
+tag) for the sender to use with `deliver`. Before `publish` signs the sigil,
+the wallet catches its account up with Exclude, so that its anchor is its
+ledger state, and runs the spec's **Prepare** with `f = false`
+(`AccountProver::prepare` with `PrepareWitness::Sigil`,
+`crates/core/src/relations/prepare.rs`). The prepare proof decides the account
+proof, opens its commitment and states `prep = H_PREP(ξd ‖ R ‖ N)` over the
+pending tree `(R, N)`; the wallet keeps the resulting
+`Prepared { statement, uniqueness_window: B, proof }`, whose statement holds the
+digest's preimage. Every coin a sender hands over is a `SentCoin`
+(`crates/core/src/relations/coin.rs`): a prepare proof, the coin, its opening in
+the pending tree the proof states, and for a prepared sigil its publication.
 
-- A **pending coin** (`PendingCoin`): the prepared sigil, the untimed outgoing
-  coin, its MMR opening and index under `R`, and the publisher's receipt. The
-  sender hands it over as soon as the receipt is held, before the sigil
-  lands, and can go offline. The payee verifies it against the configured
-  window and checks the receipt under the network's receipt key. Once the
-  sigil lands, the payee completes it (`PendingCoin::complete`) with the
-  publication proof and the consistency proof from `ℓ_t` to the publication root.
-- The **coin proof** (`CoinProof`): the untimed coin, its opening and index,
-  `R`, `N`, the **publication root** `ℓ_pub` and the uniqueness window `B`.
-  The publication root is the coin's time
-  (`CoinProof::time`); `CoinProof::credited` produces the timed received coin.
-  `AccountProver::coin_proof` is the spec's account coin case: verify the prepared
-  sigil, `verify_sigil` (the publication proof places the exact sigil under
-  `ℓ_pub`, `ℓ_pub` extends `ℓ_t`, `1 ≤ n − t ≤ B`), and open the coin below
-  `N`. Whoever holds the prepared sigil and the publication proof can prove
-  it: the payee from its pending coin, or the sender after its own ratchet
-  (`Wallet::coin_proof`, from the `Finalisation` the ratchet keeps). The two
-  are the same proof; it never depends on the sender's ratchet.
+- A **pending coin** (`PendingCoin`): the coin with no publication yet, the
+  signed sigil and the publisher's receipt. The sender hands it over as soon as
+  the receipt is held, before the sigil lands, and can go offline. The payee
+  verifies it against the configured window, checks that the prepare proof
+  names the sigil (`PendingCoin::verify`), and checks the receipt under the
+  network's receipt key. Once the sigil lands, the payee completes it
+  (`PendingCoin::complete`) with the publication proof, the ledger `ℓ_pub` it
+  names and the prefix proof from the sigil's anchor to it.
+- A **coin** (`SentCoin`) complete: either with that publication, or with a
+  prepare proof of `f = true` (`PrepareWitness::Finalised`), which states one
+  of the sender's finalisations, `fin = H_FIN(R ‖ ℓ_pub ‖ N)`, and needs no
+  publication because the sender's Ratchet already checked it. The sender makes
+  the second on demand from its current account for any coin it ever finalised
+  (`Wallet::coin_proof`); it keeps no proof of an earlier state.
+  `SentCoin::check` is the one check of a coin: decide the prepare proof, open
+  the coin below `N` under `R`, and for a prepared sigil run the publication
+  check (the sigil's leaf opens at `ξd` in a block that is the newest of
+  `ℓ_pub`, `ℓ_pub` extends the anchor, `1 ≤ n − t ≤ B`). It returns the coin's
+  time, `ℓ_pub`. It is hash-only beside the decision; no prover runs to make a
+  coin.
 
-Both use a tagged bincode `CoinHandoff` payload (`Proof` or `Pending`).
+Both use a tagged bincode `CoinHandoff` payload (`Coin` or `Pending`).
 The wallet encrypts it for the recipient in courier messages and in
-[detached handoffs](spec.md#courier-messages). Here `R` is the count-bound digest of the bagged MMR peaks, and
-`N` is the account's sent-coin count at preparation. Every coin one sigil
-finalises shares `R`, `N` and the time, so payees can tell they were paid
-together. One prepared sigil serves every coin it finalises.
+[detached handoffs](spec.md#courier-messages). Here `R` and `N` are the root
+and count of the pending tree: the coins sent since the last finalisation,
+fillers included, so `N` is a multiple of 16 and the batch's size, not a
+lifetime count. Every coin one sigil finalises shares `R`, `N` and the time, so
+payees can tell they were paid together, and each sees which of its path's
+siblings are fillers (a filler's leaf is a constant). One prepare proof serves
+every coin it finalises. A Ratchet empties the pending tree, so two
+finalisations of one account share no leaf, and their roots and paths do not
+link them.
 
-Payees comparing handoffs from different finalisations can find evidence of
-shared sent-coin history if their openings expose or let them reconstruct a
-matching MMR subtree hash at the same position. An earlier peak can remain
-visible as a peak or appear in a later membership path after merging. Which
-hashes are visible depends on the appends and the opened coins. Once the
-finalisations are linked and ordered, the difference in `N` gives the
-number of coins appended between the two snapshots.
+The rest of the sender's state stays out of the handoff, including its anchor
+before it caught up. The receiver checks the time is a root the pinned validator
+attested, or one such a root extends (`SentCoin::anchor_is_attested` over an
+`AttestedRoot`, a check made outside the relations), and places the coin's time
+in its own history, in whichever order the two lie (`Wallet::receive_proof`,
+the incoming-coin relation's `Chain`, hash-only). Nothing less than a checked
+coin credits it: a pending coin is kept, not credited, and the bare `CoinCode`
+a `create-coin` prints is the sender's own handle for `deliver`, carrying no
+time and no proof, and a receiver refuses it. A coin's validity/uniqueness
+lives in the account's client-side PCD (stubbed here), not in a DA publication.
 
-The rest of the sender's state stays out of the handoff, including its
-account anchor, the previous sigil's publication root. The receiver
-checks the time is a root the pinned validator attested, or one such a root
-extends (`CoinProof::anchor_is_attested` over an `AttestedRoot`, a check made
-outside the relations), moves its own ledger state up to that root, and then
-places the coin's time in its own history (`Wallet::receive_proof`, the
-incoming-coin relation's tie, hash-only). Nothing less than a proof credits a
-coin: a pending coin is kept, not credited, and the bare `CoinCode` a
-`create-coin` prints is the sender's own handle for `deliver`, carrying no time
-and no proof, and a receiver refuses it. A coin's validity/uniqueness lives in
-the account's client-side PCD (stubbed here), not in a DA publication.
-
-The code names its **payee**, and the receiver checks that against its own
+The coin names its **payee**, and the receiver checks that against its own
 identity (`BalanceError::WrongRecipient`) rather than asserting it — a receiver
 that stamped itself in would make any leaked code claimable by whoever holds it.
-The check is the spec's transition 4 ("verify recipient: Address belongs to current
-account") as an **identity-equality opening**: `coin.recipient` must equal
-`H(0x14 ‖ identity ‖ blind)` for the identity pinned in the state *being
-credited*, with only the blind free (a witness, hashed). Knowing another account's
-identity digest and blinds therefore
-does not let you credit a coin addressed to them — knowledge is not the credential,
-the account being mutated is. (`Wallet::receive` finds the blind by scanning its
-issued indices.) Receiving the *same* coin twice stays a separate check, unaffected
-by which address was used.
-The code itself is plaintext and unsigned, so an interceptor can rewrite fields;
-what a rewrite cannot survive is the pair of bindings over it. The `identifier` is
-`H(0x22 ‖ account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le)`
-(`claim::coin::coin_identifier`, protocol format). The
-[Send relation](spec.md#send-outgoing-coin) computes it from the post-debit
-state, whose hash binds the sender identity, balance and public key, and the
-authenticated append index.
-The account's two coin sets are **accumulators over coin leaves**,
-and `cm(σ)` binds their roots (`AccountRecord::{received_root, sent_root}`),
-so the sigil signs a state's coins' terms onto
-DA through them. A coin has two leaf forms, both protocol format: its
-**outgoing leaf** `H(0x24 ‖ identifier ‖ payee ‖ amount)` (`Coin::outgoing_leaf`),
-immutable and untimed, which the sender's accumulator holds and a coin proof
-opens; and its **received leaf** `H(0x23 ‖ identifier ‖ payee ‖ amount ‖ anchor)`
-(`Coin::received_leaf`), the coin as credited, time included, which the
-receiver's accumulator holds. `received_coins` (the spec's `receivedCoins`) is a
-sparse Merkle tree (`ReceivedCoins`) keyed by `key_of(identifier)` and holding each coin's
-whole leaf (`SmtAccumulator::insert`, the primitive the window SMT's
-`append` also goes through), so the root binds every received coin's terms
-and time — what a fork rollback needs to find the credits that sat in the
-rolled-back history. `sent_coins` is one append-only MMR (`SentCoins`) over every coin the
-account has ever sent, in order. The state records no finalised count: a
-coin is finalised once a sigil committing to a sent root that contains it is
-published, and a coin proof shows that by opening its leaf below the count
-the prepared sigil exposes. The wallet keeps the count its last ratcheted
-sigil committed to as bookkeeping (`Wallet::finalised_count`). A ratchet
-touches no leaf, so a coin's leaf is fixed when it is sent (its `anchor`
-field is the empty root in the sender's accumulator, always). The committed
-record holds **no coins**: `AccountRecord::received` is the SMT root,
-`AccountRecord::sent` the MMR reduced to its frontier (`SentFrontier`, its
-peaks: the root in the form that admits an append). The coins live in the
-`AccountState` that owns the record (`AccountState::{received_coins,
-sent_coins}`, persisted in the keyfile beside the record), with the SMT and
-the MMR over them kept built: never serialised, built once when the state is
-opened (`AccountState::new`, which refuses coins that do not reproduce the
-record's roots, so `Wallet::build` refuses such a keyfile), and advanced with
-each coin sent or received. A send appends through the frontier the record
-holds (`SentCoins::root_after_append`); a receive
-takes the coin's non-inclusion proof and recomputes the SMT root with the
-leaf inserted (`ReceivedCoins::root_after_insert`), so the relation moves
-the root from the same proof that showed the coin unreceived.
-A coin's *time* is supplied by the coin proof, not the leaf: the root the
-finalising sigil's publication verified under, a root containing the
-finalisation of every coin below the sent count the proof states
-(`CoinProof::time`, `CoinProof::credited`). A coin re-proved under a later
-sigil of the same account carries that later time, since sent leaves never
-change; that makes a fork rollback conservative and never unsafe. A coin is the same coin by its `identifier`:
-the incoming-coin relation takes a non-inclusion proof of
-`key_of(identifier)` under the received root
-(`AccountState::received_absence`), so a repeated identifier is refused
-whatever payee or time it is presented with. Re-deriving the identifier needs
-the sending account's state hash and the coin's index within it, which a
-receiver never has; what a receiver credits is the coin the proof carries
-(`CoinProof::coin`), as the sender recorded it, opened by an MMR path
-(`CoinProof::opening` at `CoinProof::index`) against the sent root the
-prepared sigil exposed, below its count (`CoinProof::sent_root`,
-`CoinProof::sent_count`) — so the terms credited, and the fact of
-finalisation, are bound to the state the published sigil committed to rather
-than to the sender's word.
+The check is the spec's Receive constraint ("verify recipient: Address belongs
+to current account") as an **identity-equality opening**: `coin.recipient` must
+equal `H_ADDRESS(identity ‖ blind)` for the identity pinned in the state *being
+credited*, with only the blind free (a witness, hashed). Knowing another
+account's identity digest and blinds therefore does not let you credit a coin
+addressed to them — knowledge is not the credential, the account being mutated
+is. (`Wallet::receive` finds the blind by scanning its issued indices.)
+Receiving the *same* coin twice stays a separate check, unaffected by which
+address was used.
+
+A coin's **tag** is the sender's to choose; no relation checks it. The wallet
+derives it as `H(0x22 ‖ account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le)`
+(`claim::coin::coin_identifier`), with `account_state_hash =
+H(0x21 ‖ identity ‖ balance_le ‖ nf_cur)` of the state before the Send
+(`AccountRecord::hash`) and `index` the coin's position in the pending tree, so
+an honest sender never repeats one. The coin's **ID** is the proven record
+`H_SEND(tag)` (`Coin::id`). The account's coin trees are committed by `cm(σ)`
+through its coins record. A coin has one leaf form, protocol format: its
+**outgoing leaf** `H_OUT_COIN(tag ‖ recipient ‖ amount)` (`Coin::outgoing_leaf`),
+immutable and untimed, which the sender's pending tree holds and a coin opens.
+`received_coins` (the spec's `receivedCoins`) is an indexed tree
+(`ReceivedCoins`, depth 12) of coin IDs in arrival order: it holds no value and
+no time, only the ID. The pending tree (`PendingCoins`, depth 6) holds the coins
+sent since the last finalisation; `finalisations` (`Finalisations`, depth 12)
+holds one leaf a Ratchet, `H_FIN(R ‖ ℓ_pub ‖ N)`, the pending tree it finalised
+and the ledger its sigil was published in. A ratchet appends that leaf and
+empties the pending tree; it touches no coin leaf. The committed record holds
+**no coins**: `AccountRecord::received` is the indexed tree's root and next
+index, and `AccountRecord::{pending, finalisations}` the two append trees
+reduced to their frontiers (the path of the first free position: the root in
+the form that admits an append). The coins live in the `AccountState` that owns
+the record (`AccountState::{received_coins, sent_coins, finalisations}`,
+persisted in the keyfile beside the record; `sent_coins` holds every coin sent,
+fillers included, batch by batch), with the trees over them kept built: never
+serialised, built once when the state is opened (`AccountState::new`, which
+refuses lists that do not reproduce the record's roots, so `Wallet::build`
+refuses such a keyfile), and advanced with each transition. A send appends
+through the frontier the record holds (`PendingCoins::root_after_append`); a
+receive takes the ID's insertion proof, the gap leaf that holds it and the path
+of the next free position, and recomputes the root with the ID inserted
+(`ReceivedCoins::root_after_insert`), so the relation moves the root from the
+same proof that showed the coin unreceived. An opening of a finalised batch's
+coin rebuilds that batch's tree on demand (`AccountState::sent_opening`).
+A coin's *time* is established by its check, not the leaf: the ledger the
+finalising sigil was published in (`SentCoin::check`, `SentCoin::time`). A coin
+lies in one pending tree, so it has one time, whichever prepare proof shows
+it. A coin is the same coin by its ID: the incoming-coin relation takes an
+insertion proof of `H_SEND(tag)` under the received root
+(`AccountState::received_absence`), so a repeated ID is refused whatever time
+it is presented with, and anyone who knows a coin's tag before it is received
+could make it unreceivable by paying the same recipient that tag first. What a
+receiver credits is the coin the handoff carries (`SentCoin::coin`), opened by
+a path (`SentCoin::opening`) against the pending root the prepare proof states,
+below its count — so the terms credited, and the fact of finalisation, are
+bound to the state the published sigil committed to rather than to the
+sender's word.
 
 The abstract `Claim`/`Resource`/`State` model in `crates/core/src/lib.rs` (the seam in
 `crates/core/src/state`) frames *both* as "claims" — **coins** (serial number = coin id, unique
@@ -357,7 +352,7 @@ H(0x07 ‖ publisher ‖ nullifier ‖ cm(σ) ‖ anchor ‖ sig)   // 1 + 32 + 
 
 the publisher's x-only key and the sigil in its `canonical_bytes` form
 (`receipt_message`, `verify_receipt` in `claim::sigil`; **protocol format**,
-pinned in its tests). `0x07` sits next to the `0x01`–`0x06` preimage tags. The
+pinned in its tests). `0x07` sits next to the `0x02`–`0x06` labels. The
 receipt promises the sigil will be ingested, which the publisher can keep
 because it controls every condition ingest applies (see the publisher in
 [architecture](architecture.md)); the key inside the preimage keeps a receipt
@@ -579,14 +574,14 @@ identity the record names (`PaymentRequest::address_for`,
 `Address::of_note`; pinned in tests):
 
 ```
-note blind = H(0x16 ‖ note)                      // hash_bytes takes the length too
-recipient  = H(0x14 ‖ identity ‖ note blind)     // Address::open(identity, note blind)
+note blind = H(0x16 ‖ note)                      // an unproven string, its length taken too
+recipient  = H_ADDRESS(identity ‖ note blind)    // Address::open(identity, note blind)
 ```
 
-The coin, its identifier and the receive relation are unchanged: the relation
-checks `recipient = H(0x14 ‖ identity ‖ blind)` for the blind the payee
+The coin, its tag and the receive relation are unchanged: the relation
+checks `recipient = H_ADDRESS(identity ‖ blind)` for the blind the payee
 supplies, which here is the note blind instead of a seed-derived
-`H(0x03 ‖ seed ‖ i_le)`. The two tags keep a note blind from ever being an
+`H(0x03 ‖ seed ‖ i_le)`. The two labels keep a note blind from ever being an
 address blind, so a note never names an issued address. The handoff still
 goes to the request's mailbox `H(0x04 ‖ Q ‖ b)`. Without the record, or
 without a note, the coin pays `b` as any other. The record is odd, so a
@@ -598,7 +593,7 @@ What a payee accepts, and what publishing its identity reveals, is in
 ## Account backups
 
 A wallet's encrypted backup at a courier ([wallet](wallet.md#backup-and-restore))
-uses two more tags, both hashed with `hash_bytes` from the seed alone
+uses two more labels, both unproven hashes of the seed alone
 (`IDSeed::{backup_key, backup_cipher_key}`; pinned in tests), and one courier
 hash over the upload (`glass_core::backup`; a test checks that the signature
 binds each field, with no fixed vector for the hash):
@@ -610,7 +605,7 @@ upload message    = H_bak(len ‖ origin ‖ d_old ‖ d_new)     // signed BIP3
 ```
 
 `H_bak` is the BIP340 tagged SHA-256 hash with tag `scsv/backup`
-(`glass_core::courier`), like `H_req` above and not a `hash_bytes` preimage.
+(`glass_core::courier`), like `H_req` above and not a protocol preimage.
 It covers the courier's origin, length-prefixed (BigSize), then `d_old`, the
 SHA-256 of the backup the upload replaces, and `d_new`, the SHA-256 of the
 new backup. `d_old` is 32 zero bytes whenever the courier holds no backup
@@ -645,7 +640,7 @@ uses separate destination tags (`glass_core::claim::withdrawal`; pinned in tests
 
 ```
 withdrawal commitment = H(0x0e ‖ len(script)_le16 ‖ script ‖ salt)   // the coin's recipient field
-withdrawal key        = H(0x0f ‖ identifier ‖ recipient ‖ amount_le)  // 1 + 32 + 32 + 8 bytes
+withdrawal key        = H(0x0f ‖ tag ‖ recipient ‖ amount_le)         // 1 + 32 + 32 + 8 bytes
 acknowledgement       = H(0x10 ‖ bridge ‖ key)                         // 1 + 32 + 32 bytes, signed BIP340
 ```
 
@@ -659,8 +654,8 @@ invoice is committed to on the ledger, and the BOLT11 parsing both sides use
 (`glass_core::lightning`) is no protocol format.
 
 The key hashes
-the same bytes as the coin's outgoing leaf under its own tag: a function of
-the leaf alone, it names one coin however many sigils finalise it, and links
+the same fields as the coin's outgoing leaf under its own label: a function of
+the leaf alone, it names one coin however it is handed over, and links
 the payout that carries it to nothing on the ledger. The acknowledgement is
 the bridge's BIP340 signature (no auxiliary randomness) over its own x-only
 key and the withdrawal key.
@@ -669,8 +664,8 @@ A **claim** is `WithdrawalClaim { handoff: CoinHandoff, opening }`, where
 `opening` is `Onchain { script, salt }` (bincode variant 0, the only one; the
 enum keeps the encoding claims have had since version 12). Its bincode form is hex on the
 command line, and the bridge's answers are
-JSON ([API](../API.md#bridge)). The coin identifier binds the sender state,
-append index, recipient and amount, so independent debits to the same
+JSON ([API](../API.md#bridge)). The wallet's tag binds the sender state,
+pending index, recipient and amount, so its independent debits to the same
 commitment and amount have distinct withdrawal keys.
 
 Consensus version 12 added the typed opening and a Lightning hash domain;
@@ -707,78 +702,81 @@ the same values.
 
 ## Hashing
 
-- **One hash function everywhere** — `hash_bytes` in
+- **One hash function everywhere** — `hash(tag, parts)` in
   `crates/core/src/hash.rs`: FIPS 202 SHA3-256 (Keccak-f[1600], rate 1088
-  bits, capacity 512) of a message in the MORPS proof system's fresh-sponge
-  format, the one its prover arithmetizes. The **payload** is
-  `len_le ‖ data`, the 8-byte little-endian length of `data` and then `data`.
-  A 136-byte rate block holds 128 payload bytes (lanes 0–15) and an 8-byte
-  side channel (lane 16) that no payload byte reaches:
+  bits, capacity 512) of a payload in the MORPS proof system's fresh-sponge
+  format, the one its prover arithmetizes, under a tag whose type says the
+  family. A 136-byte rate block holds 128 payload bytes (lanes 0–15) and an
+  8-byte side channel (lane 16) that no payload byte reaches:
   - payload byte `i` is byte `i mod 128` of block `⌊i / 128⌋`;
-  - block 0's side channel is the domain tag `0x14` (morps-hash's
-    `APPLICATION`) and seven zero bytes, and a payload under 128 bytes is
-    zero-filled to 128, so the tag is always rate byte 128;
+  - block 0's side channel is the family's byte and seven zero bytes, and a
+    payload under 128 bytes is zero-filled to 128, so that byte is always rate
+    byte 128;
   - every later block's side channel is zero;
-  - the last block is closed by FIPS 202's padding: `0x06` after the tag in a
-    one-block message, after the payload's last byte otherwise, and `0x80` at
-    rate byte 135.
+  - the last block is closed by FIPS 202's padding: `0x06` after the
+    side-channel byte in a one-block message, after the payload's last byte
+    otherwise, and `0x80` at rate byte 135.
 
-  So a digest is stock SHA3-256 of the blocks' bytes before the padding, and
-  hashing `n` bytes costs `max(1, ⌈(n + 8) / 128⌉)` permutations. The length
-  keeps a short payload apart from the same one followed by zeros. Every
-  commitment, coin id, address, accumulator node, and BIP340 signing message
-  goes through this function. `hash_pair`, the accumulators' node merge, is
-  `hash_bytes(0x2f ‖ l ‖ r)`. The format is consensus format, pinned in tests
-  against digests computed by the MORPS reference implementation. (BIP340
-  signatures and the BIP 458 randomizer hash with SHA-256 internally — that
-  is part of the signature scheme, not of these preimages. The courier's
-  tagged hashes, Lightning payment hashes and the faucet's tokens are SHA-256
-  as their own formats fix, and are not protocol preimages.)
-- **Non-empty MMR roots** use application tag `0x0d` (`tag::MMR_ROOT`):
-  `hash_bytes(0x0d ‖ leaf_count_le ‖ bagged_peaks)`. The count is an 8-byte
-  little-endian integer and the bagged-peaks digest is 32 bytes, making a
-  41-byte preimage. Both the ledger-history and sent-coin MMRs use this form
-  (`ledger/mmr.rs`); binding the count prevents a proof from relabelling a
-  leaf's ordinal by claiming another MMR size. This changes every non-empty
-  MMR root, including ledger genesis, and is identified by consensus version 3.
-- **Every byte string hashed opens with a tag of its own.** `hash_bytes`
-  does not separate one byte string from another, so each protocol preimage,
-  the node merge included, starts with one byte from the registry
-  in `crates/core/src/resource/id.rs` (`tag`). Two preimages of one length,
-  such as a sparse Merkle tree base node and a sigil's signing message at 65
-  bytes each, are then different hashes whatever their contents. Values
-  `0x01` to `0x16` are the account-side ones, given where each is described:
-  the identity, address and key derivations, a sigil's signing message,
-  receipts, the backup keys, the MMR root, withdrawals, the faucet token
-  key and the note blind (`0x16`, [note-derived
-  addresses](#note-derived-addresses)). That range also holds `0x13`, the message a validator's block
-  signature is over (`validator.rs`). `0x0a`, `0x0b` and `0x0c` are retired
-  and never reused: the backup upload message, the per-seed contact key and
-  the request message they tagged moved to the courier's tagged hashes and
-  per-address keys. `0x17` to `0x1f` are unassigned. The ledger-side tags
+  So a digest is stock SHA3-256 of the blocks' bytes before the padding, and a
+  payload of `n` bytes costs `max(1, ⌈n / 128⌉)` permutations. The format is
+  consensus format, pinned in tests against digests computed independently
+  with Python's `hashlib`. (BIP340 signatures and the BIP 458 randomizer hash
+  with SHA-256 internally — that is part of the signature scheme, not of these
+  preimages. The courier's tagged hashes, Lightning payment hashes and the
+  faucet's tokens are SHA-256 as their own formats fix, and are not protocol
+  preimages.)
+- **Two families**, kept apart by the side-channel byte, so the same 128
+  payload bytes hash differently in each:
+  - **Proven** (`Kind`, side channel `0x14`, morps-hash's `APPLICATION`): what
+    a MORPS proof opens. The payload is exactly 128 bytes, one permutation. A
+    **record** lays its fields out from byte 0, zeros after them, and the kind
+    word `"SCSV" ‖ 0^3 ‖ kind` at bytes 120–127; a **tree node** (`node`) is
+    the payload of its four 32-byte children, with no kind word. The record
+    layouts and kinds are the spec's [table](spec.md#hashes) and
+    `crate::hash::kind`, the byte values of `morps_scsv::object`'s `KIND`
+    constants.
+  - **Unproven** (`Label` and `Untagged`, side channel `0x15`, MORPS's
+    never-proven application byte): every digest no proof opens, of the payload
+    `len(data) as u64 LE ‖ data`. The length keeps a short payload apart from
+    the same one followed by zeros. A protocol string's `data` opens with its
+    own one-byte `Label` from the registry below, written `H(0x.. ‖ …)` in
+    these documents.
+- **Every protocol string hashed opens with a label of its own.** Two
+  preimages of one length are then different hashes whatever their contents.
+  The registry is `crates/core/src/resource/id.rs` (`tag`). Values `0x01` to
+  `0x16` are the account-side ones, given where each is described: the key and
+  address derivations, a sigil's signing message, receipts, the backup keys,
+  withdrawals, the faucet token key and the note blind (`0x16`, [note-derived
+  addresses](#note-derived-addresses)). That range also holds `0x13`, the
+  message a validator's block signature is over (`validator.rs`). Retired
+  values are never reused: `0x01` (the account ID, now `H_ID`), `0x0a`, `0x0b`
+  and `0x0c` (the backup upload message, the per-seed contact key and the
+  request message, moved to the courier's tagged hashes and per-address keys),
+  `0x0d` (the history's root, now `H_LEDGER`), `0x12` (the Lightning
+  withdrawal commitment, removed in consensus version 22) and `0x14` (the
+  address binding, now `H_ADDRESS`). `0x17` to `0x1f` are unassigned. The ledger-side labels
   start at `0x20`:
 
-  | Tag | Preimage after the tag | Function |
+  | Label | Preimage after the label | Function |
   |---|---|---|
-  | `0x20` | identity ‖ balance_le ‖ pubkey ‖ nullifier_pubkey ‖ ledger_state ‖ anchor ‖ received_root ‖ sent_root ‖ blind_le | `AccountRecord::commit`, the commitment `cm(σ)` a sigil signs |
-  | `0x21` | identity ‖ balance_le ‖ pubkey | `AccountRecord::hash`, the base of coin identifiers |
-  | `0x22` | account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le | `coin_identifier` |
-  | `0x23` | identifier ‖ recipient ‖ amount_le ‖ anchor | `Coin::received_leaf` |
-  | `0x24` | identifier ‖ recipient ‖ amount_le | `Coin::outgoing_leaf` |
-  | `0x25` | nullifier ‖ cm(σ) ‖ anchor ‖ nonce ‖ publisher | `inclusion_leaf`, a sigil's leaf in its block's tree |
+  | `0x21` | identity ‖ balance_le ‖ nf_cur | `AccountRecord::hash`, the base of the wallet's coin tags |
+  | `0x22` | account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le | `coin_identifier`, the tag a wallet picks for a coin |
   | `0x26` | publisher ‖ aggregate_response ‖ (anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖ nonce){count})+ | `bundle_signing_message`, over the bundle's encoded anchor groups |
-  | `0x27` | height_le32 ‖ smt_root ‖ sigil_root | `history_leaf` |
-  | `0x28` | the bytes the tree writes | every digest of the sparse Merkle trees (`KeccakSmtHasher`) |
-  | `0x29` | item | `key_of`, the sparse Merkle tree key of an item |
-  | `0x2a` | item | an MMR leaf (`ledger/mmr.rs`) |
-  | `0x2b` | leaf_count_le32 ‖ tree_root | a block's sigil root (`ledger/block_tree.rs`) |
+  | `0x29` | item | `key_of`, a gap tree's key for an item: a nullifier's digest `nf` in the window (`Nullifier::digest`) |
   | `0x2c` | version_le32 ‖ A_le32 ‖ B_le32 ‖ sequencing ‖ len_le32 ‖ marker ‖ publisher ‖ sequencer (each `0x01 ‖ key`, or `0x00`; the sequencer is the pinned validator under validator sequencing only) | `NetworkId::derive`, the [network identity](consensus.md#network-identity) |
   | `0x2d` | network ‖ root | the message a validator's root signature is over (`validator.rs`) |
   | `0x2e` | (anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖ nonce){count})+ | `block_body_digest`, a validator-sequenced block's body: the `0x26` preimage without the publisher and the response |
-  | `0x2f` | left ‖ right | `hash_pair`, an internal node of the history and sent-coin MMRs and of a block's sigil tree (`hash.rs`) |
-  | `0x30` | txid ‖ vout_le32 | `deposit_coin_identifier`, a deposit coin's identifier `H_dep` ([spec](spec.md#deposit-coin)); `txid` in Bitcoin's internal byte order. Reserved: the ledger extracts no deposits yet |
+  | `0x30` | txid ‖ vout_le32 | `deposit_coin_identifier`, a deposit coin's tag `H_dep` ([spec](spec.md#deposit-coin)); `txid` in Bitcoin's internal byte order. Reserved: the ledger extracts no deposits yet |
+
+  Retired ledger-side labels, never reused: `0x20` (the account commitment,
+  now `H_ACCOUNT`), `0x23` and `0x24` (the received and outgoing leaves; a
+  received set holds coin IDs, and the outgoing leaf is `H_OUT_COIN`), `0x25`
+  (a sigil's leaf, now `H_SIGIL`), `0x27` (a block's leaf, now `H_BLOCK`),
+  `0x28`, `0x2a` and `0x2b` (the sparse Merkle tree's nodes, the MMR's leaves
+  and the bound sigil root) and `0x2f` (the binary node merge). Tree nodes are
+  proven (`node`).
 
   The withdrawal key (`0x0f`) hashes the same fields as the outgoing leaf
-  (`0x24`); the tags keep the two apart. None of the untagged forms these
-  replace was known to collide with another; the tags remove the reliance on
-  lengths happening to differ.
+  (`H_OUT_COIN`) under an unproven label, so the families keep the two apart.
+  A withdrawal commitment (`0x0e`, `0x12`) is unproven and an address a proven
+  record, so no withdrawal commitment is an address short of a collision.

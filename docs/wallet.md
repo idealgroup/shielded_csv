@@ -6,12 +6,13 @@ See [payment objects](protocol.md) for coin commitments.
 
 `WalletService` (`crates/wallet/src/service.rs`) is the wallet SDK the CLI and
 the browser wallet both run on. Its functions follow the spec's payment flow:
-`create_outgoing_coin` (Send), `publish` (exclusion proof, then sign, prepare
-and submit the sigil), `ratchet` (Ratchet), `deliver` (the coin — pending its
-sigil, or its proof once ratcheted on — to a courier, a file or the platform's
-download), `receive` (Receive, from a handoff or this wallet's courier;
-`complete_incoming` finishes the pending coins whose sigil has landed) and
-`update_ledger_state` (Update ledger state); `pay` runs the sender side for
+`create_outgoing_coin` (Send), `publish` (Exclude to the attested tip, then
+prepare, sign and submit the sigil), `ratchet` (Ratchet), `deliver` (the coin —
+pending its sigil, or with a prepare proof of its finalisation once ratcheted
+on — to a courier, a file or the platform's download), `receive` (Receive, from
+a handoff or this wallet's courier; `complete_incoming` finishes the pending
+coins whose sigil has landed) and `update_ledger_state` (catching up: Exclude
+to the attested tip); `pay` runs the sender side for
 many recipients on one sigil: it hands each its coin pending as soon as the
 receipt is held, then waits for the account's own ratchet up to a caller-given
 timeout with a caller-supplied `sleep`. Service endpoints are
@@ -269,12 +270,13 @@ courier pull defers the entry). An endpoint that is not a validator, or is one w
 another key, is told apart from one that is behind (`Error::NotAValidator`,
 `Error::WrongValidator`), since no retry fixes those. `Wallet` takes the result as an
 `AttestedRoot` and checks the proof's root equals it. To adopt a newer root the
-client advances its **ledger state** with an MMR consistency proof that the old root is
-a prefix of the new one. Its **account anchor** stays at the last finalisation
-(or the ID's bound root before its first ratchet). Each flow fetches its evidence:
-`publish` needs a lifetime exclusion range; `ratchet` needs the pending sigil's
-publication; `receive` needs the sender's coin proof and a history connection to
-the receiver's ledger state. The vRPC supplies proofs within its retention and
+client catches its account up with Exclude (`Wallet::exclude`): window tiles that
+show its current key absent from every block after its **account anchor**, and a
+prefix proof that orders the new root against its **ledger state**. The anchor
+moves to the new root, and the ledger state to the newer of the two. Each flow
+fetches its evidence: `publish` needs a lifetime exclusion range; `ratchet`
+needs the pending sigil's publication; `receive` needs the sender's coin and a
+history connection to the receiver's ledger state. The vRPC supplies proofs within its retention and
 the archive over all history; the wallet asks both through one layer (see
 "Where proofs come from" below). See `crates/wallet/src/wallet.rs`,
 `crates/wallet/src/service.rs` (`update_ledger_state`) and
@@ -284,8 +286,10 @@ Each wallet transition runs the spec relation that checks it
 (`crates/core/src/relations/state_transition`) through the wallet's prover
 (`Wallet<P: AccountProver = Mock>`, which holds it beside the account and does
 not persist it): genesis at creation, the outgoing-coin relation on a send,
-the incoming-coin relation on a receive, update ledger state, and ratchet,
-plus the spec's PrepareSigil at `finalise`. The wallet makes its own checks,
+the incoming-coin relation on a receive, Exclude on a catch-up, ratchet, and
+the demo's mint, plus the prepare proof at `finalise` (`f = false`) and for an
+old coin (`f = true`, `Wallet::coin_proof`). Every prove call takes a fresh
+256-bit seed from the OS (`prover_seed`). The wallet makes its own checks,
 keeps the record it holds, makes the transition in place with the
 `AccountState` method for it (which returns the witness the relation takes),
 and has the prover prove the move from the kept record to the new one. It
@@ -299,7 +303,7 @@ verify under it is refused; a prover that refuses genesis is an error
 keyfile or backup with `Mock` under the window its account proof carries.
 `WalletService<P = Mock>` likewise has `create`, `open`, `restore` and
 `open_gift` with `_with_prover` variants, and `gift_status_with_prover`, and
-decides incoming prepared sigils and coin proofs with the wallet's prover.
+decides incoming prepare proofs with the wallet's prover.
 `create` and `open_gift` check a new wallet against the network
 (`Network::check`, as `open` and `restore` do) before saving it, so a prover
 for another window saves nothing. `finalise`, `ratchet` and `coin_proof` take
@@ -311,24 +315,20 @@ one. Reading or giving a gift needs no genesis proof: `gift_status_with_prover`,
 reopening a saved gift account (`open_gift_with_prover`) derive the gift's
 keys and address from its secret alone, and the configured prover proves a
 genesis only when `open_gift` creates the account in empty storage. The wallet persists the latest account proof, whose statement
-carries the complete output commitment and latest ledger root of that
-transition. With recursive verification stubbed, `Wallet::build` checks the
-stored proof's ledger root, anchor and sent root against the
-state, and does not open its commitment.
-The demo's `mint` changes the balance directly and keeps the last proof.
-The next checked transition records its own output commitment and ledger root.
+is the complete output commitment of that transition. `Wallet::build`
+decides the stored proof and opens its commitment with the state and blind
+(`Account::verify`). The demo's `mint` is proved like any transition
+(`AccountProver::mint`), which only `Mock` does.
 
-The pending sigil is kept **prepared** in a `PreparedSigil`, which contains
-the sigil, exclusion root `ℓ_t` and its ordinal, and sent root and count.
-`prepare_sigil` decides the account proof with the prover and opens the sigil's
-commitment to the state using the wallet's stored blind. It also checks the
-key, exclusion range, and a private MMR consistency proof from the state's
-`ledger_state` to `ℓ_t`. `Wallet::finalise` requires those two roots to be equal
-and supplies an identity proof. The future PCD prover must open the verified
-account proof's commitment and the sigil commitment to the same state.
-Ratchet opens the input state against the sigil in the prepared proof and
-checks its publication. A payee uses the prepared proof and publication
-evidence to complete a pending coin.
+The pending sigil is kept **prepared** (`Pending { prepared, sigil, receipt }`):
+a `Prepared` whose statement names the sigil by its nullifier digest,
+commitment and anchor, and the pending tree `(R, N)` it finalises.
+`AccountProver::prepare` decides the account proof, opens its commitment, and
+requires the account caught up, `anchor = ledger_state`; `Wallet::finalise`
+then signs the sigil at the signed root of that anchor. Ratchet opens the
+input state against the sigil the prepare proof names and checks its
+publication. A payee uses the prepare proof and the publication to complete a
+pending coin.
 
 Pending-payment failure regressions run in both sequencing modes. The L1
 cases are in `crates/cli/tests/wallet_service.rs`; the validator-sequencing
@@ -346,23 +346,26 @@ Run them with `cargo test --locked -p glass-cli --test validator_sequencing pend
 
 ## Account ID, addresses, and keys
 
-An account's **identity** — its account id — is `H(0x01 ‖ accumulator ‖ P ‖
-salt)`: the ledger accumulator the account is bound to, its genesis key `P`
-(the first nullifier), and a secret salt. The wallet derives all three from a
-seed bound to that accumulator (`ID`), fixed once at `Wallet::generate` and
-never moved.
-The preimages are domain-separated by a leading tag byte and all **protocol
-format** (`crates/core/src/resource/id.rs`, documented side by side there):
+An account's **identity** — its account id — is the proven record
+`H_ID(ledger.root ‖ nf_0 ‖ salt ‖ ledger.n)`: the ledger the account is bound
+to, the digest `nf_0 = H(0x29 ‖ P)` of its genesis key `P` (the first
+nullifier), and a secret salt. The wallet derives all three from a seed bound
+to that ledger (`ID { randomness, ledger }`), fixed once at `Wallet::generate`
+and never moved.
+The unproven preimages are domain-separated by a leading label byte, the proven
+records by their kind word, and all are **protocol format**
+(`crates/core/src/resource/id.rs`, documented side by side there; the two
+families in [hashing](protocol.md#hashing)):
 
 | quantity | preimage | role |
 |---|---|---|
-| identity | `H(0x01 ‖ accumulator ‖ P ‖ salt)` | binds the root and the first nullifier; what addresses commit to |
+| identity | `H_ID(ledger.root ‖ nf_0 ‖ salt ‖ ledger.n)` | binds the ledger and the first nullifier; what addresses commit to |
 | salt | `H(0x02 ‖ seed)` | hides the identity |
 | address blind | `H(0x03 ‖ seed ‖ i_le)` | per-index, so blinds are re-derivable |
 | mailbox key | `H(0x15 ‖ seed ‖ i_le)` | per-index secret key `q_i`, used to sign requests and mailbox access |
-| address | `H(0x14 ‖ identity ‖ blind_i)` | a diversified address, the binding of it to the account: what a coin pays |
+| address | `H_ADDRESS(identity ‖ blind_i)` | a diversified address, the binding of it to the account: what a coin pays |
 | mailbox | `H(0x04 ‖ Q_i ‖ address_i)` | the courier mailbox of an address, `Q_i` the public key of `q_i` |
-| key-schedule master | `H(0x05 ‖ seed ‖ accumulator)` | BIP32 master of every ephemeral key |
+| key-schedule master | `H(0x05 ‖ seed ‖ accumulator)` | BIP32 master of every ephemeral key; `accumulator` is the signed root of the ID's ledger (`ID::ledger_accumulator`) |
 | sigil message | `H(0x06 ‖ cm(σ) ‖ anchor)` | what a sigil's signature is over |
 | backup key | `H(0x08 ‖ seed)` | signs the account's backup; its public key names the backup at the courier |
 | backup cipher key | `H(0x09 ‖ seed)` | encrypts the backup (XChaCha20-Poly1305) |
@@ -381,8 +384,8 @@ address blinds and key-schedule master all hash the seed, and nothing else
 keeps them apart.
 
 **The identity hashes the genesis key in**, and the genesis relation checks
-`identity = H(0x01 ‖ anchor ‖ pubkey ‖ salt)` against the state with hashing
-alone. That is what an identity needs: it fixes one first
+`identity = H_ID(anchor.root ‖ nf_cur ‖ salt ‖ anchor.n)` against the state
+with hashing alone. That is what an identity needs: it fixes one first
 nullifier, so two genesis states of one identity — which could both be
 credited the same coin — share a key, and only one of them is ever finalised,
 since the second spend of that key fails its exclusion range from the bound
@@ -414,9 +417,9 @@ consensus could not stop if they arrived more than `B` blocks apart, and
 which would leave the account unable to prove exclusion at its next spend —
 cannot arise from the wallet's own retries.
 
-`verify_sigil` refuses a publication more than `B` blocks after the end of
-the exclusion range the sigil was prepared over, which is the sigil's anchor,
-while consensus admits a sigil up to `A` blocks after its anchor. Recovery therefore depends on
+The publication check refuses a publication more than `B` blocks after the
+sigil's anchor, the account anchor its Exclude steps reached, while consensus
+admits a sigil up to `A` blocks after its anchor. Recovery therefore depends on
 **`A ≤ B`**: otherwise a late-landing sigil would be accepted but could never be
 ratcheted, `abandon_dead_finalisation` would refuse it (`ExclusionRejected`),
 and send, mint and receive would stay blocked on `PublicationPending`.
@@ -427,9 +430,9 @@ the configured `A` and `B`, and refuses a validator attestation, a vRPC or
 archive proof, or a publisher status made under another
 (`Error::OtherConsensus`; see
 [Consensus version](consensus.md#consensus-version)).
-Wallet construction from a keyfile also refuses a pending sigil prepared over
-other sent coins than the state's, or whose exclusion root is not the ledger
-state held.
+Wallet construction from a keyfile also refuses a pending sigil whose prepare
+proof names another state's key, commitment, anchor or pending tree, or does
+not verify, and a keyfile whose finalisations are not one a ratchet.
 
 A mint, a coin or a payment's coins whose save fails are undone in memory as
 well (`WalletService::persist_or_restore`), so the wallet goes on from what a
@@ -491,7 +494,7 @@ and is ratcheted on. Frontends label a published payment preconfirmed only while
 `WalletService::holds_receipt` is true. Under either sequencing, `ratchet` advances each payment's independent
 `Transfer::confirmation` to `L2Confirmed`, and persists it, as soon as the publication proof matches the
 exact pending sigil, verifies under a validator-attested root, and chains from
-the sigil's exclusion endpoint within its admissible interval: the spec's
+the sigil's anchor within its admissible interval: the spec's
 [L2 confirmation](spec.md#confirmations-1). Their confirmation
 becomes `Confirmed` when the ratchet completes. The wallet fetches that proof
 only in `ratchet`, which goes straight on to the account transition, so
@@ -504,7 +507,7 @@ wallet has already ratcheted and has nothing pending, so `ratchet` there has
 nothing to retry: its next successful save stores the ratcheted state, and a
 wallet reopened before that finds the payment `L2Confirmed` with its pending
 sigil and ratchets again. A publication the proof services cannot yet chain
-to the sigil's endpoint leaves the payment `Published`. It also asks which DA transaction carried
+to the sigil's anchor leaves the payment `Published`. It also asks which DA transaction carried
 the sigil in the authenticated block (`/publication/{nullifier}?root={root}`) and keeps it on each payment (`Transfer::txid`),
 for the block-explorer link. Under validator sequencing the sigil's block
 reaches the DA layer only after the ratchet, in a batch, so the lookup finds
@@ -545,27 +548,28 @@ Browser publication pauses use that key even for an imported CLI account whose
 pending finalisation follows minting or receipt and has no outgoing transfers.
 With a receipt in hand, every coin
 the sigil finalises is handed over at once, **pending** the sigil
-(`Wallet::pending_coin`: the prepared sigil, the coin's opening in the sent
-coins it commits to, and the receipt): `pay` delivers each new payment's to
+(`Wallet::pending_coin`: the prepare proof, the coin's opening in the pending
+tree it states, the signed sigil and the receipt): `pay` delivers each new payment's to
 its destination right after `publish`, `WalletService::deliver_pending` the
 rest with a courier — best effort and kept out of `publish`, so a slow
 courier never holds up a payment; `pay` calls it, the CLI's `publish` after
 publishing, and the web wallet from its background cycle, retrying a payment
 whose courier refused. A payment handed over pending is `Delivered`, and
 stays so through the ratchet. If the sender stays online, it also sends the
-completed proof to the courier after ratcheting, so an offline recipient can
-later receive the proof without completing it itself. `Transfer::proof_delivered`
-tracks that delivery separately: a pending handoff does not set it. Failed
-proof uploads remain eligible after reopening. `deliver_completed` performs
+coin again to the courier after ratcheting, with a prepare proof of its
+finalisation (`f = true`, `Wallet::coin_proof`) that needs no publication, so
+an offline recipient can later receive it without completing it itself.
+`Transfer::proof_delivered` tracks that delivery separately: a pending handoff
+does not set it. Failed uploads remain eligible after reopening. `deliver_completed` performs
 this best-effort pass; `pay`, the CLI ratchet command, and the browser cycle
 arrange post-ratchet delivery. The ratchet itself performs no courier uploads,
 so deferred faucet callers retain control of delivery timing. Manual file or
 download handoffs can be repeated with `deliver` after ratcheting. Both handoffs
 may coexist at the courier, and so may repeats of one: each post is sealed
-afresh, so the courier cannot tell it holds a copy. Identifier-based replay
-checks credit only once.
-Sweep success follows the persisted completed-proof delivery state, so an earlier
-failed pending upload cannot override a later successful proof upload.
+afresh, so the courier cannot tell it holds a copy. Replay checks by coin ID
+credit only once.
+Sweep success follows the persisted post-ratchet delivery state, so an earlier
+failed pending upload cannot override a later successful upload.
 `handoff_delivered` remembers the first successful handoff even if a later proof
 upload fails; `PaymentDelivered` fires only on that first success.
 Its independent `Transfer::confirmation` still progresses through `Published`,
@@ -573,46 +577,42 @@ Its independent `Transfer::confirmation` still progresses through `Published`,
 A failed pending delivery remains eligible for every `deliver_pending` call,
 including after reopening, without waiting for the payer's ratchet.
 Without a receipt (a sigil found already in the ledger) the coins wait for the
-ratchet and go over as proofs. On the receiving side a courier pull, or a
-handoff by hand, checks a pending coin, the cheapest check first: the receipt
-verifies under the network's publisher key (`Network::pinned_publisher`: the
-pinned `publisher_key` under L1 sequencing, the validator under validator
-sequencing), the coin is addressed to an issued address (the mailbox's own, from
-a courier) and is new, it opens under the sent coins its prepared sigil exposes,
-and the prepared sigil's proof verifies. The exclusion root must be attested
-by the validator. For a fresh preparation the wallet checks the claimed ordinal
-against the newest history leaf under that root, fetched through the proof
-services, and the validator's signature a service relays with that opening
-attests the root; the validator itself is asked only if none is relayed. The
-network's genesis root is ordinal zero, and a preparation already checked this
-session needs no second opening, so for those the validator is asked first;
-if it is out or does not have the root, a service's signed opening attests
-them as well. This check
-authenticates the ordinal while the recursive proof verifier is a stub. A
-pruned vRPC no longer opens a root once it has left the current window, and
-the validator may be out, so when the root is not both attested and opened
-the wallet asks whether the sigil has landed. If it has, the coin's
-proof is completed from the publication, which binds the ordinal through the
-verified extension from the exclusion root, and the coin is credited at once
-with nothing kept pending or cached. A sigil that has not landed still needs
-the attested opening, and the handoff is refused until a service gives it. The session cache
-holds the exact verified preparation by sigil, including the exclusion ordinal.
-Other coins from that finalisation reuse the proof and ordinal checks and
-each must open under the verified sent-coin root and count. A handoff on a
-cached sigil with a different preparation is refused. The cache also remembers
-failure by proof hash, so a failed proof leaves the genuine preparation
-eligible. It holds the newest 256 verified preparations and 256 failed hashes.
-A coin proof handed over whole has no receipt, so its recipient, newness and
-authenticated publication root are checked before verification. An accepted
+ratchet and go over with prepare proofs of their finalisation. On the receiving
+side a courier pull, or a handoff by hand, checks a pending coin, the cheapest
+check first: the receipt verifies under the network's publisher key
+(`Network::pinned_publisher`: the pinned `publisher_key` under L1 sequencing,
+the validator under validator sequencing), the coin is addressed to an issued
+address (the mailbox's own, from a courier) and is new, it opens under the
+pending tree its prepare proof states, and the prepare proof verifies and names
+the sigil (`PendingCoin::verify`). The sigil's anchor must be attested: by the
+validator, or, if it is out or does not have the root, by its signature a
+service relays with its opening of the root. The prepare proof names the
+anchor as a ledger pair whose signed root is the sigil's anchor, so the
+anchor's block count needs no separate check. A pruned vRPC no longer opens a
+root once it has left the current window, and the validator may be out, so
+when the anchor is neither attested nor opened the wallet asks whether the
+sigil has landed. If it has, the coin is completed from the publication, which
+binds the anchor through the verified extension from it, and the coin is
+credited at once with nothing kept pending or cached. A sigil that has not
+landed still needs the attested anchor, and the handoff is refused until a
+service gives it. The session cache holds the exact verified prepare proof by
+sigil. Other coins from that finalisation reuse the proof check and each must
+open under the verified pending root and count. A handoff on a cached sigil
+with a different prepare proof is refused. The cache also remembers failure by
+proof hash, so a failed proof leaves the genuine preparation eligible. It holds
+the newest 256 verified preparations and 256 failed hashes. A coin handed over
+whole — with its publication, or with a prepare proof of its finalisation — has
+no receipt, so its recipient, newness and authenticated time are checked before
+its check. An accepted
 pending coin is kept in the keyfile (`Wallet::receive_pending`,
 `WalletService::incoming`) and shown as preconfirmed until it can be credited.
 An unknown endpoint or unavailable opening is deferred without being persisted
 or marked seen, so the proof services can catch up.
-Pending candidates are identified by coin identifier and prepared statement,
-not coin identifier alone: a replacement handoff may coexist with the dead
+Pending candidates are identified by coin tag and prepare statement,
+not coin tag alone: a replacement handoff may coexist with the dead
 candidate for that coin. Expiry removes only the exact sigil's candidates;
 a completion refusal removes only that coin's prepared candidate. Successful
-credit still removes all candidates for that identifier and prevents replay.
+credit still removes all candidates for that tag and prevents replay.
 
 The persisted incoming queue is bounded to 50 candidates, four per coin, and
 256 KiB of encoded candidate data, including courier timestamps. Keyfiles and
@@ -631,13 +631,13 @@ and can be retried.
 While the receiving wallet's own sigil awaits its ratchet, courier pulls can
 still retain pending candidates within these bounds and process requests.
 Handoffs requiring a credit transition are counted deferred without being
-marked seen, including landed overflow and whole coin proofs. They retry after
+marked seen, including landed overflow and coins handed over whole. They retry after
 the ratchet; the signed pending state is never modified by the pull.
 `glass wallet receive` reports that incoming credits are waiting for this
 wallet's pending sigil and suggests `glass wallet ratchet`. Its deferred-entry
 summary does not attribute all deferrals to proof services, and it does not
 report an empty courier when entries were deferred. Incoming payment lines are
-deduplicated by coin identifier, while the wallet retains every prepared
+deduplicated by coin tag, while the wallet retains every prepared
 candidate for verification.
 
 A pending receipt that fails the pinned key returns `PendingReceiptRejected`,
@@ -650,19 +650,19 @@ leaves retained candidates pending; an archive is needed beyond retention.
 `WalletService::complete_incoming`, run at the end of every courier pull and
 every `update_ledger_state`, looks each pending sigil up; once it has landed
 the wallet fetches the publication proof under a root the validator attests
-and the consistency proof from the sigil's exclusion root to it, completes
-each coin's proof (`PendingCoin::complete`, the spec's account coin case) and
-credits it as a proof handed over whole — the payer need not have ratcheted,
-nor be online. Inclusion lookup starts strictly after the exclusion root.
+and the prefix proof from the sigil's anchor to it, completes each coin
+(`PendingCoin::complete`, then `SentCoin::check`, the spec's account coin) and
+credits it as a coin handed over whole — the payer need not have ratcheted,
+nor be online. Inclusion lookup starts strictly after the sigil's anchor.
 The wallet authenticates the publication root and checks its append-only
-extension from the exclusion root. Only a same-key publication in the next
+extension from the anchor. Only a same-key publication in the next
 `A` history blocks can complete or supersede the candidate; the wallet asks
 for that extension proof bounded to `A` blocks, so a later occurrence of the
 key is set aside without fetching a proof as long as the gap. To expire an
 unpublished candidate, it verifies canonical absence from every block after
-the exclusion root through the last admissible one, using historical evidence
+the sigil's anchor through the last admissible one, using historical evidence
 even if the tip has moved on; the proof counts those blocks from the two
-roots, so a vRPC that has pruned the exclusion root's own block still serves it.
+roots, so a vRPC that has pruned the anchor's own block still serves it.
 Absence from more blocks than those, in a proof ending at a later tip, expires
 the candidate too. When no usable publication is found the wallet still asks
 for the expiry proof before deferring, and drops the coins only on verified
@@ -673,17 +673,16 @@ Crediting a landed coin needs no second attestation: the publication
 root's attestation, verified when the publication was found, is carried into
 crediting, and the wallet ties its own root to that one, advancing onto it or
 showing that it already extends it. That holds for a landed coin credited past
-a full queue as for one completed from the queue. A proof handed over whole has
-no such attestation, and is checked against a current root the validator
-attests that extends the root the wallet holds. When no service names such a
-root (they are out, ahead of the validator, or behind the wallet), or the one
-named is behind the coin's anchor, the wallet first checks whether the root it
-holds already extends the anchor, by a consistency proof: the anchor is then
-part of a history it took attested, and nothing more is asked. Failing that
-the validator is asked to attest the anchor itself, and the wallet advances
-onto it. Whichever way the anchor is tied, the consistency proof that ties it
-is the one the coin is credited by: it is fetched once, so a service that goes
-out between the check and the credit cannot leave the coin uncredited. The
+a full queue as for one completed from the queue. A coin handed over whole has
+no such attestation: the validator is asked to attest its time, or a current
+root it attests that extends the time. The coin's time and the wallet's ledger
+state may lie either way round, and the Receive relation merges them in the
+order a prefix proof shows (`relations::Chain`): when the attested root is the
+coin's time and the wallet holds a newer one, the proof runs from the time to
+the wallet's ledger state (`Chain::Within`); otherwise from the wallet's ledger
+state to the time (`Chain::Extends`). Receiving a coin does not move the wallet
+to the tip. The prefix proof is fetched once, so a service that goes out
+between the check and the credit cannot leave the coin uncredited. The
 sender's countdown to a
 stale anchor asks for a proof of at most `A` blocks and reads a refusal as
 stale, so the countdown itself never keeps `pay` from publishing again.
@@ -701,14 +700,14 @@ the publisher for the root it admits sigils against (`/status.root`). The
 publisher takes its last `A` roots, its tip among them. Of the services'
 ranges the wallet takes the furthest that proves the sigil dead and ends at a
 root the publisher's extends by fewer than `A` blocks, by a verified
-consistency proof. If none does, it asks for a range ending at the publisher's
+prefix proof. If none does, it asks for a range ending at the publisher's
 root itself, with that root attested by the validator: by the signature the
 service relays with the range, or by the validator directly if it relays none.
 Here too one service's bad answer leaves the other's to be used. The publisher's root is
 its word and only ever picks a root the validator attests; without it, or if
 no such range is to be had, the furthest is taken. A range that does not
-decode or verify costs its service's answer alone. The wallet moves onto the
-chosen root and signs the state again over the lifetime range to that root
+decode or verify costs its service's answer alone. The wallet catches up onto
+the chosen root with Exclude and signs the state again over the lifetime range to that root
 that it has just verified: asking for the range again could end at another
 service's newer root, which the publisher may not have. The
 replacement is saved only once signed, so the keyfile goes from the dead sigil
@@ -726,7 +725,7 @@ caller that stops waiting leaves the wallet as its keyfile has it.
 receiver's, gets its proofs through one layer (`Proofs`, in
 `crates/wallet/src/service/proofs.rs`), which asks the vRPC and then the
 archive, if one is configured, for each kind of evidence: a current root, a
-consistency proof, a range proof, a publication, an expiry proof. No flow
+prefix proof, a range proof, a publication, an expiry proof. No flow
 names a service. Each proof is verified by the wallet under a root the
 validator attests, so its source never bears on whether it is believed; the
 layer decides only what a service without a usable answer means, by one rule
@@ -750,13 +749,13 @@ for all of them:
   service has evidence, in place of "none".
 
 An answer is checked before its service is the one chosen, for every kind of
-evidence: a range proof for the nullifier and roots asked for, a consistency
+evidence: a range proof for the nullifier and roots asked for, a prefix
 proof for the two roots it was asked between, within the bound if one was
 given. A service whose proof fails that check has answered wrongly, and the
 next is asked.
 
 Two things are settled in the layer because no flow can be left to work them
-out alone. A current root is offered only together with the consistency proof
+out alone. A current root is offered only together with the prefix proof
 from the root the wallet holds: services lag one another, a wallet that took a
 root from the archive may be ahead of its vRPC, and a root behind the wallet's
 is not one it can move onto, so the next service is asked. Each service names
@@ -850,13 +849,13 @@ re-signs a state, at any rotation index.
 The keyfile (format-versioned; `Wallet::from_keyfile` refuses another
 version) stores the seed, the BIP39 entropy it derives from, and the account
 record: the committed `AccountRecord` whole, plus the wallet-only material
-around it (rotation index, state blind, ID accumulator, issued-address
-counter, the pending sigil as prepared, the last finalisation ratcheted on —
-its prepared sigil, publication proof and consistency proof, from which
-`coin_proof` proves any finalised coin — the pending incoming coins, the
-account validity proof, the transfer history, the plaintext received and sent
-coins behind the record's accumulator roots, and a revision counting the
-saves). The wallet holds the record and the coins as one `AccountState`, whose
+around it (rotation index, state blind, ID ledger, issued-address
+counter, the pending sigil as prepared, the pending incoming coins, the
+account proof, the transfer history, the plaintext received coins, sent coins
+(fillers included, batch by batch) and finalisations behind the record's tree
+roots, and a revision counting the saves). It keeps no prepare proof of a
+finalised batch: `coin_proof` proves one from the current account for any
+finalised coin. The wallet holds the record and the coins as one `AccountState`, whose
 trees over the coins are not stored: they are built once on load, checked
 against the record's roots, and kept up to date with each transition. Keys, salt and address blinds re-derive from the
 seed, bound accumulator, and counters; pending state and coin witnesses do
@@ -877,31 +876,31 @@ over another's state, as the lock file ensures for processes. A payment or gift
 is also refused if the wallet found under the lock is not the one it was asked
 of ([the web app](../web/README.md)). The 12 words alone restore the wallet only through its backup
 ([Backup and restore](#backup-and-restore)): they cannot re-derive the ID
-accumulator the account binds. `Wallet::build` reconstructs identity and
-keys, checks coin roots, and refuses a pending sigil
-whose pubkey, commitment, anchor, exclusion root or sent coins differ from
-the stored state, a finalisation whose publication root is not the state's
-anchor, and a pending incoming coin that does not verify or is not addressed
-here. This field check does not itself verify the pending signature. `ratchet` later matches the
+ledger the account binds. `Wallet::build` reconstructs identity and
+keys, checks the tree roots, decides the account proof and opens its
+commitment, and refuses a keyfile with other than one finalisation a ratchet,
+a pending sigil whose prepare proof names another key, commitment, anchor or
+pending tree than the stored state's or does not verify, and a pending
+incoming coin that does not verify or is not addressed here. This field check does not itself verify the pending signature. `ratchet` later matches the
 accepted publication against the pending sigil. Storing the
 struct rather than the handful of
 non-derivable fields keeps one field list instead of two as the state grows its
 finalisation half.
 
-**The `accumulator` in those preimages is `StateRoot::digest()`** — the history
-MMR root itself (the network's genesis root when no later root is supplied). The bound
-value has to keep its meaning forever, and that root can: it is append-only, so
-"the bound root is an ancestor of the current one" stays provable by an MMR
-consistency proof against any later root (the spec's *Update Global
-Accumulator* check), it is the ledger's own content commitment rather than a
-derived index, and **every node shape serves it** — `Pruned` and `Archival`
-maintain the same history MMR and produce identical `StateRoot`s over the same
-history, which the validator attests. The bound root is also the account's anchor until its first ratchet:
-`genesis` checks the identity binds the anchor, only a ratchet moves the
-anchor, and `Wallet::build` refuses a keyfile where an unratcheted account's
-anchor and ID accumulator disagree — so one identity cannot stand up two
-accounts anchored at different roots, each proving exclusion only from its
-own.
+**The ledger in those preimages is the history tree's `(root, n)`** — the
+identity hashes the pair (`ID::ledger`), and the key schedule its signed root
+`StateRoot::of(ledger)` (`ID::ledger_accumulator`); the network's genesis
+ledger when no later one is supplied. The bound value has to keep its meaning
+forever, and that ledger can: it is append-only, so "the bound ledger is a
+prefix of the current one" stays provable by a prefix proof against any later
+root, it is the ledger's own content commitment rather than a derived index,
+and **every node shape serves it** — `Pruned` and `Archival` maintain the same
+history tree and produce identical `StateRoot`s over the same history, which
+the validator attests. The bound ledger is also where the account's anchor
+starts: `genesis` checks the identity binds the anchor, and the anchor moves
+only forward from it, by Exclude over tiles that show the genesis key absent,
+so one identity cannot stand up two accounts, each proving exclusion only from
+its own start.
 
 Binding the accumulator is also what makes an identity **unique per point in the
 chain** — the spec's requirement that an identity be unique with regard to a
@@ -968,7 +967,7 @@ are named by their envelope's digest: the same envelope held at two couriers is
 taken at each, and its request records both places. Deferred entries stay, and so do the entries
 of requests still open (see Contacts) and introductions, which the session keeps
 only in memory until the user acts on them. An entry that fails for a reason of its own (a coin
-that overflows the balance, an invalid sender coin proof, or junk) is counted
+that overflows the balance, an invalid sender coin, or junk) is counted
 rejected and deleted, so one bad entry never blocks the entries after it.
 Every deletion from a courier, of an entry taken or refused or of a settled
 request's (see Contacts), goes through one helper (`delete_entry`) and waits
@@ -981,7 +980,7 @@ that loses that state must still find the entry. When that save fails, the
 entry stays, skipped for the session, and a later session takes or refuses it
 again. These entry-specific failures are classified explicitly. A failure of the
 wallet's own services, storage or configuration ends the pull without consuming
-the entry. This includes invalid history consistency proofs from a vRPC or
+the entry. This includes invalid history prefix proofs from a vRPC or
 archive: neither a failed sender-anchor check nor a failed receiver-history
 advance makes a valid payment invalid. Corrected proofs can credit it on the
 next pull in the same session. A payment to a request without a
@@ -1002,8 +1001,8 @@ device knows; with none, `WalletService::create` binds the network's genesis roo
 consensus settings, DA marker and pinned keys
 ([network identity](consensus.md#network-identity)). Either way the account's
 `ledger_state` starts at the bound root — the spec's Genesis constraint (set
-`ledgerState` to the bound accumulator) — and every later root must prove
-itself an append-only successor by consistency proof; no wallet ever takes a
+`ledgerState` to the bound ledger) — and every later root must prove
+itself an append-only successor by prefix proof; no wallet ever takes a
 first root on trust. A stale root is sound — it only lengthens the genesis
 lifetime-uniqueness range, and the genesis root gives the full-history range.
 Consequently `next_nullifier()` is **stable from birth**: later anchoring
@@ -1058,7 +1057,7 @@ that carries the account's secret.
   record saved before records carried the address gets one (a marker beside
   it, `:address`) once the active network has verified the gift was made
   there: the wallet open there, which is that network's, paid the address the
-  secret names there, or the gift's claim is attested there. A coin proof
+  secret names there, or the gift's claim is attested there. A coin
   waiting at the courier is not evidence: it is read before it is verified,
   and the address, once saved, hides the link for good on the network the
   gift was made on. Until then the record keeps its row without a link.
@@ -1169,8 +1168,8 @@ that carries the account's secret.
   `gift_status_with_prover`, decoding the mailbox as that prover's handoffs) says where a gift
   stands from the ledger and the courier alone, making no account and storing
   nothing: `Claimed` (the first nullifier is in the ledger, attested as
-  above), else `Ready { amount }` (a coin proof for the gift's address waits in
-  the courier's mailbox; the amount is what that proof states, verified only
+  above), else `Ready { amount }` (a coin for the gift's address waits in
+  the courier's mailbox; the amount is what that coin states, verified only
   by the sweep, and anyone who can post to the mailbox can name another), else
   `NotReady`. Unrecognizable mailbox entries are skipped, as on a courier
   pull, so an opaque post cannot hide a readable gift proof behind it. A
@@ -2388,21 +2387,22 @@ An **expired** outcome requires evidence covering the full admissible interval
 under the bridge's own canonical ledger. The bridge verifies a window proof
 or checks the retained sigil records against the history commitments for those
 blocks. A **rejected** outcome means a verified competing publication used the
-key in that interval or the associated coin proof failed verification. A pruned
+key in that interval or the associated coin failed its check. A pruned
 or unreadable publication leaves the claim acknowledged until the bridge can
-verify the original publication or receives a completed coin proof. See
+verify the original publication or receives a completed coin. See
 [bridge settlement](../API.md#payout-transactions).
 
 An unpaid pending claim, including an acknowledged or rejected one, may be
-replaced by a verified pending handoff at a later exclusion ordinal, or a
-completed proof of the same coin. The bridge uses the ordinal of the exclusion
-root in its own ledger. It refuses a pending claim if the ledger has never had
-that root or if the stated ordinal differs. A later handoff takes a sigil signed
-over a later root and its receipt. A held completed
-proof may be replaced by a different verified completed proof only when the
+replaced by a verified pending handoff whose sigil has a later anchor, or a
+completed coin of the same leaf. The bridge opens the sigil's anchor in its own
+ledger (`ledger_ref_of`) and refuses a pending claim if the ledger has never
+had that root; the prepare proof names the anchor's block count, so no ordinal
+is stated or compared. A later handoff takes a sigil signed over a later root
+and its receipt. A held completed
+coin may be replaced by a different verified completed coin only when the
 held anchor lacks complete publication evidence and the replacement anchor has
 it. Merely changing proof bytes does not append another synced claim record.
-While a held completed proof lacks that evidence the bridge reports it
+While a held completed coin lacks that evidence the bridge reports it
 `acknowledged` with a `reason` saying so (`GET /claims/{key}`, and the reply
 to a retry of the claim), rather than leaving it to look like a claim waiting
 for confirmations; it is paid with no further request if the bridge's index
@@ -2414,7 +2414,7 @@ final. A verified retry returns the stored
 acknowledgement and outcome with `new: false`, without writing another record
 or paying again. This lets `wallet withdrawals` recover a lost acknowledgement,
 including after wallet reload, using either the pending handoff or its completed
-proof; the wallet verifies and persists that acknowledgement and outcome.
+coin; the wallet verifies and persists that acknowledgement and outcome.
 The script policy is an admission check on a coin the bridge holds no claim
 for. Once the bridge holds a claim for a coin, that key was admitted under the
 policy in force when the coin was spent: after a restart with a raised minimum
@@ -2435,15 +2435,15 @@ publication or claim requests keep the replacement signed state and the
 expired outcome retryable across reload. A successful replacement resumes
 outcome polling and does not debit the coin again.
 Until then a claimed withdrawal awaits the sigil's depth.
-Claims with completed proofs wait for complete publication evidence; if that
+Claims with completed coins wait for complete publication evidence; if that
 evidence is absent or rewound, the claim stays unpaid and may be replaced by
-a verified proof whose anchor has complete publication evidence. No timeout
+a verified coin whose time has complete publication evidence. No timeout
 can establish that the coin never landed.
 The claim log syncs every record before applying it, recovers an unterminated
 last line on startup, and refuses malformed complete lines. A log write failure
 blocks further appends until restart and makes `/health` return HTTP 503.
 Depth counts only from a verified L1 location carrying the complete canonical
-block at the coin proof's anchor. A pending handoff must also name a sigil in
+block at the coin's time. A pending handoff must also name a sigil in
 that block; partial carriers and orphaned locations do not count. Of several
 complete locations the earliest still on the chain is the one counted from:
 anyone can post a copy of a signed bundle or batch in a later DA block, and a
@@ -2457,7 +2457,7 @@ the pinned key authenticates acknowledgements, not policy. Ordinary bridge claim
 failures return a `Withdrawn` result with its id, key and `claim_error`, and
 ratcheting still runs. The CLI displays the failure and tells the user to retry
 the existing claim with `wallet withdrawals`, never repeat `withdraw`. A retry
-with the completed proof after ratcheting clears the failure if it succeeds.
+with the coin's prepare proof of its finalisation after ratcheting clears the failure if it succeeds.
 Bad acknowledgements and wrong claim keys remain hard errors, as do local
 wallet and persistence failures. Once the withdrawal is persisted, publication
 errors also carry its id and key and explicitly warn against repeating
@@ -2489,15 +2489,16 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
-format 42, which keeps the notes sent and received with coins
-(`Recipient::note`), a pending coin's with each of its candidates, so the
-coin credited keeps the note its accepted handoff came with, the addresses
-whose mailboxes take note-derived coins, with a pending coin so paid the
-index of the mailbox that took it, the completed proofs such a mailbox
+format 43, which holds consensus version 23's account records, sent coins and
+finalisations, and keeps what format 42 added: the notes sent and received
+with coins (`Recipient::note`), a pending coin's with each of its candidates,
+so the coin credited keeps the note its accepted handoff came with, the
+addresses whose mailboxes take note-derived coins, with a pending coin so paid
+the index of the mailbox that took it, the completed coins such a mailbox
 refused for want of the note that opens them, kept until a pending handoff of
-the same coin brings it ([notes](#notes-with-coins)), and the
-Lightning payments made through the Lightning payout service
-([Lightning payments](#lightning-payments)), and no longer holds
+the same coin brings it ([notes](#notes-with-coins)), and the Lightning
+payments made through the Lightning payout service
+([Lightning payments](#lightning-payments)). Format 42 no longer holds
 Lightning withdrawal openings or pending payout state: consensus version 22
 removed the Lightning withdrawal opening, so a withdrawal is on-chain only. It is on
 format 41, which adds the keyfile's instance (below), on format 40, which records the courier each card given with a payment names,
@@ -2548,7 +2549,7 @@ acknowledged (the one named, or the oldest), since repeating `withdraw` would
 make another coin.
 
 What a successful withdrawal demonstrates has the same limits as a payment:
-the coin proof's account validity rests on the PCD stub
+the coin's account validity rests on the PCD stub
 ([status](status.md)), and this demo's bridge by default records the payout
 it would make rather than paying BTC, since nothing backs the ledger's value.
 A bridge run with a funded payout key does broadcast it, from that key's own
@@ -2556,7 +2557,7 @@ balance ([API](../API.md#payout-transactions)); the wallet's `withdrawals`
 still reports the recorded payout, and the transaction's id is read from the
 bridge (`GET /claims/{key}`). The
 wallet trusts the bridge for liveness as deposits would trust it for custody;
-the acknowledgement and the coin proof are its evidence of an unpaid claim.
+the acknowledgement and the coin are its evidence of an unpaid claim.
 
 ## Lightning payments
 
@@ -3473,12 +3474,20 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
+Wallet keyfile and backup format 43 holds consensus version 23's state: the
+account record's keys, ledger and coins fields (ledgers as `(root, n)` pairs,
+the pending and finalisations frontiers, the received set's root and next
+index), every sent coin with the fillers of its Send, the finalisations, the
+ID's ledger, and a pending sigil as its prepare proof, sigil and receipt; it
+keeps no publication or prepared range of a finalised batch. The completed
+coins a mailbox refused for want of their note (`Wallet::kept_proofs`) are
+sent coins.
 Wallet keyfile and backup format 42 keeps the notes sent and received with
 coins, a pending coin's with each of its candidates, the issued addresses
 whose mailboxes take note-derived coins, with a pending coin paid to the
 address its note derives the issued index of the mailbox that took it, the
 completed proofs such a mailbox refused for want of their note
-(`Wallet::kept_proofs`, [notes](#notes-with-coins)), and the Lightning
+([notes](#notes-with-coins)), and the Lightning
 payments made through the Lightning payout service. Wallet keyfile and backup format 41 adds the keyfile's instance
 (`Wallet::instance`, `WalletService::instance`, wasm `instance()`): 16 random
 bytes that name this copy of the wallet. Every save and reload of the keyfile
