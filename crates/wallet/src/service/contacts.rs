@@ -4,21 +4,115 @@
 //! opens each entry under the keys of the contact its mailbox is kept for.
 
 use super::*;
-use crate::contacts::{AppliedRotation, Card, Contact, PendingRotation, SentRequest};
+use crate::contacts::{
+    AppliedRotation, Arrival, Card, Contact, PendingReply, PendingRotation, ReplyVariant,
+    RequestState, SentRequest,
+};
 use crate::message::seal_message_for;
 
 /// An introduction posted to this wallet's public card: a card for the
 /// wallet from someone who found its public card, waiting for the user to
-/// accept or dismiss it.
+/// accept or dismiss it. Every message in it is authenticated under the
+/// key of its card: it comes from whoever holds that card, not from anyone
+/// known. Introductions from one card are listed as one, with every request
+/// they carried. Each entry keeps the mailbox and courier it was found at,
+/// where it is collected and deleted, and under whose card's key the
+/// acceptance goes. Kept for the session only: anyone can post to the
+/// public card, so nothing a card no contact holds sends is saved before
+/// the user accepts it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Introduction {
-    /// The sender's card for this wallet, where a reply goes.
+    /// The sender's card for this wallet, the contact's card once accepted:
+    /// the one the newest of its entries carried, which names the courier
+    /// its sender named last, where the acceptance goes. The courier gives
+    /// each entry of a mailbox a later time than those before it; of two
+    /// entries in different mailboxes, or at different couriers, that share
+    /// a second, the one found last.
     pub card: PaymentRequest,
+    /// When the courier took the first of them, in Unix seconds.
+    pub posted_at: u64,
+    /// The requests the card's holder asked this wallet to pay, oldest first.
+    pub requests: Vec<IntroducedRequest>,
+    /// The entries that carried no request.
+    pub(super) bare: Vec<Arrival>,
+    /// When the courier took the entry that carried `card`, in Unix seconds.
+    pub(super) card_at: u64,
+}
+
+impl Introduction {
+    /// Add the entry found at `arrival`, carrying `card`, which names a
+    /// courier, and `request` if any: its card is kept, and names where the
+    /// acceptance goes, if the courier took it no earlier than the newest.
+    pub(super) fn take(
+        &mut self,
+        card: PaymentRequest,
+        request: Option<PaymentRequest>,
+        arrival: Arrival,
+    ) {
+        if card.courier.is_some() && arrival.posted_at >= self.card_at {
+            self.card_at = arrival.posted_at;
+            self.card = card;
+        }
+        match request {
+            Some(request) => match self.requests.iter_mut().find(|r| r.request == request) {
+                Some(introduced) => introduced.arrivals.push(arrival),
+                None => self.requests.push(IntroducedRequest {
+                    request,
+                    posted_at: arrival.posted_at,
+                    arrivals: vec![arrival],
+                }),
+            },
+            None => self.bare.push(arrival),
+        }
+    }
+
+    /// Every entry it was found in.
+    fn arrivals(&self) -> impl Iterator<Item = &Arrival> {
+        self.bare
+            .iter()
+            .chain(self.requests.iter().flat_map(|r| &r.arrivals))
+    }
+
+    /// The blind indices of the mailboxes its entries were found in, in the
+    /// order first found: the cards of this wallet's it was sent to.
+    fn mailboxes(&self) -> Vec<u32> {
+        let mut mailboxes = Vec::new();
+        for arrival in self.arrivals() {
+            if !mailboxes.contains(&arrival.index) {
+                mailboxes.push(arrival.index);
+            }
+        }
+        mailboxes
+    }
+
+    /// Forget the entries found in the mailbox at `index`, with the requests
+    /// only they carried; whether any entry is left.
+    fn drop_mailbox(&mut self, index: u32) -> bool {
+        self.bare.retain(|a| a.index != index);
+        for introduced in &mut self.requests {
+            introduced.arrivals.retain(|a| a.index != index);
+            if let Some(first) = introduced.arrivals.iter().map(|a| a.posted_at).min() {
+                introduced.posted_at = first;
+            }
+        }
+        self.requests.retain(|r| !r.arrivals.is_empty());
+        let first = self.arrivals().map(|a| a.posted_at).min();
+        if let Some(first) = first {
+            self.posted_at = first;
+        }
+        first.is_some()
+    }
+}
+
+/// A request that came with an introduction: it becomes a request from the
+/// contact when the introduction is accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntroducedRequest {
+    pub request: PaymentRequest,
     /// When the courier took it, in Unix seconds.
     pub posted_at: u64,
-    pub(super) mailbox: MailboxId,
-    pub(super) courier: String,
-    pub(super) entry: Digest,
+    /// The entries that carried it.
+    pub(super) arrivals: Vec<Arrival>,
 }
 
 impl<P: AccountProver> WalletService<P> {
@@ -60,8 +154,8 @@ impl<P: AccountProver> WalletService<P> {
     }
 
     /// The introductions waiting for a decision, oldest first: what the last
-    /// courier pulls found on the public card, the newest [`REQUESTS_KEPT`]
-    /// kept for the session.
+    /// courier pulls found on the public card, the newest
+    /// [`INTRODUCTIONS_KEPT`] kept for the session.
     pub fn introductions(&self) -> &[Introduction] {
         &self.introductions
     }
@@ -69,16 +163,18 @@ impl<P: AccountProver> WalletService<P> {
     /// A signed card for the address at `index`, naming `courier`, else the
     /// courier set for every contact ([`Self::set_contacts_courier`]), else
     /// this wallet's own.
-    fn card_at(&self, index: u32, courier: Option<&String>) -> Result<PaymentRequest, Error> {
-        Ok(self.wallet.signed_request(
+    pub(super) fn card_at(
+        &self,
+        index: u32,
+        courier: Option<&String>,
+    ) -> Result<PaymentRequest, Error> {
+        Ok(self.wallet.signed_card(
             self.network.chain,
             index,
             courier
                 .or(self.wallet.contacts().courier())
                 .or(self.network.courier.as_ref())
                 .cloned(),
-            None,
-            None,
         )?)
     }
 
@@ -95,11 +191,17 @@ impl<P: AccountProver> WalletService<P> {
 
     /// Move the public card to a fresh address, for instance after spam:
     /// cards shared before go stale, and what is posted to their addresses
-    /// is still collected, but its introductions are no longer taken.
+    /// is still collected, but its introductions are no longer taken. The
+    /// introduction entries found on it are dropped, with the requests only
+    /// they carried, and an introduction with none left goes; entries found
+    /// on cards given with payments stay listed.
     pub async fn rotate_public_card(&mut self) -> Result<PaymentRequest, Error> {
         self.settle().await?;
+        let retired = self.wallet.contacts().public_card();
         let index = self.issue_public_card().await?;
-        self.introductions.clear();
+        if let Some(retired) = retired {
+            self.introductions.retain_mut(|i| i.drop_mailbox(retired));
+        }
         self.card_at(index, None)
     }
 
@@ -111,20 +213,33 @@ impl<P: AccountProver> WalletService<P> {
         Ok(index)
     }
 
-    fn check_card(&self, card: &PaymentRequest) -> Result<(), Error> {
+    /// Why `card` cannot be held as a contact's card, if it cannot: a card
+    /// is a request for this network marked as a card (which names no amount
+    /// or memo), at a mailbox that is not this wallet's own. The one check
+    /// of every card a contact is given or moves to: added, accepted or
+    /// applied from an update, and of the cards introductions and payments
+    /// carry.
+    pub(super) fn card_refused(&self, card: &PaymentRequest) -> Option<Error> {
         if card
             .check_scope(self.network.chain, self.network.id())
             .is_err()
         {
-            return Err(Error::WrongNetwork);
+            return Some(Error::WrongNetwork);
         }
-        self.check_request(card)?;
-        if card.amount.is_some() || card.memo.is_some() {
-            return Err(Error::NotACard);
+        if !card.card {
+            return Some(Error::NotACard);
         }
         if self.wallet.index_of_mailbox(card.mailbox()).is_some() {
-            return Err(Error::OwnCard);
+            return Some(Error::OwnCard);
         }
+        None
+    }
+
+    fn check_card(&self, card: &PaymentRequest) -> Result<(), Error> {
+        if let Some(refused) = self.card_refused(card) {
+            return Err(refused);
+        }
+        self.check_request(card)?;
         if let Some(contact) = self.wallet.contacts().holding(card.mailbox()) {
             return Err(Error::AlreadyContact(contact.id));
         }
@@ -132,9 +247,10 @@ impl<P: AccountProver> WalletService<P> {
     }
 
     /// Add the owner of `card`, their public card, as contact `name`: issue a
-    /// fresh address as this wallet's card for them and send an anonymous
-    /// introduction carrying it to their public card's mailbox. The contact is
-    /// pending until they accept, which their first contact update tells.
+    /// fresh address as this wallet's card for them. Nothing is sent: they
+    /// can be paid at once, and learn of this wallet when it asks them for a
+    /// payment ([`Self::send_contact_request`]). The contact is pending until
+    /// they accept, which their first contact update tells.
     pub async fn add_contact(
         &mut self,
         name: String,
@@ -142,8 +258,8 @@ impl<P: AccountProver> WalletService<P> {
     ) -> Result<ContactId, Error> {
         self.settle().await?;
         self.check_card(card)?;
-        let courier = card.courier.as_ref().ok_or(Error::NoCourier)?;
-        // The card sent names a courier, or nothing could be sent to it.
+        card.courier.as_ref().ok_or(Error::NoCourier)?;
+        // The card it will be sent names a courier, or nothing could be sent to it.
         if self
             .wallet
             .contacts()
@@ -153,30 +269,38 @@ impl<P: AccountProver> WalletService<P> {
         {
             return Err(Error::NoCourier);
         }
-        self.new_address().await?;
-        let index = self.wallet.addresses_issued() - 1;
-        let mine = self.card_at(index, None)?;
-        let told = mine.courier.clone();
-        self.courier_client(courier)?
-            .send(
-                &card.opening,
-                None,
-                &CourierMessage::<P>::Introduction { card: mine },
-            )
-            .await?;
+        // The address issued as this wallet's card for it and the contact
+        // are saved together.
+        let before = self.wallet.clone();
+        let address = self.wallet.new_address();
+        let index = self.wallet.index_of_address(address).expect("just issued");
+        let told = match self.card_at(index, None) {
+            Ok(card) => card.courier,
+            Err(e) => {
+                self.wallet = before;
+                return Err(e);
+            }
+        };
         let id = self
             .wallet
             .contacts_mut()
             .add(name, card.clone(), index, true, 0, told);
-        self.persist().await?;
+        self.persist_or_restore(before).await?;
         Ok(id)
     }
 
     /// Accept the introduction from the card with mailbox `card` as contact
-    /// `name`: issue
-    /// a fresh address as this wallet's card for them and send them a contact
-    /// update carrying it, authenticated under the public card the
-    /// introduction was sent to, which they apply as the first update.
+    /// `name`: issue a fresh address as this wallet's card for them, and reply with a
+    /// contact update carrying it, authenticated under the card the
+    /// introduction was sent to, which they apply as the first update. The
+    /// contact, the requests the introduction carried and the reply, sealed,
+    /// are saved together before anything is sent, so the introducer never
+    /// hears of an acceptance a reopen would not have. A failed save sends
+    /// nothing, and the introduction is still listed unless the contact is
+    /// kept in memory (storage could not be read back). The reply is then
+    /// posted; if it cannot be, the contact stands and the reply waits,
+    /// posted unchanged by a later pull ([`Self::send_replies`]). It is owed
+    /// until the contact confirms it ([`Contact::acceptance_unconfirmed`]).
     pub async fn accept_introduction(
         &mut self,
         card: MailboxId,
@@ -190,46 +314,240 @@ impl<P: AccountProver> WalletService<P> {
             .ok_or(Error::NoSuchIntroduction)?
             .clone();
         self.check_card(&introduction.card)?;
-        let courier = introduction.card.courier.as_ref().ok_or(Error::NoCourier)?;
-        let public = self
-            .wallet
-            .contacts()
-            .public_card()
-            .ok_or(Error::NoSuchIntroduction)?;
-        self.new_address().await?;
-        let index = self.wallet.addresses_issued() - 1;
-        let time = self.now().unwrap_or(0).max(1);
-        let mine = self.card_at(index, None)?;
-        let told = mine.courier.clone();
-        let update = CourierMessage::<P>::ContactUpdate { card: mine, time };
-        self.courier_client(courier)?
-            .send(
-                &introduction.card.opening,
-                Some(&self.wallet.mailbox_key(public)),
-                &update,
-            )
-            .await?;
-        let id = self.wallet.contacts_mut().add(
-            name,
-            introduction.card.clone(),
-            index,
-            false,
-            time,
-            told,
-        );
-        self.persist().await?;
-        self.introductions.retain(|i| i.card != introduction.card);
-        self.delete_entry(
-            &introduction.courier,
-            introduction.mailbox,
-            &introduction.entry,
-        )
-        .await;
+        introduction.card.courier.as_ref().ok_or(Error::NoCourier)?;
+        let before = self.wallet.clone();
+        let (id, gone) = match self.take_introduction(&introduction, name) {
+            Ok(taken) => taken,
+            Err(e) => {
+                self.wallet = before;
+                return Err(e);
+            }
+        };
+        let saved = self.persist_or_restore(before).await;
+        if self.contact(id).is_ok() {
+            self.introductions.retain(|i| i.card != introduction.card);
+        }
+        saved?;
+        let _ = self.send_reply(id).await;
+        for arrival in gone {
+            self.delete_entry(&arrival.courier, arrival.index, &arrival.entry)
+                .await;
+        }
         Ok(id)
     }
 
-    /// Dismiss the introduction from the card with mailbox `card`: it is
-    /// deleted from the courier and not offered again.
+    /// In memory, the contact `introduction` makes, named `name`: a fresh
+    /// address as this wallet's card for it, the requests it carried, each
+    /// with every entry that carried it, and the acceptance owed it. The new
+    /// contact's id, and the entries to delete once that is saved: those
+    /// that carried no request, or one settled already.
+    fn take_introduction(
+        &mut self,
+        introduction: &Introduction,
+        name: String,
+    ) -> Result<(ContactId, Vec<Arrival>), Error> {
+        let courier = introduction.card.courier.clone().ok_or(Error::NoCourier)?;
+        let address = self.wallet.new_address();
+        let index = self.wallet.index_of_address(address).expect("just issued");
+        let time = self.now().unwrap_or(0).max(1);
+        let mine = self.card_at(index, None)?;
+        let told = mine.courier.clone();
+        // Under the key of each card it was sent to, the public card or one
+        // given with a payment: the introducer opens the acceptance only
+        // under the card of this wallet's it holds, which is the one its own
+        // introductions went to, whichever mailbox was pulled first. Each
+        // variant answers the entries of its own mailbox, which only another
+        // entry there asks for again.
+        let mut variants = Vec::new();
+        for mailbox in introduction.mailboxes() {
+            let answers = introduction
+                .arrivals()
+                .filter(|a| a.index == mailbox)
+                .map(|a| (a.courier.clone(), a.entry))
+                .collect();
+            variants.push(ReplyVariant {
+                mailbox,
+                envelope: seal_message_for(
+                    self.network.chain.hrp(),
+                    &introduction.card.opening,
+                    Some(&self.wallet.mailbox_key(mailbox)),
+                    &CourierMessage::<P>::ContactUpdate {
+                        card: mine.clone(),
+                        time,
+                    },
+                )
+                .ok_or(courier::ClientError::Unsendable)?,
+                courier: courier.clone(),
+                answers,
+                posted: false,
+            });
+        }
+        let contacts = self.wallet.contacts_mut();
+        let id = contacts.add(name, introduction.card.clone(), index, false, time, told);
+        contacts.owe_reply(
+            id,
+            PendingReply {
+                recipient: introduction.card.opening,
+                variants,
+            },
+        );
+        // The requests it carried are the contact's now, recorded with every
+        // entry that carried them, each in its own mailbox, where they stay
+        // until settled.
+        let mut gone = introduction.bare.clone();
+        let card = introduction.card.mailbox();
+        for introduced in &introduction.requests {
+            let hash = introduced.request.request_hash().map_err(Error::Request)?;
+            if contacts.is_tombstoned(&hash, id) {
+                gone.extend(introduced.arrivals.iter().cloned());
+                continue;
+            }
+            for arrival in &introduced.arrivals {
+                contacts.take_request(&introduced.request, hash, id, card, arrival.clone());
+            }
+        }
+        Ok((id, gone))
+    }
+
+    /// Post the variants of the acceptance owed contact `id` that wait to be
+    /// posted, once storage is known to hold the contact it answers for (a
+    /// save that succeeded, not one storage merely reads back): each at the
+    /// courier it names, and recorded as posted once the courier took it.
+    /// The first failure is returned.
+    async fn send_reply(&mut self, id: ContactId) -> Result<(), Error> {
+        self.ensure_saved().await?;
+        let Some(reply) = self.contact(id)?.reply.clone() else {
+            return Ok(());
+        };
+        let mut failed = None;
+        let mut taken = false;
+        for variant in reply.variants.iter().filter(|v| !v.posted) {
+            let posted = match self.courier_client(&variant.courier) {
+                Ok(client) => client
+                    .post(&reply.recipient, &variant.envelope)
+                    .await
+                    .map_err(Error::from),
+                Err(e) => Err(e),
+            };
+            match posted {
+                Ok(_) => {
+                    self.wallet.contacts_mut().replied(id, variant.mailbox);
+                    taken = true;
+                }
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        if taken {
+            self.persist().await?;
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Post every variant of an acceptance waiting to be posted, the same
+    /// envelope each time: the introducer applies it once. The first failure
+    /// is returned after the rest were tried; each one failed for waits.
+    pub async fn send_replies(&mut self) -> Result<(), Error> {
+        self.settle().await?;
+        let mut failed = None;
+        for id in self.wallet.contacts().replies_due() {
+            if let Err(e) = self.send_reply(id).await {
+                failed.get_or_insert(e);
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// A fresh introduction (its entry not taken before) from `card`, the
+    /// card contact `id` was accepted from and still holds, found at
+    /// `arrival`, while the contact has not confirmed the acceptance: its
+    /// sender would not introduce itself again had it read it, and a courier
+    /// can lose an acceptance it took (an entry that expired unread). So the
+    /// variant for that mailbox, the one its sender opens under the card it
+    /// posted to, is sealed afresh, as an update carrying this wallet's
+    /// current card for the contact, and posted again at the courier the
+    /// introduction names; the other mailboxes' variants stay as they are,
+    /// since the sender may hold any of those cards. An entry the variant
+    /// answers already (courier, mailbox and entry), found again by a later
+    /// session because its deletion failed, asks for nothing; any other does,
+    /// whatever time the courier lists it under, which says nothing here: a
+    /// courier lists an entry by the entries it still holds, so one posted
+    /// after an answered one was deleted can be listed no later than it.
+    /// Nothing compares this wallet's clock or another mailbox's entries
+    /// either, so an acceptance the sender may still be about to read is
+    /// posted again: the sender applies one and leaves the other unopened.
+    /// The variant keeps each entry it answers until it is deleted, or a
+    /// pull's listing of the mailbox at that courier no longer holds it,
+    /// deleted or expired ([`Self::delete_entry`], [`Self::pull`]). Taking
+    /// the entry saves this, and the pull posts it at its end
+    /// ([`Self::send_answers`]).
+    pub(super) fn answer_introduction(
+        &mut self,
+        id: ContactId,
+        card: &PaymentRequest,
+        arrival: &Arrival,
+    ) -> Result<(), Error> {
+        let contact = self.contact(id)?;
+        let courier = card.courier.as_deref().ok_or(Error::NoCourier)?;
+        // Confirmed, or never owed (a contact this wallet added): nothing is.
+        let Some(reply) = &contact.reply else {
+            return Ok(());
+        };
+        let answered = (arrival.courier.clone(), arrival.entry);
+        let owed = reply.variants.iter().find(|v| v.mailbox == arrival.index);
+        if owed.is_some_and(|v| v.answers.contains(&answered)) {
+            return Ok(());
+        }
+        let mut answers = owed.map(|v| v.answers.clone()).unwrap_or_default();
+        answers.push(answered);
+        let mailbox = arrival.index;
+        let time = self
+            .wallet
+            .contacts()
+            .update_time(id, self.now().unwrap_or(0));
+        let mine = self.card_at(contact.my_card(), contact.courier.as_ref())?;
+        let variant = ReplyVariant {
+            mailbox,
+            envelope: seal_message_for(
+                self.network.chain.hrp(),
+                &card.opening,
+                Some(&self.wallet.mailbox_key(mailbox)),
+                &CourierMessage::<P>::ContactUpdate { card: mine, time },
+            )
+            .ok_or(courier::ClientError::Unsendable)?,
+            courier: courier.to_owned(),
+            answers,
+            posted: false,
+        };
+        let contact = self
+            .wallet
+            .contacts_mut()
+            .get_mut(id)
+            .expect("known contact");
+        contact.sent_at = time;
+        let variants = &mut contact.reply.as_mut().expect("owed").variants;
+        match variants.iter_mut().find(|v| v.mailbox == mailbox) {
+            Some(owed) => *owed = variant,
+            None => variants.push(variant),
+        }
+        if !self.answered.contains(&id) {
+            self.answered.push(id);
+        }
+        Ok(())
+    }
+
+    /// Post the acceptance variants this pull's introductions asked for
+    /// again, each once storage is known to hold it.
+    pub(super) async fn send_answers(&mut self) {
+        for id in std::mem::take(&mut self.answered) {
+            let _ = self.send_reply(id).await;
+        }
+    }
+
+    /// Dismiss the introduction from the card with mailbox `card`, with the
+    /// requests it carried: they are deleted from the courier, each entry in
+    /// the mailbox it was found in, and not offered again.
     pub async fn dismiss_introduction(&mut self, card: MailboxId) -> Result<(), Error> {
         self.settle().await?;
         let at = self
@@ -238,26 +556,47 @@ impl<P: AccountProver> WalletService<P> {
             .position(|i| i.card.mailbox() == card)
             .ok_or(Error::NoSuchIntroduction)?;
         let introduction = self.introductions.remove(at);
-        self.delete_entry(
-            &introduction.courier,
-            introduction.mailbox,
-            &introduction.entry,
-        )
-        .await;
+        for arrival in introduction.arrivals() {
+            self.delete_entry(&arrival.courier, arrival.index, &arrival.entry)
+                .await;
+        }
         Ok(())
     }
 
-    /// Delete entry `entry` of this wallet's mailbox `mailbox` at
-    /// `courier`, if the wallet can: it is best effort, since a
-    /// copy that stays is refused again.
-    pub(super) async fn delete_entry(&self, courier: &str, mailbox: MailboxId, entry: &Digest) {
-        let (Some(index), Ok(client)) = (
-            self.wallet.index_of_mailbox(mailbox),
-            self.courier_client(courier),
-        ) else {
-            return;
+    /// Delete entry `entry` of the mailbox at blind index `index` at
+    /// `courier`, the one way every courier entry is deleted: only once
+    /// storage is known to hold the wallet as it is ([`Self::ensure_saved`]),
+    /// since what made the entry deletable (a settlement, a contact, a
+    /// public card's rotation that a reopened keyfile holds) must survive a
+    /// reload that would find the entry gone. Whether it is gone: deleted,
+    /// or answered as absent (a courier deletes an absent entry all the same,
+    /// and `404` or `410` says it is gone), or at a URL no client can be made
+    /// for, where nothing could ever delete it. A failed save, or any other
+    /// failure, says nothing: the entry stays, to be taken or deleted again
+    /// later. Best effort where nothing records it, since a copy that stays
+    /// is refused or taken again. An entry gone is no longer kept by an
+    /// acceptance variant that answers it, since a courier no longer
+    /// collected at would never list it gone; the next save holds that: at
+    /// the end of the pull that deleted it, or of the next pull if nothing
+    /// else saves first ([`Self::receive`]).
+    pub(super) async fn delete_entry(&mut self, courier: &str, index: u32, entry: &Digest) -> bool {
+        if self.ensure_saved().await.is_err() {
+            return false;
+        }
+        let gone = match self.courier_client(courier) {
+            Err(_) => true,
+            Ok(client) => match client.delete(&self.mailbox(index), entry).await {
+                Ok(()) => true,
+                Err(courier::ClientError::Rejected { status, .. }) => matches!(status, 404 | 410),
+                Err(_) => false,
+            },
         };
-        let _ = client.delete(&self.mailbox(index), entry).await;
+        if gone {
+            self.wallet
+                .contacts_mut()
+                .forget_answered(courier, index, entry);
+        }
+        gone
     }
 
     /// The contact `id`, if it has accepted the introduction: the only ones a
@@ -304,7 +643,11 @@ impl<P: AccountProver> WalletService<P> {
     /// Ask contact `id` for `amount` (any amount if `None`): a signed request
     /// on a fresh address naming the courier this wallet's cards for it name,
     /// which counts as one of this wallet's cards for the contact, sent
-    /// authenticated. The contact lists it with the contact's name.
+    /// authenticated. The contact lists it with the contact's name. Before
+    /// the contact has accepted, it goes in an introduction posted to their
+    /// public card, with this wallet's card for them: they decide whether to
+    /// accept and pay, or only add this wallet, and must accept first to
+    /// follow it up. Each request made while still pending is sent so.
     pub async fn send_contact_request(
         &mut self,
         id: ContactId,
@@ -312,44 +655,77 @@ impl<P: AccountProver> WalletService<P> {
         memo: Option<String>,
     ) -> Result<PaymentRequest, Error> {
         self.settle().await?;
-        let contact = self.confirmed(id)?;
+        let contact = self.contact(id)?;
         if contact.card.0.courier.is_none() {
             return Err(Error::NoCourier);
         }
-        let courier = contact.courier.clone();
+        let courier = contact
+            .courier
+            .clone()
+            .or(self.wallet.contacts().courier().cloned())
+            .or(self.network.courier.clone());
+        // An introduction carries this wallet's card for the contact, which
+        // the contact refuses unless it names a courier to answer at.
+        if contact.pending && courier.is_none() {
+            return Err(Error::NoCourier);
+        }
         self.new_address().await?;
         let index = self.wallet.addresses_issued() - 1;
-        let request = self.wallet.signed_request(
-            self.network.chain,
-            index,
-            courier
-                .or(self.wallet.contacts().courier().cloned())
-                .or(self.network.courier.clone()),
-            amount,
-            memo,
-        )?;
-        self.send_to_contact(
-            id,
-            &CourierMessage::<P>::Request {
-                request: request.clone(),
-            },
-        )
-        .await?;
-        self.wallet
+        let request =
+            self.wallet
+                .signed_request(self.network.chain, index, courier, amount, memo)?;
+        let pending = self.contact(id)?.pending;
+        if pending {
+            let contact = self.contact(id)?;
+            let card = self.card_at(contact.my_card(), contact.courier.as_ref())?;
+            let introduction = CourierMessage::<P>::Introduction {
+                card,
+                request: Some(Box::new(request.clone())),
+                attribution: Vec::new(),
+            };
+            let public = &contact.card.0;
+            self.courier_client(public.courier.as_ref().ok_or(Error::NoCourier)?)?
+                .send(
+                    &public.opening,
+                    Some(&self.wallet.mailbox_key(contact.my_card())),
+                    &introduction,
+                )
+                .await?;
+        } else {
+            self.send_to_contact(
+                id,
+                &CourierMessage::<P>::Request {
+                    request: request.clone(),
+                },
+            )
+            .await?;
+        }
+        let created_at = self.now().unwrap_or(0);
+        let contact = self
+            .wallet
             .contacts_mut()
             .get_mut(id)
-            .expect("confirmed")
-            .requests
-            .push(SentRequest {
-                index,
-                request: Card(request.clone()),
-            });
+            .expect("known contact");
+        // The introduction's card, like the request, names this courier: the
+        // contact posts its acceptance there, and pays the request there.
+        if pending {
+            contact.told = request.courier.clone();
+        }
+        contact.requests.push(SentRequest {
+            index,
+            request: Card(request.clone()),
+            created_at,
+            state: RequestState::Open,
+            changed_at: created_at,
+        });
         self.persist().await?;
         Ok(request)
     }
 
     /// Take back a request sent to contact `id`, named by its request hash:
-    /// the contact is told, and no longer offers to pay it.
+    /// the contact is told, and no longer offers to pay it. Not while the
+    /// contact is pending ([`Error::ContactPending`]): the public card takes
+    /// introductions only, so one carrying a request cannot be withdrawn.
     pub async fn cancel_contact_request(
         &mut self,
         id: ContactId,
@@ -365,54 +741,116 @@ impl<P: AccountProver> WalletService<P> {
             return Err(Error::NoSuchRequest);
         }
         self.send_to_contact(id, &CourierMessage::<P>::Cancel { request_hash })
-            .await
+            .await?;
+        let at = self.now().unwrap_or(0);
+        self.wallet
+            .contacts_mut()
+            .settle_sent(id, &request_hash, RequestState::Cancelled, at);
+        self.persist().await
     }
 
     /// Stop offering the request with hash `request_hash` and ignore it if
-    /// it is posted again: it is deleted from the courier. A request paid or
-    /// seen cancelled is dealt with the same way.
+    /// it is posted again: every contact's record of it that is open is
+    /// dismissed, its entries deleted from the courier, and each contact that
+    /// sent it is sent a decline of it. The dismissal stands if a decline
+    /// cannot be sent now: it is owed, saved with the record, and sent by a
+    /// later pull ([`Self::send_declines`]). A request paid or seen cancelled
+    /// is dealt with the same way, but declined to no one; one no contact
+    /// sent is tombstoned. A dismissal whose save fails is undone, or kept
+    /// here unsaved when storage cannot be read back
+    /// ([`Self::persist_or_restore`]); either way no entry is deleted and no
+    /// decline sent until a save holds it.
     pub async fn dismiss_request(&mut self, request_hash: Digest) -> Result<(), Error> {
         self.settle().await?;
-        self.wallet.contacts_mut().tombstone(None, request_hash);
-        self.persist().await?;
+        let at = self.now().unwrap_or(0);
+        let before = self.wallet.clone();
+        self.wallet.contacts_mut().dismissed(request_hash, at);
+        self.persist_or_restore(before).await?;
         self.forget_requests().await;
+        let _ = self.send_declines().await;
         Ok(())
     }
 
+    /// Send every contact the declines it is owed, each cleared by its send;
+    /// the first failure is returned after the rest were tried. Nothing is
+    /// sent unless storage is known to hold the dismissals owing them, so a
+    /// contact is never told of one a reopen would not have.
+    pub async fn send_declines(&mut self) -> Result<(), Error> {
+        self.settle().await?;
+        if self.wallet.contacts().declines_due().is_empty() {
+            return Ok(());
+        }
+        self.ensure_saved().await?;
+        let mut failed = None;
+        for id in self.wallet.contacts().declines_due() {
+            for request_hash in self.wallet.contacts().declines(id).to_vec() {
+                let sent = self
+                    .send_to_contact(id, &CourierMessage::Decline { request_hash })
+                    .await;
+                match sent {
+                    Ok(()) => {
+                        self.wallet.contacts_mut().declined(id, &request_hash);
+                        self.persist().await?;
+                    }
+                    Err(e) => {
+                        failed.get_or_insert(e);
+                        break;
+                    }
+                }
+            }
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
     /// Record that `request` was paid: a signed one only, since a bare
-    /// address has no hash worth keeping. Saved with the payment.
+    /// address has no hash worth keeping. Every record of it is paid, and
+    /// one no contact sent is tombstoned. Saved with the payment.
     pub(super) fn tombstone_paid(&mut self, request: &PaymentRequest) {
         if request.signature.is_some()
             && let Ok(hash) = request.request_hash()
         {
-            self.wallet.contacts_mut().tombstone(None, hash);
+            let at = self.now().unwrap_or(0);
+            self.wallet.contacts_mut().paid(hash, at);
         }
     }
 
-    /// Drop the listed requests whose hash is tombstoned, and delete their
-    /// entries from the courier.
+    /// Delete the entries of the requests settled since from the courier,
+    /// each in the mailbox it was found in. Run once the settlement can no
+    /// longer be unmade, and only once storage is known to hold it, saving
+    /// the wallet first unless it is: with a save failing, nothing is
+    /// deleted, so a reopened wallet that lists the request open still finds
+    /// its entries. An entry leaves its record only once it is gone
+    /// ([`Self::delete_entry`]): one whose deletion failed stays recorded,
+    /// its record with it, and is tried again by a later pull, also after a
+    /// save and a reopen, since the record may be the only thing left that
+    /// names its courier. Past one failure at a courier, its other entries
+    /// wait for the next pull. What the deletions leave is saved at the end
+    /// of the pull that made them ([`Self::receive`]); made outside a pull (a
+    /// dismissal owing no decline, a payment), with the wallet's next change
+    /// or by the next pull. Until then a reopened wallet still records those
+    /// entries and finds them gone, and a backup holds the keyfile storage
+    /// holds, never this ([`Self::back_up`]).
     pub(super) async fn forget_requests(&mut self) {
-        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.requests)
-            .into_iter()
-            .partition(|r| self.wallet.contacts().is_tombstoned(&r.hash(), r.from));
-        self.requests = kept;
-        for request in gone {
-            self.delete_entry(&request.courier, request.mailbox, &request.entry)
-                .await;
+        if !self.wallet.contacts().has_settled_arrivals() || self.ensure_saved().await.is_err() {
+            return;
         }
-    }
-
-    /// Drop the listed requests whose hash is tombstoned, as
-    /// [`Self::forget_requests`] does, without asking the courier: their
-    /// entries are left for the next pull, which finds them tombstoned and
-    /// deletes them. For a caller that must not wait on the network.
-    pub(super) fn drop_tombstoned_requests(&mut self) {
-        let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.requests)
-            .into_iter()
-            .partition(|r| self.wallet.contacts().is_tombstoned(&r.hash(), r.from));
-        self.requests = kept;
-        for request in gone {
-            self.seen.remove(&request.entry);
+        let mut failed: Vec<String> = Vec::new();
+        let mut gone = Vec::new();
+        for arrival in self.wallet.contacts().settled_arrivals() {
+            if failed.contains(&arrival.courier) {
+                continue;
+            }
+            if self
+                .delete_entry(&arrival.courier, arrival.index, &arrival.entry)
+                .await
+            {
+                gone.push(arrival);
+            } else {
+                failed.push(arrival.courier);
+            }
+        }
+        for arrival in &gone {
+            self.wallet.contacts_mut().entry_deleted(arrival);
         }
     }
 
@@ -653,13 +1091,8 @@ impl<P: AccountProver> WalletService<P> {
             self.ensure_rotation_durable(from).await?;
             return Ok(Some(mailbox));
         }
-        if card
-            .check_scope(self.network.chain, self.network.id())
-            .is_err()
-            || card.amount.is_some()
-            || card.memo.is_some()
+        if self.card_refused(&card).is_some()
             || time <= contact.applied_at
-            || self.wallet.index_of_mailbox(mailbox).is_some()
             || self
                 .wallet
                 .contacts()

@@ -259,9 +259,9 @@ function Empty({ children }) {
   return <p className="px-6 py-10 text-center text-[13px]">{children}</p>;
 }
 
-function Row({ children }) {
+function Row({ id, children }) {
   return (
-    <motion.li layout="position" {...FADE} transition={SPRING} className="border-b border-black px-3.5 py-3 dark:border-white">
+    <motion.li id={id} layout="position" {...FADE} transition={SPRING} className="border-b border-black px-3.5 py-3 dark:border-white">
       {children}
     </motion.li>
   );
@@ -379,7 +379,7 @@ function Parts({ parts, trailing }) {
 // itself, read at `path`; a validator-sequenced block whose transaction the
 // node does not hold the publication of (the memory DA names no transactions)
 // falls back to the block too (`fallback`).
-function Tx({ txid, path = `/bundle/${txid}`, fallback, nullifiers, mine, open }) {
+function Tx({ txid, path = `/bundle/${txid}`, fallback, nullifiers, mine, open, marked }) {
   const [bundle, setBundle] = useState(undefined);
   useEffect(() => {
     if (!open || bundle !== undefined) return;
@@ -392,7 +392,10 @@ function Tx({ txid, path = `/bundle/${txid}`, fallback, nullifiers, mine, open }
     <div className="mt-1.5 flex flex-col">
       <div className="flex items-start justify-between gap-3 text-[12px]">
         {txid ? <TxLink txid={txid} /> : <span />}
-        <YoursMark nullifiers={nullifiers} mine={mine} />
+        <span className="flex flex-col items-end">
+          {marked && <span className="text-[12px] font-semibold">Sender's sigil</span>}
+          <YoursMark nullifiers={nullifiers} mine={mine} />
+        </span>
       </div>
       <AnimatePresence initial={false}>
         {open && bundle !== undefined && (
@@ -424,16 +427,24 @@ function Opener({ open, onToggle, children }) {
 // Tapping a block opens its publications and closes the one open before.
 // Under validator sequencing the blocks are the ledger's, each with where it
 // stands, and one no batch carries yet opens as the block itself.
-function Landed({ blocks, mine, more, onMore, validator, catchingUp }) {
+function Landed({ blocks, mine, more, onMore, validator, catchingUp, target, missing }) {
   const [open, setOpen] = useState(null);
+  const found = target && blocks.find((block) => block.root === target.root);
+  const foundKey = found && blockKey(found);
+  useEffect(() => {
+    if (!foundKey) return;
+    setOpen(foundKey);
+    document.getElementById(`block-${target.root}`)?.scrollIntoView({ block: "center" });
+  }, [foundKey]);
   if (!blocks.length) return <Frame><Empty>{validator ? "No blocks yet" : "No sigils have landed yet"}</Empty></Frame>;
   return (
     <Frame>
       {catchingUp && <p className="py-2 text-[12px]" role="status">Loading newer blocks…</p>}
+      {missing && <p className="px-3.5 py-3 text-[12px]" role="status">The sender's sigil's block is not among the blocks the explorer lists</p>}
       <ul className="relative">
         <AnimatePresence initial={false} mode="popLayout">
           {blocks.map((block) => (
-            <Row key={blockKey(block)}>
+            <Row key={blockKey(block)} id={block === found ? `block-${block.root}` : undefined}>
               <Opener open={open === blockKey(block)} onToggle={() => setOpen(open === blockKey(block) ? null : blockKey(block))}>
                 <span className="flex items-baseline justify-between gap-2">
                   <span className="text-[15px] font-semibold tabular-nums">Block {formatDigits(block.number)}</span>
@@ -444,9 +455,10 @@ function Landed({ blocks, mine, more, onMore, validator, catchingUp }) {
                     {[stateLabel(block), block.height != null && `DA block ${formatDigits(block.height)}`].filter(Boolean).join(" · ")}
                   </Swap>
                 </span>
+                {block === found && <span className="block text-[12px] font-semibold">Carries the sender's sigil</span>}
               </Opener>
               {block.txs.map((tx) => (
-                <Tx key={tx.txid} txid={tx.txid} fallback={block.state && `/block/${block.number}`} nullifiers={tx.nullifiers} mine={mine} open={open === blockKey(block)} />
+                <Tx key={tx.txid} txid={tx.txid} fallback={block.state && `/block/${block.number}`} nullifiers={tx.nullifiers} mine={mine} open={open === blockKey(block)} marked={block === found && tx.txid === target.txid} />
               ))}
               {block.state && !block.txs.length && (
                 <Tx path={`/block/${block.number}`} nullifiers={block.nullifiers} mine={mine} open={open === blockKey(block)} />
@@ -638,15 +650,29 @@ function Yours({ mine, blocks, pending, focus, sequencing }) {
 function Explorer() {
   const { status, blocks, pending, error, more, loadMore, catchingUp } = useExplorer();
   const mine = useMemo(() => new Set(ownNullifiers()), [blocks, pending]);
-  // A wallet links here as /explorer#<nullifier>: open on its sigil.
-  const focus = useMemo(() => {
+  // A wallet links here as /explorer#<nullifier>: open on its sigil. A
+  // received payment links as #block=<root> (the ledger root of the block that
+  // carries the sender's sigil) with &tx=<txid> once known: open on that block.
+  const hash = useMemo(() => {
     try {
       return decodeURIComponent(location.hash.slice(1));
     } catch {
       return "";
     }
   }, []);
+  const target = useMemo(() => {
+    if (!hash.startsWith("block=")) return null;
+    const params = new URLSearchParams(hash);
+    return { root: params.get("block"), txid: params.get("tx") };
+  }, [hash]);
+  const focus = target ? "" : hash;
   const [{ tab, dir }, setView] = useState({ tab: focus ? "yours" : "landed", dir: 1 });
+  // Older pages are loaded, up to a limit, until the target block is among them.
+  const found = target && blocks.some((block) => block.root === target.root);
+  const searching = target && !found && more && blocks.length > 0 && blocks.length < 10 * PAGE;
+  useEffect(() => {
+    if (searching) loadMore();
+  }, [searching, blocks]);
   const shift = useReducedMotion() ? 0 : dir;
   const validator = status?.sequencing === "validator";
   const TABS = tabs(validator);
@@ -686,7 +712,7 @@ function Explorer() {
           <AnimatePresence initial={false} mode="popLayout" custom={shift}>
             <Pane key={tab} dir={shift}>
               {tab === "landed" && (
-                <Landed catchingUp={catchingUp} blocks={blocks} mine={mine} more={more && blocks.length > 0} onMore={loadMore} validator={validator} />
+                <Landed catchingUp={catchingUp} blocks={blocks} mine={mine} more={more && blocks.length > 0} onMore={loadMore} validator={validator} target={target} missing={target && blocks.length > 0 && !found && !searching} />
               )}
               {tab === "pending" && <Pending pending={pending} mine={mine} />}
               {tab === "yours" && <Yours mine={mine} blocks={blocks} pending={pending} focus={focus} sequencing={status?.sequencing} />}

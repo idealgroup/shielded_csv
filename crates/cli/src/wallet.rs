@@ -11,12 +11,13 @@
 //!    --memo add those. --new issues a fresh diversified address; addresses
 //!    are unlinkable, so give each payer its own)
 //! wallet contact card [--rotate]               # print the public card, new with --rotate
-//! wallet contact add <name> <card>             # introduce yourself to a public card
+//! wallet contact add <name> <card>             # add the owner of a public card
 //! wallet contact list｜introductions            # contacts, and who asked to be one
 //! wallet contact accept <address> <name>｜dismiss <address>
+//! wallet contact share-card [on｜off]          # card with payments to non-contacts
 //! wallet contact update [--contact N] [--courier URL｜--no-courier] [--new-card]
 //! wallet request send <contact> [--amount N] [--memo TEXT]  # ask a contact to pay
-//! wallet request cancel <contact> <hash>｜list｜dismiss <hash>
+//! wallet request cancel <contact> <hash>｜list [--all]｜dismiss <hash>
 //! wallet mint --amount 10                       # bootstrap a balance (no bridge yet)
 //! wallet pay --to <request> [amount] [courier｜file] ...
 //!   (the whole sender side for every --to on one sigil: coins, publish,
@@ -58,6 +59,7 @@ use glass_core::resource::id::MailboxId;
 use glass_core::resource::value::Value;
 use glass_node::config::Config;
 use glass_wallet::WithdrawalOutcome;
+use glass_wallet::contacts::RequestState;
 use glass_wallet::request::Chain;
 use glass_wallet::service::{
     Binding, Delivered, Destination, Error, Incoming, LedgerStateAdvance, Origin, RatchetOutcome,
@@ -393,16 +395,18 @@ enum ContactCommand {
         #[arg(long)]
         rotate: bool,
     },
-    /// Add the owner of a public card as a contact: issue a card for them and
-    /// send them an introduction carrying it. They are pending until they
-    /// accept.
+    /// Add the owner of a public card as a contact: issue a card for them.
+    /// Nothing is sent: they can be paid at once, and learn of this wallet
+    /// when it asks them for a payment (`request send`), which they see as an
+    /// introduction. They are pending until they accept.
     Add { name: String, card: String },
     /// List the contacts and the card to pay each.
     List,
     /// Pull the courier and list the introductions waiting for a decision.
     Introductions,
     /// Accept the introduction from a card's mailbox (hex, from
-    /// `introductions`) as a contact.
+    /// `introductions`) as a contact; the requests it carried are then listed
+    /// by `request list` as the contact's, to pay or dismiss.
     Accept { mailbox: String, name: String },
     /// Dismiss the introduction from a card's mailbox.
     Dismiss { mailbox: String },
@@ -426,12 +430,21 @@ enum ContactCommand {
     },
     /// Change the name of a contact.
     Rename { contact: u32, name: String },
+    /// Show, or turn on or off, attaching a card to payments to payees that
+    /// are no contact, so that they can add this wallet as a contact (off by
+    /// default). A received payment's card is listed by `history`; add it
+    /// with `contact add`.
+    ShareCard {
+        #[arg(value_parser = clap::builder::BoolishValueParser::new())]
+        on: Option<bool>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
 enum RequestCommand {
     /// Ask a contact to pay: a signed request on a fresh address, sent
-    /// authenticated.
+    /// authenticated (to a pending contact, in an introduction to its public
+    /// card, which cannot be taken back).
     Send {
         contact: u32,
         #[arg(long)]
@@ -443,10 +456,17 @@ enum RequestCommand {
     /// `send` printed it).
     Cancel { contact: u32, hash: String },
     /// Pull the courier and list the requests contacts sent, with their
-    /// hash and the contact's name.
-    List,
+    /// hash and the contact's name, and the requests sent to contacts, each
+    /// with how it stands: open, paid, declined, cancelled or dismissed.
+    /// Only open ones unless `--all`.
+    List {
+        /// Include requests that are paid, declined, cancelled or dismissed.
+        #[arg(long)]
+        all: bool,
+    },
     /// Pull the courier and dismiss a request by its hash: it is not offered
-    /// again, even if posted again.
+    /// again, even if posted again, and the contact that sent it is told it
+    /// was declined.
     Dismiss { hash: String },
 }
 
@@ -715,7 +735,7 @@ async fn contact(wallet: &mut WalletService, command: ContactCommand) -> anyhow:
         ContactCommand::Add { name, card } => {
             let card = wallet.parse_request(&card)?;
             let id = wallet.add_contact(name, &card).await?;
-            println!("introduced to contact {id}; it is pending until they accept");
+            println!("contact {id} added; it is pending until they accept");
         }
         ContactCommand::List => {
             if wallet.contacts().is_empty() {
@@ -738,7 +758,12 @@ async fn contact(wallet: &mut WalletService, command: ContactCommand) -> anyhow:
                 println!("no introductions waiting");
             }
             for i in wallet.introductions() {
-                println!("{}  {}", hex::encode(i.card.mailbox().0), i.posted_at);
+                println!(
+                    "{}  {}  {} request(s)",
+                    hex::encode(i.card.mailbox().0),
+                    i.posted_at,
+                    i.requests.len()
+                );
             }
         }
         ContactCommand::Accept { mailbox, name } => {
@@ -746,6 +771,11 @@ async fn contact(wallet: &mut WalletService, command: ContactCommand) -> anyhow:
             wallet.receive(Origin::Courier).await?;
             let id = wallet.accept_introduction(mailbox, name).await?;
             println!("contact {id} added");
+            if wallet.contact(id)?.reply_pending() {
+                eprintln!(
+                    "the acceptance could not be sent now; it is saved and sent by a later pull"
+                );
+            }
         }
         ContactCommand::Dismiss { mailbox } => {
             let mailbox = parse_mailbox(&mailbox)?;
@@ -769,6 +799,12 @@ async fn contact(wallet: &mut WalletService, command: ContactCommand) -> anyhow:
             }
         },
         ContactCommand::Rename { contact, name } => wallet.rename_contact(contact, name).await?,
+        ContactCommand::ShareCard { on } => {
+            if let Some(on) = on {
+                wallet.set_share_card(on).await?;
+            }
+            println!("{}", if wallet.share_card() { "on" } else { "off" });
+        }
     }
     Ok(())
 }
@@ -790,30 +826,87 @@ async fn request(wallet: &mut WalletService, command: RequestCommand) -> anyhow:
                 .cancel_contact_request(contact, parse_hash(&hash)?)
                 .await?
         }
-        RequestCommand::List => {
-            wallet.receive(Origin::Courier).await?;
-            if wallet.requests().is_empty() {
-                println!("no requests waiting");
-            }
+        RequestCommand::List { all } => {
+            // What the keyfile holds is listed whether or not the courier
+            // answers: every request a contact sent that is still open.
+            refresh_requests(wallet).await;
+            let name = |id| wallet.contact(id).map_or("?", |c| c.name.as_str());
+            let amount = |a: Option<Value>| a.map_or("any amount".to_string(), |a| a.0.to_string());
+            let mut listed = false;
             for r in wallet.requests() {
-                let from = wallet.contact(r.from).map_or("?", |c| c.name.as_str());
+                listed = true;
                 println!(
-                    "{}  from {from}  {}  {}  {}",
+                    "{}  from {}  {}  {}  open  {}",
                     hex::encode(r.hash()),
-                    r.request
-                        .amount
-                        .map_or("any amount".to_string(), |a| a.0.to_string()),
+                    name(r.from),
+                    amount(r.request.amount),
                     r.request.memo.as_deref().unwrap_or(""),
                     r.request.encode()?
                 );
             }
+            if all {
+                for r in wallet
+                    .received_requests()
+                    .iter()
+                    .filter(|r| r.state != RequestState::Open)
+                {
+                    listed = true;
+                    println!(
+                        "{}  from {}  {}  {}  {}",
+                        hex::encode(r.hash),
+                        name(r.from),
+                        amount(r.amount()),
+                        r.memo().unwrap_or(""),
+                        r.state.as_str()
+                    );
+                }
+            }
+            for (id, sent) in wallet.sent_requests() {
+                if !all && sent.state != RequestState::Open {
+                    continue;
+                }
+                listed = true;
+                println!(
+                    "{}  to {}  {}  {}  {}",
+                    hex::encode(sent.request.0.request_hash()?),
+                    name(id),
+                    amount(sent.request.0.amount),
+                    sent.request.0.memo.as_deref().unwrap_or(""),
+                    sent.state.as_str()
+                );
+            }
+            if !listed {
+                println!("no requests waiting");
+            }
         }
         RequestCommand::Dismiss { hash } => {
-            wallet.receive(Origin::Courier).await?;
-            wallet.dismiss_request(parse_hash(&hash)?).await?
+            let hash = parse_hash(&hash)?;
+            refresh_requests(wallet).await;
+            wallet.dismiss_request(hash).await?;
+            let contacts = wallet.wallet().contacts();
+            if contacts
+                .list()
+                .iter()
+                .any(|c| contacts.declines(c.id).contains(&hash))
+            {
+                eprintln!(
+                    "dismissed; the decline could not be sent now and is sent by a later pull"
+                );
+            }
         }
     }
     Ok(())
+}
+
+/// Pull the courier before listing or dismissing requests. A failure is
+/// reported, not returned: the requests the keyfile holds are still listed
+/// and can be dismissed.
+async fn refresh_requests(wallet: &mut WalletService) {
+    if let Err(e) = wallet.receive(Origin::Courier).await {
+        eprintln!(
+            "warning: could not refresh requests from the courier ({e}); using the requests saved in the keyfile"
+        );
+    }
 }
 
 fn history(wallet: &WalletService) {
@@ -844,6 +937,14 @@ fn history(wallet: &WalletService) {
         }
         if let Some(courier) = t.courier.as_ref().or(t.request_courier.as_ref()) {
             println!("{:>3}  courier {courier}", "");
+        }
+        // Whom the wallet recorded the payment went to, not whom a later
+        // request to its mailbox names.
+        if let Some(contact) = wallet.payee(t) {
+            println!("{:>3}  to contact {} ({})", "", contact.name, contact.id);
+        }
+        if let Some(Ok(card)) = t.payer_card.as_ref().map(|c| c.0.encode()) {
+            println!("{:>3}  payer's card {card}", "");
         }
     }
 }

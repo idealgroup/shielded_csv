@@ -32,7 +32,7 @@ use glass_node::publisher::{Publisher, PublisherConfig, server as publisher_serv
 use glass_node::testing::spawn_router;
 use glass_node::validator::{self as validator_server, ValidatorLedger};
 use glass_wallet::request::Chain;
-use glass_wallet::service::Origin;
+use glass_wallet::service::{Origin, Recipient};
 use glass_wallet::storage::MemoryStorage;
 use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{Network, WalletService};
@@ -535,7 +535,7 @@ async fn a_login_gets_thirty_days_of_tokens_and_claims_once_a_day_until_the_fauc
     );
     assert_eq!(
         status,
-        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "campaign": {"start": today - 1, "days": 14}, "first_amount": AMOUNT, "token_keys": published, "places": 3, "created_before": "2025-01-01", "welcome_amount": null, "welcome_available": false})
+        serde_json::json!({"amount": AMOUNT, "balance": AMOUNT * 5 / 2, "providers": ["github"], "issuer": issuer, "today": today, "campaign": {"start": today - 1, "days": 14}, "first_amount": AMOUNT, "token_keys": published, "places": 3, "created_before": "2025-01-01", "welcome_amount": null, "welcome_available": false, "request": status["request"]})
     );
 
     // A login started from another site, or typed in, is refused: it could
@@ -2238,6 +2238,223 @@ async fn a_claim_is_not_paid_when_its_token_cannot_be_recorded() {
         1
     );
 
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// The faucet's own request takes coins sent back: its loop pulls them from
+/// its courier and they count towards what it can pay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coins_paid_to_the_faucets_own_request_are_received() {
+    let dir = std::env::temp_dir().join(format!("glass-faucet-request-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut nodes = Nodes::spawn(&dir).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let section = FaucetSection {
+        url: Some(url.clone()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("faucet")),
+        total: Some(1_000),
+        welcome_addr: Some("127.0.0.1:0".into()),
+        ..Default::default()
+    };
+    let faucet = Arc::new(Faucet::open(nodes.network.clone(), &section).await.unwrap());
+    let router = glass_cli::faucet::router(faucet.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let browser = Browser {
+        http: reqwest::Client::new(),
+        faucet: url,
+    };
+
+    // `/status` gives a request for any amount on the faucet's courier.
+    let mut alice = wallet(&nodes.network).await;
+    let request = alice
+        .parse_request(browser.status().await["request"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(request.amount, None);
+    assert_eq!(request.courier, nodes.network.courier);
+    alice.mint(Value(10)).await.unwrap();
+    alice
+        .pay(
+            vec![Recipient {
+                to: request,
+                amount: Some(Value(3)),
+                destination: None,
+                tell_sender: false,
+                intent: None,
+            }],
+            std::time::Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+    assert_eq!(browser.status().await["balance"], 1_003);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// A pull can save a coin sent back to the faucet and then fail to fetch a
+/// later entry of its mailbox, and so return an error: `/status` gives the
+/// balance the faucet's wallet saved all the same, and goes on giving it
+/// after a later pull that finds nothing new.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_gives_the_balance_saved_when_a_pull_fails_after_a_coin() {
+    use axum::response::IntoResponse;
+    let dir = std::env::temp_dir().join(format!("glass-faucet-partial-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut nodes = Nodes::spawn(&dir).await;
+    // The faucet's courier, failing a fetch of the entry `blocked` names.
+    let blocked: Arc<StdMutex<Option<String>>> = Arc::default();
+    let courier = glass_node::testing::spawn_courier_with(nodes.courier.clone(), {
+        let blocked = blocked.clone();
+        move |router| {
+            router.layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let refused = request.method() == axum::http::Method::GET
+                        && blocked.lock().unwrap().as_deref() == Some(request.uri().path());
+                    async move {
+                        if refused {
+                            StatusCode::SERVICE_UNAVAILABLE.into_response()
+                        } else {
+                            next.run(request).await
+                        }
+                    }
+                },
+            ))
+        }
+    })
+    .await;
+    let network = Network {
+        courier: Some(courier),
+        ..nodes.network.clone()
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let section = FaucetSection {
+        url: Some(url.clone()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("faucet")),
+        total: Some(1_000),
+        welcome_addr: Some("127.0.0.1:0".into()),
+        ..Default::default()
+    };
+    let faucet = Arc::new(Faucet::open(network, &section).await.unwrap());
+    let router = glass_cli::faucet::router(faucet.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let browser = Browser {
+        http: reqwest::Client::new(),
+        faucet: url,
+    };
+    let balance = || async { browser.status().await["balance"].as_u64().unwrap() };
+    assert_eq!(balance().await, 1_000);
+
+    // Alice sends 3 back; after her coin the mailbox holds an entry whose
+    // fetch fails.
+    let mut alice = wallet(&nodes.network).await;
+    let request = alice
+        .parse_request(browser.status().await["request"].as_str().unwrap())
+        .unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    alice
+        .pay(
+            vec![Recipient {
+                to: request.clone(),
+                amount: Some(Value(3)),
+                destination: None,
+                tell_sender: false,
+                intent: None,
+            }],
+            std::time::Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let later = nodes
+        .courier
+        .post(&request.mailbox(), b"not a message", now)
+        .unwrap();
+    *blocked.lock().unwrap() = Some(format!(
+        "/{}/{}",
+        hex::encode(request.mailbox().0),
+        hex::encode(later.id)
+    ));
+    nodes.flush_and_scan().await;
+    // The pull saves the coin, then fails on the later entry.
+    faucet.settle().await;
+    assert_eq!(balance().await, 1_003);
+    // The next pull finds nothing new.
+    *blocked.lock().unwrap() = None;
+    faucet.settle().await;
+    assert_eq!(balance().await, 1_003);
+
+    drop(faucet);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// A welcome payout whose save fails, storage then unreadable, stays in the
+/// faucet's memory, and `/status` keeps the balance it gave, since nothing is
+/// known saved. The next background cycle publishes the payout, saving its
+/// debit, and the sigil has yet to land, so the ratchet is pending: `/status`
+/// gives the balance saved all the same, read back at the end of every
+/// cycle whatever it did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn status_gives_the_balance_a_publish_saved_while_its_ratchet_is_pending() {
+    let dir = std::env::temp_dir().join(format!("glass-faucet-pending-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nodes = Nodes::spawn(&dir).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let section = FaucetSection {
+        url: Some(url.clone()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("faucet")),
+        total: Some(1_000),
+        welcome_addr: Some("127.0.0.1:0".into()),
+        welcome_amount: Some(WELCOME),
+        ..Default::default()
+    };
+    let faucet = Arc::new(Faucet::open(nodes.network.clone(), &section).await.unwrap());
+    let router = glass_cli::faucet::router(faucet.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let browser = Browser {
+        http: reqwest::Client::new(),
+        faucet: url,
+    };
+    let balance = || async { browser.status().await["balance"].as_u64().unwrap() };
+    assert_eq!(balance().await, 1_000);
+
+    // A directory where the keyfile was: a save cannot be renamed onto it,
+    // and storage cannot be read.
+    let keyfile = dir.join("faucet").join("wallet").join("wallet.bin");
+    let stored = std::fs::read(&keyfile).unwrap();
+    std::fs::remove_file(&keyfile).unwrap();
+    std::fs::create_dir(&keyfile).unwrap();
+    std::fs::write(keyfile.join("in the way"), b"").unwrap();
+    let mut payee = wallet(&nodes.network).await;
+    faucet.queue_welcome(&request(&mut payee).await).unwrap();
+    faucet.pay_welcomes().await;
+    assert_eq!(balance().await, 1_000);
+
+    // Storage is back. The cycle publishes the payout, which is saved, and
+    // its sigil has not landed.
+    std::fs::remove_dir_all(&keyfile).unwrap();
+    std::fs::write(&keyfile, &stored).unwrap();
+    faucet.settle().await;
+    assert_eq!(balance().await, 1_000 - WELCOME);
+    let saved = glass_wallet::Wallet::from_keyfile(&std::fs::read(&keyfile).unwrap()).unwrap();
+    assert_eq!(saved.balance(), Value(1_000 - WELCOME));
+    assert!(saved.ratchet_pending());
+
+    drop(faucet);
     std::fs::remove_dir_all(&dir).unwrap();
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
 }

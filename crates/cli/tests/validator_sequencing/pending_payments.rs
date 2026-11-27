@@ -729,9 +729,16 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
             &glass_wallet::message::seal_message(
                 "rscsv",
                 &other.opening,
-                None,
+                Some(&alice.wallet().mailbox_key(0)),
                 &glass_wallet::message::CourierMessage::Introduction {
-                    card: fixture.request(&alice),
+                    card: PaymentRequest {
+                        card: true,
+                        ..fixture.request(&alice)
+                    }
+                    .signed(&alice.wallet().mailbox_key(0))
+                    .unwrap(),
+                    request: None,
+                    attribution: Vec::new(),
                 },
             )
             .unwrap(),

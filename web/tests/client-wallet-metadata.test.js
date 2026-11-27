@@ -46,7 +46,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   const locks = [];
   const courierCalls = [], contactCouriers = [], fetched = [];
   const values = sharedValues ?? new Map(stored ? [[KEYFILE, "fixture-keyfile-a"]] : []);
-  if (!fixtureWalletStates.has(values)) fixtureWalletStates.set(values, { nextRequest: 0, requestOwners: new Map(), history: new Map(), incoming: new Map(), keyfileOwners: new Map() });
+  if (!fixtureWalletStates.has(values)) fixtureWalletStates.set(values, { nextRequest: 0, requestOwners: new Map(), history: new Map(), incoming: new Map(), keyfileOwners: new Map(), appData: new Map(), walletCalls: [] });
   const fixture = fixtureWalletStates.get(values);
   // Whose wallet each keyfile text is; one not named is the wallet stored
   // when it is first asked about.
@@ -89,6 +89,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   const observed = [];
   // The contents of each keyfile handed over as a file.
   const exported = [];
+  const timers = [];
   const receivedHandoffs = [];
   const storedOwner = () => keyfileOwners.get(values.get(KEYFILE)) ?? current;
   const instance = (identity) => ({
@@ -116,6 +117,16 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     set_contacts_courier: async (id, courier) => { contactCouriers.push({ id, courier }); },
     set_collect_couriers: () => {},
     contacts_courier: () => undefined,
+    contacts: () => [],
+    // The wallet's app data, by identity; `walletCalls` records its writes
+    // and the exports, in order.
+    app_data: () => fixture.appData.get(identity) ?? "",
+    // `failAppData`: the wallet's storage refuses the update, and it is rolled back.
+    set_app_data: async (data) => {
+      if (fixture.failAppData) throw new Error("storage refused the update");
+      fixture.walletCalls.push({ set_app_data: data }); fixture.appData.set(identity, data);
+    },
+    export_keyfile: () => { fixture.walletCalls.push({ export_keyfile: fixture.appData.get(identity) ?? "" }); return new TextEncoder().encode(values.get(KEYFILE)); },
     history: () => fixture.history.get(identity) ?? [],
     incoming: () => fixture.incoming.get(identity) ?? [],
     receive: async (text) => {
@@ -196,6 +207,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       return "fixture-restored-keyfile";
     },
     parse_request: (network, value) => ({ address: value }),
+    gift_address: (network, secret) => `addr-${secret}`,
     max_handoff_file_bytes: () => HANDOFF_FILE_LIMIT,
   };
   const context = {
@@ -207,7 +219,9 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     // `sessionFull`: this tab's sessionStorage takes no more writes.
     sessionStorage: { getItem: key => session.get(key) ?? null, setItem: (key, value) => { if (sessionFull) throw new DOMException("Session storage is full", "QuotaExceededError"); session.set(key, value); }, removeItem: key => session.delete(key) },
     // `share`: the device's share sheet, taking every file.
-    navigator: { locks: { request(name, body) { locks.push(name); return runLocked(body); } }, ...(share ? { canShare: () => true, share } : {}) }, addEventListener(type, listener) { (windowListeners[type] ??= []).push(listener); }, setTimeout: () => 1, clearTimeout() {},
+    navigator: { locks: { request(name, body) { locks.push(name); return runLocked(body); } }, ...(share ? { canShare: () => true, share } : {}) }, addEventListener(type, listener) { (windowListeners[type] ??= []).push(listener); },
+    // Timers are recorded, never run: `timers` holds each one's delay.
+    setTimeout: (fn, ms) => { timers.push(ms); return timers.length; }, clearTimeout() {},
     // `sharedDb`: the keyfile store shared between tabs, as a Map; its
     // `failReads` count makes that many reads fail, and its `failOpens`
     // count that many opens. Without it the browser has no IndexedDB.
@@ -288,6 +302,8 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       if (name === "./metrics.js") return { milestone() {} };
       if (name === "./previous-network.js") return require("../client/src/previous-network.js");
       if (name === "./publication-retry.js") return { createPublicationRetries: () => ({}) };
+      if (name === "./app-data.js") return require("../client/src/app-data.js");
+      if (name === "./given-gifts.js") return require("../client/src/given-gifts.js");
       if (name === "./gift-claims.js") return { createGiftClaims: (deps) => { giftDeps = deps; return {}; }, isGiftSecret: () => false };
       if (name === "./wallet-metadata.js") return { formerNetworkScopes, createWalletMetadata(options) { manager = createWalletMetadata(options); return manager; } };
       if (name === "./wallet-driver.js") return { createWalletDriver({ locked, getWallet }) {
@@ -308,7 +324,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   }
   vm.runInContext(code, context);
   return {
-    adapter: context.module.exports, observed, exported, storage, values, session, locks, courierCalls, contactCouriers, fetched, requestOwners, metadataWrites, runLocked,
+    adapter: context.module.exports, observed, exported, storage, values, session, locks, courierCalls, contactCouriers, fetched, requestOwners, metadataWrites, runLocked, fixture, timers,
     receivedHandoffs,
     isLocked: () => holding,
     blockRegistryWrites(blocked) { registryWritesBlocked = blocked; },
@@ -1842,6 +1858,117 @@ test("a wallet still marked unused hands out no address, whichever tab made it",
   assert.equal(check.owner, ownerA);
 });
 
+const UNUSED_HINT = "glass_wallet_unused";
+
+test("a reload or a second tab does not take a wallet still marked unused, and Create takes it at once", async () => {
+  const sharedDb = new Map();
+  const maker = harness({ sharedDb, stored: false });
+  maker.persistIssuedRequests();
+  await maker.adapter.createWallet({ ahead: true, mint: false });
+  // Made ahead, marked unused, and a page opening the browser's storage
+  // does not take it: not this tab reloaded, nor a tab opened meanwhile.
+  assert.equal(maker.values.get(UNUSED_HINT), "1");
+  assert.equal(maker.adapter.hasStoredWallet(), true);
+  assert.equal(maker.adapter.hasTakenWallet(), false);
+  const reloaded = harness({ sharedDb, sharedValues: maker.values, tabSession: maker.session });
+  const second = harness({ sharedDb, sharedValues: maker.values });
+  for (const tab of [reloaded, second]) {
+    assert.equal(tab.adapter.hasTakenWallet(), false);
+    assert.equal(await tab.adapter.stillUnused(), true);
+    // The login's wallet made ahead opens the wallet stored and takes nothing:
+    // the mark stands, and nothing is handed out for it.
+    await tab.adapter.createWallet({ ahead: true, mint: false });
+    assert.equal(sharedDb.get("unused"), true);
+    const check = await tab.adapter.checkStored();
+    assert.equal(check.owner, undefined);
+    assert.equal(check.take(), null);
+    assert.equal(await tab.adapter.takeIssuedRequest(), null);
+  }
+  // Create in the reloaded tab takes the wallet already made: the same one.
+  const keyfile = maker.values.get(KEYFILE);
+  assert.equal(await reloaded.adapter.takeWallet(), true);
+  assert.equal(maker.values.get(KEYFILE), keyfile);
+  assert.equal(sharedDb.has("unused"), false);
+  assert.equal(maker.values.get(UNUSED_HINT), "0");
+  // Taken, it opens on every reload and in every tab.
+  for (const tab of [maker, reloaded, second, harness({ sharedDb, sharedValues: maker.values })]) {
+    assert.equal(tab.adapter.hasTakenWallet(), true);
+  }
+});
+
+test("a restore after a reload replaces the wallet still marked unused", async () => {
+  const sharedDb = new Map();
+  const maker = harness({ sharedDb, stored: false });
+  await maker.adapter.createWallet({ ahead: true, mint: false });
+  const reloaded = harness({ sharedDb, sharedValues: maker.values, restoredOwner: ownerB });
+  assert.equal(reloaded.adapter.hasTakenWallet(), false);
+  await reloaded.adapter.restoreKeyfile(FILE);
+  assert.equal(sharedDb.get("latest").hex, "fixture-restored-keyfile");
+  assert.equal(sharedDb.has("unused"), false);
+  assert.equal(maker.values.get(UNUSED_HINT), "0");
+  assert.equal((await reloaded.adapter.checkStored()).owner, ownerB);
+});
+
+test("a copy of the mark whose mark is gone is removed, and a mark that cannot be read counts as standing", async () => {
+  const sharedDb = new Map();
+  const app = harness({ sharedDb, stored: false });
+  await app.adapter.createWallet({ ahead: true, mint: false });
+  sharedDb.readPlan = [true, true, true, false, false, false];
+  assert.equal(await app.adapter.stillUnused(), true);
+  assert.equal(app.values.get(UNUSED_HINT), "1");
+  // The take cleared the mark and was cut short before the copy went.
+  sharedDb.delete("unused");
+  assert.equal(await app.adapter.stillUnused(), false);
+  assert.equal(app.values.get(UNUSED_HINT), "0");
+  assert.equal(app.adapter.hasTakenWallet(), true);
+});
+
+test("a stored wallet with no copy of the mark is looked at once: a mark standing writes the copy, a taken wallet opens", async () => {
+  // A wallet an earlier build made ahead: the mark in IndexedDB, no copy.
+  const sharedDb = new Map([["unused", true]]);
+  const old = harness({ sharedDb });
+  assert.equal(old.values.has(UNUSED_HINT), false);
+  assert.equal(old.adapter.hasTakenWallet(), true);
+  assert.equal(await old.adapter.settleUnusedHint(), true);
+  assert.equal(old.values.get(UNUSED_HINT), "1");
+  assert.equal(old.adapter.hasTakenWallet(), false);
+  // Nothing was taken: the mark stands, and the copy is there for the next page.
+  assert.equal(sharedDb.get("unused"), true);
+  assert.equal(await old.adapter.settleUnusedHint(), false);
+  // A wallet taken by an earlier build has no mark and no copy: it opens, and the copy says so.
+  const taken = harness({ sharedDb: new Map() });
+  assert.equal(await taken.adapter.settleUnusedHint(), false);
+  assert.equal(taken.values.get(UNUSED_HINT), "0");
+  assert.equal(taken.adapter.hasTakenWallet(), true);
+});
+
+test("a mark standing whose copy cannot be written is told apart by the copy still missing", async () => {
+  const sharedDb = new Map([["unused", true]]);
+  const old = harness({ sharedDb });
+  const setItem = old.storage.setItem;
+  old.storage.setItem = (key, value) => {
+    if (key === UNUSED_HINT) throw new DOMException("Local storage is full", "QuotaExceededError");
+    return setItem.call(old.storage, key, value);
+  };
+  // The mark stands, but a load again would find no copy once more: the
+  // page sees the copy missing (`hasTakenWallet` still true) and shows the
+  // login in place, and nothing takes the wallet.
+  assert.equal(await old.adapter.settleUnusedHint(), true);
+  assert.equal(old.values.has(UNUSED_HINT), false);
+  assert.equal(old.adapter.hasTakenWallet(), true);
+  assert.equal(sharedDb.get("unused"), true);
+});
+
+test("a mark that cannot be read, with no copy, counts as standing: the wallet is not taken and the copy is written", async () => {
+  const sharedDb = new Map([["unused", true]]);
+  const old = harness({ sharedDb });
+  sharedDb.failReads = 100;
+  assert.equal(await old.adapter.settleUnusedHint(), true);
+  assert.ok(sharedDb.failReads < 100, "the read was tried and failed");
+  assert.equal(old.values.get(UNUSED_HINT), "1");
+  assert.equal(old.adapter.hasTakenWallet(), false);
+});
+
 const FILE = { arrayBuffer: async () => new ArrayBuffer(1) };
 
 test("a restore clears a mark of an unused wallet left with no wallet stored", async () => {
@@ -2338,4 +2465,211 @@ test("a replacement is told whatever the number of addresses compared", async ()
   sharedDb.set("latest", { hex: "fixture-keyfile-a-older", seq: sharedDb.get("latest").seq + 3 });
   assert.equal((await app.adapter.checkStored()).owner, ownerA);
   assert.equal(events.filter((type) => type === "wallet_changed").length, 1);
+});
+
+test("a saved wallet file holds the app data as it is now, and a gift this browser could not store stays in it", async () => {
+  const SECRET = "0123456789abcdef0123456789abcdef";
+  const app = harness();
+  const { adapter, storage, fixture } = app;
+  // The wallet paid the gift, and its app data (from a restore) holds the gift's only copy of the secret.
+  fixture.history.set(ownerA, [{ direction: "sent", counterparty: `addr-${SECRET}` }]);
+  fixture.appData.set(ownerA, JSON.stringify({ v: 1, keys: { glass_given_gifts: [null, { secret: SECRET, created: "2026-11-20T10:00:00.000Z", amount: 100, status: "ready" }] } }));
+  // This browser's storage takes no gift record.
+  const setItem = storage.setItem;
+  storage.setItem = (key, value) => {
+    if (key.startsWith("glass_given_gift:")) throw new DOMException("Local storage is full", "QuotaExceededError");
+    return setItem.call(storage, key, value);
+  };
+  await adapter.unlockStored();
+  await adapter.saveKeyfile();
+  const exportedData = fixture.walletCalls.find((call) => "export_keyfile" in call).export_keyfile;
+  assert.deepEqual(JSON.parse(exportedData).keys.glass_given_gifts.map((gift) => gift.secret), [SECRET]);
+
+  // Once the browser can store it, a gift funded here is in the next file without waiting for a backup.
+  storage.setItem = setItem;
+  const OTHER = "fedcba9876543210fedcba9876543210";
+  storage.setItem("glass_given_gift:fresh", JSON.stringify({ secret: OTHER, created: "2026-11-21T10:00:00.000Z" }));
+  fixture.history.set(ownerA, [...fixture.history.get(ownerA), { direction: "sent", counterparty: `addr-${OTHER}` }]);
+  fixture.walletCalls.length = 0;
+  await adapter.saveKeyfile();
+  assert.ok("set_app_data" in fixture.walletCalls[0], "the app data is written before the file is read");
+  assert.deepEqual(JSON.parse(fixture.walletCalls.at(-1).export_keyfile).keys.glass_given_gifts.map((gift) => gift.secret).sort(), [SECRET, OTHER].sort());
+});
+
+test("a wallet file whose app data could not be brought level is still given, and says it may be behind", async () => {
+  const SECRET = "0123456789abcdef0123456789abcdef";
+  const app = harness();
+  const { adapter, storage, fixture } = app;
+  await adapter.unlockStored();
+  storage.setItem("glass_given_gift:fresh", JSON.stringify({ secret: SECRET, created: "2026-11-21T10:00:00.000Z" }));
+  fixture.history.set(ownerA, [{ direction: "sent", counterparty: `addr-${SECRET}` }]);
+  fixture.failAppData = true;
+  assert.deepEqual({ ...(await adapter.saveKeyfile()) }, { handed: true, stale: "storage" });
+  assert.equal(app.exported.length, 1, "the keyfile is whole, so the file is given");
+  fixture.failAppData = false;
+  assert.deepEqual({ ...(await adapter.saveKeyfile()) }, { handed: true, stale: false });
+});
+
+test("gifts only the wallet's app data holds that no longer fit leave that app data as it is", async () => {
+  const app = harness();
+  const { adapter, storage, fixture } = app;
+  const secret = (i) => i.toString(16).padStart(32, "0");
+  // A restore whose gifts this browser cannot store: within what the wallet
+  // takes (64 KiB), past the app's budget (60 KiB) even alone.
+  const gifts = [];
+  let original = "";
+  while (original.length <= 61 * 1024) {
+    gifts.push({ secret: secret(gifts.length), address: "a".repeat(64), created: "2026-11-20T10:00:00.000Z", amount: 100_000 });
+    original = JSON.stringify({ v: 1, keys: { glass_given_gifts: gifts } });
+  }
+  assert.ok(original.length < 64 * 1024);
+  fixture.appData.set(ownerA, original);
+  const setItem = storage.setItem;
+  storage.setItem = (key, value) => {
+    if (key.startsWith("glass_given_gift:")) throw new DOMException("Local storage is full", "QuotaExceededError");
+    return setItem.call(storage, key, value);
+  };
+  await adapter.unlockStored();
+  assert.equal((await adapter.saveKeyfile()).stale, "storage");
+  assert.equal(fixture.appData.get(ownerA), original);
+  assert.equal(fixture.walletCalls.filter((call) => "set_app_data" in call).length, 0);
+});
+
+test("an automatic backup whose app data could not be written says it may be incomplete", async () => {
+  const SECRET = "0123456789abcdef0123456789abcdef";
+  const app = harness();
+  const { adapter, storage, fixture } = app;
+  storage.setItem("glass_given_gift:fresh", JSON.stringify({ secret: SECRET, created: "2026-11-21T10:00:00.000Z" }));
+  fixture.history.set(ownerA, [{ direction: "sent", counterparty: `addr-${SECRET}` }]);
+  fixture.failAppData = true;
+  // Opening starts the background cycle, which backs up once.
+  await adapter.unlockStored();
+  for (let i = 0; i < 20 && !adapter.backupError(); i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.match(adapter.backupError(), /^backed up, but the backup may not hold the newest gift links and labels/);
+});
+
+test("a stored gift trimmed from the app data for its size makes the file say it may be behind", async () => {
+  const app = harness();
+  const { adapter, storage, fixture } = app;
+  await adapter.unlockStored();
+  const secret = (i) => i.toString(16).padStart(32, "0");
+  const sent = [];
+  // More gifts than the budget holds, at their real size.
+  for (let i = 0; i < 500; i++) {
+    storage.setItem(`glass_given_gift:g${i}`, JSON.stringify({ secret: secret(i), address: `addr-${secret(i)}`, created: "2026-11-20T10:00:00.000Z", amount: 100_000, status: "ready" }));
+    sent.push({ direction: "sent", counterparty: `addr-${secret(i)}` });
+  }
+  fixture.history.set(ownerA, sent);
+  assert.equal((await adapter.saveKeyfile()).stale, "budget", "the size limit, not the browser's storage");
+  // Claimed, their secrets are spent: leaving their records out is no warning.
+  for (let i = 0; i < 500; i++) storage.setItem(`glass_given_gift:g${i}:claimed`, "1");
+  assert.equal((await adapter.saveKeyfile()).stale, false);
+});
+
+test("an automatic backup that left gifts out for its size says so, and what helps", async () => {
+  const app = harness();
+  const { adapter, storage, fixture } = app;
+  const secret = (i) => i.toString(16).padStart(32, "0");
+  const sent = [];
+  for (let i = 0; i < 500; i++) {
+    storage.setItem(`glass_given_gift:g${i}`, JSON.stringify({ secret: secret(i), address: `addr-${secret(i)}`, created: "2026-11-20T10:00:00.000Z", amount: 100_000, status: "ready" }));
+    sent.push({ direction: "sent", counterparty: `addr-${secret(i)}` });
+  }
+  fixture.history.set(ownerA, sent);
+  await adapter.unlockStored();
+  for (let i = 0; i < 20 && !adapter.backupError(); i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.match(adapter.backupError(), /^backed up, but this wallet has more unclaimed gift links than a backup holds, so some are left out: send them, paste one into Send to take its coins back, or remove from Activity those no longer needed/);
+  assert.doesNotMatch(adapter.backupError(), /storage/);
+});
+
+test("a gift status the browser could not write is shown from the wallet's copy and written once storage recovers", async () => {
+  const SECRET = "0123456789abcdef0123456789abcdef";
+  const app = harness();
+  const { adapter, storage, fixture } = app;
+  // Held here as ready; the wallet's app data (a restore) says claimed.
+  storage.setItem("glass_given_gift:held", JSON.stringify({ secret: SECRET, address: `addr-${SECRET}`, created: "2026-11-20T10:00:00.000Z", status: "ready" }));
+  fixture.history.set(ownerA, [{ direction: "sent", counterparty: `addr-${SECRET}` }]);
+  fixture.appData.set(ownerA, JSON.stringify({ v: 1, keys: { glass_given_gifts: [{ secret: SECRET, address: `addr-${SECRET}`, created: "2026-11-20T10:00:00.000Z", status: "claimed" }] } }));
+  const setItem = storage.setItem;
+  let full = true;
+  storage.setItem = (key, value) => {
+    if (full && key.startsWith("glass_given_gift:")) throw new DOMException("Local storage is full", "QuotaExceededError");
+    return setItem.call(storage, key, value);
+  };
+  await adapter.unlockStored();
+  await adapter.saveKeyfile();
+  assert.deepEqual(Array.from(adapter.carriedGifts(), (gift) => [gift.secret, gift.status]), [[SECRET, "claimed"]]);
+  assert.equal(storage.getItem("glass_given_gift:held:claimed"), null);
+  // Storage recovers: the next sync writes the status and carries nothing.
+  full = false;
+  await adapter.saveKeyfile();
+  assert.equal(storage.getItem("glass_given_gift:held:claimed"), "1");
+  assert.equal(adapter.carriedGifts().length, 0);
+});
+
+test("a background cycle whose time cannot be written still schedules the next one", async () => {
+  const app = harness();
+  const { adapter, storage, timers } = app;
+  const setItem = storage.setItem;
+  storage.setItem = (key, value) => {
+    if (key === "glass_cycled_at") throw new DOMException("Local storage is full", "QuotaExceededError");
+    return setItem.call(storage, key, value);
+  };
+  await adapter.unlockStored();
+  for (let i = 0; i < 20 && !timers.includes(4000); i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(timers.includes(4000), "the next cycle is scheduled");
+});
+
+test("gift records still restoring that fill the app data say to free storage, not to send links", async () => {
+  const app = harness();
+  const { adapter, storage, fixture } = app;
+  const secret = (i) => i.toString(16).padStart(32, "0");
+  // One unclaimed gift stored here, funded.
+  const MINE = secret(99999);
+  // (Its record the size of the others, so one more of them fits where it does not.)
+  storage.setItem("glass_given_gift:mine", JSON.stringify({ secret: MINE, address: "b".repeat(64), created: "2026-11-21T10:00:00.000Z", amount: 100_000, status: "ready" }));
+  fixture.history.set(ownerA, [{ direction: "sent", counterparty: "b".repeat(64) }]);
+  // The wallet's app data holds claimed gifts this browser cannot store, all but filling the budget.
+  // Carried rows that fit alone, and not beside the gift stored here.
+  const mine = JSON.parse(storage.getItem("glass_given_gift:mine"));
+  const gifts = [];
+  while (JSON.stringify({ v: 1, keys: { glass_given_gifts: [mine, ...gifts] } }).length <= 60 * 1024) {
+    gifts.push({ secret: secret(gifts.length), address: "a".repeat(64), created: "2026-11-20T10:00:00.000Z", amount: 100_000, status: "claimed" });
+  }
+  assert.ok(JSON.stringify({ v: 1, keys: { glass_given_gifts: gifts } }).length <= 60 * 1024);
+  fixture.appData.set(ownerA, JSON.stringify({ v: 1, keys: { glass_given_gifts: gifts } }));
+  const setItem = storage.setItem;
+  storage.setItem = (key, value) => {
+    if (key.startsWith("glass_given_gift:")) throw new DOMException("Local storage is full", "QuotaExceededError");
+    return setItem.call(storage, key, value);
+  };
+  await adapter.unlockStored();
+  assert.equal((await adapter.saveKeyfile()).stale, "carried");
+  for (let i = 0; i < 20 && !adapter.backupError(); i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.match(adapter.backupError(), /free some browser storage so this wallet's gift records can finish restoring/);
+});
+
+test("gift records still restoring beside more unclaimed gifts than fit give both steps", async () => {
+  const app = harness();
+  const { adapter, storage, fixture } = app;
+  const secret = (i) => i.toString(16).padStart(32, "0");
+  const sent = [];
+  // More unclaimed gifts stored here than the app data holds.
+  for (let i = 0; i < 500; i++) {
+    storage.setItem(`glass_given_gift:g${i}`, JSON.stringify({ secret: secret(i), address: `addr-${secret(i)}`, created: "2026-11-20T10:00:00.000Z", amount: 100_000, status: "ready" }));
+    sent.push({ direction: "sent", counterparty: `addr-${secret(i)}` });
+  }
+  fixture.history.set(ownerA, sent);
+  // And one claimed record from the wallet's app data this browser cannot store.
+  const CARRIED = secret(77777);
+  fixture.appData.set(ownerA, JSON.stringify({ v: 1, keys: { glass_given_gifts: [{ secret: CARRIED, address: "c".repeat(64), created: "2026-11-19T10:00:00.000Z", amount: 100_000, status: "claimed" }] } }));
+  const setItem = storage.setItem;
+  storage.setItem = (key, value) => {
+    if (key.startsWith("glass_given_gift:")) throw new DOMException("Local storage is full", "QuotaExceededError");
+    return setItem.call(storage, key, value);
+  };
+  await adapter.unlockStored();
+  assert.equal((await adapter.saveKeyfile()).stale, "both");
+  for (let i = 0; i < 20 && !adapter.backupError(); i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.match(adapter.backupError(), /free some browser storage so this wallet's gift records can finish restoring, and send unclaimed links or paste one into Send/);
 });

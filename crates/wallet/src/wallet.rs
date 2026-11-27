@@ -119,7 +119,7 @@ use chacha20poly1305::{
 };
 use rand::{RngExt, rngs::StdRng};
 
-use crate::contacts::Contacts;
+use crate::contacts::{Card, ContactId, Contacts, ReceivedRequest};
 use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use serde::{Deserialize, Serialize};
 
@@ -181,7 +181,8 @@ pub struct Wallet<P: AccountProver = Mock> {
     /// The saved courier routes for each restored lookahead window, keyed by
     /// the window's first address index. Retained across later restores.
     lookahead_couriers: BTreeMap<u32, Vec<String>>,
-    /// The contacts, the public card and the request tombstones.
+    /// The contacts, the public card, and the records of requests contacts
+    /// sent with the tombstones settled ones leave.
     contacts: Contacts,
     /// The sigil [`Self::finalise`] signed over `state`, prepared, until
     /// [`Self::ratchet`] takes its publication up. Every transition on the
@@ -225,6 +226,9 @@ pub struct Wallet<P: AccountProver = Mock> {
     /// The sent coins that are withdrawals ([`Self::withdraw`]), with the
     /// openings the bridge pays against, oldest first.
     withdrawals: Vec<Withdrawal>,
+    /// Opaque application data, at most [`MAX_APP_DATA_BYTES`]; the wallet
+    /// never reads it. Kept in the keyfile and the backup.
+    app_data: Vec<u8>,
     /// How many times the wallet has been saved, which orders its backups
     /// ([`Self::count_revision`]).
     revision: u64,
@@ -249,6 +253,17 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+// Format 40 records the courier each card given with a payment names, and
+// keeps one record of each request a contact sent, with where its messages
+// were found, in place of the bounded received history, its decline queue
+// and its tombstones of settled requests; a dropped settled record leaves a
+// tombstone.
+// Format 39 adds the share-card setting and the cards given with payments,
+// and a transfer's attached or received card.
+// Format 38 adds the opaque application data a front end keeps with the
+// wallet (bounded by `MAX_APP_DATA_BYTES`), in the keyfile and the backup.
+// Format 37 adds the outcomes of requests sent and listed, and the declines
+// owed to contacts.
 // Format 36 adds the payment a `pay` is making, kept until it has returned,
 // and the caller's intent each sent payment was made under.
 // Format 35 drops the finalised index from the account state, its commitment
@@ -284,7 +299,10 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // prepared handoffs, publication retries and independent delivery tracking.
 // Formats 18 and 19 track completed-proof and successful-handoff delivery;
 // neither includes withdrawal state. Older formats are refused without migration.
-const KEYFILE_FORMAT: u32 = 36;
+/// The most opaque application data a wallet carries ([`Wallet::set_app_data`]).
+pub const MAX_APP_DATA_BYTES: usize = 64 * 1024;
+
+const KEYFILE_FORMAT: u32 = 40;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Mailbox keys).
@@ -353,6 +371,9 @@ pub struct PaymentAttempt<P: AccountProver = Mock> {
     /// The paid and dismissed request tombstones before it, in order: put
     /// back whole if it is unmade.
     tombstones: Vec<Digest>,
+    /// The requests listed before it, with the outcomes they had: paying one
+    /// marks it paid, so they are put back whole if it is unmade.
+    received: Vec<ReceivedRequest>,
 }
 
 /// The longest intent a sent payment may be made under
@@ -510,7 +531,8 @@ struct AccountRecord<P: AccountProver> {
     /// The saved courier routes for each restored lookahead window, keyed by
     /// the window's first address index. Retained across later restores.
     lookahead_couriers: BTreeMap<u32, Vec<String>>,
-    /// The contacts, the public card and the request tombstones.
+    /// The contacts, the public card, and the records of requests contacts
+    /// sent with the tombstones settled ones leave.
     contacts: Contacts,
     /// The finalisation awaiting its ratchet (see [`Wallet`]).
     pending: Option<Pending<P>>,
@@ -528,6 +550,9 @@ struct AccountRecord<P: AccountProver> {
     sent_coins: Vec<Coin>,
     /// The withdrawals among the sent coins, with their openings.
     withdrawals: Vec<Withdrawal>,
+    /// Opaque application data, at most [`MAX_APP_DATA_BYTES`]; the wallet
+    /// never reads it. Kept in the keyfile and the backup.
+    app_data: Vec<u8>,
 }
 
 impl Wallet {
@@ -730,6 +755,7 @@ impl<P: AccountProver> Wallet<P> {
                     received_coins: Vec::new(),
                     sent_coins: Vec::new(),
                     withdrawals: Vec::new(),
+                    app_data: Vec::new(),
                 },
             },
             prover,
@@ -775,7 +801,9 @@ impl<P: AccountProver> Wallet<P> {
         {
             return Err(WalletError::BadKeyfile);
         }
-        if !p.contacts.valid_rotations(p.addresses_issued) {
+        if !p.contacts.valid_rotations(p.addresses_issued)
+            || !p.contacts.valid_requests(p.addresses_issued)
+        {
             return Err(WalletError::BadKeyfile);
         }
         let mut next_window = 1;
@@ -792,6 +820,9 @@ impl<P: AccountProver> Wallet<P> {
                 return Err(WalletError::BadKeyfile);
             }
             next_window = end;
+        }
+        if p.app_data.len() > MAX_APP_DATA_BYTES {
+            return Err(WalletError::BadKeyfile);
         }
         let mut wallet = Self {
             seed,
@@ -815,6 +846,7 @@ impl<P: AccountProver> Wallet<P> {
             received_coins: p.received_coins,
             sent_coins: p.sent_coins,
             withdrawals: p.withdrawals,
+            app_data: p.app_data,
             revision: p.revision,
             publication_cursor: p.publication_cursor,
             publication_retries: p.publication_retries,
@@ -986,17 +1018,63 @@ impl<P: AccountProver> Wallet<P> {
         amount: Option<Value>,
         memo: Option<String>,
     ) -> Result<PaymentRequest, RequestError> {
+        self.sign_request(
+            index,
+            PaymentRequest {
+                courier,
+                amount,
+                memo,
+                ..self.request_for(chain, index)
+            },
+        )
+    }
+
+    /// A contact card for the issued address at `index`: an any-amount
+    /// request marked as a card, signed like [`Self::signed_request`].
+    pub fn signed_card(
+        &self,
+        chain: Chain,
+        index: u32,
+        courier: Option<String>,
+    ) -> Result<PaymentRequest, RequestError> {
+        self.sign_request(
+            index,
+            PaymentRequest {
+                courier,
+                card: true,
+                ..self.request_for(chain, index)
+            },
+        )
+    }
+
+    /// `request`, for the issued address at `index`, signed by that address's
+    /// mailbox key under a fresh random nonce, with every term it carries kept as it
+    /// is: its courier, amount and memo, its card mark, and any record this
+    /// version does not know. The one way this wallet signs a request, so
+    /// re-signing one with a term changed carries all the others, a term
+    /// added later included.
+    pub fn sign_request(
+        &self,
+        index: u32,
+        request: PaymentRequest,
+    ) -> Result<PaymentRequest, RequestError> {
         if index >= self.addresses_issued {
             return Err(RequestError::Malformed("address is not issued"));
         }
-        let nonce: [u8; 16] = rand::make_rng::<StdRng>().random();
+        if request.opening != self.opening_at(index) {
+            return Err(RequestError::Malformed("not the address at that index"));
+        }
         PaymentRequest {
-            courier,
-            amount,
-            memo,
-            ..PaymentRequest::new(chain, self.network(), self.opening_at(index), nonce)
+            nonce: rand::make_rng::<StdRng>().random(),
+            signature: None,
+            ..request
         }
         .signed(&self.mailbox_key(index))
+    }
+
+    /// A bare request for the address at `index`, unsigned, with no terms.
+    fn request_for(&self, chain: Chain, index: u32) -> PaymentRequest {
+        PaymentRequest::new(chain, self.network(), self.opening_at(index), [0; 16])
     }
 
     /// Issue a **fresh** diversified address, bumping the issued counter.
@@ -1007,7 +1085,8 @@ impl<P: AccountProver> Wallet<P> {
         self.address_at(index)
     }
 
-    /// The contacts, the public card and the request tombstones.
+    /// The contacts, the public card, and the records of requests contacts
+    /// sent with the tombstones settled ones leave.
     pub fn contacts(&self) -> &Contacts {
         &self.contacts
     }
@@ -1243,6 +1322,9 @@ impl<P: AccountProver> Wallet<P> {
             recipient_opening: None,
             sender_card: None,
             intent: None,
+            card_shared: false,
+            payer_card: None,
+            payee: None,
         });
         Ok(())
     }
@@ -1357,19 +1439,40 @@ impl<P: AccountProver> Wallet<P> {
 
     /// Name the courier the most recent transfer's coin proof is delivered
     /// to, and the one its payment request named (the same unless the payer
-    /// chose another destination), and the mailbox opening of the address it pays.
+    /// chose another destination), the mailbox opening of the address it
+    /// pays, and the contact it went to ([`Transfer::payee`]).
     pub fn route_last_transfer(
         &mut self,
         courier: Option<String>,
         requested: Option<String>,
         recipient: MailboxOpening,
         sender_card: Option<u32>,
+        card_shared: bool,
+        payee: Option<ContactId>,
     ) {
         if let Some(last) = self.history.last_mut() {
             last.courier = courier;
             last.request_courier = requested;
             last.recipient_opening = Some(recipient);
             last.sender_card = sender_card;
+            last.card_shared = card_shared;
+            last.payee = payee;
+        }
+    }
+
+    /// Keep `card`, which the payer of the received coin `coin` attached, with
+    /// its transfer, unless one is kept already. Whether a card was kept.
+    pub fn attach_payer_card(&mut self, coin: &Digest, card: Card) -> bool {
+        match self
+            .history
+            .iter_mut()
+            .find(|t| t.direction == Direction::Received && t.coin == *coin)
+        {
+            Some(transfer) if transfer.payer_card.is_none() => {
+                transfer.payer_card = Some(card);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1748,6 +1851,7 @@ impl<P: AccountProver> Wallet<P> {
             blind: before.state_blind,
             proof: before.proof.clone(),
             tombstones: before.contacts.paid_tombstones().to_vec(),
+            received: before.contacts.received().to_vec(),
         });
     }
 
@@ -1835,6 +1939,7 @@ impl<P: AccountProver> Wallet<P> {
         self.sent_coins.truncate(coins);
         self.history.truncate(transfers);
         self.contacts.restore_tombstones(attempt.tombstones);
+        self.contacts.restore_received(attempt.received);
         self.withdrawals
             .retain(|w| (w.payment as usize) < transfers);
         Some(attempt.payments)
@@ -1881,6 +1986,9 @@ impl<P: AccountProver> Wallet<P> {
             recipient_opening: None,
             sender_card: None,
             intent: None,
+            card_shared: false,
+            payer_card: None,
+            payee: None,
         });
         Ok(coin)
     }
@@ -2448,7 +2556,23 @@ impl<P: AccountProver> Wallet<P> {
             received_coins: self.received_coins.clone(),
             sent_coins: self.sent_coins.clone(),
             withdrawals: self.withdrawals.clone(),
+            app_data: self.app_data.clone(),
         }
+    }
+
+    /// The opaque application data kept with the wallet.
+    pub fn app_data(&self) -> &[u8] {
+        &self.app_data
+    }
+
+    /// Replace the application data, which the keyfile and the backup carry
+    /// but the wallet never reads.
+    pub fn set_app_data(&mut self, data: Vec<u8>) -> Result<(), WalletError> {
+        if data.len() > MAX_APP_DATA_BYTES {
+            return Err(WalletError::AppDataTooLarge);
+        }
+        self.app_data = data;
+        Ok(())
     }
 
     /// Serialise for keyfile storage.
@@ -2532,7 +2656,9 @@ impl<P: AccountProver> Wallet<P> {
     /// Whether this wallet is an earlier state of `later`: the same account,
     /// saved fewer times, with every ratchet, coin, address, transfer and
     /// restored routing window it records present in `later` too. The later
-    /// state must preserve contact-card assignments and rotation progress.
+    /// state must preserve contact-card assignments and rotation progress,
+    /// and hold every request a contact sent here, moved on at most: one
+    /// open here open or settled there, one settled here settled there too.
     /// Its pending sigil, if any, must be ratcheted on there or still pending
     /// under the same key, as
     /// itself or re-signed at a newer anchor once it went stale. Two copies of
@@ -2554,6 +2680,7 @@ impl<P: AccountProver> Wallet<P> {
                 .all(|(first, couriers)| later.lookahead_couriers.get(first) == Some(couriers))
             && self.history.len() <= later.history.len()
             && later.contacts.preserves_rotations(&self.contacts)
+            && later.contacts.preserves_requests(&self.contacts)
             && self.pending_sigil().is_none_or(|sigil| {
                 later.ratcheted.contains(&sigil.nullifier())
                     || later
@@ -2880,6 +3007,8 @@ pub enum WalletError {
     /// [`Wallet::withdrawal_claim`] for a payment that is no withdrawal.
     NotAWithdrawal,
     WithdrawalScriptTooLong,
+    /// [`Wallet::set_app_data`] with more than [`MAX_APP_DATA_BYTES`].
+    AppDataTooLarge,
 }
 
 impl std::fmt::Display for WalletError {
@@ -2890,6 +3019,11 @@ impl std::fmt::Display for WalletError {
                 "pending incoming queue is full; retry after candidates complete or expire"
             ),
             WalletError::BadKeyfile => write!(f, "keyfile is not a valid wallet"),
+            WalletError::AppDataTooLarge => write!(
+                f,
+                "the app data is larger than {} KiB",
+                MAX_APP_DATA_BYTES / 1024
+            ),
             WalletError::BadBackup => write!(
                 f,
                 "the backup does not open under these words, or is not a valid wallet"
@@ -3071,6 +3205,39 @@ mod tests {
         assert!(w.account().verify(&prover));
         w.send(wallet(2).address(), Value(3)).unwrap();
         assert!(w.account().verify(&prover));
+    }
+
+    /// Paying a contact's request marks its record paid; a payment unmade
+    /// as interrupted puts the record back open, so it is not ignored.
+    #[test]
+    fn an_unmade_payment_reopens_the_requests_it_paid() {
+        use crate::contacts::{Arrival, RequestState};
+        let mut w = wallet(1);
+        w.mint(Value(10)).unwrap();
+        let mut payee = wallet(2);
+        payee.new_address();
+        let request = payee
+            .signed_request(Chain::Local, payee.addresses_issued() - 1, None, None, None)
+            .unwrap();
+        let hash = request.request_hash().unwrap();
+        let arrival = Arrival {
+            courier: "http://courier.test".into(),
+            index: 0,
+            entry: [1; 32],
+            posted_at: 1,
+        };
+        assert!(
+            w.contacts_mut()
+                .take_request(&request, hash, 0, request.mailbox(), arrival)
+        );
+        let before = w.clone();
+        w.send(request.opening.address(), Value(3)).unwrap();
+        w.contacts_mut().paid(hash, 2);
+        w.begin_payment(&before);
+        assert_eq!(w.unmake_payment(), Some(vec![0]));
+        assert_eq!(w.contacts().received(), before.contacts().received());
+        assert_eq!(w.contacts().received()[0].state, RequestState::Open);
+        assert!(!w.contacts().is_tombstoned(&hash, 0));
     }
 
     #[test]
@@ -3338,6 +3505,7 @@ mod tests {
                     received_coins: Vec::new(),
                     sent_coins: Vec::new(),
                     withdrawals: Vec::new(),
+                    app_data: Vec::new(),
                 },
             },
             Mock { uniqueness_window },
@@ -3446,8 +3614,17 @@ mod tests {
             w.identity()
         );
 
+        w.set_app_data(b"{\"v\":1}".to_vec()).unwrap();
         let backup = w.seal_backup(&mut rng);
         assert_ne!(backup, w.seal_backup(&mut rng), "a fresh nonce each time");
+        assert_eq!(
+            Wallet::from_backup(&words, &backup).unwrap().app_data(),
+            b"{\"v\":1}"
+        );
+        assert_eq!(
+            Wallet::from_keyfile(&w.to_keyfile()).unwrap().app_data(),
+            b"{\"v\":1}"
+        );
         // A restore collects two addresses beyond the backup's, and owes
         // every contact an update.
         let mut restored = w.clone();
@@ -3470,6 +3647,25 @@ mod tests {
         assert_eq!(
             Wallet::from_backup(&words, &backup[..10]),
             Err(WalletError::BadBackup)
+        );
+    }
+
+    /// App data is bounded: a larger blob is refused, and so is a keyfile
+    /// that carries one.
+    #[test]
+    fn app_data_is_bounded() {
+        let mut w = wallet(1);
+        assert_eq!(
+            w.set_app_data(vec![0; MAX_APP_DATA_BYTES + 1]),
+            Err(WalletError::AppDataTooLarge)
+        );
+        assert!(w.app_data().is_empty());
+        w.set_app_data(vec![7; MAX_APP_DATA_BYTES]).unwrap();
+        assert_eq!(Wallet::from_keyfile(&w.to_keyfile()).unwrap(), w);
+        w.app_data.push(0);
+        assert_eq!(
+            Wallet::from_keyfile(&w.to_keyfile()),
+            Err(WalletError::BadKeyfile)
         );
     }
 
@@ -3636,6 +3832,23 @@ mod tests {
         let bytes = include_bytes!("../tests/fixtures/pending-format32-no-sent.bin");
         assert!(Wallet::keyfile_is_older(bytes));
         assert_eq!(Wallet::from_keyfile(bytes), Err(WalletError::BadKeyfile));
+    }
+
+    #[test]
+    fn a_format_39_keyfile_with_a_shared_card_is_refused_as_older() {
+        // Format 39 as the revision before shared cards recorded their
+        // courier wrote it: one card given with a payment, kept as a bare
+        // index. Not a real wallet. Refused by its format, before its
+        // contacts would fail to decode under the current layout.
+        let bytes = include_bytes!("../tests/fixtures/format39-shared-card.bin");
+        assert!(Wallet::keyfile_is_older(bytes));
+        assert_eq!(Wallet::from_keyfile(bytes), Err(WalletError::BadKeyfile));
+        // With its format rewritten to the current one it is no keyfile of
+        // this version at all, which is not older.
+        let mut current = bytes.to_vec();
+        current[0] = KEYFILE_FORMAT as u8;
+        assert!(!Wallet::keyfile_is_older(&current));
+        assert_eq!(Wallet::from_keyfile(&current), Err(WalletError::BadKeyfile));
     }
 
     #[test]
@@ -4692,8 +4905,8 @@ mod tests {
                 hex::encode(glass_core::hash::hash_bytes(&keyfile))
             ),
             (
-                1786,
-                "b7b98a9571c20ffc7bfee1ee34dcd1f513f53405c03d54fd1b0fe614f0012098".to_string()
+                1796,
+                "56d75d79b9eb9f098bc2a8092004f78ef7c3c541fbad157ce99d33b9c333bfbb".to_string()
             )
         );
     }

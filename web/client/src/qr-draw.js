@@ -3,7 +3,22 @@
 import "./qr-encoder.js";
 
 const SHIELD_ICON = "M480-80q-139-35-229.5-159.5T160-516v-244l320-120 320 120v244q0 152-90.5 276.5T480-80Z";
-export const QR_QUIET = 2;
+export const QR_QUIET = 3;
+// The error correction a payment link's QR is drawn with: the shield
+// clears about 6% of the modules, and level M corrects for them.
+export const QR_LEVEL = "M";
+
+// What a QR holds and how it is drawn. A payment link's request, and a
+// contact's card (a bare request), are bech32, which reads in capitals too,
+// and capitals take 5.5 bits a character (alphanumeric mode) where bytes
+// take 8: a link's start stays as bytes and its request is written in
+// capitals. Any other text is bytes.
+export function qrPlan(text, level = QR_LEVEL) {
+  const link = /^(.*[#?&]pay=)([0-9a-z]+)$/.exec(text);
+  if (link) return { text: [link[1], { text: link[2].toUpperCase() }], ecLevel: level };
+  if (/^[tr]?scsv1[0-9a-z]{30,}$/.test(text)) return { text: [{ text: text.toUpperCase() }], ecLevel: level };
+  return { text, ecLevel: "H" };
+}
 
 // The shield at the centre of a QR `size` pixels a side.
 export function qrShield(size) {
@@ -16,9 +31,9 @@ export function qrShield(size) {
 let probe = null;
 
 // A QR on `canvas`, a shield in its centre with no module within about one
-// module of it (level H corrects for the ones left out). `count`: its
+// module of it (the error correction covers the ones left out). `count`: its
 // modules a side, the quiet zone included.
-export function drawQr(text, size, canvas) {
+export function drawQr(text, size, canvas, level) {
   probe ??= (typeof OffscreenCanvas === "function" ? new OffscreenCanvas(1, 1) : document.createElement("canvas")).getContext("2d");
   const shield = qrShield(size);
   let count = 0;
@@ -30,7 +45,7 @@ export function drawQr(text, size, canvas) {
     probe.lineWidth = 2.8 * unit;
     return probe.isPointInPath(shield, x, y) || probe.isPointInStroke(shield, x, y);
   };
-  globalThis.QrCode.render({ text, radius: 0.5, ecLevel: "H", fill: "#000", background: "#fff", quiet: QR_QUIET, size, clear }, canvas);
+  globalThis.QrCode.render({ ...qrPlan(text, level), radius: 0.5, fill: "#000", background: "#fff", quiet: QR_QUIET, size, clear }, canvas);
   const ctx = canvas.getContext("2d");
   ctx.fillStyle = "#000";
   ctx.fill(shield);

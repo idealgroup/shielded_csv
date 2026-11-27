@@ -188,9 +188,12 @@ export function createWalletDriver({
     if (couriers.length) {
       // Payments pending for this wallet, requests sent to it (the newest
       // too, since the wallet keeps only so many), introductions, and the
-      // contacts' state, which an acceptance or update changes.
+      // contacts' state, which an acceptance or update changes, and the
+      // outcomes of the requests between them and this wallet, which a
+      // decline or a cancellation changes.
       const mail = () => step(() => JSON.stringify([
         w.incoming().length, w.requests().at(-1)?.request, w.introductions(), w.contacts(),
+        w.sent_requests().map((r) => [r.hash, r.state]), w.received_requests().map((r) => [r.id, r.state]),
       ]));
       const before = await mail();
       // The wallet's own courier stays, so no card or request names another.
@@ -290,7 +293,8 @@ export function createWalletDriver({
       const w = requireWallet();
       return {
         history: w.history(), receipt: w.holds_receipt(), incoming: w.incoming(), requests: w.requests(),
-        contacts: w.contacts(), introductions: w.introductions(), publicationFailure: publicationRetries.failure(w),
+        contacts: w.contacts(), introductions: w.introductions(),
+        sentRequests: w.sent_requests(), receivedRequests: w.received_requests(), publicationFailure: publicationRetries.failure(w),
       };
     });
     return { ...activityHistory(snapshot, limit), publicationFailure: snapshot.publicationFailure };

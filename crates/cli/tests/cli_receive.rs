@@ -187,7 +187,7 @@ fn pay(
     glass_core::transaction::Transaction,
 ) {
     let coin = w.send(to.address(), amount).unwrap();
-    w.route_last_transfer(None, None, to, None);
+    w.route_last_transfer(None, None, to, None, false, None);
     let range = vrpc
         .range_non_inclusion_as_of(w.next_nullifier(), &w.anchor(), &w.ledger_state())
         .unwrap();

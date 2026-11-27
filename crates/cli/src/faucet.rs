@@ -13,7 +13,7 @@
 //!
 //! ```text
 //! GET /status                         { amount, first_amount, balance, providers, issuer,
-//!                                       today, campaign, token_keys, places, .. }
+//!                                       today, campaign, token_keys, places, request, .. }
 //! GET /login/{provider}?tokens=T&first=D  to the provider's login, with PKCE and a state
 //! GET /callback/{provider}?code&state the provider's answer: put the token requests T, of
 //!                                     a sign-in on day D, on record for the account, back
@@ -38,7 +38,10 @@
 //! courier; it returns once the publisher has accepted the sigil, and a
 //! background loop ratchets on it and delivers the proof once it lands.
 //! Since a wallet signs one sigil at a time, a claim made while the last
-//! payout is still landing waits for it.
+//! payout is still landing waits for it. `/status` also gives the faucet's
+//! own `request`, for any amount, on its wallet's first address and its
+//! courier, which the same loop pulls from, so coins sent back are paid out
+//! again.
 //!
 //! With `[faucet] welcome_addr`, the faucet also welcomes new wallets, on a
 //! listener of its own that binds only a loopback address, for the wallet
@@ -91,7 +94,7 @@ use glass_core::resource::value::Value;
 use glass_node::config::{Config, FaucetSection, ProviderSection};
 use glass_wallet::faucet_tokens::{DAY, DayKey, MAX_TOKENS};
 use glass_wallet::request::{Chain, PaymentRequest};
-use glass_wallet::service::{DeliveryBatch, Error, RatchetOutcome, Recipient};
+use glass_wallet::service::{DeliveryBatch, Error, Origin, RatchetOutcome, Recipient};
 use glass_wallet::storage::{FileStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
 use glass_wallet::{Direction, Network, Status, Transfer, Wallet, WalletError, WalletService};
@@ -603,8 +606,9 @@ fn undelivered(wallet: &WalletService) -> HashSet<MailboxDigest> {
 
 pub struct Faucet {
     wallet: Mutex<WalletService>,
-    /// The wallet's balance after its last payout, for `/status` to read
-    /// without waiting for a payout under way.
+    /// The balance the wallet has committed to its keyfile, as of its last
+    /// payout or background cycle ([`Self::note_balance`]), for `/status`
+    /// and welcome admission to read without waiting for a payout under way.
     balance: AtomicU64,
     /// The days claims are paid on, if a campaign is configured.
     campaign: Option<Campaign>,
@@ -654,6 +658,8 @@ pub struct Faucet {
     /// Claims waiting to pay: welcomes give way to them.
     claiming: AtomicUsize,
     courier: String,
+    /// The faucet's own request, for `/status`.
+    request: String,
     app: Url,
     /// Whether the faucet is served over https, so its cookie is `Secure`.
     secure: bool,
@@ -726,6 +732,8 @@ struct StatusBody {
     created_before: Option<String>,
     welcome_amount: Option<u64>,
     welcome_available: bool,
+    /// A request for any amount that pays the faucet.
+    request: String,
 }
 
 /// Wait from the end of the last pass, so slow uploads never accumulate
@@ -1083,10 +1091,13 @@ impl Faucet {
                 None => "no welcomes".into(),
             }
         );
+        // Pulled from as the request names.
+        wallet.set_courier(Some(courier.clone()))?;
+        let request = wallet.request_at(0, None, None)?.encode()?;
         let mut welcomes = Welcomes::default();
         welcomes.record_paid(&wallet, 0);
         Ok(Self {
-            balance: AtomicU64::new(wallet.balance().0),
+            balance: AtomicU64::new(wallet.committed_balance().map_or(0, |balance| balance.0)),
             wallet: Mutex::new(wallet),
             campaign,
             live: std::sync::RwLock::new(live),
@@ -1126,6 +1137,7 @@ impl Faucet {
             welcome_addr,
             claiming: AtomicUsize::new(0),
             courier,
+            request,
             app,
             secure: url.starts_with("https://"),
         })
@@ -1445,7 +1457,7 @@ impl Faucet {
             let outcome = self
                 .try_claim(&mut wallet, &request, amount, nonce, kind)
                 .await;
-            self.balance.store(wallet.balance().0, Ordering::Relaxed);
+            self.note_balance(&wallet);
             match outcome {
                 Some(outcome) => return outcome,
                 None if Instant::now() >= deadline => return Redeemed::Busy,
@@ -1692,7 +1704,7 @@ impl Faucet {
                 welcomes.queued.remove(&to.mailbox().0);
             }
             welcomes.record_paid(&wallet, made);
-            self.balance.store(wallet.balance().0, Ordering::Relaxed);
+            self.note_balance(&wallet);
         }
         if wallet.history().len() == made {
             // No coin was made: give the batch back. If that cannot be
@@ -1735,6 +1747,28 @@ impl Faucet {
             && let Err(e) = wallet.ratchet().await
         {
             eprintln!("faucet: ratcheting: {e}");
+        }
+        // Coins sent to the faucet's request.
+        if !wallet.ratchet_pending()
+            && let Err(e) = wallet.receive(Origin::Courier).await
+        {
+            eprintln!("faucet: receiving: {e}");
+        }
+        // Each step can save and still return an error (a pull that saves a
+        // coin and then fails on a later entry), or save while a ratchet is
+        // pending (a publish of a payout kept in memory): the balance is read
+        // back once the cycle is over, whatever each step did.
+        self.note_balance(&wallet);
+    }
+
+    /// Keep for `/status` the balance `wallet` has committed to its keyfile
+    /// ([`WalletService::committed_balance`]), not one only its memory holds,
+    /// or the copy as it was while nothing is known committed: called at the
+    /// end of every background cycle and after every payout, whatever they
+    /// returned, with the wallet held.
+    fn note_balance(&self, wallet: &WalletService) {
+        if let Some(balance) = wallet.committed_balance() {
+            self.balance.store(balance.0, Ordering::Relaxed);
         }
     }
 
@@ -2029,6 +2063,7 @@ async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
         balance: faucet.balance.load(Ordering::Relaxed),
         providers: faucet.providers.iter().map(|p| p.name).collect(),
         welcome_amount: faucet.welcome_addr.map(|_| faucet.welcome_amount.0),
+        request: faucet.request.clone(),
     })
 }
 

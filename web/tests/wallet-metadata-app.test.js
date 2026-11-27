@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { webcrypto } from "node:crypto";
 import { createRequire } from "node:module";
+import { shellActions } from "./shell-actions.js";
 import test from "node:test";
 import vm from "node:vm";
 import { transformSync } from "esbuild";
@@ -36,7 +37,8 @@ const paymentFailure = (message, outcome = "not-made") => Object.assign(new Erro
 const queuedWithAmount = (app, amount) => [...app.host.querySelectorAll('button[aria-label="Queued payment"]')]
   .find(button => button.closest("li")?.textContent.includes(`₿ ${amount}`));
 
-async function harness({ initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null } = {}) {
+async function harness({ initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false, giftSecret = null, givenGifts = [], markStands = false, markGone = false, carriedGifts = [] } = {}) {
+  const faucetOffers = { providers: faucet ? ["github"] : [], welcome: Boolean(faucet), amounts: faucet ? { welcome: 5, claim: 100 } : {}, status: faucet?.status ?? null };
   const stored = new Map();
   const sessionValues = new Map();
   const tabSession = { getItem: key => sessionValues.get(key) ?? null, setItem: (key, value) => sessionValues.set(key, value), removeItem: key => sessionValues.delete(key) };
@@ -62,14 +64,14 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
   let removalsBlocked = blockRemovals;
   let cardReadsBlocked = blockCardReads;
   let registryWritesBlocked = blockRegistryWrites;
-  let queueWritesBlocked = false;
+  let queueWritesBlocked = false, removedGiftWritesBlocked = false;
   const storage = {
     getItem(key) {
       if (readsBlocked || (cardReadsBlocked && key.includes("glass_payees"))) throw new DOMException("Storage read blocked", "SecurityError");
       return stored.get(key) ?? null;
     },
     setItem(key, value) {
-      if ((registryWritesBlocked && key.startsWith("glass_wallet_metadata:v1:registry:")) || (queueWritesBlocked && key.includes("glass_queued"))) {
+      if ((registryWritesBlocked && key.startsWith("glass_wallet_metadata:v1:registry:")) || (queueWritesBlocked && key.includes("glass_queued")) || (removedGiftWritesBlocked && key.includes("glass_removed_gifts"))) {
         throw new DOMException("Storage write blocked", "QuotaExceededError");
       }
       stored.set(key, value);
@@ -88,7 +90,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
   let issued = 0, faucetIssued = 0;
   const providerRequests = new Map();
   // The wallet's contacts, as its calls keep them.
-  const book = { contacts: [], introductions: [], requested: [] };
+  const book = { contacts: [], introductions: [], requested: [], sent: [], received: [] };
   const contactCalls = [];
   // Everything Copy has copied, in order.
   const copied = [];
@@ -109,7 +111,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
   };
   const wallet = {
     metadata, cleanupMetadata: async () => { metadata.activate(metadata.identity); return metadata.cleanup(); }, DEMO_STARTING_BALANCE: 5, FAUCET: faucet ? "/faucet" : null,
-    hasStoredWallet: () => storedWallet, unlockStored: unlockStored ?? (() => opening),
+    hasStoredWallet: () => storedWallet, hasTakenWallet: () => storedWallet && !unusedStored, stillUnused: async () => !markGone, settleUnusedHint: async () => markStands, unlockStored: unlockStored ?? (() => { if (unusedStored) assert.fail("a wallet still marked unused is not opened by the page"); return opening; }),
     storedIsOtherNetwork: () => false, storedIsUnreadable: () => false,
     createWallet: async () => { await opening; return true; },
     takeWallet: async () => { storedWallet = true; return true; },
@@ -145,17 +147,24 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       faucetRequests.push(value);
       return value;
     },
-    pendingGifts: () => [], isGiftSecret: () => false,
+    // `giftSecret`: the one secret that reads as a gift's.
+    pendingGifts: () => [], isGiftSecret: secret => giftSecret !== null && secret === giftSecret,
+    giftStatus: async () => ({ status: "not_ready" }), givenHere: () => true, giftAddress: secret => `addr-${secret}`,
+    // Gift rows the wallet carries that the browser has not written (`carriedGifts`).
+    carriedGifts: () => carriedGifts,
+    // Every gift claim started, by secret.
+    claimed: [],
+    claimGift: async (secret) => { wallet.claimed.push(secret); return { alreadyReceived: false }; },
     // No bridge on this network: Activity offers no withdrawal.
     withdrawals: { available: false },
     getBalance: async () => { metadata.activate(metadata.identity); return { available: 5 }; },
-    getHistory: async () => ({ transfers: [], requested: book.requested, contacts: book.contacts, introductions: book.introductions, publicationFailure: null }),
+    getHistory: async () => ({ transfers: [], requested: book.requested, sentRequests: book.sent, receivedRequests: book.received, contacts: book.contacts, introductions: book.introductions, publicationFailure: null }),
     backupError: () => null,
     pay: async () => {}, payMany: async () => {}, deliverPending: async () => {},
     subscribeEvents(listener) { subscriptions.add(listener); return () => subscriptions.delete(listener); },
     courier: () => ({ current: "https://courier.test", standard: "https://courier.test", known: [] }),
     createRequest: async (amount, memo) => `request-${metadata.identity}-${++issued}`,
-    parseRequest: async request => ({ address: request, mailbox: `mailbox-of-${request}`, courier: "https://courier.test" }),
+    parseRequest: async request => ({ address: request, mailbox: `mailbox-of-${request}`, courier: "https://courier.test", card: !String(request).includes("anyamountrequest") }),
     takeIssuedRequest: async () => (await wallet.checkStored()).take(),
     storedOwner: async () => metadata.identity,
     // The request issued ahead, taken without another check of the owner.
@@ -166,6 +175,27 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
     holds: () => true,
     checkStored: async () => ({ owner: await wallet.storedOwner(), holds: request => wallet.holds(request), take: () => wallet.issuedAhead() }),
     contactBook: {
+      shareCard: async () => false,
+      setShareCard: async () => {},
+      // Stands in for the wallet's decisions for a payment (`recipient`):
+      // whom it goes to, the contact whose card names its mailbox, else the
+      // one contact that sent a request to that mailbox, unless the wallet
+      // marks it contested, and whom it can tell, that contact once it has
+      // accepted.
+      recipient: async request => {
+        const mailboxOf = async text => (await Promise.resolve(wallet.parseRequest(text)).catch(() => null))?.mailbox;
+        const mailbox = await mailboxOf(request);
+        let payee = null;
+        for (const c of book.contacts) if (!payee && await mailboxOf(c.card) === mailbox) payee = c;
+        if (!payee) {
+          const asking = [];
+          for (const r of book.requested) if (r.from != null && await mailboxOf(r.request) === mailbox) asking.push(r);
+          const askers = new Set(asking.map(r => r.from));
+          if (askers.size === 1 && !asking.some(r => r.contested)) payee = book.contacts.find(c => askers.has(c.id)) ?? null;
+        }
+        const named = payee && { contact: payee.id, name: payee.name };
+        return { payee: named, attribution: payee && !payee.pending ? named : null };
+      },
       publicCard: async () => { contactCalls.push({ name: "publicCard", args: [] }); return "tscsv1publiccard"; },
       rotatePublicCard: async () => { contactCalls.push({ name: "rotatePublicCard", args: [] }); return "tscsv1rotatedcard"; },
       add: async (name, card) => {
@@ -192,15 +222,19 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
         contactCalls.push({ name: "sendRequest", args: [id, amount, memo] });
         const sent = { request: `sent-${id}-${amount}`, hash: `hash-${id}-${amount}`, amount: amount ? Number(amount) : null, memo: memo || null };
         book.contacts = book.contacts.map(c => c.id === id ? { ...c, requests: [...c.requests, sent] } : c);
+        book.sent = [...book.sent, { contact: id, contact_name: book.contacts.find(c => c.id === id)?.name ?? null, ...sent, address: sent.request, created: 1_800_000_000, state: "open", changed_at: 1_800_000_000 }];
         return sent;
       },
       cancelRequest: async (id, hash) => {
         contactCalls.push({ name: "cancelRequest", args: [id, hash] });
-        book.contacts = book.contacts.map(c => c.id === id ? { ...c, requests: c.requests.filter(r => r.hash !== hash) } : c);
+        // `book.cancelFailure`: the wallet refuses, or its courier is out of reach.
+        if (book.cancelFailure) throw book.cancelFailure;
+        book.sent = book.sent.map(r => r.hash === hash ? { ...r, state: "cancelled" } : r);
       },
       dismissRequest: async hash => {
         contactCalls.push({ name: "dismissRequest", args: [hash] });
         book.requested = book.requested.filter(r => r.hash !== hash);
+        book.received = book.received.map(r => r.hash === hash ? { ...r, state: "dismissed" } : r);
       },
       setCourier: async (id, courier) => {
         contactCalls.push({ name: "setCourier", args: [id, courier] });
@@ -225,18 +259,28 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       if (name === "react-dom") return require("react-dom");
       if (name === "react-dom/client") return { createRoot: () => ({ render() {} }) };
       if (name === "./contact-book.js") return require("../client/src/contact-book.js");
+      if (name === "./contact-requests.js") return require("../client/src/contact-requests.js");
       if (name === "motion/react") return { AnimatePresence: wrapper, MotionConfig: wrapper, motion,
         useReducedMotion: () => true, useIsPresent: () => true, useAnimate: () => [React.useRef(null), () => {}] };
       if (name.includes("client-wallet")) return wallet;
-      if (name.includes("given-gifts")) return { createGivenGiftStore: () => ({ list: () => [], handlesStorageEvent: () => false }) };
+      // `givenGifts`: the gift records stored in this browser, as the test changes them.
+      if (name.includes("given-gifts")) return { createGivenGiftStore: () => ({
+        list: () => givenGifts, handlesStorageEvent: () => false,
+        remove: (id) => {
+          if (givenGifts.removeFails) throw new DOMException("Storage write blocked", "QuotaExceededError");
+          const at = givenGifts.findIndex((g) => g.id === id); if (at >= 0) givenGifts.splice(at, 1);
+        },
+      }) };
       if (name.includes("captcha")) return {
         GATED: true, CAPTCHA: faucet ? "/create" : null, askCreate: async () => null,
         welcome: async request => { faucetSubmissions.push(request); return faucet?.submit?.(request) ?? "new"; },
         retryWelcome: async request => { faucetSubmissions.push(request); return faucet?.submit?.(request) ?? "new"; },
       };
-      if (name === "./login.jsx" && newWallet) return { Login: ({ onCreate }) => React.createElement("button", { onClick: () => onCreate() }, "Create new wallet") };
+      if (name === "./login.jsx" && (newWallet || unusedStored || markStands)) return { Login: ({ onCreate }) => React.createElement("button", { onClick: () => onCreate() }, "Create new wallet") };
       if (name === "./faucet.jsx") return {
-        useFaucetOffers: () => ({ providers: faucet ? ["github"] : [], welcome: Boolean(faucet), amounts: faucet ? { welcome: 5, claim: 100 } : {} }),
+        // One object, as the real hook's state is: the faucet hook's
+        // effects follow its status and providers.
+        useFaucetOffers: () => faucetOffers,
         FaucetPane: () => null, faucetLine: () => "", faucetPays: () => "", useFaucetStalled() {},
       };
       if (name === "./use-faucet-asks.js" && faucet) return { useFaucetAsks: args => { faucetHook = realFaucetHook(args); return faucetHook; } };
@@ -244,11 +288,11 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
         ask: null, welcomed: null, busy: false, coordinationAvailable: false,
         onAsk: async () => {}, notice: null, dismissNotice() {},
       }) };
-      if (name === "./use-faucet-tab.js") return { useFaucetTab: props => { faucetPage = props; return { open: () => faucetPages.push(props), error: null, dismiss() {} }; } };
+      if (name === "./use-faucet-tab.js") return { useFaucetTab: props => { faucetPage = props; return { open: () => { faucetPages.push(props); return !faucet?.blocked; }, error: null, dismiss() {} }; } };
       if (name.includes("metrics")) return { milestone() {} };
       if (name.includes("qr-draw")) return { qrShield: () => ({}), drawQr: (text, size, canvas) => ({ canvas, count: 1 }), drawn: () => true };
       if (name.includes("press-depth")) return {
-        PressDepth: ({ children, onClick, disabled, className, ...props }) => React.createElement("button", { onClick, disabled, className, "aria-label": props["aria-label"] }, children),
+        PressDepth: ({ children, onClick, disabled, className, ...props }) => React.createElement("button", { onClick, disabled, className, "aria-label": props["aria-label"], "aria-current": props["aria-current"] }, children),
         usePressDepth: () => ({ pressed: false, origin: null, bind: {}, ref() {} }), PRESS: {},
       };
       if (name.includes("floating-label")) return { FloatingLabelInput: ({ label, value, onChange, trailing, readOnly, hint }) => React.createElement("label", null,
@@ -270,13 +314,15 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       } };
       if (name === "./motion.jsx") return { FADE: { exit: {} }, Fade: element("div"), Slide: element("div"), Swap: element("span"), Collapse: wrapper, Pane: element("div") };
       if (name === "./shell.jsx") return {
-        TABS: tabs, formatBtc: amount => `₿ ${amount}`, useFit: () => () => {},
+        ...shellActions(React), TABS: tabs, formatBtc: amount => `₿ ${amount}`, useFit: () => () => {},
         WalletFrame: ({ top, foot, children, onSelect }) => React.createElement("main", null, top, children, foot,
           React.createElement("nav", null, tabs.map(tab => React.createElement("button", { key: tab.value, onClick: () => onSelect(tab.value) }, tab.label)))),
-        ActivityLayout: ({ top, history }) => React.createElement("section", null, top, history),
+        ActivityLayout: ({ top, history, foot }) => React.createElement("section", null, top, history, foot),
+        GetCoinsLink: ({ onClick }) => React.createElement("button", { onClick }, "Get coins"),
         Balance: ({ balance }) => React.createElement("p", null, `Balance ${balance}`),
         NoTransactions: () => React.createElement("p", null, "No transactions yet"),
-        WalletCorners: () => null, BackupWordsButton: () => null, ExplorerLink: () => null, WithdrawButton: () => null,
+        EmptyState: ({ children }) => React.createElement("p", null, children),
+        ActivityFoot: ({ more }) => more ?? null, HISTORY_ICON: "", ExplorerLink: () => null, EXPLORE_ICON: "", BackupWordsButton: () => null, WithdrawButton: () => null,
       };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
@@ -328,6 +374,8 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
         await new Promise(resolve => setTimeout(resolve, 310)); await tick();
       });
     },
+    // Opens the history row (its tap target) that shows `text`.
+    async expand(text) { await this.click([...host.querySelectorAll("button[aria-expanded]")].find(button => button.textContent.includes(text))); },
     async click(label) { const button = typeof label === "string" ? this.button(label) : label; assert.ok(button, `button ${label}`); await act(async () => { button.click(); await tick(); }); },
     async activate(identity) { await act(async () => { metadata.activate(identity); finishOpen(); await tick(); }); },
     async fill(label, value) {
@@ -360,6 +408,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
     },
     recover() { readsBlocked = false; removalsBlocked = false; cardReadsBlocked = false; registryWritesBlocked = false; queueWritesBlocked = false; },
     blockQueueWrites() { queueWritesBlocked = true; },
+    blockRemovedGiftWrites(blocked = true) { removedGiftWritesBlocked = blocked; },
     block() { readsBlocked = true; removalsBlocked = true; },
     async settle(fn) { await act(async () => { fn(); await tick(); }); },
     async close() { finishOpen(); await act(async () => { root.unmount(); await tick(); }); host.remove(); },
@@ -1293,7 +1342,7 @@ test("real App: a queued Send draft retains its queue association across tabs an
   app.wallet.pay = async () => { paid++; };
   try {
     await app.activate("wallet-a");
-    await app.click("Queued payment"); await app.click("Send");
+    await app.click("Queued payment"); await app.click("Send again");
     await app.click("Activity"); await app.click("Send");
     await app.click("Slide to send"); await app.click("Activity");
     assert.equal(paid, 1);
@@ -1318,7 +1367,7 @@ test("real App: a batch with a queued payment already sent gives the other payme
   };
   try {
     await app.activate("wallet-a");
-    await app.click("Queued payment"); await app.click("Send");
+    await app.click("Queued payment"); await app.click("Send again");
     // The row's amount is changed in the draft from the 5 it was paid at.
     await app.click("Delete"); await app.click("7");
     await app.click("Add another payment"); await app.payTo("bob"); await app.click("3");
@@ -1342,7 +1391,7 @@ test("real App: replacing a queued payee in Send preserves the original queue it
   app.wallet.pay = async (to, amount) => { paid.push({ to, amount }); };
   try {
     await app.activate("wallet-a");
-    await app.click("Queued payment"); await app.click("Send");
+    await app.click("Queued payment"); await app.click("Send again");
     await app.click("Remove the payment to payee…payee");
     await app.payTo("other-payee"); await app.click("3");
     await app.click("Slide to send"); await app.click("Activity");
@@ -1377,7 +1426,7 @@ for (const batch of [false, true]) {
       assert.ok(app.button("Paste"));
       refusing = false;
       for (const _ of saved) {
-        await app.click("Activity"); await app.click("Queued payment"); await app.click("Send");
+        await app.click("Activity"); await app.click("Queued payment"); await app.click("Send again");
         await app.click("Slide to send");
       }
       assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), [], "sending each queued intent retires it");
@@ -1402,6 +1451,36 @@ test("real App: Queue takes a refused payment at the amount its draft was change
     assert.equal(Boolean(app.button("Change the payment to alice…alice")), false,
       "an edited draft entry cannot stay behind as a second payment of the same intent");
     assert.ok(app.button("Paste"));
+  } finally { await app.close(); }
+});
+
+test("real App: a refusal for the last payment still landing offers Queue it on the pad and leaves for Activity", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });
+  app.wallet.getBalance = async () => ({ available: 50 });
+  app.wallet.pay = async () => { throw paymentFailure("Last payment is not in the ledger yet"); };
+  try {
+    await app.activate("wallet-a"); await app.click("Send"); await app.payTo("alice"); await app.click("2");
+    await app.click("Slide to send");
+    assert.match(app.host.textContent, /Last payment still landing/);
+    assert.ok(app.button("Queue it"), "the pad offers the queue where the refusal is");
+    await app.click("Queue it");
+    assert.equal(Boolean(app.button("Slide to send")), false, "queueing finishes Send");
+    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")).map(({ address, amount }) => ({ address, amount })), [{ address: "alice", amount: 2 }]);
+    assert.equal(app.button("Queue"), undefined, "the banner's Queue is spent with it");
+    await app.click("Send");
+    assert.equal(Boolean(app.button("Change the payment to alice…alice")), false, "the queued payment does not stay in the draft");
+  } finally { await app.close(); }
+});
+
+test("real App: a refusal that is not the last payment landing offers no Queue it", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });
+  app.wallet.getBalance = async () => ({ available: 50 });
+  app.wallet.pay = async () => { throw paymentFailure("The publisher refused the payment"); };
+  try {
+    await app.activate("wallet-a"); await app.click("Send"); await app.payTo("alice"); await app.click("2");
+    await app.click("Slide to send");
+    assert.ok(app.button("Slide to send"));
+    assert.equal(app.button("Queue it"), undefined);
   } finally { await app.close(); }
 });
 
@@ -1453,7 +1532,7 @@ test("real App: retrying a failed queue save cannot revive its optimistic queued
     assert.ok(app.button("Queued payment"), "the unsaved queued intent remains reachable");
     await app.click("Send");
     assert.equal(Boolean(app.button("Change the payment to alice…alice")), false, "the queue is the intent's only sendable representation");
-    await app.click("Activity"); await app.click("Queued payment"); await app.click("Send");
+    await app.click("Activity"); await app.click("Queued payment"); await app.click("Send again");
     refusing = false;
     await app.click("Slide to send"); await app.click("Activity");
     assert.equal(paid, 1);
@@ -1481,7 +1560,7 @@ for (const oldSave of ["failed", "stalled"]) {
     app.wallet.getBalance = async () => ({ available: 100 });
     app.wallet.payMany = async () => { throw paymentFailure("Last payment is not in the ledger yet"); };
     try {
-      await app.activate("wallet-a"); await app.click("Queued payment"); await app.click("Send");
+      await app.activate("wallet-a"); await app.click("Queued payment"); await app.click("Send again");
       await app.click("Delete"); await app.click("3");
       await app.click("Add another payment"); await app.payTo("bob"); await app.click("2");
       await app.click("Slide to send 2 payments"); await app.click("Activity");
@@ -1490,7 +1569,7 @@ for (const oldSave of ["failed", "stalled"]) {
       await app.click("Queue");
       if (oldSave === "failed") { assert.ok(app.button("Retry saving")); app.recover(); }
       else assert.ok(finishSave);
-      await app.click(queuedWithAmount(app, 3)); await app.click("Send");
+      await app.click(queuedWithAmount(app, 3)); await app.click("Send again");
       await app.click("Delete"); await app.click("4");
       await app.click("Add another payment"); await app.payTo("carol"); await app.click("1");
       await app.click("Slide to send 2 payments"); await app.click("Activity"); await app.click("Queue");
@@ -1532,12 +1611,12 @@ test("real App: an unreadable Queue baseline preserves a newer draft until a fre
     throw paymentFailure("Last payment is not in the ledger yet");
   };
   try {
-    await app.activate("wallet-a"); await app.click("Queued payment"); await app.click("Send");
+    await app.activate("wallet-a"); await app.click("Queued payment"); await app.click("Send again");
     await app.click("Delete"); await app.click("3");
     await app.click("Add another payment"); await app.payTo("bob"); await app.click("1");
     await app.click("Slide to send 2 payments"); await app.click("Activity");
     holdSave = true; await app.click("Queue"); assert.ok(finishSave);
-    await app.click(queuedWithAmount(app, 3)); await app.click("Send");
+    await app.click(queuedWithAmount(app, 3)); await app.click("Send again");
     await app.click("Delete"); await app.click("4");
     await app.click("Add another payment"); await app.payTo("carol"); await app.click("1");
     await app.click("Slide to send 2 payments");
@@ -1592,7 +1671,7 @@ for (const returnToOldAmount of [false, true]) {
     app.wallet.getBalance = async () => ({ available: 100 });
     app.wallet.payMany = async () => { throw paymentFailure("Last payment is not in the ledger yet"); };
     try {
-      await app.activate("wallet-a"); await app.click("Queued payment"); await app.click("Send");
+      await app.activate("wallet-a"); await app.click("Queued payment"); await app.click("Send again");
       await app.click("Delete"); await app.click("3");
       await app.click("Add another payment"); await app.payTo("bob"); await app.click("1");
       await app.click("Slide to send 2 payments"); await app.click("Activity");
@@ -1628,7 +1707,7 @@ test("real App: editing an unsaved queued creation persists its latest amount un
     app.blockQueueWrites(); await app.click("Queue");
     const before = queuedWithAmount(app, 2);
     assert.ok(before);
-    app.recover(); await app.click(before); await app.click("Send");
+    app.recover(); await app.click(before); await app.click("Send again");
     await app.click("Delete"); await app.click("3");
     await app.click("Add another payment"); await app.payTo("bob"); await app.click("1");
     await app.click("Slide to send 2 payments"); await app.click("Activity"); await app.click("Queue");
@@ -1651,7 +1730,7 @@ test("real App: Queue does not recreate a saved creation that another tab has si
     await app.activate("wallet-a"); await app.click("Send"); await app.payTo("alice"); await app.click("2");
     await app.click("Slide to send"); await app.click("Activity"); await app.click("Queue");
     assert.equal(JSON.parse(app.metadata.getItem("glass_queued")).length, 1, "the creation is saved");
-    await app.click(queuedWithAmount(app, 2)); await app.click("Send");
+    await app.click(queuedWithAmount(app, 2)); await app.click("Send again");
     await app.click("Add another payment"); await app.payTo("bob"); await app.click("1");
     await app.click("Slide to send 2 payments"); await app.click("Activity");
     const other = createWalletMetadata({ scope: ["app-test"], storage: {
@@ -1705,7 +1784,7 @@ for (const selected of [null, "payee", "first", "second"]) {
     app.wallet.getBalance = async () => ({ available: 20 });
     app.wallet.payMany = async items => { paid.push(Array.from(items, item => ({ ...item }))); };
     try {
-      await app.activate("wallet-a"); await app.click("Queued payment"); await app.click("Send");
+      await app.activate("wallet-a"); await app.click("Queued payment"); await app.click("Send again");
       if (selected) {
         await app.click("Add another payment"); await app.payTo("first"); await app.click("3");
         await app.click("Add another payment"); await app.payTo("second"); await app.click("4");
@@ -1731,7 +1810,7 @@ for (const selected of [null, "payee", "first", "second"]) {
         for (const payee of ["first", "second"]) {
           const row = app.button(`Change the payment to ${payee}…${payee}`);
           assert.ok(row, "unrelated scheduled payments remain on the open pad");
-          assert.equal(row.querySelector("span").classList.contains("font-bold"), payee === expected);
+          assert.equal(row.getAttribute("aria-current") === "true", payee === expected);
         }
         await app.click("Slide to send 2 payments");
         assert.deepEqual(paid, [[{ to: "first", amount: 3 }, { to: "second", amount: 4 }]]);
@@ -1752,7 +1831,7 @@ test("real App: a pending queued removal refuses its reopened draft before metad
   } });
   app.wallet.pay = async () => { paid++; };
   try {
-    await app.activate("wallet-a"); await app.click("Queued payment"); await app.click("Send");
+    await app.activate("wallet-a"); await app.click("Queued payment"); await app.click("Send again");
     await app.click("Activity"); await app.click("Queued payment");
     deferRemoval = true;
     await app.click("Remove");
@@ -1784,7 +1863,7 @@ test("real App: another tab's unrelated payment cannot retire an unpaid queued b
     throw paymentFailure("The batch made no payment");
   };
   try {
-    await app.activate("wallet-a"); await app.click("Queued payment"); await app.click("Send");
+    await app.activate("wallet-a"); await app.click("Queued payment"); await app.click("Send again");
     await app.click("Add another payment"); await app.payTo("other"); await app.click("3");
     await app.click("Slide to send 2 payments");
     assert.equal(attempts, 1);
@@ -1810,7 +1889,7 @@ for (const lostReply of [false, true]) {
     };
     try {
       await app.activate("wallet-a");
-      await app.click("Queued payment"); await app.click("Send");
+      await app.click("Queued payment"); await app.click("Send again");
       await app.click("Add another payment");
       await app.payTo("other-payee"); await app.click("3");
       await app.click("Activity"); await app.click("Send");
@@ -1835,7 +1914,7 @@ for (const batch of [false, true]) {
     app.wallet.payMany = async () => { assert.fail("the retired payee must not remain in a batch"); };
     try {
       await app.activate("wallet-a");
-      await app.click("Queued payment"); await app.click("Send");
+      await app.click("Queued payment"); await app.click("Send again");
       if (batch) {
         await app.click("Add another payment");
         await app.payTo("other-payee"); await app.click("3");
@@ -1867,7 +1946,7 @@ for (const selected of ["payee", "first", "second"]) {
     app.wallet.payMany = async batch => { paid.push(Array.from(batch, payment => ({ ...payment }))); };
     try {
       await app.activate("wallet-a");
-      await app.click("Queued payment"); await app.click("Send");
+      await app.click("Queued payment"); await app.click("Send again");
       await app.click("Add another payment"); await app.payTo("first"); await app.click("3");
       await app.click("Add another payment"); await app.payTo("second"); await app.click("4");
       if (selected !== "second") await app.click(`Change the payment to ${selected}…${selected}`);
@@ -1877,7 +1956,7 @@ for (const selected of ["payee", "first", "second"]) {
       for (const payee of ["first", "second"]) {
         const row = app.button(`Change the payment to ${payee}…${payee}`);
         assert.ok(row, "every independent payee remains scheduled");
-        assert.equal(row.querySelector("span").classList.contains("font-bold"), payee === expected,
+        assert.equal(row.getAttribute("aria-current") === "true", payee === expected,
           "the selected surviving payment remains on the pad, or the next one replaces a removed selection");
       }
       await app.click("Slide to send 2 payments");
@@ -1904,7 +1983,7 @@ for (const batch of [false, true]) {
     app.wallet.payMany = (_items, options) => turn(options);
     try {
       await app.activate("wallet-a");
-      await app.click("Queued payment"); await app.click("Send");
+      await app.click("Queued payment"); await app.click("Send again");
       if (batch) {
         await app.click("Add another payment"); await app.payTo("other-payee"); await app.click("3");
       }
@@ -1935,7 +2014,7 @@ for (const removeOriginal of [false, true]) {
     app.wallet.payMany = async () => { attempts++; throw paymentFailure("Last payment not in the ledger yet"); };
     try {
       await app.activate("wallet-a");
-      await app.click("Queued payment"); await app.click("Send");
+      await app.click("Queued payment"); await app.click("Send again");
       await app.click("Delete"); await app.click("3");
       await app.click("Add another payment");
       await app.payTo("other-payee"); await app.click("2");
@@ -1990,7 +2069,7 @@ for (const { restoredDraft, lostReply } of [
     try {
       await app.activate("wallet-a");
       await app.click("Queued payment");
-      await app.click("Send");
+      await app.click("Send again");
       if (restoredDraft) {
         await app.click("Activity"); await app.click("Send");
       }
@@ -2035,6 +2114,7 @@ test("real App: a queued old-wallet request removal cannot report a failure on t
   try {
     await app.activate("old-wallet");
     delay = true;
+    await app.expand("OLD REQUEST");
     await app.click("Remove this request");
     assert.ok(resume, "durable removal must wait for the transaction lock");
     assert.doesNotMatch(app.host.textContent, /OLD REQUEST/, "the local removal is visible before its save can run");
@@ -2073,6 +2153,7 @@ test("real App: a queued faucet removal preserves another tab's newer attempt on
   try {
     await app.activate("wallet-a");
     delay = true;
+    await app.expand("Asked Faucet");
     await app.click("Remove this ask");
     assert.ok(resume, "the old removal waits for its durable transaction");
     assert.equal(app.button("Remove this ask"), undefined);
@@ -2084,6 +2165,7 @@ test("real App: a queued faucet removal preserves another tab's newer attempt on
         if (key.startsWith("glass_wallet_metadata:")) window.dispatchEvent(new window.StorageEvent("storage", { key }));
       }
     });
+    await app.expand("Asked Faucet");
     assert.ok(app.button("Remove this ask"), "a pending removal of the old attempt cannot hide the newer one");
     const finishRemoval = resume; resume = null;
     await app.settle(() => finishRemoval());
@@ -2127,7 +2209,7 @@ for (const fail of [false, true]) {
     const receiving = new Promise(resolve => { entered = resolve; });
     const w = {
       ratchet_pending: () => false, history: () => [], update_ledger_state: async () => {},
-      incoming: () => [], requests: () => [], contacts: () => [], introductions: () => [], set_collect_couriers() {}, contacts_courier: () => undefined,
+      incoming: () => [], requests: () => [], sent_requests: () => [], received_requests: () => [], contacts: () => [], introductions: () => [], set_collect_couriers() {}, contacts_courier: () => undefined,
       receive: async () => { entered(); await gate; },
     };
     const driver = createWalletDriver({
@@ -2148,6 +2230,7 @@ for (const fail of [false, true]) {
       cycle = driver.cycle();
       await receiving;
       await app.click("Queued payment"); await app.click("Remove");
+      await app.expand("You requested");
       await app.click("Remove this request");
       const hidden = () => {
         assert.equal(app.button("Queued payment"), undefined);
@@ -2179,6 +2262,7 @@ for (const fail of [false, true]) {
       await act(async () => { release(); await cycle; await driver.serialized(() => {}); await tick(); });
       if (fail) {
         assert.ok(app.button("Queued payment"), "failed queue deletion returns its unpaid row");
+        await app.expand("You requested");
         assert.ok(app.button("Remove this request"), "failed request deletion returns its row");
         assert.match(app.host.textContent, /Could not save wallet data/);
         assert.match(app.host.textContent, /Could not remove request/);
@@ -2294,6 +2378,28 @@ test("real App faucet: the first welcome waits for the newly created wallet cont
 });
 
 
+test("real App faucet: Get coins in the history card's foot opens the faucet page and says so", async () => {
+  const app = await harness({ faucet: { submit: async () => "new" }, seed({ metadata }) { metadata.activate("wallet-a"); } });
+  try {
+    await app.activate("wallet-a");
+    await app.click("Get coins");
+    assert.equal(app.faucetPages.length, 1);
+    assert.match(app.host.textContent, /Faucet opened in a new tab/);
+    assert.deepEqual(app.faucetSubmissions, [], "opening the page does not submit a payment");
+  } finally { await app.close(); }
+});
+
+test("real App faucet: Send's Faucet row pays the faucet's own request, which reads Faucet", async () => {
+  const app = await harness({ faucet: { status: { request: "faucet-pays" } }, seed({ metadata }) { metadata.activate("wallet-a"); } });
+  try {
+    await app.activate("wallet-a");
+    await app.click("Send");
+    await app.click("Pay Faucet");
+    assert.ok(app.button("Slide to send"), "the pad opens for the faucet's request");
+    assert.equal(JSON.parse(app.metadata.getItem("glass_payees"))["mailbox:mailbox-of-faucet-pays"], "faucet");
+  } finally { await app.close(); }
+});
+
 test("real App faucet: a persisted queued welcome can retry from Activity without removal", async () => {
   const original = { ...request("faucet-wallet-a", "", 5), faucet: true, provider: null,
     // Asked just now, so the wallet is not yet due to ask again by itself.
@@ -2304,6 +2410,7 @@ test("real App faucet: a persisted queued welcome can retry from Activity withou
   } });
   try {
     await app.activate("wallet-a");
+    await app.expand("Asked Faucet");
     assert.match(app.host.textContent, /Queued/);
     assert.doesNotMatch(app.host.textContent, /Not queued|interrupted/);
     assert.ok(app.button("Retry"), "an admitted ask keeps a retry once submission is idle");
@@ -2311,6 +2418,7 @@ test("real App faucet: a persisted queued welcome can retry from Activity withou
     assert.equal(app.faucetState().ask.attempt, original.attempt);
     await app.click("Retry");
     assert.equal(app.faucetPages.length, 1, "Retry opens the separate faucet page");
+    assert.match(app.host.textContent, /Faucet opened in a new tab/, "Retry says the page is open, as Get coins does");
     assert.deepEqual(app.faucetSubmissions, [], "opening the page does not submit a payment");
     await act(async () => { await app.faucetPage().onAsk(); await tick(); });
     assert.deepEqual(app.faucetSubmissions, [original.request]);
@@ -2319,8 +2427,25 @@ test("real App faucet: a persisted queued welcome can retry from Activity withou
     assert.equal(rows[0].request, original.request);
     assert.equal(rows[0].state, "queued");
     assert.notEqual(rows[0].attempt, original.attempt);
+    await app.expand("Asked Faucet");
     assert.ok(app.button("Retry"));
     assert.ok(app.button("Remove this ask"));
+  } finally { await app.close(); }
+});
+
+test("real App faucet: Retry says nothing when the faucet tab did not open", async () => {
+  const original = { ...request("faucet-wallet-a", "", 5), faucet: true, provider: null,
+    state: "queued", attempt: "before-faucet-restart", before: [], created: new Date().toISOString() };
+  const app = await harness({ faucet: { blocked: true, submit: async () => "new" }, seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_requests", JSON.stringify([original]));
+  } });
+  try {
+    await app.activate("wallet-a");
+    await app.expand("Asked Faucet");
+    await app.click("Retry");
+    assert.equal(app.faucetPages.length, 1);
+    assert.doesNotMatch(app.host.textContent, /Faucet opened in a new tab/);
   } finally { await app.close(); }
 });
 
@@ -2333,6 +2458,7 @@ test("real App faucet: a queued sign-in opens the separate faucet page for a lat
   } });
   try {
     await app.activate("wallet-a");
+    await app.expand("Asked Faucet");
     // Asked long ago with no payment: the row says so rather than Queued.
     assert.match(app.host.textContent, /No payment yet/);
     assert.match(app.host.textContent, /The payment hasn't arrived yet/);
@@ -2502,7 +2628,7 @@ test("real App faucet: a paid legacy welcome reconciles through read-only status
     assert.equal(app.faucetState().ask.state, "failed", "the exact welcome cannot be assigned to the legacy claim");
     assert.ok(app.faucetState().welcomed);
     assert.equal(JSON.parse(app.metadata.getItem("glass_faucet_welcome")).address, canonical);
-    assert.equal([...app.host.querySelectorAll('button[aria-label="Remove this ask"]')].length, 1,
+    assert.equal([...app.host.querySelectorAll("li")].filter(row => row.textContent.includes("Asked Faucet")).length, 1,
       "settling one of two same-request legacy asks leaves exactly the surviving Activity row");
     await app.emit();
     assert.deepEqual(inspected, [canonical], "a settled welcome is not inspected again on later refreshes");
@@ -2511,7 +2637,7 @@ test("real App faucet: a paid legacy welcome reconciles through read-only status
 
 const alice = { id: 1, name: "Alice", card: "alice-card", pending: false, courier: null, card_courier: "https://courier.test", applied_at: 0, sent_at: 0, requests: [] };
 const sentToAlice = { request: "sent-to-alice", hash: "sent-hash", amount: 5, memo: "dinner" };
-const fromAlice = { request: "alice-asks", hash: "asked-hash", from: 1, fromName: "Alice", address: "alice-asks", amount: 5, memo: "lunch", timestamp: 1_800_000_000, paid: false };
+const fromAlice = { id: "asked-hash-1", request: "alice-asks", hash: "asked-hash", from: 1, fromName: "Alice", address: "alice-asks", amount: 5, memo: "lunch", timestamp: 1_800_000_000, paid: false };
 
 async function contactsMode(app) {
   await app.activate("wallet-a");
@@ -2519,22 +2645,49 @@ async function contactsMode(app) {
   await app.click("Contacts");
 }
 
+test("real App: Activity's Contacts and Settings toggles show the contacts card and the settings, and go back", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  try {
+    await app.click("Activity");
+    assert.ok(app.button("Contacts"), "the foot's left toggle");
+    assert.ok(app.button("Request settings"), "the foot's right toggle");
+    await app.click("Contacts");
+    assert.ok(app.button("My card") && app.button("Add contact"), "the shared contacts card");
+    assert.ok(app.button("Show the history"), "the toggle now says how to go back");
+    await app.click("Show the history");
+    assert.equal(app.button("My card"), undefined);
+    await app.click("Request settings");
+    assert.ok(app.button("Close settings"), "Settings reads Close");
+    assert.match(app.host.textContent, /Courier/);
+    await app.click("Close settings");
+    assert.doesNotMatch(app.host.textContent, /Courier/);
+  } finally { await app.close(); }
+});
+
 test("real App: My card shows the wallet's public card, and a new card needs a second tap", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   try {
     await contactsMode(app);
     await app.click("My card");
-    assert.ok(app.button("Copy contact card"), "the card's QR copies it");
+    assert.ok(app.button("Contact list"), "My card turns into the way back to the list");
+    assert.equal(app.button("My card"), undefined);
+    assert.ok(app.button("Add contact"), "Add contact stays");
+    assert.ok(app.button("Copy"), "the card's Copy is under its code");
     assert.equal(JSON.stringify(app.contactCalls.map(c => c.name)), '["publicCard"]');
     await app.click("New card");
     assert.equal(app.contactCalls.some(c => c.name === "rotatePublicCard"), false, "replacing a card the world holds asks first");
     assert.match(app.host.textContent, /old card stops taking new contacts/);
     await app.click("Tap again to replace");
     assert.equal(app.contactCalls.filter(c => c.name === "rotatePublicCard").length, 1);
+    await app.click("Add contact");
+    assert.ok(app.host.querySelector('input[aria-label="Name"]'), "the form takes the card's place");
+    assert.ok(app.button("My card") && app.button("Contact list"), "the left is My card again, the right the way back");
+    await app.click("Contact list");
+    assert.equal(app.host.querySelector('input[aria-label="Name"]'), null);
   } finally { await app.close(); }
 });
 
-test("real App: a contact is added from a card and a name, and waits as pending", async () => {
+test("real App: a contact is added from a card and a name, and sends nothing", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   try {
     await contactsMode(app);
@@ -2547,8 +2700,8 @@ test("real App: a contact is added from a card and a name, and waits as pending"
     await app.click("Add");
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "add").args), '["Bob","tscsv1bobscard"]', "a request link reads as its card");
     assert.match(app.host.textContent, /Bob/);
-    assert.match(app.host.textContent, /Waiting for them to accept/);
-    assert.equal(app.button("Ask Bob"), undefined, "a pending contact cannot be asked yet");
+    assert.match(app.host.textContent, /Added/);
+    assert.ok(app.button("Ask Bob"), "a pending contact can be asked: the request travels in an introduction");
     assert.ok(app.button("Edit Bob"));
   } finally { await app.close(); }
 });
@@ -2558,7 +2711,7 @@ test("real App: a contact's name is not taken twice and a bad card is refused", 
   app.book.contacts = [alice];
   app.wallet.parseRequest = async value => {
     if (value === "not-a-card") throw new Error("malformed payment request");
-    return { address: value, courier: "https://courier.test" };
+    return { address: value, courier: "https://courier.test", card: true };
   };
   try {
     await contactsMode(app);
@@ -2573,10 +2726,25 @@ test("real App: a contact's name is not taken twice and a bad card is refused", 
   } finally { await app.close(); }
 });
 
+test("real App: a payment request pasted into Request from is refused as a card, so no request goes unread", async () => {
+  // Alice shows Bob an any-amount request with no message; Bob pastes it
+  // into Request's field, which opens Add contact with it in place.
+  const app = await harness({ initiallyActive: "wallet-a" });
+  try {
+    await contactsMode(app);
+    await app.fill("Request from", "tscsv1alicesanyamountrequestnomessage00000000");
+    assert.equal(app.host.querySelector('input[aria-label="Their contact card"]').value, "tscsv1alicesanyamountrequestnomessage00000000");
+    await app.fill("Name", "Alice");
+    await app.click("Add");
+    assert.match(app.host.textContent, /That is a payment request, not a contact card/);
+    assert.equal(app.contactCalls.some(c => c.name === "add"), false, "no contact whose requests would never arrive");
+  } finally { await app.close(); }
+});
+
 test("real App: an introduction is accepted under a name or dismissed", async () => {
   for (const accept of [true, false]) {
     const app = await harness({ initiallyActive: "wallet-a" });
-    app.book.introductions = [{ card: "tscsv1introducer", mailbox: "intro-address", timestamp: 1_800_000_000 }];
+    app.book.introductions = [{ card: "tscsv1introducer", mailbox: "intro-address", timestamp: 1_800_000_000, requests: [] }];
     try {
       await contactsMode(app);
       const row = [...app.host.querySelectorAll("button")].find(b => b.getAttribute("aria-label")?.startsWith("Review the introduction"));
@@ -2597,6 +2765,38 @@ test("real App: an introduction is accepted under a name or dismissed", async ()
   }
 });
 
+test("real App: an introduction with a request is accepted and paid, or only added", async () => {
+  for (const pay of [true, false]) {
+    const app = await harness({ initiallyActive: "wallet-a" });
+    app.book.introductions = [{ card: "tscsv1introducer", mailbox: "intro-address", timestamp: 1_800_000_000, requests: [{ request: "tscsv1asking", hash: "ask-hash", amount: 5, memo: "lunch", timestamp: 1_800_000_000 }] }];
+    try {
+      await contactsMode(app);
+      assert.match(app.host.textContent, /Someone sent you a request · ₿ 5/);
+      assert.match(app.host.textContent, /lunch/);
+      const row = [...app.host.querySelectorAll("button")].find(b => b.getAttribute("aria-label")?.startsWith("Review the introduction"));
+      await app.click(row);
+      await app.fill("Name", "Dana");
+      // The modal's Add contact, not the card's toggle behind it.
+      await app.click(pay ? "Accept and pay" : [...app.host.querySelectorAll("button")].filter(b => b.textContent === "Add contact").pop());
+      assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "acceptIntroduction").args), '["intro-address","Dana"]');
+    } finally { await app.close(); }
+  }
+});
+
+test("real App: a received payment that carries a card offers Add as contact, with the card in the form", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  const payment = { id: "7", coin: "c".repeat(64), direction: "INCOMING", status: "COMPLETED", counterparty: "mine", amount: 5, created: "2026-01-03T00:00:00.000Z", payerCard: "tscsv1payer" };
+  app.wallet.getHistory = async () => ({ transfers: [payment], requested: [], contacts: app.book.contacts, introductions: [], publicationFailure: null });
+  try {
+    await app.activate("wallet-a");
+    await app.expand("Received");
+    await app.click("Add as contact");
+    await app.fill("Name", "Payer");
+    await app.click("Add");
+    assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "add").args), '["Payer","tscsv1payer"]');
+  } finally { await app.close(); }
+});
+
 test("real App: a request is sent to a contact and taken back", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   app.book.contacts = [alice];
@@ -2608,12 +2808,13 @@ test("real App: a request is sent to a contact and taken back", async () => {
     await app.click("Ask Alice");
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "sendRequest").args), '[1,5,"dinner"]');
     await app.click("Activity"); await app.click("Request");
-    assert.match(app.host.textContent, /1 request sent/);
+    assert.match(app.host.textContent, /1 open request/);
     await app.click("Edit Alice");
     assert.match(app.host.textContent, /Requests sent/);
     await app.click("Cancel the request for ₿ 5");
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "cancelRequest").args), '[1,"hash-1-5"]');
-    assert.doesNotMatch(app.host.textContent, /Requests sent/);
+    assert.doesNotMatch(app.host.textContent, /Cancel the request/, "a cancelled request cannot be cancelled again");
+    assert.match(app.host.textContent, /Cancelled/);
   } finally { await app.close(); }
 });
 
@@ -2637,14 +2838,337 @@ test("real App: a contact is renamed and given a courier of its own", async () =
 test("real App: a request a contact sent shows the contact's name, and is dismissed through the wallet", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   app.book.contacts = [alice]; app.book.requested = [fromAlice];
+  app.book.received = [{ contact: 1, contact_name: "Alice", hash: "asked-hash", amount: 5, memo: "lunch", received: 1_800_000_000, state: "open", changed_at: 1_800_000_000 }];
   try {
     await app.activate("wallet-a");
-    assert.match(app.host.textContent, /Alice requests ₿ 5/);
+    assert.match(app.host.textContent, /Alice requests/);
     assert.match(app.host.textContent, /lunch/);
-    await app.click("Dismiss this request");
+    await app.expand("Alice requests");
+    await app.click("Decline this request");
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "dismissRequest").args), '["asked-hash"]');
-    assert.doesNotMatch(app.host.textContent, /Alice requests/);
+    assert.match(app.host.textContent, /Alice requests/, "a declined request stays in history");
+    assert.match(app.host.textContent, /Never paid/);
+    assert.doesNotMatch(app.host.textContent, /Pay this request/);
   } finally { await app.close(); }
+});
+
+test("real App: Activity offers no Cancel for a request to a contact still pending, and says when a cancel fails", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [{ ...alice, pending: true }];
+  app.book.sent = [{ contact: 1, contact_name: "Alice", request: "r", hash: "open-hash", address: "r", amount: 5, memo: "dinner", created: 1_800_000_000, state: "open", changed_at: 1_800_000_000 }];
+  try {
+    await app.activate("wallet-a");
+    assert.match(app.host.textContent, /You asked Alice/);
+    // With nothing to offer, the row does not open.
+    const expandable = () => [...app.host.querySelectorAll("button[aria-expanded]")].some(button => button.textContent.includes("You asked Alice"));
+    assert.equal(expandable(), false, "the wallet refuses to cancel it while Alice is pending");
+    assert.equal(app.button("Cancel the request for ₿ 5"), undefined);
+    // Alice accepted; the wallet then cannot reach her courier.
+    app.book.contacts = [alice];
+    app.book.cancelFailure = new Error("courier unreachable");
+    await app.emit();
+    await app.expand("You asked Alice");
+    await app.click("Cancel the request for ₿ 5");
+    await tick();
+    assert.match(app.host.textContent, /Could not cancel the request/);
+    assert.doesNotMatch(app.host.textContent, /Cancelled/);
+  } finally { await app.close(); }
+});
+
+test("real App: a request alice declined stays in history, greyed, until it is removed from view", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice];
+  app.book.sent = [{ contact: 1, contact_name: "Alice", request: "r", hash: "declined-hash", address: "r", amount: 5, memo: "dinner", created: 1_800_000_000, state: "declined", changed_at: 1_800_000_100 }];
+  try {
+    await app.activate("wallet-a");
+    assert.match(app.host.textContent, /Alice deleted your request/);
+    assert.match(app.host.textContent, /Never paid · dinner/);
+    await app.expand("Alice deleted your request");
+    await app.click("Remove from history");
+    assert.doesNotMatch(app.host.textContent, /Alice deleted your request/);
+    assert.equal(app.metadata.getItem("glass_hidden_requests"), '["declined-hash"]');
+    assert.equal(app.contactCalls.length, 0, "hiding never changes the wallet");
+  } finally { await app.close(); }
+});
+
+test("real App: one request two contacts sent is removed per contact, and its payment names neither", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  const carol = { ...alice, id: 2, name: "Carol", card: "carol-card" };
+  app.book.contacts = [alice, carol];
+  const record = (contact, contact_name, state) => ({ id: `shared-hash-${contact}`, contact, contact_name, hash: "shared-hash", mailbox: "mailbox-of-shared-asks", amount: 5, memo: "lunch", received: 1_800_000_000, state, changed_at: 1_800_000_100 });
+  app.book.received = [record(1, "Alice", "dismissed"), record(2, "Carol", "dismissed")];
+  try {
+    await app.activate("wallet-a");
+    assert.match(app.host.textContent, /Alice requests/);
+    assert.match(app.host.textContent, /Carol requests/);
+    await app.expand("Alice requests");
+    await app.click("Remove from history");
+    assert.doesNotMatch(app.host.textContent, /Alice requests/);
+    assert.match(app.host.textContent, /Carol requests/, "Carol's row of the same request stays");
+    assert.equal(app.metadata.getItem("glass_hidden_requests"), '["shared-hash-1"]');
+    // Paid, both records answer one payment, which names neither.
+    app.book.received = [record(1, "Alice", "paid"), record(2, "Carol", "paid")];
+    app.wallet.getHistory = async () => ({ transfers: [{ id: "1", coin: "c", direction: "OUTGOING", counterparty: "shared-asks", recipientMailbox: "mailbox-of-shared-asks", status: "COMPLETED", amount: 5, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" }],
+      requested: [], sentRequests: [], receivedRequests: app.book.received, contacts: app.book.contacts, introductions: [], publicationFailure: null });
+    await app.emit();
+    assert.match(app.host.textContent, /Paid a request/);
+    assert.doesNotMatch(app.host.textContent, /Paid (Alice|Carol)'s request/);
+  } finally { await app.close(); }
+});
+
+test("real App: a request's payment that has left Activity's page does not label a later payment to its mailbox", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice];
+  const rent = { id: "rent-hash-1", contact: 1, contact_name: "Alice", hash: "rent-hash", mailbox: "mailbox-of-alice-asks", amount: 5, memo: "Rent", received: 1_800_000_000, state: "paid", changed_at: 1_800_000_100 };
+  const later = { id: "2", coin: "d", direction: "OUTGOING", counterparty: "alice-asks", recipientMailbox: "mailbox-of-alice-asks", status: "COMPLETED", amount: 3, courier: "https://courier.test", created: "2026-11-16T00:00:00.000Z" };
+  let shown;
+  try {
+    await app.activate("wallet-a");
+    // The payment of Rent is the older of two to the mailbox, past the page.
+    app.wallet.getHistory = async () => ({ transfers: [later], mailboxPayments: { "mailbox-of-alice-asks": 2 },
+      requested: [], sentRequests: [], receivedRequests: [rent], contacts: app.book.contacts, introductions: [], publicationFailure: null });
+    await app.emit();
+    await app.click("Activity");
+    shown = app.host.textContent;
+  } finally { await app.close(); }
+  assert.doesNotMatch(shown, /Paid Alice's request/, "the later payment is not Rent's");
+  assert.match(shown, /Alice requests/, "Rent keeps its own row");
+});
+
+test("real App: a payment of a request names the contact the wallet recorded it went to, is not paid again, and remembers nobody", async () => {
+  const carol = { ...alice, id: 2, name: "Carol", card: "carol-card" };
+  const listing = (request, from, fromName, contested) => ({ id: `${request}-hash-${from}`, request, hash: `${request}-hash`, from, fromName, address: request, amount: 5, memo: "lunch", timestamp: 1_800_000_000, paid: false, contested });
+  const record = (request, contact, contact_name, contested) => ({ id: `${request}-hash-${contact}`, contact, contact_name, hash: `${request}-hash`, mailbox: `mailbox-of-${request}`, amount: 5, memo: "lunch", received: 1_800_000_000, state: "paid", changed_at: 1_800_000_100, contested });
+  const payment = (request, payee) => ({ id: "1", coin: "c", direction: "OUTGOING", counterparty: request, recipientMailbox: `mailbox-of-${request}`, payee, status: "COMPLETED", amount: 5, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" });
+  // Alice's own request, which the wallet records went to her, then one
+  // Alice and Carol both sent, which it records went to nobody, each paid
+  // from Carol's row, as the wallet lists them, and settled. Neither paid a
+  // contact's card, so the wallet pays neither again.
+  for (const [requested, received, payee, title] of [
+    [[listing("alice-asks-again", 1, "Alice", false)], [record("alice-asks-again", 1, "Alice", false)], 1, "Paid Alice's request"],
+    [[listing("forwarded-asks", 1, "Alice", true), listing("forwarded-asks", 2, "Carol", true)], [record("forwarded-asks", 1, "Alice", true), record("forwarded-asks", 2, "Carol", true)], null, "Paid a request"],
+  ]) {
+    const app = await harness({ initiallyActive: "wallet-a" });
+    app.book.contacts = [alice, carol]; app.book.requested = requested;
+    const paid = [];
+    app.wallet.pay = async (to, amount) => { paid.push({ to, amount }); };
+    try {
+      await app.activate("wallet-a");
+      await app.expand(`${requested.at(-1).fromName} requests`);
+      await app.click("Pay this request");
+      await app.click("5");
+      await app.click("Slide to send");
+      const { address } = requested[0];
+      assert.equal(JSON.stringify(paid), JSON.stringify([{ to: address, amount: 5 }]));
+      app.wallet.getHistory = async () => ({ transfers: [payment(address, payee)], requested: [], sentRequests: [], receivedRequests: received, contacts: app.book.contacts, introductions: [], publicationFailure: null });
+      await app.emit();
+      await app.click("Activity");
+      await app.expand(title);
+      assert.equal(app.button("Pay again"), undefined, title);
+      assert.equal(app.metadata.getItem("glass_payees"), null, "this browser keeps no contact for a mailbox");
+    } finally { await app.close(); }
+  }
+});
+
+test("real App: a contact's new request to a mailbox paid before leaves the payment's name, and no Pay again opens its card", async () => {
+  const carol = { ...alice, id: 2, name: "Carol", card: "carol-card" };
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice, carol]; app.book.requested = [fromAlice];
+  // Carol's invoice names the mailbox of the request of Alice's paid before.
+  const parse = app.wallet.parseRequest;
+  app.wallet.parseRequest = async value => value === "carol-forwards" ? { address: "carol-forwards", mailbox: "mailbox-of-alice-asks", courier: "https://courier.test" } : parse(value);
+  const paid = [];
+  app.wallet.pay = async (to, amount) => { paid.push({ to, amount }); };
+  // The wallet recorded that the payment went to Alice, and pays it again
+  // to nobody: it paid her request, not her card.
+  const payment = { id: "1", coin: "c", direction: "OUTGOING", counterparty: "alice-asks", recipientMailbox: "mailbox-of-alice-asks", payee: 1, payAgainTo: null, status: "COMPLETED", amount: 5, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" };
+  const alices = (contested) => ({ id: "asked-hash-1", contact: 1, contact_name: "Alice", hash: "asked-hash", mailbox: "mailbox-of-alice-asks", amount: 5, memo: "lunch", received: 1_800_000_000, state: "paid", changed_at: 1_800_000_100, contested });
+  const carols = (contested) => ({ id: "forwarded-hash-2", contact: 2, contact_name: "Carol", hash: "forwarded-hash", mailbox: "mailbox-of-alice-asks", amount: 7, memo: "more", received: 1_800_000_200, state: "open", changed_at: 1_800_000_200, contested });
+  const forwarded = (contested) => ({ id: "forwarded-hash-2", request: "carol-forwards", hash: "forwarded-hash", from: 2, fromName: "Carol", address: "carol-forwards", amount: 7, memo: "more", timestamp: 1_800_000_200, paid: false, contested });
+  const history = (requested, receivedRequests) => async () => ({ transfers: [payment], requested, sentRequests: [], receivedRequests, contacts: app.book.contacts, introductions: [], publicationFailure: null });
+  const shown = [], again = [];
+  const look = async (title) => {
+    shown.push(app.host.textContent);
+    await app.expand(title);
+    again.push(Boolean(app.button("Pay again")));
+    await app.expand(title);
+  };
+  try {
+    await app.activate("wallet-a");
+    await app.expand("Alice requests");
+    await app.click("Pay this request");
+    await app.click("5");
+    await app.click("Slide to send");
+    app.book.requested = [];
+    app.wallet.getHistory = history([], [alices(false)]);
+    await app.emit();
+    await app.click("Activity");
+    await look("Paid Alice's request");
+    // Carol sends a new invoice to that mailbox: the records there are
+    // contested now.
+    app.wallet.getHistory = history([forwarded(true)], [alices(true), carols(true)]);
+    await app.emit();
+    await look("Paid Alice's request");
+    // Alice's record has left the wallet's history, and Carol's request is
+    // the only one at that mailbox.
+    app.wallet.getHistory = history([forwarded(false)], [carols(false)]);
+    await app.emit();
+    await look("Paid Alice");
+  } finally { await app.close(); }
+  assert.match(shown[0], /Paid Alice's request/);
+  assert.match(shown[1], /Paid Alice's request/, "the payment keeps its name");
+  assert.match(shown[2], /Paid Alice/);
+  for (const text of shown) assert.doesNotMatch(text, /Paid Carol|Paid a request/);
+  assert.deepEqual(again, [false, false, false], "a payment of a request is paid again to nobody");
+  assert.deepEqual(paid.map(({ to }) => to), ["alice-asks"]);
+});
+
+test("real App: a stranger's invoice one contact passed on is named for that contact, and never pays again to its card, also once contested", async () => {
+  const carol = { ...alice, id: 2, name: "Carol", card: "carol-card" };
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice, carol];
+  // Carol alone passes on a stranger's invoice.
+  const passedOn = { id: "invoice-hash-2", request: "strangers-invoice", hash: "invoice-hash", from: 2, fromName: "Carol", address: "strangers-invoice", amount: 5, memo: "shop", timestamp: 1_800_000_000, paid: false, contested: false };
+  app.book.requested = [passedOn];
+  const paid = [];
+  app.wallet.pay = async (to, amount) => { paid.push({ to, amount }); };
+  // The wallet recorded that the payment went to Carol, who asked, and pays
+  // it again to nobody: the mailbox is no contact's card.
+  const payment = { id: "1", coin: "c", direction: "OUTGOING", counterparty: "strangers-invoice", recipientMailbox: "mailbox-of-strangers-invoice", payee: 2, payAgainTo: null, status: "COMPLETED", amount: 5, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" };
+  const carols = (contested) => ({ id: "invoice-hash-2", contact: 2, contact_name: "Carol", hash: "invoice-hash", mailbox: "mailbox-of-strangers-invoice", amount: 5, memo: "shop", received: 1_800_000_000, state: "paid", changed_at: 1_800_000_100, contested });
+  const alices = { id: "more-hash-1", contact: 1, contact_name: "Alice", hash: "more-hash", mailbox: "mailbox-of-strangers-invoice", amount: 3, memo: "more", received: 1_800_000_200, state: "open", changed_at: 1_800_000_200, contested: true };
+  const history = (requested, receivedRequests) => async () => ({ transfers: [payment], requested, sentRequests: [], receivedRequests, contacts: app.book.contacts, introductions: [], publicationFailure: null });
+  const shown = [], again = [];
+  try {
+    await app.activate("wallet-a");
+    await app.expand("Carol requests");
+    await app.click("Pay this request");
+    await app.click("5");
+    await app.click("Slide to send");
+    app.book.requested = [];
+    app.wallet.getHistory = history([], [carols(false)]);
+    await app.emit();
+    await app.click("Activity");
+    shown.push(app.host.textContent);
+    await app.expand("Paid Carol's request");
+    again.push(Boolean(app.button("Pay again")));
+    await app.expand("Paid Carol's request");
+    // Alice sends a request to that mailbox too: it is contested now.
+    app.wallet.getHistory = history([], [carols(true), alices]);
+    await app.emit();
+    shown.push(app.host.textContent);
+    await app.expand("Paid Carol's request");
+    again.push(Boolean(app.button("Pay again")));
+  } finally { await app.close(); }
+  for (const text of shown) assert.match(text, /Paid Carol's request/, "Carol asked for it");
+  assert.deepEqual(again, [false, false], "no Pay again opens Carol's card");
+  assert.deepEqual(paid.map(({ to }) => to), ["strangers-invoice"]);
+});
+
+test("real App: a payment to a contact's card is paid again at the card the contact holds now", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice];
+  const paid = [];
+  app.wallet.pay = async (to, amount) => { paid.push({ to, amount }); };
+  // The wallet pays it again to Alice: it paid her card.
+  const payment = { id: "2", coin: "d", direction: "OUTGOING", counterparty: "alice-card", recipientMailbox: "mailbox-of-alice-card", payee: 1, payAgainTo: 1, status: "COMPLETED", amount: 2, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" };
+  const payAgain = async () => {
+    await app.click("Activity");
+    await app.expand("Paid Alice");
+    await app.click("Pay again");
+    await app.click("2");
+    await app.click("Slide to send");
+  };
+  try {
+    await app.activate("wallet-a");
+    app.wallet.getHistory = async () => ({ transfers: [payment], requested: [], contacts: app.book.contacts, introductions: [], publicationFailure: null });
+    await app.emit();
+    await payAgain();
+    // Alice moves to a new card; the payment paid her earlier one.
+    app.book.contacts = [{ ...alice, card: "alice-new-card" }];
+    await app.emit();
+    await payAgain();
+  } finally { await app.close(); }
+  assert.deepEqual(paid.map(({ to }) => to), ["alice-card", "alice-new-card"]);
+});
+
+test("real App: a contact id an earlier version remembered at a mailbox names nobody", async () => {
+  const carol = { ...alice, id: 2, name: "Carol", card: "carol-card" };
+  const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_payees", JSON.stringify({ "mailbox:mailbox-of-settled-forwarded": 2 }));
+  } });
+  app.book.contacts = [alice, carol];
+  let again, shown;
+  try {
+    await app.activate("wallet-a");
+    // The wallet recorded that the payment went to nobody.
+    app.wallet.getHistory = async () => ({ transfers: [{ id: "1", coin: "c", direction: "OUTGOING", counterparty: "settled-forwarded", recipientMailbox: "mailbox-of-settled-forwarded", payee: null, status: "COMPLETED", amount: 5, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" }],
+      requested: [], sentRequests: [], receivedRequests: [], contacts: app.book.contacts, introductions: [], publicationFailure: null });
+    await app.emit();
+    await app.click("Activity");
+    shown = app.host.textContent;
+    await app.expand("Sent");
+    again = Boolean(app.button("Pay again"));
+  } finally { await app.close(); }
+  assert.doesNotMatch(shown, /Carol/);
+  assert.equal(again, false, "no Pay again opens Carol's card");
+});
+
+test("real App: a name another tab gives a mailbox survives a refresh where the wallet names nobody there", async () => {
+  const carol = { ...alice, id: 2, name: "Carol", card: "carol-card" };
+  const record = (contact, contact_name) => ({ id: `forwarded-hash-${contact}`, contact, contact_name, hash: "forwarded-hash", mailbox: "mailbox-of-forwarded", amount: 5, memo: "lunch", received: 1_800_000_000, state: "dismissed", changed_at: 1_800_000_100, contested: true });
+  const payment = { id: "1", coin: "c", direction: "OUTGOING", counterparty: "forwarded", recipientMailbox: "mailbox-of-forwarded", payee: null, status: "COMPLETED", amount: 5, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" };
+  // An earlier version remembered Carol at the mailbox.
+  const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_payees", JSON.stringify({ "mailbox:mailbox-of-forwarded": 2 }));
+  } });
+  app.book.contacts = [alice, carol];
+  let stored, shown;
+  try {
+    await app.activate("wallet-a");
+    // Another tab names the mailbox; this one has not heard of it yet when
+    // the wallet, whose records there are contested, names nobody there.
+    const other = createWalletMetadata({ scope: ["app-test"], storage: {
+      getItem: key => app.stored.get(key) ?? null,
+      setItem: (key, value) => app.stored.set(key, value),
+      removeItem: key => app.stored.delete(key),
+    } });
+    other.activate("wallet-a");
+    other.setItem("glass_payees", JSON.stringify({ "mailbox:mailbox-of-forwarded": "name:Shop" }));
+    app.wallet.getHistory = async () => ({ transfers: [payment], requested: [], sentRequests: [], receivedRequests: [record(1, "Alice"), record(2, "Carol")], contacts: app.book.contacts, introductions: [], publicationFailure: null });
+    await app.emit();
+    const key = [...app.stored.keys()].find(key => key.includes('"glass_payees"'));
+    await app.settle(() => window.dispatchEvent(new window.StorageEvent("storage", { key })));
+    stored = JSON.parse(app.metadata.getItem("glass_payees") ?? "{}");
+    await app.click("Activity");
+    shown = app.host.textContent;
+  } finally { await app.close(); }
+  assert.deepEqual(stored, { "mailbox:mailbox-of-forwarded": "name:Shop" }, "the name stays");
+  assert.match(shown, /Paid Shop/);
+});
+
+test("real App: switching wallets leaves the next wallet's payees as they are", async () => {
+  const carol = { ...alice, id: 2, name: "Carol", card: "carol-card" };
+  const record = (contact, contact_name) => ({ id: `forwarded-hash-${contact}`, contact, contact_name, hash: "forwarded-hash", mailbox: "mailbox-of-forwarded", amount: 5, memo: "lunch", received: 1_800_000_000, state: "dismissed", changed_at: 1_800_000_100, contested: true });
+  const kept = { "mailbox:mailbox-of-forwarded": 2, "mailbox:mailbox-of-labelled": "name:Shop" };
+  const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+    metadata.activate("wallet-b");
+    metadata.setItem("glass_payees", JSON.stringify(kept));
+  } });
+  app.book.contacts = [alice, carol];
+  // Wallet A's records at a mailbox are contested; wallet B's book has not
+  // been read yet when B's payees load.
+  app.book.received = [record(1, "Alice"), record(2, "Carol")];
+  let stored;
+  try {
+    await app.activate("wallet-a");
+    app.book.received = [];
+    await app.activate("wallet-b");
+    stored = JSON.parse(app.metadata.getItem("glass_payees") ?? "{}");
+  } finally { await app.close(); }
+  assert.deepEqual(stored, kept);
 });
 
 test("real App: paying a contact's request offers to tell them, and keeps their name on the payment", async () => {
@@ -2654,6 +3178,7 @@ test("real App: paying a contact's request offers to tell them, and keeps their 
   app.wallet.pay = async (to, amount, options) => { paid.push({ to, amount, tell: options.tellSender }); };
   try {
     await app.activate("wallet-a");
+    await app.expand("Alice requests");
     await app.click("Pay this request");
     assert.ok(app.button("Tell Alice it was me"), "a request from a contact can say who paid");
     await app.click("Tell Alice it was me");
@@ -2661,7 +3186,8 @@ test("real App: paying a contact's request offers to tell them, and keeps their 
     await app.click("Slide to send");
     assert.equal(JSON.stringify(paid), '[{"to":"alice-asks","amount":5,"tell":true}]');
     app.book.requested = [];
-    app.wallet.getHistory = async () => ({ transfers: [{ id: "1", coin: "c", direction: "OUTGOING", counterparty: "alice-asks", recipientMailbox: "mailbox-of-alice-asks", status: "COMPLETED", amount: 5, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" }],
+    // The wallet recorded that the payment went to Alice.
+    app.wallet.getHistory = async () => ({ transfers: [{ id: "1", coin: "c", direction: "OUTGOING", counterparty: "alice-asks", recipientMailbox: "mailbox-of-alice-asks", payee: 1, status: "COMPLETED", amount: 5, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" }],
       requested: [], contacts: app.book.contacts, introductions: [], publicationFailure: null });
     await app.emit();
     await app.click("Activity");
@@ -2678,7 +3204,8 @@ test("real App: paying a contact's card names them in Activity, and anonymously 
     await app.activate("wallet-a"); await app.click("Send");
     await app.click("Pay Alice"); await app.click("2"); await app.click("Slide to send");
     assert.equal(JSON.stringify(paid), '[{"to":"alice-card","amount":2,"tell":false}]');
-    app.wallet.getHistory = async () => ({ transfers: [{ id: "2", coin: "d", direction: "OUTGOING", counterparty: "alice-card", recipientMailbox: "mailbox-of-alice-card", status: "COMPLETED", amount: 2, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" }],
+    // The wallet names the holder of the card paid.
+    app.wallet.getHistory = async () => ({ transfers: [{ id: "2", coin: "d", direction: "OUTGOING", counterparty: "alice-card", recipientMailbox: "mailbox-of-alice-card", payee: 1, status: "COMPLETED", amount: 2, courier: "https://courier.test", created: "2026-11-15T00:00:00.000Z" }],
       requested: [], contacts: app.book.contacts, introductions: [], publicationFailure: null });
     await app.emit();
     await app.click("Activity");
@@ -2767,6 +3294,183 @@ test("real App: Create shows no receiving address unless the wallet is taken as 
       }
     } finally { await app.close(); }
   }
+});
+
+test("real App: a stored wallet still marked unused shows the login, and Create takes it", async () => {
+  const app = await harness({ unusedStored: true });
+  try {
+    assert.ok(app.button("Create new wallet"), "the login shows, not the wallet");
+    let taken = 0;
+    app.wallet.takeWallet = async () => { taken += 1; return true; };
+    await app.click("Create new wallet");
+    await app.activate("unused-wallet");
+    assert.equal(taken, 1);
+    assert.ok(!app.button("Create new wallet"));
+  } finally { await app.close(); }
+});
+
+test("real App: the gift landing over a wallet still marked unused outlives a reload", async () => {
+  const SECRET = "0123456789abcdef0123456789abcdef";
+  // The link was read and taken out of the address bar; this tab kept its secret.
+  const app = await harness({ unusedStored: true, giftSecret: SECRET, seed: ({ session }) => session.setItem("glass_gift_landing", SECRET) });
+  try {
+    assert.match(app.host.textContent, /You've been sent a gift/, "the landing shows, not the login");
+    assert.equal(app.session.getItem("glass_gift_landing"), SECRET, "and keeps the secret for the next reload");
+  } finally { await app.close(); }
+});
+
+test("real App: a gift a restore puts back in this tab shows at once", async () => {
+  const givenGifts = [];
+  const app = await harness({ initiallyActive: "wallet-a", givenGifts });
+  try {
+    await app.activate("wallet-a");
+    assert.doesNotMatch(app.host.textContent, /Gift received/);
+    // The merge stored a claimed gift and refreshed the metadata; no storage event comes in this tab.
+    givenGifts.push({ id: "restored", secret: "0123456789abcdef0123456789abcdef", address: "gift-address", created: new Date().toISOString(), amount: 5, status: "claimed" });
+    await app.settle(() => app.metadata.refresh());
+    assert.match(app.host.textContent, /Gift received/);
+  } finally { await app.close(); }
+});
+
+test("real App: a wallet whose mark stands but whose copy cannot be written shows the login in place, unopened", async () => {
+  // An earlier build's wallet, no copy of the mark: the mark stands, and the
+  // copy could not be written, so the adapter still counts it as taken.
+  const app = await harness({ markStands: true, unlockStored: () => assert.fail("the unused wallet is not unlocked") });
+  try {
+    await app.settle(() => {});
+    assert.ok(app.button("Create new wallet"), "the login shows, with no load again");
+  } finally { await app.close(); }
+});
+
+test("real App: a gift link opened where the login shows in place is claimed once Create opens the wallet", async () => {
+  const SECRET = "0123456789abcdef0123456789abcdef";
+  const app = await harness({ markStands: true, giftSecret: SECRET, seed: ({ session }) => session.setItem("glass_gift_landing", SECRET), unlockStored: () => assert.fail("the unused wallet is not unlocked") });
+  try {
+    await app.settle(() => {});
+    assert.ok(app.button("Create new wallet"), "the login shows in place");
+    assert.deepEqual(app.wallet.claimed, []);
+    await app.click("Create new wallet");
+    await app.activate("new-wallet");
+    await app.settle(() => {});
+    assert.deepEqual(app.wallet.claimed, [SECRET]);
+    assert.doesNotMatch(app.host.textContent, /Opening your gift/);
+  } finally { await app.close(); }
+});
+
+test("real App: a copy left standing whose mark is gone, and that cannot be set to taken, opens the wallet in place", async () => {
+  let unlocks = 0;
+  const app = await harness({ unusedStored: true, markGone: true, unlockStored: () => { unlocks += 1; return Promise.resolve({ unlocked: true }); } });
+  try {
+    await app.settle(() => {});
+    assert.equal(unlocks, 1);
+    assert.ok(!app.button("Create new wallet"), "the wallet shows");
+  } finally { await app.close(); }
+});
+
+test("real App: a gift is removed only once its removal is saved for the backup", async () => {
+  const givenGifts = [{ id: "g1", secret: "0123456789abcdef0123456789abcdef", address: "gift-address", created: new Date().toISOString(), amount: 5, status: "claimed" }];
+  const app = await harness({ initiallyActive: "wallet-a", givenGifts });
+  try {
+    await app.activate("wallet-a");
+    app.blockRemovedGiftWrites();
+    await app.expand("Gift received");
+    await app.click("Remove");
+    await app.settle(() => {});
+    assert.equal(givenGifts.length, 1, "the gift stays while its removal cannot be saved");
+    assert.match(app.host.textContent, /Could not remove the gift/);
+    app.blockRemovedGiftWrites(false);
+    await app.expand("Gift received");
+    await app.click("Remove");
+    await app.settle(() => {});
+    assert.equal(givenGifts.length, 0);
+    assert.equal(app.metadata.getItem("glass_removed_gifts"), '["gift-address"]');
+  } finally { await app.close(); }
+});
+
+test("real App: a gift saved before records carried an address is marked at its secret's address, and a failed local removal says so", async () => {
+  const SECRET = "0123456789abcdef0123456789abcdef";
+  const givenGifts = [{ id: "legacy", secret: SECRET, created: new Date().toISOString(), amount: 5, status: "claimed" }];
+  // `removeFails`: the gift store's own write is refused.
+  givenGifts.removeFails = true;
+  const app = await harness({ initiallyActive: "wallet-a", givenGifts });
+  try {
+    await app.activate("wallet-a");
+    await app.expand("Gift received");
+    await app.click("Remove");
+    await app.settle(() => {});
+    assert.equal(givenGifts.length, 1);
+    assert.match(app.host.textContent, /Could not remove the gift/);
+    // The list is as it was (none), so the backup keeps the gift still shown here.
+    assert.equal(app.metadata.getItem("glass_removed_gifts"), null);
+    assert.doesNotMatch(app.host.textContent, /may leave this gift out/);
+    givenGifts.removeFails = false;
+    await app.expand("Gift received");
+    await app.click("Remove");
+    await app.settle(() => {});
+    assert.equal(givenGifts.length, 0);
+    assert.equal(app.metadata.getItem("glass_removed_gifts"), JSON.stringify([`addr-${SECRET}`]));
+  } finally { await app.close(); }
+});
+
+test("real App: a failed gift removal at the marker cap puts the whole list back", async () => {
+  const givenGifts = [{ id: "g1", secret: "0123456789abcdef0123456789abcdef", address: "gift-address", created: new Date().toISOString(), amount: 5, status: "claimed" }];
+  givenGifts.removeFails = true;
+  const app = await harness({ initiallyActive: "wallet-a", givenGifts });
+  // As many markers as are kept: the new one pushes the oldest out.
+  const full = JSON.stringify(Array.from({ length: 200 }, (_, i) => `removed-${i}`));
+  try {
+    await app.activate("wallet-a");
+    await app.metadata.bind().transact((view) => view.setItem("glass_removed_gifts", full));
+    await app.expand("Gift received");
+    await app.click("Remove");
+    await app.settle(() => {});
+    assert.match(app.host.textContent, /Could not remove the gift/);
+    assert.equal(app.metadata.getItem("glass_removed_gifts"), full, "the marker pushed out is back");
+  } finally { await app.close(); }
+});
+
+test("real App: a gift not claimed in 7 days stays in Activity with its actions; a claimed one that old goes", async () => {
+  const old = new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString();
+  const givenGifts = [
+    { id: "waiting", secret: "0123456789abcdef0123456789abcdef", address: "waiting-address", created: old, amount: 5, status: "ready" },
+    { id: "done", secret: "fedcba9876543210fedcba9876543210", address: "done-address", created: old, amount: 7, status: "claimed" },
+  ];
+  const app = await harness({ initiallyActive: "wallet-a", givenGifts });
+  try {
+    await app.activate("wallet-a");
+    assert.match(app.host.textContent, /Gift link/);
+    assert.match(app.host.textContent, /Not claimed in 7 days: its link may no longer work\./);
+    assert.doesNotMatch(app.host.textContent, /Gift received/);
+    await app.expand("Gift link");
+    assert.ok(app.button("Remove"));
+  } finally { await app.close(); }
+});
+
+test("real App: a gift shows the status the wallet carries for it over the one stored here", async () => {
+  const gift = { id: "g1", secret: "0123456789abcdef0123456789abcdef", address: "gift-address", created: new Date().toISOString(), amount: 5, status: "ready" };
+  const app = await harness({ initiallyActive: "wallet-a", givenGifts: [gift], carriedGifts: [{ secret: gift.secret, status: "claimed" }] });
+  try {
+    await app.activate("wallet-a");
+    assert.match(app.host.textContent, /Gift received/);
+    await app.expand("Gift received");
+    assert.equal(app.button("Gift link"), undefined, "a claimed gift's link is not offered");
+  } finally { await app.close(); }
+});
+
+test("real App: a gift removed while the wallet is opening is marked for the backup once it opens", async () => {
+  const givenGifts = [{ id: "g1", secret: "0123456789abcdef0123456789abcdef", address: "gift-address", created: new Date().toISOString(), amount: 5, status: "claimed" }];
+  // No wallet metadata bound yet: the wallet is still opening.
+  const app = await harness({ givenGifts });
+  try {
+    assert.equal(app.metadata.identity, null);
+    await app.expand("Gift received");
+    await app.click("Remove");
+    assert.equal(givenGifts.length, 1, "nothing is removed before there is a wallet to mark it in");
+    await app.activate("wallet-a");
+    await app.settle(() => {});
+    assert.equal(givenGifts.length, 0);
+    assert.equal(app.metadata.getItem("glass_removed_gifts"), '["gift-address"]');
+  } finally { await app.close(); }
 });
 
 test("real App: Request checks once where the unlock ended with no wallet open", async () => {

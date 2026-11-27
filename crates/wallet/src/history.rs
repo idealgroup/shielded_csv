@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::CoinCode;
+use crate::contacts::{Card, ContactId};
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::StateRoot;
 use glass_core::resource::{
@@ -118,6 +119,22 @@ pub struct Transfer {
     /// is paid twice ([`crate::service::Error::IntentPaid`]). It goes with
     /// the payment if that is unmade as interrupted.
     pub intent: Option<String>,
+    /// For a sent payment, whether the card at `sender_card` is attached to
+    /// the handoff, for a payee that is no contact (see
+    /// [`Contacts::share_card`](crate::contacts::Contacts::share_card)).
+    pub card_shared: bool,
+    /// For a received coin, the card the payer attached, once its
+    /// authentication under that card's key checked: where to add the payer
+    /// as a contact.
+    pub payer_card: Option<Card>,
+    /// For a sent payment, the contact it went to, as the wallet decided when
+    /// it paid: the contact holding the mailbox it paid as a card, current or
+    /// earlier, else the one contact that had sent a request to that mailbox
+    /// (pending or not), and none when several had
+    /// ([`ReceivedRequest::contested`](crate::contacts::ReceivedRequest::contested))
+    /// or nobody had. Kept, not looked up again, since anyone can later send
+    /// a request naming a mailbox paid before. `None` for a received coin.
+    pub payee: Option<ContactId>,
 }
 
 impl Transfer {

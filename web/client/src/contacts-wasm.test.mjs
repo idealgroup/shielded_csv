@@ -53,22 +53,50 @@ test("WASM contacts: the public card, re-signed requests, contacts and bare addr
     const moved = GlassWallet.parse_request(network, wallet.with_courier(request, "https://other.invalid"));
     assert.deepEqual([moved.address, moved.courier], [address, "https://other.invalid"]);
     assert.equal(GlassWallet.parse_request(network, wallet.with_courier(request, undefined)).courier, null);
+    // A card moved to another courier stays a card: its mark is signed again with the rest.
+    const movedCard = GlassWallet.parse_request(network, wallet.with_courier(card, "https://other.invalid"));
+    assert.deepEqual([movedCard.card, movedCard.address, movedCard.courier], [true, addressOf(card), "https://other.invalid"]);
+    assert.equal(priced.card, false);
+
+    // Sharing a card with payments is a wallet setting, off by default.
+    assert.equal(wallet.share_card(), false);
+    await wallet.set_share_card(true);
+    assert.equal(wallet.share_card(), true);
+    await wallet.set_share_card(false);
 
     // A bare address is not a payment.
     assert.throws(() => GlassWallet.parse_request(network, address));
 
-    // Adding a contact sends an introduction and leaves the contact pending.
+    // Adding a contact sends nothing (a post to a mailbox is a post to its address) and leaves the contact pending.
+    const mailboxPosts = () => posts.filter((post) => /^POST \/[0-9a-f]{64}$/.test(post)).length;
     assert.deepEqual(wallet.contacts(), []);
+    const before = mailboxPosts();
     const id = await wallet.add_contact("Bob", othersCard);
     const [bob] = wallet.contacts();
     assert.deepEqual([bob.id, bob.name, bob.pending, bob.requests.length], [id, "Bob", true, 0]);
-    assert.ok(posts.some((post) => post.startsWith("POST")), "the introduction is posted to the courier");
+    assert.equal(mailboxPosts(), before, "adding a contact posts no introduction");
+    // Whom a payment can tell is the wallet's decision: nobody for a pending
+    // contact's card, which takes anonymous payments only, or for a request
+    // no contact sent.
+    assert.equal(wallet.attribution(othersCard), null);
+    assert.equal(wallet.attribution(request), null);
+    // Whom a payment goes to is the wallet's decision too: the pending
+    // contact whose card it pays, though it tells that contact nothing, and
+    // nobody for a request no contact sent.
+    assert.deepEqual(wallet.payee(othersCard), { contact: id, name: "Bob" });
+    assert.equal(wallet.payee(request), null);
+    assert.deepEqual(wallet.requests(), []);
+    assert.deepEqual(wallet.received_requests(), []);
     await wallet.rename_contact(id, "Robert");
     assert.equal(wallet.contacts()[0].name, "Robert");
     assert.deepEqual(wallet.introductions(), []);
     assert.deepEqual(wallet.requests(), []);
-    // A request cannot be sent to a contact that has not accepted.
-    await assert.rejects(wallet.send_contact_request(id, 5n, "dinner"), /pending|accept/i);
+    // A request to a contact that has not accepted travels in an introduction, and is kept with it.
+    const sent = await wallet.send_contact_request(id, 5n, "dinner");
+    assert.equal(mailboxPosts(), before + 1);
+    assert.deepEqual(wallet.contacts()[0].requests.map((r) => r.hash), [sent.hash]);
+    // It cannot be taken back until the contact has accepted.
+    await assert.rejects(wallet.cancel_contact_request(id, sent.hash), /accepted/i);
   } finally {
     wallet.free();
   }

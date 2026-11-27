@@ -16,6 +16,16 @@ import {
   useTransform,
 } from "motion/react";
 
+// The knob's ring is for the keyboard: a focus that follows Tab. A focus the
+// app gives it (the pad opening) is not shown one, whatever the browser's
+// heuristic says after a key press elsewhere.
+let tabbedAt = -Infinity;
+if (typeof document !== "undefined") {
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Tab") tabbedAt = event.timeStamp;
+  }, true);
+}
+
 const CELL = { type: "spring", stiffness: 520, damping: 34, mass: 0.45 } as const;
 const CROSSFADE = {
   type: "spring",
@@ -62,6 +72,9 @@ export function useSlideToConfirm({
   confirm.current = onConfirm;
 
   const fill = useTransform(() => x.get() - travel.get());
+  // Nothing of the fill shows around the knob at rest: it comes in as the
+  // knob leaves.
+  const fillShown = useTransform(() => Math.min(1, x.get() / 12));
   const hint = useTransform(
     () => 1 - Math.min(1, x.get() / Math.max(1, travel.get() * FADE_BY)),
   );
@@ -157,7 +170,7 @@ export function useSlideToConfirm({
     style: { x, width: KNOB, touchAction: "none" as const },
   };
 
-  return { trackRef, knobProps, fill, hint, confirmed, reset };
+  return { trackRef, knobProps, fill, fillShown, hint, confirmed, reset };
 }
 
 function ArrowIcon() {
@@ -215,7 +228,7 @@ export function SlideToConfirm({
   disabled = false,
   className = "",
 }: SlideToConfirmProps) {
-  const { trackRef, knobProps, fill, hint, confirmed } = useSlideToConfirm({
+  const { trackRef, knobProps, fill, fillShown, hint, confirmed } = useSlideToConfirm({
     onConfirm,
     label,
     threshold,
@@ -224,19 +237,24 @@ export function SlideToConfirm({
   });
 
   const reduced = useReducedMotion();
+  const [ringed, setRinged] = useState(false);
   const hintId = useId();
   const fade = reduced ? INSTANT : CROSSFADE;
 
   return (
     <div
       ref={trackRef}
-      className={`relative h-[52px] w-full select-none overflow-hidden rounded-[14px] border border-black bg-white p-1 shadow-[inset_0_1px_2px_rgba(28,25,23,0.07)] transition-[border-color,box-shadow] duration-150 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-black dark:border-white dark:bg-black dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.4)] dark:has-[:focus-visible]:ring-white ${
+      onFocusCapture={(event) => setRinged(event.timeStamp - tabbedAt < 100)}
+      onBlurCapture={() => setRinged(false)}
+      className={`relative h-[52px] w-full select-none overflow-hidden rounded-[14px] border border-black bg-white p-1 shadow-[inset_0_1px_2px_rgba(28,25,23,0.07)] transition-[border-color,box-shadow] duration-150 dark:border-white dark:bg-black dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.4)] ${
+        ringed ? "ring-2 ring-black dark:ring-white" : ""
+      } ${
         disabled ? "opacity-50" : ""
       } ${className}`}
     >
       <motion.div
         aria-hidden
-        style={{ x: fill }}
+        style={{ x: fill, opacity: fillShown }}
         className="absolute inset-0 rounded-[13px] bg-black dark:bg-white"
       />
 

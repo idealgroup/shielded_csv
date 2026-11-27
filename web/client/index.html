@@ -23,9 +23,10 @@
     <script>
         // The prerendered login is for first visits: a stored wallet or a
         // gift link opens straight into the wallet, so it is hidden before the
-        // first paint.
+        // first paint. A stored wallet still marked unused (made in the
+        // background on a login screen) shows the login again.
         try {
-            if (localStorage.getItem("glass_wallet_keyfile") !== null || /[#&]gift=[0-9a-f]{32}/i.test(location.hash)) {
+            if ((localStorage.getItem("glass_wallet_keyfile") !== null && localStorage.getItem("glass_wallet_unused") !== "1") || /[#&]gift=[0-9a-f]{32}/i.test(location.hash) || sessionStorage.getItem("glass_gift_landing") !== null) {
                 document.documentElement.classList.add("returning");
             }
         } catch (e) {}

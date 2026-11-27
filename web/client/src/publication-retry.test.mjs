@@ -60,7 +60,7 @@ function wasmWallet({ pending = true, identity = "wallet-a", reject = persistenc
     async deliver(id) { calls.deliver++; const row = rows.find((row) => row.id === Number(id)); row.status = "delivered"; row.proof_delivered = true; },
     async receive() { calls.receive++; if (state.pending) throw new Error("PublicationPending"); },
     async deliver_pending() { calls.pendingDeliveries++; },
-    incoming: () => [], requests: () => [], contacts: () => [], introductions() { return this.arrived; }, arrived: [],
+    incoming: () => [], requests: () => [], sent_requests: () => [], received_requests: () => [], contacts: () => [], introductions() { return this.arrived; }, arrived: [],
     set_courier: () => assert.fail("the cycle must not change the wallet's own courier"),
     set_collect_couriers(couriers) { calls.collected.push(couriers); },
     contacts_courier: () => "https://contacts.example",
@@ -127,6 +127,14 @@ test("a cycle collects at the chosen and the contacts' couriers without changing
 test("an introduction arriving alone is announced as mail", async () => {
   const b = browser({ w: wasmWallet({ pending: false, reject: null }) });
   b.w.receive = async () => { b.w.arrived = [{ card: "tscsv1card", address: "aa", timestamp: 1 }]; };
+  await b.context.cycle();
+  assert.equal(b.events.filter((e) => e.type === "mail_arrived").length, 1);
+});
+
+test("a request's outcome changing is announced as mail within the cycle", async () => {
+  const b = browser({ w: wasmWallet({ pending: false, reject: null }) });
+  b.w.sent_requests = () => (b.w.declined ? [{ hash: "h", state: "declined" }] : [{ hash: "h", state: "open" }]);
+  b.w.receive = async () => { b.w.declined = true; };
   await b.context.cycle();
   assert.equal(b.events.filter((e) => e.type === "mail_arrived").length, 1);
 });

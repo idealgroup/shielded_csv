@@ -132,12 +132,17 @@ export function createGivenGiftStore(storage) {
       storage.setItem(`${keyFor(id)}:address`, address);
     },
 
+    // Removed once its marker is written (`list` hides it from then on):
+    // only that write failing throws. Clearing the record and its markers
+    // after is best effort.
     remove(id) {
       const key = keyFor(id);
       storage.setItem(`${key}:removed`, "1");
-      storage.removeItem(key);
-      for (const status of STATUSES) storage.removeItem(`${key}:${status}`);
-      storage.removeItem(`${key}:address`);
+      try {
+        storage.removeItem(key);
+        for (const status of STATUSES) storage.removeItem(`${key}:${status}`);
+        storage.removeItem(`${key}:address`);
+      } catch {}
     },
 
     handlesStorageEvent(event) {

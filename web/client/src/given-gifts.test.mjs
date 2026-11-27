@@ -42,7 +42,7 @@ function tab(storage, wallet) {
   const checkEnd = main.indexOf("  const refresh =", checkStart);
   const sendStart = main.indexOf("  const sendGift = async");
   const sendEnd = main.indexOf("\n  };", sendStart) + "\n  };".length;
-  vm.runInContext(`${main.slice(stateStart, stateEnd)}\n${main.slice(checkStart, checkEnd).replace("useRef(0)", "({current: 0})")}\n${main.slice(sendStart, sendEnd)}\nglobalThis.check = checkGifts; globalThis.send = sendGift;`, context);
+  vm.runInContext(`${main.slice(stateStart, stateEnd)}\n${main.slice(checkStart, checkEnd).replace(/useRef\((\w+)\)/g, "({current: $1})")}\n${main.slice(sendStart, sendEnd)}\nglobalThis.check = checkGifts; globalThis.send = sendGift;`, context);
   return context;
 }
 
@@ -218,4 +218,73 @@ test("a record saved without its address is offered again once this network show
   // Removed, it leaves nothing behind.
   store.remove(found.id);
   assert.equal([...Array(storage.length).keys()].map((i) => storage.key(i)).some((key) => key.endsWith(":address")), false);
+});
+
+test("a gift not claimed stays listed and asked about whatever its age; a claimed one goes after 7 days", async () => {
+  const storage = memoryStorage();
+  const store = createGivenGiftStore(storage);
+  const old = new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString();
+  const waiting = store.add({ ...A, created: old });
+  store.advance(waiting.id, "ready");
+  const done = store.add({ ...B, created: old });
+  store.advance(done.id, "claimed");
+  const recent = store.add({ secret: "03".repeat(16), address: addressHere("03".repeat(16)), amount: 1, created: new Date().toISOString() });
+  store.advance(recent.id, "claimed");
+  // The list Activity draws (`readGifts`).
+  const start = main.indexOf("const GIFT_KEPT_MS");
+  const end = main.indexOf("const GIFT_CHECK_MS", start);
+  const context = vm.createContext({ givenGiftStore: store, Date, wallet: {} });
+  vm.runInContext(`${main.slice(start, end)}; globalThis.read = readGifts;`, context);
+  assert.deepEqual(context.read().map((g) => g.id).sort(), [waiting.id, recent.id].sort());
+  // Still asked about; past the courier's days it answers not ready, and the row stays as last known.
+  const asked = [];
+  const checker = tab(storage, { giftStatus: async (secret) => { asked.push(secret); return { status: "not_ready" }; } });
+  await checker.check();
+  assert.ok(asked.includes(A.secret));
+  assert.ok(!asked.includes(B.secret));
+  assert.equal(store.list().find((g) => g.id === waiting.id).status, "ready");
+});
+
+test("a refresh during a slow look at the gifts does not start a second one", async () => {
+  const storage = memoryStorage();
+  const store = createGivenGiftStore(storage);
+  store.add(A);
+  store.add(B);
+  const asked = [];
+  let answer;
+  const slow = new Promise((resolve) => { answer = resolve; });
+  const checker = tab(storage, { giftStatus: async (secret) => { asked.push(secret); await slow; return { status: "ready" }; } });
+  let now = Date.now();
+  checker.Date = { now: () => now };
+  const first = checker.check();
+  await new Promise((resolve) => setImmediate(resolve));
+  // Past the interval, while the first look still waits on its answer.
+  now += 60_000;
+  // (Not waited on to the end: a second look would wait on the same answer.)
+  const second = checker.check();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  answer();
+  await Promise.all([first, second]);
+  assert.deepEqual(asked.sort(), [A.secret, B.secret].sort(), "each gift asked about once");
+  // The next refresh past the interval looks again.
+  now += 60_000;
+  await checker.check();
+  assert.equal(asked.length, 4);
+});
+
+test("a removal whose marker is written counts though clearing the record fails; only the marker failing throws", () => {
+  const storage = memoryStorage();
+  const store = createGivenGiftStore(storage);
+  const gift = store.add(A);
+  const removeItem = storage.removeItem;
+  storage.removeItem = () => { throw new DOMException("The operation is insecure", "SecurityError"); };
+  store.remove(gift.id);
+  assert.deepEqual(store.list(), [], "hidden once its marker is written");
+  storage.removeItem = removeItem;
+  const other = store.add(B);
+  const setItem = storage.setItem;
+  storage.setItem = () => { throw new DOMException("Local storage is full", "QuotaExceededError"); };
+  assert.throws(() => store.remove(other.id), /full/);
+  storage.setItem = setItem;
+  assert.deepEqual(store.list().map((g) => g.id), [other.id]);
 });

@@ -9,7 +9,7 @@ import { HoldToConfirm } from "./components/interior/hold-to-confirm";
 import { PressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { ValueFlash } from "./components/interior/value-flash";
-import { IN, SPRING, Slide } from "./motion.jsx";
+import { IN, SPRING, Slide, Swap } from "./motion.jsx";
 
 export const TABS = [
   { value: "activity", label: "Activity" },
@@ -49,24 +49,26 @@ export function formatBtc(amount) {
   return "₿ " + Number(amount).toLocaleString("en-US").replace(/,/g, " ");
 }
 
-// The frame's height on a small phone, and what its width may be at most
-// for the height it gets: one width rules the page (the tab bar, Request's
-// card, the lists, the pads), so on a screen too short for the frame it
-// narrows as a whole, Request's code with it, rather than scrolling. The
+// The frame's height on the smallest phone it is made for, and what its width
+// may be at most for the height it gets: one width rules the page (the tab
+// bar, Request's card, the lists, the pads), so on a screen too short for the
+// frame it narrows as a whole, Request's code with it, rather than scrolling.
+// A taller screen gives the extra height to the pane. The
 // card takes the frame's height less the buttons' top (20 px), the foot
 // row, the tab bar and the gaps (108 px), and holds its code under a notch
 // of 52 px with 8 px of padding each way: a frame `h` tall fits a code of
 // `h - 178` a side, in a card 18 px wider.
 const FRAME_HEIGHT = 524;
-const widthFor = (height) => Math.max(260, height - 160);
+const widthFor = (height) => Math.min(364, Math.max(260, height - 160));
 
 export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
-  // The page never scrolls: the wallet is a block as tall as a small phone's
-  // screen allows, centred, so a taller screen pads it above and below rather
-  // than stretching it. Each tab's top section, its pane, the tab's own two
+  // The page never scrolls: the wallet fills the screen (up to 620 px, centred
+  // beyond that), and what a taller screen adds goes to the pane, not to the
+  // padding above and below; the top section, the foot and the tab bar keep
+  // their sizes. Each tab's top section, its pane, the tab's own two
   // actions left and right (`foot`: Activity's backup and withdrawal, Request's
   // share or contacts), and at the bottom, where the thumb is, the tab bar,
-  // with nothing under it. The frame's fixed height keeps the bar in place
+  // with nothing under it. The frame's height keeps the bar in place
   // whatever the foot takes; a pane scrolls inside if it must.
   // The full frame's width until it is measured, as the prerendered page has it.
   const [maxWidth, setMaxWidth] = useState(widthFor(FRAME_HEIGHT));
@@ -80,7 +82,7 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
   }, []);
   return (
     <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
-      <div ref={frame} style={{ maxWidth }} className="mx-auto flex h-full w-full max-h-[524px] min-h-0 flex-col">
+      <div ref={frame} style={{ maxWidth }} className="mx-auto flex h-full w-full max-h-[620px] min-h-0 flex-col">
         {/* Clipped at the sides only, where the top sections slide in and out:
             a digit rolling above or below the line must not be cut. */}
         <div className="relative h-[92px] shrink-0 overflow-x-clip">
@@ -93,7 +95,7 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
         <motion.div initial={false} animate={{ height: foot ? 36 : 8 }} transition={SPRING} className="relative mt-1 shrink-0 overflow-hidden">
           <AnimatePresence initial={false} custom={dir}>
             {foot && (
-              <Slide key={tab} dir={dir} className="absolute inset-0 flex items-center justify-between text-[12.5px]">
+              <Slide key={tab} dir={dir} className="absolute inset-0 flex items-center justify-between text-[12px]">
                 {foot}
               </Slide>
             )}
@@ -102,6 +104,7 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
         <div className="pt-1">
           <SegmentedControl label="Wallet" options={TABS} value={tab} onValueChange={onSelect} className="w-full" />
         </div>
+        <ExplorerLink />
       </div>
     </main>
   );
@@ -144,13 +147,16 @@ export function useFit(max, bound = (el) => el.parentElement, inset = 0) {
   }, [max]);
 }
 
-export function Balance({ balance, usd }) {
+// `text` takes the figure's place (Request's "Any amount"); `label` names the
+// digits.
+export function Balance({ balance, usd, text, label = "Balance in ₿" }) {
   const figure = useFit(44);
   return (
-    <section className="flex h-full flex-col items-center justify-center gap-1 pb-4">
+    <section className="flex h-full w-full flex-col items-center justify-center gap-1 pb-4">
       {/* Hidden only until a wallet without a cached balance first opens. */}
-      {/* The ₿ sits in a slot as wide as ValueFlash's arrow slot on the
-          right, so the digits themselves are centred over the fiat value. */}
+      {/* The ₿ and the digits are one unit, centred over the fiat value:
+          ValueFlash's arrow slot on the right is taken out of the unit's
+          width (the arrow shows beside it for a moment). */}
       <motion.div
         initial={false}
         animate={{ opacity: balance === null ? 0 : 1 }}
@@ -159,10 +165,16 @@ export function Balance({ balance, usd }) {
         ref={figure}
         className="inline-flex items-center whitespace-nowrap text-[44px] leading-none"
       >
-        <span aria-hidden className="w-[calc(1em+0.375rem)] pr-[0.2em] text-right font-semibold tracking-tight">
-          ₿
-        </span>
-        <ValueFlash value={balance ?? 0} format={formatDigits} label="Balance in ₿" className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
+        {text ? (
+          <span className="font-semibold tracking-tight">{text}</span>
+        ) : (
+          <>
+            <span aria-hidden className="pr-[0.2em] font-semibold tracking-tight">
+              ₿
+            </span>
+            <ValueFlash value={balance ?? 0} format={formatDigits} label={label} className="-mr-[calc(1em+0.375rem)] px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
+          </>
+        )}
       </motion.div>
       <div className="h-5 text-[14px] text-black dark:text-white">{usd}</div>
     </section>
@@ -170,50 +182,126 @@ export function Balance({ balance, usd }) {
 }
 
 // The Activity pane's layout: notices on top, then the history in a closed
-// frame filling the space left, its rows scrolling inside (no scrollbar),
-// and `foot` pinned at the frame's bottom right, under the rows. A notice
+// frame filling the space left, with `message` above its rows, which scroll
+// inside (no scrollbar), and `foot`, a menu bar under the rows behind a line. A notice
 // brings its own space below it, so it can open and close without a gap
 // jumping.
-export function ActivityLayout({ top, history, foot }) {
+export function ActivityLayout({ top, message, history, foot }) {
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {top}
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
+        {message}
         <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">{history}</div>
-        {foot && <div className="flex shrink-0 justify-end px-1.5 pb-1">{foot}</div>}
+        {foot && <div className="flex shrink-0 items-center justify-end border-t border-black px-1.5 py-1 dark:border-white">{foot}</div>}
       </div>
     </div>
   );
 }
 
+// An empty list: an icon, one line and, if there is something to do, an action.
+export function EmptyState({ icon, children, action }) {
+  return (
+    <div className="flex flex-col items-center gap-3 px-6 py-10 text-center text-[14px] text-black dark:text-white">
+      <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-7">
+        <path d={icon} />
+      </svg>
+      <p>{children}</p>
+      {action}
+    </div>
+  );
+}
+
+// A drop, for the faucet.
+export const COINS_ICON = "M480-80q-133 0-226.5-92T160-400q0-62 26-117t71-104l223-219 223 219q45 49 71 104t26 117q0 136-93.5 228T480-80Z";
+
+export const HISTORY_ICON =
+  "M480-120q-138 0-240.5-91.5T122-440h82q14 104 92.5 172T480-200q117 0 198.5-81.5T760-480q0-117-81.5-198.5T480-760q-69 0-129 32t-101 88h110v80H120v-240h80v94q51-64 124.5-99T480-840q75 0 140.5 28.5t114 77q48.5 48.5 77 114T840-480q0 75-28.5 140.5t-77 114q-48.5 48.5-114 77T480-120Zm112-192L440-464v-216h80v184l128 128-56 56Z";
+
 export function NoTransactions() {
-  return <p className="py-10 text-center text-[13px] text-black dark:text-white">No transactions yet</p>;
+  return <EmptyState icon={HISTORY_ICON}>No transactions yet</EmptyState>;
 }
 
 // A PressDepth without its border or depth, so an action reads as text and
 // still gives under the finger.
-export const TEXT_ACTION = "h-7! gap-1.5! border-0! px-1.5! text-[12.5px]! font-semibold!";
+export const TEXT_ACTION = "h-7! gap-1.5! border-0! px-1.5! text-[12px]! font-semibold!";
 
-// Activity's foot: the backup on the left, and on the right `right`, the
-// withdrawal where the network has a bridge.
-export function WalletCorners({ backup, right }) {
+export const PERSON_ICON = "M480-480q-66 0-113-47t-47-113q0-66 47-113t113-47q66 0 113 47t47 113q0 66-47 113t-113 47ZM160-160v-112q0-34 17.5-62.5T224-378q62-31 126-46.5T480-440q66 0 130 15.5T736-378q29 15 46.5 43.5T800-272v112H160Zm80-80h480v-32q0-11-5.5-20T700-306q-54-27-109-40.5T480-360q-56 0-111 13.5T260-306q-9 5-14.5 14t-5.5 20v32Zm240-320q33 0 56.5-23.5T560-640q0-33-23.5-56.5T480-720q-33 0-56.5 23.5T400-640q0 33 23.5 56.5T480-560Zm0-80Zm0 400Z";
+export const CLOSE_ICON = "m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z";
+export const SETTINGS_ICON =
+  "m370-80-16-128q-13-5-24.5-12T307-235l-119 50L78-375l103-78q-1-7-1-13.5v-27q0-6.5 1-13.5L78-585l110-190 119 50q11-8 23-15t24-12l16-128h220l16 128q13 5 24.5 12t22.5 15l119-50 110 190-103 78q1 7 1 13.5v27q0 6.5-2 13.5l103 78-110 190-118-50q-11 8-23 15t-24 12L590-80H370Zm70-80h79l14-106q31-8 57.5-23.5T639-327l99 41 39-68-86-65q5-14 7-29.5t2-31.5q0-16-2-31.5t-7-29.5l86-65-39-68-99 42q-22-23-48.5-38.5T533-694l-13-106h-79l-14 106q-31 8-57.5 23.5T321-633l-99-41-39 68 86 64q-5 15-7 30t-2 32q0 16 2 31t7 30l-86 65 39 68 99-42q22 23 48.5 38.5T427-266l13 106Zm42-180q58 0 99-41t41-99q0-58-41-99t-99-41q-59 0-99.5 41T342-480q0 58 40.5 99t99.5 41Zm-2-140Z";
+
+// An action as text with its icon.
+export function TextAction({ icon, onClick, disabled, children, label, pressed }) {
+  return (
+    <PressDepth depth={0} onClick={onClick} disabled={disabled} aria-label={label} aria-pressed={pressed} wrapperClassName="shrink-0" className={TEXT_ACTION}>
+      <Swap id={icon}>
+        <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[20px]"><path d={icon} /></svg>
+      </Swap>
+      <Swap id={String(children)}>{children}</Swap>
+    </PressDepth>
+  );
+}
+
+// The two toggles of the foot row above the tab bar, Request's and
+// Activity's: Contacts at the left (`back`, an icon and a label, once the
+// contacts show, to go back to what was there) and Settings at the right
+// (Close while they show). They say by their text and icon what a tap does.
+export function PeopleToggles({ contacts, back, settingsOn, onContacts, onSettings }) {
   return (
     <>
-      {backup}
-      {right}
+      <span className="flex min-w-0 flex-1 justify-start">
+        <TextAction icon={contacts ? back.icon : PERSON_ICON} label={contacts ? back.aria : "Contacts"} pressed={contacts} onClick={onContacts}>
+          {contacts ? back.label : "Contacts"}
+        </TextAction>
+      </span>
+      <span className="flex min-w-0 flex-1 justify-end">
+        <TextAction icon={settingsOn ? CLOSE_ICON : SETTINGS_ICON} label={settingsOn ? "Close settings" : "Request settings"} pressed={settingsOn} onClick={onSettings}>
+          {settingsOn ? "Close" : "Settings"}
+        </TextAction>
+      </span>
     </>
   );
 }
 
-// The block explorer, at the foot of Activity's history.
+
+// The history card's foot, its bottom row: the backup on the left, and on the
+// right the withdrawal where the network has a bridge, then `more` (Get coins
+// where the network has a faucet).
+export function ActivityFoot({ backup, withdraw, more }) {
+  return (
+    <>
+      <span className="mr-auto">{backup}</span>
+      {withdraw}
+      {more}
+    </>
+  );
+}
+
+// Get coins, in the history card's foot: the faucet's page.
+export function GetCoinsLink({ onClick }) {
+  return (
+    <PressDepth depth={0} onClick={onClick} className={TEXT_ACTION}>
+      <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[20px]">
+        <path d={COINS_ICON} />
+      </svg>
+      Get coins
+    </PressDepth>
+  );
+}
+
+// The block explorer, a text link centred at the very bottom of every tab,
+// under the tab bar, as the explorer's own "To Wallet" is under its card.
 export function ExplorerLink() {
   return (
-    <PressDepth depth={0} onClick={() => location.assign("/explorer")} className={TEXT_ACTION}>
-      <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
-        <path d={EXPLORE_ICON} />
-      </svg>
-      Explorer
-    </PressDepth>
+    <div className="mt-3 flex shrink-0 justify-center">
+      <PressDepth depth={0} onClick={() => location.assign("/explorer")} className={TEXT_ACTION}>
+        <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
+          <path d={EXPLORE_ICON} />
+        </svg>
+        Explorer
+      </PressDepth>
+    </div>
   );
 }
 
@@ -221,7 +309,7 @@ export function ExplorerLink() {
 export function WithdrawButton({ onClick }) {
   return (
     <PressDepth depth={0} onClick={onClick} className={TEXT_ACTION}>
-      <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
+      <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[20px]">
         <path d={WITHDRAW_ICON} />
       </svg>
       Withdraw
@@ -231,7 +319,7 @@ export function WithdrawButton({ onClick }) {
 
 const WITHDRAW_ICON = "m216-160-56-56 464-464H360v-80h400v400h-80v-264L216-160Z";
 
-const EXPLORE_ICON =
+export const EXPLORE_ICON =
   "m300-300 280-80 80-280-280 80-80 280Zm180-120q-25 0-42.5-17.5T420-480q0-25 17.5-42.5T480-540q25 0 42.5 17.5T540-480q0 25-17.5 42.5T480-420Zm0 340q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Zm0-80q133 0 226.5-93.5T800-480q0-133-93.5-226.5T480-800q-133 0-226.5 93.5T160-480q0 133 93.5 226.5T480-160Zm0-320Z";
 
 // At the foot, behind a hold: backing up is rare, and holding guards the
@@ -243,10 +331,10 @@ export function BackupWordsButton({ onClick }) {
       duration={1000}
       resetAfter={600}
       confirmLabel="Backup"
-      className="h-7! border-0! bg-transparent! px-1.5! text-[12.5px]! font-semibold! dark:bg-transparent!"
+      className="h-7! border-0! bg-transparent! px-1.5! text-[12px]! font-semibold! dark:bg-transparent!"
     >
       <span className="flex items-center gap-2">
-        <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
+        <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[20px]">
           <path d={KEY_ICON} />
         </svg>
         Hold for backup
@@ -261,15 +349,16 @@ const KEY_ICON =
 // A new wallet's Activity, as the prerendered shell shows it. `withdraw`:
 // the network has a bridge, so the foot offers Withdraw.
 export function NewWalletShell({ balance, withdraw = false }) {
+  const nothing = () => {};
   return (
     <WalletFrame
       tab="activity"
       onSelect={() => {}}
       top={<Balance balance={balance} usd="" />}
-      foot={<WalletCorners backup={<BackupWordsButton onClick={() => {}} />} right={withdraw ? <WithdrawButton onClick={() => {}} /> : null} />}
+      foot={<PeopleToggles contacts={false} back={{ icon: HISTORY_ICON, label: "History", aria: "Show the history" }} settingsOn={false} onContacts={nothing} onSettings={nothing} />}
     >
       <div className="flex min-h-0 flex-1 flex-col">
-        <ActivityLayout history={<NoTransactions />} foot={<ExplorerLink />} />
+        <ActivityLayout history={<NoTransactions />} foot={<ActivityFoot backup={<BackupWordsButton onClick={nothing} />} withdraw={withdraw ? <WithdrawButton onClick={nothing} /> : null} />} />
       </div>
     </WalletFrame>
   );
