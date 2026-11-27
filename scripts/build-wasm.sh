@@ -4,9 +4,11 @@
 #   scripts/build-wasm.sh [out-dir]      # default: target/pkg
 #
 # Needs: the wasm32-unknown-unknown target and a clang that targets wasm32
-# plus libc headers for the C dependencies (secp256k1-sys, blake2b). With Nix
-# the repository's flake provides them (`nix develop`), and the script enters
-# it by itself; elsewhere set CC_wasm32_unknown_unknown and
+# plus libc headers for the C dependencies (secp256k1-sys, blake2b). The Rust
+# toolchain, target included, is the one rust-toolchain.toml pins: rustup
+# installs it, and the flake builds the same one. With Nix the repository's
+# flake provides all of this (`nix develop`), and the script enters it by
+# itself; elsewhere set CC_wasm32_unknown_unknown and
 # CFLAGS_wasm32_unknown_unknown yourself. wasm-bindgen-cli must match the
 # wasm-bindgen version in Cargo.lock exactly, so the script installs that
 # version with `cargo install` when neither the one on PATH nor the one in

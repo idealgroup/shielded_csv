@@ -19,8 +19,9 @@ still stubbed out. See [Status](#status).
 
 ## Quick start
 
-Requires [Rust](https://www.rust-lang.org/tools/install) 1.89 or newer (install
-via `rustup`; the crate uses the 2024 edition).
+Requires [Rust](https://www.rust-lang.org/tools/install) 1.89 or newer (the crate
+uses the 2024 edition). With `rustup`, the first `cargo` command installs the
+version [rust-toolchain.toml](rust-toolchain.toml) pins, which CI also uses.
 
 ```sh
 cargo build --release

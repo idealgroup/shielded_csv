@@ -1,0 +1,37 @@
+# Every workflow that builds Rust installs its toolchain through this action,
+# so the version comes from rust-toolchain.toml alone. The file is parsed as
+# TOML (Python's tomllib), as rustup parses it, so comments or quoting that
+# rustup accepts cannot make CI read a different or empty version. The
+# install itself is the SHA-pinned dtolnay/rust-toolchain, which also puts
+# rustup on PATH on runners that lack it.
+name: Install the pinned Rust toolchain
+description: Install the toolchain rust-toolchain.toml pins, with the targets and components a job needs.
+inputs:
+  targets:
+    description: Comma-separated targets to install up front.
+    required: false
+    default: ''
+  components:
+    description: Comma-separated components to install up front.
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - id: pin
+      shell: bash
+      run: |
+        python3 - "$GITHUB_WORKSPACE/rust-toolchain.toml" >> "$GITHUB_OUTPUT" <<'EOF'
+        import re, sys, tomllib
+        with open(sys.argv[1], "rb") as f:
+            channel = tomllib.load(f).get("toolchain", {}).get("channel")
+        # Also keeps a crafted value from adding lines to $GITHUB_OUTPUT.
+        if not isinstance(channel, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", channel):
+            sys.exit(f"rust-toolchain.toml: unusable toolchain.channel {channel!r}")
+        print(f"channel={channel}")
+        EOF
+    - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      with:
+        toolchain: ${{ steps.pin.outputs.channel }}
+        targets: ${{ inputs.targets }}
+        components: ${{ inputs.components }}

@@ -18,9 +18,9 @@
     {
       devShells = forAllSystems (pkgs:
         let
-          rust = pkgs.rust-bin.stable.latest.default.override {
-            targets = [ "wasm32-unknown-unknown" ];
-          };
+          # The version, components and wasm32 target rustup users and CI get.
+          # flake.lock's rust-overlay must already know that version.
+          rust = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
           # The C dependencies (secp256k1-sys, blake2b) need a clang that
           # targets wasm32 and libc headers.
           clang = pkgs.llvmPackages.clang-unwrapped;

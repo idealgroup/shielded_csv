@@ -1,0 +1,10 @@
+# Opens a pull request that moves rust-toolchain.toml to the newest stable
+# Rust once one is out; workflows/rust-toolchain-lock.yml adds the matching
+# flake.lock update. CI on that pull request shows what the new release
+# breaks; CONTRIBUTING.md#rust-toolchain-bumps says what is left to do by hand.
+version: 2
+updates:
+  - package-ecosystem: "rust-toolchain"
+    directory: "/"
+    schedule:
+      interval: "weekly"

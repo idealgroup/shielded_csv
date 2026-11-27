@@ -41,7 +41,8 @@ needs. Edit this file directly; `CLAUDE.md` and `GEMINI.md` are symlinks to it.
 
 ## Verify
 
-Run from the repository root (Rust 1.89+):
+Run from the repository root with the toolchain `rust-toolchain.toml` pins
+(rustup selects it; the minimum supported Rust is 1.89):
 
 ```sh
 cargo fmt --all -- --check
