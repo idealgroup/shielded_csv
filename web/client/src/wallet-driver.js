@@ -1,4 +1,5 @@
 import { activityHistory } from "./activity.js";
+import { isIntent } from "./payment-intent.js";
 import { requireView, sameView, walletChanged } from "./wallet-view.js";
 
 // App orchestration over the wallet SDK. Browser initialization supplies the
@@ -218,33 +219,34 @@ export function createWalletDriver({
     });
   }
 
-  async function pay(view, request, sats, { beforePay, tellSender = false, intent, attachCard } = {}) {
-    let items;
-    try {
-      requireView(view);
-      if (!request) throw new Error("a payment request is required");
-      const amount = Number(sats || 0);
-      if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("an amount is required");
-      const to = String(request).trim();
-      const parsed = await parseRequest(to);
-      items = [{ to, amount, manual: !parsed.courier, tell_sender: tellSender, attach_card: attachCard, ...(intent ? { intent } : {}) }];
-    } catch (error) {
-      throw paymentFailure(error, "not-made");
-    }
-    const payment = await payItems(view, items, beforePay);
-    return String(payment.ids[0]);
+  // A payment intent (payment-intent.js) as the wasm pays it: its request,
+  // amount, disclosure and id, and whether its request must still be open.
+  async function itemOf(intent) {
+    if (!isIntent(intent)) throw new TypeError("A payment intent is required");
+    const parsed = await parseRequest(intent.to);
+    return {
+      to: intent.to, amount: intent.amount, manual: !parsed.courier,
+      disclosure: { tell: intent.disclosure.tell, attach: intent.disclosure.attach }, intent: intent.id,
+      ...(intent.requireUnpaid ? { require_unpaid: true } : {}),
+      ...(intent.listed ? { listed: intent.listed } : {}),
+    };
   }
 
-  async function payMany(view, recipients, { beforePay } = {}) {
+  // Pay `intent`, the payment a review confirmed, in the wallet `view`
+  // names: the one whose screen it was reviewed on (`intent.view`).
+  async function pay(view, intent, { beforePay } = {}) {
+    return (await payMany(view, [intent], { beforePay }))[0];
+  }
+
+  // Pay the reviewed `intents` on one sigil, all of the wallet `view` names.
+  async function payMany(view, intents, { beforePay } = {}) {
     let items;
     try {
       requireView(view);
-      items = await Promise.all(
-        recipients.map(async ({ to, amount, tellSender = false, intent, attachCard }) => {
-          const request = await parseRequest(to);
-          return { to: String(to).trim(), amount: Number(amount), manual: !request.courier, tell_sender: tellSender, attach_card: attachCard, ...(intent ? { intent } : {}) };
-        }),
-      );
+      if (!Array.isArray(intents) || !intents.length) throw new TypeError("A payment intent is required");
+      // Each was reviewed on the screen of the wallet paying it.
+      if (intents.some((intent) => !sameView(intent?.view, view))) throw walletChanged();
+      items = await Promise.all(intents.map(itemOf));
     } catch (error) {
       throw paymentFailure(error, "not-made");
     }

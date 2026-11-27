@@ -38,11 +38,12 @@ export function createWithdrawals({ serialized, bound, requireWallet, viewOf, av
     // Parse the actual BOLT11 destination, independently of Glass requests.
     invoice: (to, network) => serialized(() => requireWallet().parse_lightning_invoice(String(to), network)),
     // What the bridge pays, its post gate and this wallet's post code, with
-    // the view the rest is to be asked under and its `owner`.
-    status: () => serialized(async () => {
-      const wallet = requireWallet();
-      const view = viewOf(wallet);
-      return { ...(await wallet.bridge_status()), owner: view.identity, view };
+    // the view the rest is to be asked under (`view`, the one asked of) and
+    // its `owner`: asked only of the wallet `view` names, so a screen pinned
+    // to one wallet never takes up another's view from a later status read.
+    status: (view) => bound(view, async (wallet) => {
+      const answered = viewOf(wallet);
+      return { ...(await wallet.bridge_status()), owner: answered.identity, view: answered };
     }),
     // Claim the post at `post` for the gate's tokens.
     tokens: (view, gate, post) => bound(view, (wallet) => wallet.withdrawal_tokens(gate, post)),

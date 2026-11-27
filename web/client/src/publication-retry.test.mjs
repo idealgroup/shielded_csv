@@ -3,6 +3,7 @@ import test from "node:test";
 import { createPublicationRetries } from "./publication-retry.js";
 import { createWalletDriver } from "./wallet-driver.js";
 import { makeView } from "./wallet-view.js";
+import { makeIntent } from "./payment-intent.js";
 
 // Execute the production browser orchestration, substituting only its browser
 // storage and WASM boundaries. Pending account operations reject just as the
@@ -74,6 +75,8 @@ function wasmWallet({ pending = true, identity = "wallet-a", instance = "copy-1"
 const viewOf = (w) => makeView(w.identity(), w.instance(), 1);
 // The view of the default wallet a test pays from.
 const VIEW = makeView("wallet-a", "copy-1", 1);
+// A reviewed payment of `amount` to `to`, in the wallet `view` names.
+const I = (to, amount, view = VIEW) => makeIntent({ to, amount, disclosure: { tell: null, attach: false }, view });
 
 function browser({ w = wasmWallet(), map = new Map(), network = NETWORK, brokenStorage = false, locked = async (fn) => fn() } = {}) {
   const localStorage = storage(map, brokenStorage);
@@ -93,7 +96,7 @@ function browser({ w = wasmWallet(), map = new Map(), network = NETWORK, brokenS
 for (const method of ["pay", "payMany", "giveGift"]) {
   test(`initial ${method} 507 is visible and is not resent by cycles or a reopened tab`, async () => {
     const b = browser({ w: wasmWallet({ pending: false }) });
-    const args = [VIEW, ...(method === "pay" ? ["request", 1] : method === "payMany" ? [[{ to: "request", amount: 1 }]] : [1, () => {}])];
+    const args = [VIEW, ...(method === "pay" ? [I("request", 1)] : method === "payMany" ? [[I("request", 1)]] : [1, () => {}])];
     if (method === "giveGift") assert.equal(await b.context[method](...args), "44".repeat(16));
     else await assert.rejects(b.context[method](...args), (error) => error.publisherCode === "PersistenceRequired");
     const failed = (await b.context.getHistory()).publicationFailure;
@@ -386,9 +389,9 @@ test("a payment or gift asked of one wallet is not made from a wallet that repla
   // Another tab's restore lands between the press and this tab's turn.
   const driver = payingDriver({ getWallet: () => current, swap: () => { current = replacement; } });
   const replaced = (e) => e.walletChanged === true && /Wallet changed/.test(e.message);
-  await assert.rejects(driver.pay(VIEW, "request", 5), replaced);
+  await assert.rejects(driver.pay(VIEW, I("request", 5)), replaced);
   current = original;
-  await assert.rejects(driver.payMany(VIEW, [{ to: "request", amount: 5 }, { to: "other", amount: 1 }]), replaced);
+  await assert.rejects(driver.payMany(VIEW, [I("request", 5), I("other", 1)]), replaced);
   current = original;
   const saved = [];
   await assert.rejects(driver.giveGift(VIEW, 5, (secret) => saved.push(secret)), replaced);
@@ -401,7 +404,8 @@ test("a payment or gift asked of one wallet is not made from a wallet that repla
     assert.equal(w.calls.publish, 0);
   }
   // The refusal does not hold up what is asked next of the wallet now open.
-  await driver.pay(makeView("wallet-b", "copy-1", 1), "request", 5);
+  const b = makeView("wallet-b", "copy-1", 1);
+  await driver.pay(b, I("request", 5, b));
   assert.equal(replacement.calls.pay, 1);
 });
 
@@ -416,9 +420,9 @@ test("a wallet busy with another call when a payment is asked is still the one i
     getWallet: () => current, swap: () => { current = replacement; },
   });
   const replaced = (e) => e.walletChanged === true;
-  await assert.rejects(driver.pay(VIEW, "request", 5), replaced);
+  await assert.rejects(driver.pay(VIEW, I("request", 5)), replaced);
   current = original;
-  await assert.rejects(driver.payMany(VIEW, [{ to: "request", amount: 5 }]), replaced);
+  await assert.rejects(driver.payMany(VIEW, [I("request", 5)]), replaced);
   current = original;
   await assert.rejects(driver.giveGift(VIEW, 5, () => {}), replaced);
   assert.equal(replacement.calls.pay + replacement.calls.give, 0);
@@ -430,8 +434,8 @@ test("the same wallet opened again from a newer keyfile still pays", async () =>
   const reopened = quiet();
   let current = original;
   const driver = payingDriver({ getWallet: () => current, swap: () => { current = reopened; } });
-  assert.equal(await driver.pay(VIEW, "request", 5), "1");
-  assert.deepEqual(await driver.payMany(VIEW, [{ to: "request", amount: 5 }]), ["2"]);
+  assert.equal(await driver.pay(VIEW, I("request", 5)), "1");
+  assert.deepEqual(await driver.payMany(VIEW, [I("request", 5)]), ["2"]);
   assert.equal(await driver.giveGift(VIEW, 5, () => {}), "gift-secret");
   assert.equal(original.calls.pay + original.calls.give, 0);
   assert.deepEqual([reopened.calls.pay, reopened.calls.give], [2, 1]);
@@ -445,8 +449,8 @@ test("a copy of the same seed put in place of the wallet asked is refused, and a
   let current = original;
   const driver = payingDriver({ getWallet: () => current, swap: () => { current = restored; } });
   const changed = (e) => e.walletChanged === true;
-  await assert.rejects(driver.pay(VIEW, "request", 5), changed);
-  await assert.rejects(driver.payMany(VIEW, [{ to: "request", amount: 5 }]), changed);
+  await assert.rejects(driver.pay(VIEW, I("request", 5)), changed);
+  await assert.rejects(driver.payMany(VIEW, [I("request", 5)]), changed);
   await assert.rejects(driver.giveGift(VIEW, 5, () => {}), changed);
   await assert.rejects(driver.retryPublication(VIEW), changed);
   assert.equal(restored.calls.pay + restored.calls.give + restored.calls.publish, 0);
@@ -462,14 +466,14 @@ test("a payment asked while the stored wallet is still opening is made once it i
   // turn of the same queue.
   const driver = payingDriver({ getWallet: () => current });
   const opening = driver.serialized(() => { current = stored; });
-  const paying = driver.pay(VIEW, "request", 5);
+  const paying = driver.pay(VIEW, I("request", 5));
   await opening;
   assert.equal(await paying, "1");
   assert.equal(stored.calls.pay, 1);
   // With no wallet at all (another tab removed it) the view is refused as
   // changed, so the screen that holds it retires the action.
   current = null;
-  await assert.rejects(driver.pay(VIEW, "request", 5), (e) => e.walletChanged === true && e.paymentOutcome === "not-made");
+  await assert.rejects(driver.pay(VIEW, I("request", 5)), (e) => e.walletChanged === true && e.paymentOutcome === "not-made");
 });
 
 test("failed pending handoffs do not block settled delivery during a publication pause", async () => {

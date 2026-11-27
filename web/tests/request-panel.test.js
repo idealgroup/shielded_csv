@@ -78,6 +78,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
       if (name.includes("request-history")) return require("../client/src/request-history.js");
       if (name.includes("contact-book")) return require("../client/src/contact-book.js");
       if (name === "./wallet-view.js") return require("../client/src/wallet-view.js");
+      if (name === "./payment-intent.js") return require("../client/src/payment-intent.js");
       if (name.includes("wallet-metadata")) return require("../client/src/wallet-metadata.js");
       return {};
     },

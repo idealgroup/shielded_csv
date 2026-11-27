@@ -2197,24 +2197,21 @@ impl GlassWallet {
     }
 
     /// Pay every recipient on one sigil. `recipients` is an array of
-    /// `{ to, amount?, courier?, download?, manual?, tell_sender?,
-    /// attach_card?, disclosure?, intent?, require_unpaid? }`. The signed
-    /// request supplies the default courier and may supply the amount.
-    /// `download: true` hands back sealed bytes. `manual: true` leaves the
-    /// handoff for a later share. `tell_sender: true` authenticates the
-    /// handoff under this wallet's card for the payee when it is a contact
-    /// (`to` its card or the request it sent), anonymous otherwise.
-    /// `attach_card` attaches a card of this wallet's for a payee that is no
-    /// accepted contact, or not (absent: `share_card`). `disclosure`, what
-    /// the payer reviewed (`Recipient::expect`), stands in for both: `{
-    /// tell, attach }`, `tell` the contact told who paid (the one
-    /// `attribution` named, with Tell on) or `null` for an anonymous
-    /// payment, `attach` whether it carries this wallet's card; one the
-    /// wallet can no longer carry out refuses the whole payment, unmade,
-    /// with `disclosureChanged` (and `disclosureIndex`). `intent` is the
-    /// caller's name for the payment (a queued send): kept with its
-    /// payment, so a call naming one already paid fails with `paidIntents`
-    /// and `paymentIdsPaid` and pays none of its recipients. `require_unpaid: true` refuses, with
+    /// `{ to, amount?, courier?, download?, manual?, disclosure, intent,
+    /// require_unpaid? }`. The signed request supplies the default courier
+    /// and may supply the amount. `download: true` hands back sealed bytes.
+    /// `manual: true` leaves the handoff for a later share. `disclosure` is
+    /// what the payer reviewed (`Recipient::expect`), required: `{ tell,
+    /// attach }`, `tell` the contact told who paid (the one `attribution`
+    /// named, with Tell on; the handoff is then authenticated under this
+    /// wallet's card for them) or `null` for an anonymous payment, `attach`
+    /// whether it carries a card of this wallet's; one the wallet can no
+    /// longer carry out refuses the whole payment, unmade, with
+    /// `disclosureChanged` (and `disclosureIndex`). `intent`, required, is
+    /// the caller's name for what was reviewed, the same for every attempt
+    /// of it (a retry, a queued send): kept with its payment, so a call
+    /// naming one already paid fails with `paidIntents` and `paymentIdsPaid`
+    /// and pays none of its recipients. `require_unpaid: true` refuses, with
     /// `requestAlreadySettled`, a request the wallet recorded as paid or
     /// dismissed, or named twice. `listed`, for a request paid from where it
     /// was listed, names that listing: `{ received: { contact, hash } }`
@@ -2240,17 +2237,10 @@ impl GlassWallet {
             download: bool,
             #[serde(default)]
             manual: bool,
-            /// Tell the payee, if it is a contact, who paid.
-            #[serde(default)]
-            tell_sender: bool,
-            /// Attach a card for a payee that is no accepted contact; absent
-            /// is the wallet's setting.
-            attach_card: Option<bool>,
-            /// What the payer reviewed it to disclose, which then decides.
-            disclosure: Option<DisclosureInput>,
-            /// The caller's name for this payment (a queued send).
-            #[serde(default)]
-            intent: Option<String>,
+            /// What the payer reviewed it to disclose, which decides.
+            disclosure: DisclosureInput,
+            /// The caller's name for what was reviewed.
+            intent: String,
             #[serde(default)]
             require_unpaid: bool,
             /// Where it was listed as open, which must still hold it.
@@ -2310,12 +2300,12 @@ impl GlassWallet {
                         (false, false, Some(courier)) => Some(Destination::Courier(courier)),
                         (false, false, None) => None,
                     },
-                    tell_sender: input.tell_sender,
-                    intent: input.intent,
-                    attach_card: input.attach_card,
-                    expect: input.disclosure.map(|reviewed| Disclosure {
-                        tell: reviewed.tell,
-                        attach_card: reviewed.attach,
+                    tell_sender: input.disclosure.tell.is_some(),
+                    intent: Some(input.intent),
+                    attach_card: Some(input.disclosure.attach),
+                    expect: Some(Disclosure {
+                        tell: input.disclosure.tell,
+                        attach_card: input.disclosure.attach,
                     }),
                     require_unpaid: input.require_unpaid,
                     listed,

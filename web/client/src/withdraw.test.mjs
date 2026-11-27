@@ -476,7 +476,7 @@ test("a withdrawal queued behind a restore does not spend from the replacement w
 
   // The user sees wallet A and slides. Another tab's restore is already
   // waiting for the wallet's turn, so it runs first and installs wallet B.
-  const status = await withdrawals.status();
+  const status = await withdrawals.status(viewAt("wallet-a"));
   assert.equal(status.owner, "wallet-a");
   assert.equal(status.view, viewAt("wallet-a"));
   const restore = serialized(async () => { installed.wallet = b; });
@@ -657,4 +657,15 @@ test("a withdrawal whose outcome the wallet could not read keeps its token reser
   assert.equal(asked, 0);
   assert.deepEqual(store.reserved("me", gate).map((r) => r.token), ["t0"]);
   assert.equal(store.left("me", gate), 0);
+});
+
+test("a bridge status is asked only of the wallet a screen is pinned to", async () => {
+  const installed = { wallet: sdkWallet("wallet-a") };
+  const withdrawals = createWithdrawals({ ...turns(installed), available: true });
+  const pinned = viewAt("wallet-a");
+  assert.equal((await withdrawals.status(pinned)).view, pinned);
+  // Another copy of the seed is open now: its view is not taken up.
+  installed.wallet = sdkWallet("wallet-a", "copy-2");
+  await assert.rejects(withdrawals.status(pinned), (e) => e.walletChanged === true);
+  await assert.rejects(withdrawals.status(), TypeError);
 });

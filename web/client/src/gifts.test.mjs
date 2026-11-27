@@ -296,10 +296,10 @@ test("a gift is never paid if its secret cannot be stored", async () => {
     setGifts: () => {},
     updateGifts: () => {},
   });
-  const start = main.indexOf("  const sendGift = async (amount) => {");
+  const start = main.indexOf("  const sendGift = async (amount, view) => {");
   const end = main.indexOf("\n  };", start) + "\n  };".length;
   vm.runInContext(`${main.slice(start, end)}\nglobalThis.sendGift = sendGift;`, context);
-  await assert.rejects(context.sendGift(4), /storage full/);
+  await assert.rejects(context.sendGift(4, GIVER), /storage full/);
   assert.equal(paid, false);
 });
 
@@ -322,10 +322,10 @@ test("a given gift's link is offered only on the network it was made on", async 
     }),
     syncGifts: () => {}, refresh: async () => {}, giftUrl: (secret) => secret, crypto,
   });
-  const start = main.indexOf("  const sendGift = async (amount) => {");
+  const start = main.indexOf("  const sendGift = async (amount, view) => {");
   const end = main.indexOf("\n  };", start) + "\n  };".length;
   vm.runInContext(`${main.slice(start, end)}\nglobalThis.sendGift = sendGift;`, context);
-  await context.sendGift(4);
+  await context.sendGift(4, GIVER);
   const [record] = context.givenGiftStore.list();
   assert.equal(record.address, "address-a");
   assert.equal(made.givenHere(record), true);
@@ -512,10 +512,10 @@ test("a failed submit and failed recovery read retain the giver's saved secret",
   const give = giftGiver(context);
   context.walletView = GIVER;
   context.wallet = { giftAddress: () => "address-a", giveGift: (view, ...args) => { assert.equal(view, GIVER, "given from the wallet on screen"); return give(...args); } };
-  const sendStart = main.indexOf("  const sendGift = async (amount) => {");
+  const sendStart = main.indexOf("  const sendGift = async (amount, view) => {");
   const sendEnd = main.indexOf("\n  };", sendStart) + "\n  };".length;
   vm.runInContext(`${main.slice(sendStart, sendEnd)}\nglobalThis.sendGift = sendGift;`, context);
-  await assert.rejects(context.sendGift(4), /submit answer lost/);
+  await assert.rejects(context.sendGift(4, GIVER), /submit answer lost/);
   assert.equal(signedPayment, true);
   assert.equal(reads, 2);
   // Reloading still finds the gift's secret; the failure must not erase it.
