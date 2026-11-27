@@ -805,7 +805,7 @@ $\mathsf{Genesis}$ requires no on-chain publication. The account may receive coi
 **Constraints**
 
 1. Check $B\ge1$.
-2. Set $\sigma.\mathsf{ledgerState}:=\ell$ and $\sigma.\mathsf{anchor}:=\ell$.
+2. Set $\sigma.\mathsf{ledgerState}:=\ell$ and $\sigma.\mathsf{anchor}:=\ell$, and check $\ell.N\ge1$, so that $h(\ell)$ is a block.
 3. Set $\sigma.\mathsf{nf}_{\mathsf{cur}}:=\mathsf{H}_{\mathsf{nf}}(P)$.
 4. Check $\sigma.\mathsf{id}=\mathsf{H}_{\mathsf{ID}}(\ell.\mathsf{root}\,\|\,\sigma.\mathsf{nf}_{\mathsf{cur}}\,\|\,\mathsf{salt}\,\|\,\ell.N)$.
 5. Set $\sigma.\mathsf{balance}:=0$.

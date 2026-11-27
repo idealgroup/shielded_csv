@@ -49,6 +49,7 @@ pub(crate) fn check(
         state.anchor == state.ledger_state,
         "σ.anchor is not σ.ledgerState",
     )?;
+    ensure(state.anchor.n != 0, "σ.anchor holds no block")?;
     ensure(
         state.identity == identity(&state.anchor, &state.nf_cur, salt),
         "σ.identity does not bind σ.anchor and σ.nf_cur",
@@ -109,6 +110,13 @@ mod tests {
         assert_eq!(
             refused(&MOCK, &moved, seed.salt()),
             violated("σ.anchor is not σ.ledgerState")
+        );
+        let mut empty = state.clone();
+        empty.anchor.n = 0;
+        empty.ledger_state = empty.anchor;
+        assert_eq!(
+            refused(&MOCK, &empty, seed.salt()),
+            violated("σ.anchor holds no block")
         );
         // Another salt, another first key, or another start: the identity
         // binds all three.

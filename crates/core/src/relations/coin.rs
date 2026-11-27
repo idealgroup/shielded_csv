@@ -74,7 +74,7 @@ impl<P: AccountProver> SentCoin<P> {
                 self.publication
                     .as_ref()
                     .ok_or(RelationError::Violated("coin's publication is missing"))?,
-                self.prepared.uniqueness_window,
+                prover.uniqueness_window(),
             ),
             PrepareStatement::Finalised(finalisation) => Ok(finalisation.published),
         }

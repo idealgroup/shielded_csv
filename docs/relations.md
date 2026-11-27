@@ -260,6 +260,13 @@ and the `morps-scsv` crate.
   prepare proof `P` with its bit `f`, each exposing one digest. shielded_csv's
   statements carry the window `B` beside the digest and check it against the
   verifier's own; the MORPS key must fix `B` the same way.
+- A coin's publication is checked against the prover's own `B`
+  (`AccountProver::uniqueness_window`), never the `B` a statement carries.
+- Ratchet takes the pending tree `(R, N)` of the finalisation it records from
+  the state it opens, and the coins delivered under `P` open under `P`'s
+  `(R, N)`. The mock relies on `P` binding the two; the MORPS Ratchet must
+  either check them equal or rely on `P` explicitly (multi-proof doc §2.1).
+- Genesis refuses a ledger with no block (`ℓ.N ≥ 1`), so `h(ℓ)` is defined.
 - `P` with `f = true` must accept any finalisation below the count `F`, not
   only the latest (multi-proof doc §2.2): shielded_csv re-delivers old coins
   this way and keeps no proofs.

@@ -6031,6 +6031,9 @@ mod tagged {
         fn verify_prepared(&self, _: &Prepared<Self>) -> bool {
             unimplemented!("{UNUSED}")
         }
+        fn uniqueness_window(&self) -> u32 {
+            self.0.uniqueness_window
+        }
     }
 }
 

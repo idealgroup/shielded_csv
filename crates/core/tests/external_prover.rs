@@ -166,6 +166,9 @@ impl AccountProver for Wrapped {
     fn verify_prepared(&self, prepared: &Prepared<Self>) -> bool {
         self.0.verify_prepared(&prepared_to(prepared))
     }
+    fn uniqueness_window(&self) -> u32 {
+        self.0.uniqueness_window
+    }
 }
 
 #[test]

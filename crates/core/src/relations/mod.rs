@@ -139,6 +139,10 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
     fn verify_account(&self, proof: &AccountValidityProof<Self>) -> bool;
     /// Decide a prepare proof's statement.
     fn verify_prepared(&self, prepared: &Prepared<Self>) -> bool;
+    /// The consensus uniqueness window `B` this prover proves and decides
+    /// under: what a coin's publication is checked against, never the window
+    /// a statement carries.
+    fn uniqueness_window(&self) -> u32;
 }
 
 /// Two ledgers on one chain, ordered by the prover — the witness bit of

@@ -638,5 +638,8 @@ mod shim {
         fn verify_prepared(&self, prepared: &Prepared<Self>) -> bool {
             !self.rejects && self.mock.verify_prepared(&prepared_to(prepared))
         }
+        fn uniqueness_window(&self) -> u32 {
+            self.mock.uniqueness_window
+        }
     }
 }

@@ -125,6 +125,10 @@ impl AccountProver for Mock {
         })
     }
 
+    fn uniqueness_window(&self) -> u32 {
+        self.uniqueness_window
+    }
+
     /// The statement's window is this one, and positive.
     fn verify_account(&self, proof: &AccountValidityProof) -> bool {
         proof.uniqueness_window == self.uniqueness_window && self.uniqueness_window != 0
