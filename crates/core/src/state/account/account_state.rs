@@ -1,19 +1,19 @@
 //! The account state and its committed record — the live, shipping account
 //! model.
 //!
-//! [`AccountRecord`] is the data that is committed and proven: owner, the
-//! ephemeral public keys in flight, balance, the roots of the two coin
-//! accumulators, and the ledger anchors. It carries no private key — the
-//! wallet re-derives those from its seed and rotation index.
+//! [`AccountRecord`] is the data that is committed and proven: MORPS's keys,
+//! ledger and coins records under one account commitment (MORPS
+//! `shielded-csv-compatibility.md` §3.3). It carries no key — only the
+//! nullifiers' digests; the wallet re-derives the keys from its seed and
+//! rotation index.
 //!
 //! [`AccountState`] is everything the owner holds for the account: the
-//! record, the coins behind its two roots, and the trees over those coins,
+//! record, the coins and finalisations behind its trees, and the trees,
 //! kept built. The shipping `Wallet` owns one and drives it (`send`,
-//! `receive`, `mint`, `update_ledger_state`, `ratchet`: one method a
-//! transition, each moving the state in place and returning the witness its
-//! relation takes, and [`AccountState::undo`] back to the prior record when
-//! the proof is refused), and takes from it the witnesses the relations
-//! need.
+//! `receive`, `mint`, `exclude`, `ratchet`: one method a transition, each
+//! moving the state in place and returning the witness its relation takes,
+//! and [`AccountState::undo`] back to the prior record when the proof is
+//! refused), and takes from it the witnesses the relations need.
 //!
 //! The exploratory trait-model wiring around the record — `impl State`,
 //! [`Validator`](crate::state::ledger::Validator), and the genesis/transition
@@ -23,15 +23,17 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use crate::claim::coin::{Coin, CoinId, ReceivedCoinsRoot, SentCoinsRoot, coin_identifier};
+use crate::claim::coin::{Coin, CoinId, PendingRoot, ReceivedCoinsRoot, coin_identifier};
 use crate::claim::sigil::AccountStateCommitment;
-use crate::hash::{Digest, hash};
-use crate::ledger::StateRoot;
+use crate::hash::{Digest, hash, kind};
+use crate::ledger::LedgerRef;
 use crate::ledger::accumulator::{
-    Accumulator, AppendOnlyAccumulator, NonInclusionAccumulator, ReceivedAbsence, ReceivedCoins,
-    RemovableAccumulator, SentCoins, SentFrontier, SentOpening,
+    Accumulator, AppendOnlyAccumulator, FinalisationOpening, Finalisations, FinalisationsFrontier,
+    InclusionAccumulator, NonInclusionAccumulator, PendingCoins, PendingFrontier, PendingOpening,
+    ReceivedAbsence, ReceivedCoins, RemovableAccumulator,
 };
-use crate::resource::id::{Address, PublicKey, tag};
+use crate::parameters::SEND_SLOTS;
+use crate::resource::id::{Address, tag};
 use crate::resource::value::Value;
 
 /// Why a balance operation was rejected.
@@ -46,9 +48,15 @@ pub enum BalanceError {
     WrongRecipient,
     /// The coin was already received by this account.
     AlreadyReceived,
-    /// The proof offered does not show the coin's identifier absent from the
-    /// received accumulator under its current root.
+    /// The proof offered does not show the coin's ID absent from the
+    /// received set under its current root.
     NotProvenUnreceived,
+    /// The pending tree has no room for another Send's slots.
+    PendingFull,
+    /// The finalisations tree has no room for another finalisation.
+    FinalisationsFull,
+    /// The received set has no room for another coin.
+    ReceivedFull,
 }
 
 impl std::fmt::Display for BalanceError {
@@ -61,6 +69,9 @@ impl std::fmt::Display for BalanceError {
             BalanceError::NotProvenUnreceived => {
                 "coin is not proven unreceived under the account's received root"
             }
+            BalanceError::PendingFull => "the pending tree is full",
+            BalanceError::FinalisationsFull => "the finalisations tree is full",
+            BalanceError::ReceivedFull => "the received set is full",
         };
         f.write_str(msg)
     }
@@ -68,197 +79,299 @@ impl std::fmt::Display for BalanceError {
 
 impl std::error::Error for BalanceError {}
 
-/// The committed account record: the data that is persisted and proven, and
-/// what [`Self::commit`] hashes.
+/// A finalisation: the pending tree one sigil finalised and the ledger it
+/// was published in, the leaf
 ///
-/// It holds **no private key**. Two ephemeral keys pass through it as public
-/// halves — [`Self::pubkey`] (exposed by this state's own spend) and
-/// [`Self::nullifier_pubkey`] (the one after) — while the secrets stay with
-/// whoever can derive them: the wallet, from its seed and rotation index.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AccountRecord {
-    /// The account's **identity**: its account id `H(0x01 ‖ accumulator ‖ P ‖
-    /// salt)` ([`IDSeed::identity`](crate::resource::id::IDSeed::identity)),
-    /// which all of its addresses open to.
-    ///
-    /// This is one pinned value, not one address — an account has arbitrarily
-    /// many diversified addresses, and each is `H(identity ‖ blind_i)`. Pinning
-    /// the identity in the committed state is what makes the receive check an
-    /// *equality against this account* rather than "any opening the caller can
-    /// produce"; see [`Self::receive`].
-    pub identity: Digest,
-    /// Account balance in the current account state.
-    pub balance: Value,
-    /// The ephemeral public key this state's own spend exposes — the
-    /// nullifier the next sigil publishes.
-    ///
-    /// With [`Self::nullifier_pubkey`] this is the front of the account's key
-    /// schedule: spending next, and upcoming. Each ratchet shifts them down
-    /// one slot. The key this state's own spend just exposed is not carried
-    /// here — it is recoverable from the wallet's seed and rotation index
-    /// (see `Wallet::last_nullifier`).
-    pub pubkey: PublicKey,
-    /// The ephemeral public key that succeeds [`Self::pubkey`] — promoted to
-    /// `pubkey` at the next ratchet, and exposed by the spend after this one.
-    ///
-    /// Naming a key one state before it is exposed is what gives it a provable
-    /// birth point: by the time a sigil reveals it, an earlier committed state
-    /// already contained it, so the exclusion range proving it unspent starts
-    /// somewhere both sides can pin.
-    ///
-    /// Only the public half is here: no relation uses a private key. The
-    /// wallet re-derives the whole schedule from its seed and rotation index
-    /// (`IDSeed::ephemeral_privkey`).
-    pub nullifier_pubkey: PublicKey,
-    /// The latest ledger root this account knows of. Moves only forward, and
-    /// only against a proof that the new root contains it — the spec's
-    /// *"constrain `σ.ledgerState` to be in the history of `ℓ`"*, checked by
-    /// `check_ledger_state_advance` in
-    /// [`update_ledger_state`](crate::relations::state_transition::update_ledger_state)
-    /// wherever it moves.
-    pub ledger_state: StateRoot,
-    /// The ledger root in which this account state was finalised — the
-    /// spec's `anchor`. A lifetime exclusion (non-inclusion) proof for the key
-    /// this state exposes starts here: the key cannot have appeared any
-    /// earlier than the point this state itself was finalised.
-    ///
-    /// A finalising transition sets this and [`Self::ledger_state`] to the
-    /// same root, the one the publication proof of its sigil is itself
-    /// verified against (`Π_publish.ledgerState`): publishing is both the
-    /// account's finalisation and the moment it demonstrably learns of that
-    /// root.
-    ///
-    /// The genesis account has no finalisation via a published sigil, so this
-    /// is instead the `ledger_accumulator` its `id` is bound to (again the
-    /// same value as `ledger_state`) — the point the account cannot have
-    /// existed any earlier than, per the ID binding.
-    pub anchor: StateRoot,
-    /// The root of the received-coins accumulator — the spec's
-    /// `incomingCoinAccumulator`: an indexed Merkle tree of the coin
-    /// identifiers' keys in arrival order ([`ReceivedCoins`]), so a repeated
-    /// identifier is refused by non-inclusion whatever payee or time it is
-    /// presented with. It binds the identifiers only: a coin's terms and
-    /// time are the [`AccountState`]'s, which holds the coins. Updated from
-    /// a proven insert ([`Self::receive`]).
-    pub received: ReceivedCoinsRoot,
-    /// The sent-coins accumulator — the spec's `sentCoins` and
-    /// `finalisedOutgoingCoins` in one append-only tree over every coin this
-    /// account has sent, in sending order ([`SentCoins`]) — reduced to its
-    /// frontier ([`SentFrontier`], the path of its first free position): the
-    /// root in the form that admits an append, so a coin is added without
-    /// the list ([`Self::send`]). The commitment binds the root, which binds
-    /// the count ([`Self::sent_root`]); a coin proof opens one leaf against
-    /// it. A leaf never changes once appended.
-    pub sent: SentFrontier,
+/// ```text
+/// H_FIN(pending.root ‖ published.root ‖ pending.n ‖ published.n)   // bytes 0–31, 32–63, 64–71, 72–79
+/// ```
+///
+/// a Ratchet appends to the account's finalisations (MORPS
+/// `shielded-csv-compatibility.md` §3.4). **Protocol format.**
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Finalisation {
+    pub pending: PendingRoot,
+    pub published: LedgerRef,
 }
 
-impl AccountRecord {
-    /// The genesis state for `identity`: zero balance, no coins, `anchor` and
-    /// `ledger_state` both set to `ledger_state` — there is no previous
-    /// finalisation to distinguish them yet.
-    ///
-    /// `pubkey` is the key this state's own spend exposes — the genesis key
-    /// `identity` binds — and `upcoming` the key that succeeds it. Both come
-    /// from the account's key schedule
-    /// ([`IDSeed::ephemeral_privkey`](crate::resource::id::IDSeed::ephemeral_privkey)),
-    /// which the wallet re-derives at will; only the public halves are state.
-    pub fn genesis(
-        identity: Digest,
-        pubkey: PublicKey,
-        upcoming: PublicKey,
-        ledger_state: StateRoot,
-    ) -> Self {
-        Self {
-            identity,
-            balance: Value::default(),
-            pubkey,
-            nullifier_pubkey: upcoming,
-            ledger_state,
-            anchor: ledger_state,
-            received: ReceivedCoinsRoot::empty(),
-            sent: SentFrontier::default(),
-        }
-    }
-
-    /// The root of the received-coins accumulator ([`Self::received`]).
-    pub fn received_root(&self) -> ReceivedCoinsRoot {
-        self.received
-    }
-
-    /// The root of the sent-coins accumulator, bound to its count. The empty
-    /// tree's root when nothing has been sent.
-    pub fn sent_root(&self) -> SentCoinsRoot {
-        SentCoinsRoot(SentCoins::frontier_root(&self.sent))
-    }
-
-    /// How many coins this account has sent — the index the next one takes.
-    pub fn sent_count(&self) -> u64 {
-        SentCoins::frontier_len(&self.sent)
-    }
-
-    /// Commitment to this account state, hidden by `blind`. It binds the
-    /// identity, balance, current and successor public keys, latest ledger
-    /// root, account anchor, and received and sent coin roots.
-    /// A sigil signs this commitment, and an account transition uses it in
-    /// its output proof statement.
-    ///
-    /// Every field is fixed-width, so the preimage needs no framing beyond
-    /// its tag ([`tag::ACCOUNT_COMMITMENT`]) and the length prefix the hash
-    /// itself applies.
-    ///
-    /// `blind` hides the *state*, and is a different secret from the per-index
-    /// address blinds
-    /// ([`IDSeed::address_blind`](crate::resource::id::IDSeed::address_blind)).
-    pub fn commit(&self, blind: u128) -> AccountStateCommitment {
-        AccountStateCommitment(hash(
-            tag::ACCOUNT_COMMITMENT,
-            &[
-                &self.identity,
-                &self.balance.0.to_le_bytes(),
-                &self.pubkey.to_bytes(),
-                &self.nullifier_pubkey.to_bytes(),
-                &self.ledger_state.digest(),
-                &self.anchor.digest(),
-                &self.received_root().digest(),
-                &self.sent_root().digest(),
-                &blind.to_le_bytes(),
-            ],
-        ))
-    }
-
-    /// A hash of the account state — identity, balance, and current public
-    /// key, under [`tag::ACCOUNT_STATE_HASH`] — used as the base preimage for
-    /// coin identifiers.
-    pub fn hash(&self) -> [u8; 32] {
+impl Finalisation {
+    /// Its leaf in the finalisations tree.
+    pub fn leaf(&self) -> Digest {
         hash(
-            tag::ACCOUNT_STATE_HASH,
+            kind::FIN,
             &[
-                &self.identity,
-                &self.balance.0.to_le_bytes(),
-                &self.pubkey.to_bytes(),
+                &self.pending.root,
+                &self.published.root,
+                &self.pending.n.to_le_bytes(),
+                &self.published.n.to_le_bytes(),
             ],
         )
     }
+}
 
-    /// Move `ledger_state` to `root`, every other field kept: the spec's
-    /// *Update ledger state*. That `root` extends the one held is the
-    /// caller's to prove
-    /// ([`update_ledger_state`](crate::relations::state_transition::update_ledger_state)).
-    pub fn update_ledger_state(&mut self, root: StateRoot) {
-        self.ledger_state = root;
+/// The committed account record: the data that is persisted and proven, and
+/// what [`Self::commit`] hashes.
+///
+/// It holds **no key**: [`Self::nf_cur`] and [`Self::nf_next`] are the
+/// digests of the nullifiers this state's own spend and the one after it
+/// expose ([`Nullifier::digest`](crate::claim::sigil::Nullifier::digest)),
+/// and the secrets stay with whoever can derive them: the wallet, from its
+/// seed and rotation index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountRecord {
+    /// The account's **identity**, its ID
+    /// ([`identity`](crate::resource::id::identity)), which all of its
+    /// addresses open to: one pinned value, so the receive check is an
+    /// equality against this account; see [`Self::receive`].
+    pub identity: Digest,
+    /// The digest of the nullifier this state's own spend exposes, the
+    /// next sigil's.
+    pub nf_cur: Digest,
+    /// The digest of the nullifier after it, promoted to [`Self::nf_cur`]
+    /// at the next ratchet. Naming a key one state before it is exposed is
+    /// what gives it a birth point: the anchor it is excluded from.
+    pub nf_next: Digest,
+    /// The latest ledger this account knows of. Moves only to a ledger on
+    /// one chain with it, newer or older, against a prefix proof
+    /// ([`Chain`](crate::relations::Chain)).
+    pub ledger_state: LedgerRef,
+    /// The ledger through which [`Self::nf_cur`] is proven unpublished since
+    /// the account's last finalisation (MORPS
+    /// `shielded-csv-compatibility.md` §3.3): a ratchet sets it to the
+    /// publication ledger, and an exclusion moves it over blocks it proves
+    /// free of the key. Every valid state holds it a prefix of
+    /// [`Self::ledger_state`].
+    pub anchor: LedgerRef,
+    /// The finalisations, one a ratchet, reduced to the tree's frontier:
+    /// the record commits to the root and count.
+    pub finalisations: FinalisationsFrontier,
+    /// The received set, keyed by coin ID in arrival order.
+    pub received: ReceivedCoinsRoot,
+    /// The pending tree — the coins sent since the last finalisation, in
+    /// sending order, fillers included — reduced to its frontier.
+    pub pending: PendingFrontier,
+    /// Account balance in the current account state.
+    pub balance: Value,
+}
+
+impl AccountRecord {
+    /// The genesis state for `identity`: zero balance, no coins and no
+    /// finalisation, `anchor` and `ledger_state` both at `ledger`.
+    ///
+    /// `nf_cur` is the digest of the key this state's own spend exposes —
+    /// the genesis key `identity` binds — and `nf_next` that of the key
+    /// that succeeds it.
+    pub fn genesis(identity: Digest, nf_cur: Digest, nf_next: Digest, ledger: LedgerRef) -> Self {
+        Self {
+            identity,
+            nf_cur,
+            nf_next,
+            ledger_state: ledger,
+            anchor: ledger,
+            finalisations: FinalisationsFrontier::default(),
+            received: ReceivedCoinsRoot::empty(),
+            pending: PendingFrontier::default(),
+            balance: Value::default(),
+        }
     }
 
-    /// The ratchet once this state's sigil landed under `published_at`: the
-    /// key schedule shifts down one slot (`pubkey` takes `nullifier_pubkey`,
-    /// and `upcoming` follows it), `anchor` and `ledger_state` both move to
-    /// `published_at`. The checks
-    /// that make it a valid ratchet are
+    /// The pending tree's root and count.
+    pub fn pending_root(&self) -> PendingRoot {
+        let (root, n) = self.pending.reference();
+        PendingRoot { root, n }
+    }
+
+    /// How many finalisations the account holds — the index the next one
+    /// takes.
+    pub fn finalised_count(&self) -> u64 {
+        Finalisations::frontier_len(&self.finalisations)
+    }
+
+    /// Commitment to this account state, hidden by `blind`: the proven
+    /// record
+    ///
+    /// ```text
+    /// cm = H_ACCOUNT(keys ‖ ledger ‖ coins ‖ blind)   // bytes 0–31, 32–63, 64–95, 96–111
+    /// keys   = H_KEYS(identity ‖ nf_cur ‖ nf_next)
+    /// ledger = H_ACCOUNT_LEDGER(ledger_state.root ‖ anchor.root ‖ finalisations.root
+    ///                           ‖ ledger_state.n ‖ anchor.n ‖ finalisations.n)
+    /// coins  = H_COINS(received.root ‖ pending.root ‖ balance ‖ received.n ‖ pending.n)
+    /// ```
+    ///
+    /// (MORPS `shielded-csv-compatibility.md` §3.3). A sigil signs it, and an
+    /// account transition's proof states it. `blind` hides the *state*,
+    /// and is a different secret from the per-index address blinds.
+    /// **Protocol format.**
+    pub fn commit(&self, blind: u128) -> AccountStateCommitment {
+        let keys = hash(kind::KEYS, &[&self.identity, &self.nf_cur, &self.nf_next]);
+        let (finalisations, count) = self.finalisations.reference();
+        let ledger = hash(
+            kind::ACCOUNT_LEDGER,
+            &[
+                &self.ledger_state.root,
+                &self.anchor.root,
+                &finalisations,
+                &self.ledger_state.n.to_le_bytes(),
+                &self.anchor.n.to_le_bytes(),
+                &count.to_le_bytes(),
+            ],
+        );
+        let pending = self.pending_root();
+        let coins = hash(
+            kind::COINS,
+            &[
+                &self.received.root,
+                &pending.root,
+                &self.balance.0.to_le_bytes(),
+                &self.received.n.to_le_bytes(),
+                &pending.n.to_le_bytes(),
+            ],
+        );
+        AccountStateCommitment(hash(
+            kind::ACCOUNT,
+            &[&keys, &ledger, &coins, &blind.to_le_bytes()],
+        ))
+    }
+
+    /// A hash of the account state — identity, balance, and current
+    /// nullifier digest, under [`tag::ACCOUNT_STATE_HASH`] — the base of the
+    /// tags a wallet picks ([`coin_identifier`]). No proof opens it.
+    pub fn hash(&self) -> [u8; 32] {
+        hash(
+            tag::ACCOUNT_STATE_HASH,
+            &[&self.identity, &self.balance.0.to_le_bytes(), &self.nf_cur],
+        )
+    }
+
+    /// The coins a Send of `payments` appends: one coin a payment, its tag
+    /// [`coin_identifier`] of this state's hash and the coin's index in the
+    /// pending tree, and fillers in the slots left.
+    ///
+    /// # Panics
+    ///
+    /// Past [`SEND_SLOTS`] payments.
+    pub fn coins_for(&self, payments: &[(Address, Value)]) -> [Coin; SEND_SLOTS] {
+        assert!(
+            payments.len() <= SEND_SLOTS,
+            "a Send has {SEND_SLOTS} slots"
+        );
+        let (hash, start) = (self.hash(), self.pending_root().n);
+        let mut coins = [Coin::filler(); SEND_SLOTS];
+        for (slot, ((recipient, amount), coin)) in payments.iter().zip(&mut coins).enumerate() {
+            *coin = Coin {
+                tag: coin_identifier(hash, start + slot as u64, *recipient, *amount),
+                recipient: *recipient,
+                amount: *amount,
+                ..Coin::filler()
+            };
+        }
+        coins
+    }
+
+    /// Send `coins` (MORPS `shielded-csv-compatibility.md` §4.3): each
+    /// amount debited, and the coins' leaves appended to the pending tree
+    /// through its frontier. Refused with the record unchanged.
+    pub fn send(&mut self, coins: &[Coin; SEND_SLOTS]) -> Result<(), BalanceError> {
+        let mut next = self.clone();
+        for coin in coins {
+            if !coin.amount.in_range() {
+                return Err(BalanceError::Overflow);
+            }
+            next.balance = next
+                .balance
+                .checked_sub(coin.amount)
+                .ok_or(BalanceError::InsufficientBalance)?;
+            next.pending = PendingCoins::root_after_append(
+                &PendingCoins::frontier_root(&next.pending),
+                &coin.outgoing_leaf(),
+                &next.pending,
+            )
+            .ok_or(BalanceError::PendingFull)?
+            .1;
+        }
+        *self = next;
+        Ok(())
+    }
+
+    /// Receive `coin`, addressed to this account under `blind` and timed at
+    /// `time`, crediting the balance and moving the ledger state to
+    /// `ledger_state`, the newer of the two.
+    ///
+    /// The address check is an **identity-equality opening**:
+    /// `coin.recipient` must equal `H_ADDRESS(identity ‖ blind)` for *this*
+    /// account's pinned identity, with only the blind supplied by the caller,
+    /// so knowing another account's identity and blinds does not let this
+    /// account credit a coin addressed to them.
+    ///
+    /// Receiving the same coin twice is refused by non-inclusion of its ID
+    /// in the received set, which `absence` must prove under the current
+    /// root, appending at the set's next index
+    /// ([`AccountState::received_absence`] produces it); a proof that does
+    /// not — stale, malformed, or for another root — is refused as
+    /// [`BalanceError::NotProvenUnreceived`].
+    pub fn receive(
+        &mut self,
+        coin: &Coin,
+        blind: &Digest,
+        absence: &ReceivedAbsence,
+        ledger_state: LedgerRef,
+    ) -> Result<(), BalanceError> {
+        if coin.recipient != Address::open(&self.identity, blind) {
+            return Err(BalanceError::WrongRecipient);
+        }
+        if absence.append.index != self.received.n {
+            return Err(BalanceError::NotProvenUnreceived);
+        }
+        let root =
+            ReceivedCoins::root_after_insert(&self.received.root, &coin.id(), &coin.id(), absence)
+                .ok_or(BalanceError::NotProvenUnreceived)?;
+        self.balance = self
+            .balance
+            .checked_add(coin.amount)
+            .ok_or(BalanceError::Overflow)?;
+        self.received = ReceivedCoinsRoot {
+            root,
+            n: self.received.n + 1,
+        };
+        self.ledger_state = ledger_state;
+        Ok(())
+    }
+
+    /// Exclude (MORPS `shielded-csv-compatibility.md` §4.2): the anchor moves
+    /// to `to`, and the ledger state to `ledger_state`, the newer of the two.
+    /// The checks that make it valid are
+    /// [`exclude`](crate::relations::state_transition::exclude)'s.
+    pub fn exclude(&mut self, to: LedgerRef, ledger_state: LedgerRef) {
+        self.anchor = to;
+        self.ledger_state = ledger_state;
+    }
+
+    /// The ratchet once this state's sigil was published in `published`
+    /// (MORPS `shielded-csv-compatibility.md` §4.6): the pending tree's
+    /// finalisation appended and the tree reset, the key schedule shifted
+    /// down one slot (`nf_cur` takes `nf_next`, and `nf_next` follows), and
+    /// `anchor` and `ledger_state` both at `published`. Refused with the
+    /// record unchanged when the finalisations are full. The checks that
+    /// make it a valid ratchet are
     /// [`ratchet`](crate::relations::state_transition::ratchet)'s.
-    pub fn ratchet(&mut self, upcoming: PublicKey, published_at: StateRoot) {
-        self.pubkey = self.nullifier_pubkey;
-        self.nullifier_pubkey = upcoming;
-        self.anchor = published_at;
-        self.ledger_state = published_at;
+    pub fn ratchet(&mut self, nf_next: Digest, published: LedgerRef) -> Result<(), BalanceError> {
+        let finalisation = Finalisation {
+            pending: self.pending_root(),
+            published,
+        };
+        self.finalisations = Finalisations::root_after_append(
+            &Finalisations::frontier_root(&self.finalisations),
+            &finalisation.leaf(),
+            &self.finalisations,
+        )
+        .ok_or(BalanceError::FinalisationsFull)?
+        .1;
+        self.pending = PendingFrontier::default();
+        self.nf_cur = self.nf_next;
+        self.nf_next = nf_next;
+        self.anchor = published;
+        self.ledger_state = published;
+        Ok(())
     }
 
     /// Credit `amount` to the balance out of thin air — a bootstrap for the demo
@@ -270,162 +383,103 @@ impl AccountRecord {
             .ok_or(BalanceError::Overflow)?;
         Ok(())
     }
+}
 
-    /// Spend `amount` to `recipient`, debiting the balance and returning the
-    /// coin. Its identifier binds the post-debit account-state hash, the coin's
-    /// index, and the payee and amount — see [`coin_identifier`]. The coin's
-    /// leaf is appended to the sent accumulator through its frontier; the
-    /// coin itself is the caller's to keep.
-    pub fn send(&mut self, recipient: Address, amount: Value) -> Result<Coin, BalanceError> {
-        if !amount.in_range() {
-            return Err(BalanceError::Overflow);
-        }
-        self.balance = self
-            .balance
-            .checked_sub(amount)
-            .ok_or(BalanceError::InsufficientBalance)?;
-        let identifier = coin_identifier(self.hash(), self.sent_count(), recipient, amount);
-        let coin = Coin {
-            identifier,
-            recipient,
-            amount,
-            // A sent coin is never timed in its sender's accumulator.
-            anchor: crate::ledger::StateRoot::empty(),
-        };
-        self.sent = SentCoins::root_after_append(
-            &self.sent_root().digest(),
-            &coin.outgoing_leaf(),
-            &self.sent,
-        )
-        .expect("a state's sent frontier is its sent root's")
-        .1;
-        Ok(coin)
-    }
-
-    /// Receive a coin addressed to this account under `blind`,
-    /// crediting the balance. Rejects a coin for another account or one
-    /// already received.
-    ///
-    /// The check is the spec's transition-4 condition — *"verify recipient:
-    /// Address belongs to current account"* — as an **identity-equality
-    /// opening**: `coin.recipient` must equal `H_ADDRESS(identity ‖ blind)` for
-    /// *this* account's pinned identity, with only the blind supplied by the
-    /// caller.
-    ///
-    /// That shape is deliberate. Knowing another account's identity digest and
-    /// blinds does not let this account credit a coin addressed to them: the
-    /// identity half is read from the state being mutated, never from the
-    /// caller. Knowledge is not the credential — the account being credited is.
-    /// (A wallet finds the right `blind` by scanning the indices it has issued;
-    /// see the wallet's `receive`.)
-    ///
-    /// Receiving the *same* coin twice is a separate check — non-inclusion
-    /// of the coin's identifier in the received accumulator, which `absence`
-    /// must prove under the current root ([`AccountState::received_absence`]
-    /// produces it from the coins the account holds). The same proof then yields the
-    /// root with the coin's leaf inserted. A coin is the same coin by its
-    /// identifier, whatever address or time it is presented with; a proof
-    /// that does not show the identifier absent — stale, malformed, or for
-    /// another root — is refused as [`BalanceError::NotProvenUnreceived`].
-    pub fn receive(
-        &mut self,
-        coin: &Coin,
-        blind: &Digest,
-        absence: &ReceivedAbsence,
-    ) -> Result<(), BalanceError> {
-        if coin.recipient != Address::open(&self.identity, blind) {
-            return Err(BalanceError::WrongRecipient);
-        }
-        let received = ReceivedCoins::root_after_insert(
-            &self.received.digest(),
-            &ReceivedCoins::key_of(&coin.identifier),
-            &coin.received_leaf(),
-            absence,
-        )
-        .ok_or(BalanceError::NotProvenUnreceived)?;
-        self.balance = self
-            .balance
-            .checked_add(coin.amount)
-            .ok_or(BalanceError::Overflow)?;
-        self.received = ReceivedCoinsRoot(received);
-        Ok(())
-    }
+/// The newer of two ledgers on one chain: the one with more blocks.
+fn newer(a: LedgerRef, b: LedgerRef) -> LedgerRef {
+    if b.n > a.n { b } else { a }
 }
 
 /// The account state: everything the owner holds for the account — its
-/// committed [`AccountRecord`], the coins behind the record's two roots, and
-/// the trees over those coins.
+/// committed [`AccountRecord`], the coins and finalisations behind the
+/// record's trees, and the trees.
 ///
 /// The trees are derived data: built once from the coins when the state is
-/// opened ([`Self::new`]), then advanced in place with each coin sent or
-/// received, and read for every absence proof and opening, so nothing
-/// rebuilds a tree from the coin lists. They are not serialised, and
-/// equality ignores them (it compares the record and the coins, which
-/// determine them). Debug shows the record and the coin counts, not the
-/// coins. They sit behind a lock that is never contended, so the state is
-/// `Sync` while the trees' stores are not. A clone is an independent deep
-/// copy, trees included, made without hashing.
+/// opened ([`Self::new`]), then advanced in place with each transition, and
+/// read for every absence proof and opening, so nothing rebuilds a tree from
+/// the lists but an opening of a finalised batch. They are not serialised,
+/// and equality ignores them (it compares the record and the lists, which
+/// determine them). Debug shows the record and the list lengths. They sit
+/// behind a lock that is never contended, so the state is `Sync` while the
+/// trees' stores are not. A clone is an independent deep copy, trees
+/// included, made without hashing.
 ///
-/// It holds no private key, no blind and no proof. A transition —
-/// [`Self::send`], [`Self::receive`], [`Self::mint`],
-/// [`Self::update_ledger_state`], [`Self::ratchet`] — moves the state in
-/// place and returns the witness its relation takes beside the records; a
-/// refused one leaves the state unchanged. A caller keeps the record from
-/// before the move to prove the move from, and returns to it with
-/// [`Self::undo`] if the proof is refused.
+/// It holds no key, no blind and no proof. A transition — [`Self::send`],
+/// [`Self::receive`], [`Self::mint`], [`Self::exclude`], [`Self::ratchet`]
+/// — moves the state in place and returns the witness its relation takes
+/// beside the records; a refused one leaves the state unchanged. A caller
+/// keeps the record from before the move to prove the move from, and
+/// returns to it with [`Self::undo`] if the proof is refused.
 pub struct AccountState {
     record: AccountRecord,
     /// The coins received, in order: what a fork rollback would read.
     received_coins: Vec<Coin>,
-    /// Every coin sent, in sending order.
+    /// Every coin sent, fillers included, in sending order: each
+    /// finalisation's batch in turn, then the pending tree's coins.
     sent_coins: Vec<Coin>,
-    /// The trees over the coins.
+    /// The finalisations, in order.
+    finalisations: Vec<Finalisation>,
+    /// The trees over them.
     trees: Mutex<Trees>,
 }
 
-/// The trees an [`AccountState`] keeps over its coins.
+/// The trees an [`AccountState`] keeps.
 #[derive(Clone)]
 struct Trees {
-    /// The received-coins set, rooted at the record's
-    /// [`AccountRecord::received`].
+    /// The received set, rooted at the record's [`AccountRecord::received`].
     received: ReceivedCoins,
-    /// The sent-coins tree, whose frontier is the record's
-    /// [`AccountRecord::sent`].
-    sent: SentCoins,
+    /// The pending tree, whose frontier is the record's
+    /// [`AccountRecord::pending`].
+    pending: PendingCoins,
+    /// The finalisations, whose frontier is the record's
+    /// [`AccountRecord::finalisations`].
+    finalisations: Finalisations,
+}
+
+/// The number of coins the finalised batches hold: where the pending tree's
+/// coins start among the sent coins.
+fn finalised_coins(finalisations: &[Finalisation]) -> usize {
+    finalisations.iter().map(|f| f.pending.n as usize).sum()
+}
+
+/// The pending tree over `coins`.
+fn pending_tree(coins: &[Coin]) -> PendingCoins {
+    let mut tree = PendingCoins::default();
+    tree.batch_append(coins.iter().map(Coin::outgoing_leaf));
+    tree
 }
 
 impl Trees {
-    /// The trees over these coins; `None` unless they are `record`'s: the
-    /// received root and the sent frontier theirs.
-    fn of(record: &AccountRecord, received_coins: &[Coin], sent_coins: &[Coin]) -> Option<Self> {
+    /// The trees over these lists; `None` unless they are `record`'s.
+    fn of(
+        record: &AccountRecord,
+        received_coins: &[Coin],
+        sent_coins: &[Coin],
+        finalisations: &[Finalisation],
+    ) -> Option<Self> {
         let mut received = ReceivedCoins::default();
         for coin in received_coins {
-            received.insert(
-                &ReceivedCoins::key_of(&coin.identifier),
-                &coin.received_leaf(),
-            );
+            received.insert(&coin.id(), &coin.id());
         }
-        let mut sent = SentCoins::default();
-        sent.batch_append(sent_coins.iter().map(Coin::outgoing_leaf));
-        (record.received.digest() == received.get_root() && record.sent == sent.frontier())
-            .then_some(Self { received, sent })
+        let mut tree = Finalisations::default();
+        tree.batch_append(finalisations.iter().map(Finalisation::leaf));
+        let trees = Self {
+            received,
+            pending: pending_tree(sent_coins.get(finalised_coins(finalisations)..)?),
+            finalisations: tree,
+        };
+        trees.are_of(record).then_some(trees)
     }
 
-    /// Non-inclusion of `identifier` in the received set, as the proof of
-    /// its insert; `None` if it is there, or the set is full.
-    fn received_absence(&self, identifier: &CoinId) -> Option<ReceivedAbsence> {
-        let key = ReceivedCoins::key_of(identifier);
-        self.received
-            .retrieve(&key)
-            .is_none()
-            .then(|| self.received.get_insert_proof(&key))
-            .flatten()
-    }
-
-    /// Whether these are `record`'s trees: its received root and sent
-    /// frontier.
+    /// Whether these are `record`'s trees.
     fn are_of(&self, record: &AccountRecord) -> bool {
-        record.received.digest() == self.received.get_root() && record.sent == self.sent.frontier()
+        record.received
+            == (ReceivedCoinsRoot {
+                root: self.received.get_root(),
+                n: self.received.len() as u64 + 1,
+            })
+            && record.pending == self.pending.frontier()
+            && record.finalisations == self.finalisations.frontier()
     }
 
     /// The trees behind `lock`, held exclusively. Nothing is left
@@ -436,19 +490,22 @@ impl Trees {
 }
 
 impl AccountState {
-    /// The state of `record` holding these coins, its trees built once from
-    /// them; `None` unless they are the record's coins: the received root
-    /// and the sent frontier theirs.
+    /// The state of `record` holding these lists, its trees built once from
+    /// them; `None` unless they are the record's: the received set, the
+    /// pending tree (the sent coins past the finalised batches) and the
+    /// finalisations its roots.
     pub fn new(
         record: AccountRecord,
         received_coins: Vec<Coin>,
         sent_coins: Vec<Coin>,
+        finalisations: Vec<Finalisation>,
     ) -> Option<Self> {
-        let trees = Trees::of(&record, &received_coins, &sent_coins)?;
+        let trees = Trees::of(&record, &received_coins, &sent_coins, &finalisations)?;
         Some(Self {
             record,
             received_coins,
             sent_coins,
+            finalisations,
             trees: Mutex::new(trees),
         })
     }
@@ -463,9 +520,14 @@ impl AccountState {
         &self.received_coins
     }
 
-    /// Every coin sent, in order.
+    /// Every coin sent, fillers included, in order.
     pub fn sent_coins(&self) -> &[Coin] {
         &self.sent_coins
+    }
+
+    /// The finalisations, in order.
+    pub fn finalisations(&self) -> &[Finalisation] {
+        &self.finalisations
     }
 
     /// The trees, locked for reading.
@@ -474,66 +536,99 @@ impl AccountState {
         self.trees.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Non-inclusion of `identifier` among the received coins, verifiable
-    /// under the record's received root — the witness
-    /// [`AccountRecord::receive`] and the incoming-coin relation take.
-    /// `None` if a coin with that identifier has been received.
-    pub fn received_absence(&self, identifier: &CoinId) -> Option<ReceivedAbsence> {
-        self.trees().received_absence(identifier)
+    /// Non-inclusion of `id` in the received set, as the proof of its
+    /// insert — the witness [`AccountRecord::receive`] and the receive
+    /// relation take. `None` if a coin with that ID has been received, or
+    /// the set is full.
+    pub fn received_absence(&self, id: &CoinId) -> Option<ReceivedAbsence> {
+        let trees = self.trees();
+        trees
+            .received
+            .retrieve(id)
+            .is_none()
+            .then(|| trees.received.get_insert_proof(id))
+            .flatten()
     }
 
-    /// The opening of sent coin `index` under the sent root as it stood
-    /// after the first `count` coins — the root a prepared sigil exposed —
-    /// verifiable with
-    /// [`InclusionAccumulator::verify_inclusion_at`](crate::ledger::accumulator::InclusionAccumulator::verify_inclusion_at). `None`
-    /// unless `index < count <= ` the sent count.
-    pub fn sent_opening(&self, index: u64, count: u64) -> Option<SentOpening> {
-        self.trees().sent.get_inclusion_proof_as_of(index, count)
+    /// The opening of sent coin `index` (an index of [`Self::sent_coins`])
+    /// in the pending tree it was sent into, the current one or a finalised
+    /// batch's, which is rebuilt for it. `None` past the sent coins.
+    pub fn sent_opening(&self, index: u64) -> Option<PendingOpening> {
+        let index = usize::try_from(index).ok()?;
+        let mut start = 0;
+        for finalisation in &self.finalisations {
+            let end = start + finalisation.pending.n as usize;
+            if index < end {
+                return pending_tree(&self.sent_coins[start..end])
+                    .get_inclusion_proof(&((index - start) as u64));
+            }
+            start = end;
+        }
+        self.trees()
+            .pending
+            .get_inclusion_proof(&((index.checked_sub(start)?) as u64))
     }
 
-    /// The sent root as it stood after the first `count` coins — the root a
-    /// prepared sigil exposed. `None` unless `count <= ` the sent count.
-    pub fn sent_root_as_of(&self, count: u64) -> Option<SentCoinsRoot> {
-        self.trees().sent.get_root_as_of(count).map(SentCoinsRoot)
+    /// The opening of finalisation `index` in the finalisations tree — the
+    /// witness a prepare proof of an old batch takes. `None` past them.
+    pub fn finalisation_opening(&self, index: u64) -> Option<FinalisationOpening> {
+        self.trees().finalisations.get_inclusion_proof(&index)
     }
 
-    /// Spend `amount` to `recipient` ([`AccountRecord::send`]): the coin is
-    /// appended to the sent coins and their tree, and returned — the witness
-    /// the outgoing-coin relation takes. Refused with the state unchanged.
-    pub fn send(&mut self, recipient: Address, amount: Value) -> Result<Coin, BalanceError> {
-        let coin = self.record.send(recipient, amount)?;
+    /// Send `payments` ([`AccountRecord::coins_for`],
+    /// [`AccountRecord::send`]): the coins appended to the sent coins and
+    /// the pending tree, and returned — the witness the Send relation takes.
+    /// Refused with the state unchanged.
+    ///
+    /// # Panics
+    ///
+    /// Past [`SEND_SLOTS`] payments.
+    pub fn send(
+        &mut self,
+        payments: &[(Address, Value)],
+    ) -> Result<[Coin; SEND_SLOTS], BalanceError> {
+        let coins = self.record.coins_for(payments);
+        self.record.send(&coins)?;
         let trees = Trees::held(&mut self.trees);
-        trees.sent.append(coin.outgoing_leaf());
-        self.sent_coins.push(coin);
+        trees
+            .pending
+            .batch_append(coins.iter().map(Coin::outgoing_leaf));
+        self.sent_coins.extend(coins);
         debug_assert!(
             trees.are_of(&self.record),
             "a send moves tree and record together"
         );
-        Ok(coin)
+        Ok(coins)
     }
 
-    /// Receive `coin`, addressed to this account under `blind`
-    /// ([`AccountRecord::receive`]), proven unreceived from the received
-    /// set: the coin is inserted into the received coins and their set, and
-    /// the absence proof the insert was made under returned — the witness
-    /// the incoming-coin relation takes. A coin already received is refused
-    /// as [`BalanceError::AlreadyReceived`]; any refusal leaves the state
+    /// Receive `coin`, addressed to this account under `blind` and timed at
+    /// `time` ([`AccountRecord::receive`]), proven unreceived from the
+    /// received set: the coin is inserted into the received coins and their
+    /// set, the ledger state moved to the newer of it and `time`, and the
+    /// absence proof the insert was made under returned — the witness the
+    /// receive relation takes. A coin already received is refused as
+    /// [`BalanceError::AlreadyReceived`], one past the set's capacity as
+    /// [`BalanceError::ReceivedFull`]; any refusal leaves the state
     /// unchanged.
     pub fn receive(
         &mut self,
         coin: &Coin,
         blind: &Digest,
+        time: LedgerRef,
     ) -> Result<ReceivedAbsence, BalanceError> {
         let trees = Trees::held(&mut self.trees);
+        if trees.received.retrieve(&coin.id()).is_some() {
+            return Err(BalanceError::AlreadyReceived);
+        }
         let absence = trees
-            .received_absence(&coin.identifier)
-            .ok_or(BalanceError::AlreadyReceived)?;
-        self.record.receive(coin, blind, &absence)?;
-        trees.received.insert(
-            &ReceivedCoins::key_of(&coin.identifier),
-            &coin.received_leaf(),
-        );
-        self.received_coins.push(*coin);
+            .received
+            .get_insert_proof(&coin.id())
+            .ok_or(BalanceError::ReceivedFull)?;
+        let ledger_state = newer(self.record.ledger_state, time);
+        self.record.receive(coin, blind, &absence, ledger_state)?;
+        trees.received.insert(&coin.id(), &coin.id());
+        self.received_coins
+            .push(coin.anchored(crate::ledger::StateRoot::of(&time)));
         debug_assert!(
             trees.are_of(&self.record),
             "a receive moves set and record together"
@@ -547,40 +642,60 @@ impl AccountState {
         self.record.mint(amount)
     }
 
-    /// Move the ledger state to `root` ([`AccountRecord::update_ledger_state`]).
-    pub fn update_ledger_state(&mut self, root: StateRoot) {
-        self.record.update_ledger_state(root);
+    /// Move the anchor to `to`, and the ledger state to the newer of the
+    /// two ([`AccountRecord::exclude`]).
+    pub fn exclude(&mut self, to: LedgerRef) {
+        let ledger_state = newer(self.record.ledger_state, to);
+        self.record.exclude(to, ledger_state);
     }
 
-    /// Ratchet on a publication under `published_at`
-    /// ([`AccountRecord::ratchet`]).
-    pub fn ratchet(&mut self, upcoming: PublicKey, published_at: StateRoot) {
-        self.record.ratchet(upcoming, published_at);
+    /// Ratchet on a publication in `published` ([`AccountRecord::ratchet`]):
+    /// the finalisation appended to the finalisations and their tree, and
+    /// the pending tree started afresh. Refused with the state unchanged.
+    pub fn ratchet(&mut self, nf_next: Digest, published: LedgerRef) -> Result<(), BalanceError> {
+        let finalisation = Finalisation {
+            pending: self.record.pending_root(),
+            published,
+        };
+        self.record.ratchet(nf_next, published)?;
+        let trees = Trees::held(&mut self.trees);
+        trees.finalisations.append(finalisation.leaf());
+        trees.pending = PendingCoins::default();
+        self.finalisations.push(finalisation);
+        debug_assert!(
+            trees.are_of(&self.record),
+            "a ratchet moves trees and record together"
+        );
+        Ok(())
     }
 
     /// Return to `prior`, the record this state held before its last
-    /// transition, the coins that transition added removed from the coins
-    /// and their trees: the sent coins past `prior`'s sent count, and the
-    /// last received coin when `prior`'s received root is not the one held.
-    /// A transition followed by moves of the record alone (a receive placed
-    /// onto its coin's time) is undone by one call to the record before it.
-    /// `prior` must be a record this state held, after which it received at
-    /// most one coin.
+    /// transition, the coins and finalisation that transition added removed
+    /// from the lists and their trees: a finalisation past `prior`'s count
+    /// (its batch pending again), the sent coins past `prior`'s pending
+    /// count, and the last received coin when `prior`'s received set is not
+    /// the one held. A transition followed by moves of the record alone is
+    /// undone by one call to the record before it. `prior` must be a record
+    /// this state held, after which it received at most one coin.
     pub fn undo(&mut self, prior: AccountRecord) {
         let trees = Trees::held(&mut self.trees);
-        let sent = prior.sent_count();
-        if sent < self.record.sent_count() {
-            self.sent_coins.truncate(sent as usize);
+        let finalised = prior.finalised_count() as usize;
+        if finalised < self.finalisations.len() {
+            self.finalisations.truncate(finalised);
             trees
-                .sent
-                .truncate_to(sent)
+                .finalisations
+                .truncate_to(finalised as u64)
                 .expect("an in-memory tree truncates to an earlier size");
+        }
+        let start = finalised_coins(&self.finalisations);
+        self.sent_coins
+            .truncate(start + prior.pending_root().n as usize);
+        if trees.pending.frontier() != prior.pending {
+            trees.pending = pending_tree(&self.sent_coins[start..]);
         }
         if prior.received != self.record.received {
             let coin = self.received_coins.pop().expect("a received coin to undo");
-            trees
-                .received
-                .remove(&ReceivedCoins::key_of(&coin.identifier));
+            trees.received.remove(&coin.id());
         }
         debug_assert!(
             trees.are_of(&prior),
@@ -590,7 +705,7 @@ impl AccountState {
     }
 }
 
-/// An independent deep copy: the record, the coins, and the trees, copied
+/// An independent deep copy: the record, the lists, and the trees, copied
 /// without hashing.
 impl Clone for AccountState {
     fn clone(&self) -> Self {
@@ -598,18 +713,20 @@ impl Clone for AccountState {
             record: self.record.clone(),
             received_coins: self.received_coins.clone(),
             sent_coins: self.sent_coins.clone(),
+            finalisations: self.finalisations.clone(),
             trees: Mutex::new(self.trees().clone()),
         }
     }
 }
 
-/// Equal when the records and the coins are: the trees are functions of the
-/// coins.
+/// Equal when the records and the lists are: the trees are functions of
+/// them.
 impl PartialEq for AccountState {
     fn eq(&self, other: &Self) -> bool {
         self.record == other.record
             && self.received_coins == other.received_coins
             && self.sent_coins == other.sent_coins
+            && self.finalisations == other.finalisations
     }
 }
 
@@ -621,6 +738,7 @@ impl std::fmt::Debug for AccountState {
             .field("record", &self.record)
             .field("received_coins", &self.received_coins.len())
             .field("sent_coins", &self.sent_coins.len())
+            .field("finalisations", &self.finalisations.len())
             .finish_non_exhaustive()
     }
 }
@@ -628,225 +746,256 @@ impl std::fmt::Debug for AccountState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hash::ZERO_DIGEST;
     use crate::ledger::accumulator::InclusionAccumulator;
-    use crate::resource::id::{IDSeed, PublicKey};
-    use secp256k1::SecretKey;
+    use crate::resource::id::IDSeed;
 
     fn state() -> AccountRecord {
-        let key = PublicKey(
-            secp256k1::Keypair::from_secret_key(
-                secp256k1::SECP256K1,
-                &SecretKey::from_slice(&[3u8; 32]).unwrap(),
-            )
-            .x_only_public_key()
-            .0,
-        );
-        AccountRecord::genesis(
-            IDSeed([1u8; 32]).identity(&ZERO_DIGEST),
-            key,
-            key,
-            StateRoot::genesis(),
-        )
+        crate::testing::genesis_account_state()
     }
 
-    fn coin(i: u8, anchor: StateRoot) -> Coin {
-        Coin {
-            identifier: [i; 32],
-            recipient: Address([2u8; 32]),
-            amount: Value(u64::from(i)),
-            anchor,
+    fn ledger(n: u64) -> LedgerRef {
+        LedgerRef {
+            root: [n as u8; 32],
+            n,
         }
     }
 
-    /// Empty accumulators root to the all-zero digest; a send appends to the
-    /// sent tree and its frontier together, and each sent coin opens at its
-    /// own index under the sent root as of any count that holds it. An undo
-    /// returns to the state before, and a clone moves on its own.
+    fn to(i: u8, amount: u64) -> (Address, Value) {
+        (Address([i; 32]), Value(amount))
+    }
+
+    /// A send appends its sixteen slots to the pending tree and its frontier
+    /// together, fillers after the payments, and each coin opens at its own
+    /// index under the pending root. An undo returns to the state before,
+    /// and a clone moves on its own.
     #[test]
-    fn sending_appends_to_the_sent_accumulator() {
-        let mut s = AccountState::new(state(), Vec::new(), Vec::new()).expect("no coins");
-        assert_eq!(s.record().received_root(), ReceivedCoinsRoot::empty());
-        assert_eq!(s.record().sent_root(), SentCoinsRoot::empty());
-        assert_eq!(s.record().sent_count(), 0);
-        assert_eq!(
-            SentCoinsRoot::empty().digest(),
-            SentCoins::default().get_root()
-        );
-        assert_eq!(
-            ReceivedCoinsRoot::empty().digest(),
-            ReceivedCoins::default().get_root()
-        );
-        assert_eq!(s.sent_opening(0, 0), None);
+    fn sending_appends_sixteen_slots_to_the_pending_tree() {
+        let mut s =
+            AccountState::new(state(), Vec::new(), Vec::new(), Vec::new()).expect("no coins");
+        assert_eq!(s.record().pending_root().n, 0);
+        assert_eq!(s.record().received, ReceivedCoinsRoot::empty());
+        assert_eq!(s.sent_opening(0), None);
 
         s.mint(Value(10)).unwrap();
         let minted = s.clone();
         // A refused send leaves the state as it was.
+        assert_eq!(s.send(&[to(2, 11)]), Err(BalanceError::InsufficientBalance));
         assert_eq!(
-            s.send(Address([2u8; 32]), Value(11)),
-            Err(BalanceError::InsufficientBalance)
+            s.send(&[to(2, crate::parameters::MAX_MONEY + 1)]),
+            Err(BalanceError::Overflow)
         );
         assert_eq!(s, minted);
-        let a = s.send(Address([2u8; 32]), Value(1)).unwrap();
-        assert_eq!(s.sent_coins(), &[a]);
-        assert_eq!(s.record().balance, Value(9));
+        let first = s.send(&[to(2, 1), to(3, 2)]).unwrap();
+        assert_eq!(first[0].amount, Value(1));
+        assert_eq!(first[2..], [Coin::filler(); SEND_SLOTS - 2]);
+        assert_ne!(first[0].tag, first[1].tag);
+        assert_eq!(s.record().balance, Value(7));
+        assert_eq!(s.record().pending_root().n, SEND_SLOTS as u64);
         let one = s.clone();
-        let b = s.send(Address([2u8; 32]), Value(2)).unwrap();
+        let second = s.send(&[to(2, 1)]).unwrap();
+        // The same terms in a later send take another tag.
+        assert_ne!(second[0].tag, first[0].tag);
         let two = s;
-        assert_ne!(a.identifier, b.identifier);
-        assert!(!a.is_finalised());
-        assert_eq!(two.sent_coins(), &[a, b]);
-        assert_eq!(two.record().sent_count(), 2);
-        assert_eq!(two.trees().sent.frontier(), two.record().sent);
-        assert_eq!(one.sent_coins(), &[a]);
-        assert_eq!(one.trees().sent.frontier(), one.record().sent);
+        assert_eq!(two.sent_coins().len(), 2 * SEND_SLOTS);
 
-        // Undone, the send is as if never made, and the same send again makes
-        // the same coin.
+        let root = two.record().pending_root();
+        for (index, coin) in two.sent_coins().iter().enumerate() {
+            let opening = two.sent_opening(index as u64).expect("sent");
+            assert!(root.opens(&coin.outgoing_leaf(), &opening));
+        }
+        assert!(!root.opens(&first[1].outgoing_leaf(), &two.sent_opening(0).unwrap()));
+
+        // Undone, the send is as if never made.
         let mut undone = two.clone();
         undone.undo(one.record().clone());
         assert_eq!(undone, one);
-        assert_eq!(undone.sent_opening(0, 1), one.sent_opening(0, 1));
-        assert_eq!(undone.sent_opening(1, 2), None);
-        assert_eq!(undone.send(Address([2u8; 32]), Value(2)), Ok(b));
+        assert_eq!(undone.send(&[to(2, 1)]), Ok(second));
         assert_eq!(undone, two);
-        // A clone moves on its own: another send from `one` touches neither
-        // `two`'s coins nor its tree.
-        let mut other = one.clone();
-        let c = other.send(Address([3u8; 32]), Value(2)).unwrap();
-        assert_ne!(c, b);
-        assert_eq!(two.sent_coins(), &[a, b]);
-        assert_eq!(two.trees().sent.frontier(), two.record().sent);
-        assert_eq!(one.sent_coins(), &[a]);
-        assert_eq!(one.trees().sent.frontier(), one.record().sent);
 
-        let opening = two.sent_opening(0, 2).expect("in range");
-        let root = two.record().sent_root().digest();
-        assert!(SentCoins::verify_inclusion_at(
-            &root,
-            &a.outgoing_leaf(),
-            0,
-            &opening
-        ));
-        assert!(!SentCoins::verify_inclusion_at(
-            &root,
-            &b.outgoing_leaf(),
-            0,
-            &opening
-        ));
-        // As of one coin: the opening is the earlier state's, under its root.
-        let earlier = two.sent_opening(0, 1).expect("in range");
-        assert_eq!(Some(earlier.clone()), one.sent_opening(0, 1));
-        assert!(SentCoins::verify_inclusion_at(
-            &one.record().sent_root().digest(),
-            &a.outgoing_leaf(),
-            0,
-            &earlier
-        ));
-        assert_eq!(two.sent_opening(1, 1), None);
-        assert_eq!(two.sent_opening(2, 3), None);
-
-        // Reopened from its record and coins, the state is the same one.
-        let reopened =
-            AccountState::new(two.record().clone(), Vec::new(), vec![a, b]).expect("its coins");
+        // Reopened from its record and lists, the state is the same one.
+        let reopened = AccountState::new(
+            two.record().clone(),
+            Vec::new(),
+            two.sent_coins().to_vec(),
+            Vec::new(),
+        )
+        .expect("its coins");
         assert_eq!(reopened, two);
-        assert_eq!(reopened.sent_opening(0, 2), Some(opening));
-        // Coins that are not the record's are refused.
-        assert!(AccountState::new(two.record().clone(), Vec::new(), vec![b, a]).is_none());
-        assert!(AccountState::new(two.record().clone(), vec![a], vec![a, b]).is_none());
+        // Lists that are not the record's are refused.
+        let mut swapped = two.sent_coins().to_vec();
+        swapped.swap(0, 1);
+        assert!(AccountState::new(two.record().clone(), Vec::new(), swapped, Vec::new()).is_none());
+        assert!(
+            AccountState::new(
+                two.record().clone(),
+                vec![first[0]],
+                two.sent_coins().to_vec(),
+                Vec::new()
+            )
+            .is_none()
+        );
     }
 
-    /// A receive moves the received root by the non-inclusion proof of the
-    /// coin's identifier, to the root of the set over the coins held; a
-    /// proof for an identifier already present is refused, as is a stale
-    /// one. An undo removes the coin from the set again.
+    /// A ratchet appends the pending tree's finalisation and starts the tree
+    /// afresh; a coin of the finalised batch still opens under the batch's
+    /// root, and the finalisation under the finalisations' root. An undo
+    /// makes the batch pending again.
+    #[test]
+    fn a_ratchet_finalises_the_pending_tree() {
+        let mut s =
+            AccountState::new(state(), Vec::new(), Vec::new(), Vec::new()).expect("no coins");
+        s.mint(Value(10)).unwrap();
+        let coins = s.send(&[to(2, 1)]).unwrap();
+        let sent = s.clone();
+        let batch = s.record().pending_root();
+        let nf = s.record().nf_next;
+        s.ratchet([9; 32], ledger(3)).unwrap();
+        assert_eq!(s.record().nf_cur, nf);
+        assert_eq!(s.record().nf_next, [9; 32]);
+        assert_eq!(
+            (s.record().anchor, s.record().ledger_state),
+            (ledger(3), ledger(3))
+        );
+        assert_eq!(s.record().pending_root().n, 0);
+        assert_eq!(s.record().finalised_count(), 1);
+        let finalisation = Finalisation {
+            pending: batch,
+            published: ledger(3),
+        };
+        assert_eq!(s.finalisations(), &[finalisation]);
+        assert!(Finalisations::verify_inclusion_at(
+            &Finalisations::frontier_root(&s.record().finalisations),
+            &finalisation.leaf(),
+            0,
+            &s.finalisation_opening(0).unwrap()
+        ));
+        assert!(batch.opens(&coins[0].outgoing_leaf(), &s.sent_opening(0).unwrap()));
+
+        // A later send fills a new pending tree; the old coins still open
+        // under their batch.
+        let later = s.send(&[to(4, 2)]).unwrap();
+        assert!(s.record().pending_root().opens(
+            &later[0].outgoing_leaf(),
+            &s.sent_opening(SEND_SLOTS as u64).unwrap()
+        ));
+        assert!(batch.opens(&coins[0].outgoing_leaf(), &s.sent_opening(0).unwrap()));
+        assert_eq!(
+            AccountState::new(
+                s.record().clone(),
+                Vec::new(),
+                s.sent_coins().to_vec(),
+                s.finalisations().to_vec()
+            ),
+            Some(s.clone())
+        );
+
+        let mut undone = s.clone();
+        let ratcheted = {
+            let mut r = sent.clone();
+            r.ratchet([9; 32], ledger(3)).unwrap();
+            r
+        };
+        undone.undo(ratcheted.record().clone());
+        assert_eq!(undone, ratcheted);
+        undone.undo(sent.record().clone());
+        assert_eq!(undone, sent);
+    }
+
+    /// A receive inserts the coin's ID by its absence proof and moves the
+    /// ledger state to the newer ledger; a second receive of the coin, a
+    /// stale proof, or one appending elsewhere is refused. An undo removes
+    /// the coin again.
     #[test]
     fn receiving_inserts_by_the_absence_proof() {
-        let s = AccountState::new(state(), Vec::new(), Vec::new()).expect("no coins");
-        let blind = IDSeed([1u8; 32]).address_blind(0);
+        let s = AccountState::new(state(), Vec::new(), Vec::new(), Vec::new()).expect("no coins");
+        let blind = IDSeed([6u8; 32]).address_blind(0);
         let mine = Address::open(&s.record().identity, &blind);
-        let first = Coin {
+        let coin = |i: u8, amount| Coin {
+            tag: [i; 32],
             recipient: mine,
-            ..coin(4, StateRoot::genesis())
+            amount: Value(amount),
+            anchor: crate::ledger::StateRoot::empty(),
         };
-        let second = Coin {
-            recipient: mine,
-            ..coin(5, StateRoot::genesis())
-        };
-
-        let absent = s
-            .received_absence(&first.identifier)
-            .expect("nothing received");
+        let (first, second) = (coin(4, 4), coin(5, 5));
+        let absent = s.received_absence(&first.id()).expect("nothing received");
         let mut one = s.clone();
-        assert_eq!(one.receive(&first, &blind), Ok(absent.clone()));
+        assert_eq!(one.receive(&first, &blind, ledger(5)), Ok(absent.clone()));
         assert_eq!(one.record().balance, Value(4));
-        assert_eq!(one.received_coins(), &[first]);
-        assert_eq!(
-            one.record().received.digest(),
-            one.trees().received.get_root()
-        );
-        assert_ne!(one.record().received_root(), ReceivedCoinsRoot::empty());
+        assert_eq!(one.record().ledger_state, ledger(5));
+        assert_eq!(one.record().received.n, 2);
 
         // Received: no absence proof exists, and the old one is stale.
-        assert_eq!(one.received_absence(&first.identifier), None);
+        assert_eq!(one.received_absence(&first.id()), None);
         assert_eq!(
-            one.receive(&first, &blind),
+            one.receive(&first, &blind, ledger(5)),
             Err(BalanceError::AlreadyReceived)
         );
         let mut record = one.record().clone();
         assert_eq!(
-            record.receive(&first, &blind, &absent),
+            record.receive(&first, &blind, &absent, ledger(5)),
             Err(BalanceError::NotProvenUnreceived)
         );
-        // The same identifier under other terms is the same coin.
-        let retimed = Coin {
-            anchor: StateRoot([7u8; 32]),
-            amount: Value(40),
-            ..first
-        };
+        // The same tag under other terms is the same coin.
         assert_eq!(
-            record.receive(&retimed, &blind, &absent),
-            Err(BalanceError::NotProvenUnreceived)
-        );
-        assert_eq!(
-            one.receive(&retimed, &blind),
+            one.receive(&coin(4, 40), &blind, ledger(5)),
             Err(BalanceError::AlreadyReceived)
         );
-
-        // Another coin, with a proof from the coins now held.
-        let mut two = one.clone();
-        two.receive(&second, &blind).unwrap();
+        // A proof of the right gap appending past the set's next index is
+        // refused.
+        let mut skipping = one.received_absence(&second.id()).unwrap();
+        skipping.append.index += 1;
         assert_eq!(
-            two.record().received.digest(),
-            two.trees().received.get_root()
+            record.receive(&second, &blind, &skipping, ledger(5)),
+            Err(BalanceError::NotProvenUnreceived)
         );
-        assert_eq!(one.received_coins(), &[first]);
+
+        // An older ledger does not move the ledger state back.
+        let mut two = one.clone();
+        two.receive(&second, &blind, ledger(2)).unwrap();
+        assert_eq!(two.record().ledger_state, ledger(5));
         assert_eq!(two.record().balance, Value(9));
         assert_eq!(
-            AccountState::new(two.record().clone(), vec![first, second], Vec::new()),
+            AccountState::new(
+                two.record().clone(),
+                two.received_coins().to_vec(),
+                Vec::new(),
+                Vec::new()
+            ),
             Some(two.clone())
         );
-        // Addressed elsewhere: refused before the accumulator is touched.
+        // Addressed elsewhere: refused before the set is touched.
         let before = two.clone();
+        let stranger = Coin {
+            recipient: Address([2; 32]),
+            ..coin(6, 1)
+        };
         assert_eq!(
-            two.receive(&coin(6, StateRoot::genesis()), &blind),
+            two.receive(&stranger, &blind, ledger(5)),
             Err(BalanceError::WrongRecipient)
         );
         assert_eq!(two, before);
 
-        // Undone, and moved on as well (as a receive placed onto its coin's
-        // time is), the receive is as if never made.
-        two.update_ledger_state(StateRoot([9u8; 32]));
         two.undo(one.record().clone());
         assert_eq!(two, one);
         assert_eq!(
-            two.trees().received.get_root(),
-            one.record().received.digest()
+            two.received_absence(&second.id()),
+            one.received_absence(&second.id())
         );
-        assert_eq!(
-            two.received_absence(&second.identifier),
-            one.received_absence(&second.identifier)
-        );
+    }
+
+    /// The pending tree holds whole Sends up to its last free position: the
+    /// Send that would overrun it is refused with a typed error.
+    #[test]
+    fn a_full_pending_tree_refuses_a_send() {
+        let mut record = state();
+        let fillers = [Coin::filler(); SEND_SLOTS];
+        let capacity = (1u64 << (2 * crate::parameters::PENDING_DEPTH)) - 1;
+        for _ in 0..capacity / SEND_SLOTS as u64 {
+            record.send(&fillers).unwrap();
+        }
+        let full = record.clone();
+        assert_eq!(record.send(&fillers), Err(BalanceError::PendingFull));
+        assert_eq!(record, full);
     }
 
     /// Amounts are bounded by `MAX_MONEY` on top of never wrapping: a mint or
@@ -857,33 +1006,37 @@ mod tests {
         let mut s = state();
         s.mint(Value(MAX_MONEY)).unwrap();
         assert_eq!(s.mint(Value(1)), Err(BalanceError::Overflow));
-        assert_eq!(
-            s.send(Address([2u8; 32]), Value(MAX_MONEY + 1)),
-            Err(BalanceError::Overflow)
-        );
+        let coins = s.coins_for(&[to(2, MAX_MONEY + 1)]);
+        assert_eq!(s.send(&coins), Err(BalanceError::Overflow));
         // Zero is a permitted value.
-        s.send(Address([2u8; 32]), Value(0)).unwrap();
+        s.send(&s.coins_for(&[to(2, 0)])).unwrap();
         assert_eq!(s.balance, Value(MAX_MONEY));
     }
 
-    /// The commitment binds every coin's fields through the roots.
+    /// The commitment binds every field of the three records and the blind.
     #[test]
-    fn the_commitment_binds_the_coins_through_their_roots() {
+    fn the_commitment_binds_every_record_field() {
         let mut s = state();
         s.mint(Value(10)).unwrap();
-        s.send(Address([2u8; 32]), Value(1)).unwrap();
-        s.send(Address([2u8; 32]), Value(2)).unwrap();
+        s.send(&s.coins_for(&[to(2, 1)])).unwrap();
         let base = s.commit(7);
         assert_eq!(s.clone().commit(7), base);
-
-        let mut resent = s.clone();
-        resent.sent = SentFrontier::default().append(&coin(1, StateRoot::empty()).outgoing_leaf());
-        assert_ne!(resent.commit(7), base);
-
-        let mut received = s.clone();
-        received.received = ReceivedCoinsRoot([4u8; 32]);
-        assert_ne!(received.commit(7), base);
-
         assert_ne!(s.commit(8), base);
+        let changes: [fn(&mut AccountRecord); 9] = [
+            |r| r.identity[0] ^= 1,
+            |r| r.nf_cur[0] ^= 1,
+            |r| r.nf_next[0] ^= 1,
+            |r| r.ledger_state.n += 1,
+            |r| r.anchor.root[0] ^= 1,
+            |r| r.finalisations = r.finalisations.append(&[1; 32]),
+            |r| r.received.n += 1,
+            |r| r.pending = PendingFrontier::default(),
+            |r| r.balance = Value(r.balance.0 + 1),
+        ];
+        for change in changes {
+            let mut changed = s.clone();
+            change(&mut changed);
+            assert_ne!(changed.commit(7), base);
+        }
     }
 }

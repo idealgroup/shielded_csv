@@ -108,12 +108,38 @@ pub mod kind {
     /// A gap-tree leaf `(key, next)`: the window's and the received set's
     /// ([`gap_leaf`](crate::ledger::tree::gap_leaf)).
     pub const GAP: Kind = Kind(0x04);
+    /// An account commitment: the keys, ledger and coins records' digests
+    /// and the blind
+    /// ([`AccountRecord::commit`](crate::account::AccountRecord::commit)).
+    pub const ACCOUNT: Kind = Kind(0x05);
+    /// An account's keys record: its identity and nullifier digests.
+    pub const KEYS: Kind = Kind(0x06);
+    /// An account's ledger record: its ledger state, anchor and
+    /// finalisations.
+    pub const ACCOUNT_LEDGER: Kind = Kind(0x07);
+    /// An account ID ([`identity`](crate::resource::id::identity)).
+    pub const ID: Kind = Kind(0x08);
     /// An address: an account ID and a blind
     /// ([`Address::binding`](crate::resource::id::Address::binding)).
     pub const ADDRESS: Kind = Kind(0x09);
+    /// A sent coin's leaf in its pending tree
+    /// ([`Coin::outgoing_leaf`](crate::claim::coin::Coin::outgoing_leaf)).
+    pub const OUT_COIN: Kind = Kind(0x0A);
+    /// An account's coins record: its received set, pending tree and
+    /// balance.
+    pub const COINS: Kind = Kind(0x0E);
+    /// A sent coin's ID: its tag ([`Coin::id`](crate::claim::coin::Coin::id)).
+    pub const SEND: Kind = Kind(0x11);
     /// A sigil digest: a nullifier digest, a commitment and an anchor
     /// ([`sigil_digest`](crate::claim::sigil::sigil_digest)).
     pub const XI: Kind = Kind(0x13);
+    /// A prepared sigil: a sigil digest and the pending tree it finalises
+    /// ([`PrepareStatement`](crate::relations::prepare::PrepareStatement)).
+    pub const PREP: Kind = Kind(0x14);
+    /// A finalisation: a pending tree and the ledger its sigil was
+    /// published in
+    /// ([`Finalisation::leaf`](crate::account::Finalisation::leaf)).
+    pub const FIN: Kind = Kind(0x17);
 }
 
 /// The hash of `parts`, concatenated, under `tag` (see the module docs).
@@ -321,6 +347,75 @@ mod tests {
         kat(
             hash(kind::ADDRESS, &[&[1; 32], &[2; 32]]),
             "f89c28f964b4519eb3a1cbb86e5739bb9e000c44b1ef2642be2f08fefe96e303",
+        );
+        kat(
+            hash(kind::ACCOUNT, &[&[1; 32], &[2; 32], &[3; 32], &[4; 16]]),
+            "bbb06742449254b72b2ba29fbfc719f5596168bc2e205f36d345c9ce058d0b00",
+        );
+        kat(
+            hash(kind::KEYS, &[&[1; 32], &[2; 32], &[3; 32]]),
+            "b29b4b7341bb1f475157e757422beb4f4b5e628b36dedae4e8b3924a305669d4",
+        );
+        kat(
+            hash(
+                kind::ACCOUNT_LEDGER,
+                &[
+                    &[1; 32],
+                    &[2; 32],
+                    &[3; 32],
+                    &1003u64.to_le_bytes(),
+                    &1004u64.to_le_bytes(),
+                    &1005u64.to_le_bytes(),
+                ],
+            ),
+            "dfce2de931ba4869abe4ba77e6fe736bd0fbd66271311205e1ac43390f3bc0de",
+        );
+        kat(
+            hash(
+                kind::ID,
+                &[&[1; 32], &[2; 32], &[3; 32], &1003u64.to_le_bytes()],
+            ),
+            "07e644bbb329cd19eaac539d032607fd01e1752cde4d989e670f4c1401de05d6",
+        );
+        kat(
+            hash(
+                kind::OUT_COIN,
+                &[&[1; 32], &[2; 32], &1002u64.to_le_bytes()],
+            ),
+            "6dcef6d2c39df5f008923fb4dc51a4ba5e5a8b35ebdfc6532e6622d9e10fbbc3",
+        );
+        kat(
+            hash(
+                kind::COINS,
+                &[
+                    &[1; 32],
+                    &[2; 32],
+                    &1002u64.to_le_bytes(),
+                    &1003u64.to_le_bytes(),
+                    &1004u64.to_le_bytes(),
+                ],
+            ),
+            "235f3902fdc1c1cfb11fa46952351e764a8bff0482e19cb49208f6503e10053c",
+        );
+        kat(
+            hash(kind::SEND, &[&[1; 32]]),
+            "3c1e399c663a4d13e1efa72defd0ae7159af681d065b187317aabf606f299cf1",
+        );
+        kat(
+            hash(kind::PREP, &[&[1; 32], &[2; 32], &1002u64.to_le_bytes()]),
+            "92e1e0c74c9c664f27d4125668b9481f65d8339dfc9e2a220d802d24474bcbe2",
+        );
+        kat(
+            hash(
+                kind::FIN,
+                &[
+                    &[1; 32],
+                    &[2; 32],
+                    &1002u64.to_le_bytes(),
+                    &1003u64.to_le_bytes(),
+                ],
+            ),
+            "7141d9b21c7789da766b96dc477c735c4fc1f1044e8d143d5cb7534e61732b7a",
         );
         kat(
             hash(kind::SIGIL, &[&[1; 32], &[2; 32], &[3; 32]]),

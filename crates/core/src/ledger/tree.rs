@@ -504,6 +504,12 @@ impl<const D: usize> Frontier<D> {
         self.0.root(&ZERO_DIGEST)
     }
 
+    /// The tree's raw root and leaf count: the pair its bound root is the
+    /// hash of, as [`CountedTree::reference_at`] gives it.
+    pub fn reference(&self) -> (Digest, u64) {
+        (self.raw_root(), self.0.index)
+    }
+
     /// The frontier once `leaf` is appended.
     ///
     /// # Panics

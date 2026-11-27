@@ -464,13 +464,17 @@ impl SigilInclusion {
     /// ordinal, so the block cannot be relocated in history or the proof
     /// served under a later root.
     pub fn verify(&self, root: &StateRoot, nullifier: &Nullifier) -> bool {
-        &self.record.nullifier == nullifier
-            && BlockSigils::verify_inclusion(
-                &self.block.sigil_root,
-                &self.record.inclusion_leaf(),
-                &self.block_proof,
-            )
-            && self.block.newest(&root.digest())
+        &self.record.nullifier == nullifier && self.opens(root)
+    }
+
+    /// Whether the record's leaf is in the newest block of `root`: what
+    /// [`Self::verify`] checks beside the nullifier.
+    pub fn opens(&self, root: &StateRoot) -> bool {
+        BlockSigils::verify_inclusion(
+            &self.block.sigil_root,
+            &self.record.inclusion_leaf(),
+            &self.block_proof,
+        ) && self.block.newest(&root.digest())
     }
 
     /// Whether the accepted transition is `sigil`'s: the same key,
@@ -2268,12 +2272,8 @@ impl RangeNonInclusion {
     /// `anchor` **must be a prefix of `history_root`**. `anchor_block` is
     /// opened under `anchor` alone, and its ordinal is then used as an
     /// ordinal of `history_root`'s history; nothing here links the two
-    /// roots. The relations get this from an invariant of every valid
-    /// account state, `anchor ≼ ledger_state` (Genesis sets them equal,
-    /// Ratchet sets both to the publication root, and the other transitions
-    /// only extend `ledger_state`), together with `prepare_sigil`'s proof
-    /// that `ledger_state` is a prefix of the exclusion endpoint. A caller
-    /// outside the relations has to hold the same fact about its two roots.
+    /// roots. A caller has to hold that fact about its two roots, as an
+    /// account holds its anchor a prefix of its ledger state.
     pub fn verify(
         &self,
         history_root: &Digest,

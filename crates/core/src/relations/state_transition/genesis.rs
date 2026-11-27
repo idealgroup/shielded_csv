@@ -1,166 +1,158 @@
-//! Genesis: check that a claimed
-//! [`AccountRecord`](crate::account::AccountRecord) is a well-formed genesis
-//! account. A genesis state is never published on-chain, so there is no
-//! sub-proof to verify here — only the hashes binding its identity to the
-//! root it starts at and the key its first spend exposes.
+//! Genesis (MORPS `shielded-csv-compatibility.md` §4.1): check that a
+//! claimed [`AccountRecord`] is a well-formed genesis account. A genesis
+//! state is never published on-chain, so there is no sub-proof to verify
+//! here — only the hash binding its identity to the ledger it starts at and
+//! the key its first spend exposes.
 //!
 //! [`AccountProver::genesis`](crate::relations::AccountProver::genesis)
 //! checks that `state` is a genesis account, with `salt` opening its
 //! identity:
 //!
-//! - `σ.anchor = σ.ledgerState`: with no finalising sigil to set `anchor`
-//!   from, it is the root the account is bound to — a sound start for a
-//!   lifetime exclusion range, which locates it in history by that root's
-//!   own newest block. No validator signature is verified anywhere in this
-//!   module.
-//! - `σ.identity = H(0x01 ‖ σ.anchor ‖ σ.pubkey ‖ salt)`
+//! - `σ.anchor = σ.ledgerState`: with no finalisation, the anchor is the
+//!   ledger the account is bound to. No validator signature is verified
+//!   anywhere in this module.
+//! - `σ.identity = H_ID(σ.anchor ‖ σ.nf_cur ‖ salt)`
 //!   ([`identity`](crate::resource::id::identity)): the identity binds the
-//!   root the exclusion range starts at and the genesis key.
-//!   `check_advance` carries `identity` forward unchanged and only a ratchet moves `anchor`, so an
-//!   identity fixes one first nullifier and one range start: a coin credited
-//!   to two genesis states of it is spent at most once, since the second
-//!   spend of that key fails its exclusion range from that root.
-//! - a blank account: zero balance, no coins.
+//!   ledger the account's exclusions start from and its first nullifier.
+//!   Every later transition carries `identity` forward unchanged, so an
+//!   identity fixes one first nullifier and one start: a coin credited to two
+//!   genesis states of it is spent at most once, since the first publication
+//!   of that key after the start excludes the other.
+//! - a blank account: zero balance, an empty received set, pending tree and
+//!   finalisations.
 //!
-//! `state.nullifier_pubkey` is a random ephemeral key, so nothing constrains
-//! it.
-//!
-//! Genesis is the root of the relation graph — no prior [`super::Account`] to
-//! verify — so it returns a fresh one wrapping `state` and its own proof.
-//!
-//! The public input is the prover's consensus window `B`, which must be
-//! positive; the output statement is the returned account proof's.
+//! `state.nf_next` is the digest of a random ephemeral key, so nothing
+//! constrains it. The public input is the prover's consensus window `B`,
+//! which must be positive.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct GenesisProof;
+use crate::{
+    account::AccountRecord,
+    claim::coin::ReceivedCoinsRoot,
+    hash::Digest,
+    ledger::accumulator::{FinalisationsFrontier, PendingFrontier},
+    relations::{Mock, RelationError, ensure},
+    resource::{id::identity, value::Value},
+};
 
-impl GenesisProof {
-    pub fn verify(
-        &self,
-        _commitment: crate::claim::sigil::AccountStateCommitment,
-        _ledger_state: crate::ledger::StateRoot,
-        uniqueness_window: u32,
-    ) -> bool {
-        uniqueness_window != 0
-    }
+/// The check [`Mock`]'s genesis makes of `state`, with `salt` opening its
+/// identity.
+pub(crate) fn check(
+    state: &AccountRecord,
+    salt: &Digest,
+    prover: &Mock,
+) -> Result<(), RelationError> {
+    ensure(
+        prover.uniqueness_window != 0,
+        "consensus uniqueness window is zero",
+    )?;
+    ensure(
+        state.anchor == state.ledger_state,
+        "σ.anchor is not σ.ledgerState",
+    )?;
+    ensure(
+        state.identity == identity(&state.anchor, &state.nf_cur, salt),
+        "σ.identity does not bind σ.anchor and σ.nf_cur",
+    )?;
+    ensure(state.balance == Value::default(), "genesis balance != 0")?;
+    ensure(
+        state.received == ReceivedCoinsRoot::empty(),
+        "genesis account has received coins",
+    )?;
+    ensure(
+        state.pending == PendingFrontier::default(),
+        "genesis account has sent coins",
+    )?;
+    ensure(
+        state.finalisations == FinalisationsFrontier::default(),
+        "genesis account has finalisations",
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::claim::sigil::Nullifier;
-    use crate::ledger::StateRoot;
-    use crate::relations::{AccountProver, Mock};
+    use crate::claim::coin::Coin;
+    use crate::ledger::LedgerRef;
+    use crate::relations::{AccountProver, Mock, RelationError};
     use crate::resource::id::IDSeed;
-    use crate::{account::AccountRecord, hash::Digest};
-
-    const BLIND: u128 = 12;
-    const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
-    const MOCK: Mock = Mock {
-        uniqueness_window: B,
-    };
-
-    fn valid_genesis(seed: IDSeed, ledger_state: StateRoot) -> (Digest, AccountRecord) {
-        let (_, state) = crate::testing::genesis_account_state_at(seed, ledger_state);
-        (seed.salt(), state)
-    }
+    use crate::testing::{MOCK, SEED, genesis_account_state_at};
 
     #[test]
-    fn accepts_a_correctly_derived_genesis_account_at_the_empty_root() {
-        let (salt, state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
-
-        assert!(MOCK.verify_account(&MOCK.genesis(salt, state, BLIND).unwrap().proof));
-    }
-
-    /// The current host verifier checks the account's ledger root, anchor
-    /// and sent root.
-    #[test]
-    fn rejects_a_mismatched_ledger_root_or_legacy_verifier_metadata() {
-        let (salt, state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
-        let account = MOCK.genesis(salt, state, BLIND).unwrap();
-        assert_eq!(account.proof.anchor, account.state.anchor);
-        assert_eq!(
-            account.proof.sent_root,
-            crate::claim::coin::SentCoinsRoot::empty()
-        );
-        assert_eq!(account.proof.uniqueness_window, B);
+    fn accepts_a_well_formed_genesis_account() {
+        let seed = IDSeed([3; 32]);
+        let (_, state) = genesis_account_state_at(seed, LedgerRef::genesis());
+        let account = MOCK.genesis(seed.salt(), state.clone(), 12, SEED).unwrap();
+        assert_eq!(account.state, state);
         assert!(account.verify(&MOCK));
-        assert!(!account.verify(&Mock {
-            uniqueness_window: B + 1
-        }));
-        let mut no_window = account.clone();
-        no_window.proof.uniqueness_window = 0;
-        assert!(!no_window.verify(&Mock {
-            uniqueness_window: 0
-        }));
-
-        let mut restated = account.clone();
-        restated.proof.sent_root = crate::claim::coin::SentCoinsRoot([7u8; 32]);
-        assert!(!restated.verify(&MOCK));
-        let mut moved = account.clone();
-        moved.proof.anchor = StateRoot([7u8; 32]);
-        assert!(!moved.verify(&MOCK));
-        let mut advanced = account;
-        advanced.proof.ledger_state = StateRoot([7u8; 32]);
-        assert!(!advanced.verify(&MOCK));
     }
 
-    /// A warm account anchors at the root its identity binds.
+    /// Each constraint refuses the witness that breaks it alone.
     #[test]
-    fn accepts_a_correctly_derived_warm_genesis_account() {
-        let mut vrpc = crate::testing::test_vrpc();
-        vrpc.ingest_block(1, [crate::testing::bundle(&[crate::testing::sigil(1)])]);
-        let root = vrpc.non_inclusion(Nullifier::RESERVED).root;
-        let (salt, state) = valid_genesis(IDSeed([3u8; 32]), root);
-
-        let account = MOCK.genesis(salt, state, BLIND).unwrap();
-
-        assert!(MOCK.verify_account(&account.proof));
-        assert_eq!(account.state.anchor, root);
-        assert_eq!(account.proof.anchor, root);
-        assert_eq!(account.proof.ledger_state, root);
-        assert_eq!(account.proof.commitment, account.state.commit(BLIND));
-    }
-
-    #[test]
-    #[should_panic(expected = "σ.anchor is not σ.ledgerState")]
-    fn rejects_an_anchor_other_than_the_ledger_state() {
-        let (salt, mut state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
-        state.anchor = StateRoot([4u8; 32]);
-
-        MOCK.genesis(salt, state, BLIND).unwrap();
-    }
-
-    /// An identity bound to one root cannot stand up an account anchored at
-    /// another: the range the account proves exclusion over starts at its
-    /// anchor, so the identity has to bind that root.
-    #[test]
-    #[should_panic(expected = "does not bind")]
-    fn rejects_an_identity_bound_to_another_root() {
-        let seed = IDSeed([3u8; 32]);
-        let (salt, mut state) = valid_genesis(seed, StateRoot::genesis());
-        let later = StateRoot([4u8; 32]);
-        state.anchor = later;
-        state.ledger_state = later;
-
-        MOCK.genesis(salt, state, BLIND).unwrap();
-    }
-
-    /// The identity fixes the account's first nullifier: a state carrying
-    /// another genesis key does not open it.
-    #[test]
-    #[should_panic(expected = "does not bind")]
-    fn rejects_an_identity_bound_to_another_key() {
-        let (salt, mut state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
-        state.pubkey = state.nullifier_pubkey;
-
-        MOCK.genesis(salt, state, BLIND).unwrap();
-    }
-
-    #[test]
-    #[should_panic(expected = "does not bind")]
-    fn rejects_a_salt_that_does_not_open_the_identity() {
-        let (_, state) = valid_genesis(IDSeed([3u8; 32]), StateRoot::genesis());
-
-        MOCK.genesis([9u8; 32], state, BLIND).unwrap();
+    fn refuses_each_malformed_genesis_witness() {
+        let seed = IDSeed([3; 32]);
+        let (_, state) = genesis_account_state_at(seed, LedgerRef::genesis());
+        let refused = |prover: &Mock, state: &crate::account::AccountRecord, salt| {
+            prover.genesis(salt, state.clone(), 12, SEED).unwrap_err()
+        };
+        let violated = RelationError::Violated;
+        assert_eq!(
+            refused(
+                &Mock {
+                    uniqueness_window: 0
+                },
+                &state,
+                seed.salt()
+            ),
+            violated("consensus uniqueness window is zero")
+        );
+        let mut moved = state.clone();
+        moved.ledger_state.n += 1;
+        assert_eq!(
+            refused(&MOCK, &moved, seed.salt()),
+            violated("σ.anchor is not σ.ledgerState")
+        );
+        // Another salt, another first key, or another start: the identity
+        // binds all three.
+        assert_eq!(
+            refused(&MOCK, &state, [9; 32]),
+            violated("σ.identity does not bind σ.anchor and σ.nf_cur")
+        );
+        let mut rekeyed = state.clone();
+        rekeyed.nf_cur = rekeyed.nf_next;
+        assert_eq!(
+            refused(&MOCK, &rekeyed, seed.salt()),
+            violated("σ.identity does not bind σ.anchor and σ.nf_cur")
+        );
+        let mut elsewhere = state.clone();
+        elsewhere.anchor.n += 1;
+        elsewhere.ledger_state = elsewhere.anchor;
+        assert_eq!(
+            refused(&MOCK, &elsewhere, seed.salt()),
+            violated("σ.identity does not bind σ.anchor and σ.nf_cur")
+        );
+        let mut rich = state.clone();
+        rich.mint(crate::resource::value::Value(1)).unwrap();
+        assert_eq!(
+            refused(&MOCK, &rich, seed.salt()),
+            violated("genesis balance != 0")
+        );
+        let mut received = state.clone();
+        received.received.n += 1;
+        assert_eq!(
+            refused(&MOCK, &received, seed.salt()),
+            violated("genesis account has received coins")
+        );
+        let mut sent = state.clone();
+        sent.send(&[Coin::filler(); crate::parameters::SEND_SLOTS])
+            .unwrap();
+        assert_eq!(
+            refused(&MOCK, &sent, seed.salt()),
+            violated("genesis account has sent coins")
+        );
+        let mut finalised = state.clone();
+        finalised.finalisations = finalised.finalisations.append(&[1; 32]);
+        assert_eq!(
+            refused(&MOCK, &finalised, seed.salt()),
+            violated("genesis account has finalisations")
+        );
     }
 }

@@ -35,9 +35,16 @@ pub const SIGIL_DEPTH: usize = 8;
 pub const WINDOW_DEPTH: usize = 15;
 /// An account's received-coins set.
 pub const RECEIVED_DEPTH: usize = 12;
-/// An account's sent coins: MORPS's history-tree depth, sized for the one
-/// tree that holds every coin an account sends.
-pub const SENT_DEPTH: usize = 12;
+/// An account's pending tree: the coins sent since its last finalisation.
+pub const PENDING_DEPTH: usize = 6;
+/// An account's finalisations, one leaf a ratchet.
+pub const FINALISATIONS_DEPTH: usize = 12;
+/// The coins one Send appends to the pending tree, fillers making up the
+/// rest (MORPS `shielded-csv-compatibility.md` §4.3).
+pub const SEND_SLOTS: usize = 16;
+/// The window tiles one Exclude step checks (MORPS
+/// `shielded-csv-compatibility.md` §4.2).
+pub const EXCLUSION_TILES: usize = 3;
 
 /// The version of the consensus rules this build runs.
 // Version 9 keeps deferred replay inside the configured scan origin.

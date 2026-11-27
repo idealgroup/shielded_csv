@@ -1,151 +1,148 @@
-//! Update outgoing coin accumulator: debit a coin from the sending
-//! account.
+//! Send (MORPS `shielded-csv-compatibility.md` §4.3): debit sixteen coin
+//! slots from the sending account and append their leaves to its pending
+//! tree.
 //!
 //! [`AccountProver::send`](crate::relations::AccountProver::send) checks that
-//! `claimed` is `state` correctly debited by `coin`. The constraints are
-//! checked directly rather than through
-//! [`AccountRecord::send`](crate::account::AccountRecord::send), which would
-//! fold the checks and the construction into one opaque call:
+//! `claimed` is `state` correctly debited by `coins`:
 //!
-//! - `σ.balance >= c.value`.
-//! - `c.identifier = H(account_state_hash ‖ index_be ‖ recipient ‖
-//!   amount_le)` ([`coin_identifier`](crate::claim::coin::coin_identifier)),
-//!   where the state hashed is the one the debit produces and `index` is
-//!   this state's outgoing coin count so far.
+//! - the account proof verifies and opens to `state`;
+//! - the pending count is a multiple of [`SEND_SLOTS`]: Sends append whole
+//!   batches;
+//! - each slot's `amount ≤ MAX_MONEY` and `balance ≥ amount`, then
+//!   `balance −= amount`;
 //!
-//! then `claimed` must equal `state` with `σ.balance -= c.value` (checked
-//! subtraction) and the coin's outgoing leaf appended to `σ.sentCoins`
-//! ([`Coin::outgoing_leaf`](crate::claim::coin::Coin::outgoing_leaf):
-//! identifier, recipient and amount), so the committed accumulator binds the
-//! payee and amount a receiver later credits — and nothing else changed.
+//! then `claimed` must equal `state` with the balance debited and the
+//! slots' outgoing leaves
+//! ([`Coin::outgoing_leaf`](crate::claim::coin::Coin::outgoing_leaf): tag,
+//! recipient and amount) appended to the pending tree, built by
+//! [`AccountRecord::send`] — and nothing else changed. A Send past the
+//! pending tree's capacity is refused.
 //!
-//! The leaf has no anchor, so `c.anchor` is not read: whatever it holds
-//! reaches neither the output state nor the sigil that commits to it. A
-//! coin's time is supplied by its coin proof
-//! ([`CoinProof::time`](crate::relations::coin::CoinProof::time)).
+//! An unused slot holds a filler ([`Coin::filler`](crate::claim::coin::Coin::filler)).
+//! The tag is free: the relation does not check how the wallet picked it.
+//! The leaf has no time, so `c.anchor` is not read.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct OutgoingCoinProof;
+use crate::{
+    account::{AccountRecord, BalanceError},
+    claim::coin::Coin,
+    parameters::SEND_SLOTS,
+    relations::{Mock, RelationError, ensure, state_transition::Account},
+};
 
-impl OutgoingCoinProof {
-    pub fn verify(
-        &self,
-        _commitment: crate::claim::sigil::AccountStateCommitment,
-        _ledger_state: crate::ledger::StateRoot,
-        uniqueness_window: u32,
-    ) -> bool {
-        uniqueness_window != 0
-    }
+/// The check [`Mock`]'s Send makes.
+pub(crate) fn check(
+    state: &Account,
+    claimed: &AccountRecord,
+    coins: &[Coin; SEND_SLOTS],
+    prover: &Mock,
+) -> Result<(), RelationError> {
+    ensure(
+        state.verify(prover),
+        "account validity proof does not verify",
+    )?;
+    ensure(
+        state.state.pending_root().n % SEND_SLOTS as u64 == 0,
+        "pending count is not a whole number of Sends",
+    )?;
+    let mut expected = state.state.clone();
+    expected.send(coins).map_err(|e| {
+        RelationError::Violated(match e {
+            BalanceError::Overflow => "coin value out of range",
+            BalanceError::InsufficientBalance => "insufficient balance",
+            _ => "pending tree is full",
+        })
+    })?;
+    ensure(
+        *claimed == expected,
+        "claimed state does not match the outgoing-coin update",
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::claim::coin::Coin;
-    use crate::relations::{AccountProver, Mock};
-    use crate::{
-        hash::ZERO_DIGEST,
-        relations::state_transition::Account,
-        resource::{id::Address, value::Value},
-    };
+    use super::*;
+    use crate::relations::AccountProver;
+    use crate::resource::{id::Address, value::Value};
+    use crate::testing::{MOCK, SEED, genesis_account, refresh_account_stub};
 
-    const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
-    const MOCK: Mock = Mock {
-        uniqueness_window: B,
-    };
-
-    fn account() -> Account {
-        crate::testing::genesis_account_at(
-            crate::resource::id::IDSeed([6u8; 32]),
-            crate::ledger::StateRoot::empty(),
-        )
-        .1
+    fn funded() -> Account {
+        let account = genesis_account();
+        let mut claimed = account.state.clone();
+        claimed.mint(Value(10)).unwrap();
+        MOCK.mint(account, claimed, SEED).unwrap()
     }
 
     #[test]
-    fn debits_balance_and_returns_the_coin() {
-        let mut state = account();
-        state.state.mint(Value(10)).unwrap();
-
-        let recipient = Address(ZERO_DIGEST);
+    fn debits_and_appends_sixteen_slots() {
+        let state = funded();
+        let coins = state
+            .state
+            .coins_for(&[(Address([2; 32]), Value(3)), (Address([3; 32]), Value(4))]);
         let mut claimed = state.state.clone();
-        let coin = claimed.send(recipient, Value(4)).unwrap();
+        claimed.send(&coins).unwrap();
+        let sent = MOCK.send(state, claimed.clone(), &coins, SEED).unwrap();
+        assert_eq!(sent.state.balance, Value(3));
+        assert_eq!(sent.state.pending_root().n, SEND_SLOTS as u64);
+        assert!(sent.verify(&MOCK));
+    }
 
-        let account = MOCK.send(state, claimed.clone(), coin).unwrap();
+    /// Each constraint refuses the witness that breaks it alone.
+    #[test]
+    fn refuses_each_violating_witness() {
+        let state = funded();
+        let pay = |amount| state.state.coins_for(&[(Address([2; 32]), Value(amount))]);
+        let refused = |state: &Account, claimed: &AccountRecord, coins: &[Coin; SEND_SLOTS]| {
+            MOCK.send(state.clone(), claimed.clone(), coins, SEED)
+                .map(|_| ())
+                .unwrap_err()
+        };
+        let violated = RelationError::Violated;
+        let coins = pay(3);
+        let mut claimed = state.state.clone();
+        claimed.send(&coins).unwrap();
 
-        assert!(MOCK.verify_account(&account.proof));
-        assert_eq!(account.state, claimed);
-        assert_eq!(claimed.balance, Value(6));
-        assert_eq!(claimed.sent_count(), 1);
-        // The sent root is that of the one coin sent.
-        assert!(
-            crate::state::account::AccountState::new(claimed.clone(), Vec::new(), vec![coin])
-                .is_some()
+        let mut stale = state.clone();
+        stale.state.balance = Value(11);
+        assert_eq!(
+            refused(&stale, &claimed, &coins),
+            violated("account validity proof does not verify")
         );
-        assert_eq!(account.proof.sent_root, claimed.sent_root());
-        assert_eq!(account.proof.ledger_state, claimed.ledger_state);
-        assert_eq!(account.proof.commitment, claimed.commit(account.blind));
-    }
-
-    #[test]
-    #[should_panic(expected = "insufficient balance")]
-    fn rejects_an_overspend() {
-        let state = account();
-        let recipient = Address(ZERO_DIGEST);
-        // The account holds nothing, so the debit itself is what fails.
-        let coin = Coin {
-            identifier: [1u8; 32],
-            recipient,
-            amount: Value(1),
-            anchor: crate::ledger::StateRoot::empty(),
-        };
-        let mut claimed = state.state.clone();
-        claimed.balance = Value(0);
-        claimed.sent = claimed.sent.append(&coin.outgoing_leaf());
-
-        MOCK.send(state, claimed, coin).unwrap();
-    }
-
-    /// The outgoing leaf is `(identifier, recipient, amount)`. The witness
-    /// coin's `anchor` field is in neither the identifier nor the leaf, so
-    /// the relation does not read it: it cannot change the output state.
-    #[test]
-    fn the_output_state_does_not_depend_on_the_witness_coins_anchor() {
-        let mut state = account();
-        state.state.mint(Value(10)).unwrap();
-
-        let recipient = Address(ZERO_DIGEST);
-        let mut claimed = state.state.clone();
-        let sent = claimed.send(recipient, Value(4)).unwrap();
-        let timed = Coin {
-            anchor: crate::ledger::StateRoot([3u8; 32]),
-            ..sent
-        };
-        assert_eq!(timed.outgoing_leaf(), sent.outgoing_leaf());
-
-        let from_untimed = MOCK.send(state.clone(), claimed.clone(), sent).unwrap();
-        let from_timed = MOCK.send(state, claimed, timed).unwrap();
-        assert_eq!(from_timed.state, from_untimed.state);
-        assert_eq!(from_timed.proof.commitment, from_untimed.proof.commitment);
-    }
-
-    #[test]
-    #[should_panic(expected = "does not match its derivation")]
-    fn rejects_a_coin_with_the_wrong_identifier() {
-        let mut state = account();
-        state.state.mint(Value(10)).unwrap();
-
-        let recipient = Address(ZERO_DIGEST);
-        let amount = Value(4);
-        let coin = Coin {
-            identifier: [0xffu8; 32],
-            recipient,
-            amount,
-            anchor: crate::ledger::StateRoot::empty(),
-        };
-        let mut claimed = state.state.clone();
-        claimed.balance = Value(6);
-        claimed.sent = claimed.sent.append(&coin.outgoing_leaf());
-
-        MOCK.send(state, claimed, coin).unwrap();
+        // A pending tree holding part of a batch is no Send's.
+        let mut odd = state.clone();
+        odd.state.pending = odd.state.pending.append(&Coin::filler().outgoing_leaf());
+        refresh_account_stub(&mut odd);
+        assert_eq!(
+            refused(&odd, &claimed, &coins),
+            violated("pending count is not a whole number of Sends")
+        );
+        assert_eq!(
+            refused(&state, &claimed, &pay(crate::parameters::MAX_MONEY + 1)),
+            violated("coin value out of range")
+        );
+        assert_eq!(
+            refused(&state, &claimed, &pay(11)),
+            violated("insufficient balance")
+        );
+        // A claim keeping the balance, or another coin's leaf.
+        assert_eq!(
+            refused(&state, &state.state, &coins),
+            violated("claimed state does not match the outgoing-coin update")
+        );
+        let mut other = claimed.clone();
+        other.pending = state.state.pending.clone();
+        other.send(&pay(0)).unwrap();
+        assert_eq!(
+            refused(&state, &other, &coins),
+            violated("claimed state does not match the outgoing-coin update")
+        );
+        // A full pending tree takes no further Send.
+        let mut full = state.clone();
+        let fillers = [Coin::filler(); SEND_SLOTS];
+        while full.state.send(&fillers).is_ok() {}
+        refresh_account_stub(&mut full);
+        assert_eq!(
+            refused(&full, &claimed, &fillers),
+            violated("pending tree is full")
+        );
     }
 }

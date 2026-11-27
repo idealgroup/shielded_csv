@@ -19,15 +19,17 @@
 //!
 //! The verifier-side methods take roots and proofs, never a tree, so a party
 //! holding only a root checks and advances it. The proof system and the
-//! wallet name the trees they use by role ([`History`], [`SentCoins`],
-//! [`ReceivedCoins`], [`Window`], [`BlockSigils`]) and call these traits on
+//! wallet name the trees they use by role ([`History`], [`PendingCoins`],
+//! [`Finalisations`], [`ReceivedCoins`], [`Window`], [`BlockSigils`]) and call these traits on
 //! the role; each role is an alias, so a tree is swapped by implementing the
 //! traits for another type and changing its alias. Every role is one of the
 //! fixed-depth 4-ary trees of [`super::tree`], at its depth from
 //! [`crate::parameters`].
 
 use super::tree::{CountedTree, IndexedTree, Tree};
-use crate::parameters::{LEDGER_DEPTH, RECEIVED_DEPTH, SENT_DEPTH, SIGIL_DEPTH, WINDOW_DEPTH};
+use crate::parameters::{
+    FINALISATIONS_DEPTH, LEDGER_DEPTH, PENDING_DEPTH, RECEIVED_DEPTH, SIGIL_DEPTH, WINDOW_DEPTH,
+};
 
 /// Shared append-only machinery and the associated types common to every
 /// accumulator. Items are addressed by a [`Self::Key`] (e.g. a hashed public
@@ -251,19 +253,27 @@ pub type HistoryOpening = <History as InclusionAccumulator>::InclusionProof;
 /// Proof that one history root extends another: a prefix proof.
 pub type HistoryExtension = <History as AppendOnlyAccumulator>::ExtensionProof;
 
-/// An account's sent coins, in sending order: one leaf a coin
+/// An account's pending tree: the coins sent since its last finalisation,
+/// in sending order, one leaf a coin
 /// ([`crate::claim::coin::Coin::outgoing_leaf`]).
-pub type SentCoins = CountedTree<SENT_DEPTH>;
-/// An opening of a sent coin's leaf in [`SentCoins`].
-pub type SentOpening = <SentCoins as InclusionAccumulator>::InclusionProof;
-/// What appending to [`SentCoins`] needs beside its root.
-pub type SentFrontier = <SentCoins as AppendOnlyAccumulator>::Frontier;
+pub type PendingCoins = CountedTree<PENDING_DEPTH>;
+/// An opening of a sent coin's leaf in [`PendingCoins`].
+pub type PendingOpening = <PendingCoins as InclusionAccumulator>::InclusionProof;
+/// What appending to [`PendingCoins`] needs beside its root.
+pub type PendingFrontier = <PendingCoins as AppendOnlyAccumulator>::Frontier;
 
-/// An account's received coins, keyed by identifier: each coin's leaf
-/// ([`crate::claim::coin::Coin::received_leaf`]) held under the key of its
-/// identifier, in arrival order.
+/// An account's finalisations, one leaf a ratchet
+/// ([`crate::account::Finalisation::leaf`]).
+pub type Finalisations = CountedTree<FINALISATIONS_DEPTH>;
+/// An opening of a finalisation in [`Finalisations`].
+pub type FinalisationOpening = <Finalisations as InclusionAccumulator>::InclusionProof;
+/// What appending to [`Finalisations`] needs beside its root.
+pub type FinalisationsFrontier = <Finalisations as AppendOnlyAccumulator>::Frontier;
+
+/// An account's received coins, keyed by coin ID
+/// ([`crate::claim::coin::Coin::id`]) itself, in arrival order.
 pub type ReceivedCoins = IndexedTree<RECEIVED_DEPTH>;
-/// Proof that a coin identifier is absent from [`ReceivedCoins`], and of
+/// Proof that a coin ID is absent from [`ReceivedCoins`], and of
 /// the insert that receives it.
 pub type ReceivedAbsence = <ReceivedCoins as NonInclusionAccumulator>::InsertProof;
 

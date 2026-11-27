@@ -1,383 +1,165 @@
-//! Publication proofs: a sigil is included in the consensus accumulator.
+//! The publication check (MORPS `shielded-csv-compatibility.md` §4.5, the
+//! spec's `verifySigil`): a prepared sigil `ξd` with anchor `ℓ_t` was
+//! published in the newest block of a ledger `ℓ_pub` that extends `ℓ_t`,
+//! within `B` blocks of it. Ratchet runs it on the account's own prepared
+//! sigil, and a coin's check on the sender's ([`super::coin`]).
 //!
-//! [`SigilInclusion::verify`] does the local Merkle-path work,
-//! hash-only, against the `ledger_state` its caller supplies — the root the
-//! publication is claimed under, `ℓ_pub`, which the caller
-//! ([`super::prepare_sigil::verify_sigil`]) separately proves an append-only
-//! extension of the root the exclusion evidence ended at. That check proves
-//! the sigil's block the *newest* leaf of the root, so `ℓ_pub` is the root
-//! the ledger had right after the sigil landed. The inclusion names no root
-//! of its own, and no signature is verified. This module adds the checks
-//! neither makes: that the accepted transition it proves is `sigil` itself —
-//! same key, commitment, anchor and public nonce, its published fields — and
-//! not merely another transition sharing its nullifier (nullifiers can
-//! legitimately recur once they age out of the uniqueness window `B`; see
-//! [`crate::ledger::sigil_log::SigilLog::find`]); that it landed strictly
-//! after the exclusion evidence's own range; and that the exclusion evidence
-//! ends at most `B` blocks before publication, `B` being the consensus
-//! window the verifier holds as a public input.
+//! 1. The sigil leaf `(ξd, sd, publisher)` opens under the block's sigil
+//!    root: the record's digest is `ξd` ([`SigilRecord::digest`]), and its
+//!    public nonce and publisher are free witness.
+//! 2. That block is the newest of `ℓ_pub`, at ordinal `n`.
+//! 3. `ℓ_t ≼ ℓ_pub`, by a prefix proof, and `1 ≤ n − t ≤ B`, `t` the anchor's
+//!    newest block.
 //!
-//! The other freshness bound — `sigil.anchor` within `A` blocks of the tip —
-//! is consensus's, enforced at ingest by [`crate::ledger::Ledger`], so a
-//! sigil with a stale anchor never lands and no publication proof for one
-//! exists to check here. A wallet anchors its sigil at the root its
-//! exclusion evidence ends at, and `A <= B`, so a sigil that landed always
-//! passes the bound here: no fresher evidence is ever needed.
+//! The anchor's freshness against consensus's `A` is ingest's, so a sigil
+//! with a stale anchor never lands. The check reads no signature: every
+//! caller that matches a publication to a signed sigil does so outside it
+//! ([`InclusionResponse::matches_sigil`]), and a proof names a sigil by
+//! `ξd` alone, so two sigils with one digest are one finalisation of one
+//! state. `B` is the consensus window, held by the verifier as a public
+//! input.
 //!
-//! The sigil's BIP340 signature is not the relation's: every caller that
-//! runs one over a publication first matches the signed sigil to it,
-//! signature included ([`InclusionResponse::matches_sigil`]).
-//!
+//! [`SigilRecord::digest`]: crate::ledger::sigil_log::SigilRecord::digest
 //! [`InclusionResponse::matches_sigil`]: crate::vrpc::InclusionResponse::matches_sigil
 
-use super::{RelationError, ensure};
+use serde::{Deserialize, Serialize};
+
 use crate::{
-    claim::sigil::PublishedSigil,
-    ledger::{SigilInclusion, StateRoot},
+    hash::Digest,
+    ledger::{
+        LedgerRef, SigilInclusion, StateRoot,
+        accumulator::{AppendOnlyAccumulator, History, HistoryExtension},
+    },
+    relations::{RelationError, ensure},
 };
 
-/// The number of blocks between the last one the exclusion evidence covered
-/// and the one the sigil landed in — `None` if the sigil did not land
-/// strictly after it (the sigil cannot have landed at or before a block its
-/// own exclusion evidence already covered).
-fn publication_gap(covered_through: u64, publication_ordinal: u64) -> Option<u64> {
-    publication_ordinal
-        .checked_sub(covered_through)?
-        .checked_sub(1)
+/// A prepared sigil's publication witness: the sigil's record, its path in
+/// the block's sigil tree and the block's opening, the ledger `ℓ_pub` the
+/// block is the newest of, and the prefix proof from the sigil's anchor to
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Publication {
+    pub inclusion: SigilInclusion,
+    pub published_at: LedgerRef,
+    pub prefix: HistoryExtension,
 }
 
-/// Check that `publication` proves `sigil` itself landed under `ledger_state`,
-/// close enough after `covered_through` (the last block the exclusion
-/// evidence covered, from [`super::exclusion::check_exclusion`]) for the two
-/// to compose soundly.
-///
-/// - The record's nullifier (checked by [`SigilInclusion::verify`]),
-///   commitment, anchor and public nonce must all match `sigil`'s own
-///   ([`SigilInclusion::matches_published`]).
-///   No signature is read.
-/// - `publication.block.ordinal` must be later than `covered_through`, and by
-///   at most `uniqueness_window` blocks: fewer than `B` intervening blocks —
-///   see `publication_gap`. The window
-///   `B` is a public input: the consensus rule of the ledger this
-///   publication is on, held by the verifier.
+/// Check that `publication` publishes the sigil `xi`, anchored at `anchor`,
+/// within `uniqueness_window` blocks of it; the ledger it was published in.
 pub fn check_publication(
-    sigil: &PublishedSigil,
-    covered_through: u64,
-    publication: &SigilInclusion,
-    ledger_state: &StateRoot,
+    xi: &Digest,
+    anchor: &LedgerRef,
+    publication: &Publication,
     uniqueness_window: u32,
-) -> Result<(), RelationError> {
+) -> Result<LedgerRef, RelationError> {
+    let published_at = publication.published_at;
     ensure(
-        publication.verify(ledger_state, &sigil.nullifier()),
+        publication.inclusion.record.digest() == *xi,
+        "publication is not of the prepared sigil",
+    )?;
+    ensure(
+        publication.inclusion.opens(&StateRoot::of(&published_at)),
         "publication proof does not verify",
     )?;
     ensure(
-        publication.matches_published(sigil),
-        "publication proof does not match the signed sigil",
+        History::verify_consistency(
+            &StateRoot::of(&published_at).digest(),
+            &StateRoot::of(anchor).digest(),
+            &publication.prefix,
+        ),
+        "publication ledger does not extend the sigil's anchor",
     )?;
-
-    let gap = publication_gap(covered_through, publication.block.ordinal).ok_or(
-        RelationError::Violated("publication block is not later than the exclusion proof's range"),
-    )?;
+    let gap = publication
+        .inclusion
+        .block
+        .ordinal
+        .checked_sub(anchor.n.saturating_sub(1))
+        .filter(|&gap| gap >= 1)
+        .ok_or(RelationError::Violated(
+            "publication block is not later than the sigil's anchor",
+        ))?;
     ensure(
-        gap < u64::from(uniqueness_window),
-        "publication landed more than B blocks after the exclusion proof's range",
-    )
+        gap <= u64::from(uniqueness_window),
+        "publication landed more than B blocks after the sigil's anchor",
+    )?;
+    Ok(published_at)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{claim::sigil::AccountStateCommitment, hash::ZERO_DIGEST, resource::id::IDSeed};
+    use crate::testing::{Payment, payment};
 
-    /// The same key [`crate::testing::sigil`] derives for `i = 1` — reused
-    /// here to sign a second, distinct transition sharing its nullifier.
-    fn key() -> crate::resource::id::PrivateKey {
-        let mut bytes = [0u8; 32];
-        bytes[..16].copy_from_slice(&1u128.to_le_bytes());
-        IDSeed(bytes).genesis_privkey(&ZERO_DIGEST)
-    }
-
+    /// The sigil published right after its anchor passes, and each step of
+    /// the check refuses the witness that breaks it alone.
     #[test]
-    fn accepts_a_publication_proof_for_the_sigil_itself() {
-        let sigil = crate::testing::sigil(1);
-        let mut vrpc = crate::testing::test_vrpc();
-        vrpc.ingest_block(1, [crate::testing::bundle(&[sigil])]);
-        let publication = vrpc
-            .inclusion(sigil.nullifier())
-            .expect("sigil was ingested");
-
-        // The exclusion evidence covered the genesis block, ordinal 0; the
-        // sigil lands at ordinal 1, right after it.
-        let root = publication.root;
-        check_publication(
-            &sigil.published(),
-            0,
-            &publication.inclusion,
-            &root,
-            crate::parameters::UNIQUENESS_WINDOW,
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn equal_windows_allow_publication_at_the_last_fresh_anchor_block() {
-        for b in [1, 2, 3] {
-            let mut vrpc = crate::vrpc::FullVrpc::new(crate::vrpc::VrpcConfig {
-                uniqueness_window: b,
-                max_anchor_age: b,
-                retention: b,
-            });
-            for ordinal in 1..b {
-                let filler = crate::testing::sigil(100 + u128::from(ordinal));
-                assert_eq!(
-                    vrpc.ingest_block(ordinal, [crate::testing::bundle(&[filler])])
-                        .accepted,
-                    1
-                );
+    fn checks_each_step_of_the_publication() {
+        let Payment {
+            prepared,
+            publication,
+            mut vrpc,
+            ..
+        } = payment(&[]);
+        let (xi, anchor) = match prepared.statement {
+            crate::relations::prepare::PrepareStatement::Sigil { anchor, .. } => {
+                (prepared.statement.sigil_digest().unwrap(), anchor)
             }
-            let sigil = crate::testing::sigil(1);
-            let outcome = vrpc.ingest_block(b, [crate::testing::bundle(&[sigil])]);
-            assert_eq!((outcome.accepted, outcome.rejected), (1, 0));
-            let publication = vrpc.inclusion(sigil.nullifier()).unwrap();
-            assert_eq!(publication.inclusion.block.ordinal, u64::from(b));
-            // Exclusion through genesis still composes at n - t = A = B.
-            check_publication(
-                &sigil.published(),
-                0,
-                &publication.inclusion,
-                &publication.root,
-                b,
-            )
-            .unwrap();
-
-            // One block later, a previously unseen nullifier with the same
-            // genesis anchor is rejected by freshness, not uniqueness.
-            let late = crate::testing::sigil(2);
-            let outcome = vrpc.ingest_block(b + 1, [crate::testing::bundle(&[late])]);
-            assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
-        }
-    }
-
-    #[test]
-    #[should_panic(expected = "publication proof does not match the signed sigil")]
-    fn rejects_a_publication_proof_for_a_different_transition_sharing_the_nullifier() {
-        let sigil = crate::testing::sigil(1);
-        // Same key, so the same nullifier — but a different transition, the
-        // way a nullifier can legitimately recur once it ages out of B.
-        let recurred = key().sign_account_state(
-            &AccountStateCommitment::dummy(999),
-            StateRoot::genesis().digest(),
-        );
-        assert_eq!(sigil.nullifier(), recurred.nullifier());
-
-        let mut vrpc = crate::testing::test_vrpc();
-        vrpc.ingest_block(1, [crate::testing::bundle(&[recurred])]);
-        // Genuinely proves `recurred` landed — but `sigil` never did.
-        let publication = vrpc
-            .inclusion(recurred.nullifier())
-            .expect("sigil was ingested");
-
-        let root = publication.root;
-        check_publication(
-            &sigil.published(),
-            0,
-            &publication.inclusion,
-            &root,
-            crate::parameters::UNIQUENESS_WINDOW,
-        )
-        .unwrap();
-    }
-
-    #[test]
-    #[should_panic(expected = "not later than the exclusion proof's range")]
-    fn rejects_a_publication_block_no_later_than_the_exclusion_tip() {
-        let sigil = crate::testing::sigil(1);
-        let mut vrpc = crate::testing::test_vrpc();
-        vrpc.ingest_block(1, [crate::testing::bundle(&[sigil])]);
-        let publication = vrpc
-            .inclusion(sigil.nullifier())
-            .expect("sigil was ingested");
-
-        // The sigil landed at ordinal 1, but the exclusion evidence already
-        // covers ordinal 1 — i.e. up to (or past) the sigil's own publication.
-        let root = publication.root;
-        check_publication(
-            &sigil.published(),
-            1,
-            &publication.inclusion,
-            &root,
-            crate::parameters::UNIQUENESS_WINDOW,
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn publication_gap_measures_blocks_since_the_last_covered_block() {
-        assert_eq!(publication_gap(0, 1), Some(0));
-        assert_eq!(publication_gap(4, 5), Some(0));
-        assert_eq!(publication_gap(4, 8), Some(3));
-        assert_eq!(publication_gap(4, 4), None);
-        assert_eq!(publication_gap(u64::MAX, 1), None);
-        assert_eq!(publication_gap(u64::MAX, u64::MAX), None);
-        assert_eq!(publication_gap(u64::MAX - 1, u64::MAX), Some(0));
-    }
-
-    #[test]
-    fn rejects_an_overflowing_exclusion_endpoint_with_a_real_publication() {
-        let sigil = crate::testing::sigil(1);
-        let mut vrpc = crate::vrpc::FullVrpc::new(crate::vrpc::VrpcConfig {
-            max_anchor_age: 2,
-            uniqueness_window: 2,
-            retention: 2,
-        });
-        vrpc.ingest_block(1, [crate::testing::bundle(&[sigil])]);
-        let publication = vrpc.inclusion(sigil.nullifier()).unwrap();
-        assert!(matches!(
-            check_publication(
-                &sigil.published(),
-                u64::MAX,
-                &publication.inclusion,
-                &publication.root,
-                2
-            ),
-            Err(RelationError::Violated(
-                "publication block is not later than the exclusion proof's range"
-            ))
-        ));
-        check_publication(
-            &sigil.published(),
-            0,
-            &publication.inclusion,
-            &publication.root,
-            2,
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn rejects_a_gap_of_b_or_more() {
-        // A gap exercised directly, since actually simulating `B` real blocks
-        // to trigger this through `check_publication` would cost seconds for
-        // no additional soundness coverage: `publication_gap` is the only
-        // thing standing between the bound and a real ordinal, and it is pure
-        // arithmetic.
-        let b = u64::from(crate::parameters::UNIQUENESS_WINDOW);
-        assert!(publication_gap(0, b).unwrap() < b);
-        assert!(publication_gap(0, b + 1).unwrap() >= b);
-    }
-
-    /// A publication that landed far outside the window its exclusion evidence
-    /// covers must stay rejected even when its block ordinal is forged.
-    ///
-    /// The composition rule is `1 <= n - t <= B`: a sigil at block `n` is
-    /// sound against evidence covering through block `t` only while fewer than
-    /// `B` blocks separate them, so consensus itself ruled out an intervening
-    /// publication of the key. The real publication here lands `B + 4` blocks
-    /// past the evidence, so honestly it is refused as landing more than `B`
-    /// blocks after the exclusion proof's range.
-    ///
-    /// Relabelling the publication block's ordinal shrinks the apparent gap.
-    /// A proof that restated the tip of a 9-leaf history as the tip of a
-    /// 3-leaf one (ordinal 8 -> 2) would let `check_publication` return `Ok`
-    /// for an over-window publication, the enabler for a second
-    /// finalisation of one key. The root binds the leaf count
-    /// ([`bound_root`](crate::ledger::tree::bound_root)), so the forged
-    /// proof does not verify at all.
-    #[test]
-    fn a_forged_publication_ordinal_cannot_shrink_the_window_gap() {
-        use crate::claim::sigil::Nullifier;
-        use crate::vrpc::{FullVrpc, VrpcConfig};
-
-        let b = 3u32;
-        // `A > B` is nonsense for a real network; `new_for_testing` skips the
-        // bound check and keeps every anchor fresh across the eight blocks.
-        let mut vrpc = FullVrpc::new_for_testing(VrpcConfig {
-            uniqueness_window: b,
-            max_anchor_age: 100,
-            retention: 100,
-        });
-        // Seven fillers, then the target in the eighth block: the genesis leaf
-        // is ordinal 0, so the target lands at ordinal 8 of nine leaves.
-        let mut target = None;
-        for i in 1..=8u128 {
-            let now = vrpc.non_inclusion(Nullifier::RESERVED).root;
-            let s = crate::testing::sigil_anchored(3_000_000 + i, now);
-            vrpc.ingest_block(i as u32, [crate::testing::bundle(&[s])]);
-            if i == 8 {
-                target = Some(s);
-            }
-        }
-        let target = target.unwrap();
-        let honest = vrpc.inclusion(target.nullifier()).expect("target ingested");
-        let ledger_state = honest.root;
-        assert_eq!(honest.inclusion.block.ordinal, 8);
-
-        // Evidence covers only the genesis block: the real gap is 8 - 0 - 1 = 7,
-        // well past `B`, so the honest publication is stale.
-        let covered_through = 0;
-        assert!(matches!(
-            check_publication(
-                &target.published(),
-                covered_through,
-                &honest.inclusion,
-                &ledger_state,
-                b
-            ),
-            Err(RelationError::Violated(
-                "publication landed more than B blocks after the exclusion proof's range"
-            )),
-        ));
-
-        // Forge the block from the tip of nine leaves to the tip of three
-        // (ordinal 8 -> 2), the same sibling digests relabelled. The apparent
-        // gap becomes 2 - 0 - 1 = 1, inside the window.
-        let mut forged = honest.clone();
-        forged.inclusion.block.ordinal = 2;
-        forged.inclusion.block.history_proof = crate::ledger::tree::CountedPath {
-            n: 3,
-            path: crate::ledger::tree::Path {
-                index: 2,
-                ..honest.inclusion.block.history_proof.path.clone()
-            },
+            _ => unreachable!(),
         };
-        assert_eq!(forged.inclusion.block.ordinal - covered_through - 1, 1);
-
-        // The bound root makes the relabelled proof fail verification outright,
-        // so the over-window publication is still refused.
-        assert!(matches!(
-            check_publication(
-                &target.published(),
-                covered_through,
-                &forged.inclusion,
-                &ledger_state,
-                b
-            ),
-            Err(RelationError::Violated("publication proof does not verify")),
-        ));
-    }
-
-    /// The relation reads no signature: a sigil whose response scalar alone
-    /// was altered passes it, and only the signed-sigil match its callers
-    /// make refuses it.
-    #[test]
-    fn the_publication_check_reads_no_signature() {
-        let sigil = crate::testing::sigil(1);
-        let mut vrpc = crate::testing::test_vrpc();
-        vrpc.ingest_block(1, [crate::testing::bundle(&[sigil])]);
-        let publication = vrpc.inclusion(sigil.nullifier()).unwrap();
-        let bad = crate::testing::with_bad_response(sigil);
-        assert!(!bad.verify(&bad.sig));
-        assert_eq!(bad.published(), sigil.published());
-        check_publication(
-            &bad.published(),
-            0,
-            &publication.inclusion,
-            &publication.root,
-            crate::parameters::UNIQUENESS_WINDOW,
-        )
-        .unwrap();
-        assert!(publication.matches_sigil(&sigil));
-        assert!(!publication.matches_sigil(&bad));
+        let b = prepared.uniqueness_window;
+        assert_eq!(
+            check_publication(&xi, &anchor, &publication, b),
+            Ok(publication.published_at)
+        );
+        let violated = RelationError::Violated;
+        assert_eq!(
+            check_publication(&[0; 32], &anchor, &publication, b),
+            Err(violated("publication is not of the prepared sigil"))
+        );
+        // The same block under a later ledger, where it is not the newest.
+        let tip = vrpc
+            .non_inclusion(crate::claim::sigil::Nullifier::RESERVED)
+            .root;
+        vrpc.ingest_block(
+            9,
+            [crate::testing::bundle(&[crate::testing::sigil_anchored(
+                9, tip,
+            )])],
+        );
+        let later_root = vrpc
+            .non_inclusion(crate::claim::sigil::Nullifier::RESERVED)
+            .root;
+        let mut later = publication.clone();
+        later.published_at = crate::testing::ledger_ref(&vrpc, &later_root);
+        later.prefix = vrpc
+            .root_consistency_between(&StateRoot::of(&anchor), &later_root)
+            .unwrap()
+            .proof;
+        assert_eq!(
+            check_publication(&xi, &anchor, &later, b),
+            Err(violated("publication proof does not verify"))
+        );
+        let mut unchained = publication.clone();
+        unchained.prefix = HistoryExtension::default();
+        assert_eq!(
+            check_publication(&xi, &anchor, &unchained, b),
+            Err(violated(
+                "publication ledger does not extend the sigil's anchor"
+            ))
+        );
+        // Measured from an anchor at the publication block itself, or more
+        // than a window before it.
+        assert_eq!(
+            check_publication(&xi, &publication.published_at, &unchained, b),
+            Err(violated(
+                "publication block is not later than the sigil's anchor"
+            ))
+        );
+        assert_eq!(
+            check_publication(&xi, &anchor, &publication, 0),
+            Err(violated(
+                "publication landed more than B blocks after the sigil's anchor"
+            ))
+        );
     }
 }

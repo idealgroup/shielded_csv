@@ -4,358 +4,137 @@
 
 use crate::{
     account::AccountRecord,
-    claim::{
-        coin::{Coin, ReceivedCoinsRoot, coin_identifier},
-        sigil::Sigil,
-    },
+    claim::coin::Coin,
     hash::Digest,
-    ledger::{
-        RangeNonInclusion, SigilInclusion, StateRoot,
-        accumulator::{
-            AppendOnlyAccumulator, History, HistoryExtension, NonInclusionAccumulator,
-            ReceivedAbsence, ReceivedCoins, SentCoins,
-        },
-    },
+    ledger::accumulator::ReceivedAbsence,
+    parameters::SEND_SLOTS,
     relations::{
-        AccountProver, RelationError,
-        coin::{CoinProof, CoinRelationProof, CoinWitness},
-        ensure,
-        exclusion::check_exclusion,
-        prepare_sigil::{PrepareSigilProof, PreparedSigil, verify_sigil},
+        AccountProver, Chain, RelationError,
+        coin::SentCoin,
+        prepare::{self, PrepareProof, PrepareWitness, Prepared},
+        publication::Publication,
         state_transition::{
-            Account, AccountValidityProof, RelationProof, check_advance,
-            genesis::GenesisProof,
-            incoming_coin::{IncomingCoinProof, check_coin_anchor},
-            outgoing_coin::OutgoingCoinProof,
-            ratchet::RatchetProof,
-            update_ledger_state::{UpdateLedgerStateProof, check_ledger_state_advance},
+            self, Account, AccountValidityProof, RelationProof, exclude, exclude::Exclusion,
+            genesis, incoming_coin, outgoing_coin, ratchet,
         },
-    },
-    resource::{
-        id::{Address, identity},
-        value::Value,
     },
 };
 
 /// The mock prover and decider: it checks each relation's witnesses and
 /// returns its statement with a stub proof, which it decides by the
-/// statement's window alone. It holds the consensus uniqueness window `B`,
-/// the one public input the relations take.
+/// statement's window alone (and a prepare proof by the digest it holds).
+/// It holds the consensus uniqueness window `B`, the one public input the
+/// relations take, and ignores every seed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mock {
     pub uniqueness_window: u32,
 }
 
+impl Mock {
+    /// `claimed`, opened by `blind`, with the stub of `relation`.
+    fn output(&self, claimed: AccountRecord, blind: u128, relation: RelationProof) -> Account {
+        Account::from_transition(claimed, blind, relation, self.uniqueness_window)
+    }
+}
+
 impl AccountProver for Mock {
     type AccountProof = RelationProof;
-    type SigilProof = PrepareSigilProof;
-    type CoinProof = CoinRelationProof;
+    type PrepareProof = PrepareProof;
 
     fn genesis(
         &self,
         salt: Digest,
         state: AccountRecord,
         blind: u128,
+        _seed: [u8; 32],
     ) -> Result<Account, RelationError> {
-        ensure(
-            self.uniqueness_window != 0,
-            "consensus uniqueness window is zero",
-        )?;
-        ensure(
-            state.anchor == state.ledger_state,
-            "σ.anchor is not σ.ledgerState",
-        )?;
-        ensure(
-            state.identity == identity(&state.anchor.digest(), &state.pubkey, &salt),
-            "σ.identity does not bind σ.anchor and σ.pubkey",
-        )?;
-        ensure(state.balance == Value::default(), "genesis balance != 0")?;
-        ensure(
-            state.received == ReceivedCoinsRoot::empty(),
-            "genesis account has received coins",
-        )?;
-        ensure(state.sent_count() == 0, "genesis account has sent coins")?;
-
-        Ok(Account::from_transition(
-            state,
-            blind,
-            RelationProof::Genesis(GenesisProof),
-            self.uniqueness_window,
-        ))
+        genesis::check(&state, &salt, self)?;
+        Ok(self.output(state, blind, RelationProof::Genesis))
     }
 
-    fn update_ledger(
+    fn mint(
         &self,
-        prior: Account,
+        state: Account,
         claimed: AccountRecord,
-        consistency: impl Into<HistoryExtension>,
+        _seed: [u8; 32],
     ) -> Result<Account, RelationError> {
-        ensure(
-            prior.verify(self),
-            "prior account validity proof does not verify",
-        )?;
-        let advanced = check_ledger_state_advance(
-            prior.state.ledger_state,
-            claimed.ledger_state,
-            &consistency.into(),
-        )?;
-
-        let mut expected = prior.state;
-        expected.update_ledger_state(advanced);
-        ensure(
-            claimed == expected,
-            "claimed state changes a field other than ledgerState",
-        )?;
-
-        Ok(Account::from_transition(
-            claimed,
-            prior.blind,
-            RelationProof::UpdateLedgerState(UpdateLedgerStateProof),
-            self.uniqueness_window,
-        ))
+        state_transition::check_mint(&state, &claimed, self)?;
+        Ok(self.output(claimed, state.blind, RelationProof::Mint))
     }
 
     fn send(
         &self,
         state: Account,
         claimed: AccountRecord,
-        coin: Coin,
+        coins: &[Coin; SEND_SLOTS],
+        _seed: [u8; 32],
     ) -> Result<Account, RelationError> {
-        ensure(state.verify(self), "account validity proof does not verify")?;
-        ensure(coin.amount.in_range(), "coin value out of range")?;
-        ensure(state.state.balance >= coin.amount, "insufficient balance")?;
-
-        let index = state.state.sent_count();
-
-        let mut expected = state.state;
-        expected.balance = expected
-            .balance
-            .checked_sub(coin.amount)
-            .expect("insufficient balance");
-        // The identifier hashes the account state *after* the debit — the coin is
-        // named by the state it leaves behind, not the one it was drawn from.
-        ensure(
-            coin.identifier == coin_identifier(expected.hash(), index, coin.recipient, coin.amount),
-            "coin identifier does not match its derivation",
-        )?;
-        // The leaf joins the sent accumulator through its frontier: the one
-        // append this relation makes, and the only way the sent root moves.
-        expected.sent = SentCoins::root_after_append(
-            &expected.sent_root().digest(),
-            &coin.outgoing_leaf(),
-            &expected.sent,
-        )
-        .expect("a state's sent frontier is its sent root's")
-        .1;
-        ensure(
-            claimed == expected,
-            "claimed state does not match the outgoing-coin update",
-        )?;
-
-        Ok(Account::from_transition(
-            claimed,
-            state.blind,
-            RelationProof::OutgoingCoin(OutgoingCoinProof),
-            self.uniqueness_window,
-        ))
+        outgoing_coin::check(&state, &claimed, coins, self)?;
+        Ok(self.output(claimed, state.blind, RelationProof::Send))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn exclude(
+        &self,
+        state: Account,
+        claimed: AccountRecord,
+        step: &Exclusion,
+        _seed: [u8; 32],
+    ) -> Result<Account, RelationError> {
+        exclude::check(&state, &claimed, step, self)?;
+        Ok(self.output(claimed, state.blind, RelationProof::Exclude))
+    }
+
+    fn ratchet(
+        &self,
+        prepared: &Prepared,
+        finalised: AccountRecord,
+        blind: u128,
+        ratcheted: AccountRecord,
+        publication: &Publication,
+        _seed: [u8; 32],
+    ) -> Result<Account, RelationError> {
+        ratchet::check(prepared, &finalised, blind, &ratcheted, publication, self)?;
+        Ok(self.output(ratcheted, blind, RelationProof::Ratchet))
+    }
+
     fn receive(
         &self,
         state: Account,
         claimed: AccountRecord,
-        coin_proof: CoinProof,
+        coin: &SentCoin,
         blind: Digest,
-        absence: ReceivedAbsence,
-        ledger_consistency: impl Into<HistoryExtension>,
+        absence: &ReceivedAbsence,
+        chain: &Chain,
+        _seed: [u8; 32],
     ) -> Result<Account, RelationError> {
-        ensure(state.verify(self), "account validity proof does not verify")?;
-        ensure(self.verify_coin(&coin_proof), "coin proof does not verify")?;
-        let coin = coin_proof.credited();
-
-        ensure(
-            coin.recipient == Address::open(&state.state.identity, &blind),
-            "coin is not addressed to this account",
-        )?;
-        // The proof that shows the identifier absent yields the root with the
-        // coin's leaf inserted: the one way the received root moves.
-        let received = ReceivedCoins::root_after_insert(
-            &state.state.received_root().digest(),
-            &ReceivedCoins::key_of(&coin.identifier),
-            &coin.received_leaf(),
-            &absence,
-        )
-        .ok_or(RelationError::Violated("coin is not proven unreceived"))?;
-
-        let mut expected = state.state;
-        expected.update_ledger_state(check_coin_anchor(
-            expected.ledger_state,
-            coin.anchor,
-            &ledger_consistency.into(),
-        )?);
-        expected.received = ReceivedCoinsRoot(received);
-        ensure(coin.amount.in_range(), "coin value out of range")?;
-        expected.balance = expected
-            .balance
-            .checked_add(coin.amount)
-            .ok_or(RelationError::Violated("balance out of range"))?;
-        ensure(
-            claimed == expected,
-            "claimed state does not match the incoming-coin update",
-        )?;
-
-        Ok(Account::from_transition(
-            claimed,
-            state.blind,
-            RelationProof::IncomingCoin(IncomingCoinProof),
-            self.uniqueness_window,
-        ))
+        incoming_coin::check(&state, &claimed, coin, &blind, absence, chain, self)?;
+        Ok(self.output(claimed, state.blind, RelationProof::Receive))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn ratchet(
-        &self,
-        finalised: Account,
-        ratcheted: AccountRecord,
-        blind: u128,
-        prepared: &PreparedSigil,
-        publication: &SigilInclusion,
-        sigil_chain: impl Into<HistoryExtension>,
-        ledger_consistency: impl Into<HistoryExtension>,
-    ) -> Result<Account, RelationError> {
-        ensure(
-            finalised.verify(self),
-            "finalised account validity proof does not verify",
-        )?;
-
-        check_advance(
-            &finalised.state,
-            &ratcheted,
-            prepared,
-            publication,
-            blind,
-            &sigil_chain.into(),
-            &ledger_consistency.into(),
-            self,
-        )?;
-        Ok(Account::from_transition(
-            ratcheted,
-            finalised.blind,
-            RelationProof::Ratchet(RatchetProof),
-            self.uniqueness_window,
-        ))
-    }
-
-    fn prepare_sigil(
+    fn prepare(
         &self,
         account: &Account,
-        blind: u128,
-        sigil: Sigil,
-        end: StateRoot,
-        range: &RangeNonInclusion,
-        ledger_consistency: &HistoryExtension,
-    ) -> Result<PreparedSigil, RelationError> {
-        ensure(
-            account.verify(self),
-            "account validity proof does not verify",
-        )?;
-        let state = &account.state;
-        // Established first, so the evidence below is about this state's own key
-        // rather than whatever key the sigil happens to name.
-        ensure(
-            sigil.pubkey == state.pubkey,
-            "sigil does not nullify this state",
-        )?;
-        ensure(
-            sigil.msg == state.commit(blind),
-            "sigil's commitment does not open to the finalised state",
-        )?;
-        ensure(
-            sigil.anchor == end.digest(),
-            "sigil anchor is not the exclusion endpoint",
-        )?;
-        let end_ordinal = check_exclusion(
-            state.pubkey,
-            state.anchor,
-            end,
-            range,
-            self.uniqueness_window,
-        )?;
-        ensure(
-            History::verify_consistency(
-                &end.digest(),
-                &state.ledger_state.digest(),
-                ledger_consistency,
-            ),
-            "exclusion root does not extend the account's ledger state",
-        )?;
-        Ok(PreparedSigil {
-            sigil,
-            end,
-            end_ordinal,
-            sent_root: state.sent_root(),
-            sent_count: state.sent_count(),
+        witness: &PrepareWitness,
+        _seed: [u8; 32],
+    ) -> Result<Prepared, RelationError> {
+        let statement = prepare::check(account, witness, self)?;
+        Ok(Prepared {
+            statement,
             uniqueness_window: self.uniqueness_window,
-            proof: PrepareSigilProof,
+            proof: PrepareProof(statement.digest()),
         })
     }
 
-    fn coin_proof(&self, witness: CoinWitness) -> Result<CoinProof, RelationError> {
-        let CoinWitness {
-            prepared,
-            publication,
-            published_at,
-            chain,
-            coin,
-            index,
-            opening,
-        } = witness;
-        verify_sigil(&prepared, &publication, &published_at, &chain, self)?;
-        let proof = CoinProof {
-            coin,
-            index,
-            opening,
-            sent_root: prepared.sent_root,
-            sent_count: prepared.sent_count,
-            anchor: published_at,
-            uniqueness_window: self.uniqueness_window,
-            proof: CoinRelationProof,
-        };
-        ensure(
-            proof.opens(),
-            "coin does not open below the prepared sigil's sent count",
-        )?;
-        Ok(proof)
-    }
-
-    /// The statement's window is this one, and the stub of the relation that
-    /// made it holds: a statement for another window, or a zero window, is
-    /// rejected.
+    /// The statement's window is this one, and positive.
     fn verify_account(&self, proof: &AccountValidityProof) -> bool {
-        proof.uniqueness_window == self.uniqueness_window
-            && proof
-                .relation
-                .verify(proof.commitment, proof.ledger_state, self.uniqueness_window)
+        proof.uniqueness_window == self.uniqueness_window && self.uniqueness_window != 0
     }
 
-    /// The public anchor/endpoint equality, the statement's window against
-    /// this one, and the stub. [`verify_sigil`] makes this check first, so
-    /// every relation taking a prepared predecessor runs it.
-    fn verify_prepared(&self, prepared: &PreparedSigil) -> bool {
+    /// The statement's window is this one, and positive, and the stub holds
+    /// the statement's digest.
+    fn verify_prepared(&self, prepared: &Prepared) -> bool {
         prepared.uniqueness_window == self.uniqueness_window
-            && prepared.sigil.anchor == prepared.end.digest()
-            && prepared.proof.verify(prepared, self.uniqueness_window)
-    }
-
-    /// The spec's "recursively verify incoming coin proof π_c": the stub
-    /// holds, the statement's window is this one, and the coin's leaf opens
-    /// at `index` against the sent root below the count the statement
-    /// carries ([`Coin::opens_at`]). All hash-only, so a
-    /// relation can make them.
-    fn verify_coin(&self, proof: &CoinProof) -> bool {
-        proof.uniqueness_window == self.uniqueness_window
-            && proof.proof.verify(self.uniqueness_window)
-            && proof.opens()
+            && self.uniqueness_window != 0
+            && prepared.proof.0 == prepared.statement.digest()
     }
 }
