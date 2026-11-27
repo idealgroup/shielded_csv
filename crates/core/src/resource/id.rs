@@ -95,9 +95,8 @@ pub(crate) mod tag {
     // 0x0a, 0x0b and 0x0c are retired: the backup message, the per-seed
     // contact key and the request message moved to the courier's tagged
     // hashes (`crate::courier`) and per-mailbox keys. Never reuse them.
-    /// An MMR root: the bagged peaks bound to the leaf count
-    /// (`crate::ledger::mmr`).
-    pub const MMR_ROOT: Label = Label(0x0d);
+    // 0x0d is retired: the history's root is a proven record
+    // ([`kind::LEDGER`](crate::hash::kind::LEDGER)). Never reuse it.
     /// [`WithdrawalOpening::commitment`] — a withdrawal commitment, the
     /// recipient field of a coin paid to an L1 script rather than an account
     /// (`claim::withdrawal`).
@@ -172,20 +171,13 @@ pub(crate) mod tag {
     ///
     /// [`history_leaf`]: crate::ledger::history_leaf
     pub const HISTORY_LEAF: Label = Label(0x27);
-    /// A node of the window sparse Merkle tree: every digest its hasher
-    /// produces ([`KeccakSmtHasher`]).
-    ///
-    /// [`KeccakSmtHasher`]: crate::hash::KeccakSmtHasher
-    pub const SMT_NODE: Label = Label(0x28);
-    /// [`key_of`] — the sparse Merkle tree key an item is stored under.
-    ///
-    /// [`key_of`]: crate::ledger::smt::key_of
-    pub const SMT_KEY: Label = Label(0x29);
-    /// An MMR leaf: the hash of an appended item (`crate::ledger::mmr`).
-    pub const MMR_LEAF: Label = Label(0x2a);
-    /// A block's sigil root: its sigil tree's root bound to the leaf count
-    /// (`crate::ledger::block_tree`).
-    pub const SIGIL_ROOT: Label = Label(0x2b);
+    // 0x28, 0x2a and 0x2b are retired: the sparse Merkle tree's nodes, the
+    // MMR's leaves and the bound sigil root. Tree nodes are proven
+    // ([`node`](crate::hash::node)). Never reuse them.
+    /// The key a gap tree holds an item under: a nullifier's in the window,
+    /// a coin identifier's in a received set
+    /// ([`IndexedTree`](crate::ledger::tree::IndexedTree)'s `key_of`).
+    pub const GAP_KEY: Label = Label(0x29);
     /// [`NetworkId::derive`] — a network's identity, which its genesis leaf
     /// and its validator's signatures bind.
     ///
@@ -199,11 +191,7 @@ pub(crate) mod tag {
     ///
     /// [`block_body_digest`]: crate::claim::sigil::block_body_digest
     pub const BLOCK_BODY: Label = Label(0x2e);
-    /// [`hash_pair`] — an internal node of the history MMR and of a block's
-    /// sigil tree.
-    ///
-    /// [`hash_pair`]: crate::hash::hash_pair
-    pub const NODE: Label = Label(0x2f);
+    // 0x2f is retired: the binary node merge. Never reuse it.
     /// [`deposit_coin_identifier`] — a deposit coin's identifier, derived
     /// from its L1 outpoint. Reserved for the spec's deposit flow, which the
     /// ledger does not implement yet.
@@ -605,9 +593,8 @@ mod tests {
     fn the_ledger_side_preimages_open_with_their_tags() {
         use crate::claim::coin::{Coin, coin_identifier};
         use crate::claim::sigil::{block_body_digest, bundle_signing_message};
-        use crate::ledger::accumulator::Accumulator;
-        use crate::ledger::mmr::MmrAccumulator;
-        use crate::ledger::{StateRoot, history_leaf, smt::key_of};
+        use crate::ledger::accumulator::{NonInclusionAccumulator, Window};
+        use crate::ledger::{StateRoot, history_leaf};
         use crate::resource::value::Value;
         use crate::testing::{genesis_account_state, sigil, test_publisher};
 
@@ -749,19 +736,7 @@ mod tests {
                 &[&4u32.to_le_bytes(), &[5; 32], &[6; 32]]
             )
         );
-        assert_eq!(key_of(&[8; 32]), tagged(tag::SMT_KEY, &[&[8; 32]]));
-
-        // A lone MMR leaf is the tree's only peak, so its hash is the bagged
-        // digest the counted root binds.
-        let mut mmr = MmrAccumulator::new();
-        mmr.append([8; 32]);
-        let leaf = tagged(tag::MMR_LEAF, &[&[8; 32]]);
-        assert_eq!(
-            mmr.get_root(),
-            tagged(tag::MMR_ROOT, &[&1u64.to_le_bytes(), &leaf])
-        );
-        // The same 32 bytes as an SMT key and as an MMR leaf are two hashes.
-        assert_ne!(key_of(&[8; 32]), leaf);
+        assert_eq!(Window::key_of(&[8; 32]), tagged(tag::GAP_KEY, &[&[8; 32]]));
     }
 
     /// Every tag of the registry is a value of its own, so no two

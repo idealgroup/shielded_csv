@@ -420,7 +420,10 @@ mod tests {
     use crate::transport::ReqwestTransport;
     use glass_core::claim::coin::CoinHandoff;
     use glass_core::claim::coin::{Coin, SentCoinsRoot};
-    use glass_core::ledger::{StateRoot, accumulator::Accumulator, mmr::MmrAccumulator};
+    use glass_core::ledger::{
+        StateRoot,
+        accumulator::{Accumulator, AppendOnlyAccumulator, SentCoins},
+    };
     use glass_core::relations::coin::{CoinProof, CoinRelationProof};
     use glass_core::resource::id::IDSeed;
     use glass_core::resource::value::Value;
@@ -448,12 +451,12 @@ mod tests {
             amount: Value(3),
             anchor: StateRoot::empty(),
         };
-        let mut mmr = MmrAccumulator::new();
+        let mut mmr = SentCoins::default();
         mmr.append(coin.outgoing_leaf());
         CoinHandoff::Proof(Box::new(CoinProof {
             coin,
             index: 0,
-            opening: mmr.inclusion_proof_as_of(0, 1).unwrap(),
+            opening: mmr.get_inclusion_proof_as_of(0, 1).unwrap(),
             sent_root: SentCoinsRoot(mmr.get_root()),
             sent_count: 1,
             anchor: StateRoot([3; 32]),

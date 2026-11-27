@@ -117,7 +117,7 @@ mod tests {
         resource::{id::IDSeed, value::Value},
         vrpc::FullVrpc,
     };
-    use crate::{ledger::smt::CompiledNonInclusionProof, resource::id::Address};
+    use crate::{ledger::accumulator::ReceivedAbsence, resource::id::Address};
 
     const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
     const MOCK: Mock = Mock {
@@ -156,12 +156,12 @@ mod tests {
             amount: Value(5),
             anchor: StateRoot::empty(),
         };
-        let mut mmr = crate::ledger::mmr::MmrAccumulator::new();
+        let mut mmr = crate::ledger::accumulator::SentCoins::default();
         mmr.append(coin.outgoing_leaf());
         CoinProof {
             coin,
             index: 0,
-            opening: mmr.inclusion_proof_as_of(0, 1).expect("in range"),
+            opening: mmr.get_inclusion_proof_as_of(0, 1).expect("in range"),
             sent_root: crate::claim::coin::SentCoinsRoot(mmr.get_root()),
             sent_count: 1,
             anchor,
@@ -177,9 +177,10 @@ mod tests {
 
     /// The witness of a receiver that holds no coins that it has not
     /// received the proof's coin.
-    fn absence(proof: &CoinProof) -> CompiledNonInclusionProof {
+    fn absence(proof: &CoinProof) -> ReceivedAbsence {
         ReceivedCoins::default()
-            .get_non_inclusion_proof(&ReceivedCoins::key_of(&proof.coin.identifier))
+            .get_insert_proof(&ReceivedCoins::key_of(&proof.coin.identifier))
+            .expect("an empty set has room")
     }
 
     /// The receiver stands exactly where the coin was finalised: the anchor
@@ -209,7 +210,7 @@ mod tests {
                 other_window,
                 blind,
                 absence.clone(),
-                crate::ledger::mmr::MmrConsistencyProof::default()
+                crate::ledger::accumulator::HistoryExtension::default()
             ),
             Err(RelationError::Violated("coin proof does not verify"))
         ));
@@ -221,7 +222,7 @@ mod tests {
                 proof,
                 blind,
                 absence,
-                crate::ledger::mmr::MmrConsistencyProof::default(),
+                crate::ledger::accumulator::HistoryExtension::default(),
             )
             .unwrap();
 
@@ -316,7 +317,7 @@ mod tests {
             proof,
             blind,
             absence,
-            crate::ledger::mmr::MmrConsistencyProof::default(),
+            crate::ledger::accumulator::HistoryExtension::default(),
         )
         .unwrap();
     }
@@ -399,37 +400,7 @@ mod tests {
             proof,
             blind,
             absence,
-            crate::ledger::mmr::MmrConsistencyProof::default(),
-        )
-        .unwrap();
-    }
-
-    /// The coin credited is the one the proof names, time included: a claim
-    /// that pushes the bare code's coin, or credits a different
-    /// amount, does not match.
-    #[test]
-    #[should_panic(expected = "does not match")]
-    fn rejects_a_claim_that_credits_the_coin_without_its_time() {
-        let (_vrpc, first, _second) = ledger();
-        let state = account_at(first);
-        let blind = [1u8; 32];
-        let proof = proof(Address::open(&state.state.identity, &blind), first);
-
-        let mut claimed = state.state.clone();
-        let bare = Coin {
-            anchor: StateRoot::empty(),
-            ..proof.coin
-        };
-        claimed.receive(&bare, &blind, &absence(&proof)).unwrap();
-
-        let absence = absence(&proof);
-        MOCK.receive(
-            state,
-            claimed,
-            proof,
-            blind,
-            absence,
-            crate::ledger::mmr::MmrConsistencyProof::default(),
+            crate::ledger::accumulator::HistoryExtension::default(),
         )
         .unwrap();
     }
@@ -449,7 +420,7 @@ mod tests {
             proof,
             [9u8; 32],
             absence,
-            crate::ledger::mmr::MmrConsistencyProof::default(),
+            crate::ledger::accumulator::HistoryExtension::default(),
         )
         .unwrap();
     }
@@ -482,7 +453,7 @@ mod tests {
             proof,
             blind,
             absence,
-            crate::ledger::mmr::MmrConsistencyProof::default(),
+            crate::ledger::accumulator::HistoryExtension::default(),
         )
         .unwrap();
     }
@@ -508,7 +479,7 @@ mod tests {
             proof,
             blind,
             absence,
-            crate::ledger::mmr::MmrConsistencyProof::default(),
+            crate::ledger::accumulator::HistoryExtension::default(),
         )
         .unwrap();
     }

@@ -412,14 +412,15 @@ impl Trees {
             .then_some(Self { received, sent })
     }
 
-    /// Non-inclusion of `identifier` in the received set; `None` if it is
-    /// there.
+    /// Non-inclusion of `identifier` in the received set, as the proof of
+    /// its insert; `None` if it is there, or the set is full.
     fn received_absence(&self, identifier: &CoinId) -> Option<ReceivedAbsence> {
         let key = ReceivedCoins::key_of(identifier);
         self.received
             .retrieve(&key)
             .is_none()
-            .then(|| self.received.get_non_inclusion_proof(&key))
+            .then(|| self.received.get_insert_proof(&key))
+            .flatten()
     }
 
     /// Whether these are `record`'s trees: its received root and sent
@@ -669,8 +670,14 @@ mod tests {
         assert_eq!(s.record().received_root(), ReceivedCoinsRoot::empty());
         assert_eq!(s.record().sent_root(), SentCoinsRoot::empty());
         assert_eq!(s.record().sent_count(), 0);
-        assert_eq!(SentCoinsRoot::empty().digest(), ZERO_DIGEST);
-        assert_eq!(ReceivedCoinsRoot::empty().digest(), ZERO_DIGEST);
+        assert_eq!(
+            SentCoinsRoot::empty().digest(),
+            SentCoins::default().get_root()
+        );
+        assert_eq!(
+            ReceivedCoinsRoot::empty().digest(),
+            ReceivedCoins::default().get_root()
+        );
         assert_eq!(s.sent_opening(0, 0), None);
 
         s.mint(Value(10)).unwrap();

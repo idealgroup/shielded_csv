@@ -42,15 +42,12 @@
 pub mod accumulator;
 pub mod batch;
 mod block_log;
-pub mod block_tree;
-mod compact_store;
-pub mod mmr;
 pub mod serving;
 pub mod sigil_log;
-pub mod smt;
 mod snapshots;
 pub mod state;
 mod store;
+pub mod tree;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Write};
@@ -66,8 +63,7 @@ use crate::claim::sigil::{
 use crate::hash::Digest;
 use crate::ledger::accumulator::{
     Accumulator, AppendOnlyAccumulator, BlockSigils, History, HistoryExtension, HistoryOpening,
-    InclusionAccumulator, NonInclusionAccumulator, RemovableAccumulator, SigilOpening, Window,
-    WindowAbsence,
+    InclusionAccumulator, NonInclusionAccumulator, SigilOpening, Window, WindowAbsence,
 };
 use crate::ledger::batch::{Batch, CarriedBlock, L2Block};
 use crate::ledger::block_log::{BlockLog, BlockLogCheckpoint};
@@ -331,7 +327,7 @@ pub struct BlockOutcome {
 ///
 /// `height` names the block, `smt_root` is the window SMT after it (what
 /// historical non-inclusion verifies against), and `sigil_root` is the root of
-/// the block's sigil tree ([`block_tree`]) — so the one leaf commits both the
+/// the block's sigil tree ([`BlockSigils`]) — so the one leaf commits both the
 /// block's window state and every sigil it accepted. **This preimage and its
 /// ordering are consensus format.**
 ///
@@ -376,7 +372,7 @@ pub struct BlockCommitment {
     pub ordinal: u64,
     /// The window SMT root after this block (post-apply, post-expiry).
     pub smt_root: Digest,
-    /// The root of the block's sigil tree ([`block_tree`]). The genesis
+    /// The root of the block's sigil tree ([`BlockSigils`]). The genesis
     /// block has no sigils, and this field of it is the network's identity
     /// ([`genesis_leaf`]).
     pub sigil_root: Digest,
@@ -1040,17 +1036,18 @@ impl<I: SigilStore> Ledger<I> {
         window.truncate_history(history_leaves, history_nodes)?;
         sigils.restore(sidecar.sigils.take(), history_leaves)?;
         let (block_log, blocks) = BlockLog::open(&dir, sidecar.block_log, history_leaves)?;
-        // Only the last `uniqueness_window` retained entries are live in the SMT;
-        // older retained entries are history for rebuilding past windows.
+        // Only the last `uniqueness_window` retained entries are live in the
+        // window; older retained entries are history for rebuilding past
+        // windows.
         let expired_prefix = blocks
             .len()
             .saturating_sub(config.consensus.uniqueness_window as usize);
-        let window_nullifiers: Vec<Nullifier> = blocks
-            .iter()
-            .skip(expired_prefix)
-            .flat_map(|entry| entry.records.iter().map(|record| record.nullifier))
-            .collect();
-        window.apply(&window_nullifiers);
+        window.set_window(state::window_of(
+            blocks
+                .iter()
+                .skip(expired_prefix)
+                .flat_map(|entry| entry.records.iter().map(|record| &record.nullifier)),
+        ));
         let mut ledger = Self {
             config,
             network: config.network(),
@@ -1502,8 +1499,16 @@ impl<I: SigilStore> Ledger<I> {
         self.fresh_anchors().contains(anchor)
     }
 
-    /// The nullifiers of the oldest block still in the SMT, if the next
-    /// nullifier-bearing block would push it out of the window: the SMT
+    /// The nullifiers of the blocks in the window, in accepted order.
+    fn live_nullifiers(&self) -> impl Iterator<Item = &Nullifier> {
+        self.blocks
+            .iter()
+            .skip(self.expired_prefix)
+            .flat_map(|entry| entry.records.iter().map(|record| &record.nullifier))
+    }
+
+    /// The nullifiers of the oldest block still in the window, if the next
+    /// nullifier-bearing block would push it out of the window: the window
     /// holds the last `B` blocks, and a candidate block `n` is checked
     /// against `(n − B, n]`, which that block is no longer in. Empty while
     /// the window is not yet full.
@@ -1747,13 +1752,15 @@ impl<I: SigilStore> Ledger<I> {
     }
 
     /// Append one nullifier-bearing block of accepted `records`, its history
-    /// leaf at `height`. The block leaving the window is expired before this
-    /// block's nullifiers are applied: a nullifier accepted here exactly `B`
-    /// blocks after its last occurrence must survive that occurrence's
-    /// expiry.
+    /// leaf at `height`. The window holds its last `B` blocks, this one
+    /// included, in accepted order: this block's nullifiers are appended
+    /// to it, or, when a block leaves it, it is rebuilt without that block,
+    /// so a nullifier accepted here exactly `B` blocks after its last
+    /// occurrence is held once.
     fn append_block(&mut self, height: u32, records: Vec<SigilRecord>) {
         debug_assert!(!records.is_empty(), "only nullifier-bearing blocks append");
         let nullifiers: Vec<Nullifier> = records.iter().map(|record| record.nullifier).collect();
+        let expired = self.expired_prefix;
         // The block's sigil tree: one leaf per accepted sigil, in order.
         let mut sigils = BlockSigils::default();
         sigils.batch_append(records.iter().map(SigilRecord::inclusion_leaf));
@@ -1770,16 +1777,19 @@ impl<I: SigilStore> Ledger<I> {
             smt_root: crate::hash::ZERO_DIGEST,
             records: records.clone(),
         });
-        // Consensus expiry: entries sliding past B leave the SMT (but stay
+        // Consensus expiry: entries sliding past B leave the window (but stay
         // retained in the deque, marked by `expired_prefix`).
         while self.blocks.len() - self.expired_prefix
             > self.config.consensus.uniqueness_window as usize
         {
-            let expired = self.blocks[self.expired_prefix].nullifiers();
-            self.window.expire(&expired);
             self.expired_prefix += 1;
         }
-        self.window.apply(&nullifiers);
+        if self.expired_prefix == expired {
+            self.window.apply(&nullifiers);
+        } else {
+            let window = state::window_of(self.live_nullifiers());
+            self.window.set_window(window);
+        }
         // Retention: drop history-only entries beyond `retention`.
         while self.blocks.len() > self.config.retention as usize {
             // The new block is in `blocks` and its leaf is not recorded yet.
@@ -1807,12 +1817,17 @@ impl<I: SigilStore> Ledger<I> {
     }
 
     fn prospective_root(&self, height: u32, records: &[SigilRecord]) -> StateRoot {
-        let removals = self
-            .leaving_window()
-            .into_iter()
-            .map(|nullifier| Window::key_of(&nullifier.0));
-        let additions = records.iter().map(|record| record.nullifier.0);
-        let smt_root = self.window.smt().get_root_after(removals, additions);
+        let added = records.iter().map(|record| &record.nullifier);
+        let smt_root = match self.leaving_window().len() {
+            // Nothing leaves: the window grows by this block's nullifiers.
+            0 => self
+                .window
+                .smt()
+                .root_after_appending(added.map(|nullifier| nullifier.0)),
+            leaving => {
+                state::window_of(self.live_nullifiers().skip(leaving).chain(added)).get_root()
+            }
+        };
         let mut sigils = BlockSigils::default();
         sigils.batch_append(records.iter().map(SigilRecord::inclusion_leaf));
         let leaf = history_leaf(height, &smt_root, &sigils.get_root());
@@ -2578,7 +2593,6 @@ impl<I: SigilStore> Ledger<I> {
 mod tests {
     use super::*;
     use crate::hash::ZERO_DIGEST;
-    use crate::ledger::mmr::MmrAccumulator;
     use crate::ledger::snapshots::SNAPSHOT_CACHE_ENTRIES;
     use crate::testing::{bundle, sigil};
 
@@ -2599,7 +2613,7 @@ mod tests {
     /// The root the history had after `leaves` leaves — an anchor root a
     /// range can start from.
     fn root_at<I: SigilStore>(node: &Ledger<I>, leaves: u64) -> StateRoot {
-        StateRoot(node.window().history().root_at_leaf_count(leaves).unwrap())
+        StateRoot(node.window().history().get_root_as_of(leaves).unwrap())
     }
 
     /// A signed DA payload carrying the fixture sigils for `indices`.
@@ -2625,10 +2639,10 @@ mod tests {
         let root = node.root();
         let leaves = node.history_leaf_count();
         let ordinal = leaves - 1;
-        // A single-sigil block's sigil root: its one leaf, bound to the count.
-        let sigil_root = block_tree::root(&[
-            sigil(10).inclusion_leaf(&crate::testing::test_publisher().public())
-        ]);
+        // A single-sigil block's sigil root: the tree over its one leaf.
+        let mut sigils = BlockSigils::default();
+        sigils.append(sigil(10).inclusion_leaf(&crate::testing::test_publisher().public()));
+        let sigil_root = sigils.get_root();
         let leaf = history_leaf(
             node.last_height().unwrap(),
             &node.window().smt().get_root(),
@@ -2639,7 +2653,7 @@ mod tests {
             .history()
             .get_inclusion_proof(&ordinal)
             .expect("tip leaf");
-        assert!(MmrAccumulator::verify_inclusion_at(
+        assert!(History::verify_inclusion_at(
             &root.digest(),
             &leaf,
             ordinal,
@@ -2773,7 +2787,7 @@ mod tests {
             .unwrap();
         assert_eq!(record.publisher, bob.public());
         assert!(block_commitment.verify(&node.root().digest()));
-        assert!(crate::ledger::block_tree::BlockTree::verify_inclusion(
+        assert!(BlockSigils::verify_inclusion(
             &block_commitment.sigil_root,
             &record.inclusion_leaf(),
             &block_proof
@@ -2781,7 +2795,7 @@ mod tests {
         // ...and re-attributing it breaks the leaf.
         let mut relabelled = record;
         relabelled.publisher = alice.public();
-        assert!(!crate::ledger::block_tree::BlockTree::verify_inclusion(
+        assert!(!BlockSigils::verify_inclusion(
             &block_commitment.sigil_root,
             &relabelled.inclusion_leaf(),
             &block_proof
@@ -3110,12 +3124,12 @@ mod tests {
         assert_eq!(block_commitment.ordinal, 1);
         assert_eq!(block_commitment.height, 1);
         assert!(block_commitment.verify(&root.digest()));
-        assert!(crate::ledger::block_tree::BlockTree::verify_inclusion(
+        assert!(BlockSigils::verify_inclusion(
             &block_commitment.sigil_root,
             &record.inclusion_leaf(),
             &block_proof
         ));
-        assert!(!crate::ledger::block_tree::BlockTree::verify_inclusion(
+        assert!(!BlockSigils::verify_inclusion(
             &block_commitment.sigil_root,
             &sigil(1).nullifier().0,
             &block_proof
@@ -4850,7 +4864,7 @@ mod tests {
         );
         assert_eq!(block_commitment.ordinal, 2);
         assert!(block_commitment.verify(&node.root().digest()));
-        assert!(crate::ledger::block_tree::BlockTree::verify_inclusion(
+        assert!(BlockSigils::verify_inclusion(
             &block_commitment.sigil_root,
             &record.inclusion_leaf(),
             &block_proof
@@ -5025,7 +5039,7 @@ mod tests {
                 .join(format!("{ordinal:016x}.smt"));
             let (height, sigil_root, smt): (u32, Digest, Vec<u8>) =
                 crate::wire::decode_exact(&std::fs::read(path).unwrap()).unwrap();
-            let smt = crate::ledger::smt::SmtAccumulator::from_snapshot_bytes(&smt).unwrap();
+            let smt = Window::from_snapshot_bytes(&smt).unwrap();
             assert_eq!(
                 node.window.history().retrieve(&ordinal),
                 Some(history_leaf(height, &smt.get_root(), &sigil_root)),
@@ -5105,7 +5119,7 @@ mod tests {
         };
         // A decodable snapshot of some other history.
         let stale = {
-            let mut other = crate::ledger::smt::SmtAccumulator::new();
+            let mut other = Window::default();
             other.batch_append([[7u8; 32]]);
             crate::wire::encode(&(9u32, [9u8; 32], other.to_snapshot_bytes()))
         };
@@ -5304,6 +5318,8 @@ mod tests {
         let mut node = Ledger::<Archival>::open_for_testing(config, dir.to_path_buf()).unwrap();
         node.commit_block(1, [1; 32], [block(&[1])]).unwrap();
         node.commit_block(2, [2; 32], [block(&[2])]).unwrap();
+        // A fourth leaf completes the history tree's first node.
+        node.commit_block(3, [3; 32], [block(&[3])]).unwrap();
         (config, node.root())
     }
 

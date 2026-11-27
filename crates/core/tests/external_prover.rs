@@ -8,8 +8,8 @@ use glass_core::{
     claim::{coin::Coin, sigil::Sigil},
     hash::Digest,
     ledger::{
-        RangeNonInclusion, SigilInclusion, StateRoot, mmr::MmrConsistencyProof,
-        smt::CompiledNonInclusionProof,
+        RangeNonInclusion, SigilInclusion, StateRoot, accumulator::HistoryExtension,
+        accumulator::ReceivedAbsence,
     },
     parameters::NetworkId,
     relations::{
@@ -93,7 +93,7 @@ impl AccountProver for Wrapped {
         &self,
         prior: Account<Self>,
         claimed: AccountRecord,
-        consistency: impl Into<MmrConsistencyProof>,
+        consistency: impl Into<HistoryExtension>,
     ) -> Result<Account<Self>, RelationError> {
         self.0
             .update_ledger(to_mock(&prior), claimed, consistency)
@@ -115,8 +115,8 @@ impl AccountProver for Wrapped {
         claimed: AccountRecord,
         coin_proof: CoinProof<Self>,
         blind: Digest,
-        absence: CompiledNonInclusionProof,
-        ledger_consistency: impl Into<MmrConsistencyProof>,
+        absence: ReceivedAbsence,
+        ledger_consistency: impl Into<HistoryExtension>,
     ) -> Result<Account<Self>, RelationError> {
         let coin_proof = coin_to::<Self, Mock>(&coin_proof, coin_proof.proof);
         self.0
@@ -138,8 +138,8 @@ impl AccountProver for Wrapped {
         blind: u128,
         prepared: &PreparedSigil<Self>,
         publication: &SigilInclusion,
-        sigil_chain: impl Into<MmrConsistencyProof>,
-        ledger_consistency: impl Into<MmrConsistencyProof>,
+        sigil_chain: impl Into<HistoryExtension>,
+        ledger_consistency: impl Into<HistoryExtension>,
     ) -> Result<Account<Self>, RelationError> {
         self.0
             .ratchet(
@@ -161,7 +161,7 @@ impl AccountProver for Wrapped {
         sigil: Sigil,
         end: StateRoot,
         range: &RangeNonInclusion,
-        ledger_consistency: &MmrConsistencyProof,
+        ledger_consistency: &HistoryExtension,
     ) -> Result<PreparedSigil<Self>, RelationError> {
         self.0
             .prepare_sigil(

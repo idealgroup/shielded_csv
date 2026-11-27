@@ -4927,12 +4927,18 @@ mod tests {
             anchor: StateRoot::empty(),
         };
         use glass_core::ledger::accumulator::Accumulator;
-        let mut senders_coins = glass_core::ledger::mmr::MmrAccumulator::new();
+        let mut senders_coins = glass_core::ledger::accumulator::SentCoins::default();
         senders_coins.append(sent.outgoing_leaf());
         let coin_proof = glass_core::relations::coin::CoinProof {
             coin: sent,
             index: 0,
-            opening: senders_coins.inclusion_proof_as_of(0, 1).unwrap(),
+            opening:
+                glass_core::ledger::accumulator::AppendOnlyAccumulator::get_inclusion_proof_as_of(
+                    &senders_coins,
+                    0,
+                    1,
+                )
+                .unwrap(),
             sent_root: glass_core::claim::coin::SentCoinsRoot(senders_coins.get_root()),
             sent_count: 1,
             anchor: root1,
@@ -5382,7 +5388,7 @@ mod tests {
         w.set_ledger_state(root(9));
         w.update_ledger_state(
             root(9),
-            &glass_core::ledger::mmr::MmrConsistencyProof::default(),
+            &glass_core::ledger::accumulator::HistoryExtension::default(),
         )
         .unwrap();
         assert_eq!(w.next_nullifier(), nullifier);
@@ -5534,7 +5540,7 @@ mod tests {
         assert_eq!(
             w.clone().update_ledger_state(
                 StateRoot([9u8; 32]),
-                &glass_core::ledger::mmr::MmrConsistencyProof::default()
+                &glass_core::ledger::accumulator::HistoryExtension::default()
             ),
             Err(WalletError::UnchainableRoot)
         );
@@ -5559,7 +5565,7 @@ mod tests {
         assert_eq!(
             cold.update_ledger_state(
                 root2,
-                &glass_core::ledger::mmr::MmrConsistencyProof::default()
+                &glass_core::ledger::accumulator::HistoryExtension::default()
             ),
             Err(WalletError::UnchainableRoot)
         );
@@ -5664,7 +5670,7 @@ mod tests {
         assert_eq!(w.anchor(), root1);
         w.update_ledger_state(
             root1,
-            &glass_core::ledger::mmr::MmrConsistencyProof::default(),
+            &glass_core::ledger::accumulator::HistoryExtension::default(),
         )
         .unwrap();
         assert_eq!(w.anchor(), root1);
@@ -5766,8 +5772,8 @@ mod tests {
                 ))
             ),
             (
-                1796,
-                "0f7991ef8deb13003ad8784a58ea83a68f8d1fc531f9ca0ef0e506efea240d1a".to_string()
+                8228,
+                "1d8f454a2c9f7cc4846352abba72833224d87f641b72bdff57356f03aa9886de".to_string()
             )
         );
     }
@@ -5789,7 +5795,7 @@ mod tests {
         w.mint(Value(10)).unwrap();
         w.update_ledger_state(
             anchor,
-            &glass_core::ledger::mmr::MmrConsistencyProof::default(),
+            &glass_core::ledger::accumulator::HistoryExtension::default(),
         )
         .unwrap();
 
@@ -5955,11 +5961,11 @@ mod tests {
         );
         assert!(wire.anchor_is_attested(
             &attest(publication.root),
-            &glass_core::ledger::mmr::MmrConsistencyProof::default()
+            &glass_core::ledger::accumulator::HistoryExtension::default()
         ));
         assert!(!wire.anchor_is_attested(
             &attest(StateRoot::genesis()),
-            &glass_core::ledger::mmr::MmrConsistencyProof::default()
+            &glass_core::ledger::accumulator::HistoryExtension::default()
         ));
         bob.receive(&wire.credited()).unwrap();
         assert_eq!(bob.balance(), Value(3));
@@ -6552,7 +6558,7 @@ mod tests {
         assert_eq!(
             bob.receive_proof(
                 &proof,
-                &glass_core::ledger::mmr::MmrConsistencyProof::default()
+                &glass_core::ledger::accumulator::HistoryExtension::default()
             ),
             Err(WalletError::UnchainableRoot)
         );
@@ -6617,7 +6623,7 @@ mod tests {
         assert_eq!(
             bob.receive_proof(
                 &proof,
-                &glass_core::ledger::mmr::MmrConsistencyProof::default()
+                &glass_core::ledger::accumulator::HistoryExtension::default()
             ),
             Err(WalletError::UnchainableRoot)
         );
@@ -6673,7 +6679,7 @@ mod tests {
         carol
             .receive_proof(
                 &proof_c,
-                &glass_core::ledger::mmr::MmrConsistencyProof::default(),
+                &glass_core::ledger::accumulator::HistoryExtension::default(),
             )
             .unwrap();
         assert_eq!(carol.balance(), Value(2));
@@ -7546,7 +7552,7 @@ mod tests {
         assert_eq!(
             w.clone().update_ledger_state(
                 root3,
-                &glass_core::ledger::mmr::MmrConsistencyProof::default()
+                &glass_core::ledger::accumulator::HistoryExtension::default()
             ),
             Err(WalletError::UnchainableRoot)
         );
@@ -7562,7 +7568,7 @@ mod tests {
         // An unchanged root needs only the identity.
         w.update_ledger_state(
             root3,
-            &glass_core::ledger::mmr::MmrConsistencyProof::default(),
+            &glass_core::ledger::accumulator::HistoryExtension::default(),
         )
         .unwrap();
         assert_eq!(w.state.record().ledger_state, root3);

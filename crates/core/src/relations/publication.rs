@@ -278,14 +278,12 @@ mod tests {
     /// blocks after the exclusion proof's range.
     ///
     /// Relabelling the publication block's ordinal shrinks the apparent gap.
-    /// A history MMR with `k` leaves and one with `k'` leaves can bag to the
-    /// same digest if the root does not also bind the count, so before the
-    /// fix the tip of a 9-leaf history passed as the tip of a 3-leaf one
-    /// (ordinal 8 -> 2) and `check_publication` returned `Ok`: an over-window
-    /// publication accepted as fresh, the enabler for a second finalisation of
-    /// one key. Binding the leaf count into the root
-    /// ([`MmrAccumulator::get_root`](crate::ledger::mmr)) defeats the relabel —
-    /// the forged proof no longer verifies at all.
+    /// A proof that restated the tip of a 9-leaf history as the tip of a
+    /// 3-leaf one (ordinal 8 -> 2) would let `check_publication` return `Ok`
+    /// for an over-window publication, the enabler for a second
+    /// finalisation of one key. The root binds the leaf count
+    /// ([`bound_root`](crate::ledger::tree::bound_root)), so the forged
+    /// proof does not verify at all.
     #[test]
     fn a_forged_publication_ordinal_cannot_shrink_the_window_gap() {
         use crate::claim::sigil::Nullifier;
@@ -336,7 +334,13 @@ mod tests {
         // gap becomes 2 - 0 - 1 = 1, inside the window.
         let mut forged = honest.clone();
         forged.inclusion.block.ordinal = 2;
-        forged.inclusion.block.history_proof = honest.inclusion.block.history_proof.relabelled(2);
+        forged.inclusion.block.history_proof = crate::ledger::tree::CountedPath {
+            n: 3,
+            path: crate::ledger::tree::Path {
+                index: 2,
+                ..honest.inclusion.block.history_proof.path.clone()
+            },
+        };
         assert_eq!(forged.inclusion.block.ordinal - covered_through - 1, 1);
 
         // The bound root makes the relabelled proof fail verification outright,

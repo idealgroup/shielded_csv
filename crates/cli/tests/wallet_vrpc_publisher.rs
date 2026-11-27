@@ -16,7 +16,7 @@ use secp256k1::SecretKey;
 use glass_core::archive::Archive;
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::claim::sigil::{Nullifier, decode_bundle, encode_bundle};
-use glass_core::ledger::{StateRoot, mmr::MmrConsistencyProof};
+use glass_core::ledger::{StateRoot, accumulator::HistoryExtension};
 use glass_core::resource::value::Value;
 use glass_core::validator::{AttestedRoot, ValidatorKey};
 use glass_core::vrpc::{Vrpc, VrpcConfig};
@@ -171,7 +171,7 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
     let proof = wallet.coin_proof(&CoinCode::new(&coin)).unwrap();
     anchor(&mut recipient_wallet, &vrpc, landed.root);
     recipient_wallet
-        .receive_proof(&proof, &MmrConsistencyProof::default())
+        .receive_proof(&proof, &HistoryExtension::default())
         .unwrap();
     assert_eq!(recipient_wallet.balance(), Value(3));
 
@@ -229,7 +229,7 @@ async fn a_spend_proves_lifetime_uniqueness_anchored_at_its_key_origin() {
     alice
         .update_ledger_state(
             probe.root,
-            &glass_core::ledger::mmr::MmrConsistencyProof::default(),
+            &glass_core::ledger::accumulator::HistoryExtension::default(),
         )
         .unwrap();
     assert_eq!(alice.anchor(), root, "the ID bound the root after block 1");
@@ -463,7 +463,7 @@ async fn archive_proves_history_after_the_vrpc_window_moves_on() {
     // coin *as Alice recorded it* — the proof names the payee, so one for
     // someone else would be refused here.
     anchor(&mut bob, &vrpc, landed.root);
-    bob.receive_proof(&proof, &MmrConsistencyProof::default())
+    bob.receive_proof(&proof, &HistoryExtension::default())
         .unwrap();
     assert_eq!(bob.balance(), Value(3));
 }

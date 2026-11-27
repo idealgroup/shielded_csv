@@ -13,7 +13,7 @@
 //! under the next. Truncation happens in [`Ledger::open`] alone, before the
 //! ledger is shared.
 
-use super::accumulator::{AppendOnlyAccumulator, History, HistoryExtension, HistoryExtensionParts};
+use super::accumulator::{AppendOnlyAccumulator, HistoryExtension};
 use super::snapshots::{Held, TileSource, range_ordinals, tile_source};
 use super::{
     BlockCommitment, HistoricalNonInclusion, Ledger, RangeNonInclusion, SharedLedger, SigilStore,
@@ -49,9 +49,7 @@ pub enum ConsistencyRefusal {
     /// One of the roots is not in this ledger's history, or the second is
     /// earlier than the first.
     NoSuchRoots,
-    /// The roots are further apart than one proof may span. A consistency
-    /// proof carries a hash for every leaf appended between its roots, so
-    /// its size and the work of making it grow with the gap.
+    /// The roots are further apart than the caller lets one proof span.
     TooLong {
         /// The leaves appended between the two roots.
         leaves: u64,
@@ -79,24 +77,23 @@ impl std::fmt::Display for ConsistencyRefusal {
 impl std::error::Error for ConsistencyRefusal {}
 
 impl<I: SigilStore> Ledger<I> {
-    /// What a consistency proof between two roots this history has had
-    /// takes from the ledger, spanning at most `max_leaves` appended leaves:
-    /// two index lookups, one read of the leaves and the paths that place
-    /// them, with no hashing ([`AppendOnlyAccumulator::finish_extension`] does that).
-    /// The identity's parts when the roots are the same.
-    pub fn history_consistency_parts(
+    /// A prefix proof between two roots this history has had, spanning at
+    /// most `max_leaves` appended leaves: two index lookups and two paths,
+    /// `O(D)` hashes whatever the gap. The identity when the roots are the
+    /// same.
+    pub fn history_consistency_within(
         &self,
         from: &Digest,
         to: &Digest,
         max_leaves: u64,
-    ) -> Result<HistoryExtensionParts, ConsistencyRefusal> {
+    ) -> Result<HistoryExtension, ConsistencyRefusal> {
         let leaves_at = |root| {
             self.history_leaf_count_of(root)
                 .ok_or(ConsistencyRefusal::NoSuchRoots)
         };
         let (from_leaves, to_leaves) = (leaves_at(from)?, leaves_at(to)?);
         if from_leaves == to_leaves {
-            return Ok(HistoryExtensionParts::default());
+            return Ok(HistoryExtension::default());
         }
         let leaves = to_leaves
             .checked_sub(from_leaves)
@@ -109,23 +106,21 @@ impl<I: SigilStore> Ledger<I> {
         }
         self.window
             .history()
-            .get_extension_parts(from_leaves, to_leaves)
+            .get_extension_proof(from_leaves, to_leaves)
             .ok_or(ConsistencyRefusal::NoSuchRoots)
     }
 }
 
 /// A consistency proof between two roots `ledger` has had, spanning at most
-/// `max_leaves` appended leaves: read under one hold of the ledger, hashed
-/// after it.
+/// `max_leaves` appended leaves, made under one hold of the ledger
+/// ([`Ledger::history_consistency_within`]).
 pub fn consistency_between_roots<I: SigilStore>(
     ledger: &impl WithLedger<I>,
     from: &Digest,
     to: &Digest,
     max_leaves: u64,
 ) -> Result<HistoryExtension, ConsistencyRefusal> {
-    let parts =
-        ledger.with_ledger(|ledger| ledger.history_consistency_parts(from, to, max_leaves))?;
-    Ok(History::finish_extension(parts))
+    ledger.with_ledger(|ledger| ledger.history_consistency_within(from, to, max_leaves))
 }
 
 /// A range non-inclusion proof as served: with the root it ends at and
@@ -415,7 +410,7 @@ fn range_tiles<I: SigilStore>(
 mod tests {
     use super::*;
     use crate::ledger::accumulator::AppendOnlyAccumulator;
-    use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
+    use crate::ledger::accumulator::History;
     use crate::ledger::{Archival, LedgerConfig, StateRoot, share};
     use crate::testing::{bundle, sigil};
 
@@ -438,9 +433,7 @@ mod tests {
     }
 
     /// A consistency proof spans at most the leaves its caller allows, and
-    /// one past that is refused with both lengths, not made: the work and
-    /// the proof are as long as the gap, and the genesis root, which anyone
-    /// can name, is as far from the tip as the history is long. Within the
+    /// one past that is refused with both lengths, not made. Within the
     /// bound the proof is the one the ledger makes whole, from memory and
     /// from disk.
     #[test]
@@ -457,16 +450,16 @@ mod tests {
             let whole = ledger.history_consistency_proof(1, 10).unwrap();
             let served = consistency_between_roots(&ledger, &genesis, &tip, 9).unwrap();
             assert_eq!(served, whole);
-            assert!(MmrAccumulator::verify_consistency(&tip, &genesis, &served));
+            assert!(History::verify_consistency(&tip, &genesis, &served));
             // A shorter gap fits a bound the whole history does not.
             let mid = roots[5].digest();
             let served = consistency_between_roots(&ledger, &mid, &tip, 4).unwrap();
-            assert!(MmrAccumulator::verify_consistency(&tip, &mid, &served));
+            assert!(History::verify_consistency(&tip, &mid, &served));
             // The same root twice is the identity whatever the bound; roots
             // out of order or unknown are no range at all.
             assert_eq!(
                 consistency_between_roots(&ledger, &tip, &tip, 0),
-                Ok(MmrConsistencyProof::default())
+                Ok(HistoryExtension::default())
             );
             for (from, to) in [(tip, genesis), ([7; 32], tip), (genesis, [7; 32])] {
                 assert_eq!(
@@ -478,30 +471,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A shared ledger is held to read a proof's parts and not while they
-    /// are hashed: the parts come out of one access, and the proof is made
-    /// from them with the lock free for a block to land.
-    #[test]
-    fn a_consistency_proof_is_hashed_with_the_ledger_let_go() {
-        let (ledger, roots) = ledger(6, None);
-        let shared = share(ledger);
-        let (genesis, tip) = (roots[0].digest(), roots[6].digest());
-        let parts = shared
-            .with_ledger(|ledger| ledger.history_consistency_parts(&genesis, &tip, u64::MAX))
-            .unwrap();
-        // The ledger moves on before the proof is finished.
-        shared
-            .try_lock()
-            .expect("free while the proof is unfinished")
-            .commit_block(7, [7; 32], [bundle(&[sigil(7)])])
-            .unwrap();
-        let proof = parts.into_proof();
-        assert!(MmrAccumulator::verify_consistency(&tip, &genesis, &proof));
-        assert_eq!(
-            consistency_between_roots(&shared, &genesis, &tip, u64::MAX),
-            Ok(proof)
-        );
-    }
     /// A shared ledger on which another service lands a block before every
     /// access a proof makes: what a busy node looks like to a prover, made
     /// certain. It counts the accesses.

@@ -749,7 +749,7 @@ mod tests {
         let key = test_publisher();
         assert_eq!(
             hex::encode(receipt_message(&key.public(), &sigil(1)).as_ref()),
-            "8d397b0c26312289e518eb13fdf2a3a55cc9d0b96b72512ef3a5db7ee4b7c350"
+            "ded55d7aba203a310c8f0ee8d18d5cbd6d7df512e678846114bba3bac7c41d00"
         );
         let receipt = key.receipt(&sigil(1));
         assert!(verify_receipt(&key.public(), &sigil(1), &receipt));

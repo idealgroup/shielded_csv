@@ -11,6 +11,7 @@
 //! - [`AppendOnlyAccumulator`]: an inclusion accumulator a verifier follows
 //!   from root to root: one root extends another, the proven leaf is the
 //!   newest, and a root advances by an append given the tree's frontier.
+//! - [`RemovableAccumulator`]: undoes its newest insert.
 //!
 //! A node that can only serve inclusion proofs implements `Accumulator +
 //! InclusionAccumulator` and simply omits `NonInclusionAccumulator`; the type
@@ -21,11 +22,12 @@
 //! wallet name the trees they use by role ([`History`], [`SentCoins`],
 //! [`ReceivedCoins`], [`Window`], [`BlockSigils`]) and call these traits on
 //! the role; each role is an alias, so a tree is swapped by implementing the
-//! traits for another type and changing its alias.
+//! traits for another type and changing its alias. Every role is one of the
+//! fixed-depth 4-ary trees of [`super::tree`], at its depth from
+//! [`crate::parameters`].
 
-use super::block_tree::BlockTree;
-use super::mmr::MmrAccumulator;
-use super::smt::SmtAccumulator;
+use super::tree::{CountedTree, IndexedTree, Tree};
+use crate::parameters::{LEDGER_DEPTH, RECEIVED_DEPTH, SENT_DEPTH, SIGIL_DEPTH, WINDOW_DEPTH};
 
 /// Shared append-only machinery and the associated types common to every
 /// accumulator. Items are addressed by a [`Self::Key`] (e.g. a hashed public
@@ -106,10 +108,6 @@ pub trait AppendOnlyAccumulator: InclusionAccumulator {
     /// What an append needs beside the root; its default is the empty
     /// tree's.
     type Frontier: Default;
-    /// What an extension proof takes from the tree, with the work that
-    /// needs no tree still to do ([`Self::finish_extension`]); its default
-    /// is the parts of the proof of no leaves.
-    type ExtensionParts: Default;
 
     /// The number of leaves in this tree.
     fn leaf_count(&self) -> u64;
@@ -118,20 +116,10 @@ pub trait AppendOnlyAccumulator: InclusionAccumulator {
     /// holds fewer.
     fn get_root_as_of(&self, count: u64) -> Option<Self::Root>;
 
-    /// The parts of the proof that the tree after its first `to` leaves
-    /// extends the tree after its first `from`; `None` unless
-    /// `from < to <= ` [`Self::leaf_count`].
-    fn get_extension_parts(&self, from: u64, to: u64) -> Option<Self::ExtensionParts>;
-
-    /// The extension proof `parts` are of.
-    fn finish_extension(parts: Self::ExtensionParts) -> Self::ExtensionProof;
-
     /// Proof that the tree after its first `to` leaves extends the tree
-    /// after its first `from`; `None` as [`Self::get_extension_parts`].
-    fn get_extension_proof(&self, from: u64, to: u64) -> Option<Self::ExtensionProof> {
-        self.get_extension_parts(from, to)
-            .map(Self::finish_extension)
-    }
+    /// after its first `from`; `None` unless
+    /// `from < to <= ` [`Self::leaf_count`].
+    fn get_extension_proof(&self, from: u64, to: u64) -> Option<Self::ExtensionProof>;
 
     /// The number of leaves `new_root` extends `prev_root` by, if `proof`
     /// shows it an append-only extension of it; `Some(0)` for equal roots
@@ -200,23 +188,12 @@ pub trait AppendOnlyAccumulator: InclusionAccumulator {
 #[derive(Debug)]
 pub struct TruncateError;
 
-/// An accumulator that supports removing previously appended items.
-///
-/// Needed by nodes that maintain a sliding window of recent items (e.g. the
-/// non-inclusion set over the last `B` DA blocks): when a block ages out of
-/// the window, its items are removed. Append-only structures (e.g. an MMR)
-/// simply do not implement this.
+/// An accumulator whose newest insert can be undone: what an account takes
+/// back a receive its proof refused with.
 pub trait RemovableAccumulator: Accumulator {
-    /// Remove the item stored under `key`. Removing a key that holds no item is
-    /// a no-op. Read the new commitment with [`Accumulator::get_root`].
+    /// Remove the item stored under `key`, the newest inserted. Read the new
+    /// commitment with [`Accumulator::get_root`].
     fn remove(&mut self, key: &Self::Key);
-
-    /// The root after removing the item under each key of `removed`, then
-    /// appending each item of `added`, without changing this tree.
-    fn get_root_after<R, A>(&self, removed: R, added: A) -> Self::Root
-    where
-        R: IntoIterator<Item = Self::Key>,
-        A: IntoIterator<Item = Self::Item>;
 }
 
 /// An accumulator that can prove and verify non-inclusion of a key.
@@ -225,7 +202,13 @@ pub trait NonInclusionAccumulator: Accumulator {
     /// given [`Accumulator::Root`].
     type NonInclusionProof;
 
-    /// Produce a non-inclusion proof for `key`.
+    /// Proof that a key is absent and of what storing an item under it
+    /// writes, from which a root alone advances
+    /// ([`Self::root_after_insert`]).
+    type InsertProof;
+
+    /// Produce a non-inclusion proof for `key`; one that does not verify if
+    /// `key` holds an item.
     fn get_non_inclusion_proof(&self, key: &Self::Key) -> Self::NonInclusionProof;
 
     /// Verify a non-inclusion proof: that no item for `key` is committed under
@@ -244,6 +227,10 @@ pub trait NonInclusionAccumulator: Accumulator {
     /// under [`Self::key_of`] of itself.
     fn insert(&mut self, key: &Self::Key, item: &Self::Item);
 
+    /// Produce the proof of storing an item under `key`; one that does not
+    /// verify if `key` holds an item. `None` if no item can be stored.
+    fn get_insert_proof(&self, key: &Self::Key) -> Option<Self::InsertProof>;
+
     /// The root after storing `item` under `key` in the tree `root` commits
     /// to, given `proof` that `key` is absent from it; `None` if `proof` does
     /// not show `key` absent under `root`, or `item` cannot be stored. This
@@ -252,41 +239,41 @@ pub trait NonInclusionAccumulator: Accumulator {
         root: &Self::Root,
         key: &Self::Key,
         item: &Self::Item,
-        proof: &Self::NonInclusionProof,
+        proof: &Self::InsertProof,
     ) -> Option<Self::Root>;
 }
 
 /// The ledger's history: one leaf per nullifier-bearing block, whose root
 /// the validator signs ([`super::StateRoot`]).
-pub type History = MmrAccumulator;
+pub type History = CountedTree<LEDGER_DEPTH>;
 /// An opening of a block's leaf in [`History`].
 pub type HistoryOpening = <History as InclusionAccumulator>::InclusionProof;
-/// Proof that one history root extends another.
+/// Proof that one history root extends another: a prefix proof.
 pub type HistoryExtension = <History as AppendOnlyAccumulator>::ExtensionProof;
-/// What a [`HistoryExtension`] takes from the history.
-pub type HistoryExtensionParts = <History as AppendOnlyAccumulator>::ExtensionParts;
 
 /// An account's sent coins, in sending order: one leaf a coin
 /// ([`crate::claim::coin::Coin::outgoing_leaf`]).
-pub type SentCoins = MmrAccumulator;
+pub type SentCoins = CountedTree<SENT_DEPTH>;
 /// An opening of a sent coin's leaf in [`SentCoins`].
 pub type SentOpening = <SentCoins as InclusionAccumulator>::InclusionProof;
 /// What appending to [`SentCoins`] needs beside its root.
 pub type SentFrontier = <SentCoins as AppendOnlyAccumulator>::Frontier;
 
 /// An account's received coins, keyed by identifier: each coin's leaf
-/// ([`crate::claim::coin::Coin::received_leaf`]) under the key of its
-/// identifier.
-pub type ReceivedCoins = SmtAccumulator;
-/// Proof that a coin identifier is absent from [`ReceivedCoins`].
-pub type ReceivedAbsence = <ReceivedCoins as NonInclusionAccumulator>::NonInclusionProof;
+/// ([`crate::claim::coin::Coin::received_leaf`]) held under the key of its
+/// identifier, in arrival order.
+pub type ReceivedCoins = IndexedTree<RECEIVED_DEPTH>;
+/// Proof that a coin identifier is absent from [`ReceivedCoins`], and of
+/// the insert that receives it.
+pub type ReceivedAbsence = <ReceivedCoins as NonInclusionAccumulator>::InsertProof;
 
-/// The window of the last `B` blocks' nullifiers, as of one block.
-pub type Window = SmtAccumulator;
+/// The window of the last `B` blocks' nullifiers, as of one block, in the
+/// order they were accepted.
+pub type Window = IndexedTree<WINDOW_DEPTH>;
 /// Proof that a nullifier is absent from a [`Window`].
 pub type WindowAbsence = <Window as NonInclusionAccumulator>::NonInclusionProof;
 
-/// One block's sigil records.
-pub type BlockSigils = BlockTree;
+/// One block's sigil records, in accepted order.
+pub type BlockSigils = Tree<SIGIL_DEPTH>;
 /// An opening of a sigil record in [`BlockSigils`].
 pub type SigilOpening = <BlockSigils as InclusionAccumulator>::InclusionProof;

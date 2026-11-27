@@ -9816,7 +9816,7 @@ mod tests {
             amount: Value(1),
             anchor: StateRoot::empty(),
         });
-        let mut mmr = glass_core::ledger::mmr::MmrAccumulator::new();
+        let mut mmr = glass_core::ledger::accumulator::SentCoins::default();
         for coin in &coins {
             mmr.append(coin.outgoing_leaf());
         }
@@ -9833,7 +9833,13 @@ mod tests {
         std::array::from_fn(|index| PendingCoin {
             prepared: prepared.clone(),
             index: index as u64,
-            opening: mmr.inclusion_proof_as_of(index as u64, 2).unwrap(),
+            opening:
+                glass_core::ledger::accumulator::AppendOnlyAccumulator::get_inclusion_proof_as_of(
+                    &mmr,
+                    index as u64,
+                    2,
+                )
+                .unwrap(),
             receipt,
             coin: coins[index],
         })

@@ -4054,8 +4054,8 @@ mod tests {
         use super::*;
         use crate::da::NullifierScanner;
         use crate::da::annex::test_support::shared_da;
+        use glass_core::ledger::accumulator::Window;
         use glass_core::ledger::accumulator::{Accumulator, NonInclusionAccumulator};
-        use glass_core::ledger::smt::{SmtAccumulator, key_of};
 
         /// Print the shared test wallet's funding address.
         ///
@@ -4172,10 +4172,10 @@ mod tests {
             assert_ne!(root.digest(), glass_core::hash::ZERO_DIGEST);
             let non_inclusion_root = window.smt().get_root();
             for sigil in &sigils {
-                let key = key_of(&sigil.nullifier().0);
+                let key = Window::key_of(&sigil.nullifier().0);
                 let proof = window.smt().get_non_inclusion_proof(&key);
                 assert!(
-                    !SmtAccumulator::verify_non_inclusion(&non_inclusion_root, &key, &proof),
+                    !Window::verify_non_inclusion(&non_inclusion_root, &key, &proof),
                     "spent nullifier must not have a valid non-inclusion proof"
                 );
             }
@@ -4183,10 +4183,10 @@ mod tests {
             // A nullifier we never published still proves non-inclusion
             // against the same on-chain-derived root.
             let unseen = sigil(base + 999).nullifier();
-            let key = key_of(&unseen.0);
+            let key = Window::key_of(&unseen.0);
             let proof = window.smt().get_non_inclusion_proof(&key);
             assert!(
-                SmtAccumulator::verify_non_inclusion(&non_inclusion_root, &key, &proof),
+                Window::verify_non_inclusion(&non_inclusion_root, &key, &proof),
                 "unseen nullifier must prove non-inclusion"
             );
         }

@@ -119,9 +119,10 @@ pub struct ReceivedCoinsRoot(pub Digest);
 pub struct SentCoinsRoot(pub Digest);
 
 impl ReceivedCoinsRoot {
-    /// The root of no received coins: the all-zero digest.
+    /// The root of no received coins: the set holding only its sentinel.
     pub fn empty() -> Self {
-        Self(crate::hash::ZERO_DIGEST)
+        use crate::ledger::accumulator::{Accumulator, ReceivedCoins};
+        Self(ReceivedCoins::default().get_root())
     }
 
     pub fn digest(&self) -> Digest {
@@ -130,9 +131,10 @@ impl ReceivedCoinsRoot {
 }
 
 impl SentCoinsRoot {
-    /// The root of no sent coins: the all-zero digest.
+    /// The root of no sent coins: the empty tree's.
     pub fn empty() -> Self {
-        Self(crate::hash::ZERO_DIGEST)
+        use crate::ledger::accumulator::{AppendOnlyAccumulator, SentCoins};
+        Self(SentCoins::frontier_root(&Default::default()))
     }
 
     pub fn digest(&self) -> Digest {

@@ -1,4 +1,4 @@
-//! The one hash function, used by the accumulators and every commitment.
+//! The one hash function, used by the trees and every commitment.
 //!
 //! Everything downstream only ever sees 32-byte digests, so the hash choice is
 //! localised to this module. [`hash`] is the only hash: FIPS 202 `SHA3-256`
@@ -51,14 +51,10 @@
 //! of these digests may be taken where a proof or a signature expects a
 //! protocol hash.
 
-use sparse_merkle_tree::{H256, traits::Hasher};
-
-use crate::resource::id::tag;
-
 /// A 32-byte hash digest.
 pub type Digest = [u8; 32];
 
-/// The all-zero digest, used as the root of an empty accumulator.
+/// The all-zero digest: the empty leaf `Z_0` of every tree.
 pub const ZERO_DIGEST: Digest = [0u8; 32];
 
 /// The proven family's side-channel byte; morps-hash's `APPLICATION`.
@@ -100,6 +96,13 @@ pub struct Untagged;
 pub mod kind {
     use super::Kind;
 
+    /// A ledger digest `(root, N)`: the signed
+    /// [`StateRoot`](crate::ledger::StateRoot)
+    /// ([`bound_root`](crate::ledger::tree::bound_root)).
+    pub const LEDGER: Kind = Kind(0x01);
+    /// A gap-tree leaf `(key, next)`: the window's and the received set's
+    /// ([`gap_leaf`](crate::ledger::tree::gap_leaf)).
+    pub const GAP: Kind = Kind(0x04);
     /// An address: an account ID and a blind
     /// ([`Address::binding`](crate::resource::id::Address::binding)).
     pub const ADDRESS: Kind = Kind(0x09);
@@ -198,41 +201,6 @@ fn sponge(side: u8, payload: &[u8]) -> Digest {
     out
 }
 
-/// Hash two digests into one (the arity-2 MMR node merge): the string
-/// `0x2f ‖ left ‖ right` under [`tag::NODE`].
-pub fn hash_pair(left: &Digest, right: &Digest) -> Digest {
-    hash(tag::NODE, &[left, right])
-}
-
-/// Adapter implementing the [`sparse_merkle_tree`] byte-sink [`Hasher`] on
-/// top of [`hash`]: every digest the tree asks for is the string
-///
-/// ```text
-/// 0x28 ‖ the bytes the tree wrote
-/// ```
-///
-/// under the tag [`SMT_NODE`](crate::resource::id::tag::SMT_NODE), so no
-/// node of the tree, whatever the tree writes, is also another protocol
-/// hash. **Consensus format.**
-#[derive(Default)]
-pub struct KeccakSmtHasher {
-    buf: Vec<u8>,
-}
-
-impl Hasher for KeccakSmtHasher {
-    fn write_h256(&mut self, h: &H256) {
-        self.buf.extend_from_slice(h.as_slice());
-    }
-
-    fn write_byte(&mut self, b: u8) {
-        self.buf.push(b);
-    }
-
-    fn finish(self) -> H256 {
-        hash(tag::SMT_NODE, &[&self.buf]).into()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,7 +251,8 @@ mod tests {
     /// padding must fail here. The 120-byte string fills one block's payload
     /// exactly, and the 248-byte one two. The proven digests are also
     /// morps-scsv's (`hash::{h, node}` and `object::Payload::digest`), with
-    /// field `i` of each record holding `[i + 1; 32]`.
+    /// field `i` of each record holding `[i + 1; 32]`, or `1000 + i` for a
+    /// `u64`.
     #[test]
     fn matches_hashlib_vectors() {
         let kat = |digest: Digest, expected_hex: &str| {
@@ -328,6 +297,14 @@ mod tests {
         kat(
             node(&[[1; 32], [2; 32], [3; 32], [4; 32]]),
             "cbcb7d660d748029d2856b4c858893c66da8c05adbe15a7a398c3386d1bd67b2",
+        );
+        kat(
+            hash(kind::LEDGER, &[&[1; 32], &1001u64.to_le_bytes()]),
+            "1396052d005caa2dee13b38b18b1e4e307f2b64ebb0c5f50d1936de6fc7b8b71",
+        );
+        kat(
+            hash(kind::GAP, &[&[1; 32], &[2; 32]]),
+            "3950ba20d984257511126498575f440d53394693f76aacc8f536a184dcea3373",
         );
         kat(
             hash(kind::ADDRESS, &[&[1; 32], &[2; 32]]),

@@ -23,8 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::claim::sigil::Nullifier;
 use crate::hash::Digest;
 use crate::ledger::accumulator::{
-    Accumulator, AppendOnlyAccumulator, History, NonInclusionAccumulator, RemovableAccumulator,
-    Window,
+    Accumulator, AppendOnlyAccumulator, History, NonInclusionAccumulator, Window,
 };
 use crate::ledger::history_leaf;
 use crate::ledger::sigil_log::{SigilLog, SigilRecord};
@@ -75,17 +74,17 @@ impl WindowState {
         })
     }
 
-    /// Add nullifiers to the window SMT — a newly validated block's, or the
-    /// retained blocks' when rebuilding the window after an open.
+    /// Add a block's nullifiers to the window, in accepted order: the
+    /// window after a block when none left it.
     pub fn apply(&mut self, nullifiers: &[Nullifier]) {
         self.smt.batch_append(nullifiers.iter().map(|n| n.0));
     }
 
-    /// Drop nullifiers whose block aged out of the consensus window.
-    pub fn expire(&mut self, nullifiers: &[Nullifier]) {
-        for nullifier in nullifiers {
-            self.smt.remove(&Window::key_of(&nullifier.0));
-        }
+    /// Replace the window with `window`, rebuilt from its blocks'
+    /// nullifiers in the order they were accepted ([`window_of`]): after
+    /// each block, and after an open.
+    pub fn set_window(&mut self, window: Window) {
+        self.smt = window;
     }
 
     /// Whether `nullifier` is in the current consensus window.
@@ -164,6 +163,13 @@ impl WindowState {
     pub fn history(&self) -> &History {
         &self.history
     }
+}
+
+/// The window over `nullifiers`, inserted in the order given.
+pub(super) fn window_of<'a>(nullifiers: impl IntoIterator<Item = &'a Nullifier>) -> Window {
+    let mut window = Window::default();
+    window.batch_append(nullifiers.into_iter().map(|nullifier| nullifier.0));
+    window
 }
 
 /// The sigil store's crash-consistency checkpoint, written to the sidecar

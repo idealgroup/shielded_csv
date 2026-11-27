@@ -278,7 +278,7 @@ mod tests {
             &prepared,
             &publication.inclusion,
             sigil_chain,
-            crate::ledger::mmr::MmrConsistencyProof::default(),
+            crate::ledger::accumulator::HistoryExtension::default(),
         )
         .unwrap();
     }

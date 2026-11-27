@@ -23,6 +23,22 @@ pub const MAX_ANCHOR_AGE: u32 = 100;
 /// is a separate, per-node bound. The default; each network configures its own.
 pub const UNIQUENESS_WINDOW: u32 = 10000;
 
+/// The depth of the ledger's history ([`crate::ledger::tree`]), one leaf a
+/// nullifier-bearing block. A tree of depth `D` has `4^D` positions; every
+/// depth below is a consensus or account limit, and a tree holds fewer
+/// leaves than its positions (the sigil tree excepted, which may fill).
+pub const LEDGER_DEPTH: usize = 16;
+/// A block's sigil tree, which
+/// [`MAX_BLOCK_SIGILS`](crate::ledger::batch::MAX_BLOCK_SIGILS) fits.
+pub const SIGIL_DEPTH: usize = 8;
+/// The window's gap tree.
+pub const WINDOW_DEPTH: usize = 15;
+/// An account's received-coins set.
+pub const RECEIVED_DEPTH: usize = 12;
+/// An account's sent coins: MORPS's history-tree depth, sized for the one
+/// tree that holds every coin an account sends.
+pub const SENT_DEPTH: usize = 12;
+
 /// The version of the consensus rules this build runs.
 // Version 9 keeps deferred replay inside the configured scan origin.
 // Versions 7 and 8 were already used by prepared-payment and withdrawal

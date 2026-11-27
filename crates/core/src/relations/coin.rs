@@ -468,8 +468,8 @@ pub(crate) mod tests {
         assert_eq!(
             pin(crate::wire::encode(&handoff)),
             (
-                202,
-                "d13fadf0728fca87543eed829a49b1577da9346d9da76fd21a3640ad0bec26d9".to_string()
+                1322,
+                "70988c9552423a7acb7bdb1d0c549ef3c41bed6ddeb26a492f5fac49f90f1d28".to_string()
             )
         );
         let handoff = CoinHandoff::Pending(Box::new(pending.clone()));
@@ -480,22 +480,22 @@ pub(crate) mod tests {
         assert_eq!(
             pin(crate::wire::encode(&handoff)),
             (
-                429,
-                "a4477f9afb602481afe5a27d4d9992378ae2a4a70871113ea71ffee0521b6848".to_string()
+                1549,
+                "3c6759d87bfd2f477ab6f23caa92d09d61d1932f6cb00cfaff4c9533a100a44f".to_string()
             )
         );
         assert_eq!(
             pin(crate::wire::encode(&landed.prepared)),
             (
                 230,
-                "8aaf3b10a7a3f82442f68fc7af170d97e9db6e179b8544465880fd668eb86431".to_string()
+                "8d29d814ed483fac30eac77c6cabd71ae9137da9c8d6d5273436407193892f27".to_string()
             )
         );
         assert_eq!(
             pin(crate::wire::encode(&account.proof)),
             (
                 132,
-                "8b81b634ccfc69dac58aa4f645cde07fc35b984879e854f2867d80a78a8b635a".to_string()
+                "da4dfc66c8289e23fb3a8b25e7c872ad22a606e4a3be1669997d707646d3bfd7".to_string()
             )
         );
     }
