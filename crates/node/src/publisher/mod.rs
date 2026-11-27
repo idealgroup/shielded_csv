@@ -57,7 +57,7 @@ use glass_core::claim::sigil::{
 use glass_core::hash::{Digest, Untagged, hash};
 use glass_core::ledger::batch::{Batch, CarriedBlock, L2Block};
 use glass_core::ledger::{
-    BlockOutcome, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, SigilStore, share,
+    BlockOutcome, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, SigilStore, StateRoot, share,
     sigil_log::SigilRecord,
 };
 use glass_core::parameters::Consensus;
@@ -635,7 +635,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                 // a bundle signed again is the same bytes. Its retry then
                 // keeps its priority ([`Self::is_dead_payload`]).
                 if self.index.landed(bid) {
-                    let records = published_records(&sigils, self.publisher_pubkey());
+                    let records = published_records(&ledger, &sigils, self.publisher_pubkey());
                     let accepted = self.accepted_now(&ledger, &records);
                     self.record(Event::Ingested {
                         bid: hex::encode(bid),
@@ -659,7 +659,9 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                     else {
                         continue;
                     };
-                    if let Some(accepted) = self.accepted_now(&ledger, &bundle_records(&bundle)) {
+                    if let Some(accepted) =
+                        self.accepted_now(&ledger, &bundle_records(&ledger, &bundle))
+                    {
                         self.record(Event::Ingested {
                             bid: hex::encode(hash(Untagged, &[&bytes])),
                             refused: None,
@@ -1029,7 +1031,10 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         let tip = validator.history_leaf_count();
         let first = anchor.max(tip.saturating_sub(u64::from(consensus.uniqueness_window)));
         let last = (anchor + u64::from(consensus.max_anchor_age)).min(tip) - 1;
-        let record = SigilRecord::published(&sigil.published(), self.publisher_pubkey());
+        let Some(ledger) = validator.ledger_ref_of(&StateRoot(sigil.anchor)) else {
+            return false;
+        };
+        let record = SigilRecord::of(sigil, ledger, self.publisher_pubkey());
         validator.accepted_between(&record, first, last)
     }
 
@@ -1109,11 +1114,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         {
             return true;
         }
-        let records: Vec<_> = bundle
-            .sigils
-            .iter()
-            .map(|sigil| SigilRecord::published(sigil, bundle.publisher))
-            .collect();
+        let records = bundle_records(&validator, &bundle);
         match self.landing_range(&validator, &anchors) {
             // The ledger's own blocks decide, for a bundle in flight too: a
             // restart after a reorganisation rewound the scan cursor below
@@ -1153,7 +1154,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     fn accepted_now(&self, validator: &Ledger<S>, records: &[SigilRecord]) -> Option<String> {
         let anchors: Vec<_> = records
             .chunk_by(|a, b| a.anchor == b.anchor)
-            .filter_map(|group| validator.history_leaf_count_of(&group[0].anchor))
+            .map(|group| group[0].anchor.n)
             .collect();
         let first = (*anchors.iter().min()?).max(validator.first_retained_ordinal());
         let last = (anchors.iter().max()? + u64::from(self.config.max_anchor_age) - 1)
@@ -1607,10 +1608,12 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                 if self.sequencing() == Sequencing::L1
                     && !seen.contains(&bid)
                     && earlier.insert(bid)
-                    && !self.accepted_known(&self.validator.lock().unwrap(), bid)
                     && let Some(bundle) = decode_bundle(payload)
                 {
-                    noted.earlier.push((bid, bundle_records(&bundle)));
+                    let ledger = self.validator.lock().unwrap();
+                    if !self.accepted_known(&ledger, bid) {
+                        noted.earlier.push((bid, bundle_records(&ledger, &bundle)));
+                    }
                 }
                 continue;
             }
@@ -1626,10 +1629,12 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
             if !ingested {
                 noted.landed.push(bid);
             } else if self.sequencing() == Sequencing::L1
-                && !self.accepted_known(&self.validator.lock().unwrap(), bid)
                 && let Some(bundle) = decode_bundle(payload)
             {
-                noted.relanded.push((bid, bundle_records(&bundle)));
+                let ledger = self.validator.lock().unwrap();
+                if !self.accepted_known(&ledger, bid) {
+                    noted.relanded.push((bid, bundle_records(&ledger, &bundle)));
+                }
             }
         }
         // Validator blocks were checkpointed at sequencing. Their publication
@@ -1782,7 +1787,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                 .and_then(|before| {
                     let ledger = self.validator.lock().unwrap();
                     let sigils = self.in_flight.get(&bid)?;
-                    let records = published_records(sigils, self.publisher_pubkey());
+                    let records = published_records(&ledger, sigils, self.publisher_pubkey());
                     let tip = ledger.history_leaf_count();
                     let root = hex::encode(ledger.root().digest());
                     if tip > before && !ledger.accepted_none_between(&records, before, tip - 1) {
@@ -1831,17 +1836,27 @@ struct Noted {
     earlier: Vec<(Digest, Vec<SigilRecord>)>,
 }
 
-/// The ledger records `sigils` make once accepted from `publisher`'s bundle.
-fn published_records(sigils: &[PublishedSigil], publisher: PublicKey) -> Vec<SigilRecord> {
+/// The ledger records `sigils` make once `ledger` accepted them from
+/// `publisher`'s bundle, each naming its anchor's ledger. A sigil whose
+/// anchor `ledger` never had makes none: no block of it accepted one.
+fn published_records<S: SigilStore>(
+    ledger: &Ledger<S>,
+    sigils: &[PublishedSigil],
+    publisher: PublicKey,
+) -> Vec<SigilRecord> {
     sigils
         .iter()
-        .map(|sigil| SigilRecord::published(sigil, publisher))
+        .filter_map(|sigil| {
+            let anchor = ledger.ledger_ref_of(&StateRoot(sigil.anchor))?;
+            Some(SigilRecord::published(sigil, anchor, publisher))
+        })
         .collect()
 }
 
-/// The ledger records a bundle's sigils make once accepted.
-fn bundle_records(bundle: &Bundle) -> Vec<SigilRecord> {
-    published_records(&bundle.sigils, bundle.publisher)
+/// The ledger records a bundle's sigils make once accepted
+/// ([`published_records`]).
+fn bundle_records<S: SigilStore>(ledger: &Ledger<S>, bundle: &Bundle) -> Vec<SigilRecord> {
+    published_records(ledger, &bundle.sigils, bundle.publisher)
 }
 
 /// From which history ordinal on a sigil under each of `expired` (as
@@ -2487,7 +2502,11 @@ mod tests {
             {
                 let ledger = publisher.validator().lock().unwrap();
                 assert!(ledger.first_retained_ordinal() > 4, "its blocks are pruned");
-                let record = SigilRecord::of(&sigil(1), publisher.publisher_pubkey());
+                let record = SigilRecord::of(
+                    &sigil(1),
+                    glass_core::ledger::LedgerRef::genesis(),
+                    publisher.publisher_pubkey(),
+                );
                 assert!(!ledger.accepted_none_between(&[record], 1, 4));
             }
             assert!(publisher.is_dead_payload(&bytes));
@@ -3622,8 +3641,10 @@ mod tests {
         );
         assert_eq!(publisher.flush().await.unwrap().len(), 1, "published again");
         assert_eq!(commit(&mut publisher, 2).accepted, 1);
-        let record = glass_core::ledger::sigil_log::SigilRecord::of(&reused, key().public());
         let ledger = publisher.validator().lock().unwrap();
+        let anchor = ledger.ledger_ref_of(&StateRoot(reused.anchor)).unwrap();
+        let record =
+            glass_core::ledger::sigil_log::SigilRecord::of(&reused, anchor, key().public());
         assert!(ledger.accepted_root(&record).is_some());
         drop(ledger);
         assert!(publisher.in_flight_bundle().is_none());
