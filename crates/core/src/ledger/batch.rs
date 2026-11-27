@@ -243,11 +243,14 @@ impl<I: SigilStore> Ledger<I> {
             return None;
         }
         let publisher = PublicKey(validator);
-        let records: Vec<_> = block
+        let records = block
             .sigils
             .iter()
-            .map(|sigil| SigilRecord::published(sigil, publisher))
-            .collect();
+            .map(|sigil| {
+                let anchor = self.ledger_ref_of(&StateRoot(sigil.anchor))?;
+                Some(SigilRecord::published(sigil, anchor, publisher))
+            })
+            .collect::<Option<Vec<_>>>()?;
         self.complete_block_records(&root, &records).then_some(root)
     }
 }

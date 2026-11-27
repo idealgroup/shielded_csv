@@ -157,11 +157,8 @@ pub(crate) mod tag {
     ///
     /// [`Coin::outgoing_leaf`]: crate::claim::coin::Coin::outgoing_leaf
     pub const OUTGOING_LEAF: Label = Label(0x24);
-    /// [`inclusion_leaf`] — an accepted sigil's leaf in its block's sigil
-    /// tree.
-    ///
-    /// [`inclusion_leaf`]: crate::claim::sigil::inclusion_leaf
-    pub const INCLUSION_LEAF: Label = Label(0x25);
+    // 0x25 is retired: an accepted sigil's leaf is a proven record
+    // ([`kind::SIGIL`](crate::hash::kind::SIGIL)). Never reuse it.
     /// [`bundle_signing_message`] — the message a publisher's bundle
     /// signature is over.
     ///
@@ -660,19 +657,6 @@ mod tests {
 
         let sigil = sigil(1).published();
         let publisher = test_publisher().public();
-        assert_eq!(
-            sigil.inclusion_leaf(&publisher),
-            tagged(
-                tag::INCLUSION_LEAF,
-                &[
-                    &sigil.nullifier().0,
-                    &sigil.msg.0,
-                    &sigil.anchor,
-                    &sigil.nonce,
-                    &publisher.to_bytes(),
-                ]
-            )
-        );
         // The bundle's unsigned body: the aggregate response, then one
         // anchor group holding the one sigil.
         let response = [7; 32];

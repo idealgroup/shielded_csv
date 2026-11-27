@@ -322,6 +322,17 @@ pub struct LedgerRef {
     pub n: u64,
 }
 
+impl LedgerRef {
+    /// The ledger of [`StateRoot::genesis`].
+    #[cfg(any(test, feature = "testing"))]
+    pub fn genesis() -> Self {
+        let mut history = History::default();
+        history.append(genesis_leaf(&NetworkId::unbound()));
+        let (root, n) = history.reference_at(1).expect("one leaf");
+        Self { root, n }
+    }
+}
+
 /// Per-block ingestion summary.
 #[derive(Debug)]
 pub struct BlockOutcome {
@@ -468,7 +479,7 @@ impl SigilInclusion {
     pub fn matches_published(&self, sigil: &PublishedSigil) -> bool {
         self.record.nullifier == sigil.nullifier()
             && self.record.commitment == sigil.msg
-            && self.record.anchor == sigil.anchor
+            && StateRoot::of(&self.record.anchor).digest() == sigil.anchor
             && self.record.nonce == sigil.nonce
     }
 }
@@ -1494,7 +1505,7 @@ impl<I: SigilStore> Ledger<I> {
     /// included — historical views of the same unpruned history tree
     /// `consistency_proof_between` relies on. `A` is small, so a handful of
     /// root computations is cheaper than consulting the root index.
-    fn fresh_anchors(&self) -> Vec<Digest> {
+    fn fresh_anchors(&self) -> Vec<(Digest, LedgerRef)> {
         let history = self.window.history();
         let tip_leaves = history.leaf_count();
         // Leaf count 0 is the history tree before its genesis leaf: never a root this
@@ -1504,9 +1515,11 @@ impl<I: SigilStore> Ledger<I> {
             .max(1);
         (earliest_fresh_leaves..=tip_leaves)
             .map(|leaves| {
-                history
-                    .get_root_as_of(leaves)
-                    .expect("within recorded history")
+                let (root, n) = history
+                    .reference_at(leaves)
+                    .expect("within recorded history");
+                let at = LedgerRef { root, n };
+                (StateRoot::of(&at).digest(), at)
             })
             .collect()
     }
@@ -1517,7 +1530,9 @@ impl<I: SigilStore> Ledger<I> {
     /// block will take. A `false` here stays `false` for every later block,
     /// since roots only age.
     pub fn anchor_is_fresh(&self, anchor: &Digest) -> bool {
-        self.fresh_anchors().contains(anchor)
+        self.fresh_anchors()
+            .iter()
+            .any(|(fresh, _)| fresh == anchor)
     }
 
     /// The nullifiers of the blocks in the window, in accepted order.
@@ -1755,16 +1770,19 @@ impl<I: SigilStore> Ledger<I> {
             let nullifier = sigil.nullifier();
             // The all-zero nullifier is reserved for absent accumulator
             // leaves and can never be spent.
+            let anchor = fresh_anchors
+                .iter()
+                .find(|(fresh, _)| *fresh == sigil.anchor)
+                .map(|(_, at)| *at);
             let valid = nullifier != Nullifier::RESERVED
                 && accepted.records.len() < room
                 && (leaving.contains(&nullifier) || !self.window.is_spent(&nullifier))
-                && !seen.contains(&nullifier)
-                && fresh_anchors.contains(&sigil.anchor);
-            if valid {
+                && !seen.contains(&nullifier);
+            if let (true, Some(anchor)) = (valid, anchor) {
                 seen.insert(nullifier);
                 accepted
                     .records
-                    .push(SigilRecord::published(&sigil, *publisher));
+                    .push(SigilRecord::published(&sigil, anchor, *publisher));
                 accepted.sigils.push(*original);
                 if !accepted.publishers.contains(publisher) {
                     accepted.publishers.push(*publisher);
@@ -2707,7 +2725,14 @@ mod tests {
         let ordinal = leaves - 1;
         // A single-sigil block's sigil root: the tree over its one leaf.
         let mut sigils = BlockSigils::default();
-        sigils.append(sigil(10).inclusion_leaf(&crate::testing::test_publisher().public()));
+        sigils.append(
+            SigilRecord::of(
+                &sigil(10),
+                LedgerRef::genesis(),
+                crate::testing::test_publisher().public(),
+            )
+            .inclusion_leaf(),
+        );
         let sigil_root = sigils.get_root();
         let leaf = history_leaf(
             node.last_height().unwrap(),
@@ -3691,9 +3716,13 @@ mod tests {
         let after = node.root();
         node.ingest_block(2, [block(&[2])]);
 
-        let record = SigilRecord::of(&sigil(1), test_publisher().public());
+        let record = SigilRecord::of(&sigil(1), LedgerRef::genesis(), test_publisher().public());
         assert_eq!(node.accepted_root(&record), Some(after));
-        let other = SigilRecord::of(&sigil_anchored(1, after), test_publisher().public());
+        let other = SigilRecord::of(
+            &sigil_anchored(1, after),
+            node.ledger_ref_of(&after).unwrap(),
+            test_publisher().public(),
+        );
         assert_eq!(other.nullifier, record.nullifier);
         assert_eq!(node.accepted_root(&other), None);
     }
@@ -3708,7 +3737,7 @@ mod tests {
         node.ingest_block(2, [block(&[2])]);
         node.ingest_block(3, [block(&[3])]);
 
-        let record = SigilRecord::of(&sigil(2), test_publisher().public());
+        let record = SigilRecord::of(&sigil(2), LedgerRef::genesis(), test_publisher().public());
         assert!(node.accepted_between(&record, 2, 2));
         assert!(node.accepted_between(&record, 1, 3));
         assert!(node.accepted_between(&record, 0, u64::MAX));
@@ -3721,7 +3750,11 @@ mod tests {
         let far = node.first_retained_ordinal() + (1 << 32);
         assert!(!node.accepted_between(&record, far, u64::MAX));
         assert!(!node.accepted_between(&record, node.history_leaf_count(), u64::MAX));
-        let other = SigilRecord::of(&sigil_anchored(2, after), test_publisher().public());
+        let other = SigilRecord::of(
+            &sigil_anchored(2, after),
+            node.ledger_ref_of(&after).unwrap(),
+            test_publisher().public(),
+        );
         assert!(!node.accepted_between(&other, 0, u64::MAX));
     }
 
@@ -3733,7 +3766,8 @@ mod tests {
         for i in 1..=4 {
             node.ingest_block(i as u32, [block(&[i])]);
         }
-        let record = |i| SigilRecord::of(&sigil(i), test_publisher().public());
+        let record =
+            |i| SigilRecord::of(&sigil(i), LedgerRef::genesis(), test_publisher().public());
         assert_eq!(node.first_retained_ordinal(), 3);
         assert!(node.accepted_none_between(&[record(9)], 3, 4));
         assert!(node.accepted_none_between(&[record(9)], 3, u64::MAX));
@@ -4196,10 +4230,13 @@ mod tests {
         let block = sequence(&mut node, &[sigil(1)]);
         let validator = PublicKey(test_validator().public());
         assert_eq!(
-            node.accepted_root(&SigilRecord::of(&sigil(1), validator)),
+            node.accepted_root(&SigilRecord::of(&sigil(1), LedgerRef::genesis(), validator)),
             Some(block.root)
         );
-        assert_eq!(node.accepted_root(&SigilRecord::of(&sigil(1), stray)), None);
+        assert_eq!(
+            node.accepted_root(&SigilRecord::of(&sigil(1), LedgerRef::genesis(), stray)),
+            None
+        );
     }
 
     /// A validator-sequenced ledger pinned to the test validator, which is
@@ -4926,7 +4963,11 @@ mod tests {
             .expect("archived sigil");
         assert_eq!(
             record,
-            sigil_log::SigilRecord::of(&sigil(3), crate::testing::test_publisher().public())
+            sigil_log::SigilRecord::of(
+                &sigil(3),
+                LedgerRef::genesis(),
+                crate::testing::test_publisher().public()
+            )
         );
         assert_eq!(block_commitment.ordinal, 2);
         assert!(block_commitment.verify(&node.root().digest()));

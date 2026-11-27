@@ -102,12 +102,18 @@ pub mod kind {
     pub const LEDGER: Kind = Kind(0x01);
     /// A ledger leaf: one block ([`history_leaf`](crate::ledger::history_leaf)).
     pub const BLOCK: Kind = Kind(0x02);
+    /// A sigil-tree leaf: a sigil digest, its public nonce and its publisher
+    /// ([`inclusion_leaf`](crate::claim::sigil::inclusion_leaf)).
+    pub const SIGIL: Kind = Kind(0x03);
     /// A gap-tree leaf `(key, next)`: the window's and the received set's
     /// ([`gap_leaf`](crate::ledger::tree::gap_leaf)).
     pub const GAP: Kind = Kind(0x04);
     /// An address: an account ID and a blind
     /// ([`Address::binding`](crate::resource::id::Address::binding)).
     pub const ADDRESS: Kind = Kind(0x09);
+    /// A sigil digest: a nullifier digest, a commitment and an anchor
+    /// ([`sigil_digest`](crate::claim::sigil::sigil_digest)).
+    pub const XI: Kind = Kind(0x13);
 }
 
 /// The hash of `parts`, concatenated, under `tag` (see the module docs).
@@ -315,6 +321,17 @@ mod tests {
         kat(
             hash(kind::ADDRESS, &[&[1; 32], &[2; 32]]),
             "f89c28f964b4519eb3a1cbb86e5739bb9e000c44b1ef2642be2f08fefe96e303",
+        );
+        kat(
+            hash(kind::SIGIL, &[&[1; 32], &[2; 32], &[3; 32]]),
+            "ce97fbad953fb6fc4c65dc2595702b937ddbcaaae82d2f8f0cc2e8d1e2f05ac8",
+        );
+        kat(
+            hash(
+                kind::XI,
+                &[&[1; 32], &[2; 32], &[3; 32], &1003u64.to_le_bytes()],
+            ),
+            "b993a5faeda34b8d47b21acdb5a340f47549f05764178017369f2a9f26bc20e4",
         );
     }
 }

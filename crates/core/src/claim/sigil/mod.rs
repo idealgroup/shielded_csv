@@ -5,8 +5,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     claim::Claim,
-    hash::{Digest, hash},
-    ledger::HistoricalNonInclusion,
+    hash::{Digest, hash, kind},
+    ledger::{
+        HistoricalNonInclusion, LedgerRef,
+        accumulator::{NonInclusionAccumulator, Window},
+    },
     resource::id::{ID, PrivateKey, PublicKey, tag},
     state::ledger::Validator,
 };
@@ -65,6 +68,13 @@ impl Nullifier {
     pub fn to_bytes(self) -> Digest {
         self.0
     }
+
+    /// The nullifier's digest `nf = H_nf(vk)`: what proven objects and the
+    /// window hold in place of the key, the window's key for it
+    /// ([`Window`]'s `key_of`).
+    pub fn digest(&self) -> Digest {
+        Window::key_of(&self.0)
+    }
 }
 
 impl From<PublicKey> for Nullifier {
@@ -116,12 +126,6 @@ impl Sigil {
     /// public key.
     pub fn nullifier(&self) -> Nullifier {
         Nullifier::from(self.pubkey)
-    }
-
-    /// This sigil's leaf in its block's sigil tree, as submitted by
-    /// `publisher` — see [`inclusion_leaf`].
-    pub fn inclusion_leaf(&self, publisher: &PublicKey) -> Digest {
-        self.published().inclusion_leaf(publisher)
     }
 
     pub fn published(&self) -> PublishedSigil {
@@ -176,65 +180,57 @@ impl PublishedSigil {
             nonce: self.nonce,
         }
     }
-
-    pub fn inclusion_leaf(&self, publisher: &PublicKey) -> Digest {
-        inclusion_leaf(
-            &self.nullifier(),
-            &self.msg,
-            &self.anchor,
-            &self.nonce,
-            publisher,
-        )
-    }
 }
 
-/// The block-tree leaf committing to an accepted sigil *and its publisher* —
-/// the spec's `(sigil, publisher)` tuple, recoverable from compact DA:
+/// The sigil digest `ξd`, the proven record naming a sigil without its
+/// signature (MORPS `shielded-csv-compatibility.md` §3.5):
 ///
 /// ```text
-/// leaf = H(0x25 ‖ nullifier ‖ cm(σ) ‖ anchor ‖ nonce ‖ publisher)
-/// //         1  ‖    32     ‖  32   ‖   32   ‖  32   ‖    32   = 161 bytes
+/// ξd = H_XI(nf ‖ cm(σ) ‖ anchor.root ‖ anchor.n)   // bytes 0–31, 32–63, 64–95, 96–103
 /// ```
 ///
-/// under the tag [`tag::INCLUSION_LEAF`].
+/// with `nf` the nullifier's digest ([`Nullifier::digest`]) and `anchor` the
+/// ledger the sigil's anchor root names. A prepared sigil's statement names
+/// its sigil by this digest alone. **Consensus format.**
+pub fn sigil_digest(
+    nf: &Digest,
+    commitment: &AccountStateCommitment,
+    anchor: &LedgerRef,
+) -> Digest {
+    hash(
+        kind::XI,
+        &[nf, &commitment.0, &anchor.root, &anchor.n.to_le_bytes()],
+    )
+}
+
+/// The block-tree leaf committing to an accepted sigil *and its publisher*
+/// — the spec's `(sigil, publisher)` tuple, recoverable from compact DA:
+///
+/// ```text
+/// leaf = H_SIGIL(ξd ‖ nonce ‖ publisher)   // bytes 0–31, 32–63, 64–95
+/// ```
+///
+/// with `ξd` the [`sigil_digest`] and `nonce` the signature's public nonce,
+/// the leaf's `sd` (MORPS `shielded-csv-compatibility.md` §3.5).
 ///
 /// **This preimage and its ordering are consensus format**: every node computes
 /// the same leaf for the same sigil, and a verifier recomputes it from the
 /// components a server hands back with the proof paths (see
 /// [`SigilInclusion::verify`](crate::ledger::SigilInclusion::verify)).
 ///
-/// Binding the commitment, anchor and public nonce is what makes an inclusion
-/// proof say "*this transition* was accepted" rather than merely "some
-/// nullifier existed". The response scalar is not on the DA layer, so it is
-/// not a component: a valid BIP340 response is unique given the key, message
-/// and nonce, and a wallet matching its own sigil checks the full signature
+/// Binding the key, commitment, anchor and public nonce is what makes an
+/// inclusion proof say "*this transition* was accepted" rather than merely
+/// "some nullifier existed". The response scalar is not on the DA layer, so
+/// it is not a component: a valid BIP340 response is unique given the key,
+/// message and nonce, and a wallet matching its own sigil checks the full
+/// signature
 /// ([`InclusionResponse::matches_sigil`](crate::vrpc::InclusionResponse::matches_sigil)).
 /// Binding the `publisher` (the x-only key that signed the [`Bundle`]
 /// carrying it, verified at ingest) is what makes every accepted sigil
 /// cryptographically attributable — the basis for fee attribution and for
 /// preconfirmation accountability.
-///
-/// All components are fixed-width, so one flat unproven [`hash`] over their
-/// concatenation is already unambiguous. It is a string, so a leaf can never
-/// collide with a tree's node (see [`crate::hash`]), and the leaf's own tag
-/// keeps it apart from every other string hash.
-pub fn inclusion_leaf(
-    nullifier: &Nullifier,
-    commitment: &AccountStateCommitment,
-    anchor: &Digest,
-    nonce: &Digest,
-    publisher: &PublicKey,
-) -> Digest {
-    hash(
-        tag::INCLUSION_LEAF,
-        &[
-            &nullifier.0,
-            &commitment.0,
-            anchor,
-            nonce,
-            &publisher.to_bytes(),
-        ],
-    )
+pub fn inclusion_leaf(xi: &Digest, nonce: &Digest, publisher: &PublicKey) -> Digest {
+    hash(kind::SIGIL, &[xi, nonce, &publisher.to_bytes()])
 }
 
 /// A **sigil bundle**: the unit a publisher writes to the DA layer — the sigils
@@ -660,8 +656,9 @@ mod tests {
     use crate::ledger::StateRoot;
     use crate::testing::{publisher_key, sigil, sigil_anchored, test_publisher};
 
-    /// The sigil message and the inclusion leaf are protocol format, so their
-    /// outputs are pinned for fixed inputs.
+    /// The sigil message, the sigil digest and the inclusion leaf are
+    /// protocol format, so their outputs are pinned for fixed inputs (the
+    /// digest and the leaf computed with Python's `hashlib`).
     #[test]
     fn the_sigil_digests_are_pinned() {
         let commitment = AccountStateCommitment([1u8; 32]);
@@ -670,73 +667,18 @@ mod tests {
             "b735604f6989bb48bf1d3d0d0a8b5e458ee80d5df60a94a714ec526167ed42a5"
         );
         let publisher = PrivateKey(SecretKey::from_slice(&[4u8; 32]).unwrap()).derive_pubkey();
-
+        let anchor = LedgerRef {
+            root: [2; 32],
+            n: 7,
+        };
+        let xi = sigil_digest(&[5; 32], &commitment, &anchor);
         assert_eq!(
-            hex::encode(inclusion_leaf(
-                &Nullifier(publisher.to_bytes()),
-                &commitment,
-                &[2; 32],
-                &[3; 32],
-                &publisher,
-            )),
-            "7ecb1d942b4e0b1d62bc11e7c513be678cd898229e3b27b4ccdcb6982f9996dc"
+            hex::encode(xi),
+            "76f4caf4dc93b99564671229ff03cb5d8a5f94c46b2ad39b7cf41fe3303fb00e"
         );
-    }
-
-    #[test]
-    fn the_inclusion_leaf_binds_every_component() {
-        let (a, b) = (sigil(1), sigil(2));
-        let p = test_publisher().public();
-        let leaf = a.inclusion_leaf(&p);
         assert_eq!(
-            leaf,
-            inclusion_leaf(&a.nullifier(), &a.msg, &a.anchor, &a.published().nonce, &p)
-        );
-
-        // Each of the four components moves the leaf on its own — a proof for
-        // one sigil can never be re-presented as a proof for another, nor
-        // re-attributed to a different publisher.
-        assert_ne!(
-            leaf,
-            inclusion_leaf(&b.nullifier(), &a.msg, &a.anchor, &a.published().nonce, &p)
-        );
-        assert_ne!(
-            leaf,
-            inclusion_leaf(&a.nullifier(), &b.msg, &a.anchor, &a.published().nonce, &p)
-        );
-        assert_ne!(
-            leaf,
-            inclusion_leaf(&a.nullifier(), &a.msg, &a.anchor, &b.published().nonce, &p)
-        );
-        assert_ne!(
-            leaf,
-            inclusion_leaf(
-                &a.nullifier(),
-                &a.msg,
-                &a.anchor,
-                &a.published().nonce,
-                &publisher_key(9).public()
-            )
-        );
-
-        assert_ne!(
-            leaf,
-            inclusion_leaf(
-                &a.nullifier(),
-                &a.msg,
-                &[0x77; 32],
-                &a.published().nonce,
-                &p
-            )
-        );
-
-        // The components are fixed-width, so the flat concatenation is
-        // unambiguous.
-        let mut msg = a.msg;
-        msg.0[0] ^= 1;
-        assert_ne!(
-            inclusion_leaf(&a.nullifier(), &msg, &a.anchor, &a.published().nonce, &p),
-            leaf
+            hex::encode(inclusion_leaf(&xi, &[3; 32], &publisher)),
+            "2520a1609db35bd126922ecdc6fb14c12f43d73c36111fc21dc9eb154743e996"
         );
     }
 

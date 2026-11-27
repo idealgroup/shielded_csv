@@ -213,7 +213,7 @@ mod tests {
         assert_eq!(altered.published(), spent.published());
         assert!(!proof.matches_sigil(&altered));
         let mut tampered = proof.clone();
-        tampered.inclusion.record.anchor[0] ^= 1;
+        tampered.inclusion.record.anchor.n += 1;
         assert!(!tampered.verify(&nullifier));
 
         // The public nonce is part of the authenticated leaf.

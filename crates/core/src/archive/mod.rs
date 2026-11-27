@@ -332,10 +332,14 @@ mod tests {
 
         let response = archive.inclusion(sigil(1).nullifier()).unwrap();
         assert!(response.verify(&sigil(1).nullifier()));
-        // The response opens the leaf the ledger actually appended.
+        // The response opens the record of the sigil the ledger accepted.
         assert_eq!(
-            response.inclusion.record.inclusion_leaf(),
-            sigil(1).inclusion_leaf(&crate::testing::test_publisher().public())
+            response.inclusion.record,
+            crate::ledger::sigil_log::SigilRecord::of(
+                &sigil(1),
+                crate::ledger::LedgerRef::genesis(),
+                crate::testing::test_publisher().public()
+            )
         );
 
         // A server cannot pair the genuine nullifier + Merkle path with a
