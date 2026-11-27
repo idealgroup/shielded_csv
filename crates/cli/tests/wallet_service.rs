@@ -34,7 +34,7 @@ use glass_wallet::publisher::PublisherStatus;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
     Binding, Delivered, Destination, Error, Event, Gift, GiftStatus, Handoff, LedgerStateAdvance,
-    Origin, RatchetOutcome, Recipient, Source,
+    Origin, PaymentOutcome, RatchetOutcome, Recipient, Source,
 };
 use glass_wallet::storage::{MemoryStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
@@ -9689,6 +9689,11 @@ async fn pay_resends_a_backlogged_sigil_until_its_timeout() {
         Err(Error::PaymentAfterSpend { ids, cause })
             if ids == &[0] && matches!(**cause, Error::PublisherBacklogged)
     ));
+    // Made, as the wallet says: never to be paid again.
+    assert_eq!(
+        paid.as_ref().err().map(Error::payment_outcome),
+        Some(PaymentOutcome::Made)
+    );
     assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > 1, "resent");
     assert!(alice.ratchet_pending());
 }
@@ -17222,11 +17227,17 @@ async fn a_withdraw_killed_after_signing_stands_and_is_not_repeated_silently() {
     assert_eq!(alice.wallet().pending_sigil(), Some(&signed));
     assert_eq!(alice.withdrawals().len(), 1);
     assert!(alice.wallet().used_withdrawal_token(&token));
-    // Refused whatever it is to: the interrupted one is named first.
+    // Refused whatever it is to: the interrupted one is named first. This
+    // call made nothing; the interrupted payment stands, as its own.
+    let refused = alice
+        .withdraw(p2wpkh(2), Value(2_000), Duration::ZERO, |_| async {})
+        .await;
+    assert_eq!(
+        refused.as_ref().err().map(Error::payment_outcome),
+        Some(PaymentOutcome::NotMade)
+    );
     assert!(matches!(
-        alice
-            .withdraw(p2wpkh(2), Value(2_000), Duration::ZERO, |_| async {})
-            .await,
+        refused,
         Err(Error::PaymentInterrupted { ids }) if ids == [0]
     ));
     assert_eq!(alice.history().len(), 1);
@@ -17405,6 +17416,10 @@ async fn an_unsigned_withdraw_with_unreadable_storage_is_uncertain() {
     assert!(
         matches!(outcome, Err(Error::PaymentOutcomeUncertain)),
         "{outcome:?}"
+    );
+    assert_eq!(
+        outcome.as_ref().err().map(Error::payment_outcome),
+        Some(PaymentOutcome::Unknown)
     );
     assert!(alice.withdrawals().is_empty());
     assert_eq!(alice.balance(), Value(10_000));

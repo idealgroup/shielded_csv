@@ -909,6 +909,41 @@ pub enum Error {
     AlreadySwept,
 }
 
+/// What a failed `pay`, `give` or `withdraw` did ([`Error::payment_outcome`]),
+/// as the wallet knows it, whatever another caller of the wallet did
+/// meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaymentOutcome {
+    /// Its coins are in the wallet, and it must never be made again: the
+    /// wallet's own publishing finishes it.
+    Made,
+    /// The call made nothing: refused before any coin, or its coins
+    /// unmade. A payment already made under its intent
+    /// ([`Error::IntentPaid`]) or interrupted earlier
+    /// ([`Error::PaymentInterrupted`]) stands, but is not this call's.
+    NotMade,
+    /// Storage could not confirm whether the payment was kept.
+    Unknown,
+}
+
+impl Error {
+    /// What the failed payment, gift or withdrawal this error ends did. Only
+    /// a failure after its coins were saved ([`Error::PaymentAfterSpend`],
+    /// [`Error::WithdrawalAfterSpend`]) made one, and only storage that
+    /// could not confirm the outcome ([`Error::PaymentOutcomeUncertain`])
+    /// leaves it unknown: `pay` and `withdraw` unmake the coins of any other
+    /// failure, and refuse everything else before making any.
+    pub fn payment_outcome(&self) -> PaymentOutcome {
+        match self {
+            Error::PaymentAfterSpend { .. } | Error::WithdrawalAfterSpend { .. } => {
+                PaymentOutcome::Made
+            }
+            Error::PaymentOutcomeUncertain => PaymentOutcome::Unknown,
+            _ => PaymentOutcome::NotMade,
+        }
+    }
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -7118,6 +7153,49 @@ mod tests {
     /// issued and, if it came through a mailbox, that mailbox's own address:
     /// not the address of another of the wallet's mailboxes, and, handed
     /// over directly, not an address it has yet to issue.
+    /// Only a failure after coins were saved made a payment, and only
+    /// storage that could not say leaves it unknown; every refusal, a paid
+    /// or interrupted intent included, made nothing in that call.
+    #[test]
+    fn a_payment_failure_says_what_it_made() {
+        let after = |cause| Error::PaymentAfterSpend {
+            ids: vec![0],
+            cause: Box::new(cause),
+        };
+        assert_eq!(
+            after(Error::PublisherBacklogged).payment_outcome(),
+            PaymentOutcome::Made
+        );
+        assert_eq!(
+            Error::WithdrawalAfterSpend {
+                id: 0,
+                key: Digest::default(),
+                cause: Box::new(Error::PublisherBacklogged),
+            }
+            .payment_outcome(),
+            PaymentOutcome::Made
+        );
+        assert_eq!(
+            Error::PaymentOutcomeUncertain.payment_outcome(),
+            PaymentOutcome::Unknown
+        );
+        for refusal in [
+            Error::IntentPaid {
+                intents: vec!["queued".into()],
+                ids: vec![0],
+            },
+            Error::PaymentInterrupted { ids: vec![0] },
+            Error::InvalidIntent,
+            Error::PublisherBacklogged,
+        ] {
+            assert_eq!(
+                refusal.payment_outcome(),
+                PaymentOutcome::NotMade,
+                "{refusal}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_coin_is_taken_only_from_its_addresss_own_mailbox() {
         let mut service = service();
