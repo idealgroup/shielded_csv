@@ -1862,7 +1862,13 @@ const contactBook = {
   add: (name, card) => serialized(() => requireWallet().add_contact(name, card)),
   rename: (id, name) => serialized(() => requireWallet().rename_contact(id, name)),
   acceptIntroduction: (address, name) => serialized(() => requireWallet().accept_introduction(address, name)),
-  dismissIntroduction: (address) => serialized(() => requireWallet().dismiss_introduction(address)),
+  // Dismiss it, with every request it carried, only if it carries exactly
+  // the requests `hashes` (those shown; none for a bare introduction), as
+  // the wallet checks in the same turn: whether it was.
+  dismissIntroduction: (address, hashes) => serialized(() => requireWallet().dismiss_introduction(address, hashes)),
+  // Dismiss it only if it carries exactly the requests `hashes`, each paid
+  // and landed, as the wallet checks in the same turn: whether it was.
+  dismissSettledIntroduction: (address, hashes) => serialized(() => requireWallet().dismiss_settled_introduction(address, hashes)),
   sendRequest: (id, amount, memo) => serialized(() => requireWallet().send_contact_request(id, amount ? BigInt(amount) : undefined, memo || undefined)),
   cancelRequest: (id, hash) => serialized(() => requireWallet().cancel_contact_request(id, hash)),
   dismissRequest: (hash) => serialized(() => requireWallet().dismiss_request(hash)),

@@ -1824,11 +1824,13 @@ impl GlassWallet {
 
     /// The introductions waiting for a decision, oldest first, as the last
     /// `receive` found them: `[{ card, mailbox, timestamp, requests: [{
-    /// request, hash, mailbox, amount, memo, timestamp, paid }] }]`,
+    /// request, hash, mailbox, amount, memo, timestamp, paid, settled }] }]`,
     /// `mailbox` the card's mailbox `H_addr(Q, b)` in hex, which names the
     /// introduction to `accept_introduction` and `dismiss_introduction` (a
     /// request's `mailbox`: the one it pays, and `paid` whether this wallet
-    /// has paid it there, as `requests` says of a contact's); `requests` those the
+    /// paid that very request there, not only its mailbox, and `settled`
+    /// whether it is paid with every payment to it confirmed, the check
+    /// `dismiss_settled_introduction` makes of each); `requests` those the
     /// card's holder asked to be paid, which become requests from the contact
     /// on acceptance.
     pub fn introductions(&self) -> Result<JsValue, JsValue> {
@@ -1841,6 +1843,7 @@ impl GlassWallet {
             memo: Option<String>,
             timestamp: u64,
             paid: bool,
+            settled: bool,
         }
         #[derive(Serialize)]
         struct View {
@@ -1869,7 +1872,8 @@ impl GlassWallet {
                                 amount: r.request.amount.map(|a| a.0),
                                 memo: r.request.memo.clone(),
                                 timestamp: r.posted_at,
-                                paid: service.has_paid(&r.request.opening),
+                                paid: service.paid_introduced(r),
+                                settled: service.settled_introduced(r),
                             })
                         })
                         .collect::<Result<_, JsValue>>()?,
@@ -1897,15 +1901,53 @@ impl GlassWallet {
         Ok(id)
     }
 
-    /// Dismiss the introduction from the card with mailbox `mailbox`.
-    pub async fn dismiss_introduction(&self, mailbox: String) -> Result<(), JsValue> {
+    /// Dismiss the introduction from the card with mailbox `mailbox`, with
+    /// every request it carried, if it carries exactly the requests `hashes`
+    /// (hex, as `introductions` lists them: those shown to the user; none for
+    /// an introduction with no request), checked in the same turn that
+    /// deletes its entries. Whether it was dismissed: false deletes nothing,
+    /// since a request arrived that the user was not shown.
+    pub async fn dismiss_introduction(
+        &self,
+        mailbox: String,
+        hashes: Vec<String>,
+    ) -> Result<bool, JsValue> {
         let mailbox = glass_core::resource::id::MailboxId(parse_hash32(&mailbox)?);
+        let hashes = hashes
+            .iter()
+            .map(|hash| parse_hash32(hash))
+            .collect::<Result<Vec<_>, _>>()?;
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
         service
             .borrow_mut()
-            .dismiss_introduction(mailbox)
+            .dismiss_introduction(mailbox, &hashes)
+            .await
+            .map_err(error)
+    }
+
+    /// Dismiss the introduction from the card with mailbox `mailbox` if it
+    /// has nothing left to decide: it carries exactly the requests `hashes`
+    /// (hex, as `introductions` lists them), each paid by this wallet and its
+    /// payments confirmed, checked in the same turn that deletes its entries.
+    /// Whether it was dismissed.
+    pub async fn dismiss_settled_introduction(
+        &self,
+        mailbox: String,
+        hashes: Vec<String>,
+    ) -> Result<bool, JsValue> {
+        let mailbox = glass_core::resource::id::MailboxId(parse_hash32(&mailbox)?);
+        let hashes = hashes
+            .iter()
+            .map(|hash| parse_hash32(hash))
+            .collect::<Result<Vec<_>, _>>()?;
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        service
+            .borrow_mut()
+            .dismiss_settled_introduction(mailbox, &hashes)
             .await
             .map_err(error)
     }

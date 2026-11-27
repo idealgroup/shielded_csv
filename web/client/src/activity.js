@@ -1,11 +1,5 @@
 import { transferProgress } from "./transfer-progress.js";
-
-// A time a courier lists may be anything; one that is no Unix time would make
-// toISOString throw and freeze the Activity refresh.
-function isoTime(seconds) {
-  const date = new Date(Number(seconds) * 1000);
-  return Number.isNaN(date.getTime()) ? null : date.toISOString();
-}
+import { isoTime } from "./time-ago.js";
 
 // Map a wallet snapshot to Activity without changing verification candidates.
 export function activityHistory({ history, receipt, incoming, requests, contacts = [], introductions = [], sentRequests = [], receivedRequests = [] }, limit = 20) {
@@ -95,10 +89,7 @@ export function activityHistory({ history, receipt, incoming, requests, contacts
       mailboxPayments[t.recipientMailbox] = (mailboxPayments[t.recipientMailbox] ?? 0) + 1;
     }
   }
-  // A request an introduction carried: `paid` as the wallet says of a
-  // contact's (a payment sent to its mailbox), and `landed` once such a
-  // payment is confirmed, from the whole history, not only the rows shown.
-  const landed = new Set(transfers.filter((t) => t.direction === "OUTGOING" && t.status === "COMPLETED" && t.recipientMailbox).map((t) => t.recipientMailbox));
-  const introduced = introductions.map((i) => ({ ...i, requests: i.requests.map((r) => ({ ...r, landed: landed.has(r.mailbox) })) }));
-  return { transfers: [...announced, ...transfers].slice(0, limit), mailboxPayments, requested, contacts, introductions: introduced, sentRequests, receivedRequests };
+  // A request an introduction carried comes with `paid` and `settled` as
+  // the wallet decides them (`introductions`), not read from the history.
+  return { transfers: [...announced, ...transfers].slice(0, limit), mailboxPayments, requested, contacts, introductions, sentRequests, receivedRequests };
 }

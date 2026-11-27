@@ -103,14 +103,13 @@ test("a sent payment carries the contact the wallet names it for", () => {
   assert.deepEqual(transfers.map((t) => t.payee), [0, null]);
 });
 
-test("an introduced request is landed by a confirmed payment to its mailbox, however old", () => {
-  const sent = (id, mailbox, confirmation) => ({ id, coin: `c${id}`, direction: "sent", amount: 1, counterparty: "addr", status: confirmation, confirmation, timestamp: 100 - id, recipient_mailbox: mailbox });
-  const request = (mailbox, paid) => ({ request: `r-${mailbox}`, hash: `h-${mailbox}`, mailbox, amount: 1, memo: null, timestamp: 1, paid });
-  const history = [...Array.from({ length: 25 }, (_, n) => sent(n, `other-${n}`, "confirmed")), sent(25, "old", "confirmed"), sent(26, "landing", "published")];
-  const { transfers, introductions } = activityHistory({
+test("an introduced request's paid and settled are the wallet's, not read from the history", () => {
+  const request = (mailbox, paid, settled) => ({ request: `r-${mailbox}`, hash: `h-${mailbox}`, mailbox, amount: 1, memo: null, timestamp: 1, paid, settled });
+  // A confirmed payment to "unsettled" does not settle it: the wallet says.
+  const history = [{ id: 1, coin: "c1", direction: "sent", amount: 1, counterparty: "addr", status: "confirmed", confirmation: "confirmed", timestamp: 1, recipient_mailbox: "unsettled" }];
+  const { introductions } = activityHistory({
     history, receipt: false, incoming: [], requests: [],
-    introductions: [{ card: "card", mailbox: "intro", timestamp: 1, requests: [request("old", true), request("landing", true), request("open", false)] }],
+    introductions: [{ card: "card", mailbox: "intro", timestamp: 1, requests: [request("settled", true, true), request("unsettled", true, false), request("open", false, false)] }],
   }, 20);
-  assert.equal(transfers.some((t) => t.recipientMailbox === "old"), false, "beyond the rows shown");
-  assert.deepEqual(introductions[0].requests.map((r) => [r.mailbox, r.paid, r.landed]), [["old", true, true], ["landing", true, false], ["open", false, false]]);
+  assert.deepEqual(introductions[0].requests.map((r) => [r.mailbox, r.paid, r.settled]), [["settled", true, true], ["unsettled", true, false], ["open", false, false]]);
 });

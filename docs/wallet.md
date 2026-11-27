@@ -1323,8 +1323,21 @@ under the same card is the record's. A request not taken before is taken from an
 introduction only on the public card, under the card accepted, and while that card
 is still the contact's current one: once the contact has replaced it, the card's key
 may have leaked, and only a request already recorded under it is found again;
-anything else is refused as malformed. `dismiss_introduction` deletes every entry
-of the introduction, each in the mailbox it was found in, requests included. The introducer applies the update
+anything else is refused as malformed. `dismiss_introduction(card, hashes)` deletes every entry
+of the introduction, each in the mailbox it was found in, requests included, only when the
+introduction carries exactly the requests `hashes` (those the caller showed the user; none for an
+introduction with no request), checked in the same call that deletes the entries: a request that
+arrived after the caller looked makes it return false and delete nothing, so a dismissal never takes
+a request the user was not shown, and the caller shows the introduction again for a fresh decision.
+The CLI's `contact introductions` lists each request's hash after the introduction's count, and
+`contact dismiss <mailbox> [<hash>...]` names them, refusing with an error if the pull it makes
+first found any other.
+`dismiss_settled_introduction(card, hashes)` deletes the request entries only when the introduction
+carries exactly the requests `hashes`, each paid by this wallet (its hash recorded as
+paid, and a payment sent to its address and mailbox: `paid_introduced`) with every
+payment to it confirmed (`settled_introduced`, which the wasm `introductions` lists
+as each request's `settled` for front ends to decide when to ask), checked in the same call that deletes the entries, so a
+request that arrived after the caller looked is never deleted unseen. Standalone contact invitations from the same card remain available to accept or dismiss. The introducer applies the update
 as the contact's first update, which ends `pending`. The sender's card in an
 introduction or update must be for this network and be neither an address of the
 wallet's own nor another contact's. An introduction and an acceptance must also name
@@ -1720,7 +1733,8 @@ system's on native builds, the browser's (`Date.now`) in wasm.
 
 The browser calls (`crates/wallet-wasm`): `public_card`, `rotate_public_card`,
 `add_contact(name, card)`, `contacts`, `rename_contact`, `introductions`,
-`accept_introduction(address, name)`, `dismiss_introduction(address)`,
+`accept_introduction(address, name)`, `dismiss_introduction(address, hashes)`,
+`dismiss_settled_introduction(address, hashes)`,
 `send_contact_request(id, amount, memo)`, `cancel_contact_request(id, hash)`,
 `requests` (each with `id`, `hash`, `from`, `from_name`, `contested`: `id`
 names who asked for what, the request hash and the contact, so one request two

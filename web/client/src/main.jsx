@@ -40,7 +40,7 @@ import { createFaucetHistory } from "./faucet-history.js";
 import { faucetAskStalled, sameFaucetAsk } from "./faucet-asks.js";
 import { useFaucetAsks } from "./use-faucet-asks.js";
 import { useFaucetTab } from "./use-faucet-tab.js";
-import { timeAgo } from "./time-ago.js";
+import { isoTime, timeAgo, timeAgoAt } from "./time-ago.js";
 import { contactRequestRows, requestMeta, requestTitle } from "./contact-requests.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, Fade, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
@@ -1353,7 +1353,7 @@ function ContactDetail({ contact, contacts, sent, courier, nameField, actions, o
       >
         <FloatingLabelInput label="Name" value={name} inputRef={nameField} onChange={(value) => { setName(value); setError(""); }} maxLength={40} autoComplete="off" />
         <p className="text-[12px] leading-snug">
-          {contact.pending ? "Added. They hear of you when you ask them for a payment, and can accept then." : contact.applied_at ? `Last heard from them ${timeAgo(new Date(contact.applied_at * 1000).toISOString())}.` : "Added."}
+          {contact.pending ? "Added. They hear of you when you ask them for a payment, and can accept then." : contact.applied_at ? `Last heard from them ${timeAgoAt(contact.applied_at) ?? "at an unknown time"}.` : "Added."}
         </p>
         {!contact.pending && !contact.card_courier && (
           <p className="text-[12px] leading-snug">They take payments directly only: you hand them each proof as a file, and requests cannot be sent to them.</p>
@@ -3835,7 +3835,10 @@ function ContactRows({ contacts, allContacts, introductions: all = [], sent = []
                     onPanel({ view: "list" });
                   }}
                   onDismiss={async () => {
-                    await actions.dismissIntroduction(panel.introduction.mailbox);
+                    // The requests it carried when opened, none here: one
+                    // that arrived since makes it Activity's, and the wallet
+                    // refuses, deleting nothing.
+                    await actions.dismissIntroduction(panel.introduction.mailbox, panel.introduction.requests.map((r) => r.hash));
                     onPanel({ view: "list" });
                   }}
                 />
@@ -3877,7 +3880,7 @@ function ContactRows({ contacts, allContacts, introductions: all = [], sent = []
             className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
           >
             <span className="w-full truncate text-[14px] font-medium">Someone wants to be your contact</span>
-            <span className="w-full truncate text-[12px] tabular-nums">{shortAddress(intro.mailbox)} · {timeAgo(new Date(intro.timestamp * 1000).toISOString())}</span>
+            <span className="w-full truncate text-[12px] tabular-nums">{[shortAddress(intro.mailbox), timeAgoAt(intro.timestamp)].filter(Boolean).join(" · ")}</span>
           </PressDepth>
         </div>
       ))}
@@ -4688,7 +4691,10 @@ function NotSent({ reason }) {
 // payment's row then stands for it) or dismissed. Its slide pays it without
 // making them a contact; Add contact names them, and the form it opens adds
 // them, or adds them and pays by its own slide. Dismiss deletes the
-// introduction, with every request it carried, and tells them nothing.
+// introduction, with every request it carried, and tells them nothing: it
+// names the requests the row was shown with, and the wallet refuses, deleting
+// nothing, if another has arrived since, so the row is read again (every
+// contact action refreshes) for the user to decide again.
 // `payment`: how a payment made from the row stands (`payFromRow`): while it
 // is being made the slide gives way to Sending…, so it is not slid for twice.
 // `short`: the balance does not cover it, said in the slide's place.
@@ -4698,7 +4704,7 @@ function introducedRow({ introduction, request }, { adding, payment, short, onAd
   const sending = payment === "sending";
   return {
     title: "Someone requests",
-    meta: [timeAgo(new Date(request.timestamp * 1000).toISOString()), request.memo, shortAddress(introduction.mailbox)].filter(Boolean).join(" · "),
+    meta: [timeAgoAt(request.timestamp), request.memo, shortAddress(introduction.mailbox)].filter(Boolean).join(" · "),
     right: (
       <>
         {amountOf(amount)}
@@ -4872,7 +4878,9 @@ function History({ transfers: paying, queued, gifts, requests, contactRows, intr
       created: entry.created, asked: entry,
     })),
     ...contactRows.map((entry) => ({ id: entry.id, created: entry.created, contactRequest: entry })),
-    ...introduced.map((item) => ({ id: `introduced:${item.request.hash}`, created: new Date(item.request.timestamp * 1000).toISOString(), introduced: item })),
+    // Keyed by who sent it and what: two introductions may carry the same
+    // signed request. A time the courier gave that is none sorts it last.
+    ...introduced.map((item) => ({ id: `introduced:${item.introduction.mailbox}:${item.request.hash}`, created: isoTime(item.request.timestamp) ?? new Date(0).toISOString(), introduced: item })),
     ...given,
   ]) {
     const at = rows.findIndex((t) => t.created && t.created < row.created);
@@ -5348,6 +5356,7 @@ export function App() {
       rename: act(contactBook.rename),
       acceptIntroduction: act(contactBook.acceptIntroduction),
       dismissIntroduction: act(contactBook.dismissIntroduction),
+      dismissSettledIntroduction: act(contactBook.dismissSettledIntroduction),
       sendRequest: act(contactBook.sendRequest),
       cancelRequest: act(contactBook.cancelRequest),
       dismissRequest: act(contactBook.dismissRequest),
@@ -5441,6 +5450,27 @@ export function App() {
   // The latest `refresh`, for work started from inside one.
   const refreshRef = useRef(null);
 
+  // An introduction whose every request the wallet calls settled has
+  // nothing left to decide: it is dismissed, which tells its sender nothing.
+  // The wallet checks again in the call that deletes its entries, for
+  // exactly the requests listed: one that arrived since keeps it. Asked from
+  // each history read, and held back only while the same dismissal is in
+  // flight, so a refusal (false) or a failure is asked again by the next
+  // read, even one that lists the same.
+  const dismissing = useRef(new Set());
+  const dismissSettled = (introductions) => {
+    for (const introduction of introductions) {
+      if (!introduction.requests.length || !introduction.requests.every((request) => request.settled)) continue;
+      const hashes = introduction.requests.map((request) => request.hash);
+      const key = JSON.stringify([introduction.mailbox, [...hashes].sort()]);
+      if (dismissing.current.has(key)) continue;
+      dismissing.current.add(key);
+      contactActions.dismissSettledIntroduction(introduction.mailbox, hashes)
+        .catch(() => {})
+        .finally(() => dismissing.current.delete(key));
+    }
+  };
+
   // Where each gift this wallet made stands, until it is claimed: looked up
   // from the refresh, at most every GIFT_CHECK_MS however often that runs,
   // and never in its way. One look at a time: a refresh while one is under
@@ -5499,9 +5529,12 @@ export function App() {
       // introduction with none, not seen before: a notice, which leaves the
       // tab as it is. A request's opens Activity's history, where it is. A
       // contact's request is keyed by the wallet's id for it, one an
-      // introduction carried by its hash.
-      const introduced = introductions.flatMap((i) => i.requests.map((r) => ({ ...r, fromName: "Someone" })));
-      const mailKey = (q) => `request:${q.id ?? q.hash}`;
+      // introduction carried by the introduction's mailbox and its hash, as
+      // Activity's rows are: two senders may forward the same signed request.
+      // One the wallet says this wallet paid is no new request, as Activity
+      // shows none for it.
+      const introduced = introductions.flatMap((i) => i.requests.filter((r) => !r.paid).map((r) => ({ ...r, fromName: "Someone", introducer: i.mailbox })));
+      const mailKey = (q) => (q.introducer ? `introduced:${q.introducer}:${q.hash}` : `request:${q.id ?? q.hash}`);
       const mail = new Set([...[...asking, ...introduced].map(mailKey), ...introductions.filter((i) => !i.requests.length).map((i) => `introduction:${i.mailbox}`)]);
       if (seenMail.current?.owner === owner) {
         const fresh = [...mail].filter((id) => !seenMail.current.ids.has(id));
@@ -5513,6 +5546,7 @@ export function App() {
       }
       seenMail.current = { owner, ids: mail };
       setBook((previous) => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
+      dismissSettled(introductions);
       setBalance(available);
       setBalanceRead(true);
       // Unchanged history keeps its array, so the rows do not render again.
@@ -5561,22 +5595,12 @@ export function App() {
   );
   // The requests introductions carried, Activity's until paid: the wallet
   // says which it has paid (a payment to one's address, landed or not, which
-  // stands for it in the history) and which of those payments landed.
+  // stands for it in the history) and which are settled, every payment to
+  // them confirmed (`settled`, the check its dismissal makes).
   const introduced = useMemo(
     () => book.introductions.flatMap((introduction) => introduction.requests.filter((request) => !request.paid).map((request) => ({ introduction, request }))),
     [book.introductions],
   );
-  // An introduction whose every request was paid, the payments landed, has
-  // nothing left to decide: it is dismissed, which tells its sender nothing.
-  const dismissedPaid = useRef(new Set());
-  useEffect(() => {
-    for (const introduction of book.introductions) {
-      if (!introduction.requests.length || dismissedPaid.current.has(introduction.mailbox)) continue;
-      if (!introduction.requests.every((request) => request.paid && request.landed)) continue;
-      dismissedPaid.current.add(introduction.mailbox);
-      contactActions.dismissIntroduction(introduction.mailbox).catch(() => dismissedPaid.current.delete(introduction.mailbox));
-    }
-  }, [book.introductions]);
   // After a post is claimed for a waiting withdrawal: claim it now.
   const claimAfterUnlock = () => {
     withdrawalsChecked.current = { checked: 0, retried: 0 };
@@ -6642,15 +6666,16 @@ export function App() {
                                   onPay={(request) => openSend(request)}
                                   // Paid from its row, by its slide: false when nothing was sent.
                                   onPayNow={payFromRow}
-                                  // Added and paid: as the pad pays a contact with its
-                                  // switch as it starts, telling them who paid.
+                                  // Added and paid: anonymously, as the wallet pays a contact
+                                  // whose acceptance it has not heard confirmed (`attribution`
+                                  // names nobody until then), so nothing claims to tell them.
                                   onAcceptIntroduction={async (introduction, request, name, pay) => {
                                     await contactActions.acceptIntroduction(introduction.mailbox, name);
                                     if (!pay) return;
-                                    if (request.amount) payFromRow(request.request, request.amount, { tell: true });
+                                    if (request.amount) payFromRow(request.request, request.amount);
                                     else openSend(request.request);
                                   }}
-                                  onDismissIntroduction={(introduction) => contactActions.dismissIntroduction(introduction.mailbox).catch(() => refreshRef.current?.())}
+                                  onDismissIntroduction={(introduction) => contactActions.dismissIntroduction(introduction.mailbox, introduction.requests.map((r) => r.hash)).catch(() => refreshRef.current?.())}
                                   onResend={(q) => openSend(q.address, q.amount, q.id)}
                                   onRemove={(q) => removeQueued(q.id)}
                                   onRemoveGift={forgetGift}
