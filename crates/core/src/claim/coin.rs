@@ -229,23 +229,28 @@ pub struct PendingCoin<P: AccountProver = Mock> {
 impl<P: AccountProver> PendingCoin<P> {
     /// What a payee checks on delivery: the coin opens under its prepare
     /// proof, decided by `prover` ([`SentCoin::opens`]), and that proof names
-    /// this sigil. The receipt is checked by the payee against the key its
-    /// network pins, which no relation holds.
+    /// this sigil ([`Self::names_its_sigil`]). The receipt is checked by the
+    /// payee against the key its network pins, which no relation holds.
     pub fn verify(&self, prover: &P) -> bool {
-        self.coin.opens(prover)
-            && match &self.coin.prepared.statement {
-                PrepareStatement::Sigil {
-                    nf,
-                    commitment,
-                    anchor,
-                    ..
-                } => {
-                    *nf == self.sigil.nullifier().digest()
-                        && *commitment == self.sigil.msg
-                        && StateRoot::of(anchor).digest() == self.sigil.anchor
-                }
-                PrepareStatement::Finalised(_) => false,
+        self.coin.opens(prover) && self.names_its_sigil()
+    }
+
+    /// Whether the prepare statement is this sigil's: its key, commitment
+    /// and anchor. Decides no proof.
+    pub fn names_its_sigil(&self) -> bool {
+        match &self.coin.prepared.statement {
+            PrepareStatement::Sigil {
+                nf,
+                commitment,
+                anchor,
+                ..
+            } => {
+                *nf == self.sigil.nullifier().digest()
+                    && *commitment == self.sigil.msg
+                    && StateRoot::of(anchor).digest() == self.sigil.anchor
             }
+            PrepareStatement::Finalised(_) => false,
+        }
     }
 
     /// The key the sigil exposes: what the payee looks up on the ledger.

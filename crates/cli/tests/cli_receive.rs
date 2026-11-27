@@ -189,12 +189,14 @@ fn pay(
 ) {
     let coin = w.send(to.address(), amount).unwrap();
     w.route_last_transfer(None, None, to, None, false, None);
-    let range = vrpc
-        .range_non_inclusion_as_of(w.next_nullifier(), &w.anchor(), &w.ledger_state())
-        .unwrap();
-    let to = range.range.tiles.last().unwrap().block.ledger();
-    let held = glass_core::relations::Chain::Extends(Default::default());
-    w.exclude(to, &range.range.tiles, held).unwrap();
+    let (to, tiles, chain) = glass_core::testing::catch_up(
+        vrpc,
+        w.next_nullifier(),
+        &w.anchor(),
+        &w.ledger(),
+        &w.ledger_state(),
+    );
+    w.exclude(to, &tiles, chain).unwrap();
     (coin, w.finalise().unwrap())
 }
 
@@ -387,17 +389,14 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
         let mut e = elsewhere.lock().await;
         e.ingest_block(1, [bundle(vec![filler(7)])]);
         let root = e.ledger().lock().unwrap().root();
-        let chain = e.root_consistency_between(&genesis(), &root).unwrap();
-        let range = e
-            .range_non_inclusion_as_of(bob.next_nullifier(), &bob.anchor(), &root)
-            .unwrap();
-        let to = range.range.tiles.last().unwrap().block.ledger();
-        bob.exclude(
-            to,
-            &range.range.tiles,
-            glass_core::relations::Chain::Extends(chain.proof),
-        )
-        .unwrap();
+        let (to, tiles, chain) = glass_core::testing::catch_up(
+            &*e,
+            bob.next_nullifier(),
+            &bob.anchor(),
+            &bob.ledger(),
+            &root,
+        );
+        bob.exclude(to, &tiles, chain).unwrap();
     }
     save(&bob_key, &bob);
 

@@ -6638,7 +6638,6 @@ impl<P: AccountProver> WalletService<P> {
                         | Error::Wallet(
                             WalletError::BadCoinProof
                             | WalletError::CoinProofRejected
-                            | WalletError::Unfinalised
                             | WalletError::Balance(
                                 BalanceError::WrongRecipient
                                 | BalanceError::AlreadyReceived
@@ -7537,7 +7536,7 @@ impl<P: AccountProver> WalletService<P> {
         }
         // A proof that verifies but names another sigil is no failure of the
         // proof: the sigil and its receipt can be attached to any.
-        if !pending.verify(self.wallet.prover()) {
+        if !pending.names_its_sigil() {
             return Err(WalletError::CoinProofRejected.into());
         }
         Ok(false)
@@ -7708,7 +7707,6 @@ impl<P: AccountProver> WalletService<P> {
                         Error::Wallet(
                             WalletError::BadCoinProof
                             | WalletError::CoinProofRejected
-                            | WalletError::Unfinalised
                             | WalletError::Balance(
                                 BalanceError::WrongRecipient
                                 | BalanceError::AlreadyReceived

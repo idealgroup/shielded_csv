@@ -1701,14 +1701,13 @@ impl<P: AccountProver> Wallet<P> {
     /// account has no such opening here, whatever the caller knows about that
     /// account — see [`AccountRecord::receive`].
     ///
-    /// Only a finalised coin — one carrying its time — is credited: a sender
-    /// must be finalised before its coins can be received, and a coin with
-    /// no time is not the form any sender's account holds. A coin is one
-    /// payment however it is timed: the state refuses a repeated identifier.
+    /// A coin is one payment however it is timed: the state refuses a
+    /// repeated identifier.
     ///
-    /// A test fixture: it credits without proving the move, at the ledger
-    /// state the wallet holds. Real callers go through
-    /// [`Self::receive_proof`], which makes the same checks.
+    /// A test fixture: it credits without proving the move or checking the
+    /// coin's publication, at the ledger state the wallet holds. Real callers
+    /// go through [`Self::receive_proof`], which checks the coin
+    /// ([`SentCoin::check`]).
     #[cfg(test)]
     fn receive_noted(
         &mut self,
@@ -1717,9 +1716,6 @@ impl<P: AccountProver> Wallet<P> {
     ) -> Result<(), WalletError> {
         if self.ratchet_pending() {
             return Err(WalletError::PublicationPending);
-        }
-        if !coin.is_finalised() {
-            return Err(WalletError::Unfinalised);
         }
         let blind = self
             .opening_blind(coin.recipient, noted)
@@ -3734,9 +3730,6 @@ pub enum WalletError {
     NoReceipt,
     /// Incoming candidate count, per-coin count, or byte budget is exhausted.
     IncomingFull,
-    /// A coin carrying no time was offered for receipt: its sender has not
-    /// finalised it.
-    Unfinalised,
     /// [`Wallet::receive_proof`]: the coin itself was refused.
     Balance(BalanceError),
     /// The spec relation for the transition refused it.
@@ -3808,7 +3801,6 @@ impl std::fmt::Display for WalletError {
                  has accepted it); you can spend again once it lands — run `ratchet` first, and \
                  `publish` to send it again if the publisher never confirmed taking it"
             ),
-            WalletError::Unfinalised => write!(f, "coin has not been finalised by its sender"),
             WalletError::Balance(e) => write!(f, "{e}"),
             WalletError::Relation(e) => write!(f, "the transition violates its relation: {e}"),
             WalletError::WithdrawalScriptTooLong => {
@@ -3847,6 +3839,7 @@ impl std::error::Error for WalletError {}
 mod tests {
     use super::*;
     use glass_core::hash::ZERO_DIGEST;
+    use glass_core::testing::Ranges;
 
     fn wallet(secret: u8) -> Wallet {
         wallet_with_window(secret, B)
@@ -4073,81 +4066,17 @@ mod tests {
         }
     }
 
-    /// A ledger the exclusion evidence for a catch-up or a ratchet is drawn
-    /// from.
-    trait Ranges {
-        /// The range for `w`'s key from its anchor to `end`.
-        fn range_to(&self, w: &Wallet, end: &StateRoot) -> RangeNonInclusionResponse;
-        /// The consistency proof from `from` to `to`.
-        fn chain(&self, from: &StateRoot, to: &StateRoot) -> HistoryExtension;
-        fn window(&self) -> u32;
-    }
-
-    impl Ranges for glass_core::archive::Archive {
-        fn range_to(&self, w: &Wallet, end: &StateRoot) -> RangeNonInclusionResponse {
-            self.range_non_inclusion_as_of(w.next_nullifier(), &w.anchor(), end)
-                .expect("the anchor is in the archive's history")
-        }
-        fn chain(&self, from: &StateRoot, to: &StateRoot) -> HistoryExtension {
-            self.root_consistency_between(from, to)
-                .expect("a prefix")
-                .proof
-        }
-        fn window(&self) -> u32 {
-            self.ledger().config().consensus.uniqueness_window
-        }
-    }
-
-    impl Ranges for glass_core::ledger::Ledger<glass_core::ledger::Archival> {
-        fn range_to(&self, w: &Wallet, end: &StateRoot) -> RangeNonInclusionResponse {
-            let nullifier = w.next_nullifier();
-            RangeNonInclusionResponse {
-                nullifier,
-                range: self
-                    .range_non_inclusion(&nullifier, &w.anchor(), end)
-                    .expect("the anchor is in the ledger's history"),
-                root: *end,
-                tip_height: self.last_height(),
-            }
-        }
-        fn chain(&self, from: &StateRoot, to: &StateRoot) -> HistoryExtension {
-            self.history_consistency_between_roots(&from.digest(), &to.digest())
-                .expect("a prefix")
-        }
-        fn window(&self) -> u32 {
-            self.config().consensus.uniqueness_window
-        }
-    }
-
-    impl Ranges for glass_core::vrpc::FullVrpc {
-        fn range_to(&self, w: &Wallet, end: &StateRoot) -> RangeNonInclusionResponse {
-            self.range_non_inclusion_as_of(w.next_nullifier(), &w.anchor(), end)
-                .expect("the anchor is in the vRPC's history")
-        }
-        fn chain(&self, from: &StateRoot, to: &StateRoot) -> HistoryExtension {
-            self.root_consistency_between(from, to)
-                .expect("a prefix")
-                .proof
-        }
-        fn window(&self) -> u32 {
-            self.uniqueness_window()
-        }
-    }
-
     /// Catch `w` up onto `to`, a root of `ranges`'s ledger: one Exclude
-    /// step over the range it serves for `w`'s key from its anchor to `to`,
-    /// placed against `w`'s ledger state by its consistency proof in
-    /// whichever order the two stand.
+    /// step ([`glass_core::testing::catch_up`]).
     fn catch_up(w: &mut Wallet, ranges: &impl Ranges, to: StateRoot) -> Result<(), WalletError> {
-        let range = ranges.range_to(w, &to);
-        let ledger = range.range.tiles.last().unwrap().block.ledger();
-        let held = w.ledger_state();
-        let chain = if w.ledger().n <= ledger.n {
-            relations::Chain::Extends(ranges.chain(&held, &to))
-        } else {
-            relations::Chain::Within(ranges.chain(&to, &held))
-        };
-        w.exclude(ledger, &range.range.tiles, chain)
+        let (ledger, tiles, chain) = glass_core::testing::catch_up(
+            ranges,
+            w.next_nullifier(),
+            &w.anchor(),
+            &w.ledger(),
+            &to,
+        );
+        w.exclude(ledger, &tiles, chain)
     }
 
     /// `pending`, handed over again under another sigil of `w`'s key: a
@@ -4181,16 +4110,10 @@ mod tests {
     }
 
     /// Credit `coin` to `w` ([`Wallet::receive_proof`]), its time placed
-    /// against `w`'s ledger state by `ranges`'s consistency proof in
-    /// whichever order the two stand.
+    /// against `w`'s ledger state ([`glass_core::testing::chain_between`]).
     fn credit(w: &mut Wallet, ranges: &impl Ranges, coin: &SentCoin) -> Result<(), WalletError> {
         let time = coin.time().expect("a coin with its time");
-        let held = w.ledger_state();
-        let chain = if w.ledger().n <= time.n {
-            relations::Chain::Extends(ranges.chain(&held, &StateRoot::of(&time)))
-        } else {
-            relations::Chain::Within(ranges.chain(&StateRoot::of(&time), &held))
-        };
+        let chain = glass_core::testing::chain_between(ranges, &w.ledger(), &time);
         w.receive_proof(coin, &chain)
     }
 
@@ -4796,9 +4719,6 @@ mod tests {
         // Each publication nullifies a fresh key.
         assert_ne!(tx_a.sigil.nullifier(), tx_b.sigil.nullifier());
 
-        // The recipient can receive the coin once it carries a time — an
-        // unfinalised coin is refused.
-        assert_eq!(bob.receive(&coin_a), Err(WalletError::Unfinalised));
         bob.receive(&timed(coin_a)).unwrap();
         assert_eq!(bob.balance(), Value(3));
         assert_eq!(alice.balance(), Value(5));
@@ -5268,7 +5188,7 @@ mod tests {
         // A ledger that does not prove itself a successor is refused outright.
         ledger.ingest_block(2, [bundle(&[sigil(2)])]);
         let root2 = ledger.root();
-        let range = ledger.range_to(&w, &root2);
+        let range = ledger.range_to(w.next_nullifier(), &w.anchor(), &root2);
         let to = range.range.tiles.last().unwrap().block.ledger();
         let unchained = relations::Chain::Extends(HistoryExtension::default());
         assert_eq!(
@@ -5290,7 +5210,7 @@ mod tests {
         // its first advance also needs a consistency proof.
         let mut cold = Wallet::generate(&mut rng);
         assert_eq!(cold.ledger_state(), StateRoot::genesis());
-        let range = ledger.range_to(&cold, &root2);
+        let range = ledger.range_to(cold.next_nullifier(), &cold.anchor(), &root2);
         assert_eq!(
             cold.clone().exclude(to, &range.range.tiles, unchained),
             Err(WalletError::UnchainableRoot)
@@ -6183,7 +6103,11 @@ mod tests {
             bob.receive(&proof.coin),
             Err(WalletError::PublicationPending)
         );
-        let range = archive.range_to(&bob, &archive.ledger().root());
+        let range = archive.range_to(
+            bob.next_nullifier(),
+            &bob.anchor(),
+            &archive.ledger().root(),
+        );
         let tip = range.range.tiles.last().unwrap().block.ledger();
         assert_eq!(
             bob.exclude(tip, &range.range.tiles, extends.clone()),
@@ -7234,7 +7158,7 @@ mod tests {
         ledger.ingest_block(2, [bundle(&[sigil(2)])]);
         ledger.ingest_block(3, [bundle(&[sigil(3)])]);
         let root3 = ledger.root();
-        let range = ledger.range_to(&w, &root3);
+        let range = ledger.range_to(w.next_nullifier(), &w.anchor(), &root3);
         let to = range.range.tiles.last().unwrap().block.ledger();
         let proof = relations::Chain::Extends(ledger.chain(&root1, &root3));
 

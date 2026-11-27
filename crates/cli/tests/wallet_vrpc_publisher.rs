@@ -18,6 +18,7 @@ use glass_core::claim::sigil::PublisherKey;
 use glass_core::claim::sigil::{Nullifier, decode_bundle, encode_bundle};
 use glass_core::ledger::{LedgerRef, StateRoot, accumulator::HistoryExtension};
 use glass_core::resource::value::Value;
+use glass_core::testing::Ranges;
 use glass_core::validator::{AttestedRoot, ValidatorKey};
 use glass_core::vrpc::{Vrpc, VrpcConfig};
 use glass_node::da::memory::{MemoryDa, MemoryScanner};
@@ -29,41 +30,12 @@ use glass_wallet::{CoinCode, Wallet, WalletError};
 /// age `A`.
 const WINDOW: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
 
-/// A ledger the exclusion ranges a wallet catches up over are drawn from.
-trait Ranges {
-    /// The range for `w`'s key from its anchor to `end`.
-    fn range_to(&self, w: &Wallet, end: &StateRoot) -> glass_core::vrpc::RangeNonInclusionResponse;
-    /// The consistency proof from `from` to `to`.
-    fn chain(&self, from: &StateRoot, to: &StateRoot) -> HistoryExtension;
-}
-
-impl<S: glass_core::ledger::SigilStore> Ranges for glass_core::vrpc::VrpcService<S> {
-    fn range_to(&self, w: &Wallet, end: &StateRoot) -> glass_core::vrpc::RangeNonInclusionResponse {
-        self.range_non_inclusion_as_of(w.next_nullifier(), &w.anchor(), end)
-            .expect("the wallet's anchor and the end are in the vRPC's history")
-    }
-    fn chain(&self, from: &StateRoot, to: &StateRoot) -> HistoryExtension {
-        self.root_consistency_between(from, to).unwrap().proof
-    }
-}
-
-impl Ranges for Archive {
-    fn range_to(&self, w: &Wallet, end: &StateRoot) -> glass_core::vrpc::RangeNonInclusionResponse {
-        self.range_non_inclusion_as_of(w.next_nullifier(), &w.anchor(), end)
-            .expect("the wallet's anchor and the end are in the archive's history")
-    }
-    fn chain(&self, from: &StateRoot, to: &StateRoot) -> HistoryExtension {
-        self.root_consistency_between(from, to).unwrap().proof
-    }
-}
-
-/// Catch `w` up onto `to`: one Exclude step over the range `ranges` serves
-/// for its key from its anchor to `to`, chained from its ledger state.
+/// Catch `w` up onto `to`: one Exclude step
+/// ([`glass_core::testing::catch_up`]).
 fn catch_up(w: &mut Wallet, ranges: &impl Ranges, to: StateRoot) {
-    let range = ranges.range_to(w, &to);
-    let ledger = range.range.tiles.last().unwrap().block.ledger();
-    let chain = glass_core::relations::Chain::Extends(ranges.chain(&w.ledger_state(), &to));
-    w.exclude(ledger, &range.range.tiles, chain).unwrap();
+    let (ledger, tiles, chain) =
+        glass_core::testing::catch_up(ranges, w.next_nullifier(), &w.anchor(), &w.ledger(), &to);
+    w.exclude(ledger, &tiles, chain).unwrap();
 }
 
 /// One payment on its own sigil: `send`, a catch-up over the range

@@ -3551,6 +3551,58 @@ async fn a_landed_pending_coin_is_credited_from_a_pruned_vrpc_alone() {
     assert_eq!(bob.balance(), Value(3));
 }
 
+/// An account dormant for more than three tiles' worth of blocks catches
+/// up in several Exclude steps ([`WalletService::update_ledger_state`]):
+/// each step but the last over a range the services serve to its third
+/// tile's ledger, chained by a proof fetched for it. It ends at the tip,
+/// anchor and ledger state both, and can publish from there.
+#[tokio::test]
+async fn a_dormant_account_catches_up_in_several_exclude_steps() {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    let anchor = alice.wallet().anchor();
+    for i in 0..3 * B + 1 {
+        let root = nodes
+            .vrpc
+            .lock()
+            .await
+            .non_inclusion(Nullifier::RESERVED)
+            .root;
+        nodes
+            .publisher
+            .lock()
+            .await
+            .submit(glass_core::testing::sigil_anchored(
+                24_000 + u128::from(i),
+                root,
+            ))
+            .unwrap();
+        nodes.flush_and_scan().await;
+    }
+    let tip = nodes.archive.lock().await.ledger().root();
+    let tiles = nodes
+        .archive
+        .lock()
+        .await
+        .range_non_inclusion_as_of(alice.wallet().next_nullifier(), &anchor, &tip)
+        .unwrap()
+        .range
+        .tiles
+        .len();
+    assert!(
+        tiles > glass_core::parameters::EXCLUSION_TILES,
+        "{tiles} tiles take more than one step"
+    );
+    assert!(matches!(
+        alice.update_ledger_state().await.unwrap(),
+        LedgerStateAdvance::Advanced { to, .. } if to == tip
+    ));
+    assert_eq!(alice.wallet().anchor(), tip);
+    assert_eq!(alice.wallet().ledger_state(), tip);
+    alice.publish().await.unwrap();
+}
+
 /// A wallet on `network` with nothing in it.
 async fn fresh_wallet(network: &Network) -> WalletService {
     WalletService::create(

@@ -4,14 +4,16 @@
 use secp256k1::SecretKey;
 
 use crate::account::{AccountRecord, AccountState};
+use crate::archive::Archive;
 use crate::claim::coin::{Coin, PendingCoin};
 use crate::claim::sigil::{AccountStateCommitment, Nullifier, PublisherKey, Sigil, encode_bundle};
 use crate::hash::ZERO_DIGEST;
+use crate::ledger::accumulator::HistoryExtension;
 use crate::ledger::batch::L2Block;
-use crate::ledger::{LedgerRef, StateRoot};
+use crate::ledger::{Archival, HistoricalNonInclusion, Ledger, LedgerRef, SigilStore, StateRoot};
 use crate::parameters::SEND_SLOTS;
 use crate::relations::{
-    AccountProver, Mock,
+    AccountProver, Chain, Mock,
     coin::SentCoin,
     prepare::{PrepareWitness, Prepared},
     publication::Publication,
@@ -20,7 +22,7 @@ use crate::relations::{
 use crate::resource::id::{ID, IDSeed, PrivateKey};
 use crate::resource::{id::Address, value::Value};
 use crate::validator::{AttestedRoot, ValidatorKey};
-use crate::vrpc::{FullVrpc, VrpcConfig};
+use crate::vrpc::{FullVrpc, RangeNonInclusionResponse, VrpcConfig, VrpcService};
 
 /// A deterministic signed BOLT11 invoice for Lightning payout tests.
 /// `None` leaves the amount for the payer; the payment hash is SHA256 of
@@ -296,6 +298,114 @@ pub fn range_vrpc() -> FullVrpc {
         max_anchor_age: crate::parameters::MAX_ANCHOR_AGE,
         retention: crate::parameters::UNIQUENESS_WINDOW,
     })
+}
+
+/// A ledger a test draws an account's catch-up evidence from: lifetime
+/// ranges, consistency proofs and its window `B`.
+pub trait Ranges {
+    /// The range for `nullifier` from the root `anchor` to `end`.
+    fn range_to(
+        &self,
+        nullifier: Nullifier,
+        anchor: &StateRoot,
+        end: &StateRoot,
+    ) -> RangeNonInclusionResponse;
+    /// The consistency proof from `from` to `to`.
+    fn chain(&self, from: &StateRoot, to: &StateRoot) -> HistoryExtension;
+    fn window(&self) -> u32;
+}
+
+impl Ranges for Archive {
+    fn range_to(
+        &self,
+        nullifier: Nullifier,
+        anchor: &StateRoot,
+        end: &StateRoot,
+    ) -> RangeNonInclusionResponse {
+        self.range_non_inclusion_as_of(nullifier, anchor, end)
+            .expect("the anchor and the end are in the archive's history")
+    }
+    fn chain(&self, from: &StateRoot, to: &StateRoot) -> HistoryExtension {
+        self.root_consistency_between(from, to)
+            .expect("a prefix")
+            .proof
+    }
+    fn window(&self) -> u32 {
+        self.ledger().config().consensus.uniqueness_window
+    }
+}
+
+impl<S: SigilStore> Ranges for VrpcService<S> {
+    fn range_to(
+        &self,
+        nullifier: Nullifier,
+        anchor: &StateRoot,
+        end: &StateRoot,
+    ) -> RangeNonInclusionResponse {
+        self.range_non_inclusion_as_of(nullifier, anchor, end)
+            .expect("the anchor and the end are in the vRPC's history")
+    }
+    fn chain(&self, from: &StateRoot, to: &StateRoot) -> HistoryExtension {
+        self.root_consistency_between(from, to)
+            .expect("a prefix")
+            .proof
+    }
+    fn window(&self) -> u32 {
+        self.uniqueness_window()
+    }
+}
+
+impl Ranges for Ledger<Archival> {
+    fn range_to(
+        &self,
+        nullifier: Nullifier,
+        anchor: &StateRoot,
+        end: &StateRoot,
+    ) -> RangeNonInclusionResponse {
+        RangeNonInclusionResponse {
+            nullifier,
+            range: self
+                .range_non_inclusion(&nullifier, anchor, end)
+                .expect("the anchor and the end are in the ledger's history"),
+            root: *end,
+            tip_height: self.last_height(),
+        }
+    }
+    fn chain(&self, from: &StateRoot, to: &StateRoot) -> HistoryExtension {
+        self.history_consistency_between_roots(&from.digest(), &to.digest())
+            .expect("a prefix")
+    }
+    fn window(&self) -> u32 {
+        self.config().consensus.uniqueness_window
+    }
+}
+
+/// How `other` stands against `held`, both ledgers of `ranges`: by its
+/// consistency proof from the older to the newer.
+pub fn chain_between(ranges: &impl Ranges, held: &LedgerRef, other: &LedgerRef) -> Chain {
+    let (held_root, other_root) = (StateRoot::of(held), StateRoot::of(other));
+    if held.n <= other.n {
+        Chain::Extends(ranges.chain(&held_root, &other_root))
+    } else {
+        Chain::Within(ranges.chain(&other_root, &held_root))
+    }
+}
+
+/// One Exclude step catching up the key `nullifier`, anchored at `anchor`
+/// with ledger state `held`, onto `to`, a root of `ranges`'s ledger: the
+/// ledger the range's last tile names, the tiles, and the chain from `held`
+/// ([`chain_between`]).
+pub fn catch_up(
+    ranges: &impl Ranges,
+    nullifier: Nullifier,
+    anchor: &StateRoot,
+    held: &LedgerRef,
+    to: &StateRoot,
+) -> (LedgerRef, Vec<HistoricalNonInclusion>, Chain) {
+    let tiles = ranges.range_to(nullifier, anchor, to).range.tiles;
+    let ledger = tiles.last().expect("a range has tiles").block.ledger();
+    let chain = chain_between(ranges, held, &ledger);
+    (ledger, tiles, chain)
 }
 
 /// The default test validator: what the test nodes sign roots, receipts
