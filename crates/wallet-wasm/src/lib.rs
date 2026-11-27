@@ -1525,6 +1525,17 @@ impl GlassWallet {
         }))
     }
 
+    /// Whether a payment to `request` (text) can carry this wallet's card
+    /// (`pay`'s `attach_card`): not to an accepted contact, one whose
+    /// acceptance is not yet confirmed included (which `attribution` does
+    /// not name), and not with no courier for the card to name. Offer the
+    /// choice only where this is true.
+    pub fn can_attach_card(&self, request: String) -> Result<bool, JsValue> {
+        let service = self.service()?;
+        let request = service.parse_request(&request).map_err(error)?;
+        Ok(service.can_attach_card(&request.opening))
+    }
+
     /// Whether the publisher's receipt for the pending sigil is held, which
     /// makes a `published` transfer preconfirmed.
     pub fn holds_receipt(&self) -> Result<bool, JsValue> {

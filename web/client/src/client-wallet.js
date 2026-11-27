@@ -1872,13 +1872,15 @@ const contactBook = {
   sendRequest: (id, amount, memo) => serialized(() => requireWallet().send_contact_request(id, amount ? BigInt(amount) : undefined, memo || undefined)),
   cancelRequest: (id, hash) => serialized(() => requireWallet().cancel_contact_request(id, hash)),
   dismissRequest: (hash) => serialized(() => requireWallet().dismiss_request(hash)),
-  // Whom a payment to `request` goes to and whom it can tell who paid, as
-  // the wallet decides, read in one turn so that the two agree: `{ payee,
-  // attribution }`, each `{ contact, name }` or null. Send names `payee` on
-  // the payment and `attribution` on its Tell switch.
+  // Whom a payment to `request` goes to, whom it can tell who paid, and
+  // whether it can carry this wallet's card, as the wallet decides, read in
+  // one turn so that they agree: `{ payee, attribution, attachable }`, the
+  // first two `{ contact, name }` or null. Send names `payee` on the
+  // payment, `attribution` on its Tell switch, and offers Attach only where
+  // `attachable` (an accepted contact gets no card, told or not).
   recipient: (request) => serialized(() => {
     const wallet = requireWallet();
-    return { payee: wallet.payee(request), attribution: wallet.attribution(request) };
+    return { payee: wallet.payee(request), attribution: wallet.attribution(request), attachable: wallet.can_attach_card(request) };
   }),
   // Whether payments to non-contacts carry a card for the payee to add this wallet from.
   shareCard: () => serialized(() => requireWallet().share_card()),

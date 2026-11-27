@@ -1402,7 +1402,10 @@ index with the contacts, and keeps it as the transfer's `sender_card` with
 an accepted contact gets nothing (`tell_sender` decides, as before).
 `Recipient::attach_card` decides it for one payee instead of the setting:
 `Some(true)` attaches as above, `Some(false)` attaches nothing, and `None`, which
-the CLI passes, is the setting. The card for a
+the CLI passes, is the setting. `can_attach_card(recipient)` says whether a card
+could go at all (no accepted contact as payee, one awaiting confirmation of this
+wallet's acceptance included, and a courier for the card to name); front ends
+offer the choice only where it holds, and send the choice they showed. The card for a
 pending contact is not the one the wallet made for that contact: that card goes in
 the contact's own introductions, and a payee that had added the wallet from it, and
 been accepted, would take a later such introduction as a request from the contact
@@ -1748,7 +1751,7 @@ payment to it tells who paid, `{ contact, name }`, or `null`; see **Names**),
 `history` (each sent payment's `payee`, the contact `payee(transfer)` names, and
 `pay_again_to`, the contact `pay_again_to(transfer)` names, or `null`),
 `set_contacts_courier(id, courier)`, `new_contact_card(id)`, and `pay` with
-`tell_sender`.
+`tell_sender`, and `can_attach_card(request)`.
 
 
 ## Courier client

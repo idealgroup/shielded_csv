@@ -47,8 +47,10 @@ const nameAtMailbox = () => undefined;
 
 // Stands in for the wallet's decisions for a payment (`recipient`): whom it
 // goes to, the contact whose card names its mailbox, else the one contact
-// that sent a request to that mailbox, and whom it can tell, that contact
-// once it has accepted.
+// that sent a request to that mailbox, whom it can tell, that contact
+// once it has accepted and this wallet's acceptance is confirmed
+// (`unconfirmed` stands for one that is not), and whether a card can go,
+// to no accepted contact.
 const decide = (book, requested, parse) => async text => {
   const mailboxOf = async value => (await Promise.resolve(parse(value)).catch(() => null))?.mailbox;
   const mailbox = await mailboxOf(text);
@@ -60,13 +62,13 @@ const decide = (book, requested, parse) => async text => {
     if (askers.size === 1) payee = book.contacts.find(c => askers.has(c.id)) ?? null;
   }
   const named = payee && { contact: payee.id, name: payee.name };
-  return { payee: named, attribution: payee && !payee.pending ? named : null };
+  return { payee: named, attribution: payee && !payee.pending && !payee.unconfirmed ? named : null, attachable: !(payee && !payee.pending) };
 };
 
 const PAYEE_ACTION = /^(?:Change|Remove) the payment to (.*)$/;
 const PAY = /^Pay (.*)$/;
 
-async function harness({ book = defaultBook, requested = [], shareCard = false, faucet = null, start = {}, draft = { current: null }, isGiftSecret = () => false, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, onSend = () => ({ accepted: true }), parseRequest = async value => {
+async function harness({ book = defaultBook, requested = [], shareCard = false, readShareCard = async () => shareCard, faucet = null, start = {}, draft = { current: null }, isGiftSecret = () => false, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, onSend = () => ({ accepted: true }), parseRequest = async value => {
   if (value === "alice" || value === "original") return invoice(value);
   throw new Error("Not a payment request");
 }, recipient = decide(book, requested, parseRequest) } = {}) {
@@ -137,7 +139,7 @@ async function harness({ book = defaultBook, requested = [], shareCard = false, 
   await act(async () => {
     root.render(React.createElement(context.module.exports.SendFlow, {
       start: { address: "", amount: 0, ...start }, draft, balance: 100, price: 0, header, foot, onFoot() {},
-      book, nameAtMailbox, faucet, actions: { shareCard: async () => shareCard, setShareCard: async on => { shares.push(on); }, recipient },
+      book, nameAtMailbox, faucet, actions: { shareCard: readShareCard, setShareCard: async on => { shares.push(on); }, recipient },
       onSend: (payment, onRejected) => { sent.push(payment); return onSend(payment, onRejected); }, onGift: amount => { gifts.push(amount); return Promise.resolve("https://wallet.test/#gift=test"); },
       onGiftLink() {}, onDone: () => { done++; },
     }));
@@ -827,6 +829,8 @@ for (const delayed of [false, true]) {
         } else {
           const expected = selected === 2 ? "third…third" : "original…original";
           assert.ok(app.button(`Change the payment to ${expected}`).getAttribute("aria-current") === "true", "the selected survivor stays selected, or the next survivor replaces a removed selection");
+          // The survivor on the pad is read again; its slide waits for the wallet's decision.
+          await app.settle(() => {});
           await app.click("Slide to send 2 payments");
           assert.deepEqual(Array.from(app.sent[1].batch, ({ address, amount }) => ({ address, amount })), [{ address: "original", amount: 3 }, { address: "third", amount: 4 }]);
         }
@@ -1324,7 +1328,8 @@ test("Send: a payee that is no accepted contact gets the attach switch, starting
         assert.equal(app.button("Attach my contact card").getAttribute("aria-pressed"), String(shareCard), "the setting is its default");
         if (flip) await app.click("Attach my contact card");
         await app.click("Slide to send");
-        assert.equal(app.sent[0].attach, shareCard !== flip);
+        // Left alone, it sends what it showed: the setting as read.
+        assert.equal(app.sent[0].attach, flip ? !shareCard : shareCard);
         assert.equal(JSON.stringify(app.shares), "[]", "the setting itself is not changed from the pad");
       } finally { await app.close(); }
     }
@@ -1337,6 +1342,39 @@ test("Send: a payee that is no accepted contact gets the attach switch, starting
     await pending.click("Slide to send");
     assert.equal(pending.sent[0].attach, true, "a contact that has not accepted yet is no different");
   } finally { await pending.close(); }
+});
+
+test("Send: Settings opened directly read the setting first, so the first tap turns it the other way", async () => {
+  const app = await harness({ shareCard: true, parseRequest: async value => invoice(value) });
+  try {
+    await app.click("Send settings");
+    assert.equal(app.button("Attach my card by default").getAttribute("aria-pressed"), "true");
+    await app.click("Attach my card by default");
+    assert.equal(JSON.stringify(app.shares), "[false]");
+  } finally { await app.close(); }
+});
+
+test("Send: a contact whose acceptance is not confirmed yet is neither told nor offered a card", async () => {
+  const app = await harness({ shareCard: true, book: { contacts: [{ ...alice, unconfirmed: true }], introductions: [] } });
+  try {
+    await app.pay("Alice"); await app.click("5");
+    assert.equal(app.button("Tell Alice it was me"), undefined);
+    assert.equal(app.button("Attach my contact card"), undefined, "the wallet attaches no card to an accepted contact");
+    await app.click("Slide to send");
+    assert.equal(app.sent[0].attach, false);
+  } finally { await app.close(); }
+});
+
+test("Send: no payment is offered a card while the faucet's request is not known", async () => {
+  for (const mailbox of [null, "mailbox-of-faucet-request"]) {
+    const app = await harness({ shareCard: true, faucet: { request: null, mailbox }, parseRequest: async value => invoice(value) });
+    try {
+      await app.type("someone-else"); await app.click("5");
+      assert.equal(Boolean(app.button("Attach my contact card")), Boolean(mailbox), mailbox ? "known: others get the switch" : "unknown: any payee could be the faucet");
+      await app.click("Slide to send");
+      assert.equal(app.sent[0].attach, Boolean(mailbox));
+    } finally { await app.close(); }
+  }
 });
 
 test("Send: an accepted contact, a gift, a withdrawal and the faucet get no attach switch", async () => {
@@ -1370,6 +1408,37 @@ test("Send: an accepted contact, a gift, a withdrawal and the faucet get no atta
   } finally { await faucet.close(); }
 });
 
+test("Send: a later pad's default applies only to that payee", async () => {
+  let setting = false;
+  const app = await harness({ readShareCard: async () => setting, parseRequest: async value => invoice(value) });
+  try {
+    await app.type("first"); await app.click("2");
+    assert.equal(app.button("Attach my contact card").getAttribute("aria-pressed"), "false");
+    await app.click("Add another payment");
+    setting = true;
+    await app.type("second"); await app.click("3");
+    assert.equal(app.button("Attach my contact card").getAttribute("aria-pressed"), "true");
+    await app.click("Slide to send 2 payments");
+    assert.deepEqual(Array.from(app.sent[0].batch, p => p.attach), [false, true]);
+  } finally { await app.close(); }
+});
+
+test("Send: a held slide expires when Attach changes, even if it changes back", async () => {
+  const reading = deferred();
+  const app = await harness({ readShareCard: () => reading.promise, parseRequest: async value => invoice(value) });
+  try {
+    await app.type("first"); await app.click("2");
+    const held = app.button("Slide to send");
+    await app.settle(() => reading.resolve(true));
+    await app.settle(() => held.release());
+    await app.click("Attach my contact card");
+    await app.settle(() => held.release());
+    assert.equal(app.sent.length, 0);
+    await app.click("Slide to send");
+    assert.equal(app.sent[0].attach, false);
+  } finally { await app.close(); }
+});
+
 test("Send: the attach switch belongs to its own payment among several", async () => {
   const app = await harness({ parseRequest: async value => invoice(value) });
   try {
@@ -1383,6 +1452,47 @@ test("Send: the attach switch belongs to its own payment among several", async (
     assert.equal(app.button("Attach my contact card").getAttribute("aria-pressed"), "true", "brought back as it was set");
     await app.click("Slide to send 3 payments");
     assert.equal(JSON.stringify(app.sent[0].batch.map(p => [p.address, p.attach])), '[["first",true],["second",false],["alice",false]]');
+  } finally { await app.close(); }
+});
+
+// A pasted list of fixed amounts can be slid for from its first pad, so
+// an entry whose pad was never opened has had no switch shown: it carries
+// the least disclosure, whatever the sharing setting or Tell's default.
+test("Send: a pasted payment whose pad was never opened goes anonymously with no card", async () => {
+  const parseRequest = async value => {
+    const fixed = value.match(/^(.*)-fixed$/);
+    if (fixed) return { ...invoice(fixed[1]), amount: 4 };
+    return invoice(value);
+  };
+  // What each payment tells the wallet: Tell as App's onSend reads it (a
+  // payee the wallet attributes it to, the switch on unless turned off),
+  // and Attach as passed.
+  const disclosed = app => JSON.stringify(app.sent[0].batch.map(p => [p.address, !!p.recipient?.attribution && (p.tell ?? true), p.attach]));
+  for (const open of [false, true]) {
+    // Alice is a contact, so her pad offers no Attach; Bob is not one.
+    const app = await harness({ shareCard: true, parseRequest, clipboard: async () => "alice-fixed\nbob-fixed" });
+    try {
+      await app.pasteFromClipboard();
+      assert.equal(app.button("Attach my contact card"), undefined, "Alice's pad shows no Attach");
+      if (open) {
+        await app.click("Change the payment to bob…bob");
+        assert.equal(app.button("Attach my contact card").getAttribute("aria-pressed"), "true", "Bob's pad shows the setting");
+      }
+      await app.click("Slide to send 2 payments");
+      assert.equal(disclosed(app), open
+        ? '[["alice-fixed",false,false],["bob-fixed",false,true]]'
+        : '[["alice-fixed",false,false],["bob-fixed",false,false]]', open ? "opened, Bob gets what his pad showed" : "Bob's pad was never opened");
+    } finally { await app.close(); }
+  }
+  // Bob's pad shown first and Alice's never: Alice, a contact whose typed
+  // request would offer Tell on by default, is told nothing.
+  const app = await harness({ shareCard: true, parseRequest, clipboard: async () => "bob-fixed\nalice-fixed" });
+  try {
+    await app.pasteFromClipboard();
+    assert.equal(app.button("Attach my contact card").getAttribute("aria-pressed"), "true");
+    await app.click("Slide to send 2 payments");
+    assert.equal(disclosed(app), '[["bob-fixed",false,true],["alice-fixed",false,false]]');
+    assert.equal(app.sent[0].batch[1].tell, false, "an unopened entry sends Tell off explicitly");
   } finally { await app.close(); }
 });
 

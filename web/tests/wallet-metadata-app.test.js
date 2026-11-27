@@ -185,7 +185,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       // whom it goes to, the contact whose card names its mailbox, else the
       // one contact that sent a request to that mailbox, unless the wallet
       // marks it contested, and whom it can tell, that contact once it has
-      // accepted.
+      // accepted, and whether a card can go: to no accepted contact.
       recipient: async request => {
         const mailboxOf = async text => (await Promise.resolve(wallet.parseRequest(text)).catch(() => null))?.mailbox;
         const mailbox = await mailboxOf(request);
@@ -198,7 +198,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
           if (askers.size === 1 && !asking.some(r => r.contested)) payee = book.contacts.find(c => askers.has(c.id)) ?? null;
         }
         const named = payee && { contact: payee.id, name: payee.name };
-        return { payee: named, attribution: payee && !payee.pending ? named : null };
+        return { payee: named, attribution: payee && !payee.pending ? named : null, attachable: !(payee && !payee.pending) };
       },
       publicCard: async () => { contactCalls.push({ name: "publicCard", args: [] }); return "tscsv1publiccard"; },
       rotatePublicCard: async () => { contactCalls.push({ name: "rotatePublicCard", args: [] }); return "tscsv1rotatedcard"; },
@@ -311,7 +311,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       if (name.includes("metrics")) return { milestone() {} };
       if (name.includes("qr-draw")) return { qrShield: () => ({}), drawQr: (text, size, canvas) => ({ canvas, count: 1 }), drawn: () => true };
       if (name.includes("press-depth")) return {
-        PressDepth: ({ children, onClick, disabled, className, ...props }) => React.createElement("button", { onClick, disabled, className, "aria-label": props["aria-label"], "aria-current": props["aria-current"] }, children),
+        PressDepth: ({ children, onClick, disabled, className, ...props }) => React.createElement("button", { onClick, disabled, className, "aria-label": props["aria-label"], "aria-current": props["aria-current"], "aria-pressed": props["aria-pressed"] }, children),
         usePressDepth: () => ({ pressed: false, origin: null, bind: {}, ref() {} }), PRESS: {},
       };
       if (name.includes("floating-label")) return { FloatingLabelInput: ({ label, value, onChange, inputRef, trailing, readOnly, hint }) => React.createElement("label", null,
@@ -1038,6 +1038,7 @@ test("real App: entering a pasted list preserves review across tabs and sends on
     assert.equal(paid.length, 0);
     await app.click("3");
     await app.click("Slide to send 2 payments");
+    // Requests that name no courier: no card can go.
     assert.deepEqual(paid, [[{ to: "alice", amount: 2, attachCard: false }, { to: "bob", amount: 3, attachCard: false }]]);
   } finally { await app.close(); }
 });
@@ -1386,6 +1387,44 @@ test("real App: a queued Send draft retains its queue association across tabs an
   } finally { await app.close(); }
 });
 
+test("real App: Retry and a queued row's Send again keep the disclosure choices", async () => {
+  const queued = { id: "q-card", address: "payee", amount: 5, attach: true, created: "2026-11-14T00:00:00.000Z" };
+  const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_queued", JSON.stringify([queued]));
+  } });
+  app.book.contacts = [alice];
+  const paid = [];
+  let refuse = true;
+  app.wallet.pay = async (to, amount, options) => {
+    paid.push({ to, tell: options.tellSender, attach: options.attachCard });
+    if (refuse) { refuse = false; throw paymentFailure("The publisher could not be reached"); }
+  };
+  try {
+    await app.activate("wallet-a");
+    await app.click("Send"); await app.click("Pay Alice");
+    await app.click("Tell Alice it was me"); await app.click("2"); await app.click("Slide to send");
+    await app.settle(() => {});
+    await app.click("Tell Alice it was me");
+    // The pad keeps the refused payment; Retry, from Activity's notice, opens it again.
+    await app.click("Activity");
+    await app.click("Retry");
+    await app.settle(() => {});
+    assert.equal(app.button("Tell Alice it was me").getAttribute("aria-pressed"), "true", "Retry keeps the latest Tell edit");
+    await app.click("Slide to send");
+    await app.settle(() => {});
+    await app.click("Activity");
+    await app.click("Queued payment"); await app.click("Send again");
+    await app.settle(() => {});
+    assert.equal(app.button("Attach my contact card").getAttribute("aria-pressed"), "true", "Send again keeps Attach on");
+    await app.click("Slide to send");
+    await app.settle(() => {});
+    assert.equal(JSON.stringify(paid), JSON.stringify([
+      { to: "alice-card", tell: false, attach: false }, { to: "alice-card", tell: true, attach: false }, { to: "payee", tell: false, attach: true },
+    ]));
+  } finally { await app.close(); }
+});
+
 test("real App: a batch with a queued payment already sent gives the other payments back to review", async () => {
   const payment = { id: "q-one", address: "payee", amount: 5, created: "2026-11-14T00:00:00.000Z" };
   const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
@@ -1469,6 +1508,21 @@ for (const batch of [false, true]) {
     } finally { await app.close(); }
   });
 }
+
+test("real App: Queue takes a refused payment's switches from the same draft entry as its amount", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });
+  app.wallet.getBalance = async () => ({ available: 50 });
+  app.wallet.pay = async () => { throw paymentFailure("Last payment is not in the ledger yet"); };
+  try {
+    await app.activate("wallet-a"); await app.click("Send"); await app.payTo("alice"); await app.click("2");
+    await app.click("Slide to send");
+    assert.ok(app.button("Slide to send"), "the refusal arrived while the pad was open");
+    await app.click("3"); await app.click("Attach my contact card");
+    await app.click("Activity"); await app.click("Queue");
+    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")).map(({ amount, attach }) => ({ amount, attach })), [{ amount: 23, attach: true }],
+      "the Attach turned on with the new amount is queued with it");
+  } finally { await app.close(); }
+});
 
 test("real App: Queue takes a refused payment at the amount its draft was changed to", async () => {
   const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });
@@ -2067,7 +2121,7 @@ for (const removeOriginal of [false, true]) {
       else {
         assert.equal(originals.length, 1);
         const { edit, ...terms } = originals[0];
-        assert.deepEqual(terms, { ...payment, amount: 3 }, "editing an old row preserves its ID and creation time");
+        assert.deepEqual(terms, { ...payment, amount: 3, attach: false }, "a kept payee retains its reviewed Attach choice, ID, and creation time");
         assert.match(edit, /^[A-Za-z0-9_-]{8,}$/, "the updated terms receive an edit token even when the old row had none");
       }
       assert.deepEqual(queued.filter(row => row.address === "other-payee").map(({ address, amount }) => ({ address, amount })), [{ address: "other-payee", amount: 2 }]);
@@ -3145,6 +3199,79 @@ test("real App: the pad's attach switch reaches the wallet's pay call", async ()
     await app.activate("wallet-a"); await app.click("Send");
     await app.click("Pay Alice"); await app.click("Attach my contact card"); await app.click("2"); await app.click("Slide to send");
     assert.equal(JSON.stringify(paid), '[{"to":"alice-card","amount":2,"tell":false,"attach":true}]');
+  } finally { await app.close(); }
+});
+
+test("real App: an Attach switch left alone sends what it showed, though the setting changed elsewhere since, and the next pad shows the new setting", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [{ ...alice, pending: true }];
+  const paid = [];
+  app.wallet.pay = async (to, amount, options) => { paid.push({ to, amount, attach: options.attachCard }); };
+  let setting = false;
+  app.wallet.contactBook.shareCard = async () => setting;
+  try {
+    await app.activate("wallet-a"); await app.click("Send");
+    await app.click("Pay Alice"); await app.click("2");
+    await app.settle(() => {});
+    assert.equal(app.button("Attach my contact card").getAttribute("aria-pressed"), "false");
+    // Turned on in another tab while this pad shows it off.
+    setting = true;
+    await app.click("Slide to send");
+    assert.equal(JSON.stringify(paid), '[{"to":"alice-card","amount":2,"attach":false}]', "the payer gets what they saw");
+    await app.settle(() => {});
+    // The next pad reads it.
+    await app.click("Activity"); await app.click("Send");
+    await app.click("Pay Alice");
+    await app.settle(() => {});
+    assert.equal(app.button("Attach my contact card").getAttribute("aria-pressed"), "true", "the setting as it is now");
+  } finally { await app.close(); }
+});
+
+test("real App: no Attach for a request with no courier, nor for the faucet's request however it is spelt", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", faucet: { status: { request: "faucet-pays" } } });
+  const parse = app.wallet.parseRequest;
+  // Any spelling of the faucet's request names its mailbox; "direct" names no courier.
+  app.wallet.parseRequest = async request => {
+    const parsed = await parse(String(request).toLowerCase());
+    return String(request) === "direct" ? { ...parsed, courier: null } : parsed;
+  };
+  const paid = [];
+  app.wallet.pay = async (to, amount, options) => { paid.push({ to, attach: options.attachCard }); };
+  try {
+    await app.activate("wallet-a");
+    for (const to of ["direct", "FAUCET-PAYS"]) {
+      await app.click("Send"); await app.payTo(to); await app.click("1");
+      await app.settle(() => {});
+      assert.equal(app.button("Attach my contact card"), undefined, to);
+      await app.click("Slide to send");
+      await app.settle(() => {});
+      await app.click("Activity");
+    }
+    assert.equal(JSON.stringify(paid.map(p => p.attach)), "[false,false]", "and no card goes");
+    await app.click("Send"); await app.payTo("someone"); await app.click("1");
+    assert.ok(app.button("Attach my contact card"), "a payee with a courier is offered it");
+  } finally { await app.close(); }
+});
+
+test("real App: the pad offers no switch and no slide until the wallet decides whom it can tell", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice];
+  const paid = [];
+  app.wallet.pay = async (to, amount, options) => { paid.push({ to, amount, tell: options.tellSender, attach: options.attachCard }); };
+  const decide = app.wallet.contactBook.recipient;
+  let answer;
+  app.wallet.contactBook.recipient = request => new Promise(resolve => { answer = () => resolve(decide(request)); });
+  try {
+    await app.activate("wallet-a"); await app.click("Send");
+    await app.click("Pay Alice"); await app.click("2");
+    assert.ok(answer, "the wallet is asked");
+    assert.equal(app.button("Attach my contact card"), undefined, "no Attach before the answer");
+    assert.equal(app.button("Tell Alice it was me"), undefined);
+    await app.click("Slide to send");
+    assert.deepEqual(paid, [], "nothing is sent while undecided");
+    await app.settle(() => answer());
+    assert.ok(app.button("Tell Alice it was me"), "Tell once the wallet names Alice");
+    assert.equal(app.button("Attach my contact card"), undefined);
   } finally { await app.close(); }
 });
 

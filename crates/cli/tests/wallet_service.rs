@@ -5612,6 +5612,8 @@ async fn a_request_from_the_contact_confirms_an_acceptance_whose_update_expired(
         .await
         .unwrap();
     bob.receive(Origin::Courier).await.unwrap();
+    // No contact yet: a payment to her request can carry Bob's card.
+    assert!(bob.can_attach_card(&first.opening));
     let card = bob.introductions()[0].card.mailbox();
     let alices = bob.accept_introduction(card, "alice".into()).await.unwrap();
     // Alice reads the acceptance, and her next pull sends the update it
@@ -5631,6 +5633,9 @@ async fn a_request_from_the_contact_confirms_an_acceptance_whose_update_expired(
     bob.receive(Origin::Courier).await.unwrap();
     assert!(bob.contact(alices).unwrap().acceptance_unconfirmed());
     assert_eq!(bob.attribution(&first.opening).map(|c| c.id), None);
+    // Told nothing, yet accepted: no card goes to her either, which front
+    // ends read to offer no Attach.
+    assert!(!bob.can_attach_card(&first.opening));
 
     // Her next request goes to that card, authenticated under hers.
     let later = alice.send_contact_request(id, None, None).await.unwrap();

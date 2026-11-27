@@ -2109,6 +2109,31 @@ impl<P: AccountProver> WalletService<P> {
             .filter(|contact| !contact.pending && !contact.acceptance_unconfirmed())
     }
 
+    /// Whether a payment to `recipient` can carry a card of this wallet's,
+    /// as `pay`'s `attach_card` would attach one: not for a payee that is an
+    /// accepted contact (one awaiting this wallet's acknowledgment included,
+    /// which [`Self::attribution`] does not name yet), and not where no
+    /// courier is known for the card to name. Front ends offer the choice
+    /// only where this holds.
+    pub fn can_attach_card(&self, recipient: &MailboxOpening) -> bool {
+        !self
+            .payee_contacts(recipient)
+            .iter()
+            .any(|contact| !contact.pending)
+            && self.card_courier().is_some()
+    }
+
+    /// The courier a card shared with a payment names: the contacts'
+    /// courier, else the network's. A card that names no courier is one the
+    /// payee could not add this wallet from: nothing could be sent to it.
+    fn card_courier(&self) -> Option<String> {
+        self.wallet
+            .contacts()
+            .courier()
+            .or(self.network.courier.as_ref())
+            .cloned()
+    }
+
     /// Whether payments to payees that are no contact carry a card of this
     /// wallet's for the payee, so that they can add this wallet as a contact.
     pub fn share_card(&self) -> bool {
@@ -2143,25 +2168,10 @@ impl<P: AccountProver> WalletService<P> {
         recipient: &MailboxOpening,
         attach: Option<bool>,
     ) -> Result<Option<u32>, Error> {
-        if !attach.unwrap_or(self.share_card()) {
+        if !attach.unwrap_or(self.share_card()) || !self.can_attach_card(recipient) {
             return Ok(None);
         }
-        if self
-            .payee_contacts(recipient)
-            .iter()
-            .any(|contact| !contact.pending)
-        {
-            return Ok(None);
-        }
-        // A card that names no courier is one the payee could not add this
-        // wallet from: nothing could be sent to it.
-        let Some(courier) = self
-            .wallet
-            .contacts()
-            .courier()
-            .or(self.network.courier.as_ref())
-            .cloned()
-        else {
+        let Some(courier) = self.card_courier() else {
             return Ok(None);
         };
         let address = self.wallet.new_address();
