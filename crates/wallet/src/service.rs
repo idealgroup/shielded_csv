@@ -3385,6 +3385,89 @@ impl<P: AccountProver> WalletService<P> {
         Ok(true)
     }
 
+    /// Land the account's pending sigil before a new payment, as [`Self::pay`]
+    /// does: with time to wait, a sigil the publisher never confirmed taking
+    /// is sent again once it is seen not to have landed, one that can no
+    /// longer land is replaced, and the ratchet is then waited on until
+    /// `timeout`. The ratchet it lands, or why the sigil is still pending.
+    async fn land_earlier<S, F>(
+        &mut self,
+        timeout: Duration,
+        waited: &mut Duration,
+        sleep: &mut S,
+    ) -> Result<Ratcheted, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        // A sigil the publisher never confirmed taking may not be with
+        // it: waiting on the ratchet alone could then wait for ever,
+        // since only `publish` sends it again. So a caller with time to
+        // wait has it sent again first, once it is seen not to have
+        // landed (a landed sigil is ratcheted on, not resent: its anchor
+        // may have gone stale since). A caller with no time to wait runs
+        // its own background publishing. With a receipt held nothing is
+        // resent, but the ratchet is still asked first: it replaces a
+        // sigil that can no longer land, which the wait below does not.
+        let mut resend_failed = None;
+        let landed = if !timeout.is_zero() {
+            let unconfirmed = !self.holds_receipt();
+            match self.ratchet().await {
+                Ok(RatchetOutcome::Landed(ratcheted)) => Some(ratcheted),
+                // Signed again and submitted just now.
+                Ok(RatchetOutcome::Replaced { .. }) => None,
+                Ok(RatchetOutcome::NotLanded { .. }) => {
+                    if unconfirmed {
+                        resend_failed = self.publish().await.err();
+                    }
+                    None
+                }
+                Err(Error::Unattested) => None,
+                // Whether it landed is unknown while the services that
+                // could say are out. Sending the same signed sigil again
+                // needs no proof and loses nothing if it did land: the
+                // publisher says so, and only then is a proof required.
+                Err(e) if proofs::is_out(&e) => {
+                    if unconfirmed {
+                        resend_failed = self.publish().await.err();
+                    }
+                    None
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        let earlier = match landed {
+            Some(ratcheted) => Some(ratcheted),
+            None => self.ratchet_until(timeout, waited, sleep).await?,
+        };
+        earlier.ok_or_else(|| {
+            // Why it could not be sent again says more than that it has
+            // not landed.
+            resend_failed.unwrap_or(WalletError::PublicationPending.into())
+        })
+    }
+
+    /// Hand over the completed proof of each payment `ratcheted` landed whose
+    /// proof is not yet with its courier, even if its pending handoff was
+    /// delivered: what `pay` does for an earlier payment it lands first.
+    async fn deliver_landed(
+        &mut self,
+        ratcheted: &Ratcheted,
+    ) -> Vec<(u64, Result<Delivered, Error>)> {
+        let mut deliveries = Vec::new();
+        for transfer in &ratcheted.confirmed {
+            if let (false, Some(courier)) = (transfer.proof_delivered, transfer.courier.clone()) {
+                let delivered = self
+                    .deliver(transfer.id, Destination::Courier(courier))
+                    .await;
+                deliveries.push((transfer.id, delivered));
+            }
+        }
+        deliveries
+    }
+
     async fn pay_attempt<S, F>(
         &mut self,
         recipients: Vec<Recipient>,
@@ -3430,66 +3513,10 @@ impl<P: AccountProver> WalletService<P> {
         }
         let mut deliveries = Vec::new();
         if self.wallet.ratchet_pending() {
-            // A sigil the publisher never confirmed taking may not be with
-            // it: waiting on the ratchet alone could then wait for ever,
-            // since only `publish` sends it again. So a caller with time to
-            // wait has it sent again first, once it is seen not to have
-            // landed (a landed sigil is ratcheted on, not resent: its anchor
-            // may have gone stale since). A caller with no time to wait runs
-            // its own background publishing. With a receipt held nothing is
-            // resent, but the ratchet is still asked first: it replaces a
-            // sigil that can no longer land, which the wait below does not.
-            let mut resend_failed = None;
-            let landed = if !timeout.is_zero() {
-                let unconfirmed = !self.holds_receipt();
-                match self.ratchet().await {
-                    Ok(RatchetOutcome::Landed(ratcheted)) => Some(ratcheted),
-                    // Signed again and submitted just now.
-                    Ok(RatchetOutcome::Replaced { .. }) => None,
-                    Ok(RatchetOutcome::NotLanded { .. }) => {
-                        if unconfirmed {
-                            resend_failed = self.publish().await.err();
-                        }
-                        None
-                    }
-                    Err(Error::Unattested) => None,
-                    // Whether it landed is unknown while the services that
-                    // could say are out. Sending the same signed sigil again
-                    // needs no proof and loses nothing if it did land: the
-                    // publisher says so, and only then is a proof required.
-                    Err(e) if proofs::is_out(&e) => {
-                        if unconfirmed {
-                            resend_failed = self.publish().await.err();
-                        }
-                        None
-                    }
-                    Err(e) => return Err(e),
-                }
-            } else {
-                None
-            };
-            let earlier = match landed {
-                Some(ratcheted) => Some(ratcheted),
-                None => self.ratchet_until(timeout, &mut waited, &mut sleep).await?,
-            };
-            let Some(earlier) = earlier else {
-                // Why it could not be sent again says more than that it has
-                // not landed.
-                return Err(resend_failed.unwrap_or(WalletError::PublicationPending.into()));
-            };
-            // Send a completed proof even if its pending handoff was delivered.
+            let earlier = self.land_earlier(timeout, &mut waited, &mut sleep).await?;
             // Deferred callers leave every upload to shared delivery.
             if allow_uploads {
-                for transfer in &earlier.confirmed {
-                    if let (false, Some(courier)) =
-                        (transfer.proof_delivered, transfer.courier.clone())
-                    {
-                        let delivered = self
-                            .deliver(transfer.id, Destination::Courier(courier))
-                            .await;
-                        deliveries.push((transfer.id, delivered));
-                    }
-                }
+                deliveries = self.deliver_landed(&earlier).await;
             }
         }
 
