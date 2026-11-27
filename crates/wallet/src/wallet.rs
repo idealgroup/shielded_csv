@@ -232,6 +232,9 @@ pub struct Wallet<P: AccountProver = Mock> {
     /// Opaque application data, at most [`MAX_APP_DATA_BYTES`]; the wallet
     /// never reads it. Kept in the keyfile and the backup.
     app_data: Vec<u8>,
+    /// The Lightning payments made through the Lightning payout service
+    /// ([`crate::WalletService::pay_lightning`]), oldest first.
+    lightning: Vec<LightningPayment>,
     /// Notes between payer and payee, by coin identifier: what a payment of
     /// this wallet's sends with its coin, and what a coin it took came with
     /// ([`Self::note`]).
@@ -276,9 +279,10 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // with each of its candidates; the issued addresses whose mailboxes take
 // coins paid to the address their note derives; with a pending coin so
 // paid, the issued index of the mailbox that took it, under which its note
-// opens it again on every reload; and the completed proofs such a mailbox
+// opens it again on every reload; the completed proofs such a mailbox
 // refused for want of the note that opens them, kept until a pending handoff
-// of the same coin brings it.
+// of the same coin brings it; and the Lightning payments made through
+// the Lightning payout service.
 // Format 40 records the courier each card given with a payment names, and
 // keeps one record of each request a contact sent, with where its messages
 // were found, in place of the bounded received history, its decline queue
@@ -516,6 +520,194 @@ pub enum WithdrawalOutcome {
     Rejected(String),
 }
 
+/// A Lightning payment made through the Lightning payout service: a payment of this
+/// wallet's to the service's standing request, with its instructions as the
+/// coin's note, which the service pays on over Lightning or pays back ([`crate::WalletService::pay_lightning`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LightningPayment {
+    /// The withdrawal's id, chosen by this wallet: how the service knows the
+    /// payment, and the status it is asked for.
+    pub payout: String,
+    pub to: LightningDestination,
+    /// What the Lightning payee is paid, in sats: what this wallet paid.
+    pub amount: Value,
+    /// The Bitcoin network Lightning is paid on, as the service's terms
+    /// named it when quoting (`signet`, `bitcoin`): an invoice of another is
+    /// never taken for this payment's.
+    pub network: String,
+    /// The payout service's URL, as this wallet was configured with it when
+    /// the withdrawal was recorded. Retries and status checks use this URL
+    /// ([`crate::WalletService::refresh_lightning`]), and nowhere else, since
+    /// the withdrawal's id alone is what that service answers with its
+    /// destination and status.
+    pub service: String,
+    /// The service's standing request, which this wallet paid.
+    pub request: String,
+    /// This wallet's request the coin goes back to if it is not paid out.
+    pub refund: String,
+    /// The instructions' salt ([`crate::lightning::Instructions::salt`]),
+    /// drawn once when the withdrawal is recorded: a retry sends the same
+    /// instructions, so its coin pays the same address.
+    pub salt: String,
+    /// The caller's name for the payment, which a retry gives again
+    /// ([`crate::WalletService::pay_lightning`]).
+    pub intent: Option<String>,
+    /// The history id of the payment to the service, once it is made.
+    pub payment: Option<u64>,
+    pub state: LightningState,
+    /// Why the service's last attempt failed, as it last said.
+    pub reason: Option<String>,
+}
+
+impl LightningPayment {
+    /// The instructions its payment to the service carries, sealed with
+    /// the coin as its note.
+    pub fn instructions(&self) -> crate::lightning::Instructions {
+        crate::lightning::Instructions {
+            withdrawal: self.payout.clone(),
+            to: self.to.text().to_owned(),
+            amount: self.amount.0,
+            network: self.network.clone(),
+            refund: self.refund.clone(),
+            metadata_hash: match &self.to {
+                LightningDestination::Address { metadata_hash, .. } => {
+                    Some(hex::encode(metadata_hash))
+                }
+                LightningDestination::Invoice { .. } => None,
+            },
+            salt: self.salt.clone(),
+        }
+    }
+
+    /// Whether it is a payment of `amount` to `to`, a Lightning address or
+    /// invoice as [`crate::WalletService::pay_lightning`] takes it, under an
+    /// address's `metadata` if one is given, which is matched by its
+    /// SHA-256 ([`LightningDestination::Address::metadata_hash`]).
+    pub fn asks(&self, to: &str, amount: Value, metadata: Option<&str>) -> bool {
+        self.amount == amount
+            && match &self.to {
+                LightningDestination::Address {
+                    address,
+                    metadata_hash,
+                } => {
+                    address.eq_ignore_ascii_case(to)
+                        && metadata.is_none_or(|m| {
+                            glass_core::claim::withdrawal::lnurl_metadata_hash(m) == *metadata_hash
+                        })
+                }
+                LightningDestination::Invoice { invoice } => invoice.eq_ignore_ascii_case(to),
+            }
+    }
+}
+
+/// Where a Lightning payment goes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LightningDestination {
+    /// A Lightning address, lower-cased, and the SHA-256 of its service's
+    /// LNURL-pay metadata as the wallet took it, under which alone it is
+    /// paid. The digest is all the payment needs: its instructions name it,
+    /// an invoice made under the metadata commits to it as its description
+    /// hash, and a retry's metadata is matched by it. The metadata itself
+    /// may be up to tens of kilobytes, which the keyfile and its backup
+    /// would otherwise carry for every payment.
+    Address {
+        address: String,
+        metadata_hash: Digest,
+    },
+    /// A BOLT11 invoice, canonical.
+    Invoice { invoice: String },
+}
+
+impl LightningDestination {
+    /// The address, or the invoice.
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Address { address, .. } => address,
+            Self::Invoice { invoice } => invoice,
+        }
+    }
+}
+
+/// Where a Lightning payment stands, as this wallet last learnt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LightningState {
+    /// Recorded, and saved, before its payment to the service is made; the
+    /// payment is not made yet.
+    Recorded,
+    /// Paid to the service, which is paying it on.
+    Sending,
+    /// Paid over Lightning: the invoice paid, and the preimage its payment
+    /// hash is the SHA-256 of, checked.
+    Paid {
+        invoice: String,
+        preimage: Digest,
+        fee_msat: u64,
+    },
+    /// Lightning failed; the service is paying the coins back.
+    Refunding,
+    /// The service paid the coins back.
+    Refunded,
+    /// The service's wallet dropped the coin as never to land: nothing was
+    /// paid over Lightning, and the service holds nothing to return. Not
+    /// final: should the coin land after all (this wallet re-signs a sigil
+    /// that can no longer land, with the payment in it), the service pays it
+    /// or returns it.
+    Lost,
+    /// The service holds the coin and cannot return it (no usable refund
+    /// request); its operator may settle it. Not final.
+    Kept,
+}
+
+impl LightningState {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Recorded => "recorded",
+            Self::Sending => "sending",
+            Self::Paid { .. } => "paid",
+            Self::Refunding => "refunding",
+            Self::Refunded => "refunded",
+            Self::Lost => "lost",
+            Self::Kept => "kept",
+        }
+    }
+
+    /// Whether nothing more will happen to it. A lost or kept payment is
+    /// not final: the service is still asked about it.
+    pub fn is_final(&self) -> bool {
+        matches!(self, Self::Paid { .. } | Self::Refunded)
+    }
+
+    /// How far along it is: recorded; sending, lost or kept (the service
+    /// holds the payment, or never got it, and has neither paid it nor begun
+    /// to return it), which replace one another as the service says;
+    /// refunding; then paid or refunded.
+    pub fn progress(&self) -> u8 {
+        match self {
+            Self::Recorded => 0,
+            Self::Sending | Self::Lost | Self::Kept => 1,
+            Self::Refunding => 2,
+            Self::Paid { .. } | Self::Refunded => 3,
+        }
+    }
+
+    /// Whether the service's later word `next` replaces this state. A
+    /// payment moves forward only ([`Self::progress`]), so an answer older
+    /// than one already kept (two scans crossing) never moves it back, and
+    /// nothing replaces a final state. The one step back taken is `Lost`
+    /// over `Refunding`: lost is the service's word about the coin itself
+    /// (it never landed, so there is nothing to return), and a payer told its coins are coming back would wait
+    /// for them for good. The polling caller checks that this lookup began
+    /// after the wallet recorded the pending refund. `Kept` does not replace `Refunding`: a coin is kept
+    /// only for want of a usable refund request, which one being refunded
+    /// has, so that answer is in error, and either way the service holds the
+    /// coin.
+    pub fn yields_to(&self, next: &Self) -> bool {
+        !self.is_final()
+            && (next.progress() >= self.progress()
+                || (*self == Self::Refunding && *next == Self::Lost))
+    }
+}
+
 /// The persisted form of a wallet: the seed and the account it resumes.
 /// Also the constructor argument for [`Wallet::build`], so there is one list
 /// of fields rather than two.
@@ -604,6 +796,8 @@ struct AccountRecord<P: AccountProver> {
     /// Opaque application data, at most [`MAX_APP_DATA_BYTES`]; the wallet
     /// never reads it. Kept in the keyfile and the backup.
     app_data: Vec<u8>,
+    /// The Lightning payments made through the Lightning payout service.
+    lightning: Vec<LightningPayment>,
     /// Notes sent or received with coins, by coin identifier.
     notes: BTreeMap<[u8; 32], Vec<u8>>,
     /// The issued indices whose mailboxes take note-derived coins.
@@ -815,6 +1009,7 @@ impl<P: AccountProver> Wallet<P> {
                     sent_coins: Vec::new(),
                     withdrawals: Vec::new(),
                     app_data: Vec::new(),
+                    lightning: Vec::new(),
                     notes: BTreeMap::new(),
                     noted_addresses: BTreeSet::new(),
                     kept_proofs: Vec::new(),
@@ -915,6 +1110,7 @@ impl<P: AccountProver> Wallet<P> {
             sent_coins: p.sent_coins,
             withdrawals: p.withdrawals,
             app_data: p.app_data,
+            lightning: p.lightning,
             notes: p.notes,
             noted_addresses: p.noted_addresses,
             kept_proofs: p.kept_proofs,
@@ -1030,6 +1226,17 @@ impl<P: AccountProver> Wallet<P> {
                         && t.direction == Direction::Sent
                         && w.opening.opens(&t.counterparty)
                 })
+        }) {
+            return Err(WalletError::BadKeyfile);
+        }
+        // Every Lightning payment made names a sent payment of this wallet.
+        if wallet.lightning.iter().any(|p| {
+            p.payment.is_some_and(|payment| {
+                !wallet
+                    .history
+                    .get(payment as usize)
+                    .is_some_and(|t| t.id == payment && t.direction == Direction::Sent)
+            })
         }) {
             return Err(WalletError::BadKeyfile);
         }
@@ -2554,6 +2761,27 @@ impl<P: AccountProver> Wallet<P> {
         self.withdrawals.iter().any(|w| w.token_ids.contains(&id))
     }
 
+    /// The Lightning payments made through the Lightning payout service, oldest first.
+    pub fn lightning_payments(&self) -> &[LightningPayment] {
+        &self.lightning
+    }
+
+    /// Keep a Lightning payment, recorded and not yet paid.
+    pub fn add_lightning_payment(&mut self, payment: LightningPayment) {
+        self.lightning.push(payment);
+    }
+
+    /// The Lightning payment of payout `lightning`.
+    pub fn lightning_payment_mut(&mut self, payout: &str) -> Option<&mut LightningPayment> {
+        self.lightning.iter_mut().find(|p| p.payout == payout)
+    }
+
+    /// Forget a recorded Lightning payment whose payment was never made.
+    pub fn drop_unpaid_lightning(&mut self, payout: &str) {
+        self.lightning
+            .retain(|p| p.payout != payout || p.payment.is_some());
+    }
+
     /// The note that goes, or came, with coin `coin`: what a payment of this
     /// wallet's sends its payee with the coin, or what the payer of a coin
     /// this wallet took sent with it.
@@ -3075,6 +3303,7 @@ impl<P: AccountProver> Wallet<P> {
             sent_coins: self.sent_coins.clone(),
             withdrawals: self.withdrawals.clone(),
             app_data: self.app_data.clone(),
+            lightning: self.lightning.clone(),
             notes: self.notes.clone(),
             noted_addresses: self.noted_addresses.clone(),
             kept_proofs: self.kept_proofs.clone(),
@@ -4073,6 +4302,7 @@ mod tests {
                     sent_coins: Vec::new(),
                     withdrawals: Vec::new(),
                     app_data: Vec::new(),
+                    lightning: Vec::new(),
                     notes: BTreeMap::new(),
                     noted_addresses: BTreeSet::new(),
                     kept_proofs: Vec::new(),
@@ -5513,8 +5743,8 @@ mod tests {
                 hex::encode(glass_core::hash::hash_bytes(&keyfile))
             ),
             (
-                1816,
-                "6b435a6a03f1832be1934e432a8fda41255a76cf438fed7b011e878c8a978146".to_string()
+                1817,
+                "a5f765ccfaec0128e4d85fecb325be181a921dc34443aa29e44af21826fbfd07".to_string()
             )
         );
     }

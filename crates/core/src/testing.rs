@@ -22,6 +22,26 @@ pub fn lightning_invoice(
     expiry: u64,
     amount_msat: Option<u64>,
 ) -> String {
+    lightning_invoice_described(
+        network,
+        preimage,
+        timestamp,
+        expiry,
+        amount_msat,
+        "Glass Coins withdrawal fixture",
+    )
+}
+
+/// [`lightning_invoice`] with `description`, which sets how long the
+/// invoice is.
+pub fn lightning_invoice_described(
+    network: crate::claim::withdrawal::L1Network,
+    preimage: crate::hash::Digest,
+    timestamp: u64,
+    expiry: u64,
+    amount_msat: Option<u64>,
+    description: &str,
+) -> String {
     use bitcoin::hashes::Hash;
     use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
     use std::time::Duration;
@@ -32,7 +52,7 @@ pub fn lightning_invoice(
         bitcoin::Network::Regtest => Currency::Regtest,
     };
     let mut builder = InvoiceBuilder::new(currency)
-        .description("Glass Coins withdrawal fixture".to_owned())
+        .description(description.to_owned())
         .payment_hash(bitcoin::hashes::sha256::Hash::hash(&preimage))
         .payment_secret(PaymentSecret([8u8; 32]))
         .duration_since_epoch(Duration::from_secs(timestamp))

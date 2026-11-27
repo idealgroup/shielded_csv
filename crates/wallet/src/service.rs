@@ -41,6 +41,7 @@ use crate::archive::ArchiveClient;
 use crate::bridge::{self, BridgeClient};
 use crate::contacts::{Arrival, Card, Contact, ContactId, RequestId, RequestState, Role};
 use crate::courier::{self, CourierClient, Mailbox, SharedClock};
+use crate::lightning::{self, AddressTerms, PayoutClient, PayoutTerms};
 use crate::message::{
     CourierMessage, DetachedHandoff, open_message_for, verifies_attribution, verifies_carried_card,
     verifies_introduction,
@@ -58,8 +59,8 @@ mod proofs;
 pub use crate::contacts::{ReceivedRequest, SentRequest};
 use crate::withdrawal_tokens::{self, Gate};
 use crate::{
-    CoinCode, CoinProof, Direction, Status, Transfer, Wallet, WalletError, Withdrawal,
-    WithdrawalOutcome,
+    CoinCode, CoinProof, Direction, LightningDestination, LightningPayment, LightningState, Status,
+    Transfer, Wallet, WalletError, Withdrawal, WithdrawalOutcome,
 };
 pub use contacts::{IntroducedRequest, Introduction};
 use glass_core::account::BalanceError;
@@ -220,7 +221,7 @@ pub struct Network {
     /// against. Required to withdraw.
     pub bridge_key: Option<XOnlyPublicKey>,
     /// The Lightning payout REST endpoint, which pays Lightning for coins paid
-    /// to it (`glass lightning`); `None` pays no Lightning.
+    /// to it ([`WalletService::pay_lightning`]); `None` pays no Lightning.
     pub lightning: Option<String>,
 }
 
@@ -807,6 +808,8 @@ pub enum Error {
     Publisher(publisher::ClientError),
     Courier(courier::ClientError),
     Bridge(bridge::ClientError),
+    /// The Lightning payout service refused or failed.
+    Payout(lightning::ClientError),
     /// The script or amount fails the bridge's withdrawal policy: a coin to
     /// it would be spent and unpayable, so none is made.
     Policy(PolicyError),
@@ -865,6 +868,12 @@ pub enum Error {
     /// stands in for them), or with a payment handed over other than
     /// through a courier: a file handoff carries no note.
     InvalidNote,
+    /// A Lightning payment was asked for under an intent an earlier one of
+    /// other terms (destination, amount, an address's metadata) was made or
+    /// recorded under: nothing is paid ([`WalletService::pay_lightning`]).
+    IntentConflict {
+        intent: String,
+    },
     /// A `pay` or `withdraw` was refused, and made nothing, because an
     /// earlier one never returned (the process was killed, a browser tab
     /// closed) after its sigil was signed: the payments `ids` were made then
@@ -1073,6 +1082,7 @@ impl std::fmt::Display for Error {
             Error::Publisher(e) => e.fmt(f),
             Error::Courier(e) => e.fmt(f),
             Error::Bridge(e) => e.fmt(f),
+            Error::Payout(e) => e.fmt(f),
             Error::Policy(e) => write!(f, "the bridge would not pay this withdrawal: {e}"),
             Error::WithdrawalScriptReused { payment } => write!(
                 f,
@@ -1122,6 +1132,10 @@ impl std::fmt::Display for Error {
                 f,
                 "a payment intent is 1 to {} bytes, and is named once in a payment",
                 crate::wallet::INTENT_ID_BYTES
+            ),
+            Error::IntentConflict { intent } => write!(
+                f,
+                "the payment intent {intent} was given to a Lightning payment of other terms"
             ),
             Error::InvalidNote => write!(
                 f,
@@ -1338,6 +1352,11 @@ impl From<courier::ClientError> for Error {
         Error::Courier(e)
     }
 }
+impl From<lightning::ClientError> for Error {
+    fn from(e: lightning::ClientError) -> Self {
+        Error::Payout(e)
+    }
+}
 impl From<bridge::ClientError> for Error {
     fn from(e: bridge::ClientError) -> Self {
         Error::Bridge(e)
@@ -1427,6 +1446,11 @@ pub struct WalletService<P: AccountProver = Mock> {
     /// (storage could not be read back after a save that failed): whatever
     /// reads it waits for a save that succeeds.
     committed: Option<Committed>,
+    /// The revision of a save of Lightning payments' states whose outcome
+    /// is not known: its caller stopped waiting for it, or it failed and
+    /// storage could not be read back. It may have written them all the
+    /// same ([`Self::settle_lightning`]).
+    lightning_in_doubt: Option<u64>,
     /// The contacts a fresh introduction found during this pull asked for a
     /// variant of the acceptance again, posted at its end.
     answered: Vec<ContactId>,
@@ -1607,6 +1631,13 @@ impl<P: AccountProver> ProofsSeen<P> {
         }
     }
 }
+
+/// Why a Lightning payment cannot be made without a payout service: the
+/// network names none (`Network::lightning`: `--lightning` or `[wallet]
+/// lightning`, else `[lightning] addr`, in the CLI; `lightning` in the
+/// browser's `network.json`).
+const NO_LIGHTNING: &str =
+    "lightning is required to pay over Lightning: the Lightning payout service pays it";
 
 /// How long [`WalletService::pay`] waits between asks for its sigil under L1
 /// sequencing, where a block takes a DA block.
@@ -2033,6 +2064,7 @@ impl<P: AccountProver> WalletService<P> {
             unconfirmed_loaded_rotations: HashSet::new(),
             collect_couriers: Vec::new(),
             committed: None,
+            lightning_in_doubt: None,
             answered: Vec::new(),
             checkpoint: None,
             introductions: Vec::new(),
@@ -3406,6 +3438,30 @@ impl<P: AccountProver> WalletService<P> {
         S: FnMut(Duration) -> F,
         F: Future<Output = ()>,
     {
+        self.pay_recording(recipients, timeout, sleep, allow_uploads, |_| {})
+            .await
+    }
+
+    /// [`Self::pay_inner`], with `record` run, once the payment attempt has
+    /// returned, on the wallet that the save dropping the record of it under
+    /// way writes: what `record` changes is in storage with that save, and in
+    /// the running wallet only once that save succeeded. A caller that stops
+    /// waiting during it, or a crash, never leaves the payment made in
+    /// storage without it, and a save that fails leaves the running wallet
+    /// without it too. With no record under way to drop (the payment made
+    /// nothing to save), `record` is not run.
+    async fn pay_recording<S, F>(
+        &mut self,
+        recipients: Vec<Recipient>,
+        timeout: Duration,
+        sleep: S,
+        allow_uploads: bool,
+        record: impl FnOnce(&mut Wallet<P>),
+    ) -> Result<Paid, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
         let intents: Vec<&String> = recipients
             .iter()
             .filter_map(|r| r.intent.as_ref())
@@ -3480,7 +3536,7 @@ impl<P: AccountProver> WalletService<P> {
                 .pay_attempt(recipients, timeout, sleep, allow_uploads),
         )
         .await;
-        match active.0.drop_payment_record().await {
+        match active.0.drop_payment_record_with(record).await {
             // Nothing is awaited between that save and the return: a caller
             // stopped there would hold no record of the payment and no
             // answer, and a repeat would pay again. The courier entries of
@@ -3518,10 +3574,20 @@ impl<P: AccountProver> WalletService<P> {
     /// keyfile, with the record), as against unreadable or holding the
     /// unconfirmed save.
     async fn drop_payment_record(&mut self) -> Result<bool, bool> {
+        self.drop_payment_record_with(|_| {}).await
+    }
+
+    /// [`Self::drop_payment_record`], with `record` applied to the wallet the
+    /// save writes ([`Self::pay_recording`]).
+    async fn drop_payment_record_with(
+        &mut self,
+        record: impl FnOnce(&mut Wallet<P>),
+    ) -> Result<bool, bool> {
         if self.wallet.interrupted_payment().is_none() {
             return Ok(false);
         }
         let mut cleared = self.wallet.clone();
+        record(&mut cleared);
         cleared.end_payment();
         cleared.count_revision();
         let keyfile = cleared.to_keyfile();
@@ -3991,6 +4057,622 @@ impl<P: AccountProver> WalletService<P> {
         };
         self.withdraw_opening(opening, amount, token, reuse_script, timeout, sleep)
             .await
+    }
+
+    /// What the network's Lightning payout service pays.
+    pub async fn lightning_terms(&self) -> Result<PayoutTerms, Error> {
+        Ok(self.payout_client()?.status().await?)
+    }
+
+    /// What a Lightning address's service takes, asked through the payout
+    /// service, which a browser can reach where the address's own service
+    /// may send no usable CORS headers.
+    pub async fn lightning_address(&self, address: &str) -> Result<AddressTerms, Error> {
+        Ok(self.payout_client()?.address(address).await?)
+    }
+
+    /// Pay `amount` sats over Lightning to `to`, a Lightning address or a
+    /// BOLT11 invoice (amountless, or naming exactly `amount`), through the
+    /// payout service: this wallet pays the service's standing request
+    /// ([`lightning::PayoutTerms::request`]) as it pays anyone, through the
+    /// service's courier, with the payout's [`lightning::Instructions`]
+    /// sealed with the coin as its note, and the service pays Lightning once
+    /// it holds the coin preconfirmed, or returns the coin to a fresh
+    /// request of this wallet's when Lightning fails. The wallet need not
+    /// stay online after the payment; [`Self::refresh_lightning`] follows it.
+    /// Paying waits as [`Self::pay`] does, and an earlier sigil is landed
+    /// first as it is there.
+    ///
+    /// `metadata` is a Lightning address's payment details as the user saw
+    /// and approved them ([`Self::lightning_address`]): the service pays
+    /// only invoices made under them. `None` takes what the address gives
+    /// now.
+    ///
+    /// `intent` is the caller's name for this payment, which a retry gives
+    /// again: one already made under it is returned, not made again, even
+    /// after a restart; one recorded but not made is made under the same
+    /// withdrawal. The withdrawal is recorded, and saved, before the payment
+    /// is made, and the Glass payment is made under an intent naming the
+    /// withdrawal, so it is found again from the history: a payment made
+    /// whose record could not be saved fails as [`Error::PaymentAfterSpend`],
+    /// naming it, and must not be made again.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn pay_lightning<S, F>(
+        &mut self,
+        to: &str,
+        amount: Value,
+        metadata: Option<&str>,
+        intent: Option<&str>,
+        timeout: Duration,
+        mut sleep: S,
+    ) -> Result<LightningPayment, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        if intent.is_some_and(|id| id.is_empty() || id.len() > crate::wallet::INTENT_ID_BYTES) {
+            return Err(Error::InvalidIntent);
+        }
+        // An earlier payment that never returned is settled as `pay` would
+        // settle it, before anything else: one that signed refuses this
+        // payment, once, so a retry of a Lightning payment whose answer was
+        // lost is not paid a second time.
+        self.settle().await?;
+        if !self.unmake_interrupted()
+            && let Some(ids) = self.wallet.interrupted_payment().map(<[u64]>::to_vec)
+        {
+            self.refuse_interrupted().await;
+            return Err(Error::PaymentInterrupted { ids });
+        }
+        let to = lightning::destination(to);
+        self.reconcile_lightning();
+        let earlier = intent.and_then(|intent| {
+            self.wallet
+                .lightning_payments()
+                .iter()
+                .find(|p| p.intent.as_deref() == Some(intent))
+                .cloned()
+        });
+        if let Some(record) = &earlier {
+            if !record.asks(to, amount, metadata) {
+                return Err(Error::IntentConflict {
+                    intent: record.intent.clone().expect("matched intent"),
+                });
+            }
+            // Made: the answer is that payment, whatever the service says
+            // of it. One reported lost or kept is no exception: its coin is
+            // spent in this wallet's history and is paid on or returned
+            // should it land or be settled, so paying again could pay twice.
+            if record.state != LightningState::Recorded {
+                return Ok(record.clone());
+            }
+        }
+        // A recorded intent belongs to its original endpoint. The signed
+        // standing request identifies the coin's recipient, but publishing
+        // that request at another URL does not make it the status service.
+        let service = earlier
+            .as_ref()
+            .map(|record| record.service.clone())
+            .or_else(|| self.network.lightning.clone())
+            .ok_or(Error::MissingConfig(NO_LIGHTNING))?;
+        let client = PayoutClient::with_transport(&service, self.transport.clone());
+
+        // A wallet signs one sigil at a time: the last payment lands first,
+        // so nothing is recorded for a payment that cannot be made. The
+        // payments it lands are handed over as `pay` hands them.
+        let mut waited = Duration::ZERO;
+        if self.wallet.ratchet_pending() {
+            let landed = self.land_earlier(timeout, &mut waited, &mut sleep).await?;
+            // A delivery that fails is recorded on its transfer, and
+            // `deliver_completed` tries it again.
+            self.deliver_landed(&landed).await;
+        }
+        let terms = client.status().await?;
+        // A paused service pays nothing out until its operator settles it:
+        // a coin paid to it now would wait as long.
+        if let Some(paused) = &terms.paused {
+            return Err(Error::Lightning(format!(
+                "the Lightning payout service is paused: {paused}"
+            )));
+        }
+        let network = terms.network().ok_or_else(|| {
+            Error::Lightning("the Lightning payout service pays on an unknown network".into())
+        })?;
+        let request = self.parse_request(&terms.request)?;
+        if self.network.courier.as_deref() != Some(terms.courier.as_str())
+            || request.courier.as_deref() != Some(terms.courier.as_str())
+            || request.amount.is_some()
+        {
+            return Err(Error::Lightning(
+                "the Lightning payout service takes payments through another courier than this wallet's".into(),
+            ));
+        }
+        // The coin is bound to its payout instructions only where the
+        // service's request carries its identity, and a service takes only
+        // a coin so bound as a payout: one paid to a request without it
+        // would only come back.
+        if request.identity.is_none() {
+            return Err(Error::Lightning(
+                "the Lightning payout service's request does not bind a coin to its payout instructions".into(),
+            ));
+        }
+        if amount.0 < terms.min_sats || amount.0 > terms.max_sats {
+            return Err(Error::Lightning(format!(
+                "Lightning payments are {} to {} sats",
+                terms.min_sats, terms.max_sats
+            )));
+        }
+        let record = match earlier {
+            Some(record) => {
+                // A restart signs the same standing request with a fresh
+                // nonce: its terms are what must not have changed.
+                let original = self.parse_request(&record.request)?;
+                if record.network != terms.network || !same_terms(&original, &request) {
+                    return Err(Error::Lightning("the Lightning payout service changed the network or receiving request for this payment".into()));
+                }
+                if let LightningDestination::Invoice { invoice } = &record.to {
+                    let now = self.now().ok_or(Error::MissingConfig(
+                        "a clock is required to check Lightning invoice expiry",
+                    ))?;
+                    parse_lightning_invoice(invoice, Some(network), now)
+                        .map_err(|e| Error::Lightning(e.to_string()))?;
+                }
+                record
+            }
+            None => {
+                if !is_lightning_address(to) && to.len() > lightning::MAX_INVOICE_CHARS {
+                    return Err(Error::Lightning(format!(
+                        "a Lightning invoice paid through the payout service is at most {} characters",
+                        lightning::MAX_INVOICE_CHARS
+                    )));
+                }
+                let destination = if is_lightning_address(to) {
+                    let address = to.to_ascii_lowercase();
+                    let metadata = match metadata {
+                        Some(metadata) => metadata.to_owned(),
+                        // What the address takes now, through the service.
+                        None => {
+                            let terms = client.address(&address).await?;
+                            let msat = amount.0.saturating_mul(1_000);
+                            if msat < terms.min_msat || msat > terms.max_msat {
+                                return Err(Error::Lightning(format!(
+                                    "{address} takes {} to {} sats",
+                                    terms.min_msat.div_ceil(1_000),
+                                    terms.max_msat / 1_000
+                                )));
+                            }
+                            terms.metadata
+                        }
+                    };
+                    LightningDestination::Address {
+                        address,
+                        metadata_hash: glass_core::claim::withdrawal::lnurl_metadata_hash(
+                            &metadata,
+                        ),
+                    }
+                } else {
+                    let now = self.now().ok_or(Error::MissingConfig(
+                        "a clock is required to check Lightning invoice expiry",
+                    ))?;
+                    let parsed = parse_lightning_invoice(to, Some(network), now)
+                        .map_err(|e| Error::Lightning(e.to_string()))?;
+                    parsed
+                        .check_amount(amount)
+                        .map_err(|e| Error::Lightning(e.to_string()))?;
+                    LightningDestination::Invoice {
+                        invoice: parsed.invoice,
+                    }
+                };
+                if amount > self.wallet.balance() {
+                    return Err(Error::Balance(BalanceError::InsufficientBalance));
+                }
+                // The refund address is issued on the running wallet only,
+                // and saved with the payment's record in one save once the
+                // instructions are known to fit: a payment refused here
+                // leaves no address behind, whose mailbox every later pull
+                // would ask the courier about for nothing.
+                let before = self.wallet.clone();
+                self.wallet.new_address();
+                let refund = self
+                    .request_at(
+                        self.wallet.addresses_issued() - 1,
+                        None,
+                        Some("Lightning refund".into()),
+                    )
+                    .and_then(|request| Ok(request.encode()?));
+                let refund = match refund {
+                    Ok(refund) => refund,
+                    Err(e) => {
+                        self.wallet = before;
+                        return Err(e);
+                    }
+                };
+                let record = LightningPayment {
+                    payout: hex::encode(rand::random::<[u8; 16]>()),
+                    to: destination,
+                    amount,
+                    network: terms.network.clone(),
+                    service,
+                    request: terms.request.clone(),
+                    refund,
+                    salt: lightning::Instructions::new_salt(),
+                    intent: intent.map(str::to_owned),
+                    payment: None,
+                    state: LightningState::Recorded,
+                    reason: None,
+                };
+                // Refused before anything is recorded: instructions that
+                // do not fit in a note could not be sent with the coin.
+                if record.instructions().encode().len() > crate::message::MAX_NOTE_BYTES {
+                    self.wallet = before;
+                    return Err(Error::Lightning(
+                        "the payout instructions are too long to send with the coin".into(),
+                    ));
+                }
+                // Saved before the payment is made: a retry under the same
+                // intent, after a restart even, makes it under this
+                // withdrawal, which the service pays once. A save that
+                // fails leaves the wallet as it was, without the address.
+                self.wallet.add_lightning_payment(record.clone());
+                self.persist_or_restore(before).await?;
+                record
+            }
+        };
+        let id = record.payout.clone();
+        let instructions = record.instructions();
+        let glass_intent = lightning_intent(&id);
+        // The record is brought up to date in `pay`'s last save, and saved
+        // with it: storage never holds the payment made but its record still
+        // unpaid, which a retry could not tell from one never made.
+        let recorded = |wallet: &mut Wallet<P>| settle_record(wallet, &id);
+        let paid = self
+            .pay_recording(
+                vec![Recipient {
+                    to: request,
+                    amount: Some(record.amount),
+                    destination: None,
+                    tell_sender: false,
+                    intent: Some(glass_intent.clone()),
+                    // The service is no payee who could add this wallet
+                    // as a contact.
+                    attach_card: Some(false),
+                    expect: None,
+                    require_unpaid: false,
+                    listed: None,
+                    note: Some(instructions.encode()),
+                }],
+                timeout.saturating_sub(waited),
+                sleep,
+                true,
+                recorded,
+            )
+            .await;
+        // Once `pay` has saved the record up to date with its payment, this
+        // returns with nothing more awaited: a caller that stopped waiting
+        // now would hold neither the answer nor any marker of the payment.
+        let committed = |service: &Self| {
+            service
+                .wallet
+                .lightning_payments()
+                .iter()
+                .find(|p| p.payout == id && p.state != LightningState::Recorded)
+                .cloned()
+        };
+        if let Some(committed) = committed(self) {
+            // Made by an earlier call under the same withdrawal: the answer
+            // is that payment.
+            return match paid {
+                Ok(_) | Err(Error::IntentPaid { .. }) => Ok(committed),
+                Err(e) => Err(e),
+            };
+        }
+        // `pay` made nothing to save, or its save did not hold: the record is
+        // settled here, from what the wallet holds now.
+        let payment = self.lightning_sent(&glass_intent);
+        // Made, but storage could not be shown to hold it: `pay`'s own
+        // error says so, and the record follows on the next call.
+        let paid = match (paid, payment) {
+            (Err(Error::IntentPaid { .. }), Some(_)) => Ok(()),
+            (Err(e), Some(_)) => return Err(e),
+            (paid, _) => paid.map(|_| ()),
+        };
+        if paid.is_err() && payment.is_none() && self.wallet.interrupted_payment().is_none() {
+            self.wallet.drop_unpaid_lightning(&id);
+        } else {
+            self.settle_record(&id);
+        }
+        let saved = self.persist().await;
+        paid?;
+        if let Err(cause) = saved {
+            // The payment is made and in storage under its intent; only its
+            // record's state is not. A caller told only of the failure might
+            // pay twice.
+            return Err(match payment {
+                Some(id) => Error::PaymentAfterSpend {
+                    ids: vec![id],
+                    cause: Box::new(cause),
+                },
+                None => cause,
+            });
+        }
+        self.wallet
+            .lightning_payments()
+            .iter()
+            .find(|p| p.payout == id)
+            .cloned()
+            .ok_or_else(|| Error::Lightning("the payment was not made".into()))
+    }
+
+    /// Discard the saved authorization for an unpaid attempt after the caller
+    /// explicitly chooses to start a separate payment.
+    pub async fn cancel_unpaid_lightning(&mut self, intent: &str) -> Result<(), Error> {
+        self.settle().await?;
+        if self.wallet.interrupted_payment().is_some() {
+            return Err(Error::Lightning(
+                "check the interrupted payment before starting another".into(),
+            ));
+        }
+        let Some(record) = self
+            .wallet
+            .lightning_payments()
+            .iter()
+            .find(|p| p.intent.as_deref() == Some(intent))
+        else {
+            return Ok(());
+        };
+        if record.state != LightningState::Recorded
+            || self
+                .lightning_sent(&lightning_intent(&record.payout))
+                .is_some()
+        {
+            return Err(Error::Lightning(
+                "the earlier payment was made; check Activity".into(),
+            ));
+        }
+        let payout = record.payout.clone();
+        let before = self.wallet.clone();
+        self.wallet.drop_unpaid_lightning(&payout);
+        self.persist_or_restore(before).await
+    }
+
+    /// Settle the Lightning payments left recorded by a call that never
+    /// returned: one whose payment is in the history under its intent is
+    /// being paid on. An unpaid record with a caller intent can be resumed. A
+    /// payment not yet known to have been made or unmade (an interrupted
+    /// `pay`) is left for the next payment or open to settle.
+    fn reconcile_lightning(&mut self) {
+        if self.wallet.interrupted_payment().is_some() {
+            return;
+        }
+        let recorded: Vec<String> = self
+            .wallet
+            .lightning_payments()
+            .iter()
+            .filter(|p| p.state == LightningState::Recorded)
+            .map(|p| p.payout.clone())
+            .collect();
+        for payout in recorded {
+            self.settle_record(&payout);
+        }
+    }
+
+    /// Bring the record of withdrawal `payout`, still recorded, up to date with the
+    /// history, keeping unpaid named records available for retry.
+    fn settle_record(&mut self, payout: &str) {
+        settle_record(&mut self.wallet, payout);
+    }
+
+    /// The history id of the sent payment made under `intent`, if any.
+    fn lightning_sent(&self, intent: &str) -> Option<u64> {
+        sent_under(&self.wallet, intent)
+    }
+
+    /// Ask each Lightning payment not yet paid or paid back where it stands,
+    /// at the payout service it was made through, and keep what it says
+    /// ([`Self::lightning_status_requests`], [`fetch_lightning_statuses`],
+    /// [`Self::apply_lightning_statuses`]). The service configured now is
+    /// not asked about payments made through another, nor needed for them.
+    /// Returns every Lightning payment.
+    pub async fn refresh_lightning(&mut self) -> Result<Vec<LightningPayment>, Error> {
+        let requests = self.lightning_status_requests();
+        let statuses = fetch_lightning_statuses(requests).await;
+        self.apply_lightning_statuses(statuses).await
+    }
+
+    /// The payouts to ask about, every Lightning payment not yet paid or
+    /// paid back, grouped by the payout service each was made through
+    /// ([`LightningPayment::service`]), with a client of that service:
+    /// a withdrawal's id goes to its own service only, which alone knows
+    /// it. Reads the wallet only, so a caller can ask without holding the
+    /// wallet while it waits.
+    pub fn lightning_status_requests(&self) -> Vec<LightningStatusRequest> {
+        let mut requests: Vec<LightningStatusRequest> = Vec::new();
+        for p in self.wallet.lightning_payments().iter().filter(|p| {
+            !p.state.is_final()
+                && (p.payment.is_some()
+                    || self.lightning_sent(&lightning_intent(&p.payout)).is_some())
+        }) {
+            let lookup = (p.payout.clone(), p.state == LightningState::Refunding);
+            match requests.iter_mut().find(|r| r.service == p.service) {
+                Some(request) => request.lookups.push(lookup),
+                None => requests.push(LightningStatusRequest {
+                    service: p.service.clone(),
+                    client: PayoutClient::with_transport(&p.service, self.transport.clone()),
+                    lookups: vec![lookup],
+                }),
+            }
+        }
+        requests
+    }
+
+    /// Keep what the payout services said of each payout
+    /// ([`fetch_lightning_statuses`]). An answer is taken only from the
+    /// service the payment was made through ([`LightningPayment::service`]);
+    /// one from any other is passed over. A payment is called paid only on
+    /// evidence that verifies against what it paid for: the status names the
+    /// withdrawal and amount, and the invoice paid is of the payment's Lightning
+    /// network, names the amount (or is the very invoice pasted, which may
+    /// name none), commits to the address's metadata when it commits to a
+    /// description, and has a preimage whose SHA-256 is its payment hash.
+    /// Returns every Lightning payment; fails only if no status was
+    /// answered and accepted (changed or not) and nothing changed: one good
+    /// answer, even one that changes nothing, makes the refresh succeed
+    /// beside lookups that failed.
+    pub async fn apply_lightning_statuses(
+        &mut self,
+        statuses: Vec<LightningStatusAnswer>,
+    ) -> Result<Vec<LightningPayment>, Error> {
+        self.settle_lightning().await?;
+        self.reconcile_lightning();
+        // The answers are kept on a copy, installed only once storage holds
+        // it ([`Self::persist_installing`]): a save that fails, or that its
+        // caller stops waiting for, leaves the running wallet, and all it
+        // shows, as storage is known to hold it.
+        let mut next = self.wallet.clone();
+        let mut changed = false;
+        // Whether any lookup was answered with a status accepted for its
+        // payment, whether or not it moved it.
+        let mut answered = false;
+        let mut first_error = None;
+        for LightningStatusAnswer {
+            service,
+            id,
+            was_refunding,
+            status,
+        } in statuses
+        {
+            let Some(payment) = self
+                .wallet
+                .lightning_payments()
+                .iter()
+                .find(|p| p.payout == id && p.service == service && !p.state.is_final())
+                .cloned()
+            else {
+                continue;
+            };
+            let made = payment
+                .payment
+                .or_else(|| self.lightning_sent(&lightning_intent(&payment.payout)));
+            if made.is_none() {
+                continue;
+            }
+            let status = match status {
+                Ok(status) => status,
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                    continue;
+                }
+            };
+            let state = match status {
+                None => None,
+                Some(status)
+                    if status.id != payment.payout || status.amount != payment.amount.0 =>
+                {
+                    first_error.get_or_insert(lightning::ClientError::Malformed);
+                    None
+                }
+                Some(status) => match status.state.as_str() {
+                    "paid" => match verify_paid(&payment, &status) {
+                        Some(state) => Some(state),
+                        None => {
+                            first_error.get_or_insert(lightning::ClientError::Malformed);
+                            None
+                        }
+                    },
+                    "refunding" => Some((LightningState::Refunding, status.reason)),
+                    "refunded" => Some((LightningState::Refunded, status.reason)),
+                    "sending" => Some((LightningState::Sending, status.reason)),
+                    "lost" => Some((LightningState::Lost, status.reason)),
+                    "kept" => Some((LightningState::Kept, status.reason)),
+                    _ => None,
+                },
+            };
+            answered |= state.is_some();
+            let record = next
+                .lightning_payment_mut(&payment.payout)
+                .expect("listed above");
+            if record.payment != made {
+                record.payment = made;
+                changed = true;
+            }
+            // An answer older than one already kept (two scans crossing)
+            // never moves a payment back: sending, lost or kept, then
+            // refunding, then paid or refunded; but a coin reported lost is
+            // not coming back ([`LightningState::yields_to`]).
+            if let Some((state, reason)) = state
+                && (record.state != LightningState::Refunding
+                    || state != LightningState::Lost
+                    || was_refunding)
+                && record.state.yields_to(&state)
+                && (record.state != state || record.reason != reason)
+            {
+                record.state = state;
+                record.reason = reason;
+                changed = true;
+            }
+        }
+        // Nothing changed, but storage may not hold what the running wallet
+        // does (a save whose outcome could not be read back): it is saved
+        // again before a state is reported as kept.
+        if changed {
+            self.persist_installing(next).await?;
+        } else {
+            self.ensure_saved().await?;
+        }
+        match first_error {
+            Some(e) if !changed && !answered => Err(e.into()),
+            _ => Ok(self.wallet.lightning_payments().to_vec()),
+        }
+    }
+
+    /// Settle a save of Lightning payments' states whose outcome is not
+    /// known ([`Self::lightning_in_doubt`]) by what storage holds, as a
+    /// payment in doubt is settled ([`Self::settle`], which calls this, so
+    /// before any call that can save the wallet): if storage holds that
+    /// save's keyfile, the running wallet takes its Lightning payments
+    /// whole, its backup falls due as after the save that wrote them, and
+    /// nothing is then saved over them from an older state.
+    /// Storage that cannot be read, or holds no keyfile that decodes,
+    /// leaves the question open, and the call fails.
+    async fn settle_lightning(&mut self) -> Result<(), Error> {
+        let Some(revision) = self.lightning_in_doubt else {
+            return Ok(());
+        };
+        // A keyfile that does not decode says nothing of what the save
+        // wrote: the question stays open, as a payment's does.
+        let stored = self
+            .storage
+            .load()
+            .await?
+            .map(|stored| Wallet::from_keyfile_with_prover(&stored, self.wallet.prover().clone()))
+            .transpose()?;
+        if let Some(stored) = stored
+            && stored.revision() == revision
+        {
+            let mut adopted = false;
+            for payment in stored.lightning_payments() {
+                if let Some(record) = self.wallet.lightning_payment_mut(&payment.payout)
+                    && record != payment
+                {
+                    record.clone_from(payment);
+                    adopted = true;
+                }
+            }
+            // What storage holds has changed since the last backup, as
+            // after the save that wrote it.
+            if adopted {
+                self.backup_due = true;
+                self.backup_too_large = false;
+            }
+        }
+        self.lightning_in_doubt = None;
+        Ok(())
+    }
+
+    /// The Lightning payments made through the Lightning payout service, oldest first,
+    /// as last refreshed.
+    pub fn lightning_payments(&self) -> &[LightningPayment] {
+        self.wallet.lightning_payments()
     }
 
     /// Withdraw an explicitly chosen amount to a BOLT11 invoice: an amountless
@@ -4530,6 +5212,19 @@ impl<P: AccountProver> WalletService<P> {
         self.wallet.withdrawals()
     }
 
+    /// A client of the network's Lightning payout service. Reads the
+    /// network only, so a caller can ask the service's terms or an
+    /// address's ([`PayoutClient::status`], [`PayoutClient::address`])
+    /// without holding the wallet while it waits.
+    pub fn payout_client(&self) -> Result<PayoutClient, Error> {
+        let url = self
+            .network
+            .lightning
+            .as_deref()
+            .ok_or(Error::MissingConfig(NO_LIGHTNING))?;
+        Ok(PayoutClient::with_transport(url, self.transport.clone()))
+    }
+
     fn bridge(&self) -> Result<BridgeClient, Error> {
         let url = self.network.bridge.as_deref().ok_or(Error::MissingConfig(
             "bridge is required to withdraw: the claim goes to it",
@@ -4916,8 +5611,9 @@ impl<P: AccountProver> WalletService<P> {
     ///
     /// A backup that is an earlier state of this wallet is replaced only
     /// once this wallet has taken over what of it is not otherwise kept
-    /// ([`Self::take_over`]): its pending coins that carry a note, and its
-    /// kept proofs. That change is saved first, and the backup uploaded is
+    /// ([`Self::take_over`]): its pending coins that carry a note, its kept
+    /// proofs, and the states of its Lightning payments that are further
+    /// along there. That change is saved first, and the backup uploaded is
     /// the one of the merged state.
     pub async fn back_up(&mut self) -> Result<(), Error> {
         let Some(url) = self.network.backup.clone() else {
@@ -5017,7 +5713,11 @@ impl<P: AccountProver> WalletService<P> {
     /// pending intake does for any duplicate handoff, under the same
     /// capacity rule; one held with another note keeps its own. Ordinary pending coins are not taken over:
     /// one the other copy holds reaches this one from its payer, who hands
-    /// it over again. True if anything was taken.
+    /// it over again. A Lightning payment both hold that is further along
+    /// there takes that state ([`take_over_lightning`]): `precedes` does not
+    /// compare payment states, so a copy that never learnt a payment was paid
+    /// would otherwise replace the only backup of its preimage. True if
+    /// anything was taken.
     async fn take_over(&mut self, theirs: Box<Wallet<P>>) -> Result<bool, Error> {
         let before = self.wallet.clone();
         let mut taken = false;
@@ -5042,6 +5742,9 @@ impl<P: AccountProver> WalletService<P> {
         }
         for proof in theirs.kept_proofs() {
             taken |= self.wallet.take_over_proof(proof.clone());
+        }
+        for payment in theirs.lightning_payments() {
+            taken |= take_over_lightning(&mut self.wallet, payment);
         }
         if taken {
             self.persist_or_restore(before).await?;
@@ -7669,6 +8372,13 @@ impl<P: AccountProver> WalletService<P> {
         Err(e)
     }
 
+    /// Whether these are the exact bytes this session last opened or saved.
+    /// A browser refresh that released the wallet while awaiting a response
+    /// checks the current shared keyfile before applying that response.
+    pub fn matches_committed_keyfile(&self, keyfile: &[u8]) -> bool {
+        self.committed_as(keyfile).is_some()
+    }
+
     /// Whether storage holds `keyfile`, the wallet's as it is: `Some` when it
     /// is the keyfile committed, saying whether a save that succeeded wrote
     /// it.
@@ -7731,6 +8441,50 @@ impl<P: AccountProver> WalletService<P> {
     async fn save_bytes(&mut self, snapshot: &[u8]) -> Result<(), Error> {
         self.check_sign_settled().await?;
         let saved = self.storage.save(snapshot).await;
+        self.settle_save(snapshot, saved).await
+    }
+
+    /// Save `next`, a change made on a copy of the wallet, as the wallet's
+    /// next revision, and install it as the running wallet only once
+    /// storage holds it: saved, or read back after a save that failed. A
+    /// save storage does not hold, or that its caller stops waiting for,
+    /// leaves the running wallet as storage is known to hold it, so nothing
+    /// it shows is a state a reload might not find. The revision is
+    /// counted on the running wallet too, before the write: whatever is
+    /// saved next is a later revision than a keyfile this may have left in
+    /// storage. While it is not known whether storage holds the copy, its
+    /// revision is kept, and settled before the next save
+    /// ([`Self::settle_lightning`]). As [`Self::save_snapshot`] otherwise.
+    async fn persist_installing(&mut self, mut next: Wallet<P>) -> Result<(), Error> {
+        self.check_sign_settled().await?;
+        self.wallet.count_revision();
+        next.count_revision();
+        let keyfile = next.to_keyfile();
+        self.lightning_in_doubt = Some(next.revision());
+        let saved = self.storage.save(&keyfile).await;
+        let saved = self.settle_save(&keyfile, saved).await;
+        if self.committed_as(&keyfile).is_some() {
+            self.wallet = next;
+            if let Some(checkpoint) = &mut self.checkpoint {
+                checkpoint.clone_from(&self.wallet);
+            }
+            self.backup_due = true;
+            self.backup_too_large = false;
+        }
+        // Unknown only while storage could not be read back.
+        if self.committed.is_some() {
+            self.lightning_in_doubt = None;
+        }
+        saved
+    }
+
+    /// What a save of `snapshot` that answered `saved` leaves committed
+    /// ([`Self::save_bytes`]).
+    async fn settle_save(
+        &mut self,
+        snapshot: &[u8],
+        saved: Result<(), StorageError>,
+    ) -> Result<(), Error> {
         self.committed = match &saved {
             Ok(()) => Some(Committed {
                 keyfile: snapshot.to_vec(),
@@ -7789,6 +8543,7 @@ impl<P: AccountProver> WalletService<P> {
     /// The question stays on the service until storage has answered, so a
     /// caller that stops waiting for the read leaves it for the next call.
     async fn settle(&mut self) -> Result<(), Error> {
+        self.settle_lightning().await?;
         if self.sign_in_doubt.is_some() {
             let signed = self.sigil_stored().await?;
             if let Some(unsigned) = self.sign_in_doubt.take()
@@ -8029,6 +8784,310 @@ fn outcome_of(state: &bridge::ClaimState) -> Option<WithdrawalOutcome> {
     }
 }
 
+/// Whether `text` reads as a Lightning address, `name@domain`: what is
+/// sent to the Lightning payout service as one rather than as an invoice.
+fn is_lightning_address(text: &str) -> bool {
+    match text.split_once('@') {
+        Some((name, domain)) => {
+            !name.is_empty()
+                && domain.contains('.')
+                && !text.chars().any(|c| c.is_whitespace() || c.is_control())
+        }
+        None => false,
+    }
+}
+
+/// The payouts to ask one payout service about
+/// ([`WalletService::lightning_status_requests`]).
+#[derive(Debug, Clone)]
+pub struct LightningStatusRequest {
+    /// The service's URL, as the payments recorded it.
+    pub service: String,
+    pub client: PayoutClient,
+    /// Withdrawal ids and whether each refund was pending when requested.
+    pub lookups: Vec<(String, bool)>,
+}
+
+/// What a payout service said of one payout ([`fetch_lightning_statuses`]),
+/// for [`WalletService::apply_lightning_statuses`]: `None` for one it holds
+/// none of.
+#[derive(Debug)]
+pub struct LightningStatusAnswer {
+    /// Whether this lookup started after the wallet recorded a pending refund.
+    pub was_refunding: bool,
+    /// The URL of the service asked.
+    pub service: String,
+    /// The withdrawal's id.
+    pub id: String,
+    pub status: Result<Option<lightning::PayoutStatus>, lightning::ClientError>,
+}
+
+/// How many payout lookups [`fetch_lightning_statuses`] has out at once.
+const LIGHTNING_LOOKUPS_AT_ONCE: usize = 8;
+
+/// Ask each service of `requests` where each of its payouts stands
+/// ([`WalletService::lightning_status_requests`]); nothing of the wallet is
+/// held while it waits. Up to [`LIGHTNING_LOOKUPS_AT_ONCE`] lookups are out
+/// at once, the next starting as soon as any is answered, so a service that
+/// does not answer holds the batch up for about one request timeout per
+/// that many of its lookups, not one per lookup, and the other services'
+/// lookups are made meanwhile. The answers come in the order they arrive.
+pub async fn fetch_lightning_statuses(
+    requests: Vec<LightningStatusRequest>,
+) -> Vec<LightningStatusAnswer> {
+    use futures_util::stream::{self, StreamExt};
+    let lookups = requests.into_iter().flat_map(|request| {
+        let LightningStatusRequest {
+            service,
+            client,
+            lookups,
+        } = request;
+        lookups.into_iter().map(move |(id, was_refunding)| {
+            let service = service.clone();
+            let client = client.clone();
+            async move {
+                let status = client.payout(&id).await;
+                LightningStatusAnswer {
+                    was_refunding,
+                    service,
+                    id,
+                    status,
+                }
+            }
+        })
+    });
+    stream::iter(lookups)
+        .buffer_unordered(LIGHTNING_LOOKUPS_AT_ONCE)
+        .collect()
+        .await
+}
+
+/// Whether payment requests `a` and `b` ask the same payment of the same
+/// payee: all they say but the nonce and the signature over it, which a
+/// service signing its standing request again on a restart renews. The
+/// identity included: a noted payment pays the address its note derives
+/// under it ([`PaymentRequest::address_for`]). Every field is named, so one
+/// added later is compared or skipped on purpose.
+fn same_terms(a: &PaymentRequest, b: &PaymentRequest) -> bool {
+    let PaymentRequest {
+        chain,
+        network,
+        opening,
+        courier,
+        amount,
+        memo,
+        nonce: _,
+        card,
+        identity,
+        signature: _,
+        unknown,
+    } = a;
+    *chain == b.chain
+        && *network == b.network
+        && *opening == b.opening
+        && *courier == b.courier
+        && *amount == b.amount
+        && *memo == b.memo
+        && *card == b.card
+        && *identity == b.identity
+        && *unknown == b.unknown
+}
+
+/// Bring `wallet`'s record of withdrawal `payout`, still recorded, up to date with
+/// its history. A named unpaid record keeps its original instructions for retry.
+fn settle_record<P: AccountProver>(wallet: &mut Wallet<P>, payout: &str) {
+    let Some(record) = wallet
+        .lightning_payments()
+        .iter()
+        .find(|p| p.payout == payout && p.state == LightningState::Recorded)
+    else {
+        return;
+    };
+    let named = record.intent.is_some();
+    if let Some(id) = sent_under(wallet, &lightning_intent(payout)) {
+        let record = wallet.lightning_payment_mut(payout).expect("listed");
+        record.payment = Some(id);
+        record.state = LightningState::Sending;
+    } else if !named {
+        wallet.drop_unpaid_lightning(payout);
+    }
+}
+
+/// The history id of `wallet`'s sent payment made under `intent`, if any.
+fn sent_under<P: AccountProver>(wallet: &Wallet<P>, intent: &str) -> Option<u64> {
+    wallet
+        .history()
+        .iter()
+        .find(|t| t.direction == Direction::Sent && t.intent.as_deref() == Some(intent))
+        .map(|t| t.id)
+}
+
+/// Take over from `theirs`, a Lightning payment in a backup `wallet` is about
+/// to replace ([`WalletService::take_over`]), the state it holds if that is
+/// further along than `wallet`'s record of the same payment, as the
+/// service's later word would move it ([`LightningState::yields_to`]), but
+/// strictly forward ([`LightningState::progress`]): sending, lost and kept
+/// replace one another only on the service's own answer, which the next
+/// refresh asks for, and an earlier copy's word is no later than this one's.
+/// So a payment paid or refunded there is never left sending here, and
+/// nothing moves a final state. It must be the same payment: the same
+/// withdrawal at the same service, under the same terms (destination,
+/// amount, network, request, refund, salt and intent), made here (its
+/// payment in this wallet's history), so the evidence is of what this
+/// wallet paid. A backup opens only under this wallet's seed, so its own
+/// copy wrote it, which keeps a payment paid only on evidence it verified;
+/// the paid state is verified again all the same ([`verify_paid`]): the
+/// invoice is of the payment's network and amount, under the address's
+/// metadata, and the preimage is its payment hash's. A payment only the
+/// backup holds is not taken: one made there is in its sent coins, which a
+/// later state holds too ([`Wallet::precedes`]), so its record, saved
+/// before the payment, is here as well; one never made there pays nothing.
+/// True if the record changed.
+fn take_over_lightning<P: AccountProver>(
+    wallet: &mut Wallet<P>,
+    theirs: &LightningPayment,
+) -> bool {
+    let terms = |p: &LightningPayment| LightningPayment {
+        payment: None,
+        state: LightningState::Recorded,
+        reason: None,
+        ..p.clone()
+    };
+    let Some(ours) = wallet
+        .lightning_payments()
+        .iter()
+        .find(|p| p.payout == theirs.payout)
+    else {
+        return false;
+    };
+    if terms(ours) != terms(theirs)
+        || theirs.state.progress() <= ours.state.progress()
+        || !ours.state.yields_to(&theirs.state)
+    {
+        return false;
+    }
+    let Some(made) = ours
+        .payment
+        .or_else(|| sent_under(wallet, &lightning_intent(&ours.payout)))
+    else {
+        return false;
+    };
+    let (state, reason) = match &theirs.state {
+        LightningState::Paid {
+            invoice,
+            preimage,
+            fee_msat,
+        } => {
+            let status = lightning::PayoutStatus {
+                id: ours.payout.clone(),
+                state: "paid".into(),
+                amount: ours.amount.0,
+                destination: match &ours.to {
+                    LightningDestination::Address {
+                        address,
+                        metadata_hash,
+                    } => Some(lightning::Destination::Address {
+                        address: address.clone(),
+                        metadata_hash: hex::encode(metadata_hash),
+                    }),
+                    LightningDestination::Invoice { .. } => None,
+                },
+                invoice: Some(invoice.clone()),
+                preimage: Some(hex::encode(preimage)),
+                fee_msat: Some(*fee_msat),
+                reason: None,
+            };
+            match verify_paid(ours, &status) {
+                Some(paid) => paid,
+                None => return false,
+            }
+        }
+        state => (state.clone(), theirs.reason.clone()),
+    };
+    let record = wallet
+        .lightning_payment_mut(&theirs.payout)
+        .expect("found above");
+    record.payment = Some(made);
+    record.state = state;
+    record.reason = reason;
+    true
+}
+
+/// The intent a Lightning payment's Glass payment is made under
+/// ([`Recipient::intent`]): it names the withdrawal, so the payment is found again
+/// after a lost answer, and a second `pay` for the same withdrawal pays nothing.
+fn lightning_intent(payout: &str) -> String {
+    format!("lightning:{payout}")
+}
+
+/// The paid state the service's `status` evidences for `payment`, if it
+/// verifies against what it paid for ([`WalletService::apply_lightning_statuses`]).
+fn verify_paid(
+    payment: &LightningPayment,
+    status: &lightning::PayoutStatus,
+) -> Option<(LightningState, Option<String>)> {
+    let network = payment.network.parse().ok()?;
+    let invoice = parse_lightning_invoice(status.invoice.as_deref()?, Some(network), 0).ok()?;
+    let msat = payment.amount.0.checked_mul(1_000)?;
+    match &payment.to {
+        // The invoice pasted, which may name no amount.
+        LightningDestination::Invoice { invoice: asked } => {
+            if *asked != invoice.invoice || invoice.amount_msat.is_some_and(|m| m != msat) {
+                return None;
+            }
+        }
+        // An invoice the address's service made for exactly the amount,
+        // under the metadata it was paid with.
+        LightningDestination::Address { metadata_hash, .. } => {
+            if invoice.amount_msat != Some(msat)
+                || invoice
+                    .description_hash
+                    .is_some_and(|hash| hash != *metadata_hash)
+            {
+                return None;
+            }
+        }
+    }
+    // The service says where it paid, and that is where the instructions
+    // said: two addresses can share metadata, so an invoice that fits does
+    // not show the payee, and a status naming another, or none for an
+    // address, is no evidence of this payment.
+    match (&payment.to, &status.destination) {
+        // A pasted invoice is its own evidence: it is the very invoice
+        // paid. An address is not: an invoice of the amount need not commit
+        // to the address's metadata, so the status must say it paid there.
+        (LightningDestination::Invoice { .. }, None) => {}
+        (
+            LightningDestination::Address {
+                address,
+                metadata_hash,
+            },
+            Some(lightning::Destination::Address {
+                address: paid,
+                metadata_hash: paid_hash,
+            }),
+        ) if paid.eq_ignore_ascii_case(address) && *paid_hash == hex::encode(metadata_hash) => {}
+        (
+            LightningDestination::Invoice { invoice: asked },
+            Some(lightning::Destination::Invoice { invoice: paid, .. }),
+        ) if paid == asked => {}
+        _ => return None,
+    }
+    let mut preimage = [0u8; 32];
+    hex::decode_to_slice(status.preimage.as_deref()?, &mut preimage).ok()?;
+    if !invoice.verifies_preimage(&preimage) {
+        return None;
+    }
+    Some((
+        LightningState::Paid {
+            invoice: invoice.invoice,
+            preimage,
+            fee_msat: status.fee_msat.unwrap_or(0),
+        },
+        None,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8039,6 +9098,184 @@ mod tests {
     use glass_core::ledger::accumulator::Accumulator;
     use glass_core::relations::prepare_sigil::PrepareSigilProof;
     use rand::rngs::StdRng;
+
+    /// A payout's status is taken as paid only for an invoice of the
+    /// payment's network that names its amount (an address's) or is the very
+    /// invoice pasted, with a preimage of its hash.
+    #[test]
+    fn a_paid_status_is_bound_to_the_payment() {
+        use glass_core::claim::withdrawal::L1Network;
+        let invoice = |network, amount| {
+            glass_core::testing::lightning_invoice(network, [7; 32], 1_700_000_000, 3_600, amount)
+        };
+        let payment = |to| LightningPayment {
+            payout: "p".into(),
+            to,
+            amount: Value(5),
+            network: "signet".into(),
+            service: "https://payouts.test".into(),
+            request: String::new(),
+            refund: String::new(),
+            salt: String::new(),
+            intent: None,
+            payment: Some(0),
+            state: LightningState::Sending,
+            reason: None,
+        };
+        let to = |address: &str, metadata: &str| lightning::Destination::Address {
+            address: address.into(),
+            metadata_hash: lightning::Instructions::metadata_hash(metadata),
+        };
+        let paid_to = |destination, invoice: &str, preimage: [u8; 32]| lightning::PayoutStatus {
+            id: "p".into(),
+            state: "paid".into(),
+            amount: 5,
+            destination,
+            invoice: Some(invoice.into()),
+            preimage: Some(hex::encode(preimage)),
+            fee_msat: Some(0),
+            reason: None,
+        };
+        let status =
+            |invoice: &str, preimage: [u8; 32]| paid_to(Some(to("a@b.c", "[]")), invoice, preimage);
+        let address = payment(LightningDestination::Address {
+            address: "a@b.c".into(),
+            metadata_hash: glass_core::claim::withdrawal::lnurl_metadata_hash("[]"),
+        });
+        let named = invoice(L1Network::Signet, Some(5_000));
+        assert!(verify_paid(&address, &status(&named, [7; 32])).is_some());
+        assert!(
+            verify_paid(&address, &status(&named, [6; 32])).is_none(),
+            "preimage"
+        );
+        let mainnet = invoice(L1Network::Bitcoin, Some(5_000));
+        assert!(
+            verify_paid(&address, &status(&mainnet, [7; 32])).is_none(),
+            "network"
+        );
+        let other = invoice(L1Network::Signet, Some(6_000));
+        assert!(
+            verify_paid(&address, &status(&other, [7; 32])).is_none(),
+            "amount"
+        );
+        let amountless = invoice(L1Network::Signet, None);
+        assert!(
+            verify_paid(&address, &status(&amountless, [7; 32])).is_none(),
+            "an address's invoice names its amount"
+        );
+        // A pasted invoice is paid only as itself, amountless or not.
+        let pasted = payment(LightningDestination::Invoice {
+            invoice: amountless.clone(),
+        });
+        let pasted_to = |paid: &str, invoice: &str| {
+            let destination = lightning::Destination::Invoice {
+                invoice: paid.into(),
+                payment_hash: String::new(),
+                expires_at: 0,
+            };
+            paid_to(Some(destination), invoice, [7; 32])
+        };
+        assert!(verify_paid(&pasted, &pasted_to(&amountless, &amountless)).is_some());
+        assert!(verify_paid(&pasted, &pasted_to(&named, &named)).is_none());
+        // A status that says where it paid is evidence only of a payment
+        // there: another address (of the same metadata even), other
+        // metadata, or another kind of destination is not this payment's.
+        for (other, why) in [
+            (to("mallory@b.c", "[]"), "address"),
+            (to("a@b.c", "[[]]"), "metadata"),
+        ] {
+            assert!(
+                verify_paid(&address, &paid_to(Some(other), &named, [7; 32])).is_none(),
+                "{why}"
+            );
+        }
+        assert!(verify_paid(&address, &pasted_to(&named, &named)).is_none());
+        assert!(verify_paid(&pasted, &status(&amountless, [7; 32])).is_none());
+        assert!(
+            verify_paid(&address, &paid_to(Some(to("A@B.C", "[]")), &named, [7; 32])).is_some()
+        );
+        // An address's status that does not say is no evidence; a pasted
+        // invoice's is, being the very invoice.
+        assert!(verify_paid(&address, &paid_to(None, &named, [7; 32])).is_none());
+        assert!(verify_paid(&pasted, &paid_to(None, &amountless, [7; 32])).is_some());
+    }
+
+    /// A backup being replaced gives a Lightning payment its state only if
+    /// that is further along, of the same payment, and, paid, on evidence
+    /// that verifies: never a step back, a state of another payment's terms,
+    /// or a preimage that is not its invoice's.
+    #[test]
+    fn a_backup_gives_a_lightning_payment_only_a_further_verified_state() {
+        use glass_core::claim::withdrawal::L1Network;
+        let invoice = glass_core::testing::lightning_invoice(
+            L1Network::Signet,
+            [7; 32],
+            1_700_000_000,
+            3_600,
+            Some(5_000),
+        );
+        let ours = |state| LightningPayment {
+            payout: "p".into(),
+            to: LightningDestination::Address {
+                address: "a@b.c".into(),
+                metadata_hash: glass_core::claim::withdrawal::lnurl_metadata_hash("[]"),
+            },
+            amount: Value(5),
+            network: "signet".into(),
+            service: "https://payouts.test".into(),
+            request: String::new(),
+            refund: String::new(),
+            salt: "s".into(),
+            intent: None,
+            payment: Some(0),
+            state,
+            reason: None,
+        };
+        let paid = |preimage| LightningState::Paid {
+            invoice: invoice.clone(),
+            preimage,
+            fee_msat: 1_000,
+        };
+        let taken = |held: LightningState, theirs: LightningPayment| {
+            let mut wallet = Wallet::generate(&mut rand::make_rng::<StdRng>());
+            wallet.add_lightning_payment(ours(held));
+            let taken = take_over_lightning(&mut wallet, &theirs);
+            (taken, wallet.lightning_payments()[0].state.clone())
+        };
+        use LightningState::{Kept, Lost, Refunded, Refunding, Sending};
+        assert_eq!(taken(Sending, ours(paid([7; 32]))), (true, paid([7; 32])));
+        assert_eq!(taken(Refunding, ours(Refunded)), (true, Refunded));
+        // A preimage that is not the invoice's is no evidence.
+        assert_eq!(taken(Sending, ours(paid([6; 32]))), (false, Sending));
+        // Never back, nor sideways within a stage, nor over a final state.
+        assert_eq!(taken(Refunding, ours(Sending)), (false, Refunding));
+        assert_eq!(taken(Lost, ours(Kept)), (false, Lost));
+        assert_eq!(taken(Refunded, ours(paid([7; 32]))), (false, Refunded));
+        // Another payment's terms, or another service's.
+        let salted = LightningPayment {
+            salt: "t".into(),
+            ..ours(Refunded)
+        };
+        assert_eq!(taken(Sending, salted), (false, Sending));
+        let elsewhere = LightningPayment {
+            service: "https://other.test".into(),
+            ..ours(Refunded)
+        };
+        assert_eq!(taken(Sending, elsewhere), (false, Sending));
+    }
+
+    /// What the service the test payments were made through said of `id`.
+    fn answer(
+        id: &str,
+        status: Result<Option<lightning::PayoutStatus>, lightning::ClientError>,
+    ) -> LightningStatusAnswer {
+        LightningStatusAnswer {
+            was_refunding: true,
+            service: "https://payouts.test".into(),
+            id: id.into(),
+            status,
+        }
+    }
 
     fn service() -> WalletService {
         let network = Network {
@@ -8070,6 +9307,288 @@ mod tests {
             ReqwestTransport::shared(),
             Box::new(MemoryStorage::new()),
         )
+    }
+
+    /// A status answered before one already kept (two scans crossing) never
+    /// moves a Lightning payment back.
+    #[tokio::test]
+    async fn a_stale_payout_status_never_moves_a_payment_back() {
+        let mut service = service();
+        service.wallet.add_lightning_payment(LightningPayment {
+            payout: "p".into(),
+            to: LightningDestination::Address {
+                address: "a@b.c".into(),
+                metadata_hash: glass_core::claim::withdrawal::lnurl_metadata_hash("[]"),
+            },
+            amount: Value(5),
+            network: "signet".into(),
+            service: "https://payouts.test".into(),
+            request: String::new(),
+            refund: String::new(),
+            salt: String::new(),
+            intent: None,
+            payment: Some(0),
+            state: LightningState::Refunding,
+            reason: Some("no route".into()),
+        });
+        let status = |state: &str| lightning::PayoutStatus {
+            id: "p".into(),
+            state: state.into(),
+            amount: 5,
+            destination: Some(lightning::Destination::Address {
+                address: "a@b.c".into(),
+                metadata_hash: lightning::Instructions::metadata_hash("[]"),
+            }),
+            invoice: None,
+            preimage: None,
+            fee_msat: None,
+            reason: None,
+        };
+        let payments = service
+            .apply_lightning_statuses(vec![answer("p", Ok(Some(status("sending"))))])
+            .await
+            .unwrap();
+        assert_eq!(payments[0].state, LightningState::Refunding);
+        let mut stale = answer("p", Ok(Some(status("lost"))));
+        stale.was_refunding = false;
+        let payments = service.apply_lightning_statuses(vec![stale]).await.unwrap();
+        assert_eq!(payments[0].state, LightningState::Refunding);
+        assert_eq!(payments[0].reason.as_deref(), Some("no route"));
+        let payments = service
+            .apply_lightning_statuses(vec![answer("p", Ok(Some(status("refunded"))))])
+            .await
+            .unwrap();
+        assert_eq!(payments[0].state, LightningState::Refunded);
+    }
+
+    /// A payment the service reports `lost` (its coin never landed) or
+    /// `kept` (it cannot be returned) is recorded as such, with the
+    /// service's reason, and is still asked about. Sending, lost and kept
+    /// replace one another as the service says; refunding and the final
+    /// states never move back to them, but for lost, which replaces
+    /// refunding; nothing moves a paid or refunded payment.
+    #[tokio::test]
+    async fn lost_and_kept_payouts_are_recorded_and_ordered() {
+        async fn after(from: LightningState, said: &str) -> (LightningState, Option<String>) {
+            let mut service = service();
+            service.wallet.add_lightning_payment(LightningPayment {
+                payout: "p".into(),
+                to: LightningDestination::Invoice {
+                    invoice: "lntbs1".into(),
+                },
+                amount: Value(5),
+                network: "signet".into(),
+                service: "https://payouts.test".into(),
+                request: String::new(),
+                refund: String::new(),
+                salt: String::new(),
+                intent: None,
+                payment: Some(0),
+                state: from,
+                reason: None,
+            });
+            let status = lightning::PayoutStatus {
+                id: "p".into(),
+                state: said.into(),
+                amount: 5,
+                destination: None,
+                invoice: None,
+                preimage: None,
+                fee_msat: None,
+                reason: Some(format!("{said} reason")),
+            };
+            let _ = service
+                .apply_lightning_statuses(vec![answer("p", Ok(Some(status)))])
+                .await;
+            let p = &service.wallet.lightning_payments()[0];
+            // Lost and kept are open: the service is asked again.
+            assert_eq!(
+                !p.state.is_final(),
+                service
+                    .lightning_status_requests()
+                    .iter()
+                    .any(|r| r.lookups.iter().any(|(id, _)| id == "p")),
+                "{:?}",
+                p.state
+            );
+            (p.state.clone(), p.reason.clone())
+        }
+        use LightningState::*;
+        let paid = Paid {
+            invoice: "lntbs1".into(),
+            preimage: [0; 32],
+            fee_msat: 0,
+        };
+        for (from, said, to) in [
+            (Sending, "lost", Lost),
+            (Sending, "kept", Kept),
+            (Lost, "kept", Kept),
+            (Lost, "sending", Sending),
+            (Kept, "lost", Lost),
+            (Kept, "sending", Sending),
+            (Lost, "refunding", Refunding),
+            (Kept, "refunded", Refunded),
+            (Refunding, "lost", Lost),
+            (Refunding, "kept", Refunding),
+            (Refunding, "sending", Refunding),
+            (Refunded, "lost", Refunded),
+            (Refunded, "kept", Refunded),
+            (paid.clone(), "lost", paid.clone()),
+            (paid.clone(), "sending", paid.clone()),
+        ] {
+            let moved = from != to;
+            let (state, reason) = after(from.clone(), said).await;
+            assert_eq!(state, to, "{from:?} told {said}");
+            if moved {
+                assert_eq!(reason.as_deref(), Some(format!("{said} reason").as_str()));
+            }
+        }
+        // Each is named as the browser and the CLI read it.
+        assert_eq!((Lost.name(), Kept.name()), ("lost", "kept"));
+        assert!(!Lost.is_final() && !Kept.is_final());
+    }
+
+    /// A payment is asked about at the payout service it was made through,
+    /// whatever service is configured now, or none, and an answer from
+    /// another service is never taken for it.
+    #[tokio::test]
+    async fn a_payment_is_asked_about_and_answered_only_at_its_own_service() {
+        let mut service = service();
+        assert_eq!(service.network.lightning, None);
+        for (payout, at) in [
+            ("p", "https://a.test"),
+            ("q", "https://b.test"),
+            ("r", "https://a.test"),
+        ] {
+            service.wallet.add_lightning_payment(LightningPayment {
+                payout: payout.into(),
+                to: LightningDestination::Address {
+                    address: "a@b.c".into(),
+                    metadata_hash: glass_core::claim::withdrawal::lnurl_metadata_hash("[]"),
+                },
+                amount: Value(5),
+                network: "signet".into(),
+                service: at.into(),
+                request: String::new(),
+                refund: String::new(),
+                salt: String::new(),
+                intent: None,
+                payment: Some(0),
+                state: LightningState::Sending,
+                reason: None,
+            });
+        }
+        let requests: Vec<(String, Vec<String>)> = service
+            .lightning_status_requests()
+            .into_iter()
+            .map(|r| (r.service, r.lookups.into_iter().map(|(id, _)| id).collect()))
+            .collect();
+        assert_eq!(
+            requests,
+            [
+                ("https://a.test".into(), vec!["p".into(), "r".into()]),
+                ("https://b.test".into(), vec!["q".into()]),
+            ]
+        );
+        let refunded = |id: &str| lightning::PayoutStatus {
+            id: id.into(),
+            state: "refunded".into(),
+            amount: 5,
+            destination: None,
+            invoice: None,
+            preimage: None,
+            fee_msat: None,
+            reason: None,
+        };
+        // B's word on A's payment is passed over; A's own is kept.
+        let payments = service
+            .apply_lightning_statuses(vec![
+                LightningStatusAnswer {
+                    was_refunding: false,
+                    service: "https://b.test".into(),
+                    id: "p".into(),
+                    status: Ok(Some(refunded("p"))),
+                },
+                LightningStatusAnswer {
+                    was_refunding: false,
+                    service: "https://a.test".into(),
+                    id: "r".into(),
+                    status: Ok(Some(refunded("r"))),
+                },
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            payments.iter().map(|p| p.state.clone()).collect::<Vec<_>>(),
+            [
+                LightningState::Sending,
+                LightningState::Sending,
+                LightningState::Refunded
+            ]
+        );
+    }
+
+    /// A refresh one of whose lookups is answered succeeds beside another
+    /// that failed, even when the answer changes nothing; only a refresh
+    /// with no lookup answered fails.
+    #[tokio::test]
+    async fn a_refresh_with_one_answer_succeeds_beside_a_failed_lookup() {
+        let mut service = service();
+        for payout in ["p", "q"] {
+            service.wallet.add_lightning_payment(LightningPayment {
+                payout: payout.into(),
+                to: LightningDestination::Address {
+                    address: "a@b.c".into(),
+                    metadata_hash: glass_core::claim::withdrawal::lnurl_metadata_hash("[]"),
+                },
+                amount: Value(5),
+                network: "signet".into(),
+                service: "https://payouts.test".into(),
+                request: String::new(),
+                refund: String::new(),
+                salt: String::new(),
+                intent: None,
+                payment: Some(0),
+                state: LightningState::Sending,
+                reason: None,
+            });
+        }
+        let sending = lightning::PayoutStatus {
+            id: "p".into(),
+            state: "sending".into(),
+            amount: 5,
+            destination: None,
+            invoice: None,
+            preimage: None,
+            fee_msat: None,
+            reason: None,
+        };
+        let payments = service
+            .apply_lightning_statuses(vec![
+                answer("p", Ok(Some(sending))),
+                answer("q", Err(lightning::ClientError::Malformed)),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            payments
+                .iter()
+                .map(|p| (p.payout.as_str(), p.state.clone()))
+                .collect::<Vec<_>>(),
+            [
+                ("p", LightningState::Sending),
+                ("q", LightningState::Sending)
+            ]
+        );
+        assert!(
+            service
+                .apply_lightning_statuses(vec![
+                    answer("p", Err(lightning::ClientError::Malformed)),
+                    answer("q", Err(lightning::ClientError::Malformed)),
+                ])
+                .await
+                .is_err()
+        );
     }
 
     /// A coin is this wallet's to take when it pays an address the wallet
@@ -8718,5 +10237,112 @@ mod tests {
         assert_eq!(answered(&reopened(&stored).await, id), kept);
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(collected_dir).unwrap();
+    }
+
+    /// A payout service that does not answer holds up neither the other
+    /// services' lookups nor its own others: they are out at once, so the
+    /// batch takes about one request timeout, not one per stalled lookup.
+    #[tokio::test]
+    async fn a_stalled_payout_service_does_not_hold_the_others_lookups_up() {
+        use crate::transport::{BoxFuture, Response, Transport, TransportError};
+        /// Answers `stalled`'s lookups only once each of the healthy
+        /// service's has been made; every lookup finds no payout.
+        struct Stalling {
+            healthy_asked: std::sync::atomic::AtomicUsize,
+            healthy: usize,
+            released: tokio::sync::Notify,
+        }
+        impl Transport for Stalling {
+            fn request<'a>(
+                &'a self,
+                _: &'static str,
+                url: &'a str,
+                _: Option<String>,
+                _: Vec<u8>,
+                max_body: usize,
+            ) -> BoxFuture<'a, Result<Response, TransportError>> {
+                self.get(url, max_body)
+            }
+            fn get<'a>(
+                &'a self,
+                url: &'a str,
+                _: usize,
+            ) -> BoxFuture<'a, Result<Response, TransportError>> {
+                Box::pin(async move {
+                    if url.starts_with("http://stalled.invalid") {
+                        // Waits for the healthy service's lookups, then
+                        // lets the next stalled one through.
+                        self.released.notified().await;
+                        self.released.notify_one();
+                    } else if self
+                        .healthy_asked
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                        + 1
+                        == self.healthy
+                    {
+                        self.released.notify_one();
+                    }
+                    Ok(Response {
+                        status: 404,
+                        body: Vec::new(),
+                        date: None,
+                    })
+                })
+            }
+            fn post<'a>(
+                &'a self,
+                url: &'a str,
+                _: &'static str,
+                _: Vec<u8>,
+                max_body: usize,
+            ) -> BoxFuture<'a, Result<Response, TransportError>> {
+                self.get(url, max_body)
+            }
+            fn put<'a>(
+                &'a self,
+                url: &'a str,
+                _: &'static str,
+                _: Vec<u8>,
+                max_body: usize,
+            ) -> BoxFuture<'a, Result<Response, TransportError>> {
+                self.get(url, max_body)
+            }
+        }
+        let transport: crate::transport::SharedTransport = Arc::new(Stalling {
+            healthy_asked: Default::default(),
+            healthy: 2,
+            released: tokio::sync::Notify::new(),
+        });
+        let request = |service: &str, ids: &[&str]| LightningStatusRequest {
+            service: service.into(),
+            client: PayoutClient::with_transport(service, transport.clone()),
+            lookups: ids.iter().map(|id| (id.to_string(), false)).collect(),
+        };
+        // The stalled service is asked about first.
+        let requests = vec![
+            request("http://stalled.invalid", &["s1", "s2"]),
+            request("http://healthy.invalid", &["h1", "h2"]),
+        ];
+        let answers =
+            tokio::time::timeout(Duration::from_secs(10), fetch_lightning_statuses(requests))
+                .await
+                .expect("the healthy service's lookups are made while the stalled one waits");
+        let mut asked: Vec<_> = answers
+            .iter()
+            .map(|answer| {
+                assert!(matches!(answer.status, Ok(None)));
+                (answer.service.as_str(), answer.id.as_str())
+            })
+            .collect();
+        asked.sort();
+        assert_eq!(
+            asked,
+            [
+                ("http://healthy.invalid", "h1"),
+                ("http://healthy.invalid", "h2"),
+                ("http://stalled.invalid", "s1"),
+                ("http://stalled.invalid", "s2"),
+            ]
+        );
     }
 }

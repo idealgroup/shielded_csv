@@ -715,6 +715,12 @@ async fn a_withdrawal_goes_through_the_binary() {
     let (ok, out, err) = glass(&dir, &alice_key, &flags, &["withdrawals"]).await;
     assert!(ok, "{err}");
     assert!(out.contains("claimed, awaiting the sigil's depth"), "{out}");
+    // Without the bridge named, the withdrawal the keyfile holds is still
+    // listed, as last known: the endpoint only decides what is refreshed.
+    let (ok, out, err) = glass(&dir, &alice_key, &nodes.flags(), &["withdrawals"]).await;
+    assert!(ok, "{err}");
+    assert!(out.contains("claimed, awaiting the sigil's depth"), "{out}");
+    assert!(!out.contains("no withdrawals yet"), "{out}");
 
     // Model lost publisher queue state, then let authenticated history
     // prove the old candidate dead. One `withdrawals` command must learn
@@ -818,4 +824,60 @@ async fn a_withdrawal_goes_through_the_binary() {
     assert_eq!(saved.withdrawals().len(), 2);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `withdrawals` lists the Lightning payments the keyfile holds when the
+/// payout service cannot be reached, and fails: a listing that could not
+/// be refreshed is not reported as a success.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withdrawals_fails_when_the_lightning_refresh_does() {
+    use glass_wallet::{LightningDestination, LightningPayment, LightningState};
+
+    let mut nodes = Nodes::spawn().await;
+    nodes.filler_block(1).await;
+    let dir = scratch("lightning-refresh");
+    let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
+    let mut rng: rand::rngs::StdRng = rand::make_rng();
+    let (mut alice, bob) = (new_wallet(&mut rng), new_wallet(&mut rng));
+    alice.mint(Value(10)).unwrap();
+    std::fs::write(&alice_key, alice.to_keyfile()).unwrap();
+    std::fs::write(&bob_key, bob.to_keyfile()).unwrap();
+    // A payment of the wallet's, for the Lightning payment to name.
+    let flags = nodes.flags();
+    let to = request_to(&bob);
+    let (ok, _, err) = glass(
+        &dir,
+        &alice_key,
+        &flags,
+        &["pay", "--timeout", "0", "--to", &to, "2", "bob.proof"],
+    )
+    .await;
+    assert!(ok, "{err}");
+    // A Lightning payment made through a service nothing answers at.
+    let mut alice = load(&alice_key);
+    alice.add_lightning_payment(LightningPayment {
+        payout: "0a1b2c3d4e5f60718293a4b5c6d7e8f9".into(),
+        to: LightningDestination::Invoice {
+            invoice: "lntbs1invoice".into(),
+        },
+        amount: Value(2),
+        network: "signet".into(),
+        service: "http://127.0.0.1:1".into(),
+        request: String::new(),
+        refund: String::new(),
+        salt: String::new(),
+        intent: None,
+        payment: Some(0),
+        state: LightningState::Sending,
+        reason: None,
+    });
+    std::fs::write(&alice_key, alice.to_keyfile()).unwrap();
+
+    let (ok, out, err) = glass(&dir, &alice_key, &flags, &["withdrawals"]).await;
+    assert!(out.contains("to lntbs1invoice  sending"), "{out}\n{err}");
+    assert!(!ok, "{out}\n{err}");
+    assert!(
+        err.contains("the Lightning payments were not refreshed"),
+        "{err}"
+    );
 }

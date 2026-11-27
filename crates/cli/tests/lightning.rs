@@ -21,6 +21,7 @@ use glass_cli::lightning::{
 };
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::claim::withdrawal::L1Network;
+use glass_core::claim::withdrawal::lnurl_metadata_hash;
 use glass_core::claim::withdrawal::parse_lightning_invoice;
 use glass_core::hash::Digest;
 use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
@@ -41,7 +42,7 @@ use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{Origin, Recipient};
 use glass_wallet::storage::MemoryStorage;
 use glass_wallet::transport::ReqwestTransport;
-use glass_wallet::{Network, WalletService};
+use glass_wallet::{LightningDestination, LightningState, Network, WalletService};
 
 const WINDOW: u32 = MAX_ANCHOR_AGE;
 /// The clock the service runs on, moved by hand.
@@ -2248,6 +2249,73 @@ async fn a_payment_of_the_invoice_without_the_coins_tag_does_not_settle_it() {
     assert_eq!(s.lnd.sends.load(Ordering::SeqCst), 1);
 }
 
+/// Serve `payouts`'s routes to wallets after one pass of its checks, as the
+/// service's loop makes it before paying or returning anything: one that
+/// has not looked yet holds wallets back (`/status`, `paused`).
+async fn served(payouts: &Arc<Payouts>) -> String {
+    payouts.reconcile().await;
+    spawn_router(glass_cli::lightning::router(payouts.clone())).await
+}
+
+/// A payment whose instructions would not fit in a note is refused with
+/// nothing kept: no record, and no refund address issued, whose mailbox
+/// every later pull would ask the courier about.
+#[tokio::test]
+async fn a_payment_refused_as_too_long_issues_no_refund_address() {
+    let s = setup("too-long", Policy::default()).await;
+    // A service, and a wallet, on a courier with a long URL, and a long
+    // invoice: each is within its own limit, but the refund request naming
+    // the courier, with the invoice and the rest of the instructions, is
+    // more than a note holds.
+    let courier = s.nodes.network.courier.clone().unwrap();
+    let long = Network {
+        courier: Some(format!("{courier}/{}", "c".repeat(330))),
+        ..s.nodes.network.clone()
+    };
+    let dir = s.dir.join("long-courier");
+    std::fs::create_dir_all(&dir).unwrap();
+    let receiving = wallet(&long).await;
+    let payouts = open(&dir, &s.lnd, &s.pay, &s.clock, Policy::default(), receiving).await;
+    let url = served(&payouts).await;
+    let network = Network {
+        lightning: Some(url),
+        ..long
+    };
+    let invoice = glass_core::testing::lightning_invoice_described(
+        L1Network::Signet,
+        [3; 32],
+        START - 10,
+        3_600,
+        Some(1_000_000),
+        &"d".repeat(460),
+    );
+    assert!(
+        invoice.len() <= glass_wallet::lightning::MAX_INVOICE_CHARS,
+        "{}",
+        invoice.len()
+    );
+    let mut alice = wallet(&network).await;
+    alice.mint(Value(50_000)).await.unwrap();
+    let issued = alice.wallet().addresses_issued();
+    for _ in 0..2 {
+        let refused = alice
+            .pay_lightning(
+                &invoice,
+                Value(1_000),
+                None,
+                Some("order-1"),
+                Duration::ZERO,
+                |_| async {},
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("too long"), "{refused}");
+    }
+    assert_eq!(alice.wallet().addresses_issued(), issued);
+    assert!(alice.lightning_payments().is_empty());
+    assert_eq!(alice.balance(), Value(50_000));
+}
+
 /// A coin to the standing address that comes first without its note is not
 /// decided while it is pending: the note a later handoff of it brings, with
 /// its refund request, is the one the service goes by, and the coin goes
@@ -2325,6 +2393,617 @@ async fn a_bare_pending_coin_waits_for_the_note_a_later_handoff_brings() {
     s.payouts.refund().await;
     alice.receive(Origin::Courier).await.unwrap();
     assert_eq!(alice.balance(), Value(50_000), "the coin came back");
+}
+
+/// A wallet pays nothing to a payout service whose request does not carry
+/// its identity: the coin would not be bound to its instructions, and the
+/// service would only send it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wallet_pays_nothing_to_a_service_whose_request_binds_no_coin() {
+    let s = setup("unbound-request", Policy::default()).await;
+    let (payouts, storage) = restorable(&s).await;
+    payouts.reconcile().await;
+    let plain = WalletService::open(
+        s.nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap()
+    .request_at(0, None, None)
+    .unwrap();
+    let mut status = serde_json::to_value(payouts.status()).unwrap();
+    assert!(status["paused"].is_null(), "{status}");
+    status["request"] = plain.encode().unwrap().into();
+    let url = spawn_router(axum::Router::new().route(
+        "/status",
+        axum::routing::get(move || {
+            let status = status.clone();
+            async move { axum::Json(status) }
+        }),
+    ))
+    .await;
+    let network = Network {
+        lightning: Some(url),
+        ..s.nodes.network.clone()
+    };
+    let mut alice = wallet(&network).await;
+    alice.mint(Value(50_000)).await.unwrap();
+    let refused = alice
+        .pay_lightning(
+            "bob@pay.test",
+            Value(1_000),
+            Some(METADATA),
+            None,
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("does not bind"), "{refused}");
+    assert_eq!(alice.balance(), Value(50_000));
+    assert!(alice.lightning_payments().is_empty());
+}
+
+/// The terms a wallet takes for a Lightning address are those of the address
+/// it asked about: an answer naming another address is refused, in whatever
+/// letter case the address was asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_for_another_lightning_address_is_refused() {
+    let s = setup("other-address", Policy::default()).await;
+    let url = spawn_router(axum::Router::new().route(
+        "/address/{address}",
+        axum::routing::get(|| async {
+            axum::Json(serde_json::json!({
+                "address": "mallory@pay.test",
+                "min_msat": 1_000,
+                "max_msat": 1_000_000,
+                "metadata": METADATA,
+            }))
+        }),
+    ))
+    .await;
+    let network = Network {
+        lightning: Some(url),
+        ..s.nodes.network.clone()
+    };
+    let alice = wallet(&network).await;
+    assert!(alice.lightning_address("bob@pay.test").await.is_err());
+    assert!(
+        alice
+            .lightning_address("lightning:bob@pay.test")
+            .await
+            .is_err()
+    );
+    // In whatever case, and with the prefix a payment takes.
+    for asked in [
+        "Mallory@pay.test",
+        "lightning:Mallory@pay.test",
+        " LIGHTNING:mallory@pay.test ",
+    ] {
+        assert_eq!(
+            alice.lightning_address(asked).await.unwrap().address,
+            "mallory@pay.test",
+            "{asked}"
+        );
+    }
+}
+
+/// A wallet pays nothing new through a paused service: its terms say why,
+/// and the payment is refused before anything is recorded or spent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wallet_pays_nothing_through_a_paused_service() {
+    let s = setup("paused", Policy::default()).await;
+    let url = served(&s.payouts).await;
+    let network = Network {
+        lightning: Some(url),
+        ..s.nodes.network.clone()
+    };
+    // LND holds a payout carrying a tag of this service's the log does not
+    // record, as after a restore.
+    let preimage = [80; 32];
+    s.lnd.knows(preimage);
+    let hash = sha256::Hash::hash(&preimage).to_byte_array();
+    s.lnd.outcomes.lock().unwrap().insert(
+        hash,
+        Payment::Succeeded {
+            preimage: hex::encode(preimage),
+            fee_msat: 0,
+        },
+    );
+    s.lnd
+        .payments
+        .lock()
+        .unwrap()
+        .push((hash, invoice(preimage, None, 3_600), vec![1; 32]));
+    pay_out(&s.payouts).await;
+    assert!(s.payouts.status().paused.is_some());
+
+    let mut alice = wallet(&network).await;
+    alice.mint(Value(50_000)).await.unwrap();
+    assert!(alice.lightning_terms().await.unwrap().paused.is_some());
+    let refused = alice
+        .pay_lightning(
+            "bob@pay.test",
+            Value(1_000),
+            Some(METADATA),
+            Some("paused"),
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("paused"), "{refused}");
+    assert_eq!(alice.balance(), Value(50_000));
+    assert!(alice.lightning_payments().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wallet_pays_an_address_through_the_service_and_checks_the_preimage() {
+    let mut s = setup("wallet", Policy::default()).await;
+    let url = served(&s.payouts).await;
+    let network = Network {
+        lightning: Some(url),
+        ..s.nodes.network.clone()
+    };
+    let mut alice = wallet(&network).await;
+    alice.mint(Value(50_000)).await.unwrap();
+    let terms = alice.lightning_terms().await.unwrap();
+    assert_eq!((terms.min_sats, terms.max_sats), (100, 20_000));
+    assert_eq!(terms.request, s.payouts.status().request);
+    assert_eq!(
+        alice
+            .lightning_address("Bob@pay.test")
+            .await
+            .unwrap()
+            .metadata,
+        METADATA
+    );
+    // An address that does not resolve: nothing is spent or kept.
+    let refused = alice
+        .pay_lightning(
+            "carol@pay.test",
+            Value(1_000),
+            None,
+            None,
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("Could not reach"), "{refused}");
+    assert_eq!(alice.balance(), Value(50_000));
+    assert!(alice.lightning_payments().is_empty());
+
+    let paid = alice
+        .pay_lightning(
+            // The prefix in whatever case, as a URI scheme is.
+            " Lightning:Bob@pay.test ",
+            Value(1_000),
+            Some(METADATA),
+            Some("first"),
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(paid.state, LightningState::Sending);
+    assert_eq!(paid.to.text(), "bob@pay.test");
+    assert_eq!(alice.balance(), Value(49_000));
+    // Asked again under the same intent: the payment made is the answer.
+    let again = alice
+        .pay_lightning(
+            "LIGHTNING:bob@pay.test",
+            Value(1_000),
+            Some(METADATA),
+            Some("first"),
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.payout, paid.payout);
+    assert_eq!(alice.balance(), Value(49_000));
+    s.payouts.receive().await;
+    pay_out(&s.payouts).await;
+    let payments = alice.refresh_lightning().await.unwrap();
+    let LightningState::Paid {
+        invoice, preimage, ..
+    } = &payments[0].state
+    else {
+        panic!("not paid: {:?}", payments[0]);
+    };
+    assert!(
+        parse_lightning_invoice(invoice, None, 0)
+            .unwrap()
+            .verifies_preimage(preimage)
+    );
+
+    // One the service fails to pay comes back. The wallet's last payment
+    // lands first.
+    s.nodes.flush_and_scan().await;
+    let failing = alice
+        .pay_lightning(
+            "bob@pay.test",
+            Value(2_000),
+            None,
+            None,
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    s.pay.down.store(true, Ordering::SeqCst);
+    s.payouts.receive().await;
+    pay_out(&s.payouts).await;
+    let payments = alice.refresh_lightning().await.unwrap();
+    assert_eq!(payments[1].state, LightningState::Sending);
+    assert_eq!(
+        payments[1].reason.as_deref(),
+        Some("Could not reach bob@pay.test")
+    );
+    s.clock.fetch_add(600, Ordering::SeqCst);
+    s.nodes.flush_and_scan().await;
+    s.payouts.receive().await;
+    s.payouts.refund().await;
+    let payments = alice.refresh_lightning().await.unwrap();
+    assert_eq!(payments[1].payout, failing.payout);
+    assert_eq!(payments[1].state, LightningState::Refunded);
+    s.nodes.flush_and_scan().await;
+    s.payouts.refund().await;
+    alice.ratchet().await.unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!(alice.balance(), Value(49_000));
+}
+
+/// A copy of the wallet that still shows a Lightning payment sending, saved
+/// more often than the copy that learnt it was paid, replaces that copy's
+/// backup only after taking the paid state over, preimage and all: it keeps
+/// it in its own keyfile, and a wallet restored from the words holds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replacing_an_earlier_backup_keeps_its_lightning_payment_paid() {
+    use glass_wallet::storage::Storage;
+    let s = setup("takeover", Policy::default()).await;
+    let url = served(&s.payouts).await;
+    let network = Network {
+        lightning: Some(url),
+        backup: s.nodes.network.courier.clone(),
+        ..s.nodes.network.clone()
+    };
+    let mut alice = wallet(&network).await;
+    alice.mint(Value(50_000)).await.unwrap();
+    alice
+        .pay_lightning(
+            "bob@pay.test",
+            Value(1_000),
+            Some(METADATA),
+            None,
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    alice.back_up().await.unwrap();
+    let sending = alice.wallet().to_keyfile();
+    s.payouts.receive().await;
+    pay_out(&s.payouts).await;
+    let paid = alice.refresh_lightning().await.unwrap()[0].clone();
+    assert!(
+        matches!(paid.state, LightningState::Paid { .. }),
+        "{paid:?}"
+    );
+    alice.back_up().await.unwrap();
+
+    let storage = Shared::default();
+    storage.save(&sending).await.unwrap();
+    let open_copy = || {
+        WalletService::open(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(storage.clone()),
+        )
+    };
+    let mut copy = open_copy().await.unwrap();
+    for _ in 0..4 {
+        copy.new_address().await.unwrap();
+    }
+    assert_eq!(copy.lightning_payments()[0].state, LightningState::Sending);
+    assert!(copy.wallet().revision() > alice.wallet().revision());
+    copy.back_up().await.unwrap();
+    assert_eq!(copy.lightning_payments()[0], paid);
+    let words = copy.wallet().mnemonic().unwrap().to_string();
+    drop(copy);
+    // Saved before the upload: the keyfile holds it too.
+    assert_eq!(open_copy().await.unwrap().lightning_payments()[0], paid);
+    let restored = WalletService::restore(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        &words,
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored.lightning_payments()[0], paid);
+}
+
+/// An address payment keeps its metadata's SHA-256, not the metadata, so
+/// what the keyfile (and its backup) holds for it does not grow with the
+/// metadata the address gives, which may be tens of kilobytes; retries are
+/// matched by the digest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_address_payment_is_kept_at_a_size_independent_of_its_metadata() {
+    let mut s = setup("metadata-size", Policy::default()).await;
+    let url = served(&s.payouts).await;
+    let network = Network {
+        lightning: Some(url),
+        ..s.nodes.network.clone()
+    };
+    let mut alice = wallet(&network).await;
+    alice.mint(Value(50_000)).await.unwrap();
+    let large = format!("[[\"text/plain\",\"{}\"]]", "x".repeat(32 * 1024));
+    let mut sizes = Vec::new();
+    for (intent, metadata) in [("small", METADATA), ("large", large.as_str())] {
+        // The last payment lands before the next is made.
+        if !sizes.is_empty() {
+            s.nodes.flush_and_scan().await;
+        }
+        let paid = alice
+            .pay_lightning(
+                "bob@pay.test",
+                Value(1_000),
+                Some(metadata),
+                Some(intent),
+                Duration::ZERO,
+                |_| async {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            paid.to,
+            LightningDestination::Address {
+                address: "bob@pay.test".into(),
+                metadata_hash: lnurl_metadata_hash(metadata),
+            }
+        );
+        sizes.push(serde_json::to_vec(&paid).unwrap().len());
+        // A retry is matched by the digest: the same metadata is the same
+        // payment, other metadata a conflict.
+        let again = alice
+            .pay_lightning(
+                "bob@pay.test",
+                Value(1_000),
+                Some(metadata),
+                Some(intent),
+                Duration::ZERO,
+                |_| async {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(again.payout, paid.payout);
+        let other = alice
+            .pay_lightning(
+                "bob@pay.test",
+                Value(1_000),
+                Some("[[]]"),
+                Some(intent),
+                Duration::ZERO,
+                |_| async {},
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(other, glass_wallet::service::Error::IntentConflict { .. }),
+            "{other}"
+        );
+    }
+    assert!(
+        sizes[0].abs_diff(sizes[1]) < 64,
+        "a record's size follows its metadata: {sizes:?}"
+    );
+    assert!(alice.wallet().to_keyfile().len() < large.len());
+}
+
+/// A Lightning payment whose wallet stopped after signing, before the
+/// publisher's answer came (a process killed, the answer lost), holds a
+/// signed sigil with no receipt, so its coin cannot be handed to the
+/// service, which pays on it preconfirmed. Sending the sigil again
+/// (`publish`, which `wallet withdrawals` does for a sigil without a
+/// receipt) gets the receipt, and the coin is handed over and paid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signed_payment_whose_answer_was_lost_is_sent_again_and_paid() {
+    let s = setup("lost-publisher-answer", Policy::default()).await;
+    let url = served(&s.payouts).await;
+    let network = Network {
+        lightning: Some(url),
+        ..s.nodes.network.clone()
+    };
+    // A publisher that takes the sigil and never answers.
+    let upstream = network.publisher.clone();
+    let silent = spawn_router(axum::Router::new().fallback(
+        move |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| {
+            let upstream = upstream.clone();
+            async move {
+                use axum::response::IntoResponse;
+                let response = reqwest::Client::new()
+                    .request(method, format!("{upstream}{uri}"))
+                    .header("content-type", "application/octet-stream")
+                    .body(body)
+                    .send()
+                    .await
+                    .unwrap();
+                if uri.path() == "/tx" {
+                    std::future::pending::<()>().await;
+                }
+                let status = axum::http::StatusCode::from_u16(response.status().as_u16()).unwrap();
+                (status, response.bytes().await.unwrap().to_vec()).into_response()
+            }
+        },
+    ))
+    .await;
+    let storage = Shared::default();
+    let mut alice = WalletService::create(
+        Network {
+            publisher: silent,
+            ..network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap()
+    .0;
+    alice.mint(Value(50_000)).await.unwrap();
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(5),
+        alice.pay_lightning(
+            "bob@pay.test",
+            Value(1_000),
+            Some(METADATA),
+            Some("lost"),
+            Duration::ZERO,
+            |_| async {},
+        ),
+    )
+    .await;
+    assert!(stopped.is_err(), "the payment was waiting on the publisher");
+    drop(alice);
+
+    // Reopened, as `wallet withdrawals` opens it: the sigil is signed and
+    // stands, with no receipt, so nothing can be handed over yet.
+    let mut alice = own_wallet(&storage, network).await;
+    assert!(alice.ratchet_pending());
+    assert!(!alice.holds_receipt());
+    assert!(alice.wallet().interrupted_payment().is_some());
+    alice.deliver_pending().await;
+    s.payouts.receive().await;
+    pay_out(&s.payouts).await;
+    let _ = alice.refresh_lightning().await;
+    assert!(matches!(
+        alice.lightning_payments()[0].state,
+        LightningState::Recorded
+    ));
+
+    // Sent again, the sigil is confirmed, and the coin goes to the service,
+    // which pays it.
+    alice.publish().await.unwrap();
+    assert!(alice.holds_receipt());
+    alice.deliver_pending().await;
+    s.payouts.receive().await;
+    pay_out(&s.payouts).await;
+    let payments = alice.refresh_lightning().await.unwrap();
+    assert!(
+        matches!(payments[0].state, LightningState::Paid { .. }),
+        "{:?}",
+        payments[0]
+    );
+    assert_eq!(payments[0].intent.as_deref(), Some("lost"));
+    assert!(payments[0].payment.is_some());
+}
+
+/// A payment is followed at the payout service it was made through: a
+/// wallet whose configuration has since moved to another service, or names
+/// none, still asks its own, and the other never hears of the withdrawal,
+/// whose id alone is what its own service answers with where it pays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payment_is_refreshed_at_the_service_it_was_made_through_only() {
+    let s = setup("own-service", Policy::default()).await;
+    let a = served(&s.payouts).await;
+    // Another payout service, which records what it is asked and knows no
+    // withdrawal.
+    let asked = Arc::new(StdMutex::new(Vec::<String>::new()));
+    let log = asked.clone();
+    let b = spawn_router(axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        log.lock().unwrap().push(uri.path().to_owned());
+        async { axum::http::StatusCode::NOT_FOUND }
+    }))
+    .await;
+    let at = |lightning: Option<String>| Network {
+        lightning,
+        ..s.nodes.network.clone()
+    };
+    let mut paid = Vec::new();
+    let mut storages = Vec::new();
+    for name in ["moved", "unset"] {
+        let storage = Shared::default();
+        let mut payer = WalletService::create(
+            at(Some(a.clone())),
+            ReqwestTransport::shared(),
+            Box::new(storage.clone()),
+        )
+        .await
+        .unwrap()
+        .0;
+        payer.mint(Value(50_000)).await.unwrap();
+        let payment = payer
+            .pay_lightning(
+                "bob@pay.test",
+                Value(1_000),
+                Some(METADATA),
+                Some(name),
+                Duration::ZERO,
+                |_| async {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(payment.service, a);
+        paid.push(payment);
+        storages.push(storage);
+    }
+    s.payouts.receive().await;
+    pay_out(&s.payouts).await;
+    let reopen = async |storage: &Shared, lightning| {
+        WalletService::open(
+            at(lightning),
+            ReqwestTransport::shared(),
+            Box::new(storage.clone()),
+        )
+        .await
+        .unwrap()
+    };
+    // Configured with B now: A is asked, B never.
+    let mut moved = reopen(&storages[0], Some(b.clone())).await;
+    let payments = moved.refresh_lightning().await.unwrap();
+    assert!(
+        matches!(payments[0].state, LightningState::Paid { .. }),
+        "{:?}",
+        payments[0]
+    );
+    assert!(
+        !asked
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path.contains(&paid[0].payout)),
+        "{:?}",
+        asked.lock().unwrap()
+    );
+    // Configured with none: still refreshed, at A.
+    let mut unset = reopen(&storages[1], None).await;
+    let balance = unset.balance();
+    let replay = unset
+        .pay_lightning(
+            "bob@pay.test",
+            Value(1_000),
+            Some(METADATA),
+            Some("unset"),
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay, paid[1]);
+    assert_eq!(unset.balance(), balance);
+    let payments = unset.refresh_lightning().await.unwrap();
+    assert!(
+        matches!(payments[0].state, LightningState::Paid { .. }),
+        "{:?}",
+        payments[0]
+    );
+    assert!(
+        asked.lock().unwrap().is_empty(),
+        "{:?}",
+        asked.lock().unwrap()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2545,6 +3224,730 @@ async fn a_refund_waits_for_its_own_coin_and_the_earlier_coin_pays() {
     s.payouts.receive().await;
     pay_out(&s.payouts).await;
     assert_eq!(s.payouts.payout(&again).unwrap().state, "paid");
+}
+
+/// Storage that, once armed, stalls (after writing) or fails the save that
+/// commits a Lightning payment: the first with no payment under way and
+/// more Lightning records sending than when it was armed.
+#[derive(Clone)]
+struct Committing {
+    inner: Arc<MemoryStorage>,
+    /// 0: plain; 1: write, then never answer; 2: fail without writing; 3:
+    /// write, then never answer any later save (4); 5: fail every save
+    /// without writing; 6: fail every save and every read, so no save's
+    /// outcome can be read back; 7: write every save, then fail it; 8: the
+    /// same, and fail every read; 9: every read answers bytes that are no
+    /// keyfile.
+    mode: Arc<std::sync::atomic::AtomicU8>,
+    /// Records sending when armed.
+    sending: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Committing {
+    fn arm(&self, mode: u8, sending: usize) {
+        self.sending.store(sending, Ordering::SeqCst);
+        self.mode.store(mode, Ordering::SeqCst);
+    }
+}
+
+impl glass_wallet::storage::Storage for Committing {
+    fn load(
+        &self,
+    ) -> glass_wallet::transport::BoxFuture<
+        '_,
+        Result<Option<Vec<u8>>, glass_wallet::storage::StorageError>,
+    > {
+        if self.mode.load(Ordering::SeqCst) == 9 {
+            return Box::pin(async { Ok(Some(b"no keyfile".to_vec())) });
+        }
+        if matches!(self.mode.load(Ordering::SeqCst), 6 | 8) {
+            return Box::pin(async {
+                Err(std::io::Error::other("controlled read failure").into())
+            });
+        }
+        self.inner.load()
+    }
+    fn save<'a>(
+        &'a self,
+        bytes: &'a [u8],
+    ) -> glass_wallet::transport::BoxFuture<'a, Result<(), glass_wallet::storage::StorageError>>
+    {
+        Box::pin(async move {
+            if matches!(self.mode.load(Ordering::SeqCst), 7 | 8) {
+                self.inner.save(bytes).await?;
+                return Err(std::io::Error::other("controlled failure after writing").into());
+            }
+            if matches!(self.mode.load(Ordering::SeqCst), 5 | 6) {
+                return Err(std::io::Error::other("controlled save failure").into());
+            }
+            if self.mode.load(Ordering::SeqCst) == 4 {
+                std::future::pending::<()>().await;
+            }
+            let wallet = glass_wallet::Wallet::from_keyfile(bytes).unwrap();
+            let committing = wallet.interrupted_payment().is_none()
+                && wallet
+                    .lightning_payments()
+                    .iter()
+                    .filter(|p| p.state == LightningState::Sending)
+                    .count()
+                    > self.sending.load(Ordering::SeqCst);
+            if committing {
+                match self.mode.swap(0, Ordering::SeqCst) {
+                    1 => {
+                        self.inner.save(bytes).await?;
+                        std::future::pending::<()>().await;
+                    }
+                    2 => return Err(std::io::Error::other("controlled save failure").into()),
+                    3 => self.mode.store(4, Ordering::SeqCst),
+                    _ => {}
+                }
+            }
+            self.inner.save(bytes).await
+        })
+    }
+    fn describe(&self) -> String {
+        "committing storage".into()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lightning_payment_cut_short_or_unsaved_is_never_paid_twice_or_left_unreadable() {
+    let mut s = setup("interrupted", Policy::default()).await;
+    let url = served(&s.payouts).await;
+    let network = Network {
+        lightning: Some(url),
+        ..s.nodes.network.clone()
+    };
+    let storage = Committing {
+        inner: Arc::new(MemoryStorage::new()),
+        mode: Arc::default(),
+        sending: Arc::default(),
+    };
+    let mut alice = WalletService::create(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap()
+    .0;
+    alice.mint(Value(50_000)).await.unwrap();
+    let pay = async |alice: &mut WalletService| {
+        alice
+            .pay_lightning(
+                "bob@pay.test",
+                Value(1_000),
+                Some(METADATA),
+                None,
+                Duration::ZERO,
+                |_| async {},
+            )
+            .await
+    };
+
+    // Once the save committing the payment has returned, nothing more is
+    // awaited: the answer comes back even if every later save would hang.
+    storage.arm(3, 0);
+    let paid = tokio::time::timeout(Duration::from_secs(5), pay(&mut alice))
+        .await
+        .expect("returned without another save")
+        .unwrap();
+    assert_eq!(paid.state, LightningState::Sending);
+    storage.mode.store(0, Ordering::SeqCst);
+    s.nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+
+    // The caller stops waiting while the save committing the payment is
+    // under way: the payment stands, and the next Lightning payment is
+    // refused once rather than paid again under a new withdrawal.
+    storage.arm(1, 1);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), pay(&mut alice))
+            .await
+            .is_err()
+    );
+    assert_eq!(alice.balance(), Value(48_000));
+    let refused = pay(&mut alice).await.unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            glass_wallet::service::Error::PaymentInterrupted { .. }
+        ),
+        "{refused}"
+    );
+    assert_eq!(alice.balance(), Value(48_000));
+
+    // The save committing a payment fails: the running wallet keeps no
+    // record that storage does not, and what it saves next reopens.
+    s.nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    storage.arm(2, 2);
+    assert!(pay(&mut alice).await.is_err());
+    // Only the first two payments' records are sending: the unsaved one's is not
+    // installed on the running wallet.
+    assert_eq!(
+        alice
+            .lightning_payments()
+            .iter()
+            .filter(|p| p.state == LightningState::Sending)
+            .count(),
+        2
+    );
+    alice.new_request(None, None).await.unwrap();
+    WalletService::open(network, ReqwestTransport::shared(), Box::new(storage))
+        .await
+        .unwrap();
+}
+
+/// A payout's state the wallet could not save is not kept as if it were:
+/// the running wallet takes it only once storage holds it, so a save that
+/// fails, or that its caller stops waiting for, leaves the list and a retry
+/// under the payment's intent as storage is known to hold them. One that
+/// wrote all the same is taken from storage, at once if storage can be read
+/// back and else before the next save of any kind, so no later save moves
+/// storage back or reuses its revision, and a reopened wallet shows the
+/// same state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_payout_state_that_could_not_be_saved_is_not_kept() {
+    use glass_wallet::lightning::PayoutStatus;
+    let s = setup("unsaved-state", Policy::default()).await;
+    let url = served(&s.payouts).await;
+    let backups =
+        Arc::new(CourierStore::open(s.dir.join("backups"), CourierLimits::default()).unwrap());
+    let network = Network {
+        lightning: Some(url),
+        backup: Some(glass_node::testing::spawn_courier(backups.clone()).await),
+        ..s.nodes.network.clone()
+    };
+    let storage = Committing {
+        inner: Arc::new(MemoryStorage::new()),
+        mode: Arc::default(),
+        sending: Arc::default(),
+    };
+    let mut alice = WalletService::create(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap()
+    .0;
+    alice.mint(Value(50_000)).await.unwrap();
+    let pay = async |alice: &mut WalletService| {
+        alice
+            .pay_lightning(
+                "bob@pay.test",
+                Value(1_000),
+                Some(METADATA),
+                Some("refresh"),
+                Duration::ZERO,
+                |_| async {},
+            )
+            .await
+            .unwrap()
+    };
+    let paid = pay(&mut alice).await;
+    let status_with = |state: &str, reason: Option<&str>| {
+        vec![glass_wallet::service::LightningStatusAnswer {
+            was_refunding: true,
+            service: paid.service.clone(),
+            id: paid.payout.clone(),
+            status: Ok(Some(PayoutStatus {
+                id: paid.payout.clone(),
+                state: state.into(),
+                amount: 1_000,
+                destination: None,
+                invoice: None,
+                preimage: None,
+                fee_msat: None,
+                reason: reason.map(str::to_owned),
+            })),
+        }]
+    };
+    let status = |state: &str| status_with(state, None);
+    let state = |alice: &WalletService| alice.lightning_payments()[0].state.clone();
+    let stored = async || {
+        use glass_wallet::storage::Storage;
+        glass_wallet::Wallet::from_keyfile(&storage.inner.load().await.unwrap().unwrap()).unwrap()
+    };
+    // A save that wrote, then failed, with storage unreadable after: its
+    // outcome is not known, and nothing of it is shown. Before the next
+    // save of any kind it is settled by what storage holds: the payment's
+    // record whole (here a reason, at the stage it was at), which that save
+    // keeps, as a later revision than the one left in storage.
+    alice.back_up().await.unwrap();
+    storage.arm(8, 0);
+    assert!(
+        alice
+            .apply_lightning_statuses(status_with("sending", Some("slow")))
+            .await
+            .is_err()
+    );
+    assert_eq!(alice.lightning_payments()[0].reason, None);
+    // A read that answers no keyfile settles nothing: the save it would
+    // have let through is refused, and the question stays open.
+    storage.arm(9, 0);
+    assert!(alice.set_app_data(b"first".to_vec()).await.is_err());
+    // Settled while storage reads but takes no save: the record is taken
+    // from storage, and the backup falls due with it, though the save
+    // that would have followed failed.
+    storage.arm(5, 0);
+    assert!(alice.set_app_data(b"first".to_vec()).await.is_err());
+    storage.arm(0, 0);
+    alice.back_up().await.unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let held = backups
+        .backup(&alice.wallet().backup_key(), now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        alice
+            .wallet()
+            .open_backup(&held)
+            .unwrap()
+            .lightning_payments()[0]
+            .reason
+            .as_deref(),
+        Some("slow"),
+        "the backup holds the record before the one storage does"
+    );
+    let left = stored().await.revision();
+    alice.set_app_data(b"first".to_vec()).await.unwrap();
+    assert_eq!(
+        alice.lightning_payments()[0].reason.as_deref(),
+        Some("slow")
+    );
+    let kept = stored().await;
+    assert_eq!(kept.lightning_payments()[0].reason.as_deref(), Some("slow"));
+    assert!(kept.revision() > left);
+    alice
+        .apply_lightning_statuses(status("refunding"))
+        .await
+        .unwrap();
+    assert_eq!(state(&alice), LightningState::Refunding);
+    // A refresh whose caller stops waiting while storage hangs: nothing
+    // of it is shown, as nothing of it is stored.
+    storage.arm(4, 0);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            alice.apply_lightning_statuses(status("refunded"))
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(state(&alice), LightningState::Refunding);
+    storage.arm(5, 0);
+    for _ in 0..2 {
+        assert!(
+            alice
+                .apply_lightning_statuses(status("refunded"))
+                .await
+                .is_err()
+        );
+        assert_eq!(state(&alice), LightningState::Refunding);
+    }
+    // A retry under the payment's intent answers what the list shows.
+    assert_eq!(pay(&mut alice).await.state, LightningState::Refunding);
+    // Storage out altogether, so no save's outcome can be read back: the
+    // running wallet goes back all the same, as a reopen shows storage holds.
+    storage.arm(6, 0);
+    for _ in 0..2 {
+        assert!(
+            alice
+                .apply_lightning_statuses(status("refunded"))
+                .await
+                .is_err()
+        );
+        assert_eq!(state(&alice), LightningState::Refunding);
+    }
+    storage.arm(0, 0);
+    let reopened = WalletService::open(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(state(&reopened), LightningState::Refunding);
+    drop(reopened);
+    // A save that wrote, then failed, and is read back: storage holds the
+    // state, so the running wallet takes it, though the refresh fails, the
+    // state not being known durable. A save of something else then keeps
+    // it, as a later revision.
+    storage.arm(7, 0);
+    assert!(
+        alice
+            .apply_lightning_statuses(status("refunded"))
+            .await
+            .is_err()
+    );
+    assert_eq!(state(&alice), LightningState::Refunded);
+    let left = stored().await;
+    assert_eq!(left.lightning_payments()[0].state, LightningState::Refunded);
+    storage.arm(0, 0);
+    alice.set_app_data(b"second".to_vec()).await.unwrap();
+    let kept = stored().await;
+    assert_eq!(kept.lightning_payments()[0].state, LightningState::Refunded);
+    assert!(kept.revision() > left.revision());
+    alice.apply_lightning_statuses(Vec::new()).await.unwrap();
+    assert_eq!(state(&alice), LightningState::Refunded);
+    let reopened = WalletService::open(network, ReqwestTransport::shared(), Box::new(storage))
+        .await
+        .unwrap();
+    assert_eq!(state(&reopened), LightningState::Refunded);
+}
+
+/// A Lightning payment whose answer was lost, its commit written, is
+/// answered on a retry under its intent after the wallet is reopened: one
+/// debit, one withdrawal. The intent given to other terms pays nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_under_its_intent_after_a_reopen_pays_once() {
+    let mut s = setup("reopened-retry", Policy::default()).await;
+    let url = served(&s.payouts).await;
+    let network = Network {
+        lightning: Some(url),
+        ..s.nodes.network.clone()
+    };
+    let storage = Committing {
+        inner: Arc::new(MemoryStorage::new()),
+        mode: Arc::default(),
+        sending: Arc::default(),
+    };
+    let mut alice = WalletService::create(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap()
+    .0;
+    alice.mint(Value(50_000)).await.unwrap();
+    let pay = async |alice: &mut WalletService, amount, timeout| {
+        alice
+            .pay_lightning(
+                "bob@pay.test",
+                Value(amount),
+                Some(METADATA),
+                Some("send-1"),
+                timeout,
+                |_| async {},
+            )
+            .await
+    };
+    // The save committing the payment is written; its answer never comes.
+    storage.arm(1, 0);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            pay(&mut alice, 1_000, Duration::ZERO)
+        )
+        .await
+        .is_err()
+    );
+    drop(alice);
+    s.nodes.flush_and_scan().await;
+
+    let mut alice = WalletService::open(network, ReqwestTransport::shared(), Box::new(storage))
+        .await
+        .unwrap();
+    assert_eq!(alice.balance(), Value(49_000));
+    let again = pay(&mut alice, 1_000, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(alice.balance(), Value(49_000));
+    assert_eq!(alice.lightning_payments().len(), 1);
+    assert_eq!(again.payout, alice.lightning_payments()[0].payout);
+    // Another amount under the same intent is refused, not answered with
+    // the payment of 1 000.
+    let refused = pay(&mut alice, 2_000, Duration::ZERO).await.unwrap_err();
+    assert!(
+        matches!(refused, glass_wallet::service::Error::IntentConflict { .. }),
+        "{refused}"
+    );
+    assert_eq!(alice.balance(), Value(49_000));
+}
+
+/// A Lightning payment cut short while its sigil was being published, its
+/// withdrawal recorded but nothing signed, is unmade when the wallet is
+/// opened again, and takes its note with it: the next plain payment, whose
+/// coin can have the same identifier, carries none. A retry under its
+/// intent pays under the withdrawal recorded for it, with the instructions,
+/// salt included, recorded for it, so its coin pays the address they
+/// derive. An invoice too long to
+/// send in a note is refused before anything is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lightning_payment_cut_short_leaves_no_note_and_keeps_its_withdrawal() {
+    let mut s = setup("cut-short", Policy::default()).await;
+    let url = served(&s.payouts).await;
+    let network = Network {
+        lightning: Some(url),
+        ..s.nodes.network.clone()
+    };
+    // A publisher that takes the connection and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let unpublished = Network {
+        publisher: format!("http://{}", silent.local_addr().unwrap()),
+        ..network.clone()
+    };
+    let storage = Arc::new(MemoryStorage::new());
+    let mut alice = WalletService::create(
+        unpublished,
+        ReqwestTransport::shared(),
+        Box::new(Shared(storage.clone())),
+    )
+    .await
+    .unwrap()
+    .0;
+    alice.mint(Value(50_000)).await.unwrap();
+    let too_long = format!(
+        "lntbs1{}",
+        "q".repeat(glass_wallet::lightning::MAX_INVOICE_CHARS)
+    );
+    let refused = alice
+        .pay_lightning(
+            &too_long,
+            Value(1_000),
+            None,
+            None,
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("at most"), "{refused}");
+    assert!(alice.lightning_payments().is_empty());
+
+    let pay = async |alice: &mut WalletService| {
+        alice
+            .pay_lightning(
+                "bob@pay.test",
+                Value(1_000),
+                Some(METADATA),
+                Some("send-1"),
+                Duration::from_secs(5),
+                |_| async {},
+            )
+            .await
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), pay(&mut alice))
+            .await
+            .is_err()
+    );
+    drop(alice);
+
+    let mut alice = WalletService::open(
+        network,
+        ReqwestTransport::shared(),
+        Box::new(Shared(storage)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(alice.balance(), Value(50_000));
+    let original = alice.lightning_payments()[0].clone();
+    let recorded = original.payout.clone();
+    alice.refresh_lightning().await.unwrap();
+    pay_with(&s.payouts, &mut alice, 1_000, None).await;
+    let coin = alice.history().last().unwrap().coin;
+    assert_eq!(
+        alice.wallet().note(&coin),
+        None,
+        "a plain payment took the undone note"
+    );
+    s.nodes.flush_and_scan().await;
+    let paid = pay(&mut alice).await.unwrap();
+    assert_eq!(paid.payout, recorded);
+    assert_eq!(paid.refund, original.refund);
+    let sent = alice.history().last().unwrap().clone();
+    let note = alice.wallet().note(&sent.coin).unwrap().to_vec();
+    assert_eq!(Instructions::decode(&note).unwrap().withdrawal, recorded);
+    // The retry sends the instructions recorded the first time, their salt
+    // too, so its coin pays the address those derive.
+    assert_eq!(Instructions::decode(&note).unwrap().salt, original.salt);
+    assert_eq!(note, original.instructions().encode());
+    let standing = alice.parse_request(&original.request).unwrap();
+    assert_eq!(
+        sent.counterparty,
+        standing.address_for(Some(&original.instructions().encode()))
+    );
+    assert_ne!(sent.counterparty, standing.opening.address());
+}
+
+/// A retry under its intent of a Lightning payment recorded but never made
+/// pays after the service restarted, which signs its standing request again
+/// with a fresh nonce: the terms are the same, so it pays the same
+/// withdrawal. A request whose identity changed is other terms: the
+/// recorded note would derive another address, so that retry is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorded_retry_pays_after_the_service_restarts() {
+    let s = setup("restarted-request", Policy::default()).await;
+    drop(s.payouts);
+    let storage = s.storage.clone();
+    let receiving = own_wallet(&s.storage, s.nodes.network.clone()).await;
+    let first = open(
+        &s.dir,
+        &s.lnd,
+        &s.pay,
+        &s.clock,
+        Policy::default(),
+        receiving,
+    )
+    .await;
+    first.reconcile().await;
+    let before_restart = first.status().request;
+    let status = Arc::new(StdMutex::new(first.status()));
+    let original_url = spawn_router(axum::Router::new().route(
+        "/status",
+        axum::routing::get({
+            let status = status.clone();
+            move || {
+                let terms = status.lock().unwrap().clone();
+                async move { axum::Json(terms) }
+            }
+        }),
+    ))
+    .await;
+    // A publisher that takes the connection and never answers.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let paying = Network {
+        lightning: Some(original_url.clone()),
+        publisher: format!("http://{}", silent.local_addr().unwrap()),
+        ..s.nodes.network.clone()
+    };
+    let alice_storage = Arc::new(MemoryStorage::new());
+    let mut alice = WalletService::create(
+        paying,
+        ReqwestTransport::shared(),
+        Box::new(Shared(alice_storage.clone())),
+    )
+    .await
+    .unwrap()
+    .0;
+    alice.mint(Value(50_000)).await.unwrap();
+    let pay = async |alice: &mut WalletService| {
+        alice
+            .pay_lightning(
+                "bob@pay.test",
+                Value(1_000),
+                Some(METADATA),
+                Some("send-1"),
+                Duration::from_secs(5),
+                |_| async {},
+            )
+            .await
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), pay(&mut alice))
+            .await
+            .is_err()
+    );
+    drop(alice);
+
+    // The service restarts over the same wallet: its request is signed anew.
+    drop(first);
+    let receiving = WalletService::open(
+        s.nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap();
+    let second = open(
+        &s.dir,
+        &s.lnd,
+        &s.pay,
+        &s.clock,
+        Policy::default(),
+        receiving,
+    )
+    .await;
+    second.reconcile().await;
+    assert_ne!(second.status().request, before_restart);
+
+    // A standing request on the same mailbox, signed by its key, that
+    // carries another identity would derive another address from the
+    // recorded note: the retry is refused, and nothing is paid.
+    let key = WalletService::open(
+        s.nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap()
+    .wallet()
+    .mailbox_key(0);
+    let standing = PaymentRequest::decode(&second.status().request).unwrap();
+    let elsewhere = PaymentRequest {
+        identity: Some([7; 32]),
+        signature: None,
+        ..standing
+    }
+    .signed(&key)
+    .unwrap();
+    *status.lock().unwrap() = second.status();
+    status.lock().unwrap().request = elsewhere.encode().unwrap();
+    let other_calls = Arc::new(AtomicU64::new(0));
+    let other_url = spawn_router(axum::Router::new().fallback({
+        let other_calls = other_calls.clone();
+        let advertised = second.status();
+        move || {
+            other_calls.fetch_add(1, Ordering::SeqCst);
+            let advertised = advertised.clone();
+            async move { axum::Json(advertised) }
+        }
+    }))
+    .await;
+    let mut alice = WalletService::open(
+        Network {
+            lightning: Some(other_url.clone()),
+            ..s.nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(Shared(alice_storage.clone())),
+    )
+    .await
+    .unwrap();
+    let refused = tokio::time::timeout(Duration::from_secs(20), pay(&mut alice))
+        .await
+        .expect("the retry returned")
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("changed the network or receiving request"),
+        "{refused}"
+    );
+    assert_eq!(alice.balance(), Value(50_000));
+    assert_eq!(
+        alice.lightning_payments()[0].state,
+        LightningState::Recorded
+    );
+    drop(alice);
+
+    *status.lock().unwrap() = second.status();
+    let mut alice = WalletService::open(
+        Network {
+            lightning: Some(other_url),
+            ..s.nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(Shared(alice_storage)),
+    )
+    .await
+    .unwrap();
+    let recorded = alice.lightning_payments()[0].payout.clone();
+    let paid = tokio::time::timeout(Duration::from_secs(20), pay(&mut alice))
+        .await
+        .expect("the retry returned")
+        .unwrap();
+    assert_eq!(paid.payout, recorded);
+    assert_eq!(paid.service, original_url);
+    assert_eq!(alice.balance(), Value(49_000));
+    assert_eq!(other_calls.load(Ordering::SeqCst), 0);
 }
 
 /// A coin the service's wallet no longer holds (its sigil can no longer
