@@ -44,7 +44,8 @@ fn genesis() -> glass_core::ledger::StateRoot {
 /// opens its keyfile.
 fn new_wallet(rng: &mut rand::rngs::StdRng) -> Wallet {
     let network = on_the_binarys_network(glass_core::ledger::LedgerConfig::new(WINDOW)).network();
-    Wallet::generate_at_with_window(rng, genesis(), WINDOW).on_network(network)
+    let genesis = glass_core::ledger::LedgerRef::genesis_of(&network);
+    Wallet::generate_at_with_window(rng, genesis, WINDOW).on_network(network)
 }
 
 /// Configure the binary's network with its pinned publisher, consensus
@@ -174,9 +175,9 @@ async fn glass(dir: &Path, keyfile: &Path, args: &[&str]) -> (bool, String, Stri
     .unwrap()
 }
 
-/// One payment on its own sigil: `send` then `finalise`, the sigil prepared
-/// over the range `vrpc` serves for the wallet's key from its anchor to the
-/// ledger state it holds.
+/// One payment on its own sigil: `send`, a catch-up over the range `vrpc`
+/// serves for the wallet's key from its anchor to the ledger state it holds,
+/// then `finalise`.
 fn pay(
     w: &mut Wallet,
     vrpc: &FullVrpc,
@@ -191,7 +192,10 @@ fn pay(
     let range = vrpc
         .range_non_inclusion_as_of(w.next_nullifier(), &w.anchor(), &w.ledger_state())
         .unwrap();
-    (coin, w.finalise(range).unwrap())
+    let to = range.range.tiles.last().unwrap().block.ledger();
+    let held = glass_core::relations::Chain::Extends(Default::default());
+    w.exclude(to, &range.range.tiles, held).unwrap();
+    (coin, w.finalise().unwrap())
 }
 
 fn save(path: &Path, wallet: &Wallet) {
@@ -223,7 +227,19 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
     let code = CoinCode::new(&coin).to_string();
     let root1 = {
         let mut v = vrpc.lock().await;
-        v.ingest_block(1, [bundle(vec![tx1.sigil])]);
+        let payload = bundle(vec![tx1.sigil]);
+        v.ingest_block(1, [payload.clone()]);
+        // What the node's scan loop would record for the block: its one
+        // publication under a made-up txid.
+        let indexed = PublishedBlock::scanned(
+            1,
+            [1u8; 32],
+            [("ab".repeat(32), payload.as_slice())],
+            &*v.ledger().lock().unwrap(),
+        );
+        for indexed in indexed {
+            index.record(indexed).unwrap();
+        }
         let publication = v.inclusion(tx1.sigil.nullifier()).unwrap();
         let chain = v
             .root_consistency_between(&alice.ledger_state(), &publication.root)
@@ -237,19 +253,7 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
     let (_, tx2) = pay(&mut alice, &*vrpc.lock().await, bob.opening(), Value(1));
     let root2 = {
         let mut v = vrpc.lock().await;
-        let payload = bundle(vec![tx2.sigil]);
-        v.ingest_block(2, [payload.clone()]);
-        // What the node's scan loop would record for the block: its one
-        // publication under a made-up txid.
-        let indexed = PublishedBlock::scanned(
-            2,
-            [2u8; 32],
-            [("ab".repeat(32), payload.as_slice())],
-            &*v.ledger().lock().unwrap(),
-        );
-        for indexed in indexed {
-            index.record(indexed).unwrap();
-        }
+        v.ingest_block(2, [bundle(vec![tx2.sigil])]);
         let publication = v.inclusion(tx2.sigil.nullifier()).unwrap();
         let chain = v
             .root_consistency_between(&root1, &publication.root)
@@ -269,8 +273,8 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
     save(&alice_key, &alice);
     save(&bob_key, &bob);
 
-    // Alice's coin proof for the older coin needs no service: the coin is
-    // timed at her current anchor, root 2.
+    // Alice's handoff of the older coin needs no service: it is a prepare
+    // proof of her first finalisation, and the coin is timed there, root 1.
     let (ok, proof, err) = glass(&dir, &alice_key, &["deliver", &code, "-"]).await;
     assert!(ok, "deliver failed: {err}");
 
@@ -303,17 +307,16 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
     )
     .await;
     assert!(ok, "receive failed: {err}");
-    // Alice's anchor attested at the tip, Bob moved there, and the coin's
-    // time placed from its own point.
+    // The coin's time attested by the tip, and Bob moved onto it.
     assert!(
         out.contains(&format!(
             "ledger state: advanced to root {}",
-            hex::encode(root3.digest())
+            hex::encode(root1.digest())
         )),
         "{out}"
     );
     assert!(out.contains("received 3; balance is now 3"), "{out}");
-    // The coin's time is root 2, whose block the index locates: the coin
+    // The coin's time is root 1, whose block the index locates: the coin
     // links to the sender's publication there.
     let txid = "ab".repeat(32);
     assert!(
@@ -324,7 +327,7 @@ async fn receiving_an_older_coin_places_its_time_in_the_receivers_history() {
     );
     let bob = load(&bob_key);
     assert_eq!(bob.balance(), Value(3));
-    assert_eq!(bob.ledger_state(), root3);
+    assert_eq!(bob.ledger_state(), root1);
     assert_eq!(bob.history()[0].txid, Some(txid.clone()));
     let (ok, out, _) = glass(&dir, &bob_key, &["history"]).await;
     assert!(ok && out.contains(&txid), "{out}");
@@ -385,7 +388,16 @@ async fn a_receiver_on_a_root_the_vrpc_never_had_is_told_so() {
         e.ingest_block(1, [bundle(vec![filler(7)])]);
         let root = e.ledger().lock().unwrap().root();
         let chain = e.root_consistency_between(&genesis(), &root).unwrap();
-        bob.update_ledger_state(root, &chain.proof).unwrap();
+        let range = e
+            .range_non_inclusion_as_of(bob.next_nullifier(), &bob.anchor(), &root)
+            .unwrap();
+        let to = range.range.tiles.last().unwrap().block.ledger();
+        bob.exclude(
+            to,
+            &range.range.tiles,
+            glass_core::relations::Chain::Extends(chain.proof),
+        )
+        .unwrap();
     }
     save(&bob_key, &bob);
 
@@ -527,7 +539,7 @@ async fn a_deferred_pull_explains_the_receivers_pending_ratchet() {
                 &bob.opening_at(0),
                 None,
                 &glass_wallet::message::CourierMessage::Handoff {
-                    handoff: CoinHandoff::Proof(Box::new(proof)),
+                    handoff: CoinHandoff::Coin(Box::new(proof)),
                 },
             )
             .unwrap(),

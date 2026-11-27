@@ -424,19 +424,27 @@ async fn pays_and_receives_through_the_service() {
         panic!("a download hands the proof back");
     };
     let completed = alice.coin_proof_for(1).await.unwrap().proof;
-    assert_eq!(completed.credited(), bob.wallet().received_coins()[1]);
+    let time = StateRoot::of(&completed.time().unwrap());
+    assert_eq!(
+        completed.coin.anchored(time),
+        bob.wallet().received_coins()[1]
+    );
     assert!(matches!(
         bob.receive(Origin::Direct(proof)).await,
         Err(Error::Wallet(WalletError::Balance(_)))
     ));
 
-    // The first coin, finalised by the earlier ratchet, is proven from the
-    // keyfile alone, under the later finalisation's sent coins and time.
+    // The first coin, finalised by the earlier ratchet, is handed over from
+    // the keyfile alone, under a prepare proof of its own finalisation and
+    // at its own time, not the later one's.
     let older = alice.coin_proof_for(0).await.unwrap();
-    assert_eq!(older.proof.index, 0);
-    assert_eq!(older.proof.sent_count, 2);
-    assert_eq!(older.proof.anchor, ratcheted.anchored_at);
-    assert!(MOCK.verify_coin(&older.proof));
+    assert_eq!(older.proof.opening.path.index, 0);
+    assert_eq!(
+        older.proof.prepared.statement.pending().n,
+        glass_core::parameters::SEND_SLOTS as u64
+    );
+    let time = older.proof.check(&MOCK).unwrap();
+    assert_ne!(StateRoot::of(&time), ratcheted.anchored_at);
 }
 
 #[tokio::test]
@@ -1774,9 +1782,8 @@ async fn a_stale_sigil_is_replaced_past_an_archive_range_that_does_not_verify() 
 
 /// A range between two given roots is taken from the service that has a
 /// good one. With the vRPC's range responses not decoding, the archive's
-/// serve both the sender, whose account's anchor is older than its stale
-/// sigil's and needs its own lifetime range, and the recipient, who opens
-/// a pending coin's exclusion root.
+/// serve both the sender, whose stale sigil's anchor is its account's, and
+/// the recipient, who opens a pending coin's anchor.
 #[tokio::test]
 async fn ranges_between_roots_are_served_past_a_malformed_vrpc_range() {
     let a = glass_core::parameters::MAX_ANCHOR_AGE;
@@ -1794,7 +1801,7 @@ async fn ranges_between_roots_are_served_past_a_malformed_vrpc_range() {
     let mut alice = WalletService::open(nodes.network.clone(), garbled(&nodes), Box::new(storage))
         .await
         .unwrap();
-    assert_ne!(alice.wallet().anchor(), StateRoot(stale.anchor));
+    assert_eq!(alice.wallet().anchor(), StateRoot(stale.anchor));
     let finalised = alice.publish().await.unwrap();
     assert!(finalised.resigned);
     let resigned = *alice.wallet().pending_sigil().unwrap();
@@ -1820,7 +1827,10 @@ async fn ranges_between_roots_are_served_past_a_malformed_vrpc_range() {
     let CoinHandoff::Pending(pending) = alice.handoff_for(0).await.unwrap() else {
         panic!("the payment is pending");
     };
-    assert_ne!(pending.prepared.end, nodes.network.genesis());
+    assert_ne!(
+        StateRoot(pending.sigil.anchor),
+        StateRoot::of(&nodes.network.genesis())
+    );
     let storage = MemoryStorage::new();
     storage.save(&bob.wallet().to_keyfile()).await.unwrap();
     let mut bob = WalletService::open(nodes.network.clone(), garbled(&nodes), Box::new(storage))
@@ -1924,7 +1934,10 @@ async fn a_pending_coin_is_taken_with_the_validator_route_out() {
     let CoinHandoff::Pending(pending) = alice.handoff_for(0).await.unwrap() else {
         panic!("the payment is pending");
     };
-    assert_ne!(pending.prepared.end, nodes.network.genesis());
+    assert_ne!(
+        StateRoot(pending.sigil.anchor),
+        StateRoot::of(&nodes.network.genesis())
+    );
     for landed in [false, true] {
         if landed {
             nodes.flush_and_scan().await;
@@ -1971,7 +1984,10 @@ async fn a_pending_coin_at_genesis_is_kept_with_the_validator_route_out() {
     let CoinHandoff::Pending(pending) = alice.handoff_for(0).await.unwrap() else {
         panic!("the payment is pending");
     };
-    assert_eq!(pending.prepared.end, nodes.network.genesis());
+    assert_eq!(
+        StateRoot(pending.sigil.anchor),
+        StateRoot::of(&nodes.network.genesis())
+    );
     let storage = MemoryStorage::new();
     storage.save(&bob.wallet().to_keyfile()).await.unwrap();
     let fault = Arc::new(PendingProofFault {
@@ -1984,7 +2000,7 @@ async fn a_pending_coin_at_genesis_is_kept_with_the_validator_route_out() {
         .await
         .unwrap();
     let mut changed = pending.clone();
-    changed.prepared.end_ordinal += 1;
+    changed.coin.prepared.proof = glass_core::relations::prepare::PrepareProof([1; 32]);
     assert!(matches!(
         bob.receive(Origin::Handoff(Handoff::Pending(changed)))
             .await,
@@ -2034,9 +2050,12 @@ async fn pending_coins_from_one_finalisation_are_kept_past_a_validator_without_t
     let CoinHandoff::Pending(second) = alice.handoff_for(1).await.unwrap() else {
         panic!("second payment is pending");
     };
-    assert_eq!(first.prepared, second.prepared);
-    assert_ne!(first.coin.identifier, second.coin.identifier);
-    assert_ne!(first.prepared.end, nodes.network.genesis());
+    assert_eq!(first.coin.prepared, second.coin.prepared);
+    assert_ne!(first.coin.coin.tag, second.coin.coin.tag);
+    assert_ne!(
+        StateRoot(first.sigil.anchor),
+        StateRoot::of(&nodes.network.genesis())
+    );
     let storage = MemoryStorage::new();
     storage.save(&bob.wallet().to_keyfile()).await.unwrap();
     let fault = Arc::new(PendingProofFault {
@@ -2054,7 +2073,7 @@ async fn pending_coins_from_one_finalisation_are_kept_past_a_validator_without_t
         .unwrap();
     assert_eq!(receipts.pending, 1);
     let mut changed = second.clone();
-    changed.prepared.end_ordinal += 1;
+    changed.coin.prepared.proof = glass_core::relations::prepare::PrepareProof([1; 32]);
     assert!(matches!(
         bob.receive(Origin::Handoff(Handoff::Pending(changed)))
             .await,
@@ -2196,8 +2215,8 @@ async fn a_pending_coin_is_handed_over_and_completed_by_the_payee() {
     // A pending coin whose receipt is not the pinned publisher's is refused,
     // and so is one whose coin is not in the sigil's state.
     let mut forged = pending.clone();
-    forged.receipt = PublisherKey::new(SecretKey::from_slice(&[0x44; 32]).unwrap())
-        .receipt(&pending.prepared.sigil);
+    forged.receipt =
+        PublisherKey::new(SecretKey::from_slice(&[0x44; 32]).unwrap()).receipt(&pending.sigil);
     courier
         .post(
             &request.mailbox(),
@@ -2206,7 +2225,7 @@ async fn a_pending_coin_is_handed_over_and_completed_by_the_payee() {
         )
         .unwrap();
     let mut inflated = pending.clone();
-    inflated.coin.amount = Value(99);
+    inflated.coin.coin.amount = Value(99);
     courier
         .post(
             &request.mailbox(),
@@ -2249,7 +2268,8 @@ async fn a_pending_coin_is_handed_over_and_completed_by_the_payee() {
     ));
     assert_eq!(alice.history()[0].status, Status::Delivered);
     let proven = alice.coin_proof_for(0).await.unwrap().proof;
-    assert_eq!(proven.credited(), bob.wallet().received_coins()[0]);
+    let time = StateRoot::of(&proven.time().unwrap());
+    assert_eq!(proven.coin.anchored(time), bob.wallet().received_coins()[0]);
     assert!(matches!(
         bob.receive(Origin::Handoff(Handoff::Proof(Box::new(proven))))
             .await,
@@ -3410,12 +3430,15 @@ async fn pending_coins_from_one_finalisation_require_the_verified_exclusion_ordi
     let CoinHandoff::Pending(second) = alice.handoff_for(1).await.unwrap() else {
         panic!("second payment is pending");
     };
-    assert_eq!(first.prepared, second.prepared);
-    assert_ne!(first.coin.identifier, second.coin.identifier);
-    assert!(first.prepared.end_ordinal > 0);
+    assert_eq!(first.coin.prepared, second.coin.prepared);
+    assert_ne!(first.coin.coin.tag, second.coin.coin.tag);
+    assert_ne!(
+        StateRoot(first.sigil.anchor),
+        StateRoot::of(&nodes.network.genesis())
+    );
 
     let mut changed = second.clone();
-    changed.prepared.end_ordinal -= 1;
+    changed.coin.prepared.proof = glass_core::relations::prepare::PrepareProof([1; 32]);
     assert!(matches!(
         bob.receive(Origin::Handoff(Handoff::Pending(changed.clone())))
             .await,
@@ -3432,7 +3455,7 @@ async fn pending_coins_from_one_finalisation_require_the_verified_exclusion_ordi
 
     // Try a different ordinal after warming the cache, so remembering the
     // first rejected statement cannot account for the second rejection.
-    changed.prepared.end_ordinal += 2;
+    changed.coin.prepared.proof = glass_core::relations::prepare::PrepareProof([2; 32]);
     assert!(matches!(
         bob.receive(Origin::Handoff(Handoff::Pending(changed)))
             .await,
@@ -3512,7 +3535,7 @@ async fn a_landed_pending_coin_is_credited_from_a_pruned_vrpc_alone() {
     };
     let mut bob = open_saved_wallet(pruned, &bob.wallet().to_keyfile()).await;
     let mut changed = pending.clone();
-    changed.prepared.end_ordinal += 1;
+    changed.coin.prepared.proof = glass_core::relations::prepare::PrepareProof([1; 32]);
     assert!(matches!(
         bob.receive(Origin::Handoff(Handoff::Pending(changed)))
             .await,
@@ -3581,11 +3604,11 @@ async fn a_handoff_is_readable_only_by_its_recipient_and_deleted_once_processed(
         .unwrap()
         .unwrap();
     // Nothing of the coin shows in what the courier holds.
-    assert!(!envelope.windows(32).any(|w| w == pending.coin.identifier));
+    assert!(!envelope.windows(32).any(|w| w == pending.coin.coin.tag));
     assert!(
         !envelope
             .windows(32)
-            .any(|w| w == pending.prepared.sent_root.0)
+            .any(|w| w == pending.coin.prepared.statement.pending().root)
     );
 
     // Carol holds the opening bytes, which anyone can post under, but not
@@ -3710,9 +3733,19 @@ async fn a_junk_handoff_with_a_genuine_receipt_does_not_block_the_genuine_one() 
     // The same sigil and receipt, and a coin that opens, under a proof
     // statement whose endpoint is not the sigil's: it fails verification.
     let mut junk = genuine.clone();
-    junk.prepared.end = StateRoot([9; 32]);
-    assert!(!MOCK.verify_prepared(&junk.prepared));
-    assert!(junk.opens_under(&junk.prepared.sent_root, junk.prepared.sent_count));
+    if let glass_core::relations::prepare::PrepareStatement::Sigil { anchor, .. } =
+        &mut junk.coin.prepared.statement
+    {
+        anchor.root = [9; 32];
+    }
+    assert!(!MOCK.verify_prepared(&junk.coin.prepared));
+    assert!(
+        junk.coin
+            .prepared
+            .statement
+            .pending()
+            .opens(&junk.coin.coin.outgoing_leaf(), &junk.coin.opening)
+    );
     // Listed before the genuine handoff, which the payer's pay posted.
     let now = unix_now();
     for age in [3, 2] {
@@ -5834,15 +5867,14 @@ mod tagged {
     use glass_core::account::AccountRecord;
     use glass_core::claim::coin::Coin;
     use glass_core::hash::Digest;
-    use glass_core::ledger::{
-        RangeNonInclusion, SigilInclusion, StateRoot, accumulator::HistoryExtension,
-        accumulator::ReceivedAbsence,
-    };
+    use glass_core::ledger::accumulator::ReceivedAbsence;
+    use glass_core::parameters::SEND_SLOTS;
     use glass_core::relations::{
-        AccountProver, Mock, RelationError,
-        coin::{CoinProof, CoinWitness},
-        prepare_sigil::PreparedSigil,
-        state_transition::{Account, AccountValidityProof},
+        AccountProver, Chain, Mock, RelationError,
+        coin::SentCoin,
+        prepare::{PrepareWitness, Prepared},
+        publication::Publication,
+        state_transition::{Account, AccountValidityProof, exclude::Exclusion},
     };
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5855,16 +5887,16 @@ mod tagged {
 
     impl AccountProver for Tagged {
         type AccountProof = (u8, <Mock as AccountProver>::AccountProof);
-        type SigilProof = <Mock as AccountProver>::SigilProof;
-        type CoinProof = <Mock as AccountProver>::CoinProof;
+        type PrepareProof = <Mock as AccountProver>::PrepareProof;
 
         fn genesis(
             &self,
             salt: Digest,
             state: AccountRecord,
             blind: u128,
+            seed: [u8; 32],
         ) -> Result<Account<Self>, RelationError> {
-            let account = self.0.genesis(salt, state, blind)?;
+            let account = self.0.genesis(salt, state, blind, seed)?;
             Ok(Account::from_transition(
                 account.state.clone(),
                 account.blind(),
@@ -5873,11 +5905,11 @@ mod tagged {
             ))
         }
 
-        fn update_ledger(
+        fn mint(
             &self,
             _: Account<Self>,
             _: AccountRecord,
-            _: impl Into<HistoryExtension>,
+            _: [u8; 32],
         ) -> Result<Account<Self>, RelationError> {
             unimplemented!("{UNUSED}")
         }
@@ -5886,7 +5918,30 @@ mod tagged {
             &self,
             _: Account<Self>,
             _: AccountRecord,
-            _: Coin,
+            _: &[Coin; SEND_SLOTS],
+            _: [u8; 32],
+        ) -> Result<Account<Self>, RelationError> {
+            unimplemented!("{UNUSED}")
+        }
+
+        fn exclude(
+            &self,
+            _: Account<Self>,
+            _: AccountRecord,
+            _: &Exclusion,
+            _: [u8; 32],
+        ) -> Result<Account<Self>, RelationError> {
+            unimplemented!("{UNUSED}")
+        }
+
+        fn ratchet(
+            &self,
+            _: &Prepared<Self>,
+            _: AccountRecord,
+            _: u128,
+            _: AccountRecord,
+            _: &Publication,
+            _: [u8; 32],
         ) -> Result<Account<Self>, RelationError> {
             unimplemented!("{UNUSED}")
         }
@@ -5895,40 +5950,21 @@ mod tagged {
             &self,
             _: Account<Self>,
             _: AccountRecord,
-            _: CoinProof<Self>,
+            _: &SentCoin<Self>,
             _: Digest,
-            _: ReceivedAbsence,
-            _: impl Into<HistoryExtension>,
+            _: &ReceivedAbsence,
+            _: &Chain,
+            _: [u8; 32],
         ) -> Result<Account<Self>, RelationError> {
             unimplemented!("{UNUSED}")
         }
 
-        fn ratchet(
-            &self,
-            _: Account<Self>,
-            _: AccountRecord,
-            _: u128,
-            _: &PreparedSigil<Self>,
-            _: &SigilInclusion,
-            _: impl Into<HistoryExtension>,
-            _: impl Into<HistoryExtension>,
-        ) -> Result<Account<Self>, RelationError> {
-            unimplemented!("{UNUSED}")
-        }
-
-        fn prepare_sigil(
+        fn prepare(
             &self,
             _: &Account<Self>,
-            _: u128,
-            _: glass_core::claim::sigil::Sigil,
-            _: StateRoot,
-            _: &RangeNonInclusion,
-            _: &HistoryExtension,
-        ) -> Result<PreparedSigil<Self>, RelationError> {
-            unimplemented!("{UNUSED}")
-        }
-
-        fn coin_proof(&self, _: CoinWitness<Self>) -> Result<CoinProof<Self>, RelationError> {
+            _: &PrepareWitness,
+            _: [u8; 32],
+        ) -> Result<Prepared<Self>, RelationError> {
             unimplemented!("{UNUSED}")
         }
 
@@ -5940,11 +5976,7 @@ mod tagged {
                     .verify_account(&proof.with_relation::<Mock>(relation))
         }
 
-        fn verify_prepared(&self, _: &PreparedSigil<Self>) -> bool {
-            unimplemented!("{UNUSED}")
-        }
-
-        fn verify_coin(&self, _: &CoinProof<Self>) -> bool {
+        fn verify_prepared(&self, _: &Prepared<Self>) -> bool {
             unimplemented!("{UNUSED}")
         }
     }
@@ -11262,13 +11294,17 @@ async fn deliver_and_receive_move_proofs_through_the_courier() {
     );
     let code = alice.history()[0].coin_code();
     let mut unknown = alice.coin_proof(code).await.unwrap().proof;
-    unknown.anchor = StateRoot([0xab; 32]);
+    if let glass_core::relations::prepare::PrepareStatement::Finalised(finalisation) =
+        &mut unknown.prepared.statement
+    {
+        finalisation.published.root = [0xab; 32];
+    }
     post_ahead(
         &courier,
         &to,
         &[sealed(
             &request.opening,
-            CoinHandoff::Proof(Box::new(unknown)),
+            CoinHandoff::Coin(Box::new(unknown)),
         )],
     );
     courier.post(&to, b"not a coin proof", unix_now()).unwrap();
@@ -11426,14 +11462,14 @@ async fn a_failing_courier_entry_does_not_block_the_ones_after_it() {
     // being confused with a proof-service verification failure.
     let mut invalid = proof.clone();
     invalid.coin.amount = Value(1);
-    assert!(!MOCK.verify_coin(&invalid));
+    assert!(invalid.check(&MOCK).is_err());
     // Mallory's entries are listed first.
     post_ahead(
         &courier,
         &to,
         &[
-            sealed(&request.opening, CoinHandoff::Proof(Box::new(invalid))),
-            sealed(&request.opening, CoinHandoff::Proof(Box::new(proof))),
+            sealed(&request.opening, CoinHandoff::Coin(Box::new(invalid))),
+            sealed(&request.opening, CoinHandoff::Coin(Box::new(proof))),
         ],
     );
 
@@ -12395,7 +12431,6 @@ async fn a_gift_is_paid_to_a_throwaway_account_and_swept_into_a_wallet() {
         },
         rejects: false,
         reblind: false,
-        rejects_coins: false,
         refuses_genesis: false,
     };
     assert_eq!(
@@ -14637,7 +14672,7 @@ async fn pending_node_consistency_failures_survive_retry_and_reload() {
         .unwrap();
     bob.receive(Origin::Handoff(pending)).await.unwrap();
     let saved = bob.wallet().to_keyfile();
-    let end = alice.wallet().pending_prepared().unwrap().end;
+    let end = StateRoot(alice.wallet().pending_sigil().unwrap().anchor);
     nodes.flush_and_scan().await;
     alice.ratchet().await.unwrap();
     let publication = alice.wallet().anchor();
@@ -14849,10 +14884,10 @@ async fn a_wallet_ahead_of_its_vrpc_syncs_receives_and_publishes() {
         .handoff_for(alice.history().last().unwrap().id)
         .await
         .unwrap();
-    let CoinHandoff::Proof(ref proof) = handoff else {
+    let CoinHandoff::Coin(ref proof) = handoff else {
         panic!("completed handoff");
     };
-    let anchor = proof.anchor;
+    let anchor = StateRoot::of(&proof.time().unwrap());
     // One more block reaches the archive, and the validator with it, but
     // not the vRPC.
     let lagging = nodes
@@ -14966,10 +15001,10 @@ async fn a_completed_handoff_is_credited_under_a_vrpc_ahead_of_the_validator() {
         .handoff_for(alice.history().last().unwrap().id)
         .await
         .unwrap();
-    let CoinHandoff::Proof(ref proof) = handoff else {
+    let CoinHandoff::Coin(ref proof) = handoff else {
         panic!("completed handoff");
     };
-    let anchor = proof.anchor;
+    let anchor = StateRoot::of(&proof.time().unwrap());
     // One more block reaches the vRPC before the validator, which attests
     // from the archive's ledger.
     let payload =
@@ -15584,7 +15619,7 @@ async fn replacement_handoffs_complete_in_session_and_after_reopen() {
     let before_landing = bob.receive(Origin::Courier).await.unwrap();
     assert_eq!(before_landing.rejected, 1);
     assert_eq!(before_landing.pending, 1);
-    assert_eq!(bob.wallet().incoming()[0].pending.prepared.sigil, new);
+    assert_eq!(bob.wallet().incoming()[0].pending.sigil, new);
     nodes.flush_and_scan().await;
     assert_eq!(
         bob.receive(Origin::Courier).await.unwrap().received.len(),
@@ -15708,12 +15743,18 @@ async fn unknown_pending_endpoints_are_not_persisted_or_marked_seen() {
     let CoinHandoff::Pending(mut unknown) = alice.handoff_for(0).await.unwrap() else {
         panic!("pending");
     };
-    unknown.prepared.end = StateRoot([42; 32]);
     // The current recursive stub permits this crafted statement. Even a
     // correctly signed receipt must not allow its unknown root into storage.
-    unknown.prepared.sigil.anchor = unknown.prepared.end.digest();
-    unknown.receipt = PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap())
-        .receipt(&unknown.prepared.sigil);
+    if let glass_core::relations::prepare::PrepareStatement::Sigil { anchor, .. } =
+        &mut unknown.coin.prepared.statement
+    {
+        anchor.root = [42; 32];
+        unknown.sigil.anchor = StateRoot::of(anchor).digest();
+    }
+    unknown.coin.prepared.proof =
+        glass_core::relations::prepare::PrepareProof(unknown.coin.prepared.statement.digest());
+    unknown.receipt =
+        PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap()).receipt(&unknown.sigil);
     courier
         .post(
             &bob.opening().mailbox(),
@@ -15891,7 +15932,7 @@ async fn landed_handoffs_bypass_a_full_unrelated_incoming_queue() {
         inner: ReqwestTransport::new(),
         mode: format!(
             "/consistency-roots/{}/{}",
-            hex::encode(pending.prepared.end.digest()),
+            hex::encode(StateRoot(pending.sigil.anchor).digest()),
             hex::encode(published_at.digest())
         ),
         active: AtomicBool::new(true),
@@ -16058,8 +16099,8 @@ async fn rejected_pending_receipts_name_the_pinned_key_and_are_consumed() {
     let CoinHandoff::Pending(mut pending) = alice.handoff_for(0).await.unwrap() else {
         panic!("pending");
     };
-    pending.receipt = PublisherKey::new(SecretKey::from_slice(&[0x44; 32]).unwrap())
-        .receipt(&pending.prepared.sigil);
+    pending.receipt =
+        PublisherKey::new(SecretKey::from_slice(&[0x44; 32]).unwrap()).receipt(&pending.sigil);
     let handoff = CoinHandoff::Pending(pending);
     let mut bob = open_saved_wallet(
         Network {
@@ -16598,7 +16639,7 @@ async fn withdrawal_polling_isolates_invalid_replies_and_checks_payouts() {
     let other_key = BridgeKey::new(SecretKey::from_slice(&[4; 32]).unwrap());
     let mut alice = glass_wallet::Wallet::generate_at_with_window(
         &mut rand::make_rng(),
-        StateRoot::genesis(),
+        glass_core::ledger::LedgerRef::genesis(),
         B,
     );
     alice.mint(Value(30_000)).unwrap();
@@ -17905,7 +17946,7 @@ async fn a_wallet_made_on_another_network_is_not_opened() {
     .unwrap();
     assert!(matches!(created.binding, Binding::Offline { .. }));
     assert_eq!(made.wallet().network(), first.id());
-    assert_eq!(made.wallet().anchor(), first.genesis());
+    assert_eq!(made.wallet().anchor(), StateRoot::of(&first.genesis()));
     let keyfile = made.wallet().to_keyfile();
 
     // The same network opens it, as before.
@@ -18093,7 +18134,7 @@ async fn a_wallet_is_not_made_without_the_keys_its_network_identity_covers() {
     .await
     .unwrap();
     assert!(matches!(created.binding, Binding::Offline { .. }));
-    assert_eq!(made.wallet().anchor(), l2.genesis());
+    assert_eq!(made.wallet().anchor(), StateRoot::of(&l2.genesis()));
     let partial = Network {
         vrpc: Some("http://127.0.0.1:1".into()),
         ..l2.clone()
@@ -18995,7 +19036,7 @@ async fn a_withdraw_killed_before_signing_is_unmade_and_withdrawn_once_when_repe
     let (stored, token) = killed_withdraw(&mut nodes, "/status").await;
     let left = stored_wallet(&stored).await;
     assert_eq!(left.interrupted_payment(), Some(&[0][..]));
-    assert_eq!(left.sent_coins().len(), 1);
+    assert_eq!(left.sent_coins().len(), glass_core::parameters::SEND_SLOTS);
     assert_eq!(left.withdrawals().len(), 1);
     assert!(left.used_withdrawal_token(&token));
     assert!(!left.ratchet_pending());
@@ -19034,7 +19075,7 @@ async fn a_withdraw_killed_before_signing_is_unmade_and_withdrawn_once_when_repe
     ));
     // One coin was finalised, and the wallet as stored says the same.
     let after = stored_wallet(&stored).await;
-    assert_eq!(after.sent_coins().len(), 1);
+    assert_eq!(after.sent_coins().len(), glass_core::parameters::SEND_SLOTS);
     assert_eq!(after.finalised_coins().count(), 1);
     assert_eq!(after.withdrawals().len(), 1);
     assert_eq!(after.balance(), Value(8_000));
@@ -19531,7 +19572,7 @@ async fn a_pay_killed_before_signing_is_unmade_and_paid_once_when_repeated() {
     let (stored, recipients) = killed_pay(&nodes, "/status").await;
     let left = stored_wallet(&stored).await;
     assert_eq!(left.interrupted_payment(), Some(&[0][..]));
-    assert_eq!(left.sent_coins().len(), 1);
+    assert_eq!(left.sent_coins().len(), glass_core::parameters::SEND_SLOTS);
     assert!(!left.ratchet_pending());
     assert_eq!(left.balance(), Value(9));
 
@@ -19559,7 +19600,7 @@ async fn a_pay_killed_before_signing_is_unmade_and_paid_once_when_repeated() {
     ));
     // One coin was finalised, and the wallet as stored says the same.
     let after = stored_wallet(&stored).await;
-    assert_eq!(after.sent_coins().len(), 1);
+    assert_eq!(after.sent_coins().len(), glass_core::parameters::SEND_SLOTS);
     assert_eq!(after.finalised_coins().count(), 1);
     assert_eq!(after.balance(), Value(9));
     assert_eq!(after.interrupted_payment(), None);

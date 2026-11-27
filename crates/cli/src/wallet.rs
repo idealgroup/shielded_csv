@@ -309,8 +309,8 @@ enum Commands {
     /// Ratchet. The account anchors at the publication's root, and the
     /// payments it finalised are confirmed, ready for `deliver`.
     Ratchet,
-    /// Move the trusted ledger state up to the vRPC's root, as the validator
-    /// attests it: the spec's Update ledger state.
+    /// Catch the account up to the vRPC's root, as the validator attests it:
+    /// Exclude steps from its anchor.
     UpdateLedgerState,
     /// Hand a payment's recipient-sealed coin handoff over: to a courier
     /// (`http(s)://…`), into a file, or to stdout (`-`). Without a
@@ -657,7 +657,7 @@ async fn init(
     storage: Box<FileStorage>,
     keyfile: &std::path::Path,
 ) -> anyhow::Result<WalletService> {
-    let genesis = network.genesis();
+    let genesis = glass_core::ledger::StateRoot::of(&network.genesis());
     let (wallet, created) = WalletService::create(network, ReqwestTransport::shared(), storage)
         .await
         .map_err(|e| match e {
