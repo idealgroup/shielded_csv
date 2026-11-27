@@ -504,6 +504,7 @@ record `type ‖ length ‖ value` with type and length in Lightning's BigSize
 | 9 | card | empty: the request is a contact card, which names no amount or memo |
 | 10 | signature | 64 bytes, required: BIP340 by `Q` over the request hash |
 | 12 | deployment | 32 bytes, required: the deployment's full `NetworkId` |
+| 15 | identity | 32 bytes: the payee's account identity, which opts the request in to [note-derived coins](#note-derived-addresses) |
 
 Types appear in strictly increasing order, once each; an unknown even type is
 refused and an unknown odd type skipped, so later versions can add optional
@@ -555,13 +556,40 @@ card only). The record is odd, so a wallet that does not know it still pays a
 card as a request.
 Editing a request's terms signs it again under a fresh nonce
 (`WalletService::resign`), with every other term it carries: courier, amount,
-memo, the card mark and any record the wallet does not know. Every request the
+memo, the card mark, the identity and any record the wallet does not know. Every request the
 wallet signs goes through one helper (`Wallet::sign_request`), so a card whose
 courier is changed stays a card, and a term added later is carried too.
 
 A typed request must use the dedicated fields for the courier, amount,
-memo and card mark. The wallet rejects those types in the extension records before
+memo, card mark and identity. The wallet rejects those types in the extension records before
 debiting so the payment uses the signed terms.
+
+### Note-derived addresses
+
+A payer may send a **note** with a coin, at most 2048 bytes and opaque to the
+wallet, sealed with the coin in every courier handoff of it
+(`Recipient::note`, `CourierMessage::NotedHandoff`). A request carrying the
+type 15 record binds the two: a coin paid to it with a note pays not the
+request's address `b` but the address that exact note derives under the
+identity the record names (`PaymentRequest::address_for`,
+`Address::of_note`; pinned in tests):
+
+```
+note blind = H(0x16 ‖ note)                      // hash_bytes takes the length too
+recipient  = H(0x14 ‖ identity ‖ note blind)     // Address::open(identity, note blind)
+```
+
+The coin, its identifier and the receive relation are unchanged: the relation
+checks `recipient = H(0x14 ‖ identity ‖ blind)` for the blind the payee
+supplies, which here is the note blind instead of a seed-derived
+`H(0x03 ‖ seed ‖ i_le)`. The two tags keep a note blind from ever being an
+address blind, so a note never names an issued address. The handoff still
+goes to the request's mailbox `H(0x04 ‖ Q ‖ b)`. Without the record, or
+without a note, the coin pays `b` as any other. The record is odd, so a
+wallet that does not know it pays the request at `b`; it is signed with the
+rest, so it cannot be added, changed or dropped without the payee's key.
+What a payee accepts, and what publishing its identity reveals, is in
+[wallet](wallet.md#notes-with-coins).
 
 ## Account backups
 
@@ -727,14 +755,15 @@ the same values.
   in `crates/core/src/resource/id.rs` (`tag`). Two preimages of one length,
   such as a sparse Merkle tree base node and a sigil's signing message at 65
   bytes each, are then different hashes whatever their contents. Values
-  `0x01` to `0x15` are the account-side ones, given where each is described:
+  `0x01` to `0x16` are the account-side ones, given where each is described:
   the identity, address and key derivations, a sigil's signing message,
-  receipts, the backup keys, the MMR root, withdrawals and the faucet token
-  key. That range also holds `0x13`, the message a validator's block
+  receipts, the backup keys, the MMR root, withdrawals, the faucet token
+  key and the note blind (`0x16`, [note-derived
+  addresses](#note-derived-addresses)). That range also holds `0x13`, the message a validator's block
   signature is over (`validator.rs`). `0x0a`, `0x0b` and `0x0c` are retired
   and never reused: the backup upload message, the per-seed contact key and
   the request message they tagged moved to the courier's tagged hashes and
-  per-address keys. `0x16` to `0x1f` are unassigned. The ledger-side tags
+  per-address keys. `0x17` to `0x1f` are unassigned. The ledger-side tags
   start at `0x20`:
 
   | Tag | Preimage after the tag | Function |

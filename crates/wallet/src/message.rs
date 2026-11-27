@@ -58,7 +58,17 @@ pub enum CourierMessage<P: AccountProver = Mock> {
         card: Box<PaymentRequest>,
         attribution: Vec<u8>,
     },
+    /// A coin with a note from its payer to its payee
+    /// ([`crate::service::Recipient::note`]), sealed with it: at most
+    /// [`MAX_NOTE_BYTES`], opaque to the wallet.
+    NotedHandoff {
+        handoff: CoinHandoff<P>,
+        note: Vec<u8>,
+    },
 }
+
+/// The longest note a payer can send with a coin.
+pub const MAX_NOTE_BYTES: usize = 2048;
 
 /// [`CourierMessage`] as it is encoded: cards and requests as their text.
 #[derive(Serialize, Deserialize)]
@@ -97,6 +107,11 @@ enum Wire<P: AccountProver> {
         handoff: CoinHandoff<P>,
         card: String,
         attribution: Vec<u8>,
+    },
+    // Last, so the other variants keep their encodings.
+    NotedHandoff {
+        handoff: CoinHandoff<P>,
+        note: Vec<u8>,
     },
 }
 
@@ -154,6 +169,15 @@ impl<P: AccountProver> CourierMessage<P> {
                 card: text(card)?,
                 attribution: attribution.clone(),
             },
+            Self::NotedHandoff { handoff, note } => {
+                if note.len() > MAX_NOTE_BYTES {
+                    return None;
+                }
+                Wire::NotedHandoff {
+                    handoff: handoff.clone(),
+                    note: note.clone(),
+                }
+            }
         }))
     }
 
@@ -204,6 +228,10 @@ impl<P: AccountProver> CourierMessage<P> {
                 card: Box::new(card(&text)?),
                 attribution,
             },
+            Wire::NotedHandoff { handoff, note } if note.len() <= MAX_NOTE_BYTES => {
+                Self::NotedHandoff { handoff, note }
+            }
+            Wire::NotedHandoff { .. } => return None,
         })
     }
 }

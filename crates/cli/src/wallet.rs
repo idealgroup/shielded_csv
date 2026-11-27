@@ -1018,6 +1018,7 @@ fn recipients(
                 expect: None,
                 require_unpaid: false,
                 listed: None,
+                note: None,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;

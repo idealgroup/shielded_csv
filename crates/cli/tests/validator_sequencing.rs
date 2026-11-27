@@ -306,6 +306,7 @@ async fn pay(
                 expect: None,
                 require_unpaid: false,
                 listed: None,
+                note: None,
             }],
             Duration::from_secs(60),
             |_| {

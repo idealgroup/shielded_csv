@@ -2309,6 +2309,7 @@ impl GlassWallet {
                     }),
                     require_unpaid: input.require_unpaid,
                     listed,
+                    note: None,
                 })
             })
             .collect::<Result<Vec<_>, glass_wallet::service::Error>>()

@@ -125,20 +125,26 @@ struct PreparedDelivery<P: AccountProver> {
     sender: Option<PrivateKey>,
     /// The card to attach, for a payee that is no contact.
     card: Option<PaymentRequest>,
+    /// The note that goes with the coin ([`Recipient::note`]).
+    note: Option<Vec<u8>>,
 }
 
-/// The message handing over `handoff`, with `card` if one is attached.
+/// The message handing over `handoff`: with its payer's note if it has one
+/// ([`Recipient::note`]), else with `card` if one is attached. A payment with
+/// a note shares no card ([`WalletService::pay`]), so the two never meet.
 fn handoff_message<P: AccountProver>(
     handoff: CoinHandoff<P>,
     card: Option<PaymentRequest>,
+    note: Option<Vec<u8>>,
 ) -> CourierMessage<P> {
-    match card {
-        Some(card) => CourierMessage::CardedHandoff {
+    match (note, card) {
+        (Some(note), _) => CourierMessage::NotedHandoff { handoff, note },
+        (None, Some(card)) => CourierMessage::CardedHandoff {
             handoff,
             card: Box::new(card),
             attribution: Vec::new(),
         },
-        None => CourierMessage::Handoff { handoff },
+        (None, None) => CourierMessage::Handoff { handoff },
     }
 }
 
@@ -548,6 +554,16 @@ pub struct Recipient {
     /// dismissed introduction since is not paid from a row that still shows
     /// it. `None` checks no listing.
     pub listed: Option<Listed>,
+    /// A note for the payee, sealed with the coin in every handoff of it
+    /// ([`crate::message::CourierMessage::NotedHandoff`]) and kept with the
+    /// coin on both sides ([`crate::Wallet::note`]): what a service paid this
+    /// way needs to know about the payment. At most
+    /// [`crate::message::MAX_NOTE_BYTES`]; it goes only in an anonymous
+    /// handoff through a courier with no card, so a payment that would tell
+    /// its sender or carry a card (`tell_sender`, `attach_card`, `expect`)
+    /// is refused ([`Error::InvalidNote`]), and a noted coin is never handed
+    /// over as a file, which carries no note.
+    pub note: Option<Vec<u8>>,
 }
 
 /// Where a request paid from a listing was listed ([`Recipient::listed`]).
@@ -840,6 +856,12 @@ pub enum Error {
     /// A payment intent was empty, too long
     /// ([`crate::wallet::INTENT_ID_BYTES`]), or named twice in one `pay`.
     InvalidIntent,
+    /// A note was longer than [`crate::message::MAX_NOTE_BYTES`], asked
+    /// for with a payment that would tell its sender or carry a card
+    /// (`tell_sender`, `attach_card`, or the reviewed [`Disclosure`] that
+    /// stands in for them), or with a payment handed over other than
+    /// through a courier: a file handoff carries no note.
+    InvalidNote,
     /// A `pay` or `withdraw` was refused, and made nothing, because an
     /// earlier one never returned (the process was killed, a browser tab
     /// closed) after its sigil was signed: the payments `ids` were made then
@@ -869,6 +891,11 @@ pub enum Error {
     BackupConflict,
     /// The backup is larger than the courier keeps (`413`).
     BackupTooLarge,
+    /// The backup at the courier is an earlier state of this wallet holding
+    /// a pending coin sent with a note that this wallet has no room to take
+    /// over yet ([`WalletService::back_up`]): it is left in place until the
+    /// coins this wallet has pending land or are dropped.
+    BackupAwaitsIncoming,
     /// A keyfile is already in storage.
     WalletExists(String),
     AddressNotIssued {
@@ -1093,6 +1120,11 @@ impl std::fmt::Display for Error {
                 "a payment intent is 1 to {} bytes, and is named once in a payment",
                 crate::wallet::INTENT_ID_BYTES
             ),
+            Error::InvalidNote => write!(
+                f,
+                "a payment note is at most {} bytes, and goes only with an anonymous payment handed over through a courier",
+                crate::message::MAX_NOTE_BYTES
+            ),
             Error::PaymentInterrupted { ids } => write!(
                 f,
                 "nothing was paid now: an earlier pay or withdraw was cut short after it signed, \
@@ -1119,6 +1151,12 @@ impl std::fmt::Display for Error {
             Error::BackupTooLarge => write!(
                 f,
                 "the wallet's backup is larger than the courier keeps; its keyfile still holds it all"
+            ),
+            Error::BackupAwaitsIncoming => write!(
+                f,
+                "the backup at the courier holds a pending coin sent with a note that this copy of \
+                 the wallet has no room for while its own pending coins wait to land; it was left \
+                 in place and is replaced once they land or are dropped"
             ),
             Error::WalletExists(at) => write!(f, "a wallet already exists at {at}"),
             Error::AddressNotIssued { index, issued } => write!(
@@ -1475,6 +1513,16 @@ impl Requested {
     }
 }
 
+/// The mailbox a coin arrived at: the issued index it was collected under
+/// and its opening, carried along the receive path so that nothing on it
+/// looks the index up again ([`Wallet::index_of_mailbox`] derives a key per
+/// issued address).
+#[derive(Debug, Clone, Copy)]
+struct At {
+    index: u32,
+    opening: MailboxOpening,
+}
+
 /// What a pull did with an entry it opened.
 enum Taken {
     /// Listed for the user, and left in the courier meanwhile: skipped for
@@ -1731,14 +1779,7 @@ impl<P: AccountProver> PreparedGiftSweep<P> {
             None => {
                 let amount = to.amount_to_pay(Some(service.wallet.balance()))?;
                 let courier = to.courier.clone().ok_or(Error::NoDestination)?;
-                service.create_coin(
-                    to.opening,
-                    amount,
-                    Some(courier.clone()),
-                    Some(courier),
-                    false,
-                    None,
-                )?;
+                service.create_coin(to, None, amount, Some(courier), false, None)?;
             }
         }
         service.wallet.finalise(range)?;
@@ -2427,7 +2468,9 @@ impl<P: AccountProver> WalletService<P> {
     /// coins received at its address, which a verified proof credited,
     /// and those handed over pending their sigil, from this wallet's own
     /// history, whatever was recorded of it elsewhere. A request issued
-    /// again at the same address shares its payments.
+    /// again at the same address shares its payments. It goes by the
+    /// address each coin pays: a coin paid to the address its note derives
+    /// ([`Self::new_noted_request`]) does not count.
     pub fn request_status(&self, request: &PaymentRequest) -> RequestStatus {
         let address = request.opening.address();
         let payments: Vec<(u64, Value)> = self
@@ -2531,12 +2574,26 @@ impl<P: AccountProver> WalletService<P> {
     /// A payment to the same `b` through another mailbox does not count,
     /// since anyone can name `b` with a key of their own, and its handoff
     /// never reached this request's mailbox.
+    ///
+    /// A noted coin to a request that carries its payee's identity pays the
+    /// address its note derives, not `b` ([`PaymentRequest::address_for`]),
+    /// and counts as a payment to the request all the same: this wallet made
+    /// it for that mailbox, and its handoff went there.
     pub fn has_paid(&self, opening: &MailboxOpening) -> bool {
-        self.wallet.history().iter().any(|t| {
-            t.direction == Direction::Sent
-                && t.counterparty == opening.address()
-                && t.recipient_opening == Some(*opening)
-        })
+        self.wallet
+            .history()
+            .iter()
+            .any(|t| self.paid_to(t, opening))
+    }
+
+    /// Whether `t` is a payment this wallet sent to the request whose
+    /// opening is `opening` ([`Self::has_paid`]): to its address, or to the
+    /// one the note it was sent with derives, with its handoff to the
+    /// request's mailbox.
+    pub(crate) fn paid_to(&self, t: &Transfer, opening: &MailboxOpening) -> bool {
+        t.direction == Direction::Sent
+            && t.recipient_opening == Some(*opening)
+            && (t.counterparty == opening.address() || self.wallet.note(&t.coin).is_some())
     }
 
     /// Whether the receipt for the pending sigil is held: every
@@ -2619,6 +2676,71 @@ impl<P: AccountProver> WalletService<P> {
     ) -> Result<PaymentRequest, Error> {
         self.new_address().await?;
         self.request_at(self.wallet.addresses_issued() - 1, amount, memo)
+    }
+
+    /// A payment request on a fresh address, as [`Self::new_request`], that
+    /// opts in to note-derived coins: it carries this account's identity
+    /// ([`PaymentRequest::identity`]), so a coin paid to it with a note
+    /// ([`Recipient::note`]) pays the address that note derives
+    /// ([`Address::of_note`]), and the address's mailbox takes such coins
+    /// ([`Wallet::accept_noted_at`]). The opt-in is saved with the address,
+    /// before the request is handed out. The request publishes the
+    /// account's identity to whoever holds it (docs/wallet.md, Notes with
+    /// coins), and is a standing one: coins paid to it this way do not
+    /// count toward its status ([`Self::request_status`]).
+    pub async fn new_noted_request(
+        &mut self,
+        amount: Option<Value>,
+        memo: Option<String>,
+    ) -> Result<PaymentRequest, Error> {
+        self.settle().await?;
+        let before = self.wallet.clone();
+        self.wallet.new_address();
+        let index = self.wallet.addresses_issued() - 1;
+        self.wallet.accept_noted_at(index)?;
+        self.persist_or_restore(before).await?;
+        Ok(self.wallet.signed_noted_request(
+            self.network.chain,
+            index,
+            self.network.courier.clone(),
+            amount,
+            memo,
+        )?)
+    }
+
+    /// Let the mailbox of the already-issued address at `index` take
+    /// note-derived coins ([`Wallet::accept_noted_at`]), saved before this
+    /// returns, as [`Self::new_noted_request`] opts in a fresh one; nothing
+    /// changes, and nothing is saved, if it already does.
+    pub async fn accept_noted_at(&mut self, index: u32) -> Result<(), Error> {
+        self.address_at(index)?;
+        if self.wallet.accepts_noted_at(index) {
+            return Ok(());
+        }
+        self.settle().await?;
+        let before = self.wallet.clone();
+        self.wallet.accept_noted_at(index)?;
+        self.persist_or_restore(before).await
+    }
+
+    /// A payment request on the already-issued address at `index`, as
+    /// [`Self::request_at`], that carries this account's identity
+    /// ([`Wallet::signed_noted_request`]): the address's mailbox must take
+    /// note-derived coins ([`Self::accept_noted_at`]).
+    pub fn noted_request_at(
+        &self,
+        index: u32,
+        amount: Option<Value>,
+        memo: Option<String>,
+    ) -> Result<PaymentRequest, Error> {
+        self.address_at(index)?;
+        Ok(self.wallet.signed_noted_request(
+            self.network.chain,
+            index,
+            self.network.courier.clone(),
+            amount,
+            memo,
+        )?)
     }
 
     /// A payment request on the already-issued address at `index`, naming
@@ -2754,6 +2876,7 @@ impl<P: AccountProver> WalletService<P> {
             expect: None,
             require_unpaid: false,
             listed: None,
+            note: None,
         };
         self.pay(vec![recipient], timeout, sleep).await
     }
@@ -2943,7 +3066,9 @@ impl<P: AccountProver> WalletService<P> {
 
     async fn receive_gift(&mut self) -> Result<(), Error> {
         self.check_gift_unswept().await?;
-        self.receive(Origin::Courier).await?;
+        // Boxed: a receive's state is large, and unboxed it would sit in the
+        // sweep's future, which a test holds on its thread's stack.
+        Box::pin(self.receive(Origin::Courier)).await?;
         if self.wallet.balance() == Value::default() {
             return Err(Error::NothingToSweep);
         }
@@ -3038,6 +3163,7 @@ impl<P: AccountProver> WalletService<P> {
                 expect: None,
                 require_unpaid: false,
                 listed: None,
+                note: None,
             };
             // A sweep is resumed from the gift account's saved state, not
             // by its payment's id: its failure is the cause itself.
@@ -3146,14 +3272,7 @@ impl<P: AccountProver> WalletService<P> {
         // `pay`, whichever front end asks.
         let amount = to.amount_to_pay(Some(amount))?;
         let before = self.wallet.clone();
-        let code = self.create_coin(
-            to.opening,
-            amount,
-            to.courier.clone(),
-            to.courier.clone(),
-            false,
-            None,
-        )?;
+        let code = self.create_coin(to, None, amount, to.courier.clone(), false, None)?;
         self.tombstone_paid(to);
         self.persist_or_restore(before).await?;
         self.forget_requests().await;
@@ -3165,19 +3284,24 @@ impl<P: AccountProver> WalletService<P> {
         })
     }
 
-    /// The coin, in memory only, its proof routed to `courier`; `requested`
-    /// is the courier its payment request named. The payment records the
-    /// contact it goes to ([`Self::payee_at`]).
+    /// The coin paying `request`, in memory only, its proof routed to
+    /// `courier`, with the courier the request named recorded beside it. It
+    /// pays the request's address, or, with `note` at a request that carries
+    /// its payee's identity, the address the note derives
+    /// ([`PaymentRequest::address_for`]); the handoff goes to the request's
+    /// mailbox either way. The payment records the contact it goes to
+    /// ([`Self::payee_at`]).
     fn create_coin(
         &mut self,
-        to: MailboxOpening,
+        request: &PaymentRequest,
+        note: Option<&[u8]>,
         amount: Value,
         courier: Option<String>,
-        requested: Option<String>,
         tell_sender: bool,
         shared_card: Option<u32>,
     ) -> Result<CoinCode, Error> {
-        let coin = self.wallet.send(to.address(), amount)?;
+        let (to, requested) = (request.opening, request.courier.clone());
+        let coin = self.wallet.send(request.address_for(note), amount)?;
         let now = self.now();
         let told = tell_sender.then(|| self.sender_card(&to)).flatten();
         let card_shared = told.is_none() && shared_card.is_some();
@@ -3287,6 +3411,29 @@ impl<P: AccountProver> WalletService<P> {
             id.is_empty() || id.len() > crate::wallet::INTENT_ID_BYTES || intents[..i].contains(id)
         }) {
             return Err(Error::InvalidIntent);
+        }
+        // A note goes only in an anonymous courier handoff with no card,
+        // judged by what the payment would disclose: a reviewed disclosure
+        // (`expect`) stands in for `tell_sender` and `attach_card`
+        // ([`Self::apply_disclosure`]). One that would tell the sender or
+        // carry a card, reviewed or asked for, is refused whole, before
+        // anything is made, never carried out without it; the sharing
+        // setting alone (`attach_card: None`) gives a noted payment none.
+        if recipients.iter().any(|r| {
+            let (tells, card) = match r.expect {
+                Some(Disclosure { tell, attach_card }) => (tell.is_some(), attach_card),
+                None => (r.tell_sender, r.attach_card == Some(true)),
+            };
+            r.note.as_ref().is_some_and(|note| {
+                note.len() > crate::message::MAX_NOTE_BYTES
+                    || tells
+                    || card
+                    || r.destination
+                        .as_ref()
+                        .is_some_and(|d| !matches!(d, Destination::Courier(_)))
+            })
+        }) {
+            return Err(Error::InvalidNote);
         }
         self.settle().await?;
         let unmade = self.unmake_interrupted();
@@ -3549,7 +3696,8 @@ impl<P: AccountProver> WalletService<P> {
         let mut cards = Vec::with_capacity(recipients.len());
         for recipient in &recipients {
             let told = recipient.tell_sender && self.sender_card(&recipient.to.opening).is_some();
-            cards.push(if told {
+            // A note goes to a service, which has no use for the card.
+            cards.push(if told || recipient.note.is_some() {
                 None
             } else {
                 self.card_to_share(&recipient.to.opening, recipient.attach_card)
@@ -3564,11 +3712,14 @@ impl<P: AccountProver> WalletService<P> {
                 Destination::Courier(url) => Some(url.clone()),
                 _ => None,
             };
+            // A noted coin to a request that carries its payee's identity
+            // pays the address the note derives; its handoff still goes to
+            // the request's mailbox.
             if let Err(e) = self.create_coin(
-                recipient.to.opening,
+                &recipient.to,
+                recipient.note.as_deref(),
                 *amount,
                 courier,
-                recipient.to.courier.clone(),
                 recipient.tell_sender,
                 card,
             ) {
@@ -3576,6 +3727,10 @@ impl<P: AccountProver> WalletService<P> {
                 return Err(e);
             }
             self.wallet.intend_last_transfer(recipient.intent.clone());
+            if let Some(note) = &recipient.note {
+                let coin = self.wallet.last_transfer().expect("just recorded").coin;
+                self.wallet.keep_note(coin, note.clone());
+            }
             self.tombstone_paid(&recipient.to);
             ids.push(self.wallet.last_transfer().expect("just recorded").id);
         }
@@ -4751,6 +4906,12 @@ impl<P: AccountProver> WalletService<P> {
     /// never ahead of the keyfile, which the next session opening it would
     /// refuse as a conflict. The keyfile is read with this service's prover,
     /// whose proofs it holds.
+    ///
+    /// A backup that is an earlier state of this wallet is replaced only
+    /// once this wallet has taken over what of it is not otherwise kept
+    /// ([`Self::take_over`]): its pending coins that carry a note, and its
+    /// kept proofs. That change is saved first, and the backup uploaded is
+    /// the one of the merged state.
     pub async fn back_up(&mut self) -> Result<(), Error> {
         let Some(url) = self.network.backup.clone() else {
             return Ok(());
@@ -4763,25 +4924,43 @@ impl<P: AccountProver> WalletService<P> {
         let Some(committed) = self.committed.as_ref().filter(|_| self.backup_due) else {
             return Ok(());
         };
-        let wallet =
+        let mut wallet =
             Wallet::from_keyfile_with_prover(&committed.keyfile, self.wallet.prover().clone())?;
         let client = self.courier_client(&url)?;
         let key = wallet.backup_key();
         let signing_key = wallet.backup_signing_key();
-        let backup = wallet.seal_backup(&mut rand::make_rng());
+        let mut backup = wallet.seal_backup(&mut rand::make_rng());
         let mut known = self.backed_up;
         for _ in 0..2 {
             let previous = match known {
                 Some(previous) => previous,
                 None => match client.backup(&signing_key).await? {
                     None => ZERO_DIGEST,
-                    Some(held) => match wallet.open_backup(&held) {
-                        Ok(theirs) if theirs == wallet || theirs.precedes(&wallet) => {
-                            backup_digest(&held)
+                    Some(held) => {
+                        let earlier = match wallet.open_backup(&held) {
+                            Ok(theirs) if theirs == wallet => None,
+                            Ok(theirs) if theirs.precedes(&wallet) => Some(Box::new(theirs)),
+                            Err(WalletError::OlderBackup) => None,
+                            _ => return Err(Error::BackupConflict),
+                        };
+                        // Saved before anything is uploaded: what is
+                        // uploaded is what storage holds. Boxed, so the
+                        // backup's future stays small.
+                        if let Some(theirs) = earlier
+                            && Box::pin(self.take_over(theirs)).await?
+                        {
+                            let committed = self
+                                .committed
+                                .as_ref()
+                                .expect("a save that succeeded commits its keyfile");
+                            wallet = Wallet::from_keyfile_with_prover(
+                                &committed.keyfile,
+                                self.wallet.prover().clone(),
+                            )?;
+                            backup = wallet.seal_backup(&mut rand::make_rng());
                         }
-                        Err(WalletError::OlderBackup) => backup_digest(&held),
-                        _ => return Err(Error::BackupConflict),
-                    },
+                        backup_digest(&held)
+                    }
                 },
             };
             let signature = wallet.sign_backup(client.origin(), &previous, &backup);
@@ -4803,6 +4982,64 @@ impl<P: AccountProver> WalletService<P> {
             }
         }
         Err(Error::BackupConflict)
+    }
+
+    /// Take over from `theirs`, a backup this wallet is about to replace,
+    /// which opens with this wallet's key and is an earlier state of it
+    /// ([`Wallet::precedes`]), what replacing it would otherwise lose: each
+    /// pending coin of it that carries a note, and each proof it kept for a
+    /// note ([`Wallet::kept_proofs`]). `precedes` does not compare pending
+    /// coins, since a wallet rightly drops one that never lands, so a copy
+    /// that never took a noted handoff replaces the backup of the copy that
+    /// took it; the note is in no other place a restore reads. Each coin goes
+    /// through the wallet's pending intake, under the mailbox it was taken
+    /// at ([`Wallet::receive_pending_with_note`]): one the wallet holds as
+    /// the same candidate, has credited, or no longer opens (an opt-in
+    /// `precedes` keeps, so that does not happen to one of an earlier
+    /// state) is not taken. One the incoming bounds have no room for stops
+    /// the takeover, nothing taken, and the backup is not replaced
+    /// ([`Error::BackupAwaitsIncoming`]): its note is in no other place, so
+    /// the backup holding it stays until this wallet's pending coins land or
+    /// are dropped and the next upload takes it over. A kept proof is taken
+    /// while there is room ([`Wallet::take_over_proof`]) and otherwise left
+    /// out: it only spares the coin a lookup of its publication, which
+    /// completes it, or its payer hands it over again. What was taken is saved
+    /// ([`Self::persist_or_restore`]), a failed save being the error, before
+    /// the backup is replaced. A candidate of theirs that this wallet holds
+    /// as the same candidate but with no note gives it its note, as the
+    /// pending intake does for any duplicate handoff, under the same
+    /// capacity rule; one held with another note keeps its own. Ordinary pending coins are not taken over:
+    /// one the other copy holds reaches this one from its payer, who hands
+    /// it over again. True if anything was taken.
+    async fn take_over(&mut self, theirs: Box<Wallet<P>>) -> Result<bool, Error> {
+        let before = self.wallet.clone();
+        let mut taken = false;
+        for incoming in theirs.incoming().iter().filter(|i| i.note.is_some()) {
+            match self.wallet.receive_pending_with_note(
+                incoming.pending.clone(),
+                incoming.posted_at,
+                incoming.note.clone(),
+                incoming.noted_at,
+            ) {
+                // Newly kept, or held here with no note and given theirs.
+                Ok(new) => taken |= new,
+                // No room is no answer: replacing the backup would lose the
+                // note, so it stays until there is room.
+                Err(WalletError::IncomingFull) => {
+                    self.wallet = before;
+                    return Err(Error::BackupAwaitsIncoming);
+                }
+                // Refused for what it is: credited here, no longer opening.
+                Err(_) => {}
+            }
+        }
+        for proof in theirs.kept_proofs() {
+            taken |= self.wallet.take_over_proof(proof.clone());
+        }
+        if taken {
+            self.persist_or_restore(before).await?;
+        }
+        Ok(taken)
     }
 
     /// Prove the next nullifier unspent over the whole lifetime of the
@@ -5312,7 +5549,9 @@ impl<P: AccountProver> WalletService<P> {
                 let sender = transfer
                     .sender_card
                     .map(|index| self.wallet.mailbox_key(index));
-                let message = handoff_message(handoff.clone(), self.attached_card(&transfer)?);
+                let note = self.wallet.note(&transfer.coin).map(<[u8]>::to_vec);
+                let message =
+                    handoff_message(handoff.clone(), self.attached_card(&transfer)?, note);
                 let posted = self
                     .courier_client(&url)?
                     .send(&opening, sender.as_ref(), &message)
@@ -5345,6 +5584,11 @@ impl<P: AccountProver> WalletService<P> {
         transfer: &Transfer,
         handoff: CoinHandoff<P>,
     ) -> Result<DetachedHandoff, Error> {
+        // A file carries no note either, and the payee of a noted coin
+        // needs its note: such a coin goes only through a courier.
+        if self.wallet.note(&transfer.coin).is_some() {
+            return Err(Error::InvalidNote);
+        }
         let opening = transfer
             .recipient_opening
             .ok_or(Error::NoOpening(transfer.id))?;
@@ -5511,14 +5755,20 @@ impl<P: AccountProver> WalletService<P> {
                         None => None,
                     };
                     let opening = transfer
+                        .as_ref()
                         .and_then(|t| t.recipient_opening)
                         .ok_or(Error::NoOpening(id))?;
+                    let note = transfer
+                        .as_ref()
+                        .and_then(|t| wallet.wallet.note(&t.coin))
+                        .map(<[u8]>::to_vec);
                     Ok::<_, Error>(PreparedDelivery {
                         proof: wallet.delivery_proof(id)?,
                         client: wallet.courier_client(&courier)?,
                         sender: sender_card.map(|index| wallet.wallet.mailbox_key(index)),
                         card,
                         opening,
+                        note,
                     })
                 })();
                 match prepared {
@@ -5539,6 +5789,7 @@ impl<P: AccountProver> WalletService<P> {
             let message = handoff_message(
                 CoinHandoff::Proof(Box::new(prepared.proof.clone())),
                 prepared.card.clone(),
+                prepared.note.clone(),
             );
             let result = prepared
                 .client
@@ -5896,6 +6147,10 @@ impl<P: AccountProver> WalletService<P> {
             }
         }
         let role = self.wallet.contacts().role(index);
+        let at = At {
+            index,
+            opening: mailbox.opening,
+        };
         let arrival = Arrival {
             courier: courier.to_string(),
             index,
@@ -5903,9 +6158,39 @@ impl<P: AccountProver> WalletService<P> {
             posted_at: entry.posted_at,
         };
         match (sender, message) {
+            // A noted handoff for a coin to another address than the
+            // mailbox's own, at a mailbox that does not take note-derived
+            // coins, is left on the courier for the session, neither taken
+            // nor deleted. Its payer may hold a request this mailbox opted
+            // in for that this wallet no longer knows of: one issued, or
+            // opted in, after the backup this wallet was restored from was
+            // written, and lost before the next upload. Deleting it would destroy
+            // that payment; left, it is taken by a later session once the
+            // address is opted in again ([`Self::accept_noted_at`]), or
+            // expires there. Every such handoff is left alike, whether or
+            // not its note opens its coin under this account's identity, so
+            // what becomes of the entry does not tell that the mailbox is
+            // this account's. A coin already credited is a copy, and goes
+            // as any copy does.
+            (_, CourierMessage::NotedHandoff { handoff, .. })
+                if handoff.coin().recipient != at.opening.address()
+                    && !self.wallet.accepts_noted_at(index)
+                    && !self.wallet.has_received(&handoff.coin().identifier) =>
+            {
+                Ok(Taken::Kept)
+            }
+            (_, CourierMessage::NotedHandoff { handoff, note }) => {
+                let mut received = self
+                    .take_handoff(handoff, at, entry.posted_at, Some(note))
+                    .await?;
+                if let Some(received) = &mut received {
+                    received.from = sender;
+                }
+                Ok(Taken::Done(received.map(Box::new)))
+            }
             (_, CourierMessage::Handoff { handoff }) => {
                 let mut received = self
-                    .take_handoff(handoff, mailbox.opening, entry.posted_at)
+                    .take_handoff(handoff, at, entry.posted_at, None)
                     .await?;
                 if let Some(received) = &mut received {
                     received.from = sender;
@@ -5915,7 +6200,7 @@ impl<P: AccountProver> WalletService<P> {
             (None, CourierMessage::CardedHandoff { handoff, card, .. }) => {
                 let identifier = handoff.coin().identifier;
                 let mut received = self
-                    .take_handoff(handoff, mailbox.opening, entry.posted_at)
+                    .take_handoff(handoff, at, entry.posted_at, None)
                     .await?;
                 // The coin is kept even if the card is not: it must be a
                 // card ([`Self::card_refused`]: marked as one, for this
@@ -6163,25 +6448,173 @@ impl<P: AccountProver> WalletService<P> {
 
     /// Act on a coin handed to the mailbox of `mailbox`: credit a coin proof,
     /// keep a pending coin and credit it if its sigil has landed. A coin
-    /// already received is dropped without work, as a copy.
+    /// already received is dropped without work, as a copy. A coin proof a
+    /// mailbox that takes note-derived coins refuses is refused all the
+    /// same, and may be kept by the wallet for its note ([`Self::keep_refused`]).
     async fn take_handoff(
         &mut self,
         handoff: CoinHandoff<P>,
-        mailbox: MailboxOpening,
+        at: At,
         posted_at: u64,
+        note: Option<Vec<u8>>,
     ) -> Result<Option<Received>, Error> {
         if self.wallet.has_received(&handoff.coin().identifier) {
             return Ok(None);
         }
         match handoff {
             CoinHandoff::Pending(pending) => {
-                self.keep_pending(*pending, Some(posted_at), Some(mailbox))
+                self.keep_pending(*pending, Some(posted_at), Some(at), note)
                     .await
             }
-            CoinHandoff::Proof(proof) => self
-                .receive_handoff(Handoff::Proof(proof), Some(mailbox), None)
-                .await
-                .map(Some),
+            // Boxed: the pull's future, which holds this one, stays small.
+            CoinHandoff::Proof(proof) => Box::pin(self.take_proof(proof, at, note)).await,
+        }
+    }
+
+    /// [`Self::take_handoff`] of a coin proof: credited through
+    /// [`Self::receive_handoff`], and, refused at a mailbox that takes
+    /// note-derived coins, refused all the same but perhaps kept by the
+    /// wallet for its note ([`Self::keep_refused`]).
+    async fn take_proof(
+        &mut self,
+        proof: Box<CoinProof<P>>,
+        at: At,
+        note: Option<Vec<u8>>,
+    ) -> Result<Option<Received>, Error> {
+        // A coin to the mailbox's own address is taken: no check here.
+        let refused_here = proof.coin.recipient != at.opening.address()
+            && self.wallet.accepts_noted_at(at.index)
+            && self
+                .check_payee(&proof.coin, Some(at), note.as_deref())
+                .is_err();
+        let kept = refused_here.then(|| proof.clone());
+        let result =
+            Box::pin(self.receive_handoff(Handoff::Proof(proof), Some(at), None, note)).await;
+        let refused = matches!(
+            result,
+            Err(Error::Wallet(WalletError::Balance(
+                BalanceError::WrongRecipient
+            )))
+        );
+        if let Some(proof) = kept.filter(|_| refused) {
+            // A proof to be kept that could not be saved leaves its entry
+            // where it is, for a later pull: the storage error is the
+            // entry's outcome.
+            Box::pin(self.keep_refused(*proof)).await?;
+        }
+        result.map(Some)
+    }
+
+    /// Keep `proof`, a completed coin proof a mailbox that takes
+    /// note-derived coins refused ([`Self::check_payee`]), for the note that
+    /// may open it to come with a pending handoff of the same coin
+    /// ([`Wallet::keep_proof`]). Kept only if it passes every check a credit
+    /// makes but the opening: the coin is not credited here, nor kept
+    /// already; the proof is of this network's window and not one that
+    /// failed before ([`ProofsSeen`]); its anchor is a root the validator
+    /// attests or one such a root extends, placed in this wallet's history
+    /// ([`Self::attest_anchor`]); and it verifies. Every coin such a mailbox
+    /// refuses goes through these same checks, whatever its recipient: one to
+    /// another issued address of this wallet is never opened by a note and
+    /// ages out of the set. Nothing here touches the courier: the entry is
+    /// refused and deleted as any refused entry is, whatever this does. So a
+    /// proof whose anchor cannot be placed now is not kept, rather than left
+    /// on the courier to be tried again, which would make what becomes of
+    /// the entry depend on the ledger services. Nor is the wallet moved onto
+    /// the root the anchor's check reached. The set is saved without making
+    /// the backup due ([`Self::persist_metadata_or_restore`]), so no upload
+    /// follows from a refused entry: it reaches the backup with the next
+    /// one. A proof not kept is no error; one to be kept whose save fails
+    /// returns that error, so its entry is neither deleted nor counted
+    /// refused, and a later pull keeps it: that depends only on the proof
+    /// and on storage, never on whose address the coin pays.
+    async fn keep_refused(&mut self, proof: CoinProof<P>) -> Result<(), Error> {
+        let identifier = proof.coin.identifier;
+        if self.network.validator.is_none()
+            || self.wallet.has_received(&identifier)
+            || self
+                .wallet
+                .kept_proofs()
+                .iter()
+                .any(|kept| kept.coin.identifier == identifier)
+            || proof.uniqueness_window != self.network.consensus.uniqueness_window
+        {
+            return Ok(());
+        }
+        let hash = hash_bytes(&glass_core::wire::encode(&proof));
+        if self.proofs_seen.failed(&hash) {
+            return Ok(());
+        }
+        let unmoved = self.wallet.clone();
+        let placed = self.attest_anchor(&proof, None).await;
+        self.wallet = unmoved;
+        if placed.is_err() {
+            return Ok(());
+        }
+        if !self.wallet.prover().verify_coin(&proof) {
+            self.proofs_seen.verify_failed(hash);
+            return Ok(());
+        }
+        let before = self.wallet.clone();
+        if self.wallet.keep_proof(proof) {
+            self.persist_metadata_or_restore(before).await?;
+        }
+        Ok(())
+    }
+
+    /// Credit `pending`'s coin, which came to `mailbox` with `note`, from a
+    /// proof of it kept for its note ([`Self::keep_refused`]), if one is
+    /// kept for that very candidate ([`Wallet::kept_proof_for`]), through
+    /// the credit any proof takes ([`Self::receive_handoff`]), so its
+    /// publication need not be found. `None` if none is kept or it did not
+    /// credit: one refused for what it is (it does not verify, its coin is
+    /// credited or does not open) is forgotten; one that could not be
+    /// checked now (a service out or answering with evidence that does not
+    /// verify, the anchor not placeable, a save that failed) is kept for the
+    /// next pass.
+    async fn credit_kept(
+        &mut self,
+        pending: &PendingCoin<P>,
+        mailbox: Option<At>,
+        note: Option<Vec<u8>>,
+    ) -> Option<Received> {
+        let proof = self.wallet.kept_proof_for(pending)?;
+        let identifier = proof.coin.identifier;
+        match self
+            .receive_handoff(Handoff::Proof(Box::new(proof)), mailbox, None, note)
+            .await
+        {
+            Ok(received) => Some(received),
+            // Only what is wrong with the proof or its coin: the proof does
+            // not verify, is of another window or failed before
+            // (`CoinProofRejected`), the coin is credited already, its
+            // recipient does not open, or it would overflow the balance.
+            // What a service answered (`InvalidProof`, an unchainable root,
+            // a relation refusing evidence it supplied) or a service being
+            // out keeps the proof, which was verified when it was kept.
+            Err(
+                Error::Wallet(
+                    WalletError::BadCoinProof
+                    | WalletError::CoinProofRejected
+                    | WalletError::Unfinalised
+                    | WalletError::Balance(
+                        BalanceError::WrongRecipient
+                        | BalanceError::AlreadyReceived
+                        | BalanceError::Overflow,
+                    ),
+                )
+                | Error::Balance(
+                    BalanceError::WrongRecipient
+                    | BalanceError::AlreadyReceived
+                    | BalanceError::Overflow,
+                ),
+            ) => {
+                if self.wallet.drop_kept_proof(&identifier) {
+                    let _ = self.persist_metadata().await;
+                }
+                None
+            }
+            Err(_) => None,
         }
     }
 
@@ -6203,7 +6636,8 @@ impl<P: AccountProver> WalletService<P> {
         &mut self,
         pending: PendingCoin<P>,
         posted_at: Option<u64>,
-        mailbox: Option<MailboxOpening>,
+        mailbox: Option<At>,
+        note: Option<Vec<u8>>,
     ) -> Result<Option<Received>, Error> {
         let key = self.network.pinned_publisher().ok_or(Error::MissingConfig(
             "the network's publisher key, which signs receipts, is required to take a pending \
@@ -6212,7 +6646,13 @@ impl<P: AccountProver> WalletService<P> {
         if !verify_receipt(&PublicKey(key), &pending.prepared.sigil, &pending.receipt) {
             return Err(Error::PendingReceiptRejected);
         }
-        self.check_payee(pending.coin.recipient, mailbox)?;
+        let noted = self.check_payee(&pending.coin, mailbox, note.as_deref())?;
+        // The note that opens a note-derived coin is its own, whatever note
+        // this handoff came with.
+        let (note, noted_at) = match noted {
+            Some((index, opening)) => (Some(opening), Some(index)),
+            None => (note, None),
+        };
         if self.wallet.has_received(&pending.coin.identifier) {
             return Err(WalletError::Balance(BalanceError::AlreadyReceived).into());
         }
@@ -6256,7 +6696,7 @@ impl<P: AccountProver> WalletService<P> {
             // nothing kept pending or cached. One not landed still needs
             // the endpoint attested and opened.
             Err(unopened) if proofs::inconclusive(&unopened) => {
-                return match self.credit_landed(&proofs, pending).await {
+                return match self.credit_landed(&proofs, pending, mailbox, note).await {
                     Ok(Some(received)) => Ok(Some(received)),
                     Ok(None) => Err(unopened),
                     Err(e) if proofs::inconclusive(&e) => Err(unopened),
@@ -6272,7 +6712,12 @@ impl<P: AccountProver> WalletService<P> {
             self.proofs_seen.verify_succeeded(&pending.prepared);
         }
         let before = self.wallet.clone();
-        match self.wallet.receive_pending(pending.clone(), posted_at) {
+        match self.wallet.receive_pending_with_note(
+            pending.clone(),
+            posted_at,
+            note.clone(),
+            noted_at,
+        ) {
             Ok(_) => {
                 // An earlier save may have failed after changing in-memory
                 // state. Confirm durability even when the coin was already kept.
@@ -6282,7 +6727,7 @@ impl<P: AccountProver> WalletService<P> {
             Err(WalletError::IncomingFull) => {
                 // The queue bounds retained preconfirmations, not settled
                 // payments. A landed handoff needs no incoming slot.
-                self.credit_landed(&proofs, pending)
+                self.credit_landed(&proofs, pending, mailbox, note)
                     .await?
                     .ok_or(WalletError::IncomingFull.into())
                     .map(Some)
@@ -6294,12 +6739,18 @@ impl<P: AccountProver> WalletService<P> {
     /// Credit a pending coin whose sigil has landed, without keeping it:
     /// its proof is completed from the publication
     /// ([`Self::complete_pending_proof`]) and credited as a proof handed
-    /// over whole. `None` if no service has the publication.
+    /// over whole, at the mailbox it came to, if any. `None` if no service
+    /// has the publication.
     async fn credit_landed(
         &mut self,
         proofs: &Proofs,
         pending: PendingCoin<P>,
+        mailbox: Option<At>,
+        note: Option<Vec<u8>>,
     ) -> Result<Option<Received>, Error> {
+        if let Some(received) = Box::pin(self.credit_kept(&pending, mailbox, note.clone())).await {
+            return Ok(Some(received));
+        }
         let Some(publication) = proofs
             .candidate_publication(
                 &pending.nullifier(),
@@ -6316,32 +6767,85 @@ impl<P: AccountProver> WalletService<P> {
         // asks no service to attest it again.
         self.receive_handoff(
             Handoff::Proof(Box::new(proof)),
-            None,
+            mailbox,
             Some(publication.attested),
+            note,
         )
         .await
         .map(Some)
     }
 
-    /// Whether a coin paying `recipient` is for this wallet. One that
+    /// Whether `coin`, which came with `note`, is for this wallet. One that
     /// arrived in a mailbox must pay that mailbox's own address: `mailbox`
     /// is the opening of a mailbox the wallet issued and collects, so the
     /// address it opens to is one of the wallet's, and a coin for any other
     /// is refused without scanning the issued addresses. One handed over
     /// with no mailbox must pay an address the wallet issued.
+    ///
+    /// A mailbox that takes note-derived coins
+    /// ([`Wallet::accept_noted_at`]) also takes a coin to the address its
+    /// note derives under this account's identity ([`Address::of_note`]),
+    /// and nothing else (a coin to another issued address of this wallet is
+    /// refused there, whatever note comes with it, as at any other mailbox
+    /// but its own): the note that opens it is the one it came with,
+    /// or that of a pending handoff of it this mailbox took
+    /// ([`Wallet::saved_noted`]). Any other coin there is refused alike
+    /// ([`BalanceError::WrongRecipient`], and its entry deleted), whether its
+    /// recipient is another issued address, an address unknown here, or one
+    /// its note does not open: nothing a courier sees tells those apart. A
+    /// bare proof of a note-derived coin with no such candidate is refused
+    /// too; the wallet may keep the proof itself, whatever its recipient, for
+    /// a pending handoff that brings its note ([`Self::keep_refused`]).
+    /// No other mailbox takes one, so a coin posted
+    /// to a mailbox does not tell, by being taken, that the mailbox is of
+    /// the account a published identity names; a pull leaves a noted
+    /// handoff for another address there on the courier rather than refuse
+    /// it, since the opt-in may be one this wallet lost
+    /// ([`Self::take_message`]). A coin handed over with no
+    /// mailbox is taken as note-derived only from the note of a pending
+    /// handoff of it already taken, whose acceptance it inherits.
+    ///
+    /// `Some` for a note-derived coin: the issued index of the mailbox that
+    /// takes it and the note that opens it.
     fn check_payee(
         &self,
-        recipient: Address,
-        mailbox: Option<MailboxOpening>,
-    ) -> Result<(), Error> {
-        let ours = match mailbox {
-            Some(opening) => opening.address() == recipient,
-            None => self.wallet.index_of_address(recipient).is_some(),
-        };
-        if ours {
-            Ok(())
-        } else {
-            Err(WalletError::Balance(BalanceError::WrongRecipient).into())
+        coin: &glass_core::claim::coin::Coin,
+        mailbox: Option<At>,
+        note: Option<&[u8]>,
+    ) -> Result<Option<(u32, Vec<u8>)>, Error> {
+        let refused = || Err(WalletError::Balance(BalanceError::WrongRecipient).into());
+        let recipient = coin.recipient;
+        match mailbox {
+            Some(at) if at.opening.address() == recipient => Ok(None),
+            Some(At { index, .. }) => {
+                // A coin to an issued address is taken at that address's
+                // own mailbox only, never as note-derived at another.
+                if !self.wallet.accepts_noted_at(index)
+                    || self.wallet.index_of_address(recipient).is_some()
+                {
+                    return refused();
+                }
+                if let Some(note) = note
+                    && self
+                        .wallet
+                        .opening_blind(recipient, Some((index, note)))
+                        .is_some()
+                {
+                    return Ok(Some((index, note.to_vec())));
+                }
+                match self
+                    .wallet
+                    .saved_noted(&coin.identifier, recipient, Some(index))
+                {
+                    Some(saved) => Ok(Some(saved)),
+                    None => refused(),
+                }
+            }
+            None if self.wallet.index_of_address(recipient).is_some() => Ok(None),
+            None => match self.wallet.saved_noted(&coin.identifier, recipient, None) {
+                Some(saved) => Ok(Some(saved)),
+                None => refused(),
+            },
         }
     }
 
@@ -6423,6 +6927,27 @@ impl<P: AccountProver> WalletService<P> {
             receipts.pending = self.wallet.incoming().len();
             return Ok(receipts);
         }
+        // A candidate whose proof was kept for its note is credited from
+        // that proof, its publication not sought.
+        let kept: Vec<_> = self
+            .wallet
+            .incoming()
+            .iter()
+            .filter(|i| self.wallet.kept_proof_for(&i.pending).is_some())
+            .map(|i| (i.pending.clone(), i.note.clone()))
+            .collect();
+        for (pending, note) in kept {
+            if self.wallet.has_received(&pending.coin.identifier) {
+                continue;
+            }
+            if let Some(received) = Box::pin(self.credit_kept(&pending, None, note)).await {
+                receipts.received.push(received);
+            }
+        }
+        if self.wallet.incoming().is_empty() {
+            receipts.pending = 0;
+            return Ok(receipts);
+        }
         let mut sigils = Vec::new();
         for incoming in self.wallet.incoming() {
             let key = (
@@ -6445,10 +6970,7 @@ impl<P: AccountProver> WalletService<P> {
                         .candidate_expiry(&nullifier, end, self.network.consensus)
                         .await?
                     {
-                        CandidateExpiry::Expired => {
-                            receipts.rejected += self.wallet.drop_incoming(&sigil).len();
-                            self.persist().await?;
-                        }
+                        CandidateExpiry::Expired => self.drop_dead(&sigil, &mut receipts).await?,
                         CandidateExpiry::Unavailable => receipts.deferred += 1,
                         CandidateExpiry::Live => {}
                     }
@@ -6470,8 +6992,7 @@ impl<P: AccountProver> WalletService<P> {
                         .candidate_expiry(&nullifier, end, self.network.consensus)
                         .await;
                     if matches!(expiry, Ok(CandidateExpiry::Expired)) {
-                        receipts.rejected += self.wallet.drop_incoming(&sigil).len();
-                        self.persist().await?;
+                        self.drop_dead(&sigil, &mut receipts).await?;
                     } else {
                         receipts.deferred += 1;
                     }
@@ -6480,18 +7001,17 @@ impl<P: AccountProver> WalletService<P> {
                 Err(e) => return Err(e),
             };
             if !publication.proof.matches_sigil(&sigil) {
-                receipts.rejected += self.wallet.drop_incoming(&sigil).len();
-                self.persist().await?;
+                self.drop_dead(&sigil, &mut receipts).await?;
                 continue;
             }
-            let coins: Vec<PendingCoin<P>> = self
+            let coins: Vec<_> = self
                 .wallet
                 .incoming()
                 .iter()
                 .filter(|i| i.pending.prepared.sigil == sigil && i.pending.prepared.end == end)
-                .map(|i| i.pending.clone())
+                .map(|i| (i.pending.clone(), i.note.clone()))
                 .collect();
-            for pending in coins {
+            for (pending, note) in coins {
                 let proof = match Self::complete_pending_proof(
                     pending.clone(),
                     &publication,
@@ -6499,9 +7019,12 @@ impl<P: AccountProver> WalletService<P> {
                 ) {
                     Ok(proof) => proof,
                     Err(Error::Wallet(WalletError::CoinProofRejected)) => {
-                        self.wallet.drop_incoming_coin(&pending);
-                        self.persist().await?;
-                        receipts.rejected += 1;
+                        if self.wallet.drop_incoming_coin(&pending) {
+                            self.persist().await?;
+                            receipts.rejected += 1;
+                        } else {
+                            receipts.deferred += 1;
+                        }
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -6511,6 +7034,7 @@ impl<P: AccountProver> WalletService<P> {
                         Handoff::Proof(Box::new(proof)),
                         None,
                         Some(publication.attested),
+                        note,
                     )
                     .await
                 {
@@ -6533,9 +7057,12 @@ impl<P: AccountProver> WalletService<P> {
                             | BalanceError::Overflow,
                         ),
                     ) => {
-                        self.wallet.drop_incoming_coin(&pending);
-                        self.persist().await?;
-                        receipts.rejected += 1;
+                        if self.wallet.drop_incoming_coin(&pending) {
+                            self.persist().await?;
+                            receipts.rejected += 1;
+                        } else {
+                            receipts.deferred += 1;
+                        }
                     }
                     Err(e) => return Err(e),
                 }
@@ -6543,6 +7070,28 @@ impl<P: AccountProver> WalletService<P> {
         }
         receipts.pending = self.wallet.incoming().len();
         Ok(receipts)
+    }
+
+    /// Drop the candidates of `sigil`, which can no longer land, counting
+    /// them rejected, and save. One whose coin has a kept proof is held
+    /// ([`Wallet::drop_incoming`]) and counted deferred: the proof may still
+    /// credit the coin, and only the candidate holds the note that opens it.
+    async fn drop_dead(&mut self, sigil: &Sigil, receipts: &mut Receipts) -> Result<(), Error> {
+        let before = self
+            .wallet
+            .incoming()
+            .iter()
+            .filter(|i| &i.pending.prepared.sigil == sigil)
+            .count();
+        let dropped = self.wallet.drop_incoming(sigil).len();
+        receipts.rejected += dropped;
+        if dropped < before {
+            receipts.deferred += 1;
+        }
+        if dropped > 0 {
+            self.persist().await?;
+        }
+        Ok(())
     }
 
     /// Advance the wallet's trusted ledger state to `new_root`, verifying it
@@ -6737,29 +7286,30 @@ impl<P: AccountProver> WalletService<P> {
             CoinHandoff::Pending(pending) => Handoff::Pending(pending),
             CoinHandoff::Proof(proof) => Handoff::Proof(proof),
         };
-        self.receive_by_hand(handoff, Some(opening), sender).await
+        self.receive_by_hand(handoff, Some(At { index, opening }), sender)
+            .await
     }
 
     async fn receive_by_hand(
         &mut self,
         handoff: Handoff<P>,
-        mailbox: Option<MailboxOpening>,
+        mailbox: Option<At>,
         sender: Option<ContactId>,
     ) -> Result<Receipts, Error> {
         if let Handoff::Pending(pending) = handoff {
-            let received = self
-                .keep_pending(*pending, None, mailbox)
-                .await?
-                .map(|mut received| {
-                    received.from = sender;
-                    received
-                });
+            let received =
+                self.keep_pending(*pending, None, mailbox, None)
+                    .await?
+                    .map(|mut received| {
+                        received.from = sender;
+                        received
+                    });
             let mut receipts = self.complete_incoming().await?;
             receipts.received.extend(received);
             receipts.pending = self.wallet.incoming().len();
             return Ok(receipts);
         }
-        let mut received = self.receive_handoff(handoff, mailbox, None).await?;
+        let mut received = self.receive_handoff(handoff, mailbox, None, None).await?;
         received.from = sender;
         self.settle_paid_requests().await?;
         Ok(Receipts {
@@ -6771,8 +7321,9 @@ impl<P: AccountProver> WalletService<P> {
     async fn receive_handoff(
         &mut self,
         handoff: Handoff<P>,
-        mailbox: Option<MailboxOpening>,
+        mailbox: Option<At>,
         attested: Option<AttestedRoot>,
+        note: Option<Vec<u8>>,
     ) -> Result<Received, Error> {
         let proof = match handoff {
             Handoff::Proof(proof) => *proof,
@@ -6782,7 +7333,7 @@ impl<P: AccountProver> WalletService<P> {
             Handoff::Code(_) => return Err(Error::NeedsProof),
         };
         let snapshot = self.wallet.clone();
-        let result = self.receive_proof(proof, mailbox, attested).await;
+        let result = self.receive_proof(proof, mailbox, attested, note).await;
         if result.is_err() {
             self.wallet = snapshot;
         }
@@ -6799,8 +7350,9 @@ impl<P: AccountProver> WalletService<P> {
     async fn receive_proof(
         &mut self,
         proof: CoinProof<P>,
-        mailbox: Option<MailboxOpening>,
+        mailbox: Option<At>,
         attested: Option<AttestedRoot>,
+        note: Option<Vec<u8>>,
     ) -> Result<Received, Error> {
         if self.network.validator.is_none() {
             return Err(Error::MissingConfig(
@@ -6810,7 +7362,11 @@ impl<P: AccountProver> WalletService<P> {
         if self.wallet.ratchet_pending() {
             return Err(WalletError::PublicationPending.into());
         }
-        self.check_payee(proof.coin.recipient, mailbox)?;
+        let noted = self.check_payee(&proof.coin, mailbox, note.as_deref())?;
+        let (note, noted_at) = match noted {
+            Some((index, opening)) => (Some(opening), Some(index)),
+            None => (note, None),
+        };
         if self.wallet.has_received(&proof.coin.identifier) {
             return Err(WalletError::Balance(BalanceError::AlreadyReceived).into());
         }
@@ -6829,7 +7385,8 @@ impl<P: AccountProver> WalletService<P> {
         }
         let amount = proof.coin.amount;
         // Drops any pending coin kept for the same identifier.
-        self.wallet.receive_proof(&proof, &tie)?;
+        self.wallet
+            .receive_proof_with_note(&proof, &tie, note, noted_at)?;
         let now = self.now();
         self.wallet.stamp_last_transfer(now);
         if let Some(txid) = self.locate_sender_publication(&proof.time()).await {
@@ -7228,6 +7785,25 @@ impl<P: AccountProver> WalletService<P> {
         Ok(())
     }
 
+    /// [`Self::persist_metadata`] a change just made to the wallet, which was
+    /// `before` without it, undoing it as [`Self::persist_or_restore`] does
+    /// when the save fails and storage holds another keyfile.
+    async fn persist_metadata_or_restore(&mut self, before: Wallet<P>) -> Result<(), Error> {
+        self.wallet.count_revision();
+        let keyfile = self.wallet.to_keyfile();
+        let Err(e) = self.save_bytes(&keyfile).await else {
+            return Ok(());
+        };
+        if self
+            .committed
+            .as_ref()
+            .is_some_and(|committed| committed.keyfile != keyfile)
+        {
+            self.wallet = before;
+        }
+        Err(e)
+    }
+
     /// Save local display metadata without scheduling a backup upload.
     /// Revision still advances so the next real change can replace an older backup.
     async fn persist_metadata(&mut self) -> Result<(), Error> {
@@ -7499,11 +8075,141 @@ mod tests {
         service.new_address().await.unwrap();
         let first = service.opening_at(0).unwrap();
         let second = service.opening_at(1).unwrap();
-        assert!(service.check_payee(first.address(), None).is_ok());
-        assert!(service.check_payee(first.address(), Some(first)).is_ok());
-        assert!(service.check_payee(first.address(), Some(second)).is_err());
+        let to = |recipient| glass_core::claim::coin::Coin {
+            identifier: [1; 32],
+            recipient,
+            amount: Value(1),
+            anchor: StateRoot::empty(),
+        };
+        assert!(
+            service
+                .check_payee(&to(first.address()), None, None)
+                .is_ok()
+        );
+        assert!(
+            service
+                .check_payee(
+                    &to(first.address()),
+                    Some(At {
+                        index: 0,
+                        opening: first
+                    }),
+                    None
+                )
+                .is_ok()
+        );
+        assert!(
+            service
+                .check_payee(
+                    &to(first.address()),
+                    Some(At {
+                        index: 1,
+                        opening: second
+                    }),
+                    None
+                )
+                .is_err()
+        );
         let unissued = service.wallet.opening_at(2);
-        assert!(service.check_payee(unissued.address(), None).is_err());
+        assert!(
+            service
+                .check_payee(&to(unissued.address()), None, None)
+                .is_err()
+        );
+    }
+
+    /// Only a mailbox that takes note-derived coins takes one, and only
+    /// under the note that opens it: with none, it waits for one; one
+    /// handed over with no mailbox, and no pending handoff of it kept, is
+    /// refused.
+    #[tokio::test]
+    async fn a_note_derived_coin_is_taken_only_at_an_opted_in_mailbox() {
+        let mut service = service();
+        service.new_address().await.unwrap();
+        let first = service.opening_at(0).unwrap();
+        let second = service.opening_at(1).unwrap();
+        service.wallet.accept_noted_at(1).unwrap();
+        let derived = Address::of_note(&service.wallet.identity(), b"note");
+        let coin = glass_core::claim::coin::Coin {
+            identifier: [1; 32],
+            recipient: derived,
+            amount: Value(1),
+            anchor: StateRoot::empty(),
+        };
+        let wrong = |result: Result<_, Error>| {
+            matches!(
+                result,
+                Err(Error::Wallet(WalletError::Balance(
+                    BalanceError::WrongRecipient
+                )))
+            )
+        };
+        assert_eq!(
+            service
+                .check_payee(
+                    &coin,
+                    Some(At {
+                        index: 1,
+                        opening: second
+                    }),
+                    Some(b"note")
+                )
+                .unwrap(),
+            Some((1, b"note".to_vec()))
+        );
+        assert!(wrong(service.check_payee(
+            &coin,
+            Some(At {
+                index: 0,
+                opening: first
+            }),
+            Some(b"note")
+        )));
+        assert!(wrong(service.check_payee(
+            &coin,
+            Some(At {
+                index: 1,
+                opening: second
+            }),
+            Some(b"notf")
+        )));
+        assert!(wrong(service.check_payee(
+            &coin,
+            Some(At {
+                index: 1,
+                opening: second
+            }),
+            None
+        )));
+        assert!(matches!(
+            service.check_payee(
+                &coin,
+                Some(At {
+                    index: 0,
+                    opening: first
+                }),
+                None
+            ),
+            Err(Error::Wallet(_))
+        ));
+        assert!(wrong(service.check_payee(&coin, None, Some(b"note"))));
+        // The mailbox's own address is still taken as before.
+        assert_eq!(
+            service
+                .check_payee(
+                    &glass_core::claim::coin::Coin {
+                        recipient: second.address(),
+                        ..coin
+                    },
+                    Some(At {
+                        index: 1,
+                        opening: second
+                    }),
+                    Some(b"note")
+                )
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

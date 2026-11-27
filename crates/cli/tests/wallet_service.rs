@@ -588,6 +588,7 @@ fn recipient(
         expect: None,
         require_unpaid: false,
         listed: None,
+        note: None,
     }
 }
 
@@ -2256,6 +2257,1128 @@ async fn a_pending_coin_is_handed_over_and_completed_by_the_payee() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A note from the payer travels sealed with its coin in every handoff of
+/// it, pending and completed, and is kept with the coin on both sides; a
+/// coin that is not taken leaves no note behind.
+#[tokio::test]
+async fn a_note_goes_with_its_coin_in_every_handoff() {
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(url),
+        ..nodes.network.clone()
+    };
+    let open = async || {
+        WalletService::create(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+        )
+        .await
+        .unwrap()
+        .0
+    };
+    let mut alice = open().await;
+    let mut bob = open().await;
+    alice.mint(Value(10)).await.unwrap();
+    let request = bob.new_request(None, None).await.unwrap();
+    let noted = |note: Vec<u8>| Recipient {
+        note: Some(note),
+        ..recipient(&request, Some(3), None)
+    };
+
+    // Too long, with the sender told, or handed over as a file, which
+    // carries no note: refused, nothing paid.
+    for (recipient, tell) in [
+        (
+            noted(vec![0; glass_wallet::message::MAX_NOTE_BYTES + 1]),
+            false,
+        ),
+        (noted(b"x".to_vec()), true),
+        (
+            Recipient {
+                destination: Some(Destination::FileDownload),
+                ..noted(b"x".to_vec())
+            },
+            false,
+        ),
+    ] {
+        let refused = alice
+            .pay(
+                vec![Recipient {
+                    tell_sender: tell,
+                    ..recipient
+                }],
+                Duration::ZERO,
+                |_| async {},
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, Error::InvalidNote), "{refused}");
+    }
+    assert_eq!(alice.balance(), Value(10));
+
+    alice
+        .pay(
+            vec![noted(b"for bob".to_vec())],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    let coin = alice.history()[0].coin;
+    assert_eq!(alice.wallet().note(&coin), Some(&b"for bob"[..]));
+    // Nor is the noted coin handed over as a file afterwards.
+    assert!(matches!(
+        alice.deliver(0, Destination::FileDownload).await,
+        Err(Error::InvalidNote)
+    ));
+    let CoinHandoff::Pending(pending) = alice.handoff_for(0).await.unwrap() else {
+        panic!("pending until the ratchet");
+    };
+
+    // A noted handoff whose coin is refused leaves no note.
+    let mut forged = pending.clone();
+    forged.coin.identifier = [9; 32];
+    courier
+        .post(
+            &request.mailbox(),
+            &sealed_message(
+                &request.opening,
+                &CourierMessage::NotedHandoff {
+                    handoff: CoinHandoff::Pending(forged),
+                    note: b"forged".to_vec(),
+                },
+            ),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!((receipts.pending, receipts.rejected), (1, 1));
+    assert_eq!(bob.wallet().note(&coin), Some(&b"for bob"[..]));
+    assert_eq!(bob.wallet().note(&[9; 32]), None);
+
+    // Landed and handed over again as its proof: the note goes with it, and
+    // the credited coin keeps it.
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    for (_, delivered) in alice.deliver_completed().await {
+        delivered.unwrap();
+    }
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.balance(), Value(3));
+    assert_eq!(bob.wallet().note(&coin), Some(&b"for bob"[..]));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Two wallets on a courier, the first with 10 to pay.
+async fn noted_pair(
+    nodes: &Nodes,
+) -> (
+    WalletService,
+    WalletService,
+    Network,
+    Arc<CourierStore>,
+    std::path::PathBuf,
+) {
+    let (url, courier, dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(url),
+        ..nodes.network.clone()
+    };
+    let open = async || {
+        WalletService::create(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+        )
+        .await
+        .unwrap()
+        .0
+    };
+    let mut alice = open().await;
+    let bob = open().await;
+    alice.mint(Value(10)).await.unwrap();
+    (alice, bob, network, courier, dir)
+}
+
+/// A noted payment of 3 to `request`.
+fn noted_to(request: &PaymentRequest, note: &[u8]) -> Recipient {
+    Recipient {
+        note: Some(note.to_vec()),
+        ..recipient(request, Some(3), None)
+    }
+}
+
+/// A coin paid with a note to a request that carries its payee's identity
+/// pays the address the note derives, not the request's; its handoff goes
+/// to the request's mailbox, which takes it, pending and then landed, also
+/// across a reopen of the payee's keyfile in between; both sides keep the
+/// note, and the payment counts as the request's for the payer but not
+/// toward the standing request's status for the payee.
+#[tokio::test]
+async fn a_noted_coin_to_an_opted_in_request_pays_the_address_its_note_derives() {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, mut bob, network, _courier, dir) = noted_pair(&nodes).await;
+    let request = bob.new_noted_request(None, None).await.unwrap();
+    let index = bob.wallet().addresses_issued() - 1;
+    assert_eq!(request.identity, Some(bob.wallet().identity()));
+    assert!(bob.wallet().accepts_noted_at(index));
+    let note = b"for the service at bob".to_vec();
+    let derived = glass_core::resource::id::Address::of_note(&bob.wallet().identity(), &note);
+    assert_ne!(derived, request.opening.address());
+
+    alice
+        .pay(vec![noted_to(&request, &note)], Duration::ZERO, |_| async {
+        })
+        .await
+        .unwrap();
+    let coin = alice.history()[0].coin;
+    assert_eq!(alice.history()[0].counterparty, derived);
+    assert!(alice.has_paid(&request.opening));
+    assert_eq!(alice.wallet().note(&coin), Some(note.as_slice()));
+
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!((receipts.pending, receipts.rejected), (1, 0));
+    assert_eq!(
+        bob.wallet().incoming()[0].noted(),
+        Some((index, note.as_slice()))
+    );
+    assert_eq!(bob.wallet().note(&coin), Some(note.as_slice()));
+    assert_eq!(bob.request_status(&request).pending, Value(0));
+
+    // Reopened from its keyfile before the sigil lands.
+    let keyfile = bob.wallet().to_keyfile();
+    drop(bob);
+    let storage = MemoryStorage::new();
+    storage.save(&keyfile).await.unwrap();
+    let mut bob = WalletService::open(network, ReqwestTransport::shared(), Box::new(storage))
+        .await
+        .unwrap();
+    assert_eq!(bob.wallet().incoming().len(), 1);
+
+    // Landed: credited from the kept handoff, under its note.
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.balance(), Value(3));
+    assert!(bob.wallet().incoming().is_empty());
+    let received = bob.history().last().unwrap().clone();
+    assert_eq!(
+        (received.direction, received.counterparty),
+        (Direction::Received, derived)
+    );
+    assert_eq!(bob.wallet().note(&coin), Some(note.as_slice()));
+    let status = bob.request_status(&request);
+    assert_eq!(
+        (status.received, status.pending, status.state),
+        (Value(0), Value(0), RequestPaid::Open)
+    );
+    // The proof the payer hands over after is a copy.
+    for (_, delivered) in alice.deliver_completed().await {
+        delivered.unwrap();
+    }
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!((receipts.rejected, receipts.deferred), (0, 0));
+    assert_eq!(bob.balance(), Value(3));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A request without the identity is paid at its own address, note or not.
+#[tokio::test]
+async fn a_noted_coin_to_a_request_without_the_identity_pays_its_address() {
+    let nodes = Nodes::start().await;
+    let (mut alice, mut bob, _network, _courier, dir) = noted_pair(&nodes).await;
+    let request = bob.new_request(None, None).await.unwrap();
+    assert_eq!(request.identity, None);
+    alice
+        .pay(vec![noted_to(&request, b"n")], Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    assert_eq!(alice.history()[0].counterparty, request.opening.address());
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.wallet().incoming()[0].noted(), None);
+    assert_eq!(bob.request_status(&request).pending, Value(3));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A note-derived coin is taken only under the exact note that opens it,
+/// and only at a mailbox that takes such coins: with one byte of its note
+/// changed it is refused, as it is at another mailbox of the same wallet
+/// that does not take them, and at another that does it is taken.
+#[tokio::test]
+async fn a_note_derived_coin_is_taken_only_under_its_note_at_an_opted_in_mailbox() {
+    let nodes = Nodes::start().await;
+    let (mut alice, mut bob, _network, courier, dir) = noted_pair(&nodes).await;
+    let plain = bob.new_request(None, None).await.unwrap();
+    let request = bob.new_noted_request(None, None).await.unwrap();
+    let other = bob.new_noted_request(None, None).await.unwrap();
+    let note = b"exactly these bytes".to_vec();
+    // Made and published, but handed over by hand below.
+    alice
+        .pay_deferred(vec![noted_to(&request, &note)])
+        .await
+        .unwrap();
+    let CoinHandoff::Pending(pending) = alice.handoff_for(0).await.unwrap() else {
+        panic!("pending until the ratchet");
+    };
+    let post = |to: &PaymentRequest, note: &[u8]| {
+        courier
+            .post(
+                &to.mailbox(),
+                &sealed_message(
+                    &to.opening,
+                    &CourierMessage::NotedHandoff {
+                        handoff: CoinHandoff::Pending(pending.clone()),
+                        note: note.to_vec(),
+                    },
+                ),
+                unix_now(),
+            )
+            .unwrap();
+    };
+    let mut changed = note.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    post(&request, &changed);
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!((receipts.pending, receipts.rejected), (0, 1));
+    // At a mailbox that does not take them it is left on the courier, as
+    // one whose opt-in the wallet may have lost: not taken, not deleted.
+    post(&plain, &note);
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!((receipts.pending, receipts.rejected), (0, 0));
+    assert_eq!(courier.list(&plain.mailbox(), unix_now()).unwrap().len(), 1);
+    assert_eq!(bob.wallet().note(&pending.coin.identifier), None);
+    post(&other, &note);
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!((receipts.pending, receipts.rejected), (1, 0));
+    assert_eq!(
+        bob.wallet().incoming()[0].noted(),
+        Some((bob.wallet().addresses_issued() - 1, note.as_slice()))
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A wallet restored from a backup written before it issued a noted request
+/// holds that request's mailbox in its lookahead without the opt-in: the
+/// noted payment that comes there is left on the courier, not refused and
+/// deleted, and is taken once the address is opted in again.
+#[tokio::test]
+async fn a_noted_payment_to_an_opt_in_the_restored_wallet_lost_is_left_for_it() {
+    let nodes = Nodes::start().await;
+    let (mut alice, mut bob, network, courier, dir) = backed_up_pair(&nodes).await;
+    bob.back_up().await.unwrap();
+    // Issued, and saved, after the backup was written; the device is then
+    // lost before the next upload.
+    let request = bob.new_noted_request(None, None).await.unwrap();
+    let index = bob.wallet().addresses_issued() - 1;
+    let words = bob.wallet().mnemonic().unwrap().to_string();
+    drop(bob);
+    let restore = WalletService::restore(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        &words,
+    );
+    let mut restored = restore.await.unwrap();
+    assert!(index < restored.wallet().addresses_issued());
+    assert!(!restored.wallet().accepts_noted_at(index));
+
+    let note = b"to the lost opt-in".to_vec();
+    alice
+        .pay(vec![noted_to(&request, &note)], Duration::ZERO, |_| async {
+        })
+        .await
+        .unwrap();
+    let receipts = restored.receive(Origin::Courier).await.unwrap();
+    assert_eq!((receipts.pending, receipts.rejected), (0, 0));
+    assert_eq!(
+        courier.list(&request.mailbox(), unix_now()).unwrap().len(),
+        1
+    );
+
+    // Opted in again, the next session takes it under its note.
+    restored.accept_noted_at(index).await.unwrap();
+    let keyfile = restored.wallet().to_keyfile();
+    drop(restored);
+    let storage = MemoryStorage::new();
+    storage.save(&keyfile).await.unwrap();
+    let mut reopened = WalletService::open(network, ReqwestTransport::shared(), Box::new(storage))
+        .await
+        .unwrap();
+    let receipts = reopened.receive(Origin::Courier).await.unwrap();
+    assert_eq!((receipts.pending, receipts.rejected), (1, 0));
+    assert_eq!(
+        reopened.wallet().incoming()[0].noted(),
+        Some((index, note.as_slice()))
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A coin to one issued address of a wallet, posted with a note to another
+/// of its mailboxes that takes note-derived coins, is refused there,
+/// pending and proven: an issued address's coin is taken at its own
+/// mailbox only, so its request's status is not moved through another.
+/// Posted to its own mailbox it is taken as ever.
+#[tokio::test]
+async fn a_coin_to_an_issued_address_is_refused_at_another_opted_in_mailbox() {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, mut bob, _network, courier, dir) = noted_pair(&nodes).await;
+    let plain = bob.new_request(None, None).await.unwrap();
+    let standing = bob.new_noted_request(None, None).await.unwrap();
+    let note = b"a note".to_vec();
+    alice
+        .pay_deferred(vec![noted_to(&plain, &note)])
+        .await
+        .unwrap();
+    assert_eq!(alice.history()[0].counterparty, plain.opening.address());
+    let CoinHandoff::Pending(pending) = alice.handoff_for(0).await.unwrap() else {
+        panic!("pending until the ratchet");
+    };
+    let post = |to: &PaymentRequest, handoff: CoinHandoff| {
+        courier
+            .post(
+                &to.mailbox(),
+                &sealed_message(
+                    &to.opening,
+                    &CourierMessage::NotedHandoff {
+                        handoff,
+                        note: note.clone(),
+                    },
+                ),
+                unix_now(),
+            )
+            .unwrap();
+    };
+    let refused = |receipts: glass_wallet::service::Receipts| {
+        assert_eq!(
+            (receipts.received.len(), receipts.pending, receipts.rejected),
+            (0, 0, 1)
+        );
+    };
+    post(&standing, CoinHandoff::Pending(pending.clone()));
+    refused(bob.receive(Origin::Courier).await.unwrap());
+    assert!(bob.wallet().incoming().is_empty());
+    assert_eq!(bob.wallet().note(&pending.coin.identifier), None);
+    assert_eq!(bob.request_status(&plain).pending, Value(0));
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let CoinHandoff::Proof(proof) = alice.handoff_for(0).await.unwrap() else {
+        panic!("proven once ratcheted on");
+    };
+    post(&standing, CoinHandoff::Proof(proof.clone()));
+    refused(bob.receive(Origin::Courier).await.unwrap());
+    assert_eq!(bob.balance(), Value(0));
+    assert_eq!(bob.request_status(&plain).received, Value(0));
+    // At its own mailbox it is taken.
+    post(&plain, CoinHandoff::Proof(proof));
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.balance(), Value(3));
+    assert_eq!(bob.request_status(&plain).received, Value(3));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Post `message` to `to`'s mailbox on `courier`.
+fn post_to(courier: &CourierStore, to: &PaymentRequest, message: &CourierMessage) {
+    courier
+        .post(
+            &to.mailbox(),
+            &sealed_message(&to.opening, message),
+            unix_now(),
+        )
+        .unwrap();
+}
+
+/// A noted handoff of `handoff` with `note`.
+fn noted_handoff(handoff: CoinHandoff, note: &[u8]) -> CourierMessage {
+    CourierMessage::NotedHandoff {
+        handoff,
+        note: note.to_vec(),
+    }
+}
+
+/// A final proof of a note-derived coin that comes to its opted-in mailbox
+/// with no note, and no pending handoff of it kept, is refused and deleted:
+/// its payer sends the note with every handoff of the coin, so nothing is
+/// lost. The noted handoff of the proof credits the coin once, whether it
+/// comes after the bare proof (`noted_first` false) or before it.
+async fn a_bare_proof_and_its_noted_handoff(noted_first: bool) {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, mut bob, _network, courier, dir) = noted_pair(&nodes).await;
+    let request = bob.new_noted_request(None, None).await.unwrap();
+    let note = b"the note".to_vec();
+    alice
+        .pay_deferred(vec![noted_to(&request, &note)])
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let CoinHandoff::Proof(proof) = alice.handoff_for(0).await.unwrap() else {
+        panic!("proven once ratcheted on");
+    };
+    let mailbox = request.mailbox();
+    let bare = CourierMessage::Handoff {
+        handoff: CoinHandoff::Proof(proof.clone()),
+    };
+    let noted = noted_handoff(CoinHandoff::Proof(proof), &note);
+    if noted_first {
+        post_to(&courier, &request, &noted);
+        let receipts = bob.receive(Origin::Courier).await.unwrap();
+        assert_eq!(receipts.received.len(), 1);
+        post_to(&courier, &request, &bare);
+        // A copy now, and deleted.
+        let receipts = bob.receive(Origin::Courier).await.unwrap();
+        assert_eq!(
+            (
+                receipts.received.len(),
+                receipts.rejected,
+                receipts.deferred
+            ),
+            (0, 0, 0)
+        );
+    } else {
+        post_to(&courier, &request, &bare);
+        let receipts = bob.receive(Origin::Courier).await.unwrap();
+        assert_eq!(
+            (
+                receipts.received.len(),
+                receipts.rejected,
+                receipts.deferred
+            ),
+            (0, 1, 0)
+        );
+        assert_eq!(bob.balance(), Value(0));
+        assert!(courier.list(&mailbox, unix_now()).unwrap().is_empty());
+        post_to(&courier, &request, &noted);
+        let receipts = bob.receive(Origin::Courier).await.unwrap();
+        assert_eq!(receipts.received.len(), 1);
+    }
+    assert_eq!(bob.balance(), Value(3));
+    assert_eq!(
+        bob.wallet().note(&alice.history()[0].coin),
+        Some(note.as_slice())
+    );
+    assert!(courier.list(&mailbox, unix_now()).unwrap().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_bare_proof_of_a_note_derived_coin_is_refused_and_its_noted_handoff_credits_it() {
+    a_bare_proof_and_its_noted_handoff(false).await;
+}
+
+#[tokio::test]
+async fn a_bare_proof_after_the_noted_handoff_of_its_coin_is_a_copy() {
+    a_bare_proof_and_its_noted_handoff(true).await;
+}
+
+/// A completed proof of a note-derived coin whose pending noted handoff
+/// that mailbox already took inherits its note: bare, it is credited.
+#[tokio::test]
+async fn a_bare_proof_of_a_coin_whose_noted_handoff_was_kept_is_credited() {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, mut bob, _network, courier, dir) = noted_pair(&nodes).await;
+    let request = bob.new_noted_request(None, None).await.unwrap();
+    let note = b"kept with the candidate".to_vec();
+    alice
+        .pay_deferred(vec![noted_to(&request, &note)])
+        .await
+        .unwrap();
+    let pending = alice.handoff_for(0).await.unwrap();
+    assert!(matches!(pending, CoinHandoff::Pending(_)));
+    post_to(&courier, &request, &noted_handoff(pending, &note));
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!((receipts.pending, receipts.rejected), (1, 0));
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let proof = alice.handoff_for(0).await.unwrap();
+    assert!(matches!(proof, CoinHandoff::Proof(_)));
+    // A pull takes the mailboxes' entries before it completes the kept
+    // candidates: the bare proof is credited by the kept note, not refused.
+    post_to(
+        &courier,
+        &request,
+        &CourierMessage::Handoff { handoff: proof },
+    );
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!((receipts.rejected, receipts.deferred), (0, 0));
+    assert_eq!(bob.balance(), Value(3));
+    assert_eq!(
+        bob.wallet().note(&alice.history()[0].coin),
+        Some(note.as_slice())
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// At a mailbox that takes note-derived coins, every coin that is not that
+/// mailbox's is refused and its entry deleted alike: one to another issued
+/// address of the wallet, one to an address unknown here (with a note or
+/// bare), and a note-derived one whose note does not open it. A courier
+/// cannot tell from what is kept which recipients are the wallet's.
+#[tokio::test]
+async fn every_coin_not_an_opted_in_mailboxs_is_refused_and_deleted_alike() {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, mut bob, network, courier, dir) = noted_pair(&nodes).await;
+    let mut carol = WalletService::create(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+    )
+    .await
+    .unwrap()
+    .0;
+    let plain = bob.new_request(None, None).await.unwrap();
+    let standing = bob.new_noted_request(None, None).await.unwrap();
+    let elsewhere = carol.new_request(None, None).await.unwrap();
+    let note = b"a note".to_vec();
+    alice
+        .pay_deferred(vec![
+            noted_to(&plain, &note),
+            noted_to(&elsewhere, &note),
+            noted_to(&standing, &note),
+        ])
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let mut proofs = Vec::new();
+    for id in 0..3 {
+        let proof = alice.handoff_for(id).await.unwrap();
+        assert!(matches!(proof, CoinHandoff::Proof(_)));
+        proofs.push(proof);
+    }
+    let mut changed = note.clone();
+    changed[0] ^= 1;
+    let cases = [
+        (
+            "another issued address",
+            noted_handoff(proofs[0].clone(), &note),
+        ),
+        (
+            "an unknown address, bare",
+            CourierMessage::Handoff {
+                handoff: proofs[1].clone(),
+            },
+        ),
+        (
+            "an unknown address, with a note",
+            noted_handoff(proofs[1].clone(), &note),
+        ),
+        (
+            "a note that does not open it",
+            noted_handoff(proofs[2].clone(), &changed),
+        ),
+    ];
+    let mailbox = standing.mailbox();
+    for (case, message) in cases {
+        post_to(&courier, &standing, &message);
+        let receipts = bob.receive(Origin::Courier).await.unwrap();
+        assert_eq!(
+            (
+                receipts.received.len(),
+                receipts.pending,
+                receipts.rejected,
+                receipts.deferred
+            ),
+            (0, 0, 1, 0),
+            "{case}"
+        );
+        assert!(
+            courier.list(&mailbox, unix_now()).unwrap().is_empty(),
+            "{case}: deleted"
+        );
+        assert_eq!(bob.balance(), Value(0), "{case}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// `nodes`' proof services over a transport that fails as `mode` says
+/// ([`PendingProofFault`]), from when `active` is set.
+fn faulty(mode: String, active: bool) -> Arc<PendingProofFault> {
+    Arc::new(PendingProofFault {
+        inner: ReqwestTransport::new(),
+        mode,
+        active: std::sync::atomic::AtomicBool::new(active),
+        seen: Default::default(),
+    })
+}
+
+/// `wallet`, opened again from its keyfile over `transport`, on a storage
+/// the test keeps.
+async fn reopened_over(
+    wallet: &WalletService,
+    network: &Network,
+    transport: Arc<PendingProofFault>,
+) -> (WalletService, Arc<MemoryStorage>) {
+    let storage = Arc::new(MemoryStorage::new());
+    storage.save(&wallet.wallet().to_keyfile()).await.unwrap();
+    let opened = WalletService::open(
+        network.clone(),
+        transport,
+        Box::new(SharedStorage(storage.clone())),
+    )
+    .await
+    .unwrap();
+    (opened, storage)
+}
+
+/// A completed proof of a note-derived coin that comes bare to its
+/// opted-in mailbox before the pending handoff that brings its note is
+/// refused and its entry deleted, as ever, but the wallet keeps the proof,
+/// saved: so when the pending handoff comes with the note, the coin is
+/// credited from the kept proof, once, though no proof service can find
+/// its publication any more.
+#[tokio::test]
+async fn a_bare_proof_before_its_noted_pending_handoff_is_credited_from_the_kept_proof() {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, bob, network, courier, dir) = noted_pair(&nodes).await;
+    let mut bob = bob;
+    let request = bob.new_noted_request(None, None).await.unwrap();
+    // No publication is found from here on: its history is out of reach.
+    let hidden = || faulty("unknown-paths:/inclusion/|/publication".into(), true);
+    let (opened, storage) = reopened_over(&bob, &network, hidden()).await;
+    bob = opened;
+    let note = b"the note comes second".to_vec();
+    alice
+        .pay_deferred(vec![noted_to(&request, &note)])
+        .await
+        .unwrap();
+    let pending = alice.handoff_for(0).await.unwrap();
+    assert!(matches!(pending, CoinHandoff::Pending(_)));
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let proof = alice.handoff_for(0).await.unwrap();
+    let CoinHandoff::Proof(completed) = &proof else {
+        panic!("proven once ratcheted on");
+    };
+    let mailbox = request.mailbox();
+
+    post_to(
+        &courier,
+        &request,
+        &CourierMessage::Handoff {
+            handoff: proof.clone(),
+        },
+    );
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(
+        (
+            receipts.received.len(),
+            receipts.pending,
+            receipts.rejected,
+            receipts.deferred
+        ),
+        (0, 0, 1, 0)
+    );
+    assert!(courier.list(&mailbox, unix_now()).unwrap().is_empty());
+    assert_eq!(bob.balance(), Value(0));
+    assert_eq!(bob.wallet().kept_proofs(), &[(**completed).clone()]);
+    // Saved, and kept across a reopen.
+    let stored =
+        glass_wallet::Wallet::from_keyfile(&storage.load().await.unwrap().unwrap()).unwrap();
+    assert_eq!(stored.kept_proofs(), bob.wallet().kept_proofs());
+    let (opened, _) = reopened_over(&bob, &network, hidden()).await;
+    bob = opened;
+    assert_eq!(bob.wallet().kept_proofs().len(), 1);
+
+    post_to(&courier, &request, &noted_handoff(pending, &note));
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(
+        (
+            receipts.received.len(),
+            receipts.pending,
+            receipts.rejected,
+            receipts.deferred
+        ),
+        (1, 0, 0, 0)
+    );
+    assert_eq!(bob.balance(), Value(3));
+    assert!(bob.wallet().kept_proofs().is_empty());
+    assert!(bob.wallet().incoming().is_empty());
+    assert_eq!(
+        bob.wallet().note(&alice.history()[0].coin),
+        Some(note.as_slice())
+    );
+    // Once: nothing more is credited, from the courier or otherwise.
+    post_to(
+        &courier,
+        &request,
+        &CourierMessage::Handoff { handoff: proof },
+    );
+    bob.receive(Origin::Courier).await.unwrap();
+    bob.complete_incoming().await.unwrap();
+    assert_eq!(bob.balance(), Value(3));
+    assert_eq!(
+        bob.history()
+            .iter()
+            .filter(|t| t.direction == Direction::Received)
+            .count(),
+        1
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A bare proof made from a later finalisation of its sender than the one
+/// its noted pending handoff came under (the sender paid again since)
+/// holds the same coin at the same index under a longer root: it is kept,
+/// and credits the coin when the pending handoff brings its note, with no
+/// publication to be found.
+#[tokio::test]
+async fn a_kept_proof_from_a_later_finalisation_credits_its_noted_pending_coin() {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, mut bob, network, courier, dir) = noted_pair(&nodes).await;
+    let request = bob.new_noted_request(None, None).await.unwrap();
+    let plain = bob.new_request(None, None).await.unwrap();
+    let (opened, _) = reopened_over(
+        &bob,
+        &network,
+        faulty("unknown-paths:/inclusion/|/publication".into(), true),
+    )
+    .await;
+    bob = opened;
+    let note = b"proven later".to_vec();
+    alice
+        .pay_deferred(vec![noted_to(&request, &note)])
+        .await
+        .unwrap();
+    let pending = alice.handoff_for(0).await.unwrap();
+    let CoinHandoff::Pending(first) = &pending else {
+        panic!("pending until the ratchet");
+    };
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    // Another payment, finalised: the first coin is now proven from it.
+    alice
+        .pay_deferred(vec![recipient(&plain, Some(1), None)])
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let CoinHandoff::Proof(later) = alice.handoff_for(0).await.unwrap() else {
+        panic!("proven once ratcheted on");
+    };
+    assert_eq!((later.coin, later.index), (first.coin, first.index));
+    assert_ne!(later.sent_count, first.prepared.sent_count);
+
+    post_to(
+        &courier,
+        &request,
+        &CourierMessage::Handoff {
+            handoff: CoinHandoff::Proof(later.clone()),
+        },
+    );
+    assert_eq!(bob.receive(Origin::Courier).await.unwrap().rejected, 1);
+    assert_eq!(bob.wallet().kept_proofs(), &[(*later).clone()]);
+    post_to(&courier, &request, &noted_handoff(pending, &note));
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!((receipts.received.len(), receipts.pending), (1, 0));
+    assert_eq!(bob.balance(), Value(3));
+    assert!(bob.wallet().kept_proofs().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A kept proof is forgotten only for what is wrong with it or its coin,
+/// not for evidence a proof service supplied: with every consistency proof
+/// served invalid while the noted pending handoff is taken, nothing is
+/// credited and the proof is still kept; with the services answering
+/// again, the coin is credited from it.
+#[tokio::test]
+async fn a_kept_proof_survives_invalid_evidence_from_a_proof_service() {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, mut bob, network, courier, dir) = noted_pair(&nodes).await;
+    let request = bob.new_noted_request(None, None).await.unwrap();
+    let hidden = "unknown-paths:/inclusion/|/publication";
+    let (opened, _) = reopened_over(&bob, &network, faulty(hidden.into(), true)).await;
+    bob = opened;
+    let note = b"evidence".to_vec();
+    alice
+        .pay_deferred(vec![noted_to(&request, &note)])
+        .await
+        .unwrap();
+    let pending = alice.handoff_for(0).await.unwrap();
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let proof = alice.handoff_for(0).await.unwrap();
+    post_to(
+        &courier,
+        &request,
+        &CourierMessage::Handoff { handoff: proof },
+    );
+    assert_eq!(bob.receive(Origin::Courier).await.unwrap().rejected, 1);
+    assert_eq!(bob.wallet().kept_proofs().len(), 1);
+
+    let (opened, _) = reopened_over(
+        &bob,
+        &network,
+        faulty(format!("{hidden};wrong-consistency:http://"), true),
+    )
+    .await;
+    bob = opened;
+    post_to(&courier, &request, &noted_handoff(pending, &note));
+    let _ = bob.receive(Origin::Courier).await;
+    let _ = bob.complete_incoming().await;
+    assert_eq!(bob.balance(), Value(0));
+    assert_eq!(bob.wallet().kept_proofs().len(), 1);
+    assert_eq!(bob.wallet().incoming().len(), 1);
+
+    let (opened, _) = reopened_over(&bob, &network, faulty(hidden.into(), true)).await;
+    bob = opened;
+    let receipts = bob.complete_incoming().await.unwrap();
+    assert_eq!(receipts.received.len(), 1);
+    assert_eq!(bob.balance(), Value(3));
+    assert!(bob.wallet().kept_proofs().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A proof that would be kept but whose save fails leaves its entry on the
+/// courier, the pull reporting the storage error; once storage saves again,
+/// the next pull keeps it and deletes the entry. Whether storage reads back
+/// the keyfile before the failed save or nothing at all.
+#[tokio::test]
+async fn a_kept_proof_whose_save_fails_leaves_its_entry_for_a_later_pull() {
+    for unreadable in [false, true] {
+        let mut nodes = Nodes::start().await;
+        let (mut alice, bob, network, courier, dir) = noted_pair(&nodes).await;
+        let mut bob = bob;
+        let request = bob.new_noted_request(None, None).await.unwrap();
+        let storage = FailNextSaveStorage::default();
+        bob = storage.open(&network, &bob.wallet().to_keyfile()).await;
+        alice
+            .pay_deferred(vec![noted_to(&request, b"saved or not")])
+            .await
+            .unwrap();
+        nodes.flush_and_scan().await;
+        alice.ratchet().await.unwrap();
+        let proof = alice.handoff_for(0).await.unwrap();
+        post_to(
+            &courier,
+            &request,
+            &CourierMessage::Handoff { handoff: proof },
+        );
+        let mailbox = request.mailbox();
+        storage.fail_next(unreadable);
+        assert!(
+            matches!(bob.receive(Origin::Courier).await, Err(Error::Storage(_))),
+            "{unreadable}"
+        );
+        assert_eq!(
+            courier.list(&mailbox, unix_now()).unwrap().len(),
+            1,
+            "{unreadable}: left on the courier"
+        );
+        let receipts = bob.receive(Origin::Courier).await.unwrap();
+        assert_eq!(receipts.rejected, 1, "{unreadable}");
+        assert!(courier.list(&mailbox, unix_now()).unwrap().is_empty());
+        assert_eq!(bob.wallet().kept_proofs().len(), 1);
+        let stored =
+            glass_wallet::Wallet::from_keyfile(&storage.stored.load().await.unwrap().unwrap())
+                .unwrap();
+        assert_eq!(stored.kept_proofs().len(), 1, "{unreadable}: saved");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// The bare proof of a replacement sigil, kept, and then the noted pending
+/// handoff of the original its sender signed again at a newer anchor: a completion
+/// pass in which crediting from the kept proof fails for a reason that
+/// passes (here a save that fails), and that finds the original sigil can
+/// no longer land, holds the candidate, which is the only copy of the
+/// note; the next pass credits the coin with it.
+#[tokio::test]
+async fn a_candidate_is_held_while_a_kept_proof_of_its_coin_may_still_credit_it() {
+    let mut nodes = Nodes::start().await;
+    let (alice, bob, network, courier, dir) = noted_pair(&nodes).await;
+    let mut bob = bob;
+    let request = bob.new_noted_request(None, None).await.unwrap();
+    let storage = FailNextSaveStorage::default();
+    bob = storage.open(&network, &bob.wallet().to_keyfile()).await;
+    let note = b"signed twice".to_vec();
+    // Signed, and a receipt held, but the sigil never reaches the ledger.
+    let mut alice = open_saved_wallet(
+        Network {
+            publisher: deaf_publisher().await,
+            ..network.clone()
+        },
+        &alice.wallet().to_keyfile(),
+    )
+    .await;
+    let _ = alice.pay_deferred(vec![noted_to(&request, &note)]).await;
+    let old = *alice.wallet().pending_sigil().unwrap();
+    let mut saved = glass_wallet::Wallet::from_keyfile(&alice.wallet().to_keyfile()).unwrap();
+    saved.mark_published(&old.nullifier());
+    saved.set_receipt(PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap()).receipt(&old));
+    let mut alice = open_saved_wallet(network.clone(), &saved.to_keyfile()).await;
+    let pending = alice.handoff_for(0).await.unwrap();
+    assert!(matches!(pending, CoinHandoff::Pending(_)));
+
+    // The original goes stale; the sender signs again, and it lands.
+    for height in 0..glass_core::parameters::MAX_ANCHOR_AGE {
+        let root = nodes
+            .vrpc
+            .lock()
+            .await
+            .non_inclusion(Nullifier::RESERVED)
+            .root;
+        nodes
+            .publisher
+            .lock()
+            .await
+            .submit(glass_core::testing::sigil_anchored(
+                91_000 + u128::from(height),
+                root,
+            ))
+            .unwrap();
+        nodes.flush_and_scan().await;
+    }
+    assert!(alice.publish().await.unwrap().resigned);
+    assert_ne!(*alice.wallet().pending_sigil().unwrap(), old);
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let proof = alice.handoff_for(0).await.unwrap();
+    assert!(matches!(proof, CoinHandoff::Proof(_)));
+    // The replacement's proof comes first, bare, and is kept.
+    post_to(
+        &courier,
+        &request,
+        &CourierMessage::Handoff { handoff: proof },
+    );
+    assert_eq!(bob.receive(Origin::Courier).await.unwrap().rejected, 1);
+    assert_eq!(bob.wallet().kept_proofs().len(), 1);
+    // Then the original's noted pending handoff: it is taken, and crediting
+    // from the kept proof fails to save, in the pass that finds the
+    // original can no longer land.
+    post_to(&courier, &request, &noted_handoff(pending, &note));
+    storage.fail_after(1, false);
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.balance(), Value(0));
+    assert_eq!(bob.wallet().kept_proofs().len(), 1);
+    assert_eq!(bob.wallet().incoming().len(), 1);
+    assert_eq!(bob.wallet().incoming()[0].pending.prepared.sigil, old);
+    assert_eq!(bob.wallet().incoming()[0].note.as_deref(), Some(&note[..]));
+
+    let receipts = bob.complete_incoming().await.unwrap();
+    assert_eq!(receipts.received.len(), 1);
+    assert_eq!(bob.balance(), Value(3));
+    assert!(bob.wallet().incoming().is_empty());
+    assert!(bob.wallet().kept_proofs().is_empty());
+    assert_eq!(
+        bob.wallet().note(&alice.history()[0].coin),
+        Some(note.as_slice())
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A refused proof is kept only when it would credit but for its note: one
+/// whose anchor cannot be placed now (the proof services out) is not kept,
+/// and its entry is deleted all the same, not left for a later pull; nor
+/// is one that does not verify, nor a copy of a coin already credited. Of
+/// more valid ones than the set holds, the newest are kept.
+#[tokio::test]
+async fn a_refused_proof_is_kept_only_if_it_would_credit_but_for_its_note() {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, bob, network, courier, dir) = noted_pair(&nodes).await;
+    let mut bob = bob;
+    let carol = WalletService::create(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+    )
+    .await
+    .unwrap()
+    .0;
+    let standing = bob.new_noted_request(None, None).await.unwrap();
+    let plain = bob.new_request(None, None).await.unwrap();
+    let mut carol = carol;
+    let elsewhere = carol.new_request(None, None).await.unwrap();
+    let services = [
+        nodes.network.vrpc.clone().unwrap(),
+        nodes.network.archive.clone().unwrap(),
+        nodes.network.validator_url.clone().unwrap(),
+    ];
+    let fault = faulty(format!("down:{}", services.join("|")), false);
+    let (opened, _) = reopened_over(&bob, &network, fault.clone()).await;
+    bob = opened;
+    let kept = glass_wallet::KEPT_PROOFS;
+    alice.mint(Value(100)).await.unwrap();
+    let mut paid: Vec<_> = (0..=kept)
+        .map(|i| Recipient {
+            note: Some(vec![i as u8]),
+            ..recipient(&elsewhere, Some(1), None)
+        })
+        .collect();
+    paid.push(recipient(&plain, Some(2), None));
+    alice.pay_deferred(paid).await.unwrap();
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let mut proofs = Vec::new();
+    for id in 0..=kept as u64 + 1 {
+        let CoinHandoff::Proof(proof) = alice.handoff_for(id).await.unwrap() else {
+            panic!("proven once ratcheted on");
+        };
+        proofs.push(*proof);
+    }
+    let mailbox = standing.mailbox();
+    let refused = |receipts: glass_wallet::service::Receipts, case: &str| {
+        assert_eq!(
+            (
+                receipts.received.len(),
+                receipts.pending,
+                receipts.rejected,
+                receipts.deferred
+            ),
+            (0, 0, 1, 0),
+            "{case}"
+        );
+        assert!(
+            courier.list(&mailbox, unix_now()).unwrap().is_empty(),
+            "{case}: deleted"
+        );
+    };
+    let bare = |proof: &glass_wallet::CoinProof| CourierMessage::Handoff {
+        handoff: CoinHandoff::Proof(Box::new(proof.clone())),
+    };
+
+    // Its anchor cannot be placed now: refused and deleted, not kept.
+    fault
+        .active
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    post_to(&courier, &standing, &bare(&proofs[0]));
+    refused(bob.receive(Origin::Courier).await.unwrap(), "unplaced");
+    fault
+        .active
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(bob.wallet().kept_proofs().is_empty());
+
+    // It does not verify: not kept.
+    let mut forged = proofs[1].clone();
+    forged.coin.amount = Value(99);
+    post_to(&courier, &standing, &bare(&forged));
+    refused(bob.receive(Origin::Courier).await.unwrap(), "forged");
+    assert!(bob.wallet().kept_proofs().is_empty());
+
+    // One more valid proof than the set holds: the newest are kept.
+    for proof in &proofs[..=kept] {
+        post_to(&courier, &standing, &bare(proof));
+        refused(bob.receive(Origin::Courier).await.unwrap(), "valid");
+    }
+    assert_eq!(bob.wallet().kept_proofs(), &proofs[1..=kept]);
+
+    // A coin already credited is a copy, deleted and not kept.
+    let own = &proofs[kept + 1];
+    post_to(&courier, &plain, &bare(own));
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.balance(), Value(2));
+    post_to(&courier, &standing, &bare(own));
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!((receipts.received.len(), receipts.rejected), (0, 0));
+    assert!(courier.list(&mailbox, unix_now()).unwrap().is_empty());
+    assert_eq!(bob.wallet().kept_proofs(), &proofs[1..=kept]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn pending_coins_from_one_finalisation_require_the_verified_exclusion_ordinal() {
     let mut nodes = Nodes::start().await;
@@ -2788,6 +3911,426 @@ async fn a_wallet_is_restored_from_its_words_and_its_backup() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A network with a courier that also keeps backups, and a payer on it
+/// with 10 to pay.
+async fn backed_up_pair(
+    nodes: &Nodes,
+) -> (
+    WalletService,
+    WalletService,
+    Network,
+    Arc<CourierStore>,
+    std::path::PathBuf,
+) {
+    let (url, courier, dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(url.clone()),
+        backup: Some(url),
+        ..nodes.network.clone()
+    };
+    let create = async || {
+        WalletService::create(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+        )
+        .await
+        .unwrap()
+        .0
+    };
+    let mut alice = create().await;
+    alice.mint(Value(10)).await.unwrap();
+    let bob = create().await;
+    (alice, bob, network, courier, dir)
+}
+
+/// A copy of the wallet opened from `keyfile`, an earlier state of it,
+/// that then saves `saves` times without taking anything.
+async fn later_copy(network: &Network, keyfile: &[u8], saves: usize) -> WalletService {
+    let storage = MemoryStorage::new();
+    storage.save(keyfile).await.unwrap();
+    let mut copy = WalletService::open(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    for _ in 0..saves {
+        copy.new_address().await.unwrap();
+    }
+    copy
+}
+
+/// A copy of the wallet that never took a noted pending handoff, saved
+/// more often than the copy that took it, replaces that copy's backup only
+/// after taking the coin over with its note: it then holds the coin
+/// pending, credits it once its sigil lands, and a wallet restored from
+/// the words alone holds it too.
+#[tokio::test]
+async fn replacing_an_earlier_backup_takes_over_its_noted_pending_coin() {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, mut bob, network, courier, dir) = backed_up_pair(&nodes).await;
+    let standing = bob.new_noted_request(None, None).await.unwrap();
+    let index = bob.wallet().addresses_issued() - 1;
+    bob.back_up().await.unwrap();
+    let earlier = bob.wallet().to_keyfile();
+    let note = b"kept by one copy".to_vec();
+    alice
+        .pay_deferred(vec![noted_to(&standing, &note)])
+        .await
+        .unwrap();
+    let pending = alice.handoff_for(0).await.unwrap();
+    assert!(matches!(pending, CoinHandoff::Pending(_)));
+    post_to(&courier, &standing, &noted_handoff(pending, &note));
+    assert_eq!(bob.receive(Origin::Courier).await.unwrap().pending, 1);
+    bob.back_up().await.unwrap();
+
+    let mut copy = later_copy(&network, &earlier, 4).await;
+    assert!(copy.wallet().incoming().is_empty());
+    assert!(copy.wallet().revision() > bob.wallet().revision());
+    copy.back_up().await.unwrap();
+    assert_eq!(copy.wallet().incoming().len(), 1);
+    assert_eq!(
+        copy.wallet().incoming()[0].noted(),
+        Some((index, note.as_slice()))
+    );
+    // What the courier now holds is that merged state.
+    let words = copy.wallet().mnemonic().unwrap().to_string();
+    let restored = WalletService::restore(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        &words,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        restored.wallet().addresses_issued(),
+        copy.wallet().addresses_issued() + 2
+    );
+    assert_eq!(
+        restored.wallet().incoming()[0].noted(),
+        Some((index, note.as_slice()))
+    );
+    // Taken over once: the next upload has nothing more to take.
+    copy.new_address().await.unwrap();
+    copy.back_up().await.unwrap();
+    assert_eq!(copy.wallet().incoming().len(), 1);
+
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    copy.receive(Origin::Courier).await.unwrap();
+    assert_eq!(copy.balance(), Value(3));
+    assert!(copy.wallet().incoming().is_empty());
+    assert_eq!(
+        copy.wallet().note(&alice.history()[0].coin),
+        Some(note.as_slice())
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A copy whose incoming queue has no room for the noted pending coin of
+/// the earlier backup it would replace leaves that backup in place and says
+/// why; once its own pending coins have landed, the next upload takes the
+/// coin over and replaces it.
+#[tokio::test]
+async fn a_backup_holding_a_noted_pending_coin_waits_for_room_to_take_it_over() {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, mut bob, network, courier, dir) = backed_up_pair(&nodes).await;
+    let standing = bob.new_noted_request(None, None).await.unwrap();
+    let index = bob.wallet().addresses_issued() - 1;
+    bob.back_up().await.unwrap();
+    let earlier = bob.wallet().to_keyfile();
+    let note = b"waits for room".to_vec();
+    alice
+        .pay_deferred(vec![noted_to(&standing, &note)])
+        .await
+        .unwrap();
+    let pending = alice.handoff_for(0).await.unwrap();
+    post_to(&courier, &standing, &noted_handoff(pending, &note));
+    assert_eq!(bob.receive(Origin::Courier).await.unwrap().pending, 1);
+    bob.back_up().await.unwrap();
+
+    // The copy fills its queue with coins from another payer.
+    let mut copy = later_copy(&network, &earlier, 0).await;
+    let mut carol = WalletService::create(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+    )
+    .await
+    .unwrap()
+    .0;
+    carol.mint(Value(100)).await.unwrap();
+    let mut paid = Vec::new();
+    for _ in 0..glass_wallet::INCOMING_KEPT {
+        let request = copy.new_request(None, None).await.unwrap();
+        paid.push(recipient(&request, Some(1), None));
+    }
+    carol.pay(paid, Duration::ZERO, |_| async {}).await.unwrap();
+    copy.receive(Origin::Courier).await.unwrap();
+    assert_eq!(copy.wallet().incoming().len(), glass_wallet::INCOMING_KEPT);
+    assert!(copy.wallet().revision() > bob.wallet().revision());
+
+    let key = copy.wallet().backup_key();
+    let held = || courier.backup(&key, unix_now()).unwrap().unwrap();
+    let before = held();
+    assert!(matches!(
+        copy.back_up().await,
+        Err(Error::BackupAwaitsIncoming)
+    ));
+    assert_eq!(held(), before);
+    assert!(copy.wallet().incoming().iter().all(|i| i.noted().is_none()));
+
+    // Its coins land and are credited: now there is room.
+    nodes.flush_and_scan().await;
+    copy.receive(Origin::Courier).await.unwrap();
+    assert!(copy.wallet().incoming().is_empty());
+    copy.back_up().await.unwrap();
+    assert_ne!(held(), before);
+    assert_eq!(
+        copy.wallet().incoming()[0].noted(),
+        Some((index, note.as_slice()))
+    );
+    copy.receive(Origin::Courier).await.unwrap();
+    assert_eq!(
+        copy.balance(),
+        Value(glass_wallet::INCOMING_KEPT as u64 + 3)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Both copies hold the same pending handoff of a coin to an issued
+/// address, whose note is uncommitted: the one that took it with its note
+/// backs up, and the other, holding it with no note, takes the note over
+/// before it replaces that backup, so its restore and its credit have the
+/// note. Held there with another note, it keeps its own.
+#[tokio::test]
+async fn a_backup_takeover_gives_a_note_to_the_same_candidate_held_without_one() {
+    for theirs_only in [true, false] {
+        let mut nodes = Nodes::start().await;
+        let (mut alice, mut bob, network, courier, dir) = backed_up_pair(&nodes).await;
+        let plain = bob.new_request(None, None).await.unwrap();
+        bob.back_up().await.unwrap();
+        let earlier = bob.wallet().to_keyfile();
+        let note = b"the refund request".to_vec();
+        alice
+            .pay_deferred(vec![noted_to(&plain, &note)])
+            .await
+            .unwrap();
+        let pending = alice.handoff_for(0).await.unwrap();
+        post_to(&courier, &plain, &noted_handoff(pending.clone(), &note));
+        assert_eq!(bob.receive(Origin::Courier).await.unwrap().pending, 1);
+        bob.back_up().await.unwrap();
+
+        let mut copy = later_copy(&network, &earlier, 0).await;
+        let own = b"another note".to_vec();
+        let message = if theirs_only {
+            CourierMessage::Handoff { handoff: pending }
+        } else {
+            noted_handoff(pending, &own)
+        };
+        post_to(&courier, &plain, &message);
+        assert_eq!(copy.receive(Origin::Courier).await.unwrap().pending, 1);
+        for _ in 0..4 {
+            copy.new_address().await.unwrap();
+        }
+        copy.back_up().await.unwrap();
+        let expected = if theirs_only { &note } else { &own };
+        assert_eq!(
+            copy.wallet().incoming()[0].note.as_deref(),
+            Some(expected.as_slice()),
+            "{theirs_only}"
+        );
+        assert_eq!(copy.wallet().incoming().len(), 1);
+        let words = copy.wallet().mnemonic().unwrap().to_string();
+        let restored = WalletService::restore(
+            network.clone(),
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+            &words,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            restored.wallet().incoming()[0].note.as_deref(),
+            Some(expected.as_slice())
+        );
+        nodes.flush_and_scan().await;
+        copy.receive(Origin::Courier).await.unwrap();
+        assert_eq!(copy.balance(), Value(3));
+        assert_eq!(
+            copy.wallet().note(&alice.history()[0].coin),
+            Some(expected.as_slice())
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// A pending handoff of a coin to an issued address taken bare, then a
+/// duplicate of it with a note: the candidate takes the note, saved before
+/// the duplicate's entry is deleted (a save that fails leaves the entry for
+/// the next pull), and the coin is credited with it once its sigil lands.
+#[tokio::test]
+async fn a_noted_duplicate_handoff_gives_its_note_to_the_candidate_taken_bare() {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, bob, network, courier, dir) = noted_pair(&nodes).await;
+    let mut bob = bob;
+    let plain = bob.new_request(None, None).await.unwrap();
+    let storage = FailNextSaveStorage::default();
+    bob = storage.open(&network, &bob.wallet().to_keyfile()).await;
+    let note = b"the refund request".to_vec();
+    alice
+        .pay_deferred(vec![noted_to(&plain, &note)])
+        .await
+        .unwrap();
+    let coin = alice.history()[0].coin;
+    let pending = alice.handoff_for(0).await.unwrap();
+    post_to(
+        &courier,
+        &plain,
+        &CourierMessage::Handoff {
+            handoff: pending.clone(),
+        },
+    );
+    assert_eq!(bob.receive(Origin::Courier).await.unwrap().pending, 1);
+    assert_eq!(bob.wallet().incoming()[0].note, None);
+
+    post_to(&courier, &plain, &noted_handoff(pending, &note));
+    let mailbox = plain.mailbox();
+    storage.fail_next(false);
+    assert!(matches!(
+        bob.receive(Origin::Courier).await,
+        Err(Error::Storage(_))
+    ));
+    assert_eq!(courier.list(&mailbox, unix_now()).unwrap().len(), 1);
+    assert_eq!(bob.wallet().incoming()[0].note, None);
+    bob.receive(Origin::Courier).await.unwrap();
+    assert!(courier.list(&mailbox, unix_now()).unwrap().is_empty());
+    assert_eq!(bob.wallet().incoming().len(), 1);
+    assert_eq!(bob.wallet().note(&coin), Some(note.as_slice()));
+    let stored =
+        glass_wallet::Wallet::from_keyfile(&storage.stored.load().await.unwrap().unwrap()).unwrap();
+    assert_eq!(stored.note(&coin), Some(note.as_slice()));
+
+    nodes.flush_and_scan().await;
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.balance(), Value(3));
+    assert_eq!(bob.wallet().note(&coin), Some(note.as_slice()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A bare proof of a coin to an issued address, made from a later
+/// finalisation of its sender than its noted pending handoff, is credited
+/// with the candidate's note.
+#[tokio::test]
+async fn a_bare_proof_from_a_later_finalisation_keeps_its_candidates_note() {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, mut bob, _network, courier, dir) = noted_pair(&nodes).await;
+    let plain = bob.new_request(None, None).await.unwrap();
+    let other = bob.new_request(None, None).await.unwrap();
+    let note = b"kept from the candidate".to_vec();
+    alice
+        .pay_deferred(vec![noted_to(&plain, &note)])
+        .await
+        .unwrap();
+    let coin = alice.history()[0].coin;
+    let pending = alice.handoff_for(0).await.unwrap();
+    post_to(&courier, &plain, &noted_handoff(pending, &note));
+    assert_eq!(bob.receive(Origin::Courier).await.unwrap().pending, 1);
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    alice
+        .pay_deferred(vec![recipient(&other, Some(1), None)])
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let CoinHandoff::Proof(later) = alice.handoff_for(0).await.unwrap() else {
+        panic!("proven once ratcheted on");
+    };
+    assert_eq!(later.sent_count, 2);
+    post_to(
+        &courier,
+        &plain,
+        &CourierMessage::Handoff {
+            handoff: CoinHandoff::Proof(later),
+        },
+    );
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.received.len(), 1);
+    assert_eq!(bob.balance(), Value(3));
+    assert!(bob.wallet().incoming().is_empty());
+    assert_eq!(bob.wallet().note(&coin), Some(note.as_slice()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// What a backup takeover takes: a noted pending coin the copy has not
+/// credited, and not one it has (the pending intake refuses it), nor a
+/// pending coin with no note.
+#[tokio::test]
+async fn a_backup_takeover_skips_credited_and_un_noted_pending_coins() {
+    let mut nodes = Nodes::start().await;
+    let (mut alice, mut bob, network, courier, dir) = backed_up_pair(&nodes).await;
+    let standing = bob.new_noted_request(None, None).await.unwrap();
+    let plain = bob.new_request(None, None).await.unwrap();
+    let index = bob.wallet().addresses_issued() - 2;
+    bob.back_up().await.unwrap();
+    let earlier = bob.wallet().to_keyfile();
+    let (credited, taken) = (b"credited by the copy".to_vec(), b"taken over".to_vec());
+    alice
+        .pay_deferred(vec![
+            noted_to(&standing, &credited),
+            noted_to(&standing, &taken),
+            recipient(&plain, Some(3), None),
+        ])
+        .await
+        .unwrap();
+    for (id, to, note) in [
+        (0, &standing, Some(&credited)),
+        (1, &standing, Some(&taken)),
+        (2, &plain, None),
+    ] {
+        let pending = alice.handoff_for(id).await.unwrap();
+        let message = match note {
+            Some(note) => noted_handoff(pending, note),
+            None => CourierMessage::Handoff { handoff: pending },
+        };
+        post_to(&courier, to, &message);
+    }
+    assert_eq!(bob.receive(Origin::Courier).await.unwrap().pending, 3);
+    bob.back_up().await.unwrap();
+
+    // The copy credits the first coin from its noted proof, then saves
+    // more often than the copy that took the three.
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let mut copy = later_copy(&network, &earlier, 0).await;
+    let proof = alice.handoff_for(0).await.unwrap();
+    post_to(&courier, &standing, &noted_handoff(proof, &credited));
+    copy.receive(Origin::Courier).await.unwrap();
+    assert_eq!(copy.balance(), Value(3));
+    for _ in 0..4 {
+        copy.new_address().await.unwrap();
+    }
+    assert!(copy.wallet().revision() > bob.wallet().revision());
+    copy.back_up().await.unwrap();
+    let held: Vec<_> = copy
+        .wallet()
+        .incoming()
+        .iter()
+        .map(|i| (i.pending.coin.identifier, i.noted()))
+        .collect();
+    assert_eq!(
+        held,
+        vec![(alice.history()[1].coin, Some((index, taken.as_slice())))]
+    );
+    copy.receive(Origin::Courier).await.unwrap();
+    assert_eq!(copy.balance(), Value(6));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A device lost after its sigil reached the publisher and before the
 /// wallet's next backup is restored with that sigil: the backup is uploaded
 /// before the sigil is submitted.
@@ -2980,6 +4523,7 @@ fn tell(to: &PaymentRequest, amount: Option<u64>) -> Recipient {
     Recipient {
         tell_sender: true,
         intent: None,
+        note: None,
         ..recipient(to, amount, None)
     }
 }
@@ -5807,6 +7351,91 @@ async fn a_payment_carries_out_its_reviewed_disclosure_or_nothing() {
     let anonymous = bob.history().iter().find(|t| t.id == paid.ids[0]).unwrap();
     assert_eq!(anonymous.sender_card, None, "nobody told");
     assert!(!anonymous.card_shared, "and no card, whatever the setting");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A note goes only in an anonymous handoff with no card, judged by what
+/// the payment would disclose once its review stands in for `tell_sender`
+/// and `attach_card`: a noted payment reviewed to carry a card, or to tell
+/// a contact who paid, is refused whole, before anything is made, rather
+/// than sent without the card or with the note in an authenticated
+/// handoff. One reviewed as anonymous without a card pays as reviewed.
+#[tokio::test]
+async fn a_noted_payment_reviewed_to_tell_or_carry_a_card_is_refused() {
+    let (_nodes, _courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    bob.mint(Value(10)).await.unwrap();
+    bob.set_share_card(true).await.unwrap();
+    let public = bob.public_card().await.unwrap();
+    let id = alice.add_contact("bob".into(), &public).await.unwrap();
+    let first = alice
+        .send_contact_request(id, Some(Value(2)), None)
+        .await
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let reviewed = |tell: Option<u32>, attach_card: bool| Recipient {
+        // What the review shows decides, not these.
+        tell_sender: tell.is_none(),
+        attach_card: Some(!attach_card),
+        expect: Some(Disclosure { tell, attach_card }),
+        note: Some(b"for alice".to_vec()),
+        ..recipient(&first, None, None)
+    };
+    let (balance, transfers, issued) = (
+        bob.wallet().balance(),
+        bob.history().len(),
+        bob.wallet().addresses_issued(),
+    );
+    let unchanged = |bob: &WalletService| {
+        assert_eq!(bob.wallet().balance(), balance);
+        assert_eq!(bob.history().len(), transfers);
+        assert_eq!(bob.wallet().addresses_issued(), issued);
+    };
+    // A card could go to her now: reviewed with one, a noted payment is
+    // refused.
+    assert!(bob.can_attach_card(&first.opening));
+    let refused = bob
+        .pay(vec![reviewed(None, true)], Duration::ZERO, |_| async {})
+        .await;
+    assert!(matches!(refused, Err(Error::InvalidNote)), "{refused:?}");
+    unchanged(&bob);
+    // Accepted and confirmed: the wallet would tell her who paid. Reviewed
+    // so, a noted payment is refused.
+    let card = bob.introductions()[0].card.mailbox();
+    let alices = bob.accept_introduction(card, "alice".into()).await.unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.attribution(&first.opening).map(|c| c.id), Some(alices));
+    let (balance, transfers, issued) = (
+        bob.wallet().balance(),
+        bob.history().len(),
+        bob.wallet().addresses_issued(),
+    );
+    let unchanged = |bob: &WalletService| {
+        assert_eq!(bob.wallet().balance(), balance);
+        assert_eq!(bob.history().len(), transfers);
+        assert_eq!(bob.wallet().addresses_issued(), issued);
+    };
+    let refused = bob
+        .pay(
+            vec![reviewed(Some(alices), false)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await;
+    assert!(matches!(refused, Err(Error::InvalidNote)), "{refused:?}");
+    unchanged(&bob);
+    // Reviewed as anonymous without a card, it pays so, with its note.
+    let paid = bob
+        .pay(vec![reviewed(None, false)], Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    let sent = bob.history().iter().find(|t| t.id == paid.ids[0]).unwrap();
+    assert_eq!(sent.sender_card, None, "nobody told");
+    assert!(!sent.card_shared, "and no card");
+    assert_eq!(bob.wallet().note(&sent.coin), Some(&b"for alice"[..]));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -18838,6 +20467,7 @@ fn intended(recipients: &[Recipient], intents: &[Option<&str>]) -> Vec<Recipient
         .zip(intents)
         .map(|(recipient, intent)| Recipient {
             intent: intent.map(str::to_string),
+            note: None,
             ..recipient.clone()
         })
         .collect()

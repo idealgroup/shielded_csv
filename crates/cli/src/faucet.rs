@@ -1433,6 +1433,7 @@ impl Faucet {
             expect: None,
             require_unpaid: false,
             listed: None,
+            note: None,
         };
         let result = wallet.pay_deferred(vec![recipient]).await;
         let paid = wallet.history().len() > made;
@@ -1600,6 +1601,7 @@ impl Faucet {
                     expect: None,
                     require_unpaid: false,
                     listed: None,
+                    note: None,
                 })
                 .collect()
         };

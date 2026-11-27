@@ -369,6 +369,7 @@ format** (`crates/core/src/resource/id.rs`, documented side by side there):
 | backup message | `H_bak(len ‖ origin ‖ H(previous) ‖ H(backup))` | what a backup upload's signature is over: the BIP340 tagged SHA-256 hash (tag `scsv/backup`) of the courier's origin and the SHA-256 digests of the backup it replaces and the new one ([Backup and restore](#backup-and-restore)) |
 | request hash | `H_req(len ‖ hrp ‖ records)` | what a request's signature is over ([payment requests](protocol.md#payment-requests)) |
 | faucet token key | `H(0x11 ‖ seed)` | the secret the wallet's [faucet claim tokens](#faucet) derive from |
+| note blind | `H(0x16 ‖ note)` | the blind of the address a note derives, `H(0x14 ‖ identity ‖ note blind)`, at a payee that opted in ([notes](#notes-with-coins)) |
 
 The ephemeral key at rotation index `i` is the BIP32 child `i` of that master
 (`IDSeed::ephemeral_privkey`); the genesis key `P` is child 0. The whole key
@@ -1834,6 +1835,236 @@ carries `requestAlreadySettled`), `can_attach_card(request)` and
 `request_status(request)`.
 
 
+## Notes with coins
+
+A payer may send its payee a **note** with a coin (`Recipient::note`): at
+most 2048 bytes, opaque to the wallet, what a service paid this way needs to
+know about the payment. It is sealed with the coin in every handoff of it,
+pending and completed (`CourierMessage::NotedHandoff`), and kept with the coin
+on both sides (`Wallet::note`). A note goes only in an anonymous handoff
+through a courier with no card, and a noted coin is never handed over as a
+file, which carries no note. This is judged by what the payment would
+disclose: a reviewed disclosure (`Recipient::expect`) stands in for
+`tell_sender` and `attach_card`, so a noted payment that would tell its
+sender or carry a card, asked for or reviewed, is refused whole before
+anything is made (`Error::InvalidNote`), never sent without the card or with
+the note in an authenticated handoff. The sharing setting alone
+(`attach_card: None`) gives a noted payment no card.
+
+**Note-derived recipients.** A plain request is paid at its own address, note
+or not, and nothing binds the note to the coin. A payee can opt an address in
+to binding them: `WalletService::new_noted_request` issues a fresh address,
+marks its mailbox as one that takes note-derived coins
+(`Wallet::accept_noted_at`, saved before the request is handed out) and signs
+a request that carries the account's identity
+(`Wallet::signed_noted_request`, [type 15](protocol.md#payment-requests)). A
+coin paid to such a request with a note pays the address that exact note
+derives under that identity, `Address::of_note(identity, note)`
+([derivation](protocol.md#note-derived-addresses)), and its handoff, with the
+note, still goes to the request's mailbox. Only the payee can open the address,
+and only with those bytes. The coin format, its identifier and the receive
+relation are unchanged.
+
+**What a payee accepts.** A coin that arrives in a mailbox is taken if it
+pays that mailbox's own address, and one handed over with no mailbox if it
+pays an address the wallet issued, as for any coin (`check_payee`). A mailbox
+that takes note-derived coins also takes a coin whose recipient the note it
+came with opens under this account's identity, and nothing else: a coin to
+another issued address of the same wallet is refused there, whatever note
+comes with it, so it is neither credited nor counted toward that address's
+request through a mailbox not its own. No other
+mailbox takes one, whatever note comes with it (`WrongRecipient`; a noted
+handoff of one is left on the courier, below). If any mailbox
+took note-derived coins, someone who knows the published identity could post
+one to another mailbox they suspect is this account's and learn from whether
+it was taken that both belong to one account. The recipient decides which
+note is the coin's: the one that opens its recipient. A note that does not, even
+one changed in a single byte, is not that coin's note, and the handoff is
+refused. For a coin paid to an issued address the note is uncommitted. A proof
+that comes with none keeps the note its pending candidates agree on. The
+candidates that decide are those of the same coin, at the same index of its
+sender's sent coins, taken under the finalisation the proof is from, as they
+are of the very sigil it proves; with none there, every candidate of that
+coin at that index, under whichever finalisation of the sender it came (a
+proof from a later one holds the coin at that index under a longer root).
+They agree when all carry the same note, a candidate with none counting as
+one that disagrees; otherwise the coin is credited with no note. The same pending handoff that arrives again with a
+note, when the candidate was taken without one, gives the candidate that
+note (`Wallet::receive_pending_with_note`), since a coin to an issued address
+may come first without its note and the note may be all a service paid this
+way has to go by (a refund request, say). That is saved before the entry is
+deleted: a save that fails leaves the entry for the next pull, and a note
+the incoming bounds have no room for is deferred as a coin they have no room
+for is, its entry kept. A candidate held with a note keeps it against
+another, so a duplicate never changes which note a coin is credited with. A
+handoff given by hand or as a file carries no note.
+
+A pending note-derived coin is kept with its note and the issued index of
+the mailbox that took it (`IncomingCoin::noted_at`). Every place that takes
+a coin in uses one opening rule (`Wallet::opening_blind`): pending intake, both
+credit paths, and the check of every pending coin when a keyfile or backup is
+opened. Without a kept mailbox index, only an issued address opens, under its
+seed-derived blind. With one, only the address the kept note derives opens,
+under the note blind, where that mailbox takes such coins; never an issued
+address, so a coin to one is never kept as note-derived. A keyfile whose
+pending coin no longer opens so, or that keeps a mailbox index without a
+note, is refused. No blind is stored.
+A proof of that coin that arrives later, with no note or in a file, inherits
+the acceptance from the kept candidate whose note opens it
+(`Wallet::saved_noted`): at a mailbox, only a candidate that mailbox took. A
+proof handed over with no mailbox and no such candidate is refused: no
+explicit receive context takes a note-derived coin by hand. A handoff, pending
+or completed, that arrives at an opted-in mailbox with no note of its own, for
+an address other than the mailbox's, with no kept candidate, is not taken: it
+is refused and its entry deleted. The payer sends the note with every handoff
+of a noted coin (`CourierMessage::NotedHandoff`, for the pending coin and for
+its completed proof alike), so that handoff alone credits it.
+
+**Kept proofs.** A completed proof that comes without its note, followed by
+the pending handoff that brings it, would otherwise leave the pending coin to
+be completed from the ledger's history, which may be pruned with no archive
+to serve it, though the wallet was handed all it needs. So a completed proof
+an opted-in mailbox refuses is refused and its entry deleted all the same, but
+the wallet may keep the proof itself (`Wallet::kept_proofs`, in the keyfile and
+the backup): if it passes every check a credit makes but the opening (the coin
+is neither credited nor kept already, the proof is of the network's window and
+not one that failed before, its anchor is a root the validator attests or one
+such a root extends, and it verifies). A proof whose anchor cannot be placed
+now (the proof services out, the anchor not attested yet) is not kept: leaving
+its entry on the courier to be tried again would make what becomes of the
+entry depend on the ledger services. At most `KEPT_PROOFS` (8) are kept, one
+per coin, in at most `KEPT_PROOF_BYTES` (128 KiB) encoded, the oldest giving
+way to a newer one; a credit of the coin, by any path, drops its kept proof.
+When a pending candidate of the same coin is taken, the coin is credited from
+the kept proof with the candidate's note, through the credit any proof takes,
+its publication not sought: as the pending handoff is taken while its sigil's
+endpoint cannot be opened, and in every completion pass (`complete_incoming`),
+which a pull ends with. The same coin is the coin as its sender appended it
+(identifier, recipient and amount) at the same index of the sender's sent
+coins, not necessarily under the sent coins the candidate's sigil exposes: a
+sender proves a coin from the finalisation it last ratcheted on, which, once
+it has paid again, holds the same coin at the same index under a longer root.
+A proof settles every candidate of its coin, as one handed over by courier
+does; the credit needs of the candidate only its note, and verifies the proof
+again. A kept proof is dropped when the credit refuses it for what it is (it
+does not verify or is of another window, its coin is credited already, its
+recipient does not open, it would overflow the balance), and the candidate is
+then completed as any is. It is kept for the next pass when the credit fails
+for want of evidence: a proof service out, or one answering with evidence
+that does not verify (`Error::InvalidProof` names a service's bad answer as
+well as an anchor that is not attested, and a proof kept was checked against
+its anchor when it was kept), an anchor not placeable now, or a save that
+failed. While a kept proof of a coin is held, no pending candidate of that
+coin is dropped, though its own sigil is found unable to land (a sender that signed its payment again at a newer anchor leaves the
+original candidate, with the note, and the replacement's proof): the
+candidate may hold the only copy of the note that opens the coin, and a pass
+whose credit failed for a reason that passes would otherwise leave the proof
+with nothing to open it. Such a candidate is counted deferred, and goes with
+the first pass after the proof does: refused, aged out of the set, or its
+coin credited. A keyfile or backup whose kept proofs exceed the bounds, repeat a
+coin, include a credited coin or do not verify is refused. A kept proof is
+saved without making the backup due, so a refused entry causes no upload; it
+reaches the backup with the next one. A proof to be kept whose save fails
+leaves its entry on the courier, neither deleted nor counted refused, and the
+pull returns the storage error; the next pull keeps it and deletes the entry.
+Which proofs are kept, and so which entries wait on storage, depends only on
+the proof and never on whose address the coin pays.
+
+The proof is kept whatever its recipient: one to another issued address of
+this wallet is never opened by a note, and ages out of the set. What becomes
+of the entry is the same, and so is the work, but for a coin already credited,
+which is a copy: dropped before any check, its entry deleted.
+
+**Backup takeover.** A pending coin and its note are in the keyfile and its
+backup, but a backup gives way to any later state of the wallet, and what makes
+a state later (`Wallet::precedes`) does not compare pending coins or kept
+proofs, since a wallet rightly drops a pending coin that never lands, and a
+kept proof ages out or is used; requiring a later state to keep them would
+lock a copy that dropped one out of backing up for good. A copy of the wallet
+that never took a noted handoff, saved more often than the one that did, would
+then replace the backup holding the only copy of the note. So before
+`back_up` replaces a backup that is an earlier state of this wallet, it takes
+over from it each pending coin that carries a note, through the wallet's
+pending intake under the mailbox it was taken at (every intake check and the
+opening rule apply, and `precedes` keeps that mailbox's opt-in), and each kept
+proof while there is room. A coin the wallet has credited, or that no longer
+opens, is not taken. One it holds as the same candidate (the same coin under
+the same prepared sigil) with no note takes the backup's note, and nothing
+else, as for a duplicate handoff from the courier: a coin to an issued
+address may have come to the two copies with and without its note. One it
+holds with another note keeps its own, so a takeover never changes which
+note a coin is credited with. A note-derived candidate always holds the note
+its recipient derives from, so it is never held without one. One the incoming bounds have
+no room for (`INCOMING_KEPT` coins, `INCOMING_BYTES`, or `INCOMING_PER_COIN`
+candidates of one coin), or a note taken onto a candidate held here that
+`INCOMING_BYTES` has no room for, stops the upload: nothing is taken and the backup
+stays in place (`Error::BackupAwaitsIncoming`, which says it waits for this
+wallet's pending coins; the CLI warns of it after each command and the web app
+shows it as "Not backed up"), since its note is in no other place a restore
+reads. Once this wallet's pending coins land and are credited, or are dropped
+as dead, the next upload takes the coin over and replaces the backup. A kept
+proof with no room is left out: it only spares a coin the lookup of its
+publication, which completes it, or its payer hands it over again. The merged
+state is saved, a failed save being the call's error, and its backup
+uploaded. A coin taken over is an ordinary
+pending candidate from then on, credited by the next pull or completion pass
+once its sigil lands. Pending coins without a note are not taken over: their
+payer hands them over again, as to any copy that missed them.
+
+Every coin an opted-in mailbox does not take is refused alike
+(`WrongRecipient`, its entry deleted): one to another issued address of this
+wallet, one to an address the wallet does not know, and one whose note does not
+open it. None is kept on the courier and none is answered, so a courier, or
+whoever posts there, cannot tell from what becomes of an entry whether its
+recipient is one of this wallet's addresses.
+
+A noted handoff (`CourierMessage::NotedHandoff`) at a mailbox that does not
+take note-derived coins, for a coin to another address than that mailbox's
+own, is neither taken nor refused: the pull leaves its entry on the courier
+and passes over it for the rest of the session. Its payer may hold a request
+the mailbox opted in for that this wallet no longer knows of: an opt-in is
+saved before its request is handed out, but reaches the backup only with the
+next upload, so a wallet restored from a backup written before it holds that
+address unmarked (a fresh address as one of the restore's lookahead
+addresses). Deleting the entry would destroy a payment the wallet would take.
+Left, it is taken by a later session once the address is opted in again
+(`WalletService::accept_noted_at`; the payout service opts its standing
+address in at every start), or it expires at the courier (seven days by
+default). Every such handoff is left alike, whether or not its note opens its
+coin under this account's identity, so what becomes of the entry does not
+tell that the mailbox is this account's; a coin already credited is a copy,
+deleted as any copy is. The cost is that whoever can post to such a mailbox
+can leave noted entries there until they expire, filling it sooner than
+entries the wallet deletes. A plain handoff of such a coin there is refused
+and deleted (`WrongRecipient`): the payer sends a noted coin's note with every
+handoff of it.
+
+**Bookkeeping.** Request status (`request_status`) goes by the address each
+coin pays, so a note-derived coin does not count toward the opted-in request,
+which is a standing one any number of noted payments reuse. The payee's history
+names the derived address as the coin's counterparty. On the payer's side the
+payment is recorded against the request's mailbox opening as any other, and
+counts as a payment of the request (`has_paid`, `settled_introduced`) by that
+opening and the note it was sent with, though its counterparty is the derived
+address. The opt-ins are kept in the keyfile and the backup (`precedes`
+requires a later copy to keep them). A wallet restored from its words alone
+takes no note-derived coins until an address is opted in again; the noted
+handoffs that came meanwhile wait on the courier, as above.
+
+**Privacy.** A request that carries the identity publishes the payee's
+account identity to whoever holds it. Revealing a coin's blind lets a third
+party verify that the coin's recipient opens under that identity. Verifying what the note
+says needs the exact note bytes. Separately, the identity also enters the
+identifiers of coins the payee later *sends* (`coin_identifier` over
+`AccountState::hash`, which covers the identity, the post-payment balance and
+the current public key): someone who receives a coin from an account whose
+identity is published can verify a guess of that account's balance right
+after that payment if the relevant public key and balance are known or
+guessable, and may thereby link the account to a ledger key. Publishing the
+identity alone reveals neither. Through this mechanism it reveals nothing of
+payers' identities or balances. An account should opt an address in only if
+that is acceptable.
+
 ## Courier client
 
 `courier::CourierClient` is one courier as the wallet uses it: built from the
@@ -1860,7 +2091,8 @@ The account is backed up, encrypted, at a courier after every change, so the
 **What it holds.** The backup is the keyfile's account record — the bound ID
 accumulator, the account state and its validity proof, the plaintext coins
 behind the accumulator roots, the pending sigil as prepared with its receipt,
-the last finalisation, the pending incoming coins, the rotation index, state
+the last finalisation, the pending incoming coins, the proofs kept for a
+note ([notes](#notes-with-coins)), the rotation index, state
 blind, issued-address counter, history and
 revision — and never the seed, the BIP39 entropy or any private key: the keys,
 salt and address blinds re-derive from the seed and the record
@@ -1887,7 +2119,9 @@ is expected to show it. A backup over the limit is refused (`413`,
 `Error::BackupTooLarge`), which the CLI warns of after each command and the
 web app shows as "Not backed up"; the keyfile still holds the whole wallet.
 The service then reports that error without sealing or uploading the backup
-again until the wallet next changes.
+again until the wallet next changes. The bounded parts are a small share of
+the limit: pending coins take at most 256 KiB (`INCOMING_BYTES`), kept proofs
+128 KiB (`KEPT_PROOF_BYTES`) and app data 64 KiB.
 
 **Keys.** From the seed alone, not the accumulator, so the words find the
 backup that holds the accumulator: a backup signing key
@@ -1953,7 +2187,10 @@ that has not changed. A session first reads the backup the courier holds
 (a new wallet skips this). When the courier holds another backup than the one
 named (`409`), the wallet reads it and replaces it, once, only if it decrypts
 to this wallet or an earlier state of it, or opens under this seed and holds
-an older format (`WalletError::OlderBackup`). An earlier state, as checked by
+an older format (`WalletError::OlderBackup`). Before it replaces an earlier
+state, it takes over that state's noted pending coins and kept proofs, saves,
+and uploads the backup of the merged state ([backup
+takeover](#notes-with-coins)). An earlier state, as checked by
 `Wallet::precedes`, belongs to the same account, has fewer saves, and records
 ratchets, coins, addresses, transfers and recovered routing windows that the
 wallet still holds. The replacement also preserves saved contact-card
@@ -2323,6 +2560,13 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
+format 42, which keeps the notes sent and received with coins
+(`Recipient::note`), a pending coin's with each of its candidates, so the
+coin credited keeps the note its accepted handoff came with, the addresses
+whose mailboxes take note-derived coins, with a pending coin so paid the
+index of the mailbox that took it, and the completed proofs such a mailbox
+refused for want of the note that opens them, kept until a pending handoff of
+the same coin brings it ([notes](#notes-with-coins)), on
 format 41, which adds the keyfile's instance (below), on format 40, which records the courier each card given with a payment names,
 keeps one record of each request a contact sent (see Contacts) and records
 the contact each payment went to, on format 39's share-card setting and format
@@ -3036,7 +3280,12 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 41 adds the keyfile's instance
+Wallet keyfile and backup format 42 keeps the notes sent and received with
+coins, a pending coin's with each of its candidates, the issued addresses
+whose mailboxes take note-derived coins, with a pending coin paid to the
+address its note derives the issued index of the mailbox that took it, and
+the completed proofs such a mailbox refused for want of their note
+(`Wallet::kept_proofs`, [notes](#notes-with-coins)). Wallet keyfile and backup format 41 adds the keyfile's instance
 (`Wallet::instance`, `WalletService::instance`, wasm `instance()`): 16 random
 bytes that name this copy of the wallet. Every save and reload of the keyfile
 keeps them, so two tabs on one keyfile share them; a creation, every restore
