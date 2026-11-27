@@ -225,7 +225,8 @@ sys.exit(9 if os.environ['MOCK_FAIL'] == '1' else 0)
             base = Path(tmp)
             ledger = base / "archive"
             ledger.mkdir()
-            protected = {"queue.bin": b"pending signed sigil", "bundles.jsonl": b"signed posted and unposted blocks"}
+            protected = {"queue.bin": b"pending signed sigil", "bundles.jsonl": b"signed posted and unposted blocks",
+                         "da-publications.json": b"anchored publications"}
             for name, content in protected.items():
                 (ledger / name).write_bytes(content)
             (ledger / "state.bin").write_bytes(b"old format")

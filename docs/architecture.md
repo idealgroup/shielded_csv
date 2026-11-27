@@ -91,6 +91,11 @@ supervisor to restart. The ledger takes the most capable shape any enabled role 
   bundle's bytes and where it stands, so startup reads only the log events
   the index has not applied and no bundle history stays in memory
   (see [sequencer recovery](consensus.md#sequencer-recovery-indexing-and-service-limits)).
+  On a Bitcoin DA it also keeps `da-publications.json` beside the log: for
+  every generation of a bundle it asked to land, the anchor output all its
+  transactions spend and every transaction it signed, written before each
+  broadcast, so that at most one can confirm and a restart sends the same
+  bytes again.
   After a restart an outstanding bundle counts as ingested when the log holds
   a landing of it at or below the ledger’s scan cursor, whether or not the
   ledger accepted every sigil in it. A spent nullifier is no such evidence: it

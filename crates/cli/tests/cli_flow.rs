@@ -193,7 +193,7 @@ impl Nodes {
         let bundle = encode_bundle(
             &PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).sign(vec![sigil]),
         );
-        self.da.publish(&bundle).await.unwrap();
+        self.da.publish(&bundle, 0).await.unwrap();
         self.flush_and_scan().await;
     }
 

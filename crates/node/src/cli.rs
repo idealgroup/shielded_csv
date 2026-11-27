@@ -1048,28 +1048,30 @@ impl<D: NullifierDa> Committer<D> {
         &self,
         height: u32,
         block_hash: [u8; 32],
-        payloads: &[Vec<u8>],
+        publications: &[(String, Vec<u8>)],
     ) -> std::io::Result<glass_core::ledger::BlockOutcome> {
+        // The publisher is told which carrier each payload came in.
+        let payloads = || publications.iter().map(|(_, payload)| payload);
         match self {
             Self::PublisherPruned(p) => {
                 let mut p = p.lock().await;
-                in_place(|| p.commit_block(height, block_hash, payloads.iter()))
+                in_place(|| p.commit_scanned(height, block_hash, publications))
             }
             Self::PublisherFull(p) => {
                 let mut p = p.lock().await;
-                in_place(|| p.commit_block(height, block_hash, payloads.iter()))
+                in_place(|| p.commit_scanned(height, block_hash, publications))
             }
             Self::VrpcPruned(v) => {
                 let mut v = v.lock().await;
-                in_place(|| v.commit_block(height, block_hash, payloads.iter()))
+                in_place(|| v.commit_block(height, block_hash, payloads()))
             }
             Self::VrpcFull(v) => {
                 let mut v = v.lock().await;
-                in_place(|| v.commit_block(height, block_hash, payloads.iter()))
+                in_place(|| v.commit_block(height, block_hash, payloads()))
             }
             Self::Archive(a) => {
                 let mut a = a.lock().await;
-                in_place(|| a.commit_block(height, block_hash, payloads.iter()))
+                in_place(|| a.commit_block(height, block_hash, payloads()))
             }
         }
     }
@@ -1192,10 +1194,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             ..Vrpc::ledger_config(vrpc_config)
         },
     };
-    let data_dir = a_cfg
-        .and_then(|a| a.data_dir.clone())
-        .or_else(|| v_cfg.and_then(|v| v.data_dir.clone()))
-        .or_else(|| p_cfg.and_then(|p| p.data_dir.clone()));
+    let data_dir = shared_data_dir(settings);
     let index = open_index(data_dir.as_deref())?;
     let publisher_config = |p: &PublisherSettings| PublisherConfig {
         max_bundle_size: p.bundle,
@@ -1326,6 +1325,16 @@ fn archive_config(settings: &Settings, archive: &ArchiveSettings) -> LedgerConfi
         validator: settings.validator_pubkey,
         ..LedgerConfig::unbounded_retention(settings.consensus.uniqueness_window)
     }
+}
+
+/// The directory the services over the shared ledger keep their state in:
+/// the first configured `data_dir` (`[archive]` > `[vrpc]` > `[publisher]`).
+/// The publisher's log and the DA backend's publication records are both
+/// kept there, so that one never outlives the other.
+fn shared_data_dir(settings: &Settings) -> Option<PathBuf> {
+    (settings.archive.as_ref().and_then(|a| a.data_dir.clone()))
+        .or_else(|| settings.vrpc.as_ref().and_then(|v| v.data_dir.clone()))
+        .or_else(|| (settings.publisher.as_ref()).and_then(|p| p.data_dir.clone()))
 }
 
 /// The publication index persisted under `dir`, or an in-memory one.
@@ -1877,12 +1886,13 @@ async fn commit_scanned<D: NullifierDa>(
     pending: &PendingScan,
 ) -> std::io::Result<()> {
     in_place(|| services.journal.begin(pending))?;
-    let payloads: Vec<_> = pending
-        .publications
-        .iter()
-        .map(|(_, data)| data.clone())
-        .collect();
-    commit_all(services, pending.height, pending.block_hash, &payloads).await;
+    commit_all(
+        services,
+        pending.height,
+        pending.block_hash,
+        &pending.publications,
+    )
+    .await;
     index_scanned(services, pending).await?;
     in_place(|| services.journal.finish())
 }
@@ -1995,11 +2005,11 @@ async fn commit_all<D: NullifierDa>(
     services: &Services<D>,
     height: u32,
     block_hash: [u8; 32],
-    payloads: &[Vec<u8>],
+    publications: &[(String, Vec<u8>)],
 ) -> glass_core::ledger::BlockOutcome {
     match services
         .committer
-        .commit(height, block_hash, payloads)
+        .commit(height, block_hash, publications)
         .await
     {
         Ok(o) => {
@@ -2465,11 +2475,17 @@ where
     D: NullifierDa,
     S: glass_core::ledger::SigilStore,
 {
-    let watched = publisher.lock().await.watched();
-    for (bid, bytes, handles) in watched {
-        let republished = match crate::publisher::known(da, &handles).await {
+    let watched: Vec<_> = {
+        let publisher = publisher.lock().await;
+        publisher.acknowledge_scanned();
+        (publisher.watched().into_iter())
+            .map(|(bid, bytes, handles)| (bid, publisher.generation(bid), bytes, handles))
+            .collect()
+    };
+    for (bid, generation, bytes, handles) in watched {
+        let republished = match crate::publisher::known(da, &bytes, &handles).await {
             Ok(true) => continue,
-            Ok(false) => da.publish(&bytes).await,
+            Ok(false) => da.publish(&bytes, generation).await,
             Err(error) => Err(error),
         };
         let handle = match republished {
@@ -2495,10 +2511,14 @@ where
     }
     let mut remaining = publisher.lock().await.ready_items();
     while remaining > 0 {
-        let Some((bid, bytes, items)) = publisher.lock().await.next_flush_payload() else {
-            break;
+        let (bid, generation, bytes, items) = {
+            let mut publisher = publisher.lock().await;
+            let Some((bid, bytes, items)) = publisher.next_flush_payload() else {
+                break;
+            };
+            (bid, publisher.generation(bid), bytes, items)
         };
-        let handle = da.publish(&bytes).await?;
+        let handle = da.publish(&bytes, generation).await?;
         println!("published to the DA layer: {handle:?}");
         publisher.lock().await.broadcast(bid, handle);
         remaining = remaining.saturating_sub(items);
@@ -2570,17 +2590,19 @@ async fn run_bitcoin(
         ),
         None => None,
     };
-    let da: &'static AnnexDa = Box::leak(Box::new(AnnexDa::new(
-        secret_key,
-        backend,
-        settings.marker,
-        settings.carrier,
-    )?));
+    let mut annex = AnnexDa::new(secret_key, backend, settings.marker, settings.carrier)?;
+    // A publisher keeps the records of what it published beside its log, so
+    // a restart carries on with the same anchors and signed attempts.
+    if settings.publisher.is_some()
+        && let Some(dir) = shared_data_dir(&settings)
+    {
+        annex = annex.with_state(&dir)?;
+    }
+    let da: &'static AnnexDa = Box::leak(Box::new(annex));
 
     let services = build_services(&settings, da)?;
     start_scan(&services, &da).await?;
     catch_up(&services, &da).await?;
-
     if services.publisher.is_some() {
         println!("publisher address: {}", da.address());
     }
@@ -2980,7 +3002,8 @@ payout_secret = "{}"
             publisher.submit(sigil(i)).unwrap();
         }
         let (bid, first) = publisher.next_bundle().unwrap();
-        publisher.broadcast(bid, da.publish(&first).await.unwrap());
+        let generation = publisher.generation(bid);
+        publisher.broadcast(bid, da.publish(&first, generation).await.unwrap());
         // The second payload is durable, but the broadcast failed.
         let (_, second) = publisher.next_bundle().unwrap();
         let publisher = Arc::new(tokio::sync::Mutex::new(publisher));
@@ -3021,17 +3044,21 @@ payout_secret = "{}"
         type Handle = crate::da::memory::MemoryHandle;
         type Scanner = CappedScanner;
         const MAY_LAG: bool = false;
-        async fn publish(&self, bytes: &[u8]) -> Result<Self::Handle, Self::Error> {
+        async fn publish(
+            &self,
+            bytes: &[u8],
+            generation: u64,
+        ) -> Result<Self::Handle, Self::Error> {
             if bytes.len() > self.cap.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err("payload too large");
             }
-            Ok(self.inner.publish(bytes).await.unwrap())
+            Ok(self.inner.publish(bytes, generation).await.unwrap())
         }
-        async fn known(&self, handle: &Self::Handle) -> Result<bool, Self::Error> {
+        async fn known(&self, handle: &Self::Handle, data: &[u8]) -> Result<bool, Self::Error> {
             if self.deaf.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err("status unavailable");
             }
-            Ok(self.inner.known(handle).await.unwrap())
+            Ok(self.inner.known(handle, data).await.unwrap())
         }
         async fn tip_height(&self) -> Result<Option<u32>, Self::Error> {
             Ok(self.inner.tip_height().await.unwrap())
@@ -3194,7 +3221,8 @@ payout_secret = "{}"
         );
         publisher.submit(sigil(1)).unwrap();
         let (accepted, bytes) = publisher.next_bundle().unwrap();
-        publisher.broadcast(accepted, da.publish(&bytes).await.unwrap());
+        let generation = publisher.generation(accepted);
+        publisher.broadcast(accepted, da.publish(&bytes, generation).await.unwrap());
         assert_eq!(publisher.ingest_block(1, [bytes.clone()]).accepted, 1);
         for height in 2..=5 {
             let root = publisher.validator().lock().unwrap().root();
@@ -3365,6 +3393,57 @@ payout_secret = "{}"
         assert!(check_retention(400, 200).is_ok());
         let refused = check_retention(199, 200).unwrap_err().to_string();
         assert!(refused.contains("retention 199 is below the uniqueness window 200"));
+    }
+
+    /// The DA backend's publication records go where the publisher's log
+    /// does: the first configured `data_dir`, `[archive]` before `[vrpc]`
+    /// before `[publisher]`.
+    #[test]
+    fn publication_records_share_the_publisher_logs_directory() {
+        let dir = |name: &str| Some(std::path::PathBuf::from(name));
+        let mut settings = Settings {
+            da: "memory".into(),
+            consensus: Consensus::new(100, 200),
+            publisher_key: test_publisher().public(),
+            validator_pubkey: None,
+            secret: None,
+            unbound_for_testing: true,
+            marker: "",
+            scan_start_height: Some(0),
+            carrier: Carrier::Annex,
+            publisher: Some(PublisherSettings {
+                addr: String::new(),
+                bundle: 8,
+                max_queue: 8,
+                interval: 1,
+                data_dir: dir("publisher"),
+                key: Some(test_publisher()),
+                sequencing: None,
+            }),
+            vrpc: None,
+            archive: None,
+            courier: None,
+            validator: None,
+            validator_relay: None,
+            explorer: None,
+            bridge: None,
+            bitcoind: crate::da::network::RpcConfig::new("http://127.0.0.1:18443"),
+        };
+        assert_eq!(shared_data_dir(&settings), dir("publisher"));
+        settings.vrpc = Some(VrpcSettings {
+            addr: String::new(),
+            retention: 400,
+            data_dir: dir("vrpc"),
+        });
+        assert_eq!(shared_data_dir(&settings), dir("vrpc"));
+        settings.archive = Some(ArchiveSettings {
+            addr: String::new(),
+            data_dir: dir("archive"),
+            persist_snapshots: false,
+        });
+        assert_eq!(shared_data_dir(&settings), dir("archive"));
+        settings.publisher.as_mut().unwrap().data_dir = None;
+        assert_eq!(shared_data_dir(&settings), dir("archive"));
     }
 
     /// A vRPC-only node over an in-memory DA, scanning in the background.

@@ -158,7 +158,9 @@ impl NullifierDa for MemoryDa {
     /// directory, which grows only when the node itself publishes.
     const MAY_LAG: bool = false;
 
-    async fn publish(&self, data: &[u8]) -> Result<MemoryHandle, Infallible> {
+    /// Mined at once, so a retry never finds the publication on its way:
+    /// every call mines a block, whatever its `generation`.
+    async fn publish(&self, data: &[u8], _generation: u64) -> Result<MemoryHandle, Infallible> {
         let mut chain = self.chain.lock().unwrap();
         let height = chain.mine(vec![data.to_vec()]);
         let hash = chain.blocks[height as usize].hash;
@@ -167,12 +169,14 @@ impl NullifierDa for MemoryDa {
 
     /// Every publication is mined at once, so it is known exactly while its
     /// block is on the best chain.
-    async fn known(&self, handle: &MemoryHandle) -> Result<bool, Infallible> {
+    async fn known(&self, handle: &MemoryHandle, data: &[u8]) -> Result<bool, Infallible> {
         let chain = self.chain.lock().unwrap();
         Ok(chain
             .blocks
             .get(handle.height as usize)
-            .is_some_and(|block| block.hash == handle.hash))
+            .is_some_and(|block| {
+                block.hash == handle.hash && block.payloads.iter().any(|payload| payload == data)
+            }))
     }
 
     async fn tip_height(&self) -> Result<Option<u32>, Infallible> {
@@ -200,8 +204,8 @@ mod tests {
     #[tokio::test]
     async fn publish_then_scan_in_order() {
         let da = MemoryDa::default();
-        assert_eq!(da.publish(b"a").await.unwrap().height, 0);
-        assert_eq!(da.publish(b"b").await.unwrap().height, 1);
+        assert_eq!(da.publish(b"a", 0).await.unwrap().height, 0);
+        assert_eq!(da.publish(b"b", 0).await.unwrap().height, 1);
 
         let mut scanner = da.scanner(0);
         let first = scanner.next_block().await.unwrap();
@@ -216,7 +220,7 @@ mod tests {
         let mut scanner = da.scanner(0);
         let writer = da.clone();
         tokio::spawn(async move {
-            writer.publish(b"late").await.unwrap();
+            writer.publish(b"late", 0).await.unwrap();
         });
         let block = scanner.next_block().await.unwrap();
         assert_eq!(block.payloads, vec![b"late".to_vec()]);

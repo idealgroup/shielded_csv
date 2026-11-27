@@ -1028,7 +1028,7 @@ with its index changes, after the audit log has been synced. Normal startup
 seeks to that offset and streams only subsequent complete events, applying
 them in one index transaction. A missing
 derived index is rebuilt by streaming the full event
-log. The derived SQLite cache is format 8. The node itself empties a cache of
+log. The derived SQLite cache is format 9. The node itself empties a cache of
 any other schema, older or newer, and rebuilds it from the log the same way,
 so an upgrade needs no operator step; there are no migrations between cache
 schemas, and the signed audit log and queue are never changed by this. A file
@@ -1049,8 +1049,8 @@ bundle that holds the dead sigil it replaces would be lost, receipt and all.
 With the queue empty and no bundle outstanding there is nothing to lose.
 An unterminated
 log tail is discarded; a missing committed prefix or conflicting signed block
-refuses startup. Keep the audit log and queue during any reset, with the one
-exception below.
+refuses startup. Keep the audit log, the queue and the DA publication
+records during any reset, with the one exception below.
 
 The log's first line names the consensus version it is written under
 (`{"event":"version","consensus":12}`). The publisher writes it when it
@@ -1111,11 +1111,267 @@ same bytes. The index treats a repeated publication as the same one: it is in
 flight again and is sent in a new transaction, like any bundle the DA layer
 has to carry once more. Its earlier landings are dropped from the index, so
 that a restart before the new broadcast does not take one of them for the new
-publication having been scanned.
+publication having been scanned. Each publication of a bundle's bytes is a
+generation: the index row's number, which grows with each repeat and which
+the log replays to. The publisher gives it with every publish and retry, so
+a retry after a restart, before the new broadcast, is a retry of the new
+generation and not of the earlier one. A scanned carrier belongs to the
+generation it was sent for, as the log has it from that broadcast or the DA
+backend still knows it, for the payload the scan read: a txid does not
+commit to the witness, so a carrier of other bytes under the same txid is
+not attributed so. One of an earlier generation is not logged as a landing
+of the current one, which still has to land itself, unless the ledger
+accepted a sigil from it: under L1 sequencing that copy is then logged as
+the bundle's landing once the ledger has the block, with the acceptance, so
+the bundle is never taken for refused for good once that block is pruned.
+That landing is logged after the ledger's checkpoint, so a crash between the
+two leaves it out, and a bundle the ledger has since pruned that block of
+can then be judged so. Each such attribution
+is logged with the scan (`carried`), keyed by the txid and the payload
+together, so it stands after the backend forgets the carrier and in a full
+rescan. A retry asks about every carrier of the current generation the
+scan found, also one whose broadcast was never answered and whose scan a
+reorganisation dropped, beside the handles its broadcasts were answered
+with, which are kept apart. The backend is told of each scan, for that
+txid and payload together, so a scan of one payload's carrier never lets a
+record of another payload under the same txid go, and told again on startup, after the scan cursor is reconciled (which drops scans
+above it like landings), and before each flush, for anything it still
+holds, in scan order. A reorganisation or a reconciliation that drops a
+scan withdraws that word, and the same startup and flush pass withdraws any
+word whose scan no longer stands, as after a crash between the two; each
+looks only at the words the backend still holds, so a reconciliation that
+drops every scan of a long history costs no more than that. A
+record is forgotten only if its word still stands once the backend has
+answered. A carrier neither knows counts by its payload.
 
-A validator setup cannot admit transactions or
-persist before its pinned signing key is configured. The audit-log and queue
-encodings and their sync ordering remain unchanged.
+On a Bitcoin DA the publisher pays for each publication from its own address,
+at 1 sat/vB, and returns the rest to that address. The address is public, so
+what a publication spends is chosen and bounded, not everything the address
+holds: after the anchor (below), the largest outputs among the confirmed
+ones and the unconfirmed ones of the publisher's own transactions, as few as
+fund it and at most 16 in all, leaving out any output worth no more than the
+58 sats its input costs. Any number of small outputs sent to the address
+therefore cannot push the transaction past the standard 400 000 weight units
+or displace the publisher's funds. Taking only what it needs leaves the other
+confirmed outputs for the publications after it, each of which needs a
+confirmed anchor of its own; small outputs are not swept up. The change must
+be at least the dust limit. When the chosen
+outputs do not cover the fee and that change, the publication fails with
+`insufficient funds`, naming what it needed, what the outputs hold and how
+many were left out, and no transaction is built. The choice is ordered by
+value and then outpoint, so an unchanged set of outputs gives the same
+transaction when a publication is built again. Each chosen output is then
+asked about by itself before signing, and one a transaction on the chain or
+in the mempool already spends is dropped and the choice made again:
+esplora's listing is not reliably mempool-aware and is not filtered through
+its address-mempool page, which holds 50 transactions and can be cached,
+and a watch-only wallet's listing can be behind its node. On esplora a
+spender counts only if the backend has it pending or confirmed on the best
+chain, so an output a reorganisation gave back is funding again. The
+first input is the publication's anchor, described below. Each chosen
+output's own transaction must also be there, pending or confirmed on the
+best chain, since a cached listing can hold an output a reorganisation took
+out, and a new anchor must be confirmed on the best chain. One attempt
+asks about four choices; outputs it found
+spent are remembered until a publication is built, so a listing that keeps
+offering them is worked through over successive attempts. The marker
+search runs off the async runtime's threads.
+
+A publication's handle is its transaction, and the publisher has it once
+the backend accepts the broadcast, whether or not the backend then shows
+the transaction or lets it be read back within the wait that follows: the
+log records the handle, and later rounds ask the backend for it. A handle
+a bundle already has is not logged a second time.
+
+The publisher asks the DA layer in two ways. It publishes a new bundle, and
+it retries one it has no handle for or whose handles the backend does not
+know. A handle is known only while the backend has a transaction under it
+that carries the bundle's bytes. A txid does not commit to the witness,
+where an annex is: two payloads of one length built on the same outputs
+are one txid, the backend keeps the first to reach it, and a
+reorganisation can confirm either. So the node reads the transaction back
+each time, as the active chain or the mempool has it: a confirmed one from
+the block that confirms it, once the backend reports that block on the
+best chain (a cached status can name one a reorganisation left behind),
+and a pending one from the mempool (on esplora, the address's mempool
+page). A plain lookup by txid does not do: electrs answers it from the
+blocks it stored, orphaned ones included, before its mempool, and a
+Bitcoin Core wallet keeps the witness it first saw. A confirming block on
+the best chain that the backend cannot return leaves the publication
+unsettled. Every question about whether esplora has a transaction, the
+ingestion check that decides whether a commit or a held transaction needs
+sending again included, is answered on the same terms. A confirmation
+counts only in a block the backend reports on the best chain, since
+electrs caches the status that names it, and comes first: the mempool
+page can be cached too, and hold another witness for the txid, or list a
+transaction that has left the mempool. The ingestion check therefore does
+not go by the page at all; a read-back takes a row from it next, only once
+its txid is recomputed, and before any lookup by txid that could fail.
+Otherwise, a status of 404 included, the spend of the transaction's first
+input decides:
+spent by it in the mempool, the transaction is pending; spent by it in
+another block on the best chain, it is read from that block; not spent by
+it, it is absent. Spent by it only in a block off the best chain, it may
+have dropped or be back in the mempool past the page, and that cached
+answer settles nothing, however long it lasts. Such a transaction is not
+ingested, so its own bytes go out again, and its handle is reported not
+known while a record of the node holds it, so the flush retries and the
+record carries on, which never pays for a second landing. Without one,
+the handle is neither known nor unknown and the bundle waits: a new
+transaction is never built on that evidence. The
+scanner reads marker transactions from the block it is scanning in the
+same way, reading a block from esplora once however many it holds. A
+block read from esplora must match its hash and commit to its transactions
+and their witnesses; one whose coinbase has a BIP 141 commitment output
+yet no witnesses at all is refused, though the plain commitment check
+accepts a block stripped of them. A transaction read from verified data
+without any carrier is not the publication; one from an address page,
+which may leave witnesses out, is unreadable. A handle under which the backend has another payload stays
+unknown, whatever the node remembers and across restarts. A handle it
+cannot read back, such as a pending one past esplora's 50-transaction
+page, settles nothing; if no other handle of the bundle is known, the
+flush round leaves that bundle for the next round and goes on with the
+rest, as it does with any bundle whose retry fails.
+
+Every requested landing of a bundle has a record: its anchor, a confirmed
+output at the publisher address, and every attempt signed for it, each
+attempt's transactions in full. Every attempt's first transaction, the
+annex transaction or the commit, spends the anchor as its first input.
+Only one transaction can spend an output, so at most one attempt of a
+record can confirm on any chain. That is the publisher's fee guarantee,
+and it does not depend on what the backend says: an answer that is
+stale or wrong can change when the node sends, or what, but cannot fund a
+second landing. Sending an attempt's bytes again adds no fee exposure.
+
+A retry carries the record of the bundle's current generation on:
+
+- An attempt the backend shows carrying the bundle's bytes is the answer,
+  confirmed or not. One it may have but cannot read back stands too.
+- Otherwise the anchor's spender decides. Spent by one of the record's
+  attempts that the backend has, pending or confirmed on the best chain,
+  that attempt is sent again, and is the answer once the backend takes it;
+  for a commit that won, that commit's own reveal. A cached answer naming
+  an attempt the backend no longer has settles nothing. Unspent, and its
+  own transaction there, the newest attempt is sent again. If the backend
+  refuses it and an input beside the anchor is gone, another attempt is
+  signed on the same anchor with other inputs beside it, and the next
+  block-height lock time so that it is another transaction even on the
+  same outputs, and sent. Another attempt has the same anchor and feerate,
+  so a refusal for anything else, or a rate limit, signs nothing and keeps
+  the slot: a replacement that mempool policy wants paid more is refused,
+  and the earlier attempt stays the one that can land. A record signs at
+  most eight attempts.
+- An anchor that the backend cannot settle, such as one whose cached spender
+  is an attempt of ours a reorganisation took out, is handled as unspent:
+  the newest attempt is sent again. Once the backend refuses it and an
+  input beside the anchor is gone, an older attempt whose inputs are all
+  there again, as a reorganisation can make them, is sent; failing that,
+  another is signed on the anchor, if the anchor is there: its transaction
+  confirmed on the best chain and nothing live, pending or confirmed,
+  spending it. A new attempt on
+  the same anchor is as safe whoever spends it; one on an anchor that is
+  gone could not relay and would reserve the inputs beside it. Nor is one
+  signed on an anchor paid to another address than the configured funding
+  key's, as a record saved before that key was changed: its first attempt
+  pays the funding address it was made under (the annex transaction's
+  change, or the reveal's output), and an attempt the new key signs could
+  never spend that anchor. Its saved attempts are still sent again, and
+  looked up on that address's esplora mempool page, where they are listed;
+  Bitcoin Core is asked through its watch wallet, set up from the configured
+  address and descriptor together and still holding the old descriptor. An input counts as gone when a live transaction spends it, or when the transaction
+  that made it is neither pending nor confirmed on the best chain.
+- An anchor that another transaction, confirmed on the best chain, spent
+  is lost: no attempt of the record can land, and the retry fails with
+  `anchor lost`. The record is never moved to other funding, which would
+  give up the guarantee; the bundle stalls for the operator. With the
+  publisher's own key the only one that can spend its outputs, and every
+  output a record's attempts spend reserved, this takes something outside
+  the node spending its funds. With Bitcoin Core, a mempool spend that
+  appears between the spender and UTXO queries can also cause a transient
+  `anchor lost` result. The next retry checks the anchor again.
+
+An anchor is a confirmed output so that nothing a later publication does
+can make it vanish. A record's other inputs may be unconfirmed change of
+the publisher's own; if one of those goes, the next attempt takes other
+inputs beside the same anchor. With no confirmed output to anchor on, a
+new record waits for one (`no confirmed output to anchor a publication
+on`), as when the only funds are the change of a publication not yet
+confirmed: a publisher with one output at its address starts one record
+per block, and one funded with several outputs starts as many.
+
+Every output any attempt of a record spends is reserved: no other
+record's attempt spends it, so two bundles cannot share an input, nor so
+a txid, nor kill each other's attempts. A record belongs to one generation
+of its bundle. A bundle asked to land again, the repeated publication above,
+must land again, and the earlier transaction may be the one already
+scanned: the new generation gets a new record on an anchor of its own, and
+is never answered by a record of an earlier one, also after a repeat that
+failed before its record was made. A record of an earlier generation keeps
+what it spends reserved, since one of its attempts may still land.
+
+The records are written to `da-publications.json` beside the publisher's
+log, in the same directory (the first configured `data_dir`, `[archive]`
+before `[vrpc]` before `[publisher]`), before every broadcast, whole,
+through a synced temporary file. A change whose save fails is not made, so
+nothing is sent that a restart would not find, and a restart carries every
+record on with the same anchor and the same signed bytes. A record is
+forgotten once its winning attempt is confirmed 100 blocks deep and that
+attempt is the carrier the publisher last logged a scan of for the record,
+so a retry that may still come always finds it and the log attributes the
+landing without it; a recorded scan of an attempt a reorganisation replaced
+lets nothing go, and a reorganisation that disconnects a landing less deep
+than that reopens the same record. The record keeps the height the
+carrier was scanned at, and a prune reads the tip once and asks the
+backend only about records scanned 100 blocks below it. A file of another
+format, one that cannot be read, or one holding an attempt that does not
+spend its anchor first, is not an annex transaction or a commit and its
+reveal, or carries other bytes than the record's payload, two records on
+one anchor or of one generation of a bundle, or a recorded carrier that is
+none of its record's attempts or has no scan height stops the node. Without a
+`data_dir` the records live in memory, and a restart forgets them: a
+transaction whose broadcast failed without an answer can then be followed
+by a second one.
+
+Before upgrading a publisher that kept no DA publication records, pause
+submissions and drain pending publications. The upgrade starts with an empty
+sidecar, so a pending broadcast and its retry can both confirm and incur fees.
+
+A record keeps its anchor and every input of its attempts reserved until it
+is pruned; nothing releases it earlier, since an attempt that cannot relay
+now may relay again after a reorganisation. So funding can stay stranded: a
+bundle whose sigils have all expired, whose payload no longer fits its
+anchor once a reorganisation took out an input beside it, keeps that anchor
+reserved, and a replacement then needs other confirmed funding at the
+address, failing with `NoAnchor` until some arrives. The same reservation can
+remain if an earlier carrier settles the bundle after the current generation
+has saved a signed attempt that never relayed. This includes an outstanding
+legacy carrier landing after an undrained upgrade.
+
+The L2 and staging deploys keep `da-publications.json` with the log and queue
+during a status-65 ledger rebuild (`deploy/rebuild-l2-ledger.sh`). A new
+network (status 66) sets those files aside. The main L1 deploy moves the
+entire node directory aside on either status. Pending attempts are then
+absent from the active directory, so a resubmission can fund a new anchor.
+
+A validator setup requires its pinned signing key before it can admit
+transactions or persist. The publisher audit log includes `carried` events,
+which older builds cannot read. A ledger resync recovers posted validator
+batches from DA. Keeping the publisher directory also preserves its signed
+log, unposted blocks, and queued submissions.
+
+A rollback that keeps the signed publisher state works only between
+builds that are otherwise compatible: the same consensus version, and the
+same publisher log apart from `carried`. Across a consensus-version change
+the older binary refuses the log (status 66), and its deploy sets the
+signed state aside. Between compatible builds, to roll back an L2 or
+staging VPS deploy while retaining its signed publisher state, pause
+submissions, drain pending publications, and wait until the newest landing
+has six confirmations. Stop the node and back up
+its data directory. Remove only the `carried` lines from `bundles.jsonl` and
+set aside `publisher-index.sqlite`, its WAL and SHM files, and
+`da-publications.json`. The older binary rebuilds the index from the
+retained log. A reorganisation of six blocks or more can still reopen a
+landing after its DA record has been set aside.
 
 Before applying a carried L2 block, a follower previews the post-expiry SMT root
 with a multiproof for only the changed keys. The same proof primitive used for
@@ -1200,7 +1456,7 @@ hash, as version 18 does, changes the digest a receipt signs, and an earlier
 receipt then fails verification outright. The L1-sequenced demo, which
 starts its whole data directory over for status 65 or 66 under the same
 publisher key, has the same property for receipts. Publisher index format 7 stores compact bundle bodies and indexes outstanding bundles in publication
-order; format 8 adds the root under which an ingested bundle was refused whole for good. The node rebuilds an older index from the log on startup. Version 5 introduced the DA-order candidate-selection rule; version 6 added
+order; format 8 adds the root under which an ingested bundle was refused whole for good; format 9 keys each carrier by its txid and payload together, with the generation it was sent or scanned for and its standing scan, indexed by batch. The node rebuilds an older index from the log on startup. Version 5 introduced the DA-order candidate-selection rule; version 6 added
 durable replay-chain context and stable publication ordinals to persisted node
 state. Version 9 enforces the explicit scan origin during deferred replay and
 refuses earlier histories, which may already contain pre-origin publications.
