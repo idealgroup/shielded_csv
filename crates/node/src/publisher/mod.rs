@@ -267,6 +267,18 @@ enum Event<H> {
     Reconciled { through: Option<u32> },
 }
 
+/// A carrier the DA backend holds its word for whose scan the log still
+/// has standing (see [`Publisher::acknowledge_scanned`]): `stored` is the
+/// height the backend was given, `logged` the one the log has, and `bid`
+/// the payload's digest.
+struct HeldScan {
+    handle: String,
+    data: Vec<u8>,
+    bid: Digest,
+    stored: u32,
+    logged: u32,
+}
+
 /// A publisher backed by the DA layer `D`, over any ledger shape (its
 /// `is_spent` checks only need the window SMT, which every shape carries).
 /// The default shape is [`Pruned`]; a node sharing one ledger across services
@@ -1672,19 +1684,37 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// the log records a standing scan of (see [`NullifierDa::unrecorded`]),
     /// in scan order, so the latest scan of a publication is the one it
     /// keeps: on startup, and before each flush, so a word the backend
-    /// could not keep is given again. A carrier is its handle and payload
+    /// could not keep is given again. That includes the word it does hold,
+    /// at the height the log has: when the writes of a reorganisation's
+    /// revocation and of the rescan that followed both failed, the backend
+    /// still names the same carrier, scanned at the height the
+    /// reorganisation dropped. A carrier is its handle and payload
     /// together: a scan of one payload's carrier says nothing of another's
     /// under the same handle.
+    ///
+    /// A word the backend holds at the logged height is given again only
+    /// when another carrier of its payload is, so that the latest scan
+    /// still comes last: an idle flush tells the backend nothing.
     pub fn acknowledge_scanned(&self) {
-        let scanned =
-            |handle: &str, data: &[u8]| self.index.carrier_scanned(handle, hash_bytes(data));
         // First withdraw any word whose scan no longer stands, as when the
         // node stopped after logging the reorganisation that dropped it.
-        self.withdraw_unscanned();
+        let held = self.withdraw_unscanned();
+        let mut told = HashSet::new();
         let mut standing: Vec<(u32, String, Vec<u8>)> = (self.da.unrecorded().into_iter())
-            .filter_map(|(handle, data)| Some((scanned(&handle, &data)?, handle, data)))
+            .filter_map(|(handle, data)| {
+                let bid = hash_bytes(&data);
+                let height = self.index.carrier_scanned(&handle, bid)?;
+                told.insert(bid);
+                Some((height, handle, data))
+            })
             .collect();
+        standing.extend(
+            (held.into_iter())
+                .filter(|held| held.stored != held.logged || told.contains(&held.bid))
+                .map(|held| (held.logged, held.handle, held.data)),
+        );
         standing.sort();
+        standing.dedup();
         for (height, handle, data) in standing {
             self.da.recorded(&handle, &data, height);
         }
@@ -1694,12 +1724,24 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// whose scan the log no longer has standing. Only what the backend
     /// still holds is looked at, so a reconciliation that drops every scan
     /// of a long history costs what the backend keeps, not that history.
-    fn withdraw_unscanned(&self) {
-        for (handle, data) in self.da.recorded_handles() {
-            if (self.index.carrier_scanned(&handle, hash_bytes(&data))).is_none() {
-                self.da.revoked(&handle, &data);
+    /// The others are returned, each with the payload digest its log
+    /// lookup used.
+    fn withdraw_unscanned(&self) -> Vec<HeldScan> {
+        let mut standing = Vec::new();
+        for (handle, data, stored) in self.da.recorded_handles() {
+            let bid = hash_bytes(&data);
+            match self.index.carrier_scanned(&handle, bid) {
+                None => self.da.revoked(&handle, &data),
+                Some(logged) => standing.push(HeldScan {
+                    handle,
+                    data,
+                    bid,
+                    stored,
+                    logged,
+                }),
             }
         }
+        standing
     }
 
     /// Log the acceptance of each of `relanded` by the block just ingested,
@@ -3167,9 +3209,11 @@ mod tests {
         inner: MemoryDa,
         of: std::sync::Mutex<std::collections::HashMap<String, u64>>,
         recorded: std::sync::Mutex<Vec<String>>,
+        /// The height each [`recorded`](NullifierDa::recorded) call gave.
+        heights: std::sync::Mutex<Vec<(String, u32)>>,
         unrecorded: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
         revoked: std::sync::Mutex<Vec<String>>,
-        held: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+        held: std::sync::Mutex<Vec<(String, Vec<u8>, u32)>>,
     }
 
     impl NullifierDa for GenerationDa {
@@ -3190,11 +3234,12 @@ mod tests {
         fn revoked(&self, handle: &str, _data: &[u8]) {
             self.revoked.lock().unwrap().push(handle.to_string());
         }
-        fn recorded_handles(&self) -> Vec<(String, Vec<u8>)> {
+        fn recorded_handles(&self) -> Vec<(String, Vec<u8>, u32)> {
             self.held.lock().unwrap().clone()
         }
-        fn recorded(&self, handle: &str, _data: &[u8], _height: u32) {
+        fn recorded(&self, handle: &str, _data: &[u8], height: u32) {
             self.recorded.lock().unwrap().push(handle.to_string());
+            (self.heights.lock().unwrap()).push((handle.to_string(), height));
         }
         fn unrecorded(&self) -> Vec<(String, Vec<u8>)> {
             self.unrecorded.lock().unwrap().clone()
@@ -3304,9 +3349,10 @@ mod tests {
                 .unwrap();
         }
         let carrier = |handle: &str, data: &[u8]| (handle.to_string(), data.to_vec());
+        let held = |handle: &str, data: &[u8], height| (handle.to_string(), data.to_vec(), height);
         // What the backend holds a word for is what a reorganisation looks
         // at, not every scan the log has.
-        *publisher.da.held.lock().unwrap() = vec![carrier("dropped", &bytes)];
+        *publisher.da.held.lock().unwrap() = vec![held("dropped", &bytes, 2)];
         publisher.record(Event::Reorg { fork: 1 });
         publisher.da.recorded.lock().unwrap().clear();
         // A carrier is its handle and payload: a standing scan of "late"
@@ -3320,14 +3366,80 @@ mod tests {
         ];
         assert_eq!(*publisher.da.revoked.lock().unwrap(), ["dropped"]);
         publisher.da.revoked.lock().unwrap().clear();
+        // "late" is held at the height the log has, and still told again
+        // after "early", another carrier of its payload, so it stays last.
         *publisher.da.held.lock().unwrap() = vec![
-            carrier("dropped", &bytes),
-            carrier("early", b"other"),
-            carrier("late", &bytes),
+            held("dropped", &bytes, 2),
+            held("early", b"other", 0),
+            held("late", &bytes, 1),
         ];
         publisher.flush().await.unwrap();
         assert_eq!(*publisher.da.revoked.lock().unwrap(), ["dropped", "early"]);
         assert_eq!(*publisher.da.recorded.lock().unwrap(), ["early", "late"]);
+    }
+
+    /// A flush with every held word at the height the log has, and nothing
+    /// unrecorded, tells the DA backend nothing. Once an earlier carrier of
+    /// the same payload is told again, the held one is too, after it, so
+    /// the latest scan stays the one the backend keeps.
+    #[tokio::test]
+    async fn a_held_carrier_at_its_logged_height_is_not_told_again() {
+        let mut publisher = Publisher::new(
+            GenerationDa::default(),
+            config(8),
+            glass_core::testing::test_publisher(),
+        );
+        publisher.submit(sigil(1)).unwrap();
+        let (bid, bytes) = publisher.next_bundle().unwrap();
+        let generation = publisher.generation(bid);
+        for (height, handle) in [(2, "early"), (3, "landed")] {
+            (publisher.da.of.lock().unwrap()).insert(handle.into(), generation);
+            publisher
+                .commit_scanned(
+                    height,
+                    [height as u8 + 1; 32],
+                    &[(handle.into(), bytes.clone())],
+                )
+                .unwrap();
+        }
+        *publisher.da.held.lock().unwrap() = vec![("landed".into(), bytes.clone(), 3)];
+        publisher.da.recorded.lock().unwrap().clear();
+        publisher.flush().await.unwrap();
+        assert!(publisher.da.recorded.lock().unwrap().is_empty());
+        assert!(publisher.da.revoked.lock().unwrap().is_empty());
+        *publisher.da.unrecorded.lock().unwrap() = vec![("early".into(), bytes)];
+        publisher.flush().await.unwrap();
+        assert_eq!(*publisher.da.recorded.lock().unwrap(), ["early", "landed"]);
+    }
+
+    /// A reorganisation can mine the same carrier again lower down. If the
+    /// DA backend kept neither the revocation nor the rescan, it still holds
+    /// its word for that carrier at the dropped height, which it does not
+    /// list as unrecorded: the reconciliation gives it the height the log
+    /// has.
+    #[tokio::test]
+    async fn a_held_carrier_is_given_the_height_the_log_has() {
+        let mut publisher = Publisher::new(
+            GenerationDa::default(),
+            config(8),
+            glass_core::testing::test_publisher(),
+        );
+        publisher.submit(sigil(1)).unwrap();
+        let (bid, bytes) = publisher.next_bundle().unwrap();
+        let generation = publisher.generation(bid);
+        (publisher.da.of.lock().unwrap()).insert("relanded".into(), generation);
+        publisher
+            .commit_scanned(3, [4; 32], &[("relanded".into(), bytes.clone())])
+            .unwrap();
+        // Held at the height a reorganisation dropped.
+        *publisher.da.held.lock().unwrap() = vec![("relanded".into(), bytes, 5)];
+        publisher.da.heights.lock().unwrap().clear();
+        publisher.flush().await.unwrap();
+        assert_eq!(
+            *publisher.da.heights.lock().unwrap(),
+            [("relanded".to_string(), 3)]
+        );
+        assert!(publisher.da.revoked.lock().unwrap().is_empty());
     }
 
     /// A handle recorded for a bundle is not recorded a second time, as when

@@ -79,10 +79,12 @@ pub trait NullifierDa {
         None
     }
 
-    /// The carriers, as `(handle, data)`, [`recorded`](Self::recorded) holds
-    /// the word of, so a caller can withdraw any whose scan no longer stands
-    /// (see [`revoked`](Self::revoked)). None by default.
-    fn recorded_handles(&self) -> Vec<(String, Vec<u8>)> {
+    /// The carriers, as `(handle, data, height)`, [`recorded`](Self::recorded)
+    /// holds the word of, with the scan height it was given, so a caller can
+    /// withdraw any whose scan no longer stands (see [`revoked`](Self::revoked)),
+    /// and give again the height of any whose logged scan is at another.
+    /// None by default.
+    fn recorded_handles(&self) -> Vec<(String, Vec<u8>, u32)> {
         Vec::new()
     }
 
@@ -159,7 +161,7 @@ impl<D: NullifierDa + Sync> NullifierDa for &D {
         (**self).handle_of(scanned)
     }
 
-    fn recorded_handles(&self) -> Vec<(String, Vec<u8>)> {
+    fn recorded_handles(&self) -> Vec<(String, Vec<u8>, u32)> {
         (**self).recorded_handles()
     }
 

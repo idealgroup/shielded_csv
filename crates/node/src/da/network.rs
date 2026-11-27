@@ -31,10 +31,13 @@
 //!
 //! [`AnnexDa`]: super::annex::AnnexDa
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use ::bitcoin::{Address, BlockHash, Network, OutPoint, Transaction, Txid};
+use ::bitcoin::{
+    Address, BlockHash, CompactTarget, Network, OutPoint, Transaction, TxMerkleNode, Txid, Wtxid,
+    block, hashes::Hash,
+};
 pub use bitcoincore_rpc::Auth as RpcAuth;
 use bitcoincore_rpc::{
     Client, RpcApi,
@@ -421,24 +424,18 @@ impl BitcoinNetwork {
         }
     }
 
-    /// How many blocks confirm `txid` on the best chain: 0 if none do.
+    /// How many blocks confirm `tx` on the best chain: 0 if none do.
+    /// On Esplora the confirming block must also match its witness.
     pub async fn confirmations(
         &self,
-        txid: Txid,
+        tx: &Transaction,
         address: &Address,
         descriptor: &str,
     ) -> Result<u32, DaError> {
+        let txid = tx.compute_txid();
         match self {
             Self::MutinynetEsplora(esplora) => {
-                let Presence::Confirmed(hash) = esplora_presence(&esplora.client, txid).await?
-                else {
-                    return Ok(0);
-                };
-                let Some(height) = esplora.client.get_block_status(&hash).await?.height else {
-                    return Ok(0);
-                };
-                let tip = esplora.client.get_height().await?;
-                Ok(tip.saturating_sub(height) + 1)
+                esplora.confirmations(txid, tx.compute_wtxid()).await
             }
             Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
                 let wallet = rpc.wallet(descriptor, address).await?;
@@ -886,7 +883,138 @@ impl std::fmt::Debug for EsploraBackend {
     }
 }
 
+/// Verified depths at the landing heights a pruning pass needs.
+#[derive(Default)]
+pub(super) struct VerifiedAncestry {
+    depths: HashMap<(u32, BlockHash), u32>,
+}
+
+impl VerifiedAncestry {
+    pub(super) fn depth(&self, height: u32, hash: BlockHash) -> u32 {
+        self.depths.get(&(height, hash)).copied().unwrap_or(0)
+    }
+}
+
 impl EsploraBackend {
+    /// How many blocks confirm `txid` with witness `wtxid`, counted along a
+    /// verified header walk from a revalidated tip: 0 if the landing is off
+    /// that chain or holds another witness. This is the one-transaction form
+    /// behind [`BitcoinNetwork::confirmations`]; pruning batches its records
+    /// through [`verified_ancestry`](Self::verified_ancestry) instead.
+    async fn confirmations(&self, txid: Txid, wtxid: Wtxid) -> Result<u32, DaError> {
+        let Some((height, hash)) = self.landing(txid).await? else {
+            return Ok(0);
+        };
+        let (ancestry, failed) = self.verified_ancestry(&HashSet::from([height])).await;
+        let depth = ancestry.depth(height, hash);
+        if let (0, Some(error)) = (depth, failed) {
+            return Err(error);
+        }
+        if depth == 0 || !self.confirms_witness(txid, wtxid, &hash).await? {
+            return Ok(0);
+        }
+        Ok(depth)
+    }
+
+    /// Whether the verified block contains the transaction with its signed witness.
+    pub(super) async fn confirms_witness(
+        &self,
+        txid: Txid,
+        wtxid: Wtxid,
+        hash: &BlockHash,
+    ) -> Result<bool, DaError> {
+        let mined = self.block_transaction(txid, hash).await?;
+        Ok(mined.is_some_and(|tx| tx.compute_wtxid() == wtxid))
+    }
+
+    /// Status answers can outlive a reorganisation in HTTP caches, so they
+    /// only identify a candidate landing.
+    pub(super) async fn landing(&self, txid: Txid) -> Result<Option<(u32, BlockHash)>, DaError> {
+        let Presence::Confirmed(hash) = esplora_presence(&self.client, txid).await? else {
+            return Ok(None);
+        };
+        let status = self.client.get_block_status(&hash).await?;
+        Ok(status.height.map(|height| (height, hash)))
+    }
+
+    /// Walk back from one revalidated tip, checking each header's hash and
+    /// its link from the child. Retain only the requested heights. A page
+    /// from another branch or a missing continuation ends the verified prefix.
+    /// So does an error, which is returned beside that prefix: the headers
+    /// verified above the failure still prove the landings among them.
+    pub(super) async fn verified_ancestry(
+        &self,
+        landing_heights: &HashSet<u32>,
+    ) -> (VerifiedAncestry, Option<DaError>) {
+        let mut ancestry = VerifiedAncestry::default();
+        let failed = (self.walk_ancestry(landing_heights, &mut ancestry).await).err();
+        (ancestry, failed)
+    }
+
+    /// The walk of [`verified_ancestry`](Self::verified_ancestry), adding
+    /// each requested landing to `ancestry` as its header is verified.
+    async fn walk_ancestry(
+        &self,
+        landing_heights: &HashSet<u32>,
+        ancestry: &mut VerifiedAncestry,
+    ) -> Result<(), DaError> {
+        let Some(lowest_height) = landing_heights.iter().min().copied() else {
+            return Ok(());
+        };
+        let mut page = self.header_page(None).await?;
+        let Some(tip) = page.first() else {
+            return Ok(());
+        };
+        let tip_height = tip.height;
+        if tip_height < lowest_height {
+            return Ok(());
+        }
+        let mut expected = (tip_height, tip.id);
+        while !page.is_empty() {
+            for block in page {
+                if (block.height, block.id) != expected {
+                    return Ok(());
+                }
+                let header = block.header();
+                if header.block_hash() != expected.1 {
+                    return Err(DaError::BadBlock(block.id));
+                }
+                if landing_heights.contains(&block.height) {
+                    let depth = (tip_height - block.height).saturating_add(1);
+                    ancestry.depths.insert((block.height, block.id), depth);
+                }
+                if block.height == lowest_height {
+                    return Ok(());
+                }
+                expected = (block.height - 1, header.prev_blockhash);
+            }
+            page = self.header_page(Some(expected.0)).await?;
+        }
+        Ok(())
+    }
+
+    /// The `/blocks` endpoint starts at the tip. Its result and the pages
+    /// by height are mutable, so have intermediaries revalidate them.
+    async fn header_page(&self, start: Option<u32>) -> Result<Vec<HeaderSummary>, DaError> {
+        let url = match start {
+            Some(height) => format!("{}/blocks/{height}", self.client.url()),
+            None => format!("{}/blocks", self.client.url()),
+        };
+        let page = self
+            .client
+            .client()
+            .get(url)
+            .header(reqwest::header::CACHE_CONTROL, "no-cache")
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(esplora_client::Error::from)?
+            .json()
+            .await
+            .map_err(esplora_client::Error::from)?;
+        Ok(page)
+    }
+
     /// The row for `txid` on the address-mempool page, once its contents are
     /// checked to be that transaction.
     async fn page_row(
@@ -953,6 +1081,32 @@ impl EsploraBackend {
                 )
             })
             .collect())
+    }
+}
+
+/// The header fields returned by Esplora's block-list endpoints.
+#[derive(serde::Deserialize)]
+struct HeaderSummary {
+    id: BlockHash,
+    height: u32,
+    version: block::Version,
+    previousblockhash: Option<BlockHash>,
+    merkle_root: TxMerkleNode,
+    timestamp: u32,
+    bits: CompactTarget,
+    nonce: u32,
+}
+
+impl HeaderSummary {
+    fn header(&self) -> block::Header {
+        block::Header {
+            version: self.version,
+            prev_blockhash: self.previousblockhash.unwrap_or_else(BlockHash::all_zeros),
+            merkle_root: self.merkle_root,
+            time: self.timestamp,
+            bits: self.bits,
+            nonce: self.nonce,
+        }
     }
 }
 
@@ -1201,6 +1355,35 @@ pub(crate) fn test_esplora(url: &str) -> BitcoinNetwork {
     })
 }
 
+#[cfg(test)]
+pub(super) fn test_header_page(headers: &[block::Header], start: u32) -> Vec<serde_json::Value> {
+    let descendants = std::iter::successors(headers.last().copied(), |header| {
+        Some(block::Header {
+            prev_blockhash: header.block_hash(),
+            ..*header
+        })
+    });
+    (1..=start)
+        .zip(headers.iter().copied().chain(descendants.skip(1)))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .take(10)
+        .map(|(height, header)| {
+            serde_json::json!({
+                "id": header.block_hash(),
+                "height": height,
+                "version": header.version.to_consensus(),
+                "previousblockhash": header.prev_blockhash,
+                "merkle_root": header.merkle_root,
+                "timestamp": header.time,
+                "bits": header.bits.to_consensus(),
+                "nonce": header.nonce,
+            })
+        })
+        .collect()
+}
+
 /// Run a blocking bitcoincore-rpc call on tokio's blocking pool.
 async fn blocking<T, F>(f: F) -> Result<T, DaError>
 where
@@ -1234,6 +1417,90 @@ mod tests {
             input: vec![],
             output: vec![],
         }
+    }
+
+    #[tokio::test]
+    async fn confirmation_depth_requires_ancestry_from_the_current_tip() {
+        use ::bitcoin::{TxIn, TxOut};
+        use axum::{Json, Router, extract::Path, http::HeaderMap, routing::get};
+
+        let tx = Transaction {
+            input: vec![TxIn::default()],
+            output: vec![TxOut::NULL],
+            ..empty_tx(0)
+        };
+        let txid = tx.compute_txid();
+        let wtxid = tx.compute_wtxid();
+        let mut other = tx.clone();
+        other.input[0].witness.push([1]);
+        assert_eq!(other.compute_txid(), txid);
+        let block = ::bitcoin::Block {
+            header: block::Header {
+                version: block::Version::ONE,
+                prev_blockhash: BlockHash::all_zeros(),
+                merkle_root: TxMerkleNode::from_byte_array(txid.to_byte_array()),
+                time: 0,
+                bits: CompactTarget::from_consensus(0),
+                nonce: 0,
+            },
+            txdata: vec![tx],
+        };
+        let landing = block.block_hash();
+        let raw = ::bitcoin::consensus::serialize(&block);
+        let tip_branch = Arc::new(std::sync::Mutex::new(block.header));
+        // The older page and both status endpoints keep reporting the old
+        // landing even when the freshly requested tip is on another fork.
+        let app = Router::new()
+            .route(
+                "/tx/{txid}/status",
+                get(move || async move {
+                    Json(serde_json::json!({
+                        "confirmed": true, "block_hash": landing, "block_height": 1,
+                    }))
+                }),
+            )
+            .route(
+                "/block/{hash}/status",
+                get(|| async { Json(serde_json::json!({"in_best_chain": true, "height": 1})) }),
+            )
+            .route("/block/{hash}/raw", get(move || async move { raw }))
+            .route(
+                "/blocks",
+                get({
+                    let tip_branch = tip_branch.clone();
+                    move |headers: HeaderMap| async move {
+                        assert_eq!(headers[reqwest::header::CACHE_CONTROL], "no-cache");
+                        Json(test_header_page(&[*tip_branch.lock().unwrap()], 12))
+                    }
+                }),
+            )
+            .route(
+                "/blocks/{start}",
+                get(
+                    move |Path(start): Path<u32>, headers: HeaderMap| async move {
+                        assert_eq!(headers[reqwest::header::CACHE_CONTROL], "no-cache");
+                        Json(test_header_page(&[block.header], start))
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let BitcoinNetwork::MutinynetEsplora(backend) =
+            test_esplora(&format!("http://{}", listener.local_addr().unwrap()))
+        else {
+            unreachable!()
+        };
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert_eq!(backend.confirmations(txid, wtxid).await.unwrap(), 12);
+        assert_eq!(
+            backend
+                .confirmations(txid, other.compute_wtxid())
+                .await
+                .unwrap(),
+            0
+        );
+        tip_branch.lock().unwrap().nonce += 1;
+        assert_eq!(backend.confirmations(txid, wtxid).await.unwrap(), 0);
+        server.abort();
     }
 
     /// A payout pass whose tip lookup failed has no mempool snapshot; its
