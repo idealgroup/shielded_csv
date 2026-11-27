@@ -1321,11 +1321,22 @@ so a retry that may still come always finds it and the log attributes the
 landing without it; a recorded scan of an attempt a reorganisation replaced
 lets nothing go, and a reorganisation that disconnects a landing less deep
 than that reopens the same record. The record keeps the height the
-carrier was scanned at, and a prune reads the tip once and asks the
-backend only about records scanned 100 blocks below it. A file of another
-format, one that cannot be read, or one holding an attempt that does not
-spend its anchor first, is not an annex transaction or a commit and its
-reveal, or carries other bytes than the record's payload, two records on
+carrier was scanned at. Pruning uses the reported tip height to select records
+scanned at least 100 confirmations back. With Esplora, each pass walks verified
+header links from one revalidated tip through the oldest candidate landing.
+A landing reported below the height its carrier was scanned at is not a
+candidate, so a stale or wrong status cannot send the walk further down. Each
+landing must have at least 100 confirmations in that walk, and its block
+must include the exact stored witness. A header walk that errors partway
+still proves the landings it verified above the failure, and leaves the rest
+in place. The publisher's reconciliation gives each carrier the backend holds
+the scan height its log has, so a reorganisation that mined a carrier again
+lower down, with the writes of its revocation and rescan both failed, does not
+keep the old height and its record for good.
+
+A file of another format, one that cannot be read, or one holding an attempt
+that does not spend its anchor first, is not an annex transaction or a commit
+and its reveal, or carries other bytes than the record's payload, two records on
 one anchor or of one generation of a bundle, or a recorded carrier that is
 none of its record's attempts or has no scan height stops the node. Without a
 `data_dir` the records live in memory, and a restart forgets them: a

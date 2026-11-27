@@ -407,9 +407,10 @@ impl AnnexDa {
     /// reorganisation can have replaced. A record the backend cannot settle
     /// is kept, and so is every other.
     ///
-    /// Only a record whose recorded carrier was scanned [`PRUNE_DEPTH`]
-    /// blocks below the tip, read once, is asked about: the others, a
-    /// landing scanned just now among them, cost no request.
+    /// Only a record whose recorded carrier was scanned at least
+    /// [`PRUNE_DEPTH`] confirmations back is checked. Esplora candidates
+    /// whose reported landing is no lower than their scan then share a
+    /// verified header walk from one revalidated tip.
     async fn prune(&self) {
         let tip = match NullifierDa::tip_height(self).await {
             Ok(Some(tip)) => tip,
@@ -420,7 +421,12 @@ impl AnnexDa {
             }
         };
         let records: Vec<Record> = self.records.lock().unwrap().clone();
+        let esplora = match &self.backend {
+            BitcoinNetwork::MutinynetEsplora(esplora) => Some(esplora),
+            BitcoinNetwork::MutinynetRpc(_) | BitcoinNetwork::Regtest(_) => None,
+        };
         let mut landed = Vec::new();
+        let mut candidates = Vec::new();
         for record in &records {
             let (Some(recorded), Some(scanned)) = (record.recorded, record.scanned) else {
                 continue;
@@ -428,26 +434,66 @@ impl AnnexDa {
             if u64::from(tip) + 1 < u64::from(scanned) + u64::from(PRUNE_DEPTH) {
                 continue;
             }
-            let deep = async {
+            let checked: Result<(), DaError> = async {
                 let AnchorState::Spent(attempt) = self.anchor_state(record).await? else {
-                    return Ok::<_, DaError>(false);
+                    return Ok(());
                 };
-                let id = publication_id(&record.attempts[attempt]);
-                if id.0 != recorded {
-                    return Ok(false);
+                let tx = record.attempts[attempt].last().expect("the publication");
+                if tx.compute_txid() != recorded {
+                    return Ok(());
                 }
-                let depth = (self.backend)
-                    .confirmations(id.0, &self.address(), &self.descriptor)
-                    .await?;
-                Ok(depth >= PRUNE_DEPTH)
-            };
-            match deep.await {
-                Ok(true) => landed.push((record.anchor.0, recorded)),
-                Ok(false) => {}
-                Err(error) => eprintln!(
+                let key = (record.anchor.0, recorded, scanned);
+                if let Some(esplora) = esplora {
+                    // The scan found the carrier in a block at `scanned`, so
+                    // a landing reported below it is stale or wrong. It is
+                    // kept, and does not send the walk down to that height.
+                    if let Some((height, hash)) = esplora.landing(recorded).await?
+                        && height >= scanned
+                    {
+                        candidates.push((key, tx, height, hash));
+                    }
+                } else if self
+                    .backend
+                    .confirmations(tx, &self.address(), &self.descriptor)
+                    .await?
+                    >= PRUNE_DEPTH
+                {
+                    landed.push(key);
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = checked {
+                eprintln!(
                     "publication record anchored on {} could not be checked: {error}",
                     record.anchor.0
-                ),
+                );
+            }
+        }
+        if let Some(esplora) = esplora
+            && !candidates.is_empty()
+        {
+            let heights = candidates.iter().map(|(_, _, height, _)| *height).collect();
+            // A walk that failed partway still proves the landings it
+            // verified above the failure; the rest are kept for a later pass.
+            let (ancestry, failed) = esplora.verified_ancestry(&heights).await;
+            if let Some(error) = failed {
+                eprintln!("publication records could not all be checked: {error}");
+            }
+            for (key @ (anchor, recorded, _), tx, height, hash) in candidates {
+                if ancestry.depth(height, hash) < PRUNE_DEPTH {
+                    continue;
+                }
+                match esplora
+                    .confirms_witness(recorded, tx.compute_wtxid(), &hash)
+                    .await
+                {
+                    Ok(true) => landed.push(key),
+                    Ok(false) => {}
+                    Err(error) => eprintln!(
+                        "publication record anchored on {anchor} could not be checked: {error}"
+                    ),
+                }
             }
         }
         if !landed.is_empty() {
@@ -455,8 +501,10 @@ impl AnnexDa {
             // that came in meanwhile keeps the record.
             let pruned = self.update(|records| {
                 records.retain(|record| {
-                    !(landed.iter()).any(|(anchor, recorded)| {
-                        record.anchor.0 == *anchor && record.recorded == Some(*recorded)
+                    !(landed.iter()).any(|(anchor, recorded, scanned)| {
+                        record.anchor.0 == *anchor
+                            && record.recorded == Some(*recorded)
+                            && record.scanned == Some(*scanned)
                     })
                 });
             });
@@ -1366,11 +1414,18 @@ impl NullifierDa for AnnexDa {
         scanned.parse().ok().map(AnnexId)
     }
 
-    /// Each record's recorded carrier, with the payload its attempts carry.
-    fn recorded_handles(&self) -> Vec<(String, Vec<u8>)> {
+    /// Each record's recorded carrier, with the payload its attempts carry
+    /// and the height it was scanned at.
+    fn recorded_handles(&self) -> Vec<(String, Vec<u8>, u32)> {
         let records = self.records.lock().unwrap();
         (records.iter())
-            .filter_map(|record| Some((record.recorded?.to_string(), record.data()?)))
+            .filter_map(|record| {
+                Some((
+                    record.recorded?.to_string(),
+                    record.data()?,
+                    record.scanned?,
+                ))
+            })
             .collect()
     }
 
@@ -2852,6 +2907,15 @@ mod tests {
         lost: std::collections::HashSet<Txid>,
         /// The tip height the backend reports.
         tip: u32,
+        /// The published transaction and its block at each height, starting
+        /// at one. Header pages extend this chain to the tip.
+        prune_blocks: Vec<(Txid, ::bitcoin::Block)>,
+        /// Header page requests in order. None is the fresh tip page.
+        header_requests: Vec<Option<u32>>,
+        /// The tip page returns a header whose nonce no longer matches its ID.
+        corrupt_tip: bool,
+        /// The header page starting at this height fails.
+        failing_page: Option<u32>,
         /// Blocks a reorganisation left behind, which a cached status may
         /// still name.
         orphaned: std::collections::HashSet<BlockHash>,
@@ -2894,6 +2958,69 @@ mod tests {
                 let txid = tx.compute_txid();
                 self.visible.contains(&txid) && seen.insert(txid)
             })
+        }
+
+        fn prune_on(&mut self, txid: Txid) {
+            self.prune_on_chain(&[txid]);
+        }
+
+        fn prune_on_chain(&mut self, txids: &[Txid]) {
+            let mut parent = BlockHash::all_zeros();
+            self.prune_blocks = txids
+                .iter()
+                .map(|&txid| {
+                    let tx = self.shown().find(|tx| tx.compute_txid() == txid).unwrap();
+                    let mut block = block_of(tx);
+                    block.header.prev_blockhash = parent;
+                    parent = block.block_hash();
+                    (txid, block)
+                })
+                .collect();
+        }
+
+        fn confirmed_block(&self, tx: &Transaction) -> ::bitcoin::Block {
+            let txid = tx.compute_txid();
+            self.prune_blocks
+                .iter()
+                .find(|(mined, _)| *mined == txid)
+                .map_or_else(|| block_of(tx), |(_, block)| block.clone())
+        }
+
+        fn header_page(&mut self, start: Option<u32>) -> Option<Vec<serde_json::Value>> {
+            self.header_requests.push(start);
+            if start.is_some() && start == self.failing_page {
+                return None;
+            }
+            let headers: Vec<_> = self
+                .prune_blocks
+                .iter()
+                .map(|(_, block)| block.header)
+                .collect();
+            let mut page =
+                crate::da::network::test_header_page(&headers, start.unwrap_or(self.tip));
+            if start.is_none() && self.corrupt_tip {
+                page[0]["nonce"] = serde_json::json!(1);
+            }
+            Some(page)
+        }
+
+        /// Mine `txid` with another witness, in the block that takes its
+        /// place on the chain: the txid stays the same, the block's witness
+        /// commitment, and so its hash, do not.
+        fn malleate(&mut self, txid: Txid) {
+            let index = (self.prune_blocks.iter())
+                .position(|(mined, _)| *mined == txid)
+                .unwrap();
+            let block = &self.prune_blocks[index].1;
+            let mut other = (block.txdata.iter())
+                .find(|tx| tx.compute_txid() == txid)
+                .unwrap()
+                .clone();
+            other.input[0].witness.push([1]);
+            assert_eq!(other.compute_txid(), txid);
+            let mut mined = block_of(&other);
+            mined.header.prev_blockhash = block.header.prev_blockhash;
+            self.prune_blocks[index].1 = mined;
         }
     }
 
@@ -3064,7 +3191,7 @@ mod tests {
                                 })
                                 .map(|tx| {
                                     (chain.status_block.get(&txid).copied())
-                                        .unwrap_or_else(|| block_of(tx).block_hash())
+                                        .unwrap_or_else(|| chain.confirmed_block(tx).block_hash())
                                 })
                                 // A confirmed parent from before the test,
                                 // in a block of its own.
@@ -3106,7 +3233,7 @@ mod tests {
                                 return Err(StatusCode::INTERNAL_SERVER_ERROR);
                             }
                             (chain.shown())
-                                .map(block_of)
+                                .map(|tx| chain.confirmed_block(tx))
                                 .find(|block| block.block_hash() == hash)
                                 .map(|block| ::bitcoin::consensus::encode::serialize(&block))
                                 .ok_or(StatusCode::NOT_FOUND)
@@ -3117,12 +3244,16 @@ mod tests {
                     "/block/{hash}/status",
                     get(
                         |State(chain): State<Mock>, Path(hash): Path<BlockHash>| async move {
-                            let orphaned = chain.lock().unwrap().orphaned.contains(&hash);
-                            // Every block on the best chain is at height 1.
-                            Json(match orphaned {
-                                true => serde_json::json!({ "in_best_chain": false }),
-                                false => serde_json::json!({ "in_best_chain": true, "height": 1 }),
-                            })
+                            let chain = chain.lock().unwrap();
+                            if chain.orphaned.contains(&hash) {
+                                return Json(serde_json::json!({ "in_best_chain": false }));
+                            }
+                            let height = chain
+                                .prune_blocks
+                                .iter()
+                                .position(|(_, block)| block.block_hash() == hash)
+                                .map_or(1, |index| index + 1);
+                            Json(serde_json::json!({ "in_best_chain": true, "height": height }))
                         },
                     ),
                 )
@@ -3130,6 +3261,22 @@ mod tests {
                     "/blocks/tip/height",
                     get(|State(chain): State<Mock>| async move {
                         chain.lock().unwrap().tip.to_string()
+                    }),
+                )
+                .route(
+                    "/blocks",
+                    get(|State(chain): State<Mock>| async move {
+                        (chain.lock().unwrap().header_page(None))
+                            .map(Json)
+                            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)
+                    }),
+                )
+                .route(
+                    "/blocks/{start}",
+                    get(|State(chain): State<Mock>, Path(start): Path<u32>| async move {
+                        (chain.lock().unwrap().header_page(Some(start)))
+                            .map(Json)
+                            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)
                     }),
                 )
                 .route(
@@ -3148,7 +3295,7 @@ mod tests {
                                     let status = match chain.confirmed.contains(&txid) {
                                         true => serde_json::json!({
                                             "confirmed": true,
-                                            "block_hash": block_of(tx).block_hash(),
+                                            "block_hash": chain.confirmed_block(tx).block_hash(),
                                         }),
                                         false => serde_json::json!({ "confirmed": false }),
                                     };
@@ -4033,6 +4180,7 @@ mod tests {
             chain.visible.insert(second.0);
             chain.confirmed.insert(second.0);
             chain.tip = PRUNE_DEPTH;
+            chain.prune_on(second.0);
         }
         let holds = |handle: &AnnexId| da.records.lock().unwrap().iter().any(|r| r.holds(handle));
         da.recorded(&first.to_string(), b"payload", 1);
@@ -4412,6 +4560,7 @@ mod tests {
             chain.tip = PRUNE_DEPTH;
         }
         let first = da.publish(b"first", 0).await.unwrap();
+        chain.lock().unwrap().prune_on(first.0);
         da.publish(b"second", 0).await.unwrap();
         assert_eq!(da.records.lock().unwrap().len(), 2);
         // The word is for one payload: a scan of other bytes under the same
@@ -4430,7 +4579,7 @@ mod tests {
         da.recorded(&first.to_string(), b"first", PRUNE_DEPTH);
         assert_eq!(
             da.recorded_handles(),
-            [(first.to_string(), b"first".to_vec())]
+            [(first.to_string(), b"first".to_vec(), PRUNE_DEPTH)]
         );
         da.revoked(&first.to_string(), b"second");
         assert_eq!(da.recorded_handles().len(), 1, "revoked for other bytes");
@@ -4442,6 +4591,246 @@ mod tests {
         assert_eq!(records.len(), 3);
         assert!(!records.iter().any(|record| record.holds(&first)));
         assert_eq!(da.generation(&first.to_string(), b"first"), None);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn recorded_landings_at_different_heights_share_one_header_walk() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = outputs_of(7, 2, 100_000)
+                .into_iter()
+                .map(|(output, sats)| listed(output, sats))
+                .collect();
+            chain.show_posted = true;
+            chain.confirm_posted = true;
+        }
+        let first = da.publish(b"first", 0).await.unwrap();
+        let second = da.publish(b"second", 0).await.unwrap();
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.tip = PRUNE_DEPTH + 1;
+            // The first record landed later. Only the second needs the page
+            // starting at height one.
+            chain.prune_on_chain(&[second.0, first.0]);
+        }
+        da.recorded(&first.to_string(), b"first", 2);
+        da.recorded(&second.to_string(), b"second", 1);
+
+        da.prune().await;
+
+        assert!(da.records.lock().unwrap().is_empty());
+        let expected: Vec<_> = std::iter::once(None)
+            .chain((1..=10).map(|page| Some(PRUNE_DEPTH + 1 - 10 * page)))
+            .collect();
+        assert_eq!(chain.lock().unwrap().header_requests, expected);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_record_is_kept_when_its_landing_is_off_the_tip_chain() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = outputs_of(7, 2, 100_000)
+                .into_iter()
+                .map(|(output, sats)| listed(output, sats))
+                .collect();
+            chain.show_posted = true;
+            chain.confirm_posted = true;
+            chain.tip = PRUNE_DEPTH;
+        }
+        let stale = da.publish(b"stale", 0).await.unwrap();
+        let active = da.publish(b"active", 0).await.unwrap();
+        // The cached spend and status still report the recorded carrier as
+        // confirmed at height one, while the headers lead to another block.
+        chain.lock().unwrap().prune_on(active.0);
+        da.recorded(&stale.to_string(), b"stale", 1);
+
+        da.prune().await;
+
+        assert_eq!(da.generation(&stale.to_string(), b"stale"), Some(0));
+        assert_eq!(chain.lock().unwrap().header_requests.len(), 10);
+        // With the same spend and status, putting its block on the tip's
+        // chain makes the record eligible for removal.
+        chain.lock().unwrap().prune_on(stale.0);
+        da.prune().await;
+        assert_eq!(da.generation(&stale.to_string(), b"stale"), None);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_record_is_kept_when_a_header_does_not_match_its_hash() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.show_posted = true;
+            chain.confirm_posted = true;
+            chain.tip = PRUNE_DEPTH;
+        }
+        let id = da.publish(b"payload", 0).await.unwrap();
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.prune_on(id.0);
+            chain.corrupt_tip = true;
+        }
+        da.recorded(&id.to_string(), b"payload", 1);
+
+        da.prune().await;
+
+        assert_eq!(da.generation(&id.to_string(), b"payload"), Some(0));
+        assert_eq!(chain.lock().unwrap().header_requests, [None]);
+        chain.lock().unwrap().corrupt_tip = false;
+        da.prune().await;
+        assert_eq!(da.generation(&id.to_string(), b"payload"), None);
+        server.abort();
+    }
+
+    /// A reorganisation mined the carrier again lower down, and the writes
+    /// of both the revocation and the rescan failed: the record still names
+    /// the carrier at the dropped height, so the landing below it is not
+    /// walked to. Once the caller's reconciliation gives the height again
+    /// (see `Publisher::acknowledge_scanned`) and the save works, the record
+    /// goes.
+    #[tokio::test]
+    async fn a_relanding_whose_writes_failed_recovers() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let dir = std::env::temp_dir().join(format!("glass-da-relanded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let da = da.with_state(&dir).unwrap();
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.show_posted = true;
+            chain.confirm_posted = true;
+            chain.tip = PRUNE_DEPTH + 4;
+        }
+        let id = da.publish(b"payload", 0).await.unwrap();
+        // First scanned at height five; the block now holding it is at one.
+        chain.lock().unwrap().prune_on(id.0);
+        da.recorded(&id.to_string(), b"payload", 5);
+        std::fs::remove_dir_all(&dir).unwrap();
+        da.revoked(&id.to_string(), b"payload");
+        da.recorded(&id.to_string(), b"payload", 1);
+        let held = |da: &AnnexDa| {
+            let records = da.records.lock().unwrap();
+            (records[0].recorded, records[0].scanned)
+        };
+        assert_eq!(held(&da), (Some(id.0), Some(5)));
+
+        da.prune().await;
+
+        assert_eq!(da.generation(&id.to_string(), b"payload"), Some(0));
+        assert!(chain.lock().unwrap().header_requests.is_empty());
+        std::fs::create_dir_all(&dir).unwrap();
+        da.recorded(&id.to_string(), b"payload", 1);
+        assert_eq!(held(&da), (Some(id.0), Some(1)));
+        da.prune().await;
+        assert_eq!(da.generation(&id.to_string(), b"payload"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+        server.abort();
+    }
+
+    /// A header page that fails below one landing still lets a newer
+    /// landing, whose ancestry the walk had verified above the failure, go.
+    #[tokio::test]
+    async fn a_failed_older_page_does_not_keep_a_verified_landing() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = outputs_of(7, 2, 100_000)
+                .into_iter()
+                .map(|(output, sats)| listed(output, sats))
+                .collect();
+            chain.show_posted = true;
+            chain.confirm_posted = true;
+        }
+        let older = da.publish(b"older", 0).await.unwrap();
+        let newer = da.publish(b"newer", 0).await.unwrap();
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.tip = PRUNE_DEPTH + 1;
+            chain.prune_on_chain(&[older.0, newer.0]);
+            // Only the older landing needs the page starting at height one.
+            chain.failing_page = Some(1);
+        }
+        da.recorded(&older.to_string(), b"older", 1);
+        da.recorded(&newer.to_string(), b"newer", 2);
+
+        da.prune().await;
+
+        assert_eq!(da.generation(&older.to_string(), b"older"), Some(0));
+        assert_eq!(da.generation(&newer.to_string(), b"newer"), None);
+        chain.lock().unwrap().failing_page = None;
+        da.prune().await;
+        assert!(da.records.lock().unwrap().is_empty());
+        server.abort();
+    }
+
+    /// The block at full depth on the tip's chain holds the carrier's txid
+    /// with another witness than the attempt stored: that is not the
+    /// publication's landing, and the record is kept.
+    #[tokio::test]
+    async fn a_landing_with_another_witness_is_kept() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.show_posted = true;
+            chain.confirm_posted = true;
+            chain.tip = PRUNE_DEPTH;
+        }
+        let id = da.publish(b"payload", 0).await.unwrap();
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.prune_on(id.0);
+            chain.malleate(id.0);
+        }
+        da.recorded(&id.to_string(), b"payload", 1);
+
+        da.prune().await;
+
+        assert_eq!(da.generation(&id.to_string(), b"payload"), Some(0));
+        // The walk did reach it: only the witness kept the record.
+        assert_eq!(chain.lock().unwrap().header_requests.len(), 10);
+        chain.lock().unwrap().prune_on(id.0);
+        da.prune().await;
+        assert_eq!(da.generation(&id.to_string(), b"payload"), None);
+        server.abort();
+    }
+
+    /// A landing reported below the height its carrier was scanned at
+    /// cannot be the one the scan found. The record is kept, and no header
+    /// walk is sent down to that height.
+    #[tokio::test]
+    async fn a_landing_below_its_scan_is_not_walked_to() {
+        let (da, chain, server) = mock_da(Carrier::Annex).await;
+        let funds = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+        {
+            let mut chain = chain.lock().unwrap();
+            chain.utxos = vec![listed(funds, 100_000)];
+            chain.show_posted = true;
+            chain.confirm_posted = true;
+            chain.tip = PRUNE_DEPTH + 1;
+        }
+        let id = da.publish(b"payload", 0).await.unwrap();
+        // Its block is at height one.
+        chain.lock().unwrap().prune_on(id.0);
+        da.recorded(&id.to_string(), b"payload", 2);
+
+        da.prune().await;
+
+        assert_eq!(da.generation(&id.to_string(), b"payload"), Some(0));
+        assert!(chain.lock().unwrap().header_requests.is_empty());
+        // Scanned where it landed, the same answers let it go.
+        da.recorded(&id.to_string(), b"payload", 1);
+        da.prune().await;
+        assert_eq!(da.generation(&id.to_string(), b"payload"), None);
         server.abort();
     }
 
