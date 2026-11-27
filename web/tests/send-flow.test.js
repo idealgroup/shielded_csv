@@ -8,6 +8,7 @@ import vm from "node:vm";
 import { transformSync } from "esbuild";
 import { JSDOM } from "jsdom";
 import React, { act } from "react";
+import { makeView } from "../client/src/wallet-view.js";
 
 const dom = new JSDOM("<body></body>", { url: "https://wallet.test" });
 globalThis.window = dom.window;
@@ -65,6 +66,9 @@ const decide = (book, requested, parse) => async text => {
   return { payee: named, attribution: payee && !payee.pending && !payee.unconfirmed ? named : null, attachable: !(payee && !payee.pending) };
 };
 
+// The wallet these tests send from, as its view token names it.
+const SEND_VIEW = makeView("wallet-a", "copy-1", 1);
+
 const PAYEE_ACTION = /^(?:Change|Remove) the payment to (.*)$/;
 const PAY = /^Pay (.*)$/;
 
@@ -85,6 +89,10 @@ async function harness({ book = defaultBook, requested = [], shareCard = false, 
     parseRequest,
     withdrawals: { available: false, bridge: "https://bridge.test", isAddress: async () => false, addressUsed: async () => false, status: async () => bridge, used: async () => false, ...withdrawals },
   };
+  // The bridge's status comes with the view of the wallet that read it, as
+  // client-wallet.js gives it, unless a test says otherwise.
+  const status = wallet.withdrawals.status;
+  wallet.withdrawals.status = async (...args) => ({ view: SEND_VIEW, owner: SEND_VIEW.identity, ...(await status(...args)) });
   const context = {
     module: { exports: {} }, h: React.createElement, React,
     window, document, crypto: webcrypto, btoa: window.btoa.bind(window), location: window.location, history: window.history,
@@ -111,6 +119,7 @@ async function harness({ book = defaultBook, requested = [], shareCard = false, 
         useReducedMotion: () => true, useIsPresent: () => true, useAnimate: () => [React.useRef(null), () => {}] };
       if (name.includes("client-wallet")) return wallet;
       if (name === "./contact-book.js") return require("../client/src/contact-book.js");
+      if (name === "./wallet-view.js") return require("../client/src/wallet-view.js");
       if (name === "./given-gifts.js") return { createGivenGiftStore: () => ({ list: () => [] }) };
       if (name === "./captcha.js") return { GATED: true };
       if (name.includes("press-depth")) return { PressDepth: ({ children, onClick, disabled, type, ...props }) => React.createElement("button", { type: type ?? "button", onClick, disabled, "aria-label": props["aria-label"], "aria-current": props["aria-current"], "aria-pressed": props["aria-pressed"] }, children) };
@@ -398,7 +407,7 @@ test("Send: a Bitcoin address already withdrawn to is warned of, and used only w
     withdrawals: {
       available: true,
       isAddress: async value => value.startsWith("bc1-"),
-      addressUsed: async value => value === "bc1-used",
+      addressUsed: async (_view, value) => value === "bc1-used",
     },
   };
   // A new address instead: the warning goes, and that one withdraws
@@ -941,7 +950,7 @@ test("Send: opening Unlock waits for its bridge without offering recipient selec
     await app.settle(() => status.reject(new Error("Bridge offline")));
     assert.match(app.host.textContent, /Bridge offline/);
     assert.ok(app.button("Retry"));
-    app.wallet.withdrawals.status = async () => ({ ...bridge, gate: { issuer: "bridge", epoch: 1 }, post_code: "CODE" });
+    app.wallet.withdrawals.status = async () => ({ ...bridge, view: SEND_VIEW, owner: SEND_VIEW.identity, gate: { issuer: "bridge", epoch: 1 }, post_code: "CODE" });
     await app.click("Retry");
     assert.match(app.host.textContent, /Unlock form/);
     assert.equal(Boolean(app.button("Scan")), false);

@@ -5,6 +5,11 @@ import test from "node:test";
 import vm from "node:vm";
 import { transformSync } from "esbuild";
 import { createWalletMetadata, formerNetworkScopes } from "../client/src/wallet-metadata.js";
+import { requireView, sameView, walletChanged } from "../client/src/wallet-view.js";
+
+// The view of the wallet `adapter` has open, as a screen reads it with the
+// balance: what its wallet-scoped calls take.
+const viewOf = async (adapter) => (await adapter.getBalance()).view;
 
 const require = createRequire(import.meta.url);
 const code = transformSync(readFileSync(new URL("../client/src/client-wallet.js", import.meta.url), "utf8"), { loader: "js", format: "cjs" }).code;
@@ -19,6 +24,8 @@ const fixtureWalletStates = new WeakMap();
 function harness({ stored = true, sharedValues = null, currentOwner = ownerA, courier = null, chosenCourier = null, previousNetwork = false, sharedDb = null, share = null, tabSession = null, restoredOwner = ownerB } = {}) {
   let tail = Promise.resolve();
   let holding = false;
+  // The files whose download was started (`downloadHandoff`), by name.
+  const downloads = [];
   const runLocked = (body) => {
     const pending = tail.then(async () => {
       holding = true;
@@ -92,8 +99,14 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   const timers = [];
   const receivedHandoffs = [];
   const storedOwner = () => keyfileOwners.get(values.get(KEYFILE)) ?? current;
-  const instance = (identity) => ({
+  // Which copy of its wallet each keyfile is (`knowKeyfile`'s `copy`):
+  // another tab's restore of the same words, or an import of its file, is
+  // another copy, of the same identity.
+  const keyfileCopies = new Map();
+  const storedCopy = () => keyfileCopies.get(values.get(KEYFILE)) ?? "copy-1";
+  const instance = (identity, copy = storedCopy()) => ({
     identity: () => identity,
+    instance: () => copy,
     set_clock() {
       assert.equal(manager.identity, identity, "metadata must bind before wallet callbacks can run");
       observed.push(identity);
@@ -126,6 +139,14 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       if (fixture.failAppData) throw new Error("storage refused the update");
       fixture.walletCalls.push({ set_app_data: data }); fixture.appData.set(identity, data);
     },
+    // The calls a stale view must never reach, each recorded.
+    mnemonic: () => { fixture.walletCalls.push({ mnemonic: identity }); return "fixture words"; },
+    rename_contact: (id, name) => { fixture.walletCalls.push({ rename_contact: [id, name] }); },
+    send_contact_request: async (id) => { fixture.walletCalls.push({ send_contact_request: id }); return { request: "sent", hash: "hash" }; },
+    prepare_handoff: async (id) => { fixture.walletCalls.push({ prepare_handoff: String(id) }); return "sealed"; },
+    mark_handoff_shared: (id) => { fixture.walletCalls.push({ mark_handoff_shared: String(id) }); },
+    faucet_tokens: () => { fixture.walletCalls.push({ faucet_tokens: identity }); return []; },
+    withdrawal_states: () => { fixture.walletCalls.push({ withdrawal_states: identity }); return []; },
     export_keyfile: () => { fixture.walletCalls.push({ export_keyfile: fixture.appData.get(identity) ?? "" }); return new TextEncoder().encode(values.get(KEYFILE)); },
     history: () => fixture.history.get(identity) ?? [],
     incoming: () => fixture.incoming.get(identity) ?? [],
@@ -212,9 +233,9 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   };
   const context = {
     fetch: async url => { fetched.push(url); return { ok: true, text: async () => "OK" }; }, AbortSignal,
-    module: { exports: {} }, URL, File: class extends File { constructor(parts, ...rest) { super(parts, ...rest); exported.push(new TextDecoder().decode(parts[0])); } }, Date, Math, JSON, Promise, Uint8Array, TextDecoder,
+    module: { exports: {} }, URL, File: class extends File { constructor(parts, ...rest) { super(parts, ...rest); exported.push(typeof parts[0] === "string" ? parts[0] : new TextDecoder().decode(parts[0])); } }, Date, Math, JSON, Promise, Uint8Array, TextDecoder,
     location: { origin: "https://wallet.test", hostname: "wallet.test" },
-    document: { visibilityState: "hidden", createElement: () => ({ click() {} }), getElementById: () => ({ textContent: JSON.stringify({ chain: "local", publisher_key: "publisher", validator: "validator", sequencing: "l1", courier }) }) },
+    document: { visibilityState: "hidden", createElement: () => ({ click() { downloads.push(this.download); } }), getElementById: () => ({ textContent: JSON.stringify({ chain: "local", publisher_key: "publisher", validator: "validator", sequencing: "l1", courier }) }) },
     localStorage: storage,
     // `sessionFull`: this tab's sessionStorage takes no more writes.
     sessionStorage: { getItem: key => session.get(key) ?? null, setItem: (key, value) => { if (sessionFull) throw new DOMException("Session storage is full", "QuotaExceededError"); session.set(key, value); }, removeItem: key => session.delete(key) },
@@ -306,8 +327,21 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       if (name === "./given-gifts.js") return require("../client/src/given-gifts.js");
       if (name === "./gift-claims.js") return { createGiftClaims: (deps) => { giftDeps = deps; return {}; }, isGiftSecret: () => false };
       if (name === "./wallet-metadata.js") return { formerNetworkScopes, createWalletMetadata(options) { manager = createWalletMetadata(options); return manager; } };
-      if (name === "./wallet-driver.js") return { createWalletDriver({ locked, getWallet }) {
-        return { serialized: fn => locked(fn), requireWallet: () => getWallet(), cycle: async () => {} };
+      if (name === "./wallet-view.js") return require("../client/src/wallet-view.js");
+      if (name === "./wallet-driver.js") return { createWalletDriver({ locked, getWallet, viewOf }) {
+        // `bound` as the driver's: the turn runs only while the wallet open
+        // is the one the view names.
+        const bound = (view, fn) => {
+          let expected;
+          try { expected = requireView(view); } catch (e) { return Promise.reject(e); }
+          return locked(() => {
+            const w = getWallet();
+            if (!w) throw new Error("Wallet is locked");
+            if (!sameView(viewOf(w), expected)) throw walletChanged();
+            return fn(w);
+          });
+        };
+        return { serialized: fn => locked(fn), bound, requireWallet: () => getWallet(), cycle: async () => {} };
       } };
       return require(name);
     },
@@ -324,6 +358,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
   }
   vm.runInContext(code, context);
   return {
+    downloads,
     adapter: context.module.exports, observed, exported, storage, values, session, locks, courierCalls, contactCouriers, fetched, requestOwners, metadataWrites, runLocked, fixture, timers,
     receivedHandoffs,
     isLocked: () => holding,
@@ -342,7 +377,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     // Another tab changed localStorage: `key`, or the whole store with null.
     storageEvent(key) { for (const listener of windowListeners.storage ?? []) listener({ key }); },
     signSweep: (...args) => giftDeps.signSweep(...args),
-    knowKeyfile(hex, owner) { keyfileOwners.set(hex, owner); },
+    knowKeyfile(hex, owner, copy) { keyfileOwners.set(hex, owner); if (copy) keyfileCopies.set(hex, copy); },
     failNextRequest(error = new Error("Could not save the issued address")) { requestFailure = error; },
     fillSession(full = true) { sessionFull = full; },
     // The addresses the keyfile text `stored` holds, as a file saved before
@@ -361,10 +396,13 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     },
     // Another tab replaced the wallet and shared its keyfile between tabs,
     // and this tab's localStorage has not heard: it still reads the old one.
-    shareFromAnotherTab(identity) {
+    // `copy`: another copy of that wallet (a restore of its words, an
+    // import of its file), the same identity.
+    shareFromAnotherTab(identity, copy) {
       current = identity;
-      const hex = `fixture-keyfile-${identity[0]}-shared`;
+      const hex = `fixture-keyfile-${identity[0]}-shared${copy ? `-${copy}` : ""}`;
       keyfileOwners.set(hex, identity);
+      if (copy) keyfileCopies.set(hex, copy);
       sharedDb.set("latest", { hex, seq: (sharedDb.get("latest")?.seq ?? 0) + 5 });
     },
   };
@@ -533,14 +571,14 @@ test("an earlier isolated claim can seed the provider cache without issuing anot
   await app.adapter.unlockStored();
   // This request represents a pending isolated claim from the previous build,
   // before provider caches existed. Only that request is handed to the faucet.
-  const earlier = await app.adapter.createRequest();
+  const earlier = await app.adapter.createRequest(await viewOf(app.adapter));
   await app.adapter.getBalance();
   const before = app.requestOwners.size;
   assert.equal(await app.adapter.faucetRequest({ provider: "github", reuse: earlier }), earlier);
   assert.equal(app.storage.getItem("glass_faucet_claim_request:github"), earlier);
   assert.equal(app.requestOwners.size, before);
 
-  const newerHint = await app.adapter.createRequest();
+  const newerHint = await app.adapter.createRequest(await viewOf(app.adapter));
   await app.adapter.getBalance();
   const afterOtherRequest = app.requestOwners.size;
   assert.equal(await app.adapter.faucetRequest({ provider: "github", reuse: newerHint }), earlier,
@@ -700,13 +738,13 @@ test("choosing a courier tells every contact, rewrites the requests issued ahead
   await app.adapter.unlockStored();
   const ahead = await app.adapter.takeIssuedRequest();
   assert.ok(ahead, "requests are issued ahead as the wallet opens");
-  await app.adapter.setCourier("https://chosen-courier.test/");
+  await app.adapter.setCourier(await viewOf(app.adapter), "https://chosen-courier.test/");
   assert.equal(JSON.stringify(app.contactCouriers), '[{"courier":"https://chosen-courier.test"}]', "all contacts at once, as the wallet's own");
   assert.equal(app.courierCalls.at(-1).courier, "https://chosen-courier.test", "the requests issued ahead name it too");
-  await app.adapter.contactBook.setCourier(7, "https://contact-courier.test/");
+  await app.adapter.contactBook.setCourier(await viewOf(app.adapter), 7, "https://contact-courier.test/");
   assert.equal(JSON.stringify(app.contactCouriers.at(-1)), '{"id":7,"courier":"https://contact-courier.test"}', "one contact alone");
   const calls = app.contactCouriers.length;
-  await app.adapter.setCourier(null);
+  await app.adapter.setCourier(await viewOf(app.adapter), null);
   assert.equal(JSON.stringify(app.contactCouriers.slice(calls)), '[{}]', "none: the cards name no courier, and every contact is told");
   assert.equal(app.courierCalls.at(-1).courier, undefined, "the wallet's own courier is cleared");
 });
@@ -868,12 +906,12 @@ test("a browser handoff import passes unmodified text to the shared wire parser"
   const handoff = `glass-handoff-v1:${"ab".repeat(128)}`;
   const inputs = [handoff, `${handoff}\r\n`, `\ufeff${handoff}`, ` ${handoff}`, `${handoff}\n\n`];
   for (const input of inputs) {
-    await adapter.importProof(new File([input], "glass-handoff.txt"));
+    await adapter.importProof(await viewOf(adapter), new File([input], "glass-handoff.txt"));
   }
   const placeholder = new File(["Shielded CSV coin proof for transfer 1\n"], "glass-coin-proof-1.txt");
-  assert.equal((await adapter.importProof(placeholder)).placeholder, true);
-  await assert.rejects(adapter.importProof(new File([new Uint8Array([0xff])], "invalid.txt")), /utf-8/i);
-  await assert.rejects(adapter.importProof({
+  assert.equal((await adapter.importProof(await viewOf(adapter), placeholder)).placeholder, true);
+  await assert.rejects(adapter.importProof(await viewOf(adapter), new File([new Uint8Array([0xff])], "invalid.txt")), /utf-8/i);
+  await assert.rejects(adapter.importProof(await viewOf(adapter), {
     size: HANDOFF_FILE_LIMIT + 1,
     arrayBuffer() { assert.fail("an oversized file must be refused before reading"); },
   }), /Handoff file is too large/);
@@ -1039,6 +1077,131 @@ test("no request of a wallet made before the network restarted is handed out", a
   assert.equal(first.session.has(NEXT), false);
 });
 
+test("every wallet-scoped call is refused once another copy of the same wallet is put in place", async () => {
+  const sharedDb = new Map();
+  const app = harness({ sharedDb });
+  const { adapter, fixture } = app;
+  await adapter.unlockStored();
+  const view = await viewOf(adapter);
+  const issued = app.requestOwners.size;
+  const courier = adapter.courier().current;
+  // Another tab restores an older backup of the same words: the identity
+  // and its metadata stay, the copy does not.
+  await app.runLocked(async () => app.shareFromAnotherTab(ownerA, "copy-2"));
+  fixture.walletCalls.length = 0;
+  const handoff = new File(["glass-handoff-v1:sealed"], "glass-handoff.txt");
+  const calls = {
+    "the default courier": () => adapter.setCourier(view, "https://other-courier.test"),
+    "a contact's courier": () => adapter.contactBook.setCourier(view, 1, "https://other-courier.test"),
+    "a new request": () => adapter.createRequest(view, 5, "note"),
+    "a handoff file's import": () => adapter.importProof(view, handoff),
+    "the backup words": () => adapter.backupWords(view),
+    "the wallet file": () => adapter.saveKeyfile(view),
+    "a contact's rename": () => adapter.contactBook.rename(view, 1, "Bob"),
+    "a contact's request": () => adapter.contactBook.sendRequest(view, 1, 5, "lunch"),
+    "a handoff's preparation": () => adapter.prepareHandoff(view, 3),
+    "the faucet's tokens": () => adapter.faucetTokens.finish(view, "issuer", "github", [], []),
+    "the withdrawals": () => adapter.withdrawals.states(view),
+  };
+  for (const [name, call] of Object.entries(calls)) {
+    await assert.rejects(call(), (e) => e.walletChanged === true, name);
+  }
+  assert.deepEqual(fixture.walletCalls, [], "none reached the copy now open");
+  assert.deepEqual(app.contactCouriers, []);
+  assert.equal(app.requestOwners.size, issued);
+  assert.deepEqual(app.receivedHandoffs, []);
+  assert.equal(adapter.courier().current, courier, "the courier stays as it was");
+  // An unbound call is a mistake, not a call to whichever wallet is open.
+  await assert.rejects(adapter.backupWords(), TypeError);
+  await assert.rejects(adapter.contactBook.rename(undefined, 1, "Bob"), TypeError);
+  // The view read now is the new copy's, and its calls go ahead.
+  const now = await viewOf(adapter);
+  assert.equal(now.identity, view.identity);
+  assert.notEqual(now.instance, view.instance);
+  assert.equal(await adapter.backupWords(now), "fixture words");
+});
+
+for (const copy of [false, true]) {
+  test(`a gift claim begun in one wallet signs nothing once ${copy ? "another copy of it" : "another wallet"} is installed before its signature`, async () => {
+    const sharedDb = new Map();
+    const app = harness({ sharedDb });
+    await app.adapter.unlockStored();
+    // The claim began in wallet a, which issued its destination.
+    const view = await viewOf(app.adapter);
+    const issued = [...app.requestOwners].find(([, owner]) => owner === ownerA)[0];
+    // Another tab installs another wallet before the claim's signing turn.
+    await app.runLocked(async () => (copy ? app.shareFromAnotherTab(ownerA, "copy-2") : app.shareFromAnotherTab(ownerB)));
+    const before = app.requestOwners.size;
+    const signed = [];
+    await assert.rejects(app.signSweep(view, issued, null, async (destination) => { signed.push(destination); }), (e) => e.walletChanged === true);
+    assert.deepEqual(signed, [], "nothing is signed");
+    assert.equal(app.requestOwners.size, before, "no destination is chosen in the wallet open now");
+    // A claim begun in the wallet open now signs to it.
+    await app.signSweep(await viewOf(app.adapter), issued, null, async (destination) => { signed.push(destination); });
+    assert.equal(signed.length, 1);
+  });
+}
+
+test("a prepared handoff is handed out only while the wallet it was prepared in is open", async () => {
+  const shared = [];
+  const share = async ({ files }) => { shared.push(files[0].name); };
+  const sharedDb = new Map();
+  const app = harness({ sharedDb, share });
+  const { adapter, fixture } = app;
+  await adapter.unlockStored();
+  const view = await viewOf(adapter);
+  const handoff = await adapter.prepareHandoff(view, 3);
+  // Another tab restores an older backup of the same words: the screen's
+  // view and the handoff's still match each other, and name a wallet no
+  // longer open.
+  await app.runLocked(async () => app.shareFromAnotherTab(ownerA, "copy-2"));
+  fixture.walletCalls.length = 0;
+  await assert.rejects(adapter.shareHandoff(view, 3, handoff), (e) => e.walletChanged === true);
+  assert.deepEqual(shared, [], "the handoff is neither shared nor saved");
+  assert.deepEqual(fixture.walletCalls, [], "nor marked shared");
+  await assert.rejects(adapter.shareHandoff(view, 3), (e) => e.walletChanged === true);
+  assert.deepEqual(shared, [], "nor is its placeholder");
+  // Prepared in the wallet open now, it is shared and marked.
+  const now = await viewOf(adapter);
+  await adapter.shareHandoff(now, 3, await adapter.prepareHandoff(now, 3));
+  assert.deepEqual(shared, ["glass-handoff.txt"]);
+  assert.deepEqual(fixture.walletCalls.map((call) => Object.keys(call)[0]), ["prepare_handoff", "mark_handoff_shared"]);
+});
+
+test("a share the browser refuses is saved instead, and one the user closes is not", async () => {
+  for (const [name, saved] of [["NotAllowedError", true], ["AbortError", false]]) {
+    const share = async () => { throw new DOMException("refused", name); };
+    const app = harness({ sharedDb: new Map(), share });
+    const { adapter, fixture } = app;
+    await adapter.unlockStored();
+    const view = await viewOf(adapter);
+    const handoff = await adapter.prepareHandoff(view, 3);
+    fixture.walletCalls.length = 0;
+    await adapter.shareHandoff(view, 3, handoff);
+    assert.deepEqual(app.downloads, saved ? ["glass-handoff.txt"] : [], `${name}: ${saved ? "downloaded" : "nothing saved"}`);
+    assert.deepEqual(fixture.walletCalls.map((call) => Object.keys(call)[0]), saved ? ["mark_handoff_shared"] : []);
+  }
+});
+
+test("a share that fails after another copy of the wallet is put in place saves nothing", async () => {
+  let fail;
+  const share = () => new Promise((_, reject) => { fail = () => reject(new Error("Share failed")); });
+  const app = harness({ sharedDb: new Map(), share });
+  const { adapter, fixture } = app;
+  await adapter.unlockStored();
+  const view = await viewOf(adapter);
+  const handoff = await adapter.prepareHandoff(view, 3);
+  const sharing = adapter.shareHandoff(view, 3, handoff);
+  // The share sheet is open while another tab restores the same words.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await app.runLocked(async () => app.shareFromAnotherTab(ownerA, "copy-2"));
+  fixture.walletCalls.length = 0;
+  fail();
+  await sharing;
+  assert.deepEqual(app.downloads, [], "the old copy's handoff is not saved instead");
+  assert.deepEqual(fixture.walletCalls, [], "nor marked shared");
+});
+
 test("no wallet call runs while the copy shared between tabs cannot be read", async () => {
   const UNREAD = (error) => error.code === "WalletUnreconciled";
   // This tab has wallet a open, and its faucet requests kept. Another tab
@@ -1059,7 +1222,7 @@ test("no wallet call runs while the copy shared between tabs cannot be read", as
   };
   const calls = {
     "a call on the wallet": (adapter) => adapter.getBalance(),
-    "a new request": (adapter) => adapter.createRequest(5, "note"),
+    "a new request": async (adapter) => adapter.createRequest(await viewOf(adapter), 5, "note"),
     "an invoice": (adapter) => adapter.createLightningInvoice(),
     "the kept welcome request": (adapter) => adapter.faucetRequest(),
     "a kept claim request": (adapter) => adapter.faucetRequest({ provider: "github" }),
@@ -1141,7 +1304,7 @@ test("a store that does not open is tried again, and is not taken for a browser 
   await alone.adapter.unlockStored();
   const ahead = JSON.parse(alone.session.get(NEXT)).requests;
   assert.equal(await alone.adapter.takeIssuedRequest(), ahead[0]);
-  assert.equal(alone.requestOwners.get(await alone.adapter.createRequest(5, "note")), ownerA);
+  assert.equal(alone.requestOwners.get(await alone.adapter.createRequest(await viewOf(alone.adapter), 5, "note")), ownerA);
 });
 
 test("a tab that has not heard of a wallet's removal does not bring it back", async () => {
@@ -1817,6 +1980,7 @@ test("a gift is not signed for a fresh address the shared keyfile lacks", async 
   const app = harness({ sharedDb });
   app.persistIssuedRequests();
   await app.adapter.unlockStored();
+  const view = await viewOf(app.adapter);
   const before = sharedDb.get("latest").hex;
   // The request the gift was prepared with is not this wallet's (another
   // tab replaced the wallet meanwhile), so a fresh address is issued; the
@@ -1824,12 +1988,12 @@ test("a gift is not signed for a fresh address the shared keyfile lacks", async 
   sharedDb.rejectKeyfile = true;
   const signed = [];
   const sign = async (destination) => { signed.push([destination, sharedDb.get("latest").hex]); };
-  await assert.rejects(app.signSweep("fixture-request-of-another-wallet", null, sign), (error) => error.code === "WalletUnreconciled");
+  await assert.rejects(app.signSweep(view, "fixture-request-of-another-wallet", null, sign), (error) => error.code === "WalletUnreconciled");
   assert.deepEqual(signed, []);
   assert.equal(sharedDb.get("latest").hex, before);
   // With the store keeping it, the keyfile is shared before the signature.
   sharedDb.rejectKeyfile = false;
-  await app.signSweep("fixture-request-of-another-wallet", null, sign);
+  await app.signSweep(view, "fixture-request-of-another-wallet", null, sign);
   assert.equal(signed.length, 1);
   assert.equal(signed[0][1], app.values.get(KEYFILE));
 });
@@ -2481,7 +2645,7 @@ test("a saved wallet file holds the app data as it is now, and a gift this brows
     return setItem.call(storage, key, value);
   };
   await adapter.unlockStored();
-  await adapter.saveKeyfile();
+  await adapter.saveKeyfile(await viewOf(adapter));
   const exportedData = fixture.walletCalls.find((call) => "export_keyfile" in call).export_keyfile;
   assert.deepEqual(JSON.parse(exportedData).keys.glass_given_gifts.map((gift) => gift.secret), [SECRET]);
 
@@ -2491,7 +2655,7 @@ test("a saved wallet file holds the app data as it is now, and a gift this brows
   storage.setItem("glass_given_gift:fresh", JSON.stringify({ secret: OTHER, created: "2026-11-21T10:00:00.000Z" }));
   fixture.history.set(ownerA, [...fixture.history.get(ownerA), { direction: "sent", counterparty: `addr-${OTHER}` }]);
   fixture.walletCalls.length = 0;
-  await adapter.saveKeyfile();
+  await adapter.saveKeyfile(await viewOf(adapter));
   assert.ok("set_app_data" in fixture.walletCalls[0], "the app data is written before the file is read");
   assert.deepEqual(JSON.parse(fixture.walletCalls.at(-1).export_keyfile).keys.glass_given_gifts.map((gift) => gift.secret).sort(), [SECRET, OTHER].sort());
 });
@@ -2504,10 +2668,10 @@ test("a wallet file whose app data could not be brought level is still given, an
   storage.setItem("glass_given_gift:fresh", JSON.stringify({ secret: SECRET, created: "2026-11-21T10:00:00.000Z" }));
   fixture.history.set(ownerA, [{ direction: "sent", counterparty: `addr-${SECRET}` }]);
   fixture.failAppData = true;
-  assert.deepEqual({ ...(await adapter.saveKeyfile()) }, { handed: true, stale: "storage" });
+  assert.deepEqual({ ...(await adapter.saveKeyfile(await viewOf(adapter))) }, { handed: true, stale: "storage" });
   assert.equal(app.exported.length, 1, "the keyfile is whole, so the file is given");
   fixture.failAppData = false;
-  assert.deepEqual({ ...(await adapter.saveKeyfile()) }, { handed: true, stale: false });
+  assert.deepEqual({ ...(await adapter.saveKeyfile(await viewOf(adapter))) }, { handed: true, stale: false });
 });
 
 test("gifts only the wallet's app data holds that no longer fit leave that app data as it is", async () => {
@@ -2530,7 +2694,7 @@ test("gifts only the wallet's app data holds that no longer fit leave that app d
     return setItem.call(storage, key, value);
   };
   await adapter.unlockStored();
-  assert.equal((await adapter.saveKeyfile()).stale, "storage");
+  assert.equal((await adapter.saveKeyfile(await viewOf(adapter))).stale, "storage");
   assert.equal(fixture.appData.get(ownerA), original);
   assert.equal(fixture.walletCalls.filter((call) => "set_app_data" in call).length, 0);
 });
@@ -2560,10 +2724,10 @@ test("a stored gift trimmed from the app data for its size makes the file say it
     sent.push({ direction: "sent", counterparty: `addr-${secret(i)}` });
   }
   fixture.history.set(ownerA, sent);
-  assert.equal((await adapter.saveKeyfile()).stale, "budget", "the size limit, not the browser's storage");
+  assert.equal((await adapter.saveKeyfile(await viewOf(adapter))).stale, "budget", "the size limit, not the browser's storage");
   // Claimed, their secrets are spent: leaving their records out is no warning.
   for (let i = 0; i < 500; i++) storage.setItem(`glass_given_gift:g${i}:claimed`, "1");
-  assert.equal((await adapter.saveKeyfile()).stale, false);
+  assert.equal((await adapter.saveKeyfile(await viewOf(adapter))).stale, false);
 });
 
 test("an automatic backup that left gifts out for its size says so, and what helps", async () => {
@@ -2597,12 +2761,12 @@ test("a gift status the browser could not write is shown from the wallet's copy 
     return setItem.call(storage, key, value);
   };
   await adapter.unlockStored();
-  await adapter.saveKeyfile();
+  await adapter.saveKeyfile(await viewOf(adapter));
   assert.deepEqual(Array.from(adapter.carriedGifts(), (gift) => [gift.secret, gift.status]), [[SECRET, "claimed"]]);
   assert.equal(storage.getItem("glass_given_gift:held:claimed"), null);
   // Storage recovers: the next sync writes the status and carries nothing.
   full = false;
-  await adapter.saveKeyfile();
+  await adapter.saveKeyfile(await viewOf(adapter));
   assert.equal(storage.getItem("glass_given_gift:held:claimed"), "1");
   assert.equal(adapter.carriedGifts().length, 0);
 });
@@ -2644,7 +2808,7 @@ test("gift records still restoring that fill the app data say to free storage, n
     return setItem.call(storage, key, value);
   };
   await adapter.unlockStored();
-  assert.equal((await adapter.saveKeyfile()).stale, "carried");
+  assert.equal((await adapter.saveKeyfile(await viewOf(adapter))).stale, "carried");
   for (let i = 0; i < 20 && !adapter.backupError(); i++) await new Promise((resolve) => setImmediate(resolve));
   assert.match(adapter.backupError(), /free some browser storage so this wallet's gift records can finish restoring/);
 });
@@ -2669,7 +2833,7 @@ test("gift records still restoring beside more unclaimed gifts than fit give bot
     return setItem.call(storage, key, value);
   };
   await adapter.unlockStored();
-  assert.equal((await adapter.saveKeyfile()).stale, "both");
+  assert.equal((await adapter.saveKeyfile(await viewOf(adapter))).stale, "both");
   for (let i = 0; i < 20 && !adapter.backupError(); i++) await new Promise((resolve) => setImmediate(resolve));
   assert.match(adapter.backupError(), /free some browser storage so this wallet's gift records can finish restoring, and send unclaimed links or paste one into Send/);
 });

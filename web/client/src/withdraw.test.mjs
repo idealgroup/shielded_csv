@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { makeView, requireView, sameView, walletChanged } from "./wallet-view.js";
 import test from "node:test";
 
 import {
@@ -418,6 +419,10 @@ test("an amount outside the bridge's limits is refused in words", () => {
 
 // The wallet's turn as the app runs it: one at a time, first come first
 // served, each taking whichever wallet is installed when its turn comes.
+// `bound` is the driver's: a turn that runs only while the wallet
+// installed is the one the view names.
+const viewOf = (w) => makeView(w.identity(), w.instance(), 1);
+const viewAt = (identity, instance = "copy-1") => makeView(identity, instance, 1);
 function turns(installed) {
   let queue = Promise.resolve();
   const serialized = (fn) => {
@@ -425,14 +430,23 @@ function turns(installed) {
     queue = run.catch(() => {});
     return run;
   };
-  return { serialized, requireWallet: () => installed.wallet };
+  const bound = (view, fn) => {
+    let expected;
+    try { expected = requireView(view); } catch (e) { return Promise.reject(e); }
+    return serialized(() => {
+      if (!sameView(viewOf(installed.wallet), expected)) throw walletChanged();
+      return fn(installed.wallet);
+    });
+  };
+  return { serialized, bound, viewOf, requireWallet: () => installed.wallet };
 }
 
-function sdkWallet(identity) {
+function sdkWallet(identity, instance = "copy-1") {
   const calls = [];
   return {
     calls,
     identity: () => identity,
+    instance: () => instance,
     is_l1_address: () => true,
     parse_lightning_invoice: (text) => { calls.push(["invoice", text]); return { invoice: text, expires_at: 2000000000 }; },
     bridge_status: async () => ({ min_value: 800, gate: null }),
@@ -448,7 +462,7 @@ test("amountless Lightning uses the chosen amount and the same owner-bound withd
   const installed = { wallet: sdkWallet("wallet-a") };
   const withdrawals = createWithdrawals({ ...turns(installed), available: true });
   const invoice = await withdrawals.invoice("lntbs1invoice");
-  await withdrawals.withdraw("wallet-a", invoice.invoice, 12345, null);
+  await withdrawals.withdraw(viewAt("wallet-a"), invoice.invoice, 12345, null);
   assert.deepEqual(installed.wallet.calls, [["invoice", "lntbs1invoice"], ["withdraw", "lntbs1invoice", 12345n, undefined, 0, false]]);
 });
 
@@ -456,57 +470,67 @@ test("a withdrawal queued behind a restore does not spend from the replacement w
   const a = sdkWallet("wallet-a");
   const b = sdkWallet("wallet-b");
   const installed = { wallet: a };
-  const { serialized, requireWallet } = turns(installed);
-  const withdrawals = createWithdrawals({ serialized, requireWallet, available: true });
+  const turn = turns(installed);
+  const withdrawals = createWithdrawals({ ...turn, available: true });
+  const { serialized } = turn;
 
   // The user sees wallet A and slides. Another tab's restore is already
   // waiting for the wallet's turn, so it runs first and installs wallet B.
   const status = await withdrawals.status();
   assert.equal(status.owner, "wallet-a");
+  assert.equal(status.view, viewAt("wallet-a"));
   const restore = serialized(async () => { installed.wallet = b; });
-  const withdrawal = withdrawals.withdraw(status.owner, "bc1qexample", 1000, "t0");
+  const withdrawal = withdrawals.withdraw(status.view, "bc1qexample", 1000, "t0");
   await restore;
-  await assert.rejects(withdrawal, (e) => e.walletReplaced === true);
+  await assert.rejects(withdrawal, (e) => e.walletChanged === true);
   assert.deepEqual(b.calls, [], "wallet B was not touched");
   assert.deepEqual(a.calls, [], "and wallet A was no longer there to spend");
 
   // Every other operation begun for A is refused the same way.
-  await assert.rejects(withdrawals.tokens("wallet-a", { issuer: "i" }, "https://x.com/a/status/1"), (e) => e.walletReplaced === true);
-  await assert.rejects(withdrawals.list("wallet-a"), (e) => e.walletReplaced === true);
-  await assert.rejects(withdrawals.states("wallet-a"), (e) => e.walletReplaced === true);
-  await assert.rejects(withdrawals.used("wallet-a", "t0"), (e) => e.walletReplaced === true);
-  // An operation that names no wallet is refused too, never run on whichever is there.
-  await assert.rejects(withdrawals.withdraw(undefined, "bc1qexample", 1000, null), (e) => e.walletReplaced === true);
+  const a1 = viewAt("wallet-a");
+  await assert.rejects(withdrawals.tokens(a1, { issuer: "i" }, "https://x.com/a/status/1"), (e) => e.walletChanged === true);
+  await assert.rejects(withdrawals.list(a1), (e) => e.walletChanged === true);
+  await assert.rejects(withdrawals.states(a1), (e) => e.walletChanged === true);
+  await assert.rejects(withdrawals.used(a1, "t0"), (e) => e.walletChanged === true);
+  await assert.rejects(withdrawals.addressUsed(a1, "bc1qexample"), (e) => e.walletChanged === true);
+  // An operation that names no wallet is a mistake, never run on whichever is there.
+  await assert.rejects(withdrawals.withdraw(undefined, "bc1qexample", 1000, null), TypeError);
   assert.deepEqual(b.calls, []);
 
-  // Begun for B, they run on B; and A restored again is A.
-  await withdrawals.withdraw("wallet-b", "bc1qexample", 1000, null);
+  // Begun for B, they run on B.
+  await withdrawals.withdraw(viewAt("wallet-b"), "bc1qexample", 1000, null);
   assert.deepEqual(b.calls, [["withdraw", "bc1qexample", 1000n, undefined, 0, false]]);
   // Reuse of an address withdrawn to before is asked for only by `true`.
-  await withdrawals.withdraw("wallet-b", "bc1qexample", 1000, null, "yes");
-  await withdrawals.withdraw("wallet-b", "bc1qexample", 1000, null, true);
+  await withdrawals.withdraw(viewAt("wallet-b"), "bc1qexample", 1000, null, "yes");
+  await withdrawals.withdraw(viewAt("wallet-b"), "bc1qexample", 1000, null, true);
   assert.deepEqual(b.calls.slice(1), [["withdraw", "bc1qexample", 1000n, undefined, 0, false], ["withdraw", "bc1qexample", 1000n, undefined, 0, true]]);
   b.calls.length = 1;
+  // Another copy of A's seed, restored from an older backup, is not A.
+  const older = sdkWallet("wallet-a", "copy-2");
+  installed.wallet = older;
+  await assert.rejects(withdrawals.withdraw(a1, "bc1qexample", 1000, null), (e) => e.walletChanged === true);
+  assert.deepEqual(older.calls, []);
+  // A itself installed again is A.
   installed.wallet = sdkWallet("wallet-a");
-  assert.deepEqual(await withdrawals.states("wallet-a"), []);
+  assert.deepEqual(await withdrawals.states(a1), []);
 });
 
 test("a withdrawal refused for a replaced wallet makes nothing and keeps its token reserved", async () => {
   const a = sdkWallet("wallet-a");
   const b = sdkWallet("wallet-b");
   const installed = { wallet: a };
-  const { serialized, requireWallet } = turns(installed);
-  const withdrawals = createWithdrawals({ serialized, requireWallet, available: true });
+  const turn = turns(installed);
+  const withdrawals = createWithdrawals({ ...turn, available: true });
   const store = createWithdrawalTokens({ storage: memory() });
   store.save("wallet-a", gate, POST, ["t0"]);
-  const restore = serialized(async () => { installed.wallet = b; });
+  const restore = turn.serialized(async () => { installed.wallet = b; });
   const attempt = withdrawWithTokens({
-    withdraw: (token) => withdrawals.withdraw("wallet-a", "bc1qexample", 1000, token),
-    used: (token) => withdrawals.used("wallet-a", token),
+    withdraw: (token) => withdrawals.withdraw(viewAt("wallet-a"), "bc1qexample", 1000, token),
+    used: (token) => withdrawals.used(viewAt("wallet-a"), token),
     tokens: store, owner: "wallet-a", gate,
   });
   await restore;
-  await assert.rejects(attempt, (e) => e.walletReplaced === true && e.withdrawalMade === false);
+  await assert.rejects(attempt, (e) => e.walletChanged === true && e.withdrawalMade === false);
   assert.deepEqual(b.calls, []);
   // Wallet A cannot be asked about its token now, so it stays taken for A,
   // to be settled when A is back; wallet B's tokens are another store entry.

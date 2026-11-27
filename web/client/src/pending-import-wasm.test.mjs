@@ -4,6 +4,7 @@ import test from "node:test";
 import init, { GlassWallet } from "../pkg/glass_wallet.js";
 import { createPublicationRetries } from "./publication-retry.js";
 import { createWalletDriver } from "./wallet-driver.js";
+import { makeView } from "./wallet-view.js";
 
 // The fixture is a public deterministic test wallet, never a funded wallet.
 // Import its actual signed state through WASM, then exercise the production
@@ -107,6 +108,7 @@ test("an imported pending keyfile without sent history pauses after 507 and retr
       const publicationRetries = createPublicationRetries({storage, network});
       return createWalletDriver({
         locked:async fn => fn(), getWallet:() => wallet, publicationRetries, network,
+        viewOf: (w) => makeView(w.identity(), w.instance(), 1),
         couriersUsed:() => [], emitWalletEvent:() => {},
       });
     };
@@ -125,7 +127,9 @@ test("an imported pending keyfile without sent history pauses after 507 and retr
     assert.equal((await next.getHistory()).publicationFailure, failure);
     assert.deepEqual(reopened.history(), []);
     assert.equal(reopened.pending_nullifier(), pending);
-    await assert.rejects(next.retryPublication(), error => error.publisherCode === "PersistenceRequired");
+    // Retried for the wallet its history read named.
+    const { view } = await next.getHistory();
+    await assert.rejects(next.retryPublication(view), error => error.publisherCode === "PersistenceRequired");
     assert.equal(submissions, 2, "manual retry submits exactly once");
     assert.equal(reopened.pending_nullifier(), pending);
     assert.equal((await next.getHistory()).publicationFailure, failure);

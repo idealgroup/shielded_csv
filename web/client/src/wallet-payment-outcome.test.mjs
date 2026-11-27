@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createWalletDriver } from "./wallet-driver.js";
+import { makeView } from "./wallet-view.js";
+
+// The view of the wallet these payments are asked of.
+const VIEW = makeView("wallet-a", "copy-1", 1);
 
 function sharedWallet({ pay, history } = {}) {
   const rows = [{ id: "earlier", direction: "sent" }];
@@ -10,6 +14,7 @@ function sharedWallet({ pay, history } = {}) {
   let calls = 0;
   const wallet = {
     identity: () => "wallet-a",
+    instance: () => "copy-1",
     history: () => {
       assert.equal(held, true, "outcome evidence is read under the wallet lock");
       return history ? history(rows) : rows.map((row) => ({ ...row }));
@@ -32,7 +37,7 @@ function sharedWallet({ pay, history } = {}) {
     return run;
   };
   const options = {
-    locked, getWallet: () => wallet, walletIdentity: () => "wallet-a",
+    locked, getWallet: () => wallet, viewOf: (w) => makeView(w.identity(), w.instance(), 1),
     parseRequest: async () => ({ courier: "https://courier.test" }),
     publicationRetries: { record() {} },
   };
@@ -62,10 +67,10 @@ for (const batch of [false, true]) {
     const first = createWalletDriver(b.options);
     const otherTab = createWalletDriver(b.options);
     const failed = refusal(batch
-      ? first.payMany([{ to: "refused", amount: 3 }, { to: "second", amount: 2 }])
-      : first.pay("refused", 3));
+      ? first.payMany(VIEW, [{ to: "refused", amount: 3 }, { to: "second", amount: 2 }])
+      : first.pay(VIEW, "refused", 3));
     await started;
-    const other = otherTab.pay("unrelated", 1);
+    const other = otherTab.pay(VIEW, "unrelated", 1);
     release();
     const error = await failed;
     await other;
@@ -82,7 +87,7 @@ test("a payment's new history id survives a lost reply even when the history cou
     rows.splice(0, 1, { id: "this-payment", direction: "sent" });
     throw original;
   } });
-  const error = await refusal(createWalletDriver(b.options).pay("alice", 3));
+  const error = await refusal(createWalletDriver(b.options).pay(VIEW, "alice", 3));
   assert.equal(error.paymentOutcome, "made");
   assert.equal(error.cause, original);
 });
@@ -104,7 +109,7 @@ test("SDK payment ids establish a made payment despite unreadable history and a 
     assert.equal(wallet, b.wallet);
     recorded = error;
   };
-  const error = await refusal(createWalletDriver(b.options).payMany([{ to: "alice", amount: 3 }]));
+  const error = await refusal(createWalletDriver(b.options).payMany(VIEW, [{ to: "alice", amount: 3 }]));
   assert.equal(error.paymentOutcome, "made");
   assert.equal(error.publisherCode, "PersistenceRequired");
   assert.deepEqual(error.paymentIds, [41, 42]);
@@ -124,7 +129,7 @@ for (const failedRead of ["before", "after", "both"]) {
       },
       pay: async () => { throw new Error("The payment's result could not be read"); },
     });
-    const error = await refusal(createWalletDriver(b.options).payMany([{ to: "alice", amount: 3 }]));
+    const error = await refusal(createWalletDriver(b.options).payMany(VIEW, [{ to: "alice", amount: 3 }]));
     assert.equal(error.paymentOutcome, "unknown");
     assert.equal(b.calls(), 1);
   });
@@ -135,7 +140,7 @@ test("losing old history ids without any new id does not establish that nothing 
     rows.length = 0;
     throw new Error("History changed unexpectedly");
   } });
-  const error = await refusal(createWalletDriver(b.options).pay("alice", 3));
+  const error = await refusal(createWalletDriver(b.options).pay(VIEW, "alice", 3));
   assert.equal(error.paymentOutcome, "unknown");
 });
 
@@ -144,7 +149,7 @@ test("request parsing failures are not-made and never enter the wallet turn", as
   const b = sharedWallet();
   b.options.parseRequest = async () => { throw original; };
   const driver = createWalletDriver(b.options);
-  for (const operation of [driver.pay("invalid", 3), driver.payMany([{ to: "invalid", amount: 3 }])]) {
+  for (const operation of [driver.pay(VIEW, "invalid", 3), driver.payMany(VIEW, [{ to: "invalid", amount: 3 }])]) {
     const error = await refusal(operation);
     assert.equal(error.paymentOutcome, "not-made");
     assert.equal(error.cause, original);
@@ -162,8 +167,8 @@ test("a queued-payment preflight refusal runs inside the same turn and preserves
     throw original;
   };
   for (const operation of [
-    () => driver.pay("alice", 3, { beforePay }),
-    () => driver.payMany([{ to: "alice", amount: 3 }], { beforePay }),
+    () => driver.pay(VIEW, "alice", 3, { beforePay }),
+    () => driver.payMany(VIEW, [{ to: "alice", amount: 3 }], { beforePay }),
   ]) {
     const error = await refusal(operation());
     assert.equal(error.paymentOutcome, "not-made");
@@ -176,8 +181,8 @@ test("a queued-payment preflight refusal runs inside the same turn and preserves
 test("successful return ids stay unchanged even when optional history evidence is unavailable", async () => {
   const b = sharedWallet({ history: () => { throw new Error("History unavailable"); } });
   const driver = createWalletDriver(b.options);
-  assert.equal(await driver.pay("alice", 3), "10");
-  assert.deepEqual(await driver.payMany([{ to: "alice", amount: 3 }, { to: "bob", amount: 2 }]), ["10", "11"]);
+  assert.equal(await driver.pay(VIEW, "alice", 3), "10");
+  assert.deepEqual(await driver.payMany(VIEW, [{ to: "alice", amount: 3 }, { to: "bob", amount: 2 }]), ["10", "11"]);
 });
 
 test("a lock-adapter failure after a successful wallet call retains its made outcome", async () => {
@@ -186,20 +191,21 @@ test("a lock-adapter failure after a successful wallet call retains its made out
     await b.locked(operation);
     throw new Error("Sharing the saved keyfile failed");
   };
-  const error = await refusal(createWalletDriver(b.options).pay("alice", 3));
+  const error = await refusal(createWalletDriver(b.options).pay(VIEW, "alice", 3));
   assert.equal(error.paymentOutcome, "made");
   assert.equal(b.calls(), 1);
 });
 
 test("wallet replacement and lock-acquisition failures before pay are not-made", async () => {
   const b = sharedWallet();
-  b.options.walletIdentity = () => "replaced-wallet";
-  const replaced = await refusal(createWalletDriver(b.options).pay("alice", 3));
-  assert.equal(replaced.walletReplaced, true);
+  // Another copy of the same seed was put in place of the one reviewed.
+  b.wallet.instance = () => "copy-2";
+  const replaced = await refusal(createWalletDriver(b.options).pay(VIEW, "alice", 3));
+  assert.equal(replaced.walletChanged, true);
   assert.equal(replaced.paymentOutcome, "not-made");
-  b.options.walletIdentity = () => "wallet-a";
+  b.wallet.instance = () => "copy-1";
   b.options.locked = async () => { throw new Error("Wallet storage unavailable"); };
-  const locked = await refusal(createWalletDriver(b.options).payMany([{ to: "alice", amount: 3 }]));
+  const locked = await refusal(createWalletDriver(b.options).payMany(VIEW, [{ to: "alice", amount: 3 }]));
   assert.equal(locked.paymentOutcome, "not-made");
   assert.equal(b.calls(), 0);
 });
@@ -208,9 +214,9 @@ test("a payment tells its payee who paid only when the payer opted in", async ()
   const seen = [];
   const b = sharedWallet({ pay: async (items) => { seen.push(items); return { ids: items.map((_, i) => i + 10) }; } });
   const driver = createWalletDriver(b.options);
-  await driver.pay("alice", 3);
-  await driver.pay("alice", 3, { tellSender: true });
-  await driver.payMany([{ to: "alice", amount: 1, tellSender: true }, { to: "bob", amount: 2 }]);
+  await driver.pay(VIEW, "alice", 3);
+  await driver.pay(VIEW, "alice", 3, { tellSender: true });
+  await driver.payMany(VIEW, [{ to: "alice", amount: 1, tellSender: true }, { to: "bob", amount: 2 }]);
   assert.deepEqual(seen.flat().map(({ tell_sender }) => tell_sender), [false, true, true, false]);
 });
 
@@ -218,9 +224,9 @@ test("a payment carries the payer's choice to attach a card, and none where the 
   const seen = [];
   const b = sharedWallet({ pay: async (items) => { seen.push(items); return { ids: items.map((_, i) => i + 10) }; } });
   const driver = createWalletDriver(b.options);
-  await driver.pay("alice", 3);
-  await driver.pay("alice", 3, { attachCard: true });
-  await driver.payMany([{ to: "alice", amount: 1, attachCard: false }, { to: "bob", amount: 2 }]);
+  await driver.pay(VIEW, "alice", 3);
+  await driver.pay(VIEW, "alice", 3, { attachCard: true });
+  await driver.payMany(VIEW, [{ to: "alice", amount: 1, attachCard: false }, { to: "bob", amount: 2 }]);
   assert.deepEqual(seen.flat().map(({ attach_card }) => attach_card), [undefined, true, false, undefined]);
 });
 
@@ -232,8 +238,8 @@ test("the browser defers direct handoffs until sharing", async () => {
   } });
   b.options.parseRequest = async (to) => ({ courier: to === "via-courier" ? "https://courier.test" : null });
   const driver = createWalletDriver(b.options);
-  await driver.pay("direct", 1);
-  await driver.payMany([{ to: "via-courier", amount: 2 }, { to: "direct", amount: 3 }]);
+  await driver.pay(VIEW, "direct", 1);
+  await driver.payMany(VIEW, [{ to: "via-courier", amount: 2 }, { to: "direct", amount: 3 }]);
   assert.deepEqual(seen.map(({ manual }) => manual), [true, false, true]);
   assert.ok(seen.every((item) => !Object.hasOwn(item, "download")));
 });
@@ -243,7 +249,7 @@ test("a payment requiring reconciliation keeps its intent despite unchanged hist
   const b = sharedWallet({ pay: async () => {
     throw Object.assign(new Error("Review payment history"), { reviewPayment: true });
   } });
-  const error = await refusal(createWalletDriver(b.options).pay("alice", 3));
+  const error = await refusal(createWalletDriver(b.options).pay(VIEW, "alice", 3));
   assert.equal(error.paymentOutcome, "unknown");
 });
 
@@ -253,7 +259,7 @@ test("a payment refused as paid under its intents made nothing now", async () =>
     seen = args;
     throw Object.assign(new Error("already paid"), { paidIntents: ["q1"], paymentIdsPaid: [0] });
   } });
-  const error = await refusal(createWalletDriver(b.options).pay("alice", 3, { intent: "q1" }));
+  const error = await refusal(createWalletDriver(b.options).pay(VIEW, "alice", 3, { intent: "q1" }));
   assert.equal(seen[0][0].intent, "q1");
   assert.equal(seen[2], 0);
   assert.equal(error.paymentOutcome, "not-made");

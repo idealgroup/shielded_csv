@@ -35,6 +35,8 @@ function tab(storage, wallet) {
     useState: (initial) => { state = initial(); return [state, setState]; },
     useStoredBy: () => {}, useEffect: () => {},
     wallet, opened: Promise.resolve(), refresh: async () => {}, giftUrl: () => "fake-link",
+    // The view of the wallet on screen, which the gift is given from.
+    walletView: "giver-view",
   });
   const stateStart = main.indexOf("  const [gifts, setGifts]");
   const stateEnd = main.indexOf("  const [request, setRequest]", stateStart);
@@ -54,7 +56,7 @@ test("a delayed status update cannot erase a gift funded by another tab", async 
   const staleTab = tab(storage, { giftStatus: async () => status });
   const checking = staleTab.check();
   // No storage event is dispatched: tab A's React state still only knows A.
-  const payerTab = tab(storage, { giveGift: async (_amount, keep) => { keep(B.secret); return B.secret; }, deliverPending: () => {} });
+  const payerTab = tab(storage, { giveGift: async (_view, _amount, keep) => { keep(B.secret); return B.secret; }, deliverPending: () => {} });
   await payerTab.send(B.amount);
   finishStatus({ status: "ready" });
   await checking;

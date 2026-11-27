@@ -33,10 +33,12 @@ const askOwner = (bound, entry) => JSON.stringify([bound.token, entry.attempt, e
 // here (`goOn`) to fetch the claim tokens the sign-in was for and to redeem
 // the first, which is what the faucet pays. A claim with a token already
 // kept is its sign-in's ask again (`claim`), with no sign-in. `claims` is
-// what the tokens kept in this browser leave to ask for.
-export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfers, context, openContext }) {
+// what the tokens kept in this browser leave to ask for. `view` is the
+// wallet's the screen shows (wallet-view.js), which the wallet's side of an
+// ask is asked of from its start.
+export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfers, context, openContext, view }) {
   const live = useRef(null);
-  live.current = { offers, requests, transfers, context, openContext };
+  live.current = { offers, requests, transfers, context, openContext, view };
   const asks = requests.filter((entry) => entry.faucet);
   const ask = asks[0] ?? null;
   const historyKey = JSON.stringify(asks.filter(needsPaymentHistory).map((entry) =>
@@ -103,10 +105,11 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
   // ask begun for one wallet cannot go on with another's tokens after the
   // wallet is replaced.
   const tokensFor = (bound) => {
+    const { view } = live.current;
     const of = (name) => async (...args) => {
       await live.current.openContext();
       requireCurrent(bound);
-      const answer = await wallet.faucetTokens[name](...args);
+      const answer = await wallet.faucetTokens[name](view, ...args);
       requireCurrent(bound);
       return answer;
     };
@@ -342,7 +345,7 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
     // payment to an ask's address would be taken for that ask's. A bare
     // address is not payable.
     if (provider === "direct") {
-      const request = await wallet.createRequest();
+      const request = await wallet.createRequest(live.current.view);
       requireCurrent(bound);
       return request;
     }

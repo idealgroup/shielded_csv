@@ -17,6 +17,7 @@ import { createPortal, flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { AnimatePresence, MotionConfig, motion, useAnimate, useIsPresent, useReducedMotion } from "motion/react";
 import * as wallet from "./client-wallet.js";
+import { keptView, ownerOf, sameView } from "./wallet-view.js";
 import { contactAddresses } from "./contact-book.js";
 import { createRequestActions, createRequestHistory } from "./request-history.js";
 import { useRequestPayments } from "./use-request-payments.js";
@@ -49,6 +50,15 @@ import { routeReceived } from "./received-notice.js";
 import { ActivityFoot, ActivityLayout, BackupWordsButton, BoxFrame, Balance, CLOSE_ICON, EXPLORE_ICON, EmptyState, GetCoinsLink, HISTORY_ICON, NoTransactions, PERSON_ICON, PeopleToggles, SETTINGS_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WithdrawButton, formatBtc, pickFile, useBox, useFit } from "./shell.jsx";
 
 const metadata = wallet.metadata;
+
+// The view token (wallet-view.js) of the wallet whose data the screen shows,
+// from the history read that the screen last took in: what an action taken
+// on what a component shows is bound to.
+const WalletViewContext = createContext(null);
+const useWalletView = () => useContext(WalletViewContext);
+// Whether state kept for view `a` is for the view `b` shown: the same view,
+// or none either side (nothing read yet).
+const sameShown = (a, b) => a === b || sameView(a, b);
 
 const CACHE_KEY = "glass_app_cache";
 const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
@@ -227,7 +237,9 @@ function useStoredBy(key, set, fallback) {
 // A display fallback after a failed read is not an empty saved list. Read
 // the bound namespace before every mutation and persist outside React's
 // updater, which may be evaluated more than once in development mode.
-async function updateWalletList(set, key, change, failed) {
+// `view`, when given, is the wallet the change is for: the write is refused
+// if another is open by the time it runs (`transact`).
+async function updateWalletList(set, key, change, failed, view = null) {
   const owner = metadata.identity;
   if (!metadata.isCurrent(owner)) return false;
   const storage = metadata.bind();
@@ -240,12 +252,12 @@ async function updateWalletList(set, key, change, failed) {
   try {
     // User intents run in order: a queued removal may depend on an addition
     // that has not reached storage yet.
-    await storage.transact((view) => {
-      const list = read(view);
+    await storage.transact((held) => {
+      const list = read(held);
       const next = change(list);
-      if (JSON.stringify(next) !== JSON.stringify(list)) view.setItem(key, JSON.stringify(next));
+      if (JSON.stringify(next) !== JSON.stringify(list)) held.setItem(key, JSON.stringify(next));
       publish(next);
-    });
+    }, view);
     return true;
   } catch (error) {
     failed(error);
@@ -366,8 +378,9 @@ function registerProtocolHandler() {
 const withdrawalTokens = createWithdrawalTokens({ storage: localStorage });
 // One tab at a time takes a token, so no two are handed the same one.
 const { lock: tokenLock, hold: tokenHold, held: tokenHeld } = tokenLocks(typeof navigator === "undefined" ? undefined : navigator.locks);
-// The kept tokens of `gate`, brought in line with what the wallet knows.
-const settleWithdrawalTokens = (owner, gate) => settleTokens({ tokens: withdrawalTokens, owner, gate, used: (token) => wallet.withdrawals.used(owner, token), lock: tokenLock, held: tokenHeld });
+// The kept tokens of `gate`, brought in line with what the wallet `view`
+// names knows.
+const settleWithdrawalTokens = (view, gate) => settleTokens({ tokens: withdrawalTokens, owner: ownerOf(view), gate, used: (token) => wallet.withdrawals.used(view, token), lock: tokenLock, held: tokenHeld });
 
 function historyDescription(tx) {
   // The bridge will not take this claim's token and none is kept to try:
@@ -1015,22 +1028,23 @@ function ShareButton({ data, onError, label = "Share" }) {
 // hover says why. A payment with no courier reaches its payee through this
 // action: its sealed handoff is prepared in advance, so the share call starts
 // within the tap.
+// It is the wallet's whose history listed the row (`useWalletView`), and a
+// handoff prepared under another view is not shared.
 function ProofAction({ id, ready, handOver }) {
   const [handoff, setHandoff] = useState(null);
-  const owner = wallet.metadata.identity;
-  const generation = wallet.metadata.generation;
+  const view = useWalletView();
   useEffect(() => {
-    if (!ready || !handOver) return;
+    if (!ready || !handOver || !view) return;
     let active = true;
-    wallet.prepareHandoff(id).then((prepared) => {
+    wallet.prepareHandoff(view, id).then((prepared) => {
       if (active) setHandoff(prepared);
     }, () => {});
     return () => { active = false; };
-  }, [ready, handOver, id, owner, generation]);
-  const prepared = handOver && handoff?.id === id && handoff.owner === owner && handoff.generation === generation ? handoff : null;
+  }, [ready, handOver, id, view]);
+  const prepared = handOver && handoff?.id === id && sameView(handoff.view, view) ? handoff : null;
   const shareable = ready && (!handOver || prepared);
   return shareable ? (
-    <BarAction icon={SHARE_ICON} label="Proof" name="Share handoff" onClick={() => wallet.shareHandoff(id, prepared)} />
+    <BarAction icon={SHARE_ICON} label="Proof" name="Share handoff" onClick={() => wallet.shareHandoff(view, id, prepared).catch(() => {})} />
   ) : (
     <ProofNotReady />
   );
@@ -1068,6 +1082,7 @@ function ProofNotReady() {
 // A payer's proof file, picked from the device, as a row of Request's
 // settings; like Copy, the row says how it went.
 function ImportProof() {
+  const view = useWalletView();
   const [status, setStatus] = useState("");
   const timer = useRef(null);
   useEffect(() => () => clearTimeout(timer.current), []);
@@ -1080,7 +1095,7 @@ function ImportProof() {
     const file = await pickFile(".txt,.handoff,text/plain");
     if (!file) return;
     try {
-      const result = await wallet.importProof(file);
+      const result = await wallet.importProof(view, file);
       show(result.placeholder ? "Placeholder" : result.received.length ? "Imported" : "Nothing new");
     } catch {
       show("Failed");
@@ -1517,6 +1532,8 @@ function filterSendDraft(saved, keep) {
 // keeps) come back, unless Send opens with a request of its own.
 function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, nameAtMailbox, actions, faucet, onSend, onRequest, onGift, onGiftLink, onDone, onUnlocked }) {
   const reduced = useReducedMotion();
+  // The wallet the screen shows, which Send's reads of its own are asked of.
+  const walletView = useWalletView();
   const [restored] = useState(() => (!start.address && !start.withdraw && !start.unlock && draft.current) || null);
   // "to" (the first step), "pad" (the second), "scan", "gift" (the pad
   // making a gift), "link" (the gift made) or "unlock" (the post that
@@ -1744,7 +1761,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
       setAddress("");
       setRecipient(null);
       setReading(false);
-      onGiftLink(gift);
+      onGiftLink(gift, walletView);
       onDone();
       return true;
     }
@@ -1762,7 +1779,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
       // A Bitcoin address already withdrawn to stops here with a warning,
       // before an amount is entered: the wallet refuses it at the slide
       // unless the user asked for it (`reuse`, from Use anyway).
-      const used = !lightning && (await wallet.withdrawals.addressUsed(normalized).catch(() => false));
+      const used = !lightning && (await wallet.withdrawals.addressUsed(walletView, normalized).catch(() => false));
       if (read !== reads.current) return;
       if (used && !reuse) {
         setReused(normalized);
@@ -1818,13 +1835,12 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
               return fail(uiError(e, "This Lightning invoice is for another network"));
             }
           }
-          // The wallet that answered: everything after is asked of it, and
-          // refused if another has been installed since.
-          const owner = status.owner;
-          // What the wallet knows of the kept tokens is known here before
-          // the next one is chosen: those its withdrawals used, and one an
-          // earlier withdrawal reserved and never used.
-          if (status.gate) await settleWithdrawalTokens(owner, status.gate).catch(() => {});
+          // What the wallet that answered knows of the kept tokens is
+          // known here before the next one is chosen: those its withdrawals
+          // used, and one an earlier withdrawal reserved and never used.
+          // Everything after is asked of it, under the view it answered
+          // with, and refused if another has been installed since.
+          if (status.gate) await settleWithdrawalTokens(status.view, status.gate).catch(() => {});
           if (read === reads.current) setBridge(status);
         },
         (e) => {
@@ -1874,7 +1890,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
       const status = await wallet.withdrawals.status();
       if (read !== reads.current) return;
       if (!status.gate) return onDone();
-      await settleWithdrawalTokens(status.owner, status.gate).catch(() => {});
+      await settleWithdrawalTokens(status.view, status.gate).catch(() => {});
       if (read === reads.current) setBridge(status);
     } catch (e) {
       if (read === reads.current) setRecipientError(uiError(e, "The bridge cannot be reached"));
@@ -2398,7 +2414,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
 
   // A Lightning address's payment details (its description among them) go
   // with it as shown and confirmed here, and its invoice must match them.
-  const withdrawal = () => ({ withdraw: { to: recipient.withdraw, amount: sats, gate: bridge.gate ?? null, owner: bridge.owner, ...(recipient.reuse ? { reuse: true } : {}), ...(recipient.lightning?.address ? { metadata: recipient.lightning.metadata } : {}) } });
+  const withdrawal = () => ({ withdraw: { to: recipient.withdraw, amount: sats, gate: bridge.gate ?? null, owner: bridge.owner, view: bridge.view, ...(recipient.reuse ? { reuse: true } : {}), ...(recipient.lightning?.address ? { metadata: recipient.lightning.metadata } : {}) } });
 
   // The post checked. Read through a ref when the check answers, so it
   // sees Send as it is then. Only the first answer while the withdrawal
@@ -2935,7 +2951,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
 // reads the post through X and answers with tokens only this wallet can
 // finish; it is told the post, not where a withdrawal will go.
 function UnlockWithdrawals({ bridge, onUnlocked }) {
-  const { gate, post_code: code, owner } = bridge;
+  const { gate, post_code: code, owner, view } = bridge;
   const [link, setLink] = useState(() => withdrawalTokens.post(owner, gate) ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -2947,10 +2963,10 @@ function UnlockWithdrawals({ bridge, onUnlocked }) {
     setBusy(true);
     setError("");
     try {
-      const tokens = await wallet.withdrawals.tokens(owner, gate, post.trim());
+      const tokens = await wallet.withdrawals.tokens(view, gate, post.trim());
       withdrawalTokens.save(owner, gate, post.trim(), tokens);
       // A restored wallet knows which of them its withdrawals used.
-      await settleWithdrawalTokens(owner, gate);
+      await settleWithdrawalTokens(view, gate);
       // One account earns one batch: with all of it used here, the post
       // has nothing more to give until the bridge's next campaign.
       if (!withdrawalTokens.left(owner, gate)) setError("This post's withdrawals are used up");
@@ -3294,7 +3310,8 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
   const openPad = (contact = null) => {
     amount.set(contact ? 0 : askedAmount);
     setMemo(contact ? "" : askedMemo);
-    setPicked(contact);
+    // Asked under the view of the book that listed it.
+    setPicked(contact && { ...contact, view: book.view });
     setError("");
     setView("pad");
   };
@@ -3346,7 +3363,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
   };
 
   // The contacts card's view and the courier, shared with Activity.
-  const people = usePeople({ onCourier, onCourierChanged: () => showOnly(null), acceptCards });
+  const people = usePeople({ onCourier, onCourierChanged: () => showOnly(null), acceptCards, wallet: book.view });
   // The field filters the contacts; a contact card pasted into it opens
   // Add contact with the card in place.
   const takeField = (value) => {
@@ -3599,18 +3616,25 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
 // courier, and which view the contacts card shows. `onCourier` names the
 // courier in the request on show; `onCourierChanged` runs once a new courier
 // is taken.
-function usePeople({ onCourier, onCourierChanged, acceptCards }) {
+//
+// `wallet` is the view of the wallet whose contacts and settings show: what
+// the contacts card shows is kept for the view it was opened under (a
+// contact's page, an introduction or a form names that wallet's contacts),
+// so another wallet installed starts at the list, and the courier is set
+// for that wallet.
+function usePeople({ onCourier, onCourierChanged, acceptCards, wallet: view }) {
   const [courier, setCourierState] = useState(() => wallet.courier());
   const nameField = useRef(null);
   // What the contacts card shows (`ContactRows`); the form's name field is
   // focused in the tap that opens it.
-  const [panel, setPanelState] = useState({ view: "list" });
+  const [shown, setPanelState] = useState({ panel: { view: "list" }, wallet: view });
+  const panel = sameShown(shown.wallet, view) ? shown.panel : { view: "list" };
   const setPanel = (next) => {
-    flushSync(() => setPanelState(next));
+    flushSync(() => setPanelState({ panel: next, wallet: view }));
     if (NAMED_VIEWS.includes(next.view)) nameField.current?.focus({ preventScroll: true });
   };
   const take = async (url) => {
-    await wallet.setCourier(url);
+    await wallet.setCourier(view, url);
     setCourierState(wallet.courier());
     await onCourier();
     onCourierChanged();
@@ -4190,16 +4214,19 @@ function GiftQr({ gift, amount, onBack }) {
 // screen shows at once. A browser that has a wallet keeps it, and the gift
 // account is swept into it, as an ordinary payment that needs the publisher.
 // With none, the landing asks first, and `create` makes the wallet and then
-// sweeps. A gift link pasted into Send is swept the same way, by `take`.
+// sweeps. A gift link pasted into Send is swept the same way, by `take`,
+// into the wallet of Send's view (`view`); one opened is swept into the
+// wallet open once it has opened, and the claim is that wallet's alone.
 // Returns the banner text, or null, and these.
 function useGift() {
   const [notice, setNotice] = useState(giftLink && !freshGift ? { title: "Opening your gift" } : null);
 
-  const take = async (secret) => {
+  const take = async (secret, view = null) => {
     setNotice({ title: "Opening your gift" });
     try {
       await opened;
-      const { alreadyReceived } = await wallet.claimGift(secret, (stage) =>
+      const claimer = view ?? (await wallet.getBalance()).view;
+      const { alreadyReceived } = await wallet.claimGift(claimer, secret, (stage) =>
         stage === "saved" ? (keptLandingGift() === secret && keepLandingGift(null), giftFromLink(location.href) === secret && clearProtocolPayload(["gift"])) : setNotice(
           stage === "waiting"
             ? { title: "Waiting for your gift", description: "It arrives once the sender's payment is on the ledger" }
@@ -4400,7 +4427,12 @@ function PreviousNetworkWallet({ onRemoved }) {
 // they show): with the encrypted backup at the courier they restore the
 // wallet. The wallet file restores it without the courier. Words that cannot
 // be read are said so in their place.
+//
+// They are the words of the wallet the hold was made in (the view it was
+// made under), and Save wallet file saves that wallet's file: another
+// installed since refuses both, and the backup view closes for it.
 function BackupWords() {
+  const [held] = useState(useWalletView());
   const [words, setWords] = useState(null);
   const [error, setError] = useState("");
   // Why the file just saved may be behind: its app data could not be
@@ -4409,7 +4441,7 @@ function BackupWords() {
   const saveFile = async () => {
     setFileNote(null);
     try {
-      const { handed, stale } = await wallet.saveKeyfile();
+      const { handed, stale } = await wallet.saveKeyfile(held);
       if (handed && stale === "both") setFileNote("Gift records this browser could not save yet, and more unclaimed gift links than a file holds, leave some links out of it. Free some browser storage so this wallet's gift records can finish restoring, send unclaimed links or paste one into Send to take its coins back, then save it again.");
       else if (handed && stale === "carried") setFileNote("Gift records this browser could not save yet fill this file, so some unclaimed gift links are left out of it. Free some browser storage so this wallet's gift records can finish restoring, then save it again.");
       else if (handed && stale === "budget") setFileNote("This wallet has more unclaimed gift links than a file holds, so some are left out of it. Send them, paste one into Send to take its coins back, or remove from Activity those no longer needed, then save it again.");
@@ -4423,7 +4455,7 @@ function BackupWords() {
   useEffect(() => {
     let live = true;
     shown.current?.focus({ preventScroll: true });
-    opened.then(() => wallet.storedMnemonic()).then(
+    opened.then(() => wallet.backupWords(held)).then(
       (mnemonic) => live && setWords(mnemonic.split(" ")),
       () => live && setError("Could not read the backup words"),
     );
@@ -5126,6 +5158,14 @@ export function App() {
   const [loginError, setLoginError] = useState("");
   const [balance, setBalance] = useState(cache.balance ?? null);
   const [transfers, setTransfers] = useState(cache.transfers ?? []);
+  // The view (wallet-view.js) the balance and history on screen were read
+  // under: the cached one, which the app shows before the wallet opens,
+  // until a history read gives the wallet's own. Every action on what the
+  // screen shows takes it.
+  const [walletView, setWalletView] = useState(() => keptView(cache.view));
+  // The view shown, for work that outlives the render that started it.
+  const shownView = useRef(walletView);
+  shownView.current = walletView;
   const [price, setPrice] = useState(cache.price ?? 0);
   // `dir` is the side the pane comes in from: 1 from the right, -1 from the left.
   const [{ tab, dir }, setView] = useState({ tab: "activity", dir: 1 });
@@ -5141,10 +5181,12 @@ export function App() {
   const removedQueued = useRef(new Set());
   const shownQueued = shownList(QUEUED_KEY, queued).filter((entry) => !removedQueued.current.has(entry.id));
   // Written only on a change: each write wakes every other tab.
-  const updateQueued = (operation, change, onSaved) => updateSavedList(setQueued, QUEUED_KEY, operation, (list) => {
+  // `view`, for a payment queued: the wallet whose review it carries, the
+  // only one whose queue it is written to.
+  const updateQueued = (operation, change, onSaved, view = null) => updateSavedList(setQueued, QUEUED_KEY, operation, (list) => {
     const next = change(list);
     return operation.startsWith("add:") ? next.filter((entry) => !removedQueued.current.has(entry.id)) : next;
-  }, onSaved);
+  }, onSaved, view);
   const removeQueued = (id) => updateQueued(`remove:${id}`,
     (list) => list.some((entry) => entry.id === id) ? list.filter((entry) => entry.id !== id) : list,
     () => removedQueued.current.add(id));
@@ -5260,7 +5302,7 @@ export function App() {
   const [requestHasFoot, setRequestHasFoot] = useState(true);
   const [failure, setFailure] = useState(null);
   const [metadataFailures, setMetadataFailures] = useState({});
-  const updateSavedList = (set, key, operation, change, onSaved) => {
+  const updateSavedList = (set, key, operation, change, onSaved, view = null) => {
     const save = async () => {
       const owner = metadata.identity;
       const generation = walletGeneration.current;
@@ -5276,10 +5318,10 @@ export function App() {
           detail: uiError(error, "Browser storage is unavailable"),
           action: () => {
             if (!current()) return;
-            updateSavedList(set, key, operation, change, onSaved);
+            updateSavedList(set, key, operation, change, onSaved, view);
           },
         } };
-      }));
+      }), view);
       // Retried removals must cancel earlier queued additions too. Apply
       // completion bookkeeping only while this wallet is still current.
       if (saved && current()) onSaved?.();
@@ -5299,7 +5341,10 @@ export function App() {
   // The wallet's contacts and introductions, the requests contacts sent it,
   // and the addresses of its cards and requests for each contact, as the last
   // refresh read them. They are the wallet's, not this browser's.
-  const [book, setBook] = useState({ contacts: [], introductions: [], requested: [], sent: [], received: [], addresses: {} });
+  // `view` is the view they were read under, which every contact call
+  // takes: a book read under another view than the screen's is not shown.
+  const [listedBook, setBook] = useState({ contacts: [], introductions: [], requested: [], sent: [], received: [], addresses: {}, view: null });
+  const book = sameShown(listedBook.view, walletView) ? listedBook : { contacts: [], introductions: [], requested: [], sent: [], received: [], addresses: {}, view: walletView };
   const payeeOf = (address) => book.addresses[address] ?? payees[address];
   // What this browser keeps for `mailbox` (`payees`): a name given to it,
   // or the Faucet's marker. Anything else there is a contact id an earlier
@@ -5371,7 +5416,7 @@ export function App() {
   // Storage failures while matching payments leave the wallet open and
   // expose a retry, while asks still require persistence before sending.
   const { error: requestHistoryError, retry: retryRequestHistory, flush: reconcileRequestPayments } = useRequestPayments(requestHistory, transfers, JSON.stringify([metadataIdentity, walletGeneration.current]));
-  const requestActions = createRequestActions({ wallet, ready: opened, history: requestHistory });
+  const requestActions = createRequestActions({ wallet, ready: opened, history: requestHistory, view: walletView });
   const readyRequestContext = useRef(null);
   const requestContextWaiters = useRef(new Set());
   useLayoutEffect(() => {
@@ -5379,7 +5424,8 @@ export function App() {
     const waiters = [...requestContextWaiters.current];
     requestContextWaiters.current.clear();
     for (const resolve of waiters) resolve();
-  }, [metadataIdentity, requestHistory, reconcileRequestPayments, faucetContext]);
+    // A new view (another copy of the wallet read) makes new actions, bound to it.
+  }, [metadataIdentity, requestHistory, reconcileRequestPayments, faucetContext, walletView]);
   // Initial loading may finish after a tap. Wait for the matching committed
   // context, so no address is issued through an inactive history binding.
   const requestContextWhenReady = async (owner, generation) => {
@@ -5403,32 +5449,33 @@ export function App() {
     await revealHeld();
     return entry;
   };
-  // The contact calls, each followed by a refresh so the screen shows them.
+  // The contact calls, each for the wallet the book shown was read under
+  // (`book.view`) and followed by a refresh so the screen shows them.
   const contactActions = useMemo(() => {
     const contactBook = wallet.contactBook;
+    const { view } = book;
     const act = (call) => async (...args) => {
       await opened;
-      const result = await call(...args);
+      const result = await call(view, ...args);
       await refreshRef.current?.();
       return result;
     };
     return {
-      publicCard: async () => { await opened; return contactBook.publicCard(); },
-      rotatePublicCard: async () => { await opened; return contactBook.rotatePublicCard(); },
+      publicCard: async () => { await opened; return contactBook.publicCard(view); },
+      rotatePublicCard: async () => { await opened; return contactBook.rotatePublicCard(view); },
       addContact: act(contactBook.add),
       rename: act(contactBook.rename),
       acceptIntroduction: act(contactBook.acceptIntroduction),
       dismissIntroduction: act(contactBook.dismissIntroduction),
-      dismissSettledIntroduction: act(contactBook.dismissSettledIntroduction),
       sendRequest: act(contactBook.sendRequest),
       cancelRequest: act(contactBook.cancelRequest),
       dismissRequest: act(contactBook.dismissRequest),
-      recipient: async (request) => { await opened; return contactBook.recipient(request); },
-      shareCard: async () => { await opened; return contactBook.shareCard(); },
+      recipient: async (request) => { await opened; return contactBook.recipient(view, request); },
+      shareCard: async () => { await opened; return contactBook.shareCard(view); },
       setShareCard: act(contactBook.setShareCard),
       setContactCourier: act(contactBook.setCourier),
     };
-  }, []);
+  }, [book.view]);
   const seen = useRef(null);
   const seenMail = useRef(null);
   // The balance shown from the cache is replaced by the wallet's first
@@ -5453,6 +5500,31 @@ export function App() {
     return () => clearTimeout(timer);
   }, [notice]);
 
+  // Everything the screen holds for the wallet it showed, retired once
+  // another is shown: a new wallet frame (Send, Request and the rows
+  // remount), no draft, pending change, failure banner or its action (Queue,
+  // Retry) carried over, and every `current()` check of the old generation
+  // fails from here on. For a new owner or metadata generation, and for
+  // another copy of the same seed (a new keyfile instance), whose contacts,
+  // addresses and history may differ although its identity is the same.
+  const retireShown = () => {
+    walletGeneration.current++;
+    seen.current = null;
+    sendDraft.current = { current: null };
+    removedQueued.current.clear();
+    localChanges.current.clear();
+    setPendingChanges(new Map());
+    setWalletFrameKey(walletGeneration.current);
+    setRequest("");
+    requestUsed.current = false;
+    requestOwner.current = null;
+    requestOpening.current++;
+    setSendStart((prev) => ({ address: "", key: prev.key + 1 }));
+    setView({ tab: "activity", dir: 1 });
+    setFailure(null);
+    setMetadataFailures({});
+  };
+
   useEffect(() => {
     const sync = () => {
       const owner = metadata.identity;
@@ -5470,23 +5542,9 @@ export function App() {
       const cached = switched ? {} : readJson(CACHE_KEY, {});
       setBalance(cached.balance ?? null);
       setTransfers(cached.transfers ?? []);
+      setWalletView(keptView(cached.view));
       seen.current = null;
-      if (switched) {
-        walletGeneration.current++;
-        sendDraft.current = { current: null };
-        removedQueued.current.clear();
-        localChanges.current.clear();
-        setPendingChanges(new Map());
-        setWalletFrameKey(walletGeneration.current);
-        setRequest("");
-        requestUsed.current = false;
-        requestOwner.current = null;
-        requestOpening.current++;
-        setSendStart((prev) => ({ address: "", key: prev.key + 1 }));
-        setView({ tab: "activity", dir: 1 });
-        setFailure(null);
-        setMetadataFailures({});
-      }
+      if (switched) retireShown();
     };
     const unsubscribe = metadata.subscribe(sync);
     sync();
@@ -5520,15 +5578,17 @@ export function App() {
   // each history read, and held back only while the same dismissal is in
   // flight, so a refusal (false) or a failure is asked again by the next
   // read, even one that lists the same.
+  // Asked of the wallet the read was made under (`view`).
   const dismissing = useRef(new Set());
-  const dismissSettled = (introductions) => {
+  const dismissSettled = (view, introductions) => {
     for (const introduction of introductions) {
       if (!introduction.requests.length || !introduction.requests.every((request) => request.settled)) continue;
       const hashes = introduction.requests.map((request) => request.hash);
-      const key = JSON.stringify([introduction.mailbox, [...hashes].sort()]);
+      const key = JSON.stringify([view, introduction.mailbox, [...hashes].sort()]);
       if (dismissing.current.has(key)) continue;
       dismissing.current.add(key);
-      contactActions.dismissSettledIntroduction(introduction.mailbox, hashes)
+      wallet.contactBook.dismissSettledIntroduction(view, introduction.mailbox, hashes)
+        .then((dismissed) => { if (dismissed) return refreshRef.current?.(); })
         .catch(() => {})
         .finally(() => dismissing.current.delete(key));
     }
@@ -5581,13 +5641,16 @@ export function App() {
       await opened;
       const owner = metadata.identity;
       const generation = walletGeneration.current;
-      const { available } = await wallet.getBalance();
-      const { transfers: history, mailboxPayments, requested: asking, contacts: listed, introductions, sentRequests: sent = [], receivedRequests: received = [], publicationFailure: publication } = await wallet.getHistory(20);
+      const { available, view: balanceView } = await wallet.getBalance();
+      const { transfers: history, mailboxPayments, requested: asking, contacts: listed, introductions, sentRequests: sent = [], receivedRequests: received = [], publicationFailure: publication, view } = await wallet.getHistory(20);
       const known = await contactAddresses(listed, wallet.parseRequest);
       if (!metadata.isCurrent(owner) || generation !== walletGeneration.current) return;
+      // A read that straddled another wallet's arrival is not shown: the
+      // next one, all of one wallet, is.
+      if (!sameView(balanceView, view)) return;
       setPublicationFailure(publication);
       // The wallet lists a contact's request once, newest last; Activity shows the newest first.
-      const next = { contacts: listed, introductions, requested: [...asking].reverse(), sent, received, addresses: known, mailboxPayments };
+      const next = { contacts: listed, introductions, requested: [...asking].reverse(), sent, received, addresses: known, mailboxPayments, view };
       // A request, a contact's or one an introduction carried, or an
       // introduction with none, not seen before: a notice, which leaves the
       // tab as it is. A request's opens Activity's history, where it is. A
@@ -5609,15 +5672,22 @@ export function App() {
       }
       seenMail.current = { owner, ids: mail };
       setBook((previous) => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
-      dismissSettled(introductions);
+      dismissSettled(view, introductions);
+      // Another copy of the wallet shown (the same seed and metadata, a new
+      // keyfile instance): a switch like any other, which the metadata
+      // cannot see.
+      const before = shownView.current;
+      if (before && !sameView(before, view) && before.identity === view.identity && before.generation === view.generation) retireShown();
+      shownView.current = view;
+      setWalletView(view);
       setBalance(available);
       setBalanceRead(true);
       // Unchanged history keeps its array, so the rows do not render again.
       setTransfers((prev) => (JSON.stringify(prev) === JSON.stringify(history) ? prev : history));
-      writeCache({ balance: available, transfers: history });
+      writeCache({ balance: available, transfers: history, view });
       setBackupFailure(wallet.backupError());
       checkGifts();
-      checkWithdrawals();
+      checkWithdrawals(view);
       // A payment being sent again has gone once nothing sent is pending.
       if (!history.some((t) => t.direction === "OUTGOING" && t.status === "PENDING")) setFailure((f) => (f?.resending ? null : f));
       // A payment to the request on screen ends it: show it arriving in
@@ -5669,23 +5739,23 @@ export function App() {
     withdrawalsChecked.current = { checked: 0, retried: 0 };
     refreshRef.current?.();
   };
-  const checkWithdrawals = async () => {
+  // For the wallet the history was read under (`view`), throughout: if
+  // another is installed meanwhile, the rest of this check is refused and
+  // left for the next one.
+  const checkWithdrawals = async (view) => {
     if (!wallet.withdrawals.available) return;
     try {
-      // One wallet throughout: if another is installed meanwhile, the rest
-      // of this check is refused and left for the next one.
-      const owner = await wallet.withdrawals.owner();
-      const before = await wallet.withdrawals.states(owner);
+      const before = await wallet.withdrawals.states(view);
       const now = Date.now();
       if (!withdrawalCheckDue(before, now, withdrawalsChecked.current)) return;
       withdrawalsChecked.current = { checked: now, retried: now };
       const list = await claimWithdrawals({
-        list: (token) => wallet.withdrawals.list(owner, token),
+        list: (token) => wallet.withdrawals.list(view, token),
         gate: async () => {
           const status = await wallet.withdrawals.status();
-          if (!status.gate || status.owner !== owner) return null;
-          await settleWithdrawalTokens(owner, status.gate);
-          return { gate: status.gate, owner };
+          if (!status.gate) return null;
+          await settleWithdrawalTokens(view, status.gate);
+          return { gate: status.gate, owner: ownerOf(view) };
         },
         tokens: withdrawalTokens,
         lock: tokenLock,
@@ -5913,7 +5983,8 @@ export function App() {
 
   const openRequest = (initialMode = null, contact = null) => {
     setRequestInitialMode(initialMode);
-    setRequestContact(contact);
+    // Asked under the view of the book that listed it.
+    setRequestContact(contact && { ...contact, view: contact.view ?? book.view });
     // The request shown last time stays until a payment comes in: each
     // address issued is one more for every sync to look up. Nothing shows
     // while the check is pending: not that request, and not a saved request
@@ -5930,16 +6001,21 @@ export function App() {
   // signed on a fresh address and sent to them authenticated. They show it
   // under the contact until paid or cancelled there. With no contact, the
   // ask is over: back to Activity.
+  // The contact's id is the book's that listed it, and the request is sent
+  // by that book's wallet (`contact.view`): never another's contact of
+  // that id.
   const askContact = async (contact, amount, memo) => {
     if (!contact) return showTab("activity");
-    await contactActions.sendRequest(contact.id, amount || null, memo);
+    await opened;
+    await wallet.contactBook.sendRequest(contact.view, contact.id, amount || null, memo);
+    await refreshRef.current?.();
   };
 
   // The faucet's ask stays on record until an actual payment answers it;
   // admission and proof recovery alone do not establish receipt.
   const offers = useFaucetOffers(wallet.FAUCET, WELCOME_RETRY);
   const { asks: faucetAsks, address: faucetContactAddress, welcomed, busy: faucetBusy, coordinationAvailable: canCoordinateFaucet, onAsk: askFaucet, onDestination: faucetDestination, onReturn: returnToFaucet, notice: faucetNotice, dismissNotice: dismissFaucetNotice, claims: faucetClaims } = useFaucetAsks({
-    offers, requests, welcome: savedWelcome, transfers, context: faucetContext,
+    offers, requests, welcome: savedWelcome, transfers, context: faucetContext, view: walletView,
     openContext: async () => (await requestContextWhenReady(metadataIdentity, renderedGeneration)).faucet,
   });
   const faucetTab = useFaucetTab({
@@ -6024,14 +6100,17 @@ export function App() {
       },
     }, "not-made", { removedQueued: ids }, notify);
     const beforePay = () => {
-      if (!current()) throw Object.assign(new Error("This wallet was replaced"), { walletReplaced: true });
+      if (!current()) throw Object.assign(new Error("This wallet was replaced"), { walletChanged: true });
       const ids = removed();
       if (ids.length) throw Object.assign(new Error("Scheduled payment changed"), { removedQueued: ids });
     };
     const ids = removed();
     if (ids.length) return { accepted: false, ...rejectRemoved(ids, false) };
     setFailure(null);
-    const context = { holder, saved, current, removed, beforePay, rejectRemoved, report };
+    // The wallet the payment is made in: the one whose screen it was
+    // reviewed on (a row's payment names the book's view that listed it).
+    const view = payment.view ?? walletView;
+    const context = { holder, saved, current, removed, beforePay, rejectRemoved, report, view };
     const operation = payment.withdraw ? sendWithdrawal(payment.withdraw, report)
       : sendPayments(scheduled, !!payment.batch, context);
     // An unexpected error cannot establish that no payment was made.
@@ -6045,23 +6124,32 @@ export function App() {
   // once `send` reports that no payment was made, which the row says and
   // which leaves the request payable. A payment that may have been made
   // stays "sending" until its transfer is listed and the row gives way to it.
-  const [rowPayments, setRowPayments] = useState({});
-  const payingRows = useRef(new Set());
-  const payFromRow = (request, amount, to = {}) => {
-    if (payingRows.current.has(request)) return false;
+  //
+  // Both are the view's (`view`, the book's that listed the row) that made
+  // the payment, which it is made in: kept for that view, and shown only
+  // while the screen shows it, so another wallet's rows, another copy of
+  // the same seed's included, start with none held.
+  const [rowPaymentsShown, setRowPayments] = useState({ view: null, rows: {} });
+  const rowPayments = sameShown(rowPaymentsShown.view, walletView) ? rowPaymentsShown.rows : {};
+  const payingRows = useRef({ view: null, rows: new Set() });
+  const payFromRow = (view, request, amount, to = {}) => {
+    if (!sameShown(payingRows.current.view, view)) payingRows.current = { view, rows: new Set() };
+    const paying = payingRows.current.rows;
+    if (paying.has(request)) return false;
+    const mark = (state) => setRowPayments((now) => (sameShown(now.view, view) ? { view, rows: { ...now.rows, [request]: state } } : { view, rows: { [request]: state } }));
     const refuse = (refusal) => {
-      payingRows.current.delete(request);
-      setRowPayments((now) => ({ ...now, [request]: { refused: refusal?.reason || "Payment was not started" } }));
+      paying.delete(request);
+      mark({ refused: refusal?.reason || "Payment was not started" });
     };
     // A row shows no switch: its payment carries no card, whatever the
     // sharing setting says, and tells nobody.
-    const result = send({ address: request, amount, tell: false, attach: false, ...to }, refuse);
+    const result = send({ address: request, amount, tell: false, attach: false, view, ...to }, refuse);
     if (result.accepted !== true) {
       refuse(result);
       return false;
     }
-    payingRows.current.add(request);
-    setRowPayments((now) => ({ ...now, [request]: "sending" }));
+    paying.add(request);
+    mark("sending");
     return true;
   };
 
@@ -6077,7 +6165,13 @@ export function App() {
   // entry gives it a new token. An amount changed on the pad since the
   // refusal is the one queued, with the switches as that entry has them, so
   // the entry never stays behind as a second payment of the same intent.
-  const queuePayments = (items, { holder, current }) => {
+  //
+  // The queue written is that of the wallet the payments were made in
+  // (`view`): Queue does nothing once the screen has moved on (`current`;
+  // another copy of the wallet shown retires it, `retireShown`), and the
+  // write itself is refused under the wallet lock if another is open by
+  // then (`updateQueued`'s view).
+  const queuePayments = (items, { holder, current, view }) => {
     const created = new Date().toISOString();
     const ids = items.map((p) => p.queued ? null : randomToken(8));
     let edits, owners;
@@ -6138,7 +6232,7 @@ export function App() {
         // A row another tab then pays or removes is not created again by a
         // later Queue that still carries its ID.
         for (const edit of edits) if (owns(edit)) owners.delete(edit.id);
-      });
+      }, view);
     };
   };
 
@@ -6146,7 +6240,7 @@ export function App() {
   // singleton and batch recovery use that evidence, never a separate global
   // history count that another tab could advance between wallet calls.
   const sendPayments = async (scheduled, batch, context) => {
-    const { holder, saved, current, removed, beforePay, rejectRemoved, report } = context;
+    const { holder, saved, current, removed, beforePay, rejectRemoved, report, view } = context;
     let items = scheduled;
     let attempted = false;
     const total = items.reduce((sum, p) => sum + p.amount, 0);
@@ -6161,14 +6255,14 @@ export function App() {
       // with its payment, so one this tab paid and could not mark done (it
       // closed first, or the queue's write failed) is not paid again.
       // Only a contact can be told who paid (the opt-in on the pad).
-      if (batch) await wallet.payMany(items.map((p) => ({ to: p.address, amount: p.amount, ...(p.queued ? { intent: p.queued } : {}), ...(p.recipient?.attribution && (p.tell ?? true) ? { tellSender: true } : {}), attachCard: p.attach })), { beforePay });
-      else await wallet.pay(items[0].address, items[0].amount, { beforePay, tellSender: !!items[0].tell, attachCard: items[0].attach, ...(items[0].queued ? { intent: items[0].queued } : {}) });
+      if (batch) await wallet.payMany(view, items.map((p) => ({ to: p.address, amount: p.amount, ...(p.queued ? { intent: p.queued } : {}), ...(p.recipient?.attribution && (p.tell ?? true) ? { tellSender: true } : {}), attachCard: p.attach })), { beforePay });
+      else await wallet.pay(view, items[0].address, items[0].amount, { beforePay, tellSender: !!items[0].tell, attachCard: items[0].attach, ...(items[0].queued ? { intent: items[0].queued } : {}) });
       if (!current()) return;
       complete();
       refresh().then(() => current() && wallet.deliverPending());
       return;
     } catch (e) {
-      if (!current() || e?.walletReplaced) return;
+      if (!current() || e?.walletChanged) return;
       if (attempted && Array.isArray(e?.paidIntents) && e.paidIntents.length) {
         // Paid before, under these queue ids: those rows are done. Nothing
         // was paid now, so the others in this send are not paid either:
@@ -6237,7 +6331,7 @@ export function App() {
   // the token went with it (the wallet keeps it for the claim), so it stays
   // used whether or not the bridge has the claim yet; the claim not yet with
   // the bridge is made from Activity's background check.
-  const sendWithdrawal = async ({ to, amount, gate, owner, metadata, reuse }, report) => {
+  const sendWithdrawal = async ({ to, amount, gate, owner, view, metadata, reuse }, report) => {
     try {
       await opened;
       // A Lightning address is asked for an invoice of this amount now,
@@ -6246,8 +6340,8 @@ export function App() {
         ? await invoiceForLightningAddress(to, amount, { bridge: wallet.withdrawals.bridge, metadata, parse: (invoice) => wallet.withdrawals.invoice(invoice) })
         : to;
       await withdrawWithTokens({
-        withdraw: (token) => wallet.withdrawals.withdraw(owner, destination, amount, token, reuse === true),
-        used: (token) => wallet.withdrawals.used(owner, token),
+        withdraw: (token) => wallet.withdrawals.withdraw(view, destination, amount, token, reuse === true),
+        used: (token) => wallet.withdrawals.used(view, token),
         tokens: withdrawalTokens,
         owner,
         gate,
@@ -6266,7 +6360,7 @@ export function App() {
       }
       // Another wallet was installed before this one's turn came: nothing
       // was spent, and the wallet on screen now did not ask for this.
-      if (e?.walletReplaced) return;
+      if (e?.walletChanged) return;
       // An earlier payment or withdrawal was cut short after it was signed
       // (a closed tab, say), and the wallet refuses this one, once, making
       // nothing. The earlier one is in Activity and carries on from there.
@@ -6325,7 +6419,7 @@ export function App() {
     // Keep the saved entry on any error: the payment may already be signed
     // or submitted, and a failed recovery read cannot establish otherwise.
     // Unfunded attempts can be removed explicitly from Activity.
-    const secret = await wallet.giveGift(amount, (fresh) => {
+    const secret = await wallet.giveGift(walletView, amount, (fresh) => {
       // Persist this gift before paying. A storage error aborts the payment.
       // The address its secret names here marks the network it is made on:
       // on another, the same link would name an address nothing was paid to.
@@ -6458,7 +6552,12 @@ export function App() {
   // Activity's second views, as Request has them: the contacts card, and the
   // settings pages (with the courier deeper), shown in place of the history
   // card by the toggles in the foot row. They end with the tab.
-  const [activityView, setActivityView] = useState("history");
+  // What Activity's card shows, kept for the view it was opened under: the
+  // backup words and a contact's page are that wallet's, so another wallet
+  // installed starts at its history.
+  const [activityShown, setActivityShown] = useState(() => ({ panel: "history", wallet: walletView }));
+  const activityView = sameShown(activityShown.wallet, walletView) ? activityShown.panel : "history";
+  const setActivityView = (panel) => setActivityShown({ panel, wallet: walletView });
   useEffect(() => {
     if (tab !== "activity") setActivityView("history");
   }, [tab]);
@@ -6469,7 +6568,7 @@ export function App() {
     setRequest((now) => (now === shown ? renamed : now));
   };
   const acceptCards = useAcceptCards();
-  const people = usePeople({ onCourier: changeCourier, onCourierChanged: () => showRequest(null), acceptCards });
+  const people = usePeople({ onCourier: changeCourier, onCourierChanged: () => showRequest(null), acceptCards, wallet: walletView });
   const activitySettings = activityView === "settings" || activityView === "courier";
 
   const selectTab = (next) => {
@@ -6543,7 +6642,7 @@ export function App() {
         dismissible={false}
         action={<PressDepth className="h-8!" onClick={async () => {
           try {
-            await wallet.retryPublication();
+            await wallet.retryPublication(walletView);
           } catch (e) {
             setFailure({ key: Date.now(), title: "Could not retry publication", detail: uiError(e, "Publication failed") });
           }
@@ -6583,6 +6682,7 @@ export function App() {
   // slides in from its tab's side while the one it replaces fades out toward
   // the other (popLayout takes the leaving one out of the layout at once).
   return (
+    <WalletViewContext.Provider value={walletView}>
     <div className="relative">
       <AnimatePresence initial={false} mode="popLayout">
         {screen === "gift" ? (
@@ -6737,14 +6837,16 @@ export function App() {
                                   }}
                                   onPay={(request) => openSend(request)}
                                   // Paid from its row, by its slide: false when nothing was sent.
-                                  onPayNow={payFromRow}
+                                  onPayNow={(request, amount, to) => payFromRow(book.view, request, amount, to)}
                                   // Added and paid: anonymously, as the wallet pays a contact
                                   // whose acceptance it has not heard confirmed (`attribution`
                                   // names nobody until then), so nothing claims to tell them.
+                                  // Both in the wallet the book that listed it was read under.
                                   onAcceptIntroduction={async (introduction, request, name, pay) => {
+                                    const { view } = book;
                                     await contactActions.acceptIntroduction(introduction.mailbox, name);
                                     if (!pay) return;
-                                    if (request.amount) payFromRow(request.request, request.amount);
+                                    if (request.amount) payFromRow(view, request.request, request.amount);
                                     else openSend(request.request);
                                   }}
                                   onDismissIntroduction={(introduction) => contactActions.dismissIntroduction(introduction.mailbox, introduction.requests.map((r) => r.hash)).catch(() => refreshRef.current?.())}
@@ -6840,6 +6942,7 @@ export function App() {
         )}
       </AnimatePresence>
     </div>
+    </WalletViewContext.Provider>
   );
 }
 

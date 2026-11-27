@@ -4,6 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 import { createGivenGiftStore } from "./given-gifts.js";
 import { createWalletDriver } from "./wallet-driver.js";
+import { makeView } from "./wallet-view.js";
 import { createGiftClaims } from "./gift-claims.js";
 
 // Import production orchestration with controlled browser/network adapters.
@@ -14,6 +15,8 @@ const SECRET_A = "01".repeat(16);
 const SECRET_B = "02".repeat(16);
 const COIN_A = "03".repeat(32);
 const COIN_B = "04".repeat(32);
+// The wallet the tests' claims are made for, as the claim's view names it.
+const CLAIMER = makeView("claimer", "copy-1", 1);
 
 function giftContext({ stored = new Map(), sweep, courier = "https://courier.example", now, wallet } = {}) {
   let elapsed = 0;
@@ -68,7 +71,12 @@ function giftContext({ stored = new Map(), sweep, courier = "https://courier.exa
     takeIssuedRequest: () => ({ address: "recipient", courier: null }),
     navigator: {}, network: { courier: null }, DEFAULT_COURIER: courier,
     Date: { now: now ?? (() => elapsed) }, setTimeout: (fn) => { elapsed += 5000; fn(); },
-    serialized: async (fn) => fn(), requireWallet: () => wallet,
+    // The claim's wallet turn (`bound`): the wallet here, while the view
+    // the claim was made for is its, unless a test says otherwise.
+    bound: async (view, fn) => {
+      assert.equal(view, CLAIMER, "every step of the claim is the claiming wallet's");
+      return fn(wallet);
+    },
     // A new sweep's signing, under the wallet's lock: to `issued`, which
     // the wallet here holds, unless a test says otherwise.
     signSweep: async (issued, recipient, sign) => sign(recipient ?? issued),
@@ -76,27 +84,41 @@ function giftContext({ stored = new Map(), sweep, courier = "https://courier.exa
   context.GlassWallet.gift_status = () => context.giftStatus();
   const claims = createGiftClaims({
     storage: context.localStorage, network: context.network, defaultCourier: courier,
-    walletDriver: { serialized: context.serialized, requireWallet: () => wallet },
+    walletDriver: { bound: (...args) => context.bound(...args) },
     ensureReady: context.ensureReady, glassWallet: context.GlassWallet,
     takeRequest: context.takeIssuedRequest,
     createInvoice: async () => { throw new Error("an ahead request is available"); },
     withGiftLock: (name, body) => context.navigator.locks ? context.navigator.locks.request(name, body) : body(),
-    signSweep: (...args) => context.signSweep(...args),
+    signSweep: (view, issued, recipient, sign) => {
+      assert.equal(view, CLAIMER, "signed only for the claiming wallet");
+      return context.signSweep(issued, recipient, (destination) => sign(destination, wallet));
+    },
     now: context.Date.now, waitMs: 120_000,
     sleep: () => new Promise((resolve) => context.setTimeout(resolve)),
   });
-  Object.assign(context, claims, { giftStatus: context.giftStatus });
+  // The tests claim for the one wallet, CLAIMER.
+  Object.assign(context, claims, {
+    giftStatus: context.giftStatus,
+    claimGift: (secret, onProgress) => claims.claimGift(CLAIMER, secret, onProgress),
+    sweepGift: (secret, onProgress) => claims.sweepGift(CLAIMER, secret, onProgress),
+  });
   return context;
 }
 
 
+// The one wallet these tests give from, as the screen's view names it.
+const GIVER = makeView("giver", "copy-1", 1);
+
+// The giver's side, for that wallet.
 function giftGiver(context) {
-  return createWalletDriver({
-    locked: context.serialized, getWallet: context.requireWallet, walletIdentity: () => null,
+  const giver = GIVER;
+  const { giveGift } = createWalletDriver({
+    locked: context.serialized, getWallet: context.requireWallet, viewOf: () => giver,
     publicationRetries: { record: () => {} },
     ensureReady: context.ensureReady, defaultCourier: context.DEFAULT_COURIER,
     giftSecret: () => context.GlassWallet.gift_secret(),
-  }).giveGift;
+  });
+  return (...args) => giveGift(giver, ...args);
 }
 
 test("an unlanded gift times out and retains its recovery state", async () => {
@@ -266,7 +288,8 @@ test("a gift is never paid if its secret cannot be stored", async () => {
   let paid = false;
   const context = vm.createContext({
     opened: Promise.resolve(),
-    wallet: { giftAddress: () => "address-a", giveGift: async (_amount, keep) => { keep(SECRET_A); paid = true; } },
+    walletView: GIVER,
+    wallet: { giftAddress: () => "address-a", giveGift: async (_view, _amount, keep) => { keep(SECRET_A); paid = true; } },
     givenGiftStore: createGivenGiftStore({ setItem: () => { throw new Error("storage full"); } }),
     syncGifts: () => {},
     // React may defer updates: persistence must happen before scheduling one.
@@ -288,7 +311,8 @@ test("a given gift's link is offered only on the network it was made on", async 
   const made = giftContext();
   const context = vm.createContext({
     opened: Promise.resolve(),
-    wallet: { giftAddress: made.giftAddress, giveGift: async (_amount, keep) => keep(SECRET_A), deliverPending: () => {} },
+    walletView: GIVER,
+    wallet: { giftAddress: made.giftAddress, giveGift: async (_view, _amount, keep) => keep(SECRET_A), deliverPending: () => {} },
     givenGiftStore: createGivenGiftStore({
       get length() { return stored.size; },
       key: (index) => [...stored.keys()][index] ?? null,
@@ -404,7 +428,10 @@ test("reload starts every pending gift and deduplicates the opened link", async 
     wallet: {
       hasStoredWallet: () => true,
       pendingGifts: () => [SECRET_A, SECRET_B],
-      claimGift: async (secret, onProgress) => {
+      // The wallet open once it has opened, which each claim is made for.
+      getBalance: async () => ({ available: 0, view: CLAIMER }),
+      claimGift: async (view, secret, onProgress) => {
+        assert.equal(view, CLAIMER, "claimed for the wallet open");
         claimed.push(secret);
         keptAtSave.push(kept);
         onProgress("saved");
@@ -482,7 +509,9 @@ test("a failed submit and failed recovery read retain the giver's saved secret",
     }),
     syncGifts: () => {},
   });
-  context.wallet = { giftAddress: () => "address-a", giveGift: giftGiver(context) };
+  const give = giftGiver(context);
+  context.walletView = GIVER;
+  context.wallet = { giftAddress: () => "address-a", giveGift: (view, ...args) => { assert.equal(view, GIVER, "given from the wallet on screen"); return give(...args); } };
   const sendStart = main.indexOf("  const sendGift = async (amount) => {");
   const sendEnd = main.indexOf("\n  };", sendStart) + "\n  };".length;
   vm.runInContext(`${main.slice(sendStart, sendEnd)}\nglobalThis.sendGift = sendGift;`, context);
@@ -705,6 +734,24 @@ test("a sweep not yet signed checks its destination under the wallet's lock, eve
   await context.claimGift(SECRET_A);
   assert.equal(held, 1);
   assert.deepEqual(swept, ["fresh-of-the-wallet-here"]);
+});
+
+test("a claim whose wallet another tab replaced stops before signing, its gift kept for the wallet open now", async () => {
+  const swept = [];
+  const context = giftContext({ sweep: async (_network, _secret, request) => { swept.push(request); return { delivered: true }; } });
+  // The claim began in one wallet; before its signing turn another tab
+  // installed another (`bound` refuses the claim's view).
+  let refused = 0;
+  context.signSweep = async () => {
+    refused++;
+    throw Object.assign(new Error("Wallet changed; retry with the current wallet"), { walletChanged: true });
+  };
+  let error;
+  await context.claimGift(SECRET_A).catch((e) => { error = e; });
+  assert.equal(error?.walletChanged, true, "the claim says its wallet changed");
+  assert.equal(refused, 1, "and stops there, without polling into the wallet open now");
+  assert.equal(swept.length, 0, "nothing signed or published");
+  assert.deepEqual(Array.from(context.pendingGifts()), [SECRET_A], "the gift stays saved");
 });
 
 test("a sweep with no wallet to check its destination signs nothing", async () => {

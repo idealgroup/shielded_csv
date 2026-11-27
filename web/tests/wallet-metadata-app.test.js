@@ -9,6 +9,7 @@ import { transformSync } from "esbuild";
 import { JSDOM } from "jsdom";
 import React, { act } from "react";
 import { createWalletMetadata } from "../client/src/wallet-metadata.js";
+import { makeView, requireView, sameView, walletChanged } from "../client/src/wallet-view.js";
 import { createWalletDriver } from "../client/src/wallet-driver.js";
 import { createFaucetActions, createTokenStore } from "../client/src/get-coins.js";
 import { createFaucetHistory } from "../client/src/faucet-history.js";
@@ -164,6 +165,7 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
     getHistory: async () => ({ transfers: [], requested: book.requested, sentRequests: book.sent, receivedRequests: book.received, contacts: book.contacts, introductions: book.introductions, publicationFailure: null }),
     backupError: () => null,
     storedMnemonic: async () => "alpha beta gamma",
+    backupWords: async () => "alpha beta gamma",
     pay: async () => {}, payMany: async () => {}, deliverPending: async () => {},
     subscribeEvents(listener) { subscriptions.add(listener); return () => subscriptions.delete(listener); },
     courier: () => ({ current: "https://courier.test", standard: "https://courier.test", known: [] }),
@@ -261,6 +263,55 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       },
     },
   };
+  // The wallet open, as the app's view tokens name it (wallet-view.js): the
+  // identity the metadata is active for, and the copy of it (`copy`, which
+  // `replaceCopy` moves on, as another tab's restore of the same words or
+  // import of its file does). The module the app is given is `wallet` with
+  // every wallet-scoped call bound, as client-wallet.js binds it: it takes
+  // a view first and runs only while that view is the wallet open, else it
+  // is refused (`walletChanged`) and the call is never made. Listings come
+  // with the view they were read under.
+  let copy = 1;
+  const currentView = () => makeView(metadata.identity ?? "no-wallet", `copy-${copy}`, metadata.generation);
+  // Each bound call made, by name, and whether its view held.
+  const boundCalls = [];
+  const bind = (target, name) => async (view, ...args) => {
+    requireView(view);
+    const held = sameView(view, currentView());
+    boundCalls.push({ name, held });
+    if (!held) throw walletChanged();
+    return target()[name](...args);
+  };
+  // A listing's view is minted as its turn reads it: after the read, which
+  // may activate the metadata (a turn's start does).
+  const listing = (target, name, viewed = (answer, view) => ({ ...answer, view })) => async (...args) => {
+    const answer = await target()[name](...args);
+    return viewed(answer, currentView());
+  };
+  const BOUND = new Set(["pay", "payMany", "giveGift", "retryPublication", "setCourier", "createRequest", "prepareHandoff", "shareHandoff", "importProof", "saveKeyfile", "backupWords", "claimGift"]);
+  const boundTo = (target, bound, listed = {}) => new Proxy({}, {
+    get: (_, name) => bound.has(name) ? bind(target, name) : name in listed ? listed[name] : target()[name],
+    has: (_, name) => name in target(),
+    ownKeys: () => Reflect.ownKeys(target()),
+    getOwnPropertyDescriptor: (_, name) => (name in target() ? { configurable: true, enumerable: true, writable: true, value: undefined } : undefined),
+  });
+  const contactBook = boundTo(() => wallet.contactBook, new Set(["publicCard", "rotatePublicCard", "add", "rename", "acceptIntroduction", "dismissIntroduction", "dismissSettledIntroduction", "sendRequest", "cancelRequest", "dismissRequest", "shareCard", "setShareCard", "newCard", "setCourier"]), {
+    recipient: async (view, request) => ({ ...(await bind(() => wallet.contactBook, "recipient")(view, request)), view }),
+    list: listing(() => wallet.contactBook, "list"),
+  });
+  const withdrawals = boundTo(() => wallet.withdrawals, new Set(["addressUsed", "tokens", "withdraw", "list", "states", "used"]), {
+    status: listing(() => wallet.withdrawals, "status", (answer, view) => ({ ...answer, owner: view.identity, view })),
+  });
+  const faucetTokens = boundTo(() => wallet.faucetTokens, new Set(["owner", "requests", "finish"]));
+  const boundWallet = new Proxy({}, {
+    get: (_, name) => BOUND.has(name) ? bind(() => wallet, name)
+      : name === "contactBook" ? contactBook : name === "withdrawals" ? withdrawals : name === "faucetTokens" ? faucetTokens
+      : name === "getHistory" || name === "getBalance" ? listing(() => wallet, name)
+      : wallet[name],
+    has: (_, name) => name in wallet,
+    ownKeys: () => [...new Set([...Reflect.ownKeys(wallet), ...BOUND])],
+    getOwnPropertyDescriptor: (_, name) => ({ configurable: true, enumerable: true, writable: true, value: undefined }),
+  });
   const tabs = ["Activity", "Request", "Send"].map(label => ({ label, value: label.toLowerCase() }));
   const context = {
     module: { exports: {} }, h: React.createElement, React,
@@ -278,10 +329,11 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       if (name === "react-dom") return require("react-dom");
       if (name === "react-dom/client") return { createRoot: () => ({ render() {} }) };
       if (name === "./contact-book.js") return require("../client/src/contact-book.js");
+      if (name === "./wallet-view.js") return require("../client/src/wallet-view.js");
       if (name === "./contact-requests.js") return require("../client/src/contact-requests.js");
       if (name === "motion/react") return { AnimatePresence: wrapper, MotionConfig: wrapper, motion,
         useReducedMotion: () => true, useIsPresent: () => true, useAnimate: () => [React.useRef(null), () => {}] };
-      if (name.includes("client-wallet")) return wallet;
+      if (name.includes("client-wallet")) return boundWallet;
       // `givenGifts`: the gift records stored in this browser, as the test changes them.
       if (name.includes("given-gifts")) return { createGivenGiftStore: () => ({
         list: () => givenGifts, handlesStorageEvent: () => false,
@@ -371,7 +423,12 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
   let commits = 0;
   await act(async () => { root.render(React.createElement(React.Profiler, { id: "wallet", onRender: () => { commits++; } }, React.createElement(context.module.exports.App))); await tick(); });
   const app = {
-    host, metadata, stored, wallet, book, commits: () => commits, contactCalls, issued: () => issued, copied, handedOut,
+    host, metadata, stored, wallet, book, commits: () => commits, contactCalls, issued: () => issued, copied, handedOut, boundCalls,
+    // Another copy of the same wallet takes this one's place (another tab
+    // restored its words or imported its file): the identity stays, every
+    // view read before names a wallet no longer open.
+    replaceCopy() { copy++; },
+    view: () => currentView(),
     faucetSubmissions, faucetRequests, faucetNavigations, faucetPages,
     // The faucet page's bridge: where a sign-in it is handed would open.
     faucetNavigate: url => { faucetNavigations.push(url); }, faucetPage: () => faucetPage, session: tabSession, faucetState: () => faucetHook,
@@ -1062,7 +1119,8 @@ test("real App: a withdrawal to a used address asks the wallet to reuse it only 
     await app.click("2");
     await app.click("Slide to withdraw");
     await app.finishSendTransition();
-    assert.deepEqual(calls, [["wallet-a", "bitcoin-destination", 2, null, true]]);
+    // Asked of the wallet its status named (the bound call takes its view).
+    assert.deepEqual(calls, [["bitcoin-destination", 2, null, true]]);
   } finally { await app.close(); }
 });
 
@@ -1078,7 +1136,7 @@ test("real App: a late refusal of a used address returns Send to the address cho
     status: async () => ({ owner: "wallet-a", min_value: 1, max_value: 20 }),
     withdraw: async (...args) => {
       calls.push(args);
-      if (!args[4]) throw Object.assign(new Error("this wallet already withdrew to this script"), { scriptReused: true });
+      if (!args[3]) throw Object.assign(new Error("this wallet already withdrew to this script"), { scriptReused: true });
     },
   });
   try {
@@ -1092,7 +1150,7 @@ test("real App: a late refusal of a used address returns Send to the address cho
     await app.click("2");
     await app.click("Slide to withdraw");
     await app.finishSendTransition();
-    assert.deepEqual(calls.map(args => args[4]), [false, true]);
+    assert.deepEqual(calls.map(args => args[3]), [false, true]);
   } finally { await app.close(); }
 });
 
@@ -1343,6 +1401,10 @@ test("real App: a failed Queue read keeps its retry and saves the draft once sto
     assert.match(app.host.textContent, /Could not read queued payments/);
     const queueRetry = app.button("Retry queueing");
     app.recover();
+    // The registry could not be read while storage failed, so no
+    // generation is known (wallet-metadata.js): the next wallet turn reads
+    // it again, as every turn activates the metadata.
+    app.metadata.activate("wallet-a");
     await app.settle(() => { queueRetry.click(); queueRetry.click(); });
     const queued = JSON.parse(app.metadata.getItem("glass_queued"));
     assert.equal(queued.length, 1);
@@ -2208,6 +2270,8 @@ test("real App: a queued old-wallet request removal cannot report a failure on t
     assert.ok(resume, "durable removal must wait for the transaction lock");
     assert.doesNotMatch(app.host.textContent, /OLD REQUEST/, "the local removal is visible before its save can run");
     await app.activate("new-wallet");
+    // The new wallet is read before anything is asked of it.
+    await app.emit();
     await app.click("Request"); await app.click(app.card()); await app.click("5"); await app.click("Show QR");
     await app.click("Activity");
     const saved = app.metadata.getItem("glass_requests");
@@ -3072,7 +3136,7 @@ test("real App: a name form in the history is focused in the tap that opens it",
 test("real App: Hold for backup shows the words in the history card until Close, or says they cannot be read", async () => {
   for (const readable of [true, false]) {
     const app = await harness({ initiallyActive: "wallet-a" });
-    app.wallet.storedMnemonic = async () => { if (!readable) throw new Error("keyfile unreadable"); return "alpha beta gamma"; };
+    app.wallet.backupWords = async () => { if (!readable) throw new Error("keyfile unreadable"); return "alpha beta gamma"; };
     try {
       await app.activate("wallet-a");
       await app.click("Hold for backup");
@@ -3310,6 +3374,154 @@ test("real App: a contact is renamed and given a courier of its own", async () =
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "setCourier").args), '[1,"https://courier.test"]');
     await app.click("Same as mine");
     assert.equal(app.contactCalls.filter(c => c.name === "setCourier").at(-1).args[1], undefined);
+  } finally { await app.close(); }
+});
+
+// Each wallet-scoped action takes the view of what it acts on, and is refused
+// once another wallet, another copy of the same seed included, is open: the
+// call never reaches the wallet (`boundCalls` records it as not held).
+const refusedCalls = (app) => app.boundCalls.filter(c => !c.held).map(c => c.name);
+
+test("real App: Ask Alice, picked before another copy of the wallet replaced this one, sends nothing to its contact of that id", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice];
+  try {
+    await contactsMode(app);
+    await app.click("Alice"); await app.click("Request from Alice");
+    await app.click("5");
+    // Another tab restores an older backup of the same words, where contact
+    // 1 is Bob, and Ask Alice is pressed before this tab has read it: the
+    // wallet refuses it.
+    app.replaceCopy();
+    app.book.contacts = [{ ...alice, name: "Bob", card: "bob-card" }];
+    await app.click("Ask Alice");
+    assert.equal(app.contactCalls.some(c => c.name === "sendRequest"), false, "Bob is not asked");
+    assert.deepEqual(refusedCalls(app), ["sendRequest"]);
+    // Once read, the screen is the other copy's: the pad that named Alice
+    // is gone, and nothing it held can be asked again.
+    await app.emit();
+    assert.equal(Boolean(app.button("Ask Alice")), false, "the pad is retired with the copy it was read from");
+    assert.equal(app.contactCalls.some(c => c.name === "sendRequest"), false);
+  } finally { await app.close(); }
+});
+
+test("real App: a contact's page open as another copy of the wallet is read returns to the list, and saves nothing", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice];
+  try {
+    await contactsMode(app);
+    await app.click("Alice"); await app.click("Edit Alice");
+    await app.fill("Name", "Alicia");
+    app.replaceCopy();
+    await app.emit();
+    // The screen is retired with the copy it was read from: back to
+    // Activity, with no page that names the other copy's contact 1.
+    assert.equal(Boolean(app.button("Save")), false, "the page names the other copy's contact 1");
+    assert.equal(Boolean(app.host.querySelector('input[aria-label="Name"]')), false);
+    assert.equal(app.contactCalls.some(c => c.name === "rename"), false);
+  } finally { await app.close(); }
+});
+
+test("real App: an action on an empty book is bound to the view it was shown under", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  try {
+    await contactsMode(app);
+    await app.click("Add contact");
+    await app.fill("Name", "Carol");
+    await app.fill("Their contact card", "tscsv1carolcard");
+    // Not read yet here: the book on screen is the one copy's, with nothing in it.
+    app.replaceCopy();
+    await app.click("Add");
+    assert.equal(app.contactCalls.some(c => c.name === "add"), false, "the other copy is not given a contact");
+    assert.deepEqual(refusedCalls(app), ["add"]);
+  } finally { await app.close(); }
+});
+
+test("real App: the backup words and wallet file are the hold's wallet's, and the backup view closes for another", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  const saved = [];
+  app.wallet.saveKeyfile = async () => { saved.push(true); return { handed: true, stale: false }; };
+  try {
+    await app.activate("wallet-a");
+    await app.click("Hold for backup");
+    await app.settle(() => {});
+    assert.equal(Boolean(app.host.querySelector('section[aria-label="Your 12 backup words"]')), true);
+    // Another copy is put in place before this tab has read it.
+    app.replaceCopy();
+    await app.click("Save wallet file");
+    assert.deepEqual(saved, [], "the other copy's file is not saved for this hold");
+    assert.deepEqual(refusedCalls(app), ["saveKeyfile"]);
+    // Once read, the view is the other copy's: the words close, and a new
+    // hold reads that copy's.
+    await app.emit();
+    assert.equal(Boolean(app.host.querySelector('section[aria-label="Your 12 backup words"]')), false, "the backup view closed");
+    assert.equal(Boolean(app.button("Hold for backup")), true);
+    await app.click("Hold for backup");
+    await app.settle(() => {});
+    await app.click("Save wallet file");
+    assert.deepEqual(saved, [true]);
+  } finally { await app.close(); }
+});
+
+test("real App: a row's payment still being made in one copy of the wallet does not hold the rows of the copy read after it", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.introductions = introducedBy([asking()]);
+  app.wallet.pay = () => new Promise(() => {});
+  try {
+    await app.activate("wallet-a");
+    await app.expand("Someone requests");
+    await app.click("Slide to pay ₿ 5");
+    assert.equal(Boolean(app.button("Slide to pay ₿ 5")), false, "no second slide in the copy paying it");
+    app.replaceCopy();
+    await app.emit();
+    // The row stays open: the copy's own history lists it too.
+    if (!app.button("Slide to pay ₿ 5")) await app.expand("Someone requests");
+    assert.equal(Boolean(app.button("Slide to pay ₿ 5")), true, "the copy read since has paid nothing");
+    assert.equal(Boolean(app.button("Sending…")), false);
+  } finally { await app.close(); }
+});
+
+test("real App: Add and pay whose acceptance outlasts its copy of the wallet pays nothing from the copy put in place meanwhile", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.introductions = introducedBy([asking()]);
+  let attempts = 0;
+  app.wallet.pay = () => { attempts++; return new Promise(() => {}); };
+  let finish;
+  app.wallet.contactBook.acceptIntroduction = () => new Promise(resolve => { finish = () => resolve(1); });
+  try {
+    await app.activate("wallet-a");
+    await app.expand("Someone requests");
+    await app.click("Add them as a contact");
+    await app.fill("Name", "Dana");
+    await app.click("Slide to add and pay ₿ 5");
+    app.replaceCopy();
+    await app.settle(() => finish());
+    await app.emit();
+    // Whether its payment was refused by the wallet or never asked (the
+    // screen retired as the copy was read), the copy put in place paid
+    // nothing.
+    assert.equal(attempts, 0, "the copy put in place paid nothing");
+    assert.equal(app.contactCalls.filter(c => c.name === "pay").length, 0);
+    if (!app.button("Slide to pay ₿ 5")) await app.expand("Someone requests");
+    assert.equal(Boolean(app.button("Slide to pay ₿ 5")), true, "its row is payable");
+    assert.equal(Boolean(app.button("Sending…")), false, "and its rows hold no payment");
+  } finally { await app.close(); }
+});
+
+test("real App: Retry publication is asked of the wallet whose banner offered it", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  const history = app.wallet.getHistory;
+  app.wallet.getHistory = async (...args) => ({ ...(await history(...args)), publicationFailure: "The publisher refused the payment" });
+  let retried = 0;
+  app.wallet.retryPublication = async () => { retried++; };
+  try {
+    await app.activate("wallet-a");
+    await app.emit();
+    assert.equal(Boolean(app.button("Retry publication")), true);
+    app.replaceCopy();
+    await app.click("Retry publication");
+    assert.equal(retried, 0, "the copy put in place publishes nothing");
+    assert.deepEqual(refusedCalls(app), ["retryPublication"]);
   } finally { await app.close(); }
 });
 
@@ -3968,5 +4180,23 @@ test("real App: Request checks once where the unlock ended with no wallet open",
     // No address shows, so there is nothing to copy.
     assert.ok(!app.button("Copy") || app.button("Copy").disabled);
     assert.equal(app.copied.length, 0);
+  } finally { await app.close(); }
+});
+
+test("real App: a refused payment's Queue is retired once another copy of the wallet is read, and queues nothing there", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.wallet.pay = async () => { throw paymentFailure("not in the ledger yet"); };
+  try {
+    await app.activate("wallet-a");
+    await app.click("Send"); await app.payTo("payee"); await app.click("5"); await app.click("Slide to send");
+    await app.click("Activity");
+    const queue = app.button("Queue");
+    assert.ok(queue, "a failed send offers Queue");
+    app.replaceCopy();
+    await app.emit();
+    assert.equal(Boolean(app.button("Queue")), false, "the banner is retired with the copy it was raised for");
+    // A Queue pressed in between, as from a stale handler, writes nothing.
+    await app.settle(() => queue.click());
+    assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued") ?? "[]"), []);
   } finally { await app.close(); }
 });

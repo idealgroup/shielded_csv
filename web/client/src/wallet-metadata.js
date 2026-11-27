@@ -287,10 +287,12 @@ export function createWalletMetadata({ storage, scope = null, formerScopes = [],
       if (owner === null) throw new Error("Wallet metadata is still loading");
       if (transact && !writing) throw new Error("Wallet metadata writes require a transaction");
     };
-    const held = (change) => {
+    // `turn`, in a transaction for a wallet view: what the SDK lets the
+    // change read of that wallet in the same turn (`transact` below).
+    const held = (change, turn) => {
       current();
       writing = true;
-      try { return change(view); }
+      try { return change(view, turn); }
       finally { writing = false; }
     };
     const view = {
@@ -301,8 +303,12 @@ export function createWalletMetadata({ storage, scope = null, formerScopes = [],
       // Capture the binding before queuing, then validate it after the SDK
       // acquires the shared lock and reloads the wallet. The synchronous
       // callback keeps validation, read/modify/write and cleanup indivisible.
-      transact(change) {
-        return transact ? transact(() => held(change)) : Promise.resolve().then(() => held(change));
+      // `wallet`, when given, is the wallet view token (wallet-view.js) the
+      // change is for: the SDK runs it only while that wallet is still the
+      // one open, as it runs any bound call, and hands the change what it
+      // may read of that wallet in the same turn (`change(view, turn)`).
+      transact(change, wallet = null) {
+        return transact ? transact((turn) => held(change, turn), wallet) : Promise.resolve().then(() => held(change));
       },
       // The same change for a caller that already holds the SDK lock.
       held,
@@ -328,7 +334,12 @@ export function createWalletMetadata({ storage, scope = null, formerScopes = [],
         identity = owner; scope = network; generation = null; revision++;
       }
       let unblocked = false;
-      try { ({ unblocked } = reconcile()); } catch {}
+      // The generation is known only from a registry read in this
+      // activation: one that fails leaves none (null), not the one cached
+      // from an earlier read, which another tab may have moved on from and
+      // back (another wallet installed and this one restored). A view token
+      // minted under the cached one must not pass then (`bound`).
+      try { ({ unblocked } = reconcile()); } catch { generation = null; }
       if (revision !== before || unblocked || moved) { moved = false; notify(); }
     },
     // Tell the listeners that values changed under them, as a merged restore does.

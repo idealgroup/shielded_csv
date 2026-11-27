@@ -51,10 +51,12 @@ export function createRequestHistory({ storage, key, changed = () => {} }) {
   return { read, update };
 }
 
-export function createRequestActions({ wallet, ready, history }) {
+// `view` is the wallet's whose Request screen asks (wallet-view.js), which
+// issues the request.
+export function createRequestActions({ wallet, ready, history, view }) {
   const make = async (amount, memo) => {
     await ready;
-    const request = await wallet.createRequest(amount, memo);
+    const request = await wallet.createRequest(view, amount, memo);
     const { address } = await wallet.parseRequest(request);
     return { request, address, amount, memo, courier: wallet.courier().current, created: new Date().toISOString(), paid: 0 };
   };

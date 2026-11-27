@@ -15,19 +15,12 @@
 // A turn can wait behind another tab's restore, and the wallet installed
 // when it runs is then not the one the user was looking at when they slid:
 // a withdrawal confirmed for one wallet would spend another's coins. So
-// `status` answers with the identity of the wallet that gave it (`owner`),
-// in the same turn, and every other operation names the owner it is for and
-// checks it inside its turn, refusing (`walletReplaced`) before it touches
-// the wallet if another is installed. The identity derives from the seed,
-// so the same wallet restored again is still the owner.
-export function createWithdrawals({ serialized, requireWallet, available, chain, bridge }) {
-  const bound = (owner, fn) => serialized(() => {
-    const wallet = requireWallet();
-    if (typeof owner !== "string" || !owner || wallet.identity() !== owner) {
-      throw Object.assign(new Error("This wallet was replaced"), { walletReplaced: true });
-    }
-    return fn(wallet);
-  });
+// `status` answers with the view of the turn that gave it (wallet-view.js),
+// and every operation of the wallet's own takes the view it is for and runs
+// through `bound`, which refuses (`walletChanged`) before it touches the
+// wallet if another is installed, another copy of the same seed included.
+// `owner` is the identity the withdrawal tokens are kept under.
+export function createWithdrawals({ serialized, bound, requireWallet, viewOf, available, chain, bridge }) {
   return {
     available,
     // The bridge's URL, which resolves Lightning addresses.
@@ -37,36 +30,35 @@ export function createWithdrawals({ serialized, requireWallet, available, chain,
     // Whether `to` is a Bitcoin address of this network's chain: the same
     // for every wallet of the network.
     isAddress: (to) => serialized(() => requireWallet().is_l1_address(String(to))),
-    // Whether the wallet has already withdrawn to the Bitcoin address `to`.
-    // It refuses a second withdrawal to one unless told to reuse it: payouts
-    // are public on Bitcoin, and two to one address are linked there.
-    addressUsed: (to) => serialized(() => requireWallet().withdrawal_address_used(String(to))),
+    // Whether the wallet `view` names has already withdrawn to the Bitcoin
+    // address `to`. It refuses a second withdrawal to one unless told to
+    // reuse it: payouts are public on Bitcoin, and two to one address are
+    // linked there.
+    addressUsed: (view, to) => bound(view, (wallet) => wallet.withdrawal_address_used(String(to))),
     // Parse the actual BOLT11 destination, independently of Glass requests.
     invoice: (to, network) => serialized(() => requireWallet().parse_lightning_invoice(String(to), network)),
-    // What the bridge pays, its post gate, this wallet's post code, and
-    // `owner`, the wallet the rest is to be asked of.
+    // What the bridge pays, its post gate and this wallet's post code, with
+    // the view the rest is to be asked under and its `owner`.
     status: () => serialized(async () => {
       const wallet = requireWallet();
-      const owner = wallet.identity();
-      return { ...(await wallet.bridge_status()), owner };
+      const view = viewOf(wallet);
+      return { ...(await wallet.bridge_status()), owner: view.identity, view };
     }),
     // Claim the post at `post` for the gate's tokens.
-    tokens: (owner, gate, post) => bound(owner, (wallet) => wallet.withdrawal_tokens(gate, post)),
+    tokens: (view, gate, post) => bound(view, (wallet) => wallet.withdrawal_tokens(gate, post)),
     // Spend a coin to the bridge for `to`. The claim is made at once when
     // the receipt is held; `list` makes it later otherwise. `reuse` is the
     // user's choice, after Send's warning, to withdraw to a Bitcoin address
     // the wallet has withdrawn to before; without it the wallet refuses one.
-    withdraw: (owner, to, sats, token, reuse = false) => bound(owner, (wallet) => wallet.withdraw(String(to), BigInt(sats), token ?? undefined, 0, reuse === true)),
+    withdraw: (view, to, sats, token, reuse = false) => bound(view, (wallet) => wallet.withdraw(String(to), BigInt(sats), token ?? undefined, 0, reuse === true)),
     // Every withdrawal after asking the bridge about each and claiming any
     // not with it, with `token` for one whose own was refused.
-    list: (owner, token) => bound(owner, (wallet) => wallet.withdrawals(token ?? undefined)),
+    list: (view, token) => bound(view, (wallet) => wallet.withdrawals(token ?? undefined)),
     // Where each withdrawal stands as the wallet last recorded it, every
     // one of them and without asking the bridge: `[{ id, state }]`.
-    states: (owner) => bound(owner, (wallet) => wallet.withdrawal_states()),
+    states: (view) => bound(view, (wallet) => wallet.withdrawal_states()),
     // Whether `token` was ever given to one of this wallet's withdrawals.
-    used: (owner, token) => bound(owner, (wallet) => wallet.withdrawal_token_used(token)),
-    // The wallet installed now.
-    owner: () => serialized(() => requireWallet().identity()),
+    used: (view, token) => bound(view, (wallet) => wallet.withdrawal_token_used(token)),
   };
 }
 
