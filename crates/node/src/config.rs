@@ -236,13 +236,11 @@ pub struct BridgeSection {
     /// and tokens are issued for a public post on X. Needs `data_dir`.
     #[serde(default)]
     pub gate: GateSection,
-    /// Optional LND transport for exact-amount Lightning payouts; disabled
-    /// unless its endpoint is set. Routing fees come from the bridge.
-    #[serde(default)]
-    pub lightning: LndSection,
 }
 
-/// `[bridge.lightning]`: a dedicated LND node on the same test chain.
+/// `[lightning.lnd]`: the dedicated LND node the Lightning payout service
+/// pays from, on the network `[lightning] network` names ([`crate::lightning`]).
+/// Routing fees come from the node's own balance.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LndSection {
@@ -834,6 +832,9 @@ mod tests {
         assert!(full.bridge.gate.tokens.is_some());
         assert!(!full.bridge.gate.require.is_empty());
         assert!(full.bridge.gate.oembed.is_some());
+        assert!(full.lightning.addr.is_some());
+        assert!(full.lightning.lnd.endpoint.is_some());
+        assert!(full.lightning.lnd.fee_limit_sats.is_some());
         assert!(full.uniqueness_window.is_some());
         assert!(full.max_anchor_age.is_some());
         assert_eq!(full.sequencing.as_deref(), Some("validator"));

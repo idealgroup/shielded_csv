@@ -392,7 +392,7 @@ function historyDescription(tx) {
   // the bridge to act on: the row says that, not that a payout is asked for.
   if (tx.withdrawal?.state === "unclaimed" && tx.status === "PENDING") return "Publishing the withdrawal";
   if (tx.withdrawal) {
-    const to = tx.withdrawal.address ?? tx.withdrawal.invoice;
+    const to = tx.withdrawal.address;
     return [to && `to ${shortAddress(to)}`, withdrawalMemo(tx.withdrawal)].filter(Boolean).join(" · ");
   }
   // A payment to the Lightning payout service says where its Lightning

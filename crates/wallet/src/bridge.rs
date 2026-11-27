@@ -36,30 +36,11 @@ pub struct BridgeStatus {
     /// The bridge's post gate, when a coin it holds no claim for needs a
     /// withdrawal token ([`crate::withdrawal_tokens`]).
     pub gate: Option<Gate>,
-    /// Lightning support advertised by the pinned bridge.
-    pub lightning: Option<LightningCapability>,
 }
 
-/// A bridge's Lightning payout policy. Routing fees are sponsored by the bridge.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
-pub struct LightningCapability {
-    pub network: String,
-    pub fee_limit_sats: u64,
-    pub fees_paid_by: String,
-}
-
-/// Evidence that the exact Lightning invoice was settled.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
-pub struct LightningPayout {
-    pub invoice: String,
-    pub payment_hash: String,
-    pub preimage: String,
-    pub fee_msat: u64,
-}
-
-/// A payout record with the destination, value and record time. Lightning
-/// settlement includes payment evidence. The bridge keeps the Glass ledger
-/// location private because an on-chain payout's withdrawal key is public.
+/// A payout record with the destination, value and record time. The bridge
+/// keeps the Glass ledger location private because a payout's withdrawal
+/// key is public.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub struct Payout {
     /// The withdrawal key, hex.
@@ -69,8 +50,6 @@ pub struct Payout {
     pub value: u64,
     /// Unix seconds.
     pub recorded_at: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lightning: Option<LightningPayout>,
 }
 
 /// Where the bridge says a claim stands.
@@ -78,17 +57,8 @@ pub struct Payout {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ClaimState {
     Acknowledged,
-    LightningPending {
-        payout: Payout,
-        #[serde(default, deserialize_with = "optional_reason")]
-        reason: Option<String>,
-    },
     /// The bridge has recorded an on-chain payout.
     PayoutRecorded {
-        payout: Payout,
-    },
-    /// The bridge reports a settled Lightning payment.
-    Paid {
         payout: Payout,
     },
     Expired,
@@ -104,13 +74,6 @@ pub enum ClaimState {
 /// are ([`crate::rpc::service_text`]): bounded, without control characters.
 fn reason<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     String::deserialize(deserializer).map(|reason| crate::rpc::service_text(&reason))
-}
-
-fn optional_reason<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    Option::<String>::deserialize(deserializer)
-        .map(|reason| reason.map(|reason| crate::rpc::service_text(&reason)))
 }
 
 /// A claim acknowledged.
@@ -240,8 +203,6 @@ struct WireStatus {
     max_value: Option<u64>,
     #[serde(default)]
     gate: Option<Gate>,
-    #[serde(default)]
-    lightning: Option<LightningCapability>,
 }
 
 #[derive(Deserialize)]
@@ -286,7 +247,6 @@ impl BridgeClient {
                 max_value: status.max_value.map(Value),
             },
             gate: status.gate,
-            lightning: status.lightning,
         })
     }
 
@@ -341,23 +301,6 @@ impl BridgeClient {
             )
             .await?;
         body(response).map(|_| ()).map_err(token_refusal)
-    }
-
-    /// Ask whether the invoice and amount can be admitted now. This checks
-    /// prior payment and bridge claim state, without reserving the invoice.
-    pub async fn check_lightning(&self, invoice: &str, amount: Value) -> Result<(), ClientError> {
-        let request = serde_json::json!({"invoice": invoice, "amount": amount.0});
-        let response = self
-            .http
-            .transport()
-            .post(
-                &self.http.url("lightning/check"),
-                "application/json",
-                request.to_string().into_bytes(),
-                MAX_RESPONSE_BYTES,
-            )
-            .await?;
-        body(response).map(|_| ())
     }
 
     /// Submit `claim`. The bridge verifies it and answers with its
@@ -445,30 +388,5 @@ mod tests {
         };
         assert!(reason.starts_with("no[2Jxxx"));
         assert_eq!(reason.chars().count(), crate::rpc::SERVICE_TEXT_CHARS);
-
-        let payout = serde_json::json!({
-            "key": "", "script": "", "value": 1, "recorded_at": 0,
-        });
-        let pending: ClaimState = serde_json::from_value(serde_json::json!({
-            "state": "lightning_pending",
-            "payout": payout,
-            "reason": format!("in\u{7}flight{long}"),
-        }))
-        .unwrap();
-        let ClaimState::LightningPending { reason, .. } = pending else {
-            panic!("a pending claim");
-        };
-        let reason = reason.unwrap();
-        assert!(reason.starts_with("inflightxxx"));
-        assert_eq!(reason.chars().count(), crate::rpc::SERVICE_TEXT_CHARS);
-        // A state with no reason still reads.
-        let bare: ClaimState = serde_json::from_value(serde_json::json!({
-            "state": "lightning_pending", "payout": payout,
-        }))
-        .unwrap();
-        assert!(matches!(
-            bare,
-            ClaimState::LightningPending { reason: None, .. }
-        ));
     }
 }

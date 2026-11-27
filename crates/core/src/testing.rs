@@ -12,7 +12,7 @@ use crate::resource::id::{ID, IDSeed, PrivateKey, PublicKey};
 use crate::validator::{AttestedRoot, ValidatorKey};
 use crate::vrpc::{FullVrpc, VrpcConfig};
 
-/// A deterministic signed BOLT11 invoice for withdrawal integration tests.
+/// A deterministic signed BOLT11 invoice for Lightning payout tests.
 /// `None` leaves the amount for the payer; the payment hash is SHA256 of
 /// `preimage`. Testnet3 and testnet4 share BOLT11's testnet currency prefix.
 pub fn lightning_invoice(

@@ -108,8 +108,9 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore};
 
-use glass_core::claim::withdrawal::{L1Network as LightningNetwork, parse_lightning_invoice};
+use glass_core::claim::withdrawal::L1Network as LightningNetwork;
 use glass_core::hash::{Digest, hash_bytes};
+use glass_core::lightning::parse_lightning_invoice;
 use glass_core::parameters::NetworkId;
 use glass_core::resource::id::Address;
 use glass_core::resource::value::Value;
@@ -345,7 +346,7 @@ impl Addresses for Lnurl {
         network: LightningNetwork,
         now: u64,
     ) -> Result<AddressInvoice, String> {
-        self.invoice_lasting(address, sats, network, now, MIN_FETCHED_LIFETIME_SECS)
+        self.invoice(address, sats, network, now, MIN_FETCHED_LIFETIME_SECS)
             .await
     }
 }

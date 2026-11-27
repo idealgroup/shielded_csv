@@ -189,13 +189,10 @@ in `Wallet::withdrawals`, so the script is not counted as withdrawn to
 ([Withdrawals](#withdrawals)) and the token is not counted as used
 (`Wallet::used_withdrawal_token`). The claim, which is what gives the bridge
 the coin and spends the token, is made only after the sigil is signed. Before
-the coin is made the bridge has been asked two things that reserve nothing: at
-a gated bridge whether it would take the token (`POST /tokens/check`, which
-sends the whole token), and for Lightning whether it would pay the invoice
-(`POST /lightning/check`, which sends the invoice and the amount). So the
-bridge has seen the token, or the invoice and amount, but holds no claim: the
-token is still good and the invoice unclaimed. Making the withdrawal again
-then withdraws once. A withdrawal stopped after its sigil was
+the coin is made a gated bridge has been asked whether it would take the
+token (`POST /tokens/check`, which sends the whole token), which reserves
+nothing. So the bridge has seen the token but holds no claim: the token is
+still good. Making the withdrawal again then withdraws once. A withdrawal stopped after its sigil was
 signed stands with its opening: the next `withdraw` or `pay` is refused once
 with `Error::PaymentInterrupted`, and `publish`, `ratchet` and
 `claim_withdrawal` (`wallet withdrawals`) carry it on. Unlike a `pay` with
@@ -2320,8 +2317,6 @@ withdrawn to (`GlassWallet.withdrawal_address_used`), so the app warns before
 an amount is entered and offers a new address or Use anyway
 ([web app](../web/README.md#withdraw)); its `withdraw` refuses a used address
 with `scriptReused` on the error unless called with `reuse_script: true`.
-Lightning withdrawals have their own rule, one invoice one
-withdrawal, [below](#lightning-withdrawals).
 
 Then one coin, one `publish`, and
 as soon as the receipt is held the **claim** — the coin's `CoinHandoff`, the
@@ -2342,7 +2337,7 @@ that the returned key is the requested withdrawal's and verifies the returned
 acknowledgement under the pinned `bridge_key`. A wrong key or invalid
 acknowledgement is a hard error and leaves that withdrawal retryable, including
 after reload. A payout reply from polling or claim submission must also match
-the withdrawal's payment rail, key, destination and amount. A mismatch returns
+the withdrawal's key, script and amount. A mismatch returns
 `WrongPayout` before recording the acknowledgement or outcome. Hex fields are
 compared as decoded bytes. Polling continues past failed requests and invalid replies, saves
 valid outcomes for the other withdrawals, then returns the first error. A save
@@ -2384,8 +2379,6 @@ demo's bridge broadcasts nothing, so there is no transaction to see. Reporting
 The first three are a bounded addition; the last is new light-client
 machinery or a protocol change, and is why the wallet stops at the bridge's
 word. Users can check the payout in their own Bitcoin wallet.
-For Lightning, the wallet shows a settled outcome only after the bridge reports
-`paid` and the wallet verifies the invoice's settlement preimage.
 An **expired** outcome requires evidence covering the full admissible interval
 under the bridge's own canonical ledger. The bridge verifies a window proof
 or checks the retained sigil records against the history commitments for those
@@ -2411,8 +2404,8 @@ for confirmations; it is paid with no further request if the bridge's index
 comes to hold the anchor's block. The wallet does not show that reason yet:
 `wallet withdrawals` reports such a claim as acknowledged.
 The withdrawal key stays the same; replay replaces that key's unpaid record,
-so reopening preserves one claim. A recorded on-chain payout or settled
-Lightning payment makes that claim final. A verified retry returns the stored
+so reopening preserves one claim. A recorded on-chain payout makes that claim
+final. A verified retry returns the stored
 acknowledgement and outcome with `new: false`, without writing another record
 or paying again. This lets `wallet withdrawals` recover a lost acknowledgement,
 including after wallet reload, using either the pending handoff or its completed
@@ -2468,83 +2461,13 @@ to recover the existing payment. A publication error does not establish whether
 the publisher accepted the sigil. The opening and signed state remain persisted;
 a publication retry resends that signed state rather than creating another coin.
 The CLI is `wallet withdraw --to <address|hex script> --amount <sats>
-[--reuse-script]` and `wallet withdrawals`; an address is checked against the DA chain's network
+[--reuse-script]` and `wallet withdrawals` (a Lightning destination given to
+`withdraw` is paid through the Lightning payout service instead: [Lightning
+payments](#lightning-payments)); an address is checked against the DA chain's network
 (signet for Mutinynet, regtest for `da = "regtest"`). Both Bitcoin test chains
 use the `tscsv` payment-request prefix; only memory DA uses local `rscsv`.
 Raw hex scripts have no address-network check. A memory ledger accepts
 addresses from any network.
-
-### Lightning withdrawals
-
-`WalletService::withdraw_lightning_with` takes a signed BOLT11 invoice and the
-amount chosen in Glass, in whole satoshis. The receiver creates an invoice in
-their Lightning wallet without entering an amount, then pastes it into Glass
-and enters the amount there; or the invoice names exactly the chosen amount,
-which is what a Lightning address's LNURL-pay service hands out when asked for
-that amount. The browser wallet withdraws to Lightning addresses this way: the
-bridge resolves the address and fetches the invoice
-([API](../API.md#lightning-addresses)), and the browser checks the invoice
-before withdrawing to it ([web app](../web/README.md#lightning-withdrawals)). The bridge advertises Lightning
-support and its network in `/status`; the wallet checks that capability, the
-pinned bridge identity, invoice signature, network, expiry, positive amount,
-millisatoshi overflow, and the bridge's value bounds before making a coin.
-The invoice must have at least ten minutes of lifetime left
-(`MIN_INVOICE_LIFETIME_SECS`): the bridge pays only after confirmation depth,
-and an invoice that expires during that wait leaves the coin spent and unpaid.
-An invoice naming any amount other than the chosen one, a fraction of a
-satoshi included, is refused (`AmountMismatch`); so is a coin of another
-value in a claim for it, at the bridge (`WithdrawalOpening::validate_amount`,
-part of `WithdrawalClaim::verify`). The bridge then pays such an invoice
-without an amount of its own, as LND requires, and still checks the paid
-amount against the coin's. A clock is required for expiry checks, including
-in the browser.
-
-The CLI accepts the invoice in `--to` and the chosen sats in `--amount`:
-`wallet withdraw --to '<BOLT11 invoice>' --amount 12345`.
-`wallet withdrawals` follows the saved claim, including after a reload or timeout.
-
-The coin amount is the exact amount the Lightning recipient receives. Routing
-fees are sponsored by the bridge, up to its advertised cap. The opening holds
-the canonical invoice and a fresh salt, under the distinct Lightning withdrawal
-hash domain; the coin leaf and acknowledgement also bind the chosen amount.
-The invoice is retained in the keyfile before publication, and retries reuse
-that same withdrawal rather than creating another payment. Each invoice is
-single-use: the wallet rejects a payment hash already in its withdrawal history,
-and asks the bridge's `POST /lightning/check` whether the invoice was claimed or
-paid before spending. The check reserves nothing; concurrent use of one invoice
-can still leave a second claim unpaid, so request a fresh invoice for each
-withdrawal.
-
-The bridge waits for the existing own-ledger verification and DA confirmation
-depth before attempting a Lightning payment. `LightningPending` means the Glass
-coin is final but the Lightning payout is still unpaid; it is kept across
-reloads and continues polling. A reported `Paid` result must match the original
-key, invoice and amount and supply a preimage whose SHA256 equals the invoice's
-payment hash. A timeout is not proof of payment failure. The bridge recovers the
-original attempt by payment hash instead of creating a fresh payout.
-
-Invoice expiry can happen while waiting for finality or routing. After the coin
-is spent, its invoice cannot be changed, and there is no automatic refund or
-replacement-invoice mechanism. The pending status retains the reason for
-operator recovery. A reason the bridge gives, for a pending or a rejected
-claim, is no part of what it signs, and the wallet keeps it in the keyfile
-and the backup: it is read without control characters and cut to 200
-characters (`rpc::service_text`). Use an invoice with enough lifetime for confirmations and
-routing. Mutinynet is a custom Signet: its BOLT11 prefix does not distinguish it
-from another Signet, so the Lightning node and receiving wallet must both be
-configured for Mutinynet.
-
-Consensus version 12 adds the typed opening and Lightning claim encoding while
-preserving the on-chain commitment preimage. Accepting invoices that name the
-coin's amount changes no hash preimage or encoding: the opening still commits
-to the canonical invoice text, and the coin leaf binds the amount as before.
-It widens admission only. A wallet or bridge without it refuses such an
-invoice before the coin is spent (the bridge at `POST /lightning/check`), and
-keyfiles and claim logs holding one are not readable by it; the protocol has
-no users yet, so neither format number changed. Wallet keyfile and backup format
-23 store typed openings and Lightning pending state; older formats are refused
-without migration. This remains an unbacked, unaudited test-funds demo with stub
-recursive proofs; Lightning payouts use the bridge's separately funded channels.
 
 Earlier withdrawal compatibility: consensus version 11 introduced the three
 on-chain withdrawal hash domains and claim/acknowledgement encodings over version 10. Sigil ingestion
@@ -2569,7 +2492,9 @@ index of the mailbox that took it, the completed proofs such a mailbox
 refused for want of the note that opens them, kept until a pending handoff of
 the same coin brings it ([notes](#notes-with-coins)), and the
 Lightning payments made through the Lightning payout service
-([Lightning payments](#lightning-payments)), on
+([Lightning payments](#lightning-payments)), and no longer holds
+Lightning withdrawal openings or pending payout state: consensus version 22
+removed the Lightning withdrawal opening, so a withdrawal is on-chain only. It is on
 format 41, which adds the keyfile's instance (below), on format 40, which records the courier each card given with a payment names,
 keeps one record of each request a contact sent (see Contacts) and records
 the contact each payment went to, on format 39's share-card setting and format
@@ -2825,7 +2750,10 @@ revision is counted on the running wallet before the write, so whatever
 is saved next is a later revision than a keyfile the save left behind.
 The
 routing fee is the service's, up to its fee limit, and never taken from the
-amount.
+amount: the amount is exactly what the Lightning payee receives. Mutinynet
+is a custom Signet whose BOLT11 prefix does not tell it from another
+Signet, so the service's Lightning node and the receiving wallet must both
+be configured for Mutinynet.
 
 **Backups.** The payments are in the keyfile and its backup, and a `Paid`
 state's invoice and preimage are the payer's evidence of payment, which

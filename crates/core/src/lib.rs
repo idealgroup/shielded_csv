@@ -42,6 +42,8 @@ pub mod ledger;
 
 pub mod hash;
 
+pub mod lightning;
+
 pub mod parameters;
 
 pub mod relations;

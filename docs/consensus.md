@@ -610,8 +610,8 @@ sequencing modes use that identity. Version 9 restricts deferred replay to the
 configured scan origin; version 10 adds prepared sigils and binds their signed
 anchors to exclusion endpoints. Version 11 adds withdrawal commitments, claims
 and bridge acknowledgements. Version 12 adds typed withdrawal openings and a
-separate commitment domain for Lightning invoices; account relations
-and L1 commitment hashes are unchanged. Version 13 carries each
+separate commitment domain for Lightning invoices (both removed in version 22);
+account relations and L1 commitment hashes are unchanged. Version 13 carries each
 validator-sequenced block in a batch as a signed bundle with its root, the
 validator signing the block as a whole. Version 14 gives every hashed byte
 string a tag of its own, binds the sigil count into a block's sigil root, and
@@ -630,6 +630,10 @@ recipient sealing for detached handoffs. Its genesis differs in both
 sequencing modes.
 Version 20 makes an address the account binding `H_bid(identity, blind)`
 alone: a coin pays it and the receive relation takes no key.
+Version 22 removes the Lightning withdrawal opening, its claim encoding and hash
+domain `0x12` (retired, never to be reused): Lightning is paid through the
+Lightning payout service, as an ordinary payment. On-chain withdrawal hashes
+are unchanged.
 Earlier-version data directories are refused (exit 65) and must be rebuilt;
 wallets and services must run matching versions. Existing MMR roots retain
 version 3's counted encoding; withdrawal hash domains are specified in

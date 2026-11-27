@@ -227,22 +227,33 @@ data_dir = ".data/bridge"
 # only! GLASS_BRIDGE_PAYOUT_SECRET in the environment may hold it instead.
 #payout_secret = "4444444444444444444444444444444444444444444444444444444444444444"
 
-# Optional real Lightning payouts from a dedicated LND node on the same
-# Mutinynet or regtest chain. The wallet pastes an amountless BOLT11 invoice
-# and chooses the exact sats to receive (or an invoice naming them, as a
-# Lightning address gives through GET /lightning/address/…, which this bridge
-# then serves); this bridge sponsors routing fees.
-# Needs persistent data_dir. Keep LND's identity AND payment database: recovery
-# looks up the original payment hash, so deleting payment history is unsafe.
-# LND is checked against the DA backend's current block at startup, including
-# custom signets. HTTPS required except on loopback (e.g. an SSH tunnel).
-# Invoices that expire after a coin is spent remain unpaid claims for operator
-# recovery; there is no automatic refund or destination replacement yet.
-[bridge.lightning]
+# The bridge pays no Lightning: `glass lightning` does, from a wallet of its own
+# and a dedicated LND node, for coins paid to it (API.md, "Lightning payout").
+# It reads [wallet] for the network's services and these two sections:
+[lightning]
+#addr = "127.0.0.1:8160"
+# Holds the payout wallet's keyfile and payout log (in wallet/)
+#data_dir = ".data/lightning"
+# The payout wallet's courier: the one its request and refund requests name, refunds
+# go through and its mailboxes are pulled at; default the network's
+#courier = "http://127.0.0.1:8110"
+# The Bitcoin network LND pays on: signet or regtest (mainnet is refused until launch)
+#network = "signet"
+# Least and most one payout pays, and most the coins received in one UTC day are
+# paid out for (a coin past the day's cap is paid back)
+#min_sats = 100
+#max_sats = 20000
+#daily_sats = 500000
+# Seconds a failing Lightning payment is retried before the coins are paid back
+#retry_secs = 600
+# The LND node that pays: HTTPS except on loopback (e.g. an SSH tunnel). Keep
+# LND's identity AND payment database: recovery looks a payment up by its
+# hash, so deleting payment history is unsafe.
+[lightning.lnd]
 #endpoint = "https://127.0.0.1:8081"
-#macaroon_file = "/path/to/lnd/data/chain/bitcoin/signet/bridge.macaroon"
+#macaroon_file = "/path/to/lnd/data/chain/bitcoin/signet/payout.macaroon"
 #tls_cert = "/path/to/lnd/tls.cert"
-# Maximum routing fee per payment, paid by the bridge; default 10 sats.
+# Maximum routing fee per payment, paid by the service; default 10 sats
 #fee_limit_sats = 10
 
 # The post gate: with `issuer` set, a coin the bridge holds no claim for is

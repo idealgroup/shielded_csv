@@ -131,7 +131,7 @@ pub struct Instructions {
 impl Instructions {
     /// What [`Self::metadata_hash`] names for LNURL-pay `metadata`.
     pub fn metadata_hash(metadata: &str) -> String {
-        hex::encode(glass_core::claim::withdrawal::lnurl_metadata_hash(metadata))
+        hex::encode(glass_core::lightning::lnurl_metadata_hash(metadata))
     }
 
     pub fn encode(&self) -> Vec<u8> {

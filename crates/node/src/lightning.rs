@@ -1,5 +1,6 @@
-//! LND REST payout transport. Payment history is part of recovery state:
-//! operators must retain it and use a dedicated node for bridge payments.
+//! LND REST payment transport, used by the Lightning payout service
+//! (`glass lightning`). Payment history is part of recovery state: operators must
+//! retain it and use a dedicated node for the service's payments.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -64,12 +65,12 @@ pub struct LndConfig {
     pub fee_limit_sats: u64,
 }
 
-/// Public policy: routing fees are paid from the bridge's own balance.
+/// The node's network and routing fee limit. Routing fees are paid from the
+/// node's own balance.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LightningCapability {
     pub network: Network,
     pub fee_limit_sats: u64,
-    pub fees_paid_by: String,
 }
 
 /// LND credentials deliberately have no Debug implementation.
@@ -108,7 +109,6 @@ impl Lnd {
             capability: LightningCapability {
                 network,
                 fee_limit_sats: 10,
-                fees_paid_by: "bridge".into(),
             },
         }
     }
@@ -171,7 +171,6 @@ impl Lnd {
             capability: LightningCapability {
                 network,
                 fee_limit_sats: config.fee_limit_sats,
-                fees_paid_by: "bridge".into(),
             },
         };
         let response = lnd.get("v1/getinfo").send().await?;
@@ -481,7 +480,7 @@ impl Lnd {
     }
 
     /// A lost response is unknown, never a definitive payment failure.
-    /// The bridge records intent before this method and looks up by hash
+    /// The Lightning payout service records intent before this method and looks up by hash
     /// on the next pass, including after restart.
     pub async fn send(
         &self,
@@ -518,8 +517,8 @@ impl Lnd {
                 serde_json::json!({ key.to_string(): base64_std(value) });
         }
         // LND refuses an amount alongside an invoice that names its own; the
-        // claim admitted only one naming exactly `amount`.
-        let named = glass_core::claim::withdrawal::parse_lightning_invoice(invoice, None, 0)
+        // caller checked it names exactly `amount`.
+        let named = glass_core::lightning::parse_lightning_invoice(invoice, None, 0)
             .map_err(|e| anyhow::anyhow!("stored Lightning invoice is invalid: {e}"))?
             .amount_msat;
         match named {
@@ -1532,7 +1531,7 @@ mod tests {
         let lnd = Lnd::test_at(&url, Network::Signet);
         let invoice =
             glass_core::testing::lightning_invoice(Network::Signet, [7; 32], 1, 3_600, None);
-        let hash = glass_core::claim::withdrawal::parse_lightning_invoice(&invoice, None, 0)
+        let hash = glass_core::lightning::parse_lightning_invoice(&invoice, None, 0)
             .unwrap()
             .payment_hash;
         assert!(

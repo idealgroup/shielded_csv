@@ -1399,11 +1399,7 @@ async fn withdraw(
     println!(
         "withdrawal {} of {amount} to {}",
         withdrawn.id,
-        if withdrawn.invoice.is_some() {
-            "Lightning".to_string()
-        } else {
-            hex::encode(&withdrawn.script)
-        }
+        hex::encode(&withdrawn.script)
     );
     println!("  key:       {}", hex::encode(withdrawn.key));
     match &withdrawn.acknowledged {
@@ -1448,9 +1444,7 @@ async fn withdraw(
 fn state_name(state: &glass_wallet::bridge::ClaimState) -> &'static str {
     match state {
         glass_wallet::bridge::ClaimState::Acknowledged => "acknowledged",
-        glass_wallet::bridge::ClaimState::LightningPending { .. } => "lightning_pending",
         glass_wallet::bridge::ClaimState::PayoutRecorded { .. } => "payout_recorded",
-        glass_wallet::bridge::ClaimState::Paid { .. } => "paid",
         glass_wallet::bridge::ClaimState::Expired => "expired",
         glass_wallet::bridge::ClaimState::Rejected { .. } => "rejected",
     }
@@ -1492,10 +1486,7 @@ async fn claim_withdrawals(
         .filter(|w| {
             !matches!(
                 w.outcome,
-                Some(
-                    glass_wallet::WithdrawalOutcome::Recorded { .. }
-                        | glass_wallet::WithdrawalOutcome::LightningPending { .. }
-                )
+                Some(glass_wallet::WithdrawalOutcome::Recorded { .. })
             )
         })
         .map(|w| w.payment)
@@ -1643,11 +1634,6 @@ async fn withdrawals(
             .cloned()
             .context("a withdrawal's payment is in the history")?;
         let standing = match (&w.outcome, w.claimed()) {
-            (Some(WithdrawalOutcome::Recorded { recorded_at }), _)
-                if w.opening.lightning_invoice().is_some() =>
-            {
-                format!("paid (Lightning settlement recorded at Unix time {recorded_at})")
-            }
             (Some(WithdrawalOutcome::Recorded { recorded_at }), _) => {
                 format!("payout recorded (Unix time {recorded_at})")
             }
@@ -1656,10 +1642,6 @@ async fn withdrawals(
                     .to_string()
             }
             (Some(WithdrawalOutcome::Rejected(reason)), _) => format!("rejected: {reason}"),
-            (Some(WithdrawalOutcome::LightningPending { reason }), _) => format!(
-                "Lightning unpaid: {}",
-                reason.as_deref().unwrap_or("payment pending")
-            ),
             (None, true) => "claimed, awaiting the sigil's depth".to_string(),
             (None, false) => "unclaimed".to_string(),
         };
@@ -1667,10 +1649,7 @@ async fn withdrawals(
             "{:>3}  {:<8} to {}  {standing}",
             w.payment,
             transfer.amount.0,
-            w.opening
-                .onchain_script()
-                .map(hex::encode)
-                .unwrap_or_else(|| "Lightning".to_string())
+            hex::encode(w.opening.onchain_script())
         );
         if let Some(key) = wallet.wallet().withdrawal_key(w.payment) {
             println!("{:>3}  key {}", "", hex::encode(key));

@@ -116,9 +116,9 @@ pub(crate) mod tag {
     /// [`IDSeed::faucet_token_key`] — the secret a wallet's faucet claim
     /// tokens derive from.
     pub const FAUCET_TOKEN_KEY: u8 = 0x11;
-    /// A Lightning withdrawal commitment to a canonical signed BOLT11
-    /// invoice and a fresh salt (`claim::withdrawal`).
-    pub const LIGHTNING_WITHDRAWAL: u8 = 0x12;
+    // 0x12 is retired: it was the Lightning withdrawal commitment, removed
+    // in consensus version 22 (Lightning is paid through the Lightning payout service).
+    // Never reuse it.
     /// The message a validator's signature over a block it sequenced is
     /// over: the network's identity, the block's ordinal, its body digest
     /// and its root (`crate::validator`).
@@ -826,7 +826,6 @@ mod tests {
             tag::WITHDRAWAL_KEY,
             tag::ACKNOWLEDGEMENT_MESSAGE,
             tag::FAUCET_TOKEN_KEY,
-            tag::LIGHTNING_WITHDRAWAL,
             tag::BLOCK_MESSAGE,
             tag::ADDRESS_BINDING,
             tag::MAILBOX_KEY,
@@ -853,7 +852,7 @@ mod tests {
             assert!(!tags[i + 1..].contains(a), "tag {a:#04x} is used twice");
         }
         // Retired values are never reused.
-        assert!(![0x0a, 0x0b, 0x0c].contains(&tag::NOTE_BLIND));
+        assert!(![0x0a, 0x0b, 0x0c, 0x12].contains(&tag::NOTE_BLIND));
 
         // The note blind is `H(0x16 ‖ note)`.
         let mut preimage = vec![0x16];

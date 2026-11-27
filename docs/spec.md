@@ -217,35 +217,25 @@ A withdrawal is an ordinary payment whose recipient is a **withdrawal commitment
 
 If the sigil is never published, the sender may replace it and give the bridge the new $\pi_{\mathsf{prep}}$ (see [Signing and retries](#signing-and-retries)). If it drops the coin instead, nothing is paid. The payout is public on L1; the bridge learns the coin proof’s public fields and the withdrawal opening. A finalised withdrawal cannot be refunded, so the sender trusts the [bridge](#bridge) to pay it. Fees are not otherwise specified in this version.
 
-#### Lightning withdrawal extension
+#### Lightning payments
 
-Implementation consensus version 12 additionally supports a BOLT11 invoice,
-amountless or naming exactly the coin's amount, as a withdrawal destination. Its distinct commitment is
-`H(0x12 || len(invoice)_le16 || invoice_utf8 || salt)`, with the signed invoice
-in canonical lowercase form. The coin's amount is the exact number of whole
-satoshis the recipient receives; the withdrawal key and acknowledgement already
-bind that amount through the coin leaf. On-chain withdrawal preimages and the
-account relations remain unchanged. The wire opening explicitly identifies
-on-chain or Lightning, so an invoice never masquerades as an L1 script.
-
-Before spending, the wallet verifies the signed invoice, that any encoded
-amount equals the coin's, network, expiry, bridge limits and Lightning availability, and asks the
-bridge whether the invoice is already reserved or paid. This check reserves
-nothing; admission atomically rejects a hash already used by another claim.
-The bridge verifies the claim against its own ledger and requires the same DA
-confirmation depth as an on-chain withdrawal. It logs a payment intent before
-contacting its funded Lightning node. Finality alone is `lightning_pending`;
-`paid` requires a valid preimage for the invoice's payment hash, with the exact
-amount checked against the node's response. Recovery looks up the same payment
-hash before another attempt. Routing fees come from the bridge under a configured
-cap, separately from the coin's value.
-
-The Lightning node must use the same Bitcoin chain as the bridge. BOLT11's
-signet prefix alone cannot distinguish custom signets. Invoice expiry or a
-failed route after the coin is spent leaves an unpaid claim: this version has
-no automatic refund or invoice replacement. The sender relies on the bridge
-operator for recovery. This extension retains the implementation's unbacked demo
-issuance and stub recursive proofs; it establishes no audited backing or security.
+The implementation pays Lightning outside the withdrawal flow, through a payout
+service: a party with a wallet of its own and a funded Lightning node. The
+sender pays the service's standing payment request as an ordinary payment
+([Payment flow](#payment-flow)), with the payout's instructions as the coin's
+note ([Courier messages](#courier-messages)): a withdrawal id of its own, the
+BOLT11 invoice or Lightning address, the amount, and a payment request of its
+own for a refund. Once the service holds the
+coin, preconfirmed, it pays the invoice (for an address, a fresh invoice of
+exactly the amount on each attempt); if Lightning keeps failing it returns
+the coin to the refund request. The sender trusts the service with the coins
+in between, and calls the payment made only when the preimage the service
+reports hashes to the invoice's payment hash. Nothing about Lightning is
+committed on the ledger: implementation consensus version 22 removed the
+Lightning withdrawal destination that version 12 had added, and its hash
+domain `0x12` is retired. This retains the implementation's unbacked demo
+issuance and stub recursive proofs; it establishes no audited backing or
+security.
 
 ### Notation guide
 
@@ -1246,7 +1236,7 @@ A post carries the mailbox opening of the address it is posted to, which the cou
 
 #### Courier messages
 
-Everything a wallet sends through a courier is a **courier message**: an introduction, a coin handoff (which may carry a **note** from its payer, at most 2048 bytes and opaque to the wallet, which the payee keeps with the coin: what a service paid this way needs to know about the payment; where the payee's request carries its account identity, the coin's recipient may instead be derived from the note, as $\mathsf{H}_{\mathsf{bid}}(\mathsf{id},r)$ with $r$ a domain-separated hash of the exact note bytes, which the payee opens with those bytes), a payment request, the cancellation or decline of a request, a contact update, or a rotation acknowledgement. Each message is encrypted with HPKE ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180)) to the mailbox key $Q_R$ of the recipient’s address $b_R$, and posted to that address’s mailbox $\mathsf{mailbox}_R=\mathsf{H}_{\mathsf{addr}}(Q_R,b_R)$ as
+Everything a wallet sends through a courier is a **courier message**: an introduction, a coin handoff (which may carry a **note** from its payer, at most 2048 bytes and opaque to the wallet, which the payee keeps with the coin: what a service paid this way, such as the Lightning payout service, needs to know about the payment; where the payee's request carries its account identity, the coin's recipient may instead be derived from the note, as $\mathsf{H}_{\mathsf{bid}}(\mathsf{id},r)$ with $r$ a domain-separated hash of the exact note bytes, which the payee opens with those bytes), a payment request, the cancellation or decline of a request, a contact update, or a rotation acknowledgement. Each message is encrypted with HPKE ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180)) to the mailbox key $Q_R$ of the recipient’s address $b_R$, and posted to that address’s mailbox $\mathsf{mailbox}_R=\mathsf{H}_{\mathsf{addr}}(Q_R,b_R)$ as
 
 $$
 \mathsf{enc}\,\|\,\mathsf{ct},

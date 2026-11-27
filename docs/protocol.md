@@ -183,7 +183,7 @@ Consensus version 19 introduces deployment-bound requests and sealed detached
 handoffs. The new consensus version derives a new network identity and genesis
 while retaining version 17's DA, Merkle and proof encodings. Use a fresh
 history and wallets, drain pending activity on the earlier demo deployment, and
-reissue requests and contact cards. Version 19 used keyfile format 33. Version 20 uses keyfile format 34. Version 21 removes the finalised count from the account commitment and uses keyfile format 35. Start a fresh network history and wallet for version 21.
+reissue requests and contact cards. Version 19 used keyfile format 33. Version 20 uses keyfile format 34. Version 21 removes the finalised count from the account commitment and uses keyfile format 35 (and 36). Version 22 removes the Lightning withdrawal opening and uses keyfile format 42. Start a fresh network history and wallet for version 22.
 
 The wallet's full **sigil** represents an **account-state transition**
 (`crates/core/src/claim/sigil/mod.rs`).
@@ -641,28 +641,18 @@ uses separate destination tags (`glass_core::claim::withdrawal`; pinned in tests
 
 ```
 withdrawal commitment = H(0x0e ‖ len(script)_le16 ‖ script ‖ salt)   // the coin's recipient field
-Lightning commitment  = H(0x12 ‖ len(invoice)_le16 ‖ invoice_utf8 ‖ salt)
 withdrawal key        = H(0x0f ‖ identifier ‖ recipient ‖ amount_le)  // 1 + 32 + 32 + 8 bytes
 acknowledgement       = H(0x10 ‖ bridge ‖ key)                         // 1 + 32 + 32 bytes, signed BIP340
 ```
 
-The onchain commitment is a hiding, binding commitment to a raw `scriptPubKey`
-(at most 10 000 bytes, length-prefixed). The Lightning commitment binds the
-canonical lowercase signed BOLT11 invoice (at most 7 089 bytes,
-UTF-8 with a two-byte little-endian length). Each uses a fresh 32-byte salt
-and a domain apart from addresses and the other withdrawal rail. A Lightning
-invoice specifies no amount, or exactly the coin's: the withdrawal coin's
-positive satoshi value selects it and already binds it in the outgoing leaf
-and withdrawal key. The millisatoshi conversion is checked for overflow
-before spending. An invoice naming another amount, an invalid signature, or
-malformed required fields is refused, and a claim whose coin's value differs
-from its invoice's amount does not verify. Wallet and bridge admission additionally check expiry
-against an explicit Unix timestamp and the configured Bitcoin network.
-BOLT11 cannot distinguish custom signets such as Mutinynet, or testnet3 from
-testnet4; the configured Lightning node and its routing enforce those chain
-boundaries. Its returned payment preimage must hash with BOLT11's SHA256 to
-the signed invoice's payment hash. That external Lightning check does not
-replace any Glass commitment hash.
+The commitment is a hiding, binding commitment to a raw `scriptPubKey`
+(at most 10 000 bytes, length-prefixed) under a fresh 32-byte salt, in a
+domain apart from addresses. Tag `0x12` was the Lightning withdrawal
+commitment until consensus version 22 removed it; it is retired and never
+reused. Lightning is paid through the Lightning payout service instead, as an ordinary
+payment to its wallet ([wallet](wallet.md#lightning-payments)): no Lightning
+invoice is committed to on the ledger, and the BOLT11 parsing both sides use
+(`glass_core::lightning`) is no protocol format.
 
 The key hashes
 the same bytes as the coin's outgoing leaf under its own tag: a function of
@@ -672,22 +662,20 @@ the bridge's BIP340 signature (no auxiliary randomness) over its own x-only
 key and the withdrawal key.
 
 A **claim** is `WithdrawalClaim { handoff: CoinHandoff, opening }`, where
-`opening` is `Onchain { script, salt }` (bincode variant 0) or
-`Lightning { invoice, salt }` (variant 1). Its bincode form is hex on the
+`opening` is `Onchain { script, salt }` (bincode variant 0, the only one; the
+enum keeps the encoding claims have had since version 12). Its bincode form is hex on the
 command line, and the bridge's answers are
 JSON ([API](../API.md#bridge)). The coin identifier binds the sender state,
 append index, recipient and amount, so independent debits to the same
 commitment and amount have distinct withdrawal keys.
 
-Consensus version 12 adds the typed opening and Lightning hash domain. The
-onchain commitment, withdrawal key and acknowledgement preimages are unchanged;
-the opening's wire and persistence encoding changes even for onchain claims.
-All services and wallets must agree on the consensus version (13 since
-[validator batches](#batches) changed), and older node directories are refused
-and re-synced. `Send`, account relations and sigil ingestion rules
-are unchanged: the recipient remains an opaque commitment. Lightning payouts
-still require the bridge's own ledger verification and L1 confirmation depth;
-an invoice does not make a preconfirmation sufficient for an irreversible payout.
+Consensus version 12 added the typed opening and a Lightning hash domain;
+version 22 removed the Lightning variant and its domain. Across both the
+onchain commitment, withdrawal key and acknowledgement preimages and the
+onchain opening's encoding are unchanged. All services and wallets must agree
+on the consensus version, and older node directories are refused and
+re-synced. `Send`, account relations and sigil ingestion rules are unchanged:
+the recipient remains an opaque commitment.
 
 ## Bincode values
 

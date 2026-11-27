@@ -21,9 +21,8 @@ use glass_cli::lightning::{
 };
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::claim::withdrawal::L1Network;
-use glass_core::claim::withdrawal::lnurl_metadata_hash;
-use glass_core::claim::withdrawal::parse_lightning_invoice;
 use glass_core::hash::Digest;
+use glass_core::lightning::{lnurl_metadata_hash, parse_lightning_invoice};
 use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
 use glass_core::resource::id::Address;
 use glass_core::resource::value::Value;

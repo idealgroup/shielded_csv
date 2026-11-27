@@ -153,8 +153,7 @@ supervisor to restart. The ledger takes the most capable shape any enabled role 
 
 - **Bridge** (`crates/node/src/bridge.rs`) — the party that would hold the deposited BTC and pays
   withdrawals ([spec](spec.md#withdrawal-flow)): takes a `WithdrawalClaim` (a coin's handoff plus
-  the typed opening of its recipient field to an L1 script or Lightning
-  invoice), checks it as a payee would against the
+  the opening of its recipient field to an L1 script), checks it as a payee would against the
   node's own ledger view (`[vrpc]` is required; a validator's signature alone is never enough),
   acknowledges it with its own key (`[bridge] secret`), completes the coin proof itself once the
   sigil is in the ledger, and once the DA block carrying the sigil's block has `[bridge] depth`
@@ -168,19 +167,21 @@ supervisor to restart. The ledger takes the most capable shape any enabled role 
   them (`crates/node/src/payout.rs`): each paid claim gets one transaction from that key's own
   balance, logged before it is broadcast and broadcast again unchanged if the chain loses it
   ([API](../API.md#payout-transactions)). `[bridge] max_value` bounds what one claim can take.
-  Optional `[bridge.lightning]` (`crates/node/src/lightning.rs`) pays amountless
-  BOLT11 invoices, and ones naming exactly the coin's amount, through a
-  separately funded LND node on the same Bitcoin chain. While it is enabled,
-  `crates/node/src/lnurl.rs` resolves Lightning addresses for browser wallets
-  ([API](../API.md#lightning-addresses)) under SSRF limits.
-  The coin's value is the amount received, with capped routing fees sponsored by
-  the bridge. Finalised Lightning claims stay pending until LND's success
-  evidence verifies; a durable intent and lookup by payment hash preserve
-  recovery across timeouts and restarts. Invoice expiry leaves an unpaid claim
-  requiring operator recovery; there is no automatic refund or invoice replacement.
+  The bridge pays no Lightning: that is the Lightning payout service's.
   With `[bridge.gate] issuer` (`crates/node/src/gate.rs`) a coin the bridge holds no claim for is
   admitted only with a withdrawal token, issued blind for a public post on X
   ([API](../API.md#post-gate)): a publicity gate, not a limit on value.
+
+- **Lightning payout** (`crates/cli/src/lightning/`, `glass lightning`) — a separate process with a Glass
+  wallet of its own and a dedicated LND node (`crates/node/src/lightning.rs`, `[lightning.lnd]`).
+  A wallet pays its standing request as an ordinary Glass payment, the payout's instructions
+  sealed with the coin as its note; once the service
+  holds the coin preconfirmed it pays the BOLT11 invoice, or a fresh invoice from a Lightning
+  address (`crates/node/src/lnurl.rs`, under SSRF limits), and returns the coin to the wallet's
+  refund request if Lightning keeps failing. Each step is logged before it takes effect, and a
+  payment is looked up by its hash after a lost answer or a restart, never sent twice
+  ([API](../API.md#lightning-payout-service), [wallet](wallet.md#lightning-payments)). Invoice parsing for
+  both sides is `glass_core::lightning`, which commits to nothing on the ledger.
 
 HTTP endpoints for these services are listed in [API.md](../API.md).
 

@@ -282,7 +282,9 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // opens it again on every reload; the completed proofs such a mailbox
 // refused for want of the note that opens them, kept until a pending handoff
 // of the same coin brings it; and the Lightning payments made through
-// the Lightning payout service.
+// the Lightning payout service. It no longer holds Lightning withdrawal
+// openings or pending payout state, and holds consensus version 22's ledger
+// roots.
 // Format 40 records the courier each card given with a payment names, and
 // keeps one record of each request a contact sent, with where its messages
 // were found, in place of the bounded received history, its decline queue
@@ -489,13 +491,7 @@ impl Withdrawal {
     /// The last known claim status, using the bridge's status names.
     pub fn state_name(&self) -> &'static str {
         match &self.outcome {
-            Some(WithdrawalOutcome::Recorded { .. })
-                if self.opening.lightning_invoice().is_some() =>
-            {
-                "paid"
-            }
             Some(WithdrawalOutcome::Recorded { .. }) => "payout_recorded",
-            Some(WithdrawalOutcome::LightningPending { .. }) => "lightning_pending",
             Some(WithdrawalOutcome::Expired) => "expired",
             Some(WithdrawalOutcome::Rejected(_)) => "rejected",
             None if self.claimed() => "acknowledged",
@@ -507,12 +503,9 @@ impl Withdrawal {
 /// How the bridge settled a withdrawal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WithdrawalOutcome {
-    /// An on-chain payout record or a verified Lightning settlement.
-    /// `recorded_at` is the Unix time the bridge recorded it.
+    /// An on-chain payout record. `recorded_at` is the Unix time the
+    /// bridge recorded it.
     Recorded { recorded_at: u64 },
-    /// The Glass coin is final, but its Lightning payment is still unpaid.
-    /// A reason may require operator recovery; the original claim is retained.
-    LightningPending { reason: Option<String> },
     /// No retained inclusion was found before the anchor became stale.
     /// On a pruned node this does not establish that it never landed.
     Expired,
@@ -592,7 +585,7 @@ impl LightningPayment {
                 } => {
                     address.eq_ignore_ascii_case(to)
                         && metadata.is_none_or(|m| {
-                            glass_core::claim::withdrawal::lnurl_metadata_hash(m) == *metadata_hash
+                            glass_core::lightning::lnurl_metadata_hash(m) == *metadata_hash
                         })
                 }
                 LightningDestination::Invoice { invoice } => invoice.eq_ignore_ascii_case(to),
@@ -2703,8 +2696,8 @@ impl<P: AccountProver> Wallet<P> {
     /// Withdraw `amount` to the destination `opening` commits to: a
     /// [`Self::send`] to the withdrawal commitment, the opening kept so the
     /// claim can be made ([`Self::withdrawal_claim`]). The caller checks the
-    /// destination, runtime invoice expiry and amount against the bridge's
-    /// policy first: a coin to a destination it cannot pay is spent and unpayable.
+    /// script and amount against the bridge's policy first: a coin to a
+    /// script it cannot pay is spent and unpayable.
     /// It also decides whether a script withdrawn to before may be used
     /// again ([`Self::withdrawn_to`]); nothing here refuses one.
     pub fn withdraw(
@@ -2712,16 +2705,9 @@ impl<P: AccountProver> Wallet<P> {
         opening: WithdrawalOpening,
         amount: Value,
     ) -> Result<Coin, WalletError> {
-        if opening
-            .onchain_script()
-            .is_some_and(|script| script.len() > glass_core::claim::withdrawal::MAX_SCRIPT_BYTES)
-        {
-            return Err(WalletError::WithdrawalScriptTooLong);
-        }
-        opening.validate().map_err(WalletError::InvalidWithdrawal)?;
         opening
-            .validate_amount(amount)
-            .map_err(WalletError::InvalidWithdrawal)?;
+            .validate()
+            .map_err(|_| WalletError::WithdrawalScriptTooLong)?;
         let coin = self.send(opening.commitment(), amount)?;
         let payment = self.last_transfer().expect("just recorded").id;
         self.withdrawals.push(Withdrawal {
@@ -2810,7 +2796,7 @@ impl<P: AccountProver> Wallet<P> {
     pub fn withdrawn_to(&self, script: &[u8]) -> Option<u64> {
         self.withdrawals
             .iter()
-            .find(|w| w.opening.onchain_script() == Some(script))
+            .find(|w| w.opening.onchain_script() == script)
             .map(|w| w.payment)
     }
 
@@ -3779,8 +3765,6 @@ pub enum WalletError {
     Balance(BalanceError),
     /// The spec relation for the transition refused it.
     Relation(RelationError),
-    /// An invalid withdrawal destination, refused before spending.
-    InvalidWithdrawal(glass_core::claim::withdrawal::LightningInvoiceError),
     /// [`Wallet::withdrawal_claim`] for a payment that is no withdrawal.
     NotAWithdrawal,
     WithdrawalScriptTooLong,
@@ -3857,9 +3841,6 @@ impl std::fmt::Display for WalletError {
                     "withdrawal script exceeds {} bytes",
                     glass_core::claim::withdrawal::MAX_SCRIPT_BYTES
                 )
-            }
-            WalletError::InvalidWithdrawal(reason) => {
-                write!(f, "invalid withdrawal destination: {reason}")
             }
             WalletError::NotAWithdrawal => write!(f, "this payment is not a withdrawal"),
             WalletError::NotFinalised => write!(
