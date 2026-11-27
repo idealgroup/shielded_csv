@@ -230,6 +230,15 @@ fn error<E: std::fmt::Display>(e: E) -> JsValue {
     js_sys::Error::new(&e.to_string()).into()
 }
 
+/// The keyfile `bytes` as an import stores them: checked to be a wallet
+/// made on `network`, and re-encoded with a fresh instance.
+fn imported_keyfile(network: &Network, bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    let mut wallet = glass_wallet::Wallet::from_keyfile(bytes).map_err(error)?;
+    network.check(&wallet).map_err(error)?;
+    wallet.renew_instance();
+    Ok(wallet.to_keyfile())
+}
+
 // Payment refusal codes come from the service error's origin and status,
 // never text supplied by a courier or another network peer. The browser uses
 // this code to pause automatic submission while retaining signed pending state.
@@ -1181,16 +1190,15 @@ impl GlassWallet {
     /// are checked first, before anything is written or replaced: they have
     /// to parse as a wallet, and as one made on `network`. A keyfile of
     /// another network, stored, could not be opened and would stand in the
-    /// way of making a new wallet.
+    /// way of making a new wallet. What is stored is the keyfile with a
+    /// fresh `instance`: an import is a new copy of the wallet, even of the
+    /// file stored here.
     pub fn import_keyfile(
         network: JsValue,
         bytes: Uint8Array,
         replace: bool,
     ) -> Result<(), JsValue> {
-        let network = parse_network(network)?;
-        let bytes = bytes.to_vec();
-        let wallet = glass_wallet::Wallet::from_keyfile(&bytes).map_err(error)?;
-        network.check(&wallet).map_err(error)?;
+        let bytes = imported_keyfile(&parse_network(network)?, &bytes.to_vec())?;
         BrowserStorage::replace_sync(&bytes, replace).map_err(error)
     }
 
@@ -1204,10 +1212,7 @@ impl GlassWallet {
         bytes: Uint8Array,
         replace: bool,
     ) -> Result<String, JsValue> {
-        let network = parse_network(network)?;
-        let bytes = bytes.to_vec();
-        let wallet = glass_wallet::Wallet::from_keyfile(&bytes).map_err(error)?;
-        network.check(&wallet).map_err(error)?;
+        let bytes = imported_keyfile(&parse_network(network)?, &bytes.to_vec())?;
         BrowserStorage::may_replace(replace).map_err(error)?;
         Ok(hex::encode(bytes))
     }
@@ -1260,6 +1265,13 @@ impl GlassWallet {
 
     pub fn identity(&self) -> Result<String, JsValue> {
         Ok(hex::encode(self.service()?.wallet().identity()))
+    }
+
+    /// Which copy of the wallet is open, as hex (`WalletService::instance`):
+    /// the same for every tab on one keyfile, and another once a restore or
+    /// an import put a copy in its place, even one of the same seed.
+    pub fn instance(&self) -> Result<String, JsValue> {
+        Ok(hex::encode(self.service()?.instance()))
     }
 
     pub fn mnemonic(&self) -> Result<Option<String>, JsValue> {

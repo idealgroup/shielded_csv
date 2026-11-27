@@ -2243,7 +2243,7 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
-format 40, which records the courier each card given with a payment names,
+format 41, which adds the keyfile's instance (below), on format 40, which records the courier each card given with a payment names,
 keeps one record of each request a contact sent (see Contacts) and records
 the contact each payment went to, on format 39's share-card setting and format
 38; format 36 adds the record of a payment a `pay` is making and the intent each
@@ -2956,7 +2956,16 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 40 records the courier each card given with a
+Wallet keyfile and backup format 41 adds the keyfile's instance
+(`Wallet::instance`, `WalletService::instance`, wasm `instance()`): 16 random
+bytes that name this copy of the wallet. Every save and reload of the keyfile
+keeps them, so two tabs on one keyfile share them; a creation, every restore
+(from the words or the backup) and every keyfile import (`import_keyfile`,
+`checked_keyfile`, which re-encode the file, the one stored here included)
+make fresh ones. A copy of the same seed put in place of another, which can
+differ in addresses, contacts, requests and history, is told apart by it,
+where the identity, which the seed derives, cannot tell them. The backup holds
+no instance, and nothing signed or proved covers it. Format 40 records the courier each card given with a
 payment names, and keeps one record of each request a contact sent, with where its
 messages were found, in place of the bounded received history, the decline queue
 and the separate tombstone list; a dropped settled record leaves a tombstone;
@@ -2996,7 +3005,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 40.
+record and require format 41.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

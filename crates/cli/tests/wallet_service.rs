@@ -2631,6 +2631,13 @@ async fn a_wallet_is_restored_from_its_words_and_its_backup() {
     // beyond the backup's as issued.
     let mut restored = restore(&words).await.unwrap();
     assert_eq!(restored.wallet().mnemonic(), alice.wallet().mnemonic());
+    // Another copy of the wallet, of the same seed: a fresh instance, which
+    // a second restore from the same words changes again.
+    assert_ne!(restored.instance(), alice.instance());
+    assert_ne!(
+        restore(&words).await.unwrap().instance(),
+        restored.instance()
+    );
     assert_eq!(
         restored.wallet().pending_sigil(),
         alice.wallet().pending_sigil()

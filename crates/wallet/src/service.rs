@@ -1741,6 +1741,13 @@ impl<P: AccountProver> WalletService<P> {
         Ok(service)
     }
 
+    /// Which copy of the wallet this is ([`Wallet::instance`]): kept by
+    /// every save and by [`Self::reopen`], fresh after every creation,
+    /// restore and keyfile import.
+    pub fn instance(&self) -> [u8; 16] {
+        self.wallet.instance()
+    }
+
     /// Reopen a newer shared keyfile as part of this live session.
     /// Unlike a fresh [`Self::open`], a metadata-only reload retains whether
     /// the session already uploaded (or still owes) a backup. Real wallet
