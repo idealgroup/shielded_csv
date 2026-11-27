@@ -620,12 +620,6 @@ impl std::str::FromStr for DetachedHandoff {
 mod tests {
     use super::*;
     use crate::request::Chain;
-    use glass_core::claim::coin::{Coin, SentCoinsRoot};
-    use glass_core::ledger::{
-        StateRoot,
-        accumulator::{Accumulator, AppendOnlyAccumulator, SentCoins},
-    };
-    use glass_core::relations::coin::{CoinProof, CoinRelationProof};
     use glass_core::resource::id::IDSeed;
     use glass_core::resource::value::Value;
 
@@ -647,24 +641,8 @@ mod tests {
     }
 
     fn handoff() -> CoinHandoff {
-        let coin = Coin {
-            identifier: [1; 32],
-            recipient: card(1).0.opening.address(),
-            amount: Value(3),
-            anchor: StateRoot::empty(),
-        };
-        let mut mmr = SentCoins::default();
-        mmr.append(coin.outgoing_leaf());
-        CoinHandoff::Proof(Box::new(CoinProof {
-            coin,
-            index: 0,
-            opening: mmr.get_inclusion_proof_as_of(0, 1).unwrap(),
-            sent_root: SentCoinsRoot(mmr.get_root()),
-            sent_count: 1,
-            anchor: StateRoot([3; 32]),
-            uniqueness_window: glass_core::parameters::UNIQUENESS_WINDOW,
-            proof: CoinRelationProof,
-        }))
+        let payment = glass_core::testing::payment(&[(card(1).0.opening.address(), Value(3))]);
+        CoinHandoff::Coin(Box::new(payment.coin(0)))
     }
 
     #[test]
@@ -880,14 +858,14 @@ mod tests {
             &other_key.derive_pubkey(),
             &handoff
         ));
-        let CoinHandoff::Proof(mut altered) = handoff else {
+        let CoinHandoff::Coin(mut altered) = handoff else {
             unreachable!();
         };
         altered.coin.amount = Value(4);
         assert!(!verifies(
             recipient.mailbox(),
             &sender,
-            &CoinHandoff::Proof(altered)
+            &CoinHandoff::Coin(altered)
         ));
     }
 

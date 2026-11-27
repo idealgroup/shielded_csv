@@ -808,7 +808,7 @@ impl Proofs {
         ))
     }
 
-    /// Open the newest history leaf under the exclusion root `end`, attested
+    /// Open the newest history leaf under `end`, a pending sigil's anchor, attested
     /// here: by the signature the service relays with the opening, as any
     /// root a proof stands under is, and by the validator itself only if it
     /// relays none that verifies. The same-root range is one tile, and the

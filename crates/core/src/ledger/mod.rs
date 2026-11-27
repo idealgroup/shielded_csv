@@ -323,13 +323,18 @@ pub struct LedgerRef {
 }
 
 impl LedgerRef {
+    /// The ledger of [`StateRoot::genesis_of`] `network`.
+    pub fn genesis_of(network: &NetworkId) -> Self {
+        let mut history = History::default();
+        history.append(genesis_leaf(network));
+        let (root, n) = history.reference_at(1).expect("one leaf");
+        Self { root, n }
+    }
+
     /// The ledger of [`StateRoot::genesis`].
     #[cfg(any(test, feature = "testing"))]
     pub fn genesis() -> Self {
-        let mut history = History::default();
-        history.append(genesis_leaf(&NetworkId::unbound()));
-        let (root, n) = history.reference_at(1).expect("one leaf");
-        Self { root, n }
+        Self::genesis_of(&NetworkId::unbound())
     }
 }
 
@@ -438,6 +443,16 @@ impl BlockCommitment {
             self.ordinal,
             &self.history_proof,
         )
+    }
+
+    /// The ledger this block is the newest of, read off its opening under
+    /// any later one ([`tree::Path::newest`]): where an Exclude step whose
+    /// last tile is this block moves the anchor.
+    pub fn ledger(&self) -> LedgerRef {
+        LedgerRef {
+            root: self.history_proof.path.newest().root(&self.leaf()),
+            n: self.ordinal + 1,
+        }
     }
 }
 

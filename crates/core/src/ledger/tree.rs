@@ -116,6 +116,30 @@ impl Path {
     pub fn verifies<const D: usize>(&self, root: &Digest, leaf: &Digest) -> bool {
         self.siblings.len() == D && in_range::<D>(self.index) && self.root(leaf) == *root
     }
+
+    /// This position's path in the prefix of the tree that ends at it: the
+    /// siblings right of the path, which hold only later positions, emptied.
+    /// The siblings left of it are the prefix's own.
+    pub fn newest(&self) -> Path {
+        Path {
+            index: self.index,
+            siblings: self
+                .siblings
+                .iter()
+                .enumerate()
+                .map(|(level, siblings)| {
+                    let d = digit(self.index, level);
+                    std::array::from_fn(|s| {
+                        if s < d {
+                            siblings[s]
+                        } else {
+                            empty_root(level)
+                        }
+                    })
+                })
+                .collect(),
+        }
+    }
 }
 
 /// Digests in memory or in a flat file.

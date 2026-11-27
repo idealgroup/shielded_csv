@@ -341,11 +341,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn root_consistency_round_trips_and_advances_a_wallet_anchor() {
-        use crate::Wallet;
+    async fn root_consistency_round_trips_and_chains_two_roots() {
+        use glass_core::ledger::accumulator::{AppendOnlyAccumulator, History};
 
-        // A vRPC at 3 nullifier-bearing blocks, and a wallet anchored to the
-        // root as of block 1.
+        // A vRPC at 3 nullifier-bearing blocks.
         let mut vrpc = Vrpc::new_for_testing(VrpcConfig {
             uniqueness_window: 2,
             max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
@@ -357,15 +356,6 @@ mod tests {
         vrpc.ingest_block(3, [bundle(&[sigil(3)])]);
         let root_at_3 = vrpc.non_inclusion(sigil(99).nullifier()).root;
 
-        let mut rng: rand::rngs::StdRng = rand::make_rng();
-        let mut wallet = Wallet::generate(&mut rng);
-        let from_genesis = vrpc
-            .root_consistency_between(&StateRoot::genesis(), &root_at_1)
-            .unwrap();
-        wallet
-            .update_ledger_state(root_at_1, &from_genesis.proof)
-            .unwrap();
-
         let base = spawn_router(server::router(
             Arc::new(Mutex::new(vrpc)),
             Default::default(),
@@ -374,17 +364,18 @@ mod tests {
         .await;
         let client = VrpcClient::new(base, Consensus::new(MAX_ANCHOR_AGE, 2));
 
-        // Fetch the consistency proof over HTTP and advance the wallet's anchor
-        // to the block-3 root — a genuine append-only successor.
+        // Fetch the consistency proof over HTTP: the block-3 root is a
+        // genuine append-only successor of the block-1 root.
         let consistency = client
             .root_consistency_between(&root_at_1, &root_at_3)
             .await
             .unwrap()
             .unwrap();
-        wallet
-            .update_ledger_state(root_at_3, &consistency.proof)
-            .unwrap();
-        assert_eq!(wallet.ledger_state(), root_at_3);
+        assert!(History::verify_consistency(
+            &root_at_3.digest(),
+            &root_at_1.digest(),
+            &consistency.proof
+        ));
 
         // A caller that takes only a short extension is refused a longer
         // one rather than sent it.
@@ -413,11 +404,10 @@ mod tests {
 
         // A forged target root the proof does not attest is refused.
         let forged = StateRoot([9u8; 32]);
-        assert!(
-            wallet
-                .clone()
-                .update_ledger_state(forged, &consistency.proof)
-                .is_err()
-        );
+        assert!(!History::verify_consistency(
+            &forged.digest(),
+            &root_at_1.digest(),
+            &consistency.proof
+        ));
     }
 }

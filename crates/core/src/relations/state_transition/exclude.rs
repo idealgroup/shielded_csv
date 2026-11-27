@@ -54,6 +54,22 @@ pub struct Exclusion {
     pub tiles: [HistoricalNonInclusion; EXCLUSION_TILES],
 }
 
+impl Exclusion {
+    /// The step to `to` over `tiles`, oldest first, padded to
+    /// [`EXCLUSION_TILES`] by repeating the first (see the module docs).
+    /// `None` for no tiles or too many.
+    pub fn padded(to: LedgerRef, chain: Chain, tiles: &[HistoricalNonInclusion]) -> Option<Self> {
+        let pad = EXCLUSION_TILES.checked_sub(tiles.len())?;
+        let first = tiles.first()?;
+        let mut padded = std::iter::repeat_n(first, pad).chain(tiles).cloned();
+        Some(Self {
+            to,
+            chain,
+            tiles: std::array::from_fn(|_| padded.next().expect("three tiles")),
+        })
+    }
+}
+
 /// The check [`Mock`]'s Exclude makes.
 pub(crate) fn check(
     state: &Account,
@@ -217,6 +233,32 @@ mod tests {
         let newer = step.chain.newer(&state.ledger_state, &step.to).unwrap();
         claimed.exclude(step.to, newer);
         claimed
+    }
+
+    /// A step pads its tiles by repeating the first, and takes one to three;
+    /// a tile names the ledger it is the newest block of from its opening
+    /// under a later one.
+    #[test]
+    fn a_step_pads_its_tiles_and_a_tile_names_its_ledger() {
+        let vrpc = vrpc(12);
+        let to = at(&vrpc, 13);
+        let tiles = [3, 7, 11, 12].map(|ordinal| tile(&vrpc, key(), ordinal, &to));
+        let chain = Chain::Extends(HistoryExtension::default());
+        let padded = Exclusion::padded(to, chain.clone(), &tiles[3..]).unwrap();
+        assert_eq!(
+            padded.tiles,
+            [tiles[3].clone(), tiles[3].clone(), tiles[3].clone()]
+        );
+        let padded = Exclusion::padded(to, chain.clone(), &tiles[1..3]).unwrap();
+        assert_eq!(
+            padded.tiles,
+            [tiles[1].clone(), tiles[1].clone(), tiles[2].clone()]
+        );
+        assert_eq!(Exclusion::padded(to, chain.clone(), &[]), None);
+        assert_eq!(Exclusion::padded(to, chain, &tiles), None);
+        // Block 7's opening under the tip names the ledger after it.
+        assert_eq!(tiles[1].block.ledger(), at(&vrpc, 8));
+        assert_eq!(tiles[3].block.ledger(), to);
     }
 
     /// A dormant account catches up over 12 blocks in two steps, and an
