@@ -20,7 +20,9 @@
 // through `bound`, which refuses (`walletChanged`) before it touches the
 // wallet if another is installed, another copy of the same seed included.
 // `owner` is the identity the withdrawal tokens are kept under.
-export function createWithdrawals({ serialized, bound, requireWallet, viewOf, available, chain, bridge }) {
+// `attempt(view, call)` is the wallet driver's: `call(wallet)` in that
+// wallet's turn, its failure carrying what it made (`paymentOutcome`).
+export function createWithdrawals({ serialized, bound, attempt, requireWallet, viewOf, available, chain, bridge }) {
   return {
     available,
     // The bridge's URL, which resolves Lightning addresses.
@@ -51,7 +53,9 @@ export function createWithdrawals({ serialized, bound, requireWallet, viewOf, av
     // the receipt is held; `list` makes it later otherwise. `reuse` is the
     // user's choice, after Send's warning, to withdraw to a Bitcoin address
     // the wallet has withdrawn to before; without it the wallet refuses one.
-    withdraw: (view, to, sats, token, reuse = false) => bound(view, (wallet) => wallet.withdraw(String(to), BigInt(sats), token ?? undefined, 0, reuse === true)),
+    // A failure says what this attempt made (`paymentOutcome`: "made",
+    // "not-made" or "unknown"), as a payment's does.
+    withdraw: (view, to, sats, token, reuse = false) => attempt(view, (wallet) => wallet.withdraw(String(to), BigInt(sats), token ?? undefined, 0, reuse === true)),
     // Every withdrawal after asking the bridge about each and claiming any
     // not with it, with `token` for one whose own was refused.
     list: (view, token) => bound(view, (wallet) => wallet.withdrawals(token ?? undefined)),
@@ -264,12 +268,13 @@ export async function settleTokens({ tokens, owner, gate, used, lock = (fn) => f
   });
 }
 
-// Whether a failed withdrawal made its coin: the wallet names the payment
-// in every error it raises once the withdrawal is in it (`withdrawalId`).
-// This is about the one attempt, so a payment another tab of the wallet
-// made meanwhile neither hides a failure that made nothing nor is taken
-// for this one's coin.
-const madeCoin = (error) => error?.withdrawalId != null;
+// What a failed withdrawal made, as the wallet says for this one attempt
+// (`paymentOutcome`, carried by `withdraw`): "made", "not-made", or
+// "unknown" where it could not say (its answer was lost, or the turn failed
+// after it was asked). Never inferred from a payment id or the history: a
+// coin made and then not reported still stands, and a payment another tab
+// made meanwhile is not this one's. A failure that says nothing is unknown.
+const outcomeOf = (error) => (["made", "not-made", "unknown"].includes(error?.paymentOutcome) ? error.paymentOutcome : "unknown");
 
 // Make a withdrawal, at a bridge with a post gate with the next kept token
 // the bridge will take. `withdraw(token)` makes it; `used(token)` asks the
@@ -283,24 +288,25 @@ const madeCoin = (error) => error?.withdrawalId != null;
 // With none left, nothing is made (`noTokens`). `hold(token, fn)` keeps the
 // token's own lock for the length of the attempt ([`tokenLocks`]).
 //
-// Any other failure is thrown on with `withdrawalMade` saying whether this
-// attempt's coin was made, for the caller to show a failure or follow the
-// payment. The token went with the coin if so. If not, the wallet is asked
-// about this token alone, and it is given back when the wallet knows of no
-// withdrawal with it; it stays taken if the wallet cannot be asked. When
-// the wallet could not tell from storage whether the coin was kept
-// (`reviewPayment`), the token stays reserved: `settleTokens` settles it
-// from the stored wallet once nobody holds it.
+// Any other failure is thrown on with `withdrawalOutcome` (and
+// `withdrawalMade`, whether it is "made"), for the caller to show a failure,
+// follow the payment, or, where it is "unknown", offer nothing again: a
+// second attempt could pay twice. The token went with a coin made. For one
+// not made, the wallet is asked about this token alone, and it is given
+// back when the wallet knows of no withdrawal with it; it stays taken if the
+// wallet cannot be asked. For one whose outcome is unknown the token stays
+// reserved: `settleTokens` settles it from the stored wallet once nobody
+// holds it.
 export async function withdrawWithTokens({ withdraw, used, tokens, owner, gate, lock = (fn) => fn(), hold = (_token, fn) => fn() }) {
-  const failed = (error, made) => {
-    if (error && typeof error === "object") error.withdrawalMade = made;
+  const failed = (error, outcome) => {
+    if (error && typeof error === "object" && Object.isExtensible(error)) Object.assign(error, { withdrawalOutcome: outcome, withdrawalMade: outcome === "made" });
     return error;
   };
   if (!gate) {
     try {
       return await withdraw(null);
     } catch (e) {
-      throw failed(e, madeCoin(e));
+      throw failed(e, outcomeOf(e));
     }
   }
   for (;;) {
@@ -322,21 +328,30 @@ export async function withdrawWithTokens({ withdraw, used, tokens, owner, gate, 
       });
       return taken;
     });
-    if (!token) throw failed(Object.assign(new Error("This post's withdrawals are used up"), { noTokens: true }), false);
+    if (!token) throw failed(Object.assign(new Error("This post's withdrawals are used up"), { noTokens: true }), "not-made");
+    // The token store is this browser's bookkeeping: a write to it that
+    // fails never stands in for what the wallet said. The token stays
+    // reserved then, for `settleTokens` to settle from the wallet's record.
+    const keep = (write) => { try { write(); } catch {} };
     try {
       const result = await withdraw(token);
-      tokens.spend(owner, gate, token);
+      keep(() => tokens.spend(owner, gate, token));
       return result;
     } catch (e) {
-      if (e?.tokenRefused) {
-        tokens.spend(owner, gate, token);
+      const outcome = outcomeOf(e);
+      if (e?.tokenRefused && outcome === "not-made") {
+        keep(() => tokens.spend(owner, gate, token));
         continue;
       }
-      if (e?.reviewPayment && !madeCoin(e)) throw failed(e, false);
-      const went = madeCoin(e) ? true : await used(token).catch(() => null);
-      if (went === true) tokens.spend(owner, gate, token);
-      else if (went === false) tokens.release(owner, gate, token);
-      throw failed(e, went === true);
+      if (outcome === "made") {
+        keep(() => tokens.spend(owner, gate, token));
+        throw failed(e, outcome);
+      }
+      if (outcome === "unknown") throw failed(e, outcome);
+      const went = await used(token).catch(() => null);
+      if (went === true) keep(() => tokens.spend(owner, gate, token));
+      else if (went === false) keep(() => tokens.release(owner, gate, token));
+      throw failed(e, outcome);
     } finally {
       done();
       await holding;

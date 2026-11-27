@@ -48,8 +48,9 @@ function wasmWallet({ pending = true, identity = "wallet-a", instance = "copy-1"
       state.receipt = true;
       return { ids: [rows.length - 1], already_published: false };
     },
-    async pay() { calls.pay++; addPending(); return w.publish(); },
-    async give() { calls.give++; addPending(); return w.publish(); },
+    // A refusal after the coin was made, as the wasm's: made, as it says.
+    async pay() { calls.pay++; addPending(); return w.publish().catch((e) => { throw Object.assign(e, { paymentOutcome: "made" }); }); },
+    async give() { calls.give++; addPending(); return w.publish().catch((e) => { throw Object.assign(e, { paymentOutcome: "made" }); }); },
     async ratchet(observeOnly) {
       calls.observeOnly = observeOnly;
       calls.ratchet++;

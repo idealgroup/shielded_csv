@@ -58,7 +58,7 @@ for (const batch of [false, true]) {
     let release, entered;
     const waiting = new Promise((resolve) => { release = resolve; });
     const started = new Promise((resolve) => { entered = resolve; });
-    const original = new Error("Insufficient balance");
+    const original = Object.assign(new Error("Insufficient balance"), { paymentOutcome: "not-made" });
     const b = sharedWallet({ pay: async (items, rows) => {
       if (items[0].to === "refused") {
         entered();
@@ -85,22 +85,32 @@ for (const batch of [false, true]) {
   });
 }
 
-test("a payment's new history id survives a lost reply even when the history count is unchanged", async () => {
-  const original = new Error("Publisher reply lost");
-  const b = sharedWallet({ pay: async (_items, rows) => {
-    rows.splice(0, 1, { id: "this-payment", direction: "sent" });
-    throw original;
-  } });
+test("a payment the wallet says it made is made, whatever the history shows", async () => {
+  const original = Object.assign(new Error("Publisher reply lost"), { paymentOutcome: "made" });
+  let reads = 0;
+  const b = sharedWallet({ history: (rows) => { reads++; return rows; }, pay: async () => { throw original; } });
   const error = await refusal(createWalletDriver(b.options).pay(VIEW, I("alice", 3)));
   assert.equal(error.paymentOutcome, "made");
   assert.equal(error.cause, original);
+  assert.equal(reads, 0, "the history is not read to decide it");
 });
+
+for (const refusal_ of ["disclosureChanged", "requestAlreadySettled", "paidIntents", "paymentInterrupted"]) {
+  test(`a typed refusal (${refusal_}) made nothing, even where the history cannot be read`, async () => {
+    const original = Object.assign(new Error("refused"), { [refusal_]: refusal_ === "paidIntents" ? ["q1"] : true, paymentOutcome: "not-made" });
+    const b = sharedWallet({ history: () => { throw new Error("History unavailable"); }, pay: async () => { throw original; } });
+    const error = await refusal(createWalletDriver(b.options).payMany(VIEW, [I("alice", 3)]));
+    assert.equal(error.paymentOutcome, "not-made");
+    assert.equal(error[refusal_] !== undefined, true, "its kind stays on the failure");
+  });
+}
 
 test("SDK payment ids establish a made payment despite unreadable history and a frozen error", async () => {
   const original = new Error("Publisher storage refused the signed payment");
   Object.defineProperties(original, {
     paymentIds: { value: [41, 42], enumerable: false },
     publisherCode: { value: "PersistenceRequired", enumerable: false },
+    paymentOutcome: { value: "made", enumerable: false },
   });
   Object.freeze(original);
   const b = sharedWallet({
@@ -119,25 +129,19 @@ test("SDK payment ids establish a made payment despite unreadable history and a 
   assert.deepEqual(error.paymentIds, [41, 42]);
   assert.equal(error.cause, original);
   assert.equal(recorded, original, "publication pause classification still receives the SDK's original error");
-  assert.equal(Object.hasOwn(original, "paymentOutcome"), false);
 });
 
-for (const failedRead of ["before", "after", "both"]) {
-  test(`an unreadable ${failedRead} history snapshot leaves a failed payment outcome unknown`, async () => {
-    let reads = 0;
-    const b = sharedWallet({
-      history: (rows) => {
-        reads++;
-        if (failedRead === "both" || (failedRead === "before" ? reads === 1 : reads === 2)) throw new Error("History unavailable");
-        return rows;
-      },
-      pay: async () => { throw new Error("The payment's result could not be read"); },
-    });
-    const error = await refusal(createWalletDriver(b.options).payMany(VIEW, [I("alice", 3)]));
-    assert.equal(error.paymentOutcome, "unknown");
-    assert.equal(b.calls(), 1);
+test("a failure that does not say what it made is unknown, and the history is not read", async () => {
+  let reads = 0;
+  const b = sharedWallet({
+    history: (rows) => { reads++; return rows; },
+    pay: async () => { throw new Error("The payment's result could not be read"); },
   });
-}
+  const error = await refusal(createWalletDriver(b.options).payMany(VIEW, [I("alice", 3)]));
+  assert.equal(error.paymentOutcome, "unknown");
+  assert.equal(b.calls(), 1);
+  assert.equal(reads, 0);
+});
 
 test("losing old history ids without any new id does not establish that nothing was made", async () => {
   const b = sharedWallet({ pay: async (_items, rows) => {
@@ -272,7 +276,7 @@ test("the browser defers direct handoffs until sharing", async () => {
 
 test("a payment requiring reconciliation keeps its intent despite unchanged history", async () => {
   const b = sharedWallet({ pay: async () => {
-    throw Object.assign(new Error("Review payment history"), { reviewPayment: true });
+    throw Object.assign(new Error("Review payment history"), { reviewPayment: true, paymentOutcome: "unknown" });
   } });
   const error = await refusal(createWalletDriver(b.options).pay(VIEW, I("alice", 3)));
   assert.equal(error.paymentOutcome, "unknown");
@@ -282,7 +286,7 @@ test("a payment refused as paid under its intents made nothing now", async () =>
   let seen;
   const b = sharedWallet({ pay: async (...args) => {
     seen = args;
-    throw Object.assign(new Error("already paid"), { paidIntents: ["q1"], paymentIdsPaid: [0] });
+    throw Object.assign(new Error("already paid"), { paidIntents: ["q1"], paymentIdsPaid: [0], paymentOutcome: "not-made" });
   } });
   const error = await refusal(createWalletDriver(b.options).pay(VIEW, I("alice", 3, { id: "q1" })));
   assert.equal(seen[0][0].intent, "q1");
@@ -321,4 +325,33 @@ test("a row's payment names where it was listed, frozen with its intent, for the
   assert.deepEqual(seen.map((item) => item.require_unpaid), [true, true]);
   // A listing that names neither is no intent.
   assert.throws(() => I("alice", 3, { listed: { elsewhere: {} } }), TypeError);
+});
+
+test("a spend through `attempt` carries the wallet's outcome, and a turn failing after it is unknown", async () => {
+  const b = sharedWallet();
+  const driver = createWalletDriver(b.options);
+  // Made, though nothing names the payment (its result could not be read).
+  const made = await refusal(driver.attempt(VIEW, async () => { throw Object.freeze(Object.assign(new Error("serialize"), { paymentOutcome: "made" })); }));
+  assert.equal(made.paymentOutcome, "made");
+  const untyped = await refusal(driver.attempt(VIEW, async () => { throw new Error("lost"); }));
+  assert.equal(untyped.paymentOutcome, "unknown");
+  const replaced = await refusal(driver.attempt(makeView("wallet-a", "copy-2", 1), () => assert.fail("not asked")));
+  assert.equal(replaced.paymentOutcome, "not-made");
+});
+
+test("a funded gift returns its link though the wallet turn fails as it ends", async () => {
+  const b = sharedWallet();
+  b.wallet.give = async () => ({ ids: [1] });
+  const locked = b.options.locked;
+  // The lock's own work after the body (sharing the saved keyfile) fails.
+  const driver = createWalletDriver({
+    ...b.options, defaultCourier: "https://courier.test", ensureReady: async () => {}, giftSecret: () => "secret",
+    locked: (fn) => locked(fn).then(() => { throw new Error("Sharing the saved keyfile failed"); }),
+  });
+  let kept = null;
+  assert.equal(await driver.giveGift(VIEW, 5, (secret) => { kept = secret; }), "secret");
+  assert.equal(kept, "secret");
+  // Unfunded, the failure stands.
+  b.wallet.give = async () => { throw Object.assign(new Error("refused"), { paymentOutcome: "not-made" }); };
+  await assert.rejects(driver.giveGift(VIEW, 5, () => {}), /Sharing the saved keyfile failed|refused/);
 });

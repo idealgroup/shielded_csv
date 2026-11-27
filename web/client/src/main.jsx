@@ -21,7 +21,6 @@ import { keptView, ownerOf, sameView } from "./wallet-view.js";
 import { intentFor, keptIntent, makeIntent } from "./payment-intent.js";
 import { contactAddresses } from "./contact-book.js";
 import { createRequestActions, createRequestHistory } from "./request-history.js";
-import { useRequestPayments } from "./use-request-payments.js";
 import { useKeypadKeyboard } from "./use-keypad-keyboard.js";
 import { FAUCET_WELCOME_KEY, removeSavedRequest } from "./wallet-metadata.js";
 import { createGivenGiftStore } from "./given-gifts.js";
@@ -64,9 +63,9 @@ const sameShown = (a, b) => a === b || sameView(a, b);
 const CACHE_KEY = "glass_app_cache";
 const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
 // Requests made with an amount, newest first:
-// `[{ request, address, amount, memo, created, paid, payments }]`, where
-// `payments` is what each transfer to it brought, by transfer id, and `paid`
-// their sum.
+// `[{ request, address, amount, memo, created }]`. How each stands is the
+// wallet's to say (`requestStatus`), not kept here; an entry an earlier
+// version saved may still carry its own `paid` and `payments`, unread.
 const REQUESTS_KEY = "glass_requests";
 // The request Request shows, kept across tabs and reloads (its `request`).
 const SHOWN_REQUEST_KEY = "glass_shown_request";
@@ -2466,7 +2465,15 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
     const reject = (failure) => {
       if (current.closed || attempt.current !== current) return;
       current.closed = true;
-      const { reason, removedQueued, sentPayments, payeeChanged, scriptReused, queue, disclosureChanged } = typeof failure === "string" ? { reason: failure } : failure ?? {};
+      const { reason, removedQueued, sentPayments, payeeChanged, scriptReused, queue, disclosureChanged, paymentInterrupted } = typeof failure === "string" ? { reason: failure } : failure ?? {};
+      // Refused, once, over an earlier payment cut short after it signed:
+      // nothing was made now, but another slide would not be refused again
+      // and could pay twice. Send closes, as after a handoff, and Activity's
+      // banner says to check the earlier one first.
+      if (paymentInterrupted) {
+        onDone();
+        return;
+      }
       removeQueuedPayments(removedQueued, sentPayments);
       setSubmitting(false);
       // The wallet refused a Bitcoin address as already withdrawn to, which
@@ -3288,11 +3295,21 @@ function Typed({ text }) {
   );
 }
 
-function requestState(entry) {
-  const paid = entry.paid ?? 0;
-  if (!entry.amount) return paid > 0 ? "Paid" : "Open";
-  if (paid >= entry.amount) return "Paid";
-  return paid > 0 ? `${formatBtc(paid)} paid` : "Open";
+// How a request of this wallet's own stands, as the wallet reads its
+// history (`status`, from `request_status`): paid, part of it paid, or
+// open, each only as the wallet said it. One the wallet could not read
+// (null) is Status unavailable, never Open: a request it said was paid
+// does not turn open because a later read failed. One not read yet
+// (undefined) is Checking. A wallet restored from a backup that lacks a
+// payment shows it as that history has it.
+function requestState(status) {
+  if (status === undefined) return "Checking";
+  if (status?.status === "paid") return "Paid";
+  // `received` is a decimal string, which may be past what a number holds
+  // exactly: shown to the nearest it can be, as any amount is.
+  if (status?.status === "partly_paid") return `${formatBtc(Number(status.received))} paid`;
+  if (status?.status === "open") return "Open";
+  return "Status unavailable";
 }
 
 // Request: two modes, remembered in this browser (`REQUEST_MODE_KEY`). QR
@@ -4773,8 +4790,8 @@ const subOf = (text, tone = "") => <div className={`text-[12px] ${tone}`}>{text}
 
 // A request asked: Show QR opens it on Request, and Remove takes it off the
 // list (a payment to it still arrives).
-function requestRow(entry, { onShow, onRemove }) {
-  const state = requestState(entry);
+function requestRow(entry, { status, onShow, onRemove }) {
+  const state = requestState(status);
   return {
     title: state === "Paid" ? "Request paid" : "You requested",
     meta: [timeAgo(entry.created), entry.memo].filter(Boolean).join(" · "),
@@ -5025,7 +5042,7 @@ function FaucetHistoryRow({ ref, entry, context, ...row }) {
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order). A tap opens a row's actions; one row at a time.
-function History({ transfers: paying, queued, gifts, requests, contactRows, introduced = [], contacts = [], rowPayments = {}, balance = null, paidRequests, price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onPayNow, onAcceptIntroduction, onDismissIntroduction, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onCancelRequested, onHideRequested, onRetryFaucet, onUnlockWithdrawals, onName }) {
+function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], contacts = [], rowPayments = {}, balance = null, paidRequests, price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onPayNow, onAcceptIntroduction, onDismissIntroduction, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onCancelRequested, onHideRequested, onRetryFaucet, onUnlockWithdrawals, onName }) {
   const [openId, setOpenId] = useState(null);
   const [naming, setNaming] = useState(null);
   // A name form's field, focused in the tap that opens it, keyboard and all
@@ -5056,6 +5073,27 @@ function History({ transfers: paying, queued, gifts, requests, contactRows, intr
   const given = [...gifts].reverse().map((g) => {
     const here = wallet.givenHere(g);
     const funding = paying.find((t) => t.direction === "OUTGOING" && t.counterparty === g.address);
+    // Whether it was paid is the wallet's to say (`giftFunding`, its whole
+    // history read for the gift's address: true, false, null where it
+    // could not be read, undefined before it is), or the courier's, which
+    // holds the proof of one that was (`ready`, `claimed`). The browser
+    // keeps no mark of its own: a gift is saved before it is paid, and only
+    // the wallet knows whether it then was. Its link is offered only once
+    // it was; its record and secret stay until the user removes it.
+    const said = giftFunding[g.address];
+    const giving = givingGifts.has(g.address);
+    const funded = said === true || g.status === "ready" || g.status === "claimed";
+    // A payment absent from a wallet's history says the gift was not paid
+    // only if that wallet is the very copy that made it (`owner`, its
+    // identity, and `instance`, its keyfile's): the records are this
+    // browser's, the wallet open may be another, or an older copy of the
+    // same seed whose history predates the payment, and a record from
+    // before they named their wallet names none. Otherwise its payment is
+    // unknown here.
+    const refused = !funded && !giving && said === false
+      && typeof g.owner === "string" && g.owner === walletIdentity
+      && typeof g.instance === "string" && g.instance === walletInstance;
+    const elsewhere = !funded && !giving && said === false && !refused;
     return {
       id: funding?.id ?? `gift-${g.id}`,
       direction: "OUTGOING",
@@ -5064,14 +5102,16 @@ function History({ transfers: paying, queued, gifts, requests, contactRows, intr
       created: g.created,
       // Past the courier's 7 days its status may not be told any more: the
       // row stands as last known, and says the link may not work.
-      memo: g.status === "claimed" ? "" : here === false ? "Its link no longer works here" : giftOld(g) ? "Not claimed in 7 days: its link may no longer work." : "Not claimed yet. Copy the link to share it.",
+      memo: g.status === "claimed" ? "" : here === false ? "Its link no longer works here" : giving ? "Sending the gift's payment." : refused ? "Not funded: the wallet sent nothing. Remove it." : elsewhere ? "Not paid from this wallet: it may be another's. Its link waits for that." : !funded ? (said === null ? "Its payment could not be checked: the link is offered once it is." : "Checking its payment.") : giftOld(g) ? "Not claimed in 7 days: its link may no longer work." : "Not claimed yet. Copy the link to share it.",
       gift: g,
       giftHere: here,
+      giftFunded: funded,
+      giftRefused: refused,
     };
   });
   // One payment, one row: a request of this wallet's own that was paid is
   // the payment's row, and the transfer that funds a gift is the gift's.
-  const asked = new Map(requests.filter((entry) => !entry.faucet && requestState(entry) === "Paid").map((entry) => [entry.address, entry]));
+  const asked = new Map(requests.filter((entry) => !entry.faucet && requestStatus[entry.request]?.status === "paid").map((entry) => [entry.address, entry]));
   const transfers = paying
     .filter((t) => !(t.direction === "OUTGOING" && gifts.some((g) => g.address === t.counterparty)))
     .map((t) => (paidRequests[t.id] ? { ...t, paidRequest: paidRequests[t.id] } : t.direction === "INCOMING" && asked.has(t.counterparty) ? { ...t, ownRequest: asked.get(t.counterparty) } : t));
@@ -5107,7 +5147,7 @@ function History({ transfers: paying, queued, gifts, requests, contactRows, intr
               const context = { busy: faucetBusy, welcomeAvailable, coordinationAvailable, onRetry: () => onRetryFaucet(tx.asked), onRemove: () => onRemoveRequest(tx.asked) };
               return <FaucetHistoryRow key={tx.id} {...common} entry={tx.asked} context={context} />;
             }
-            if (tx.asked) return <HistoryRow key={tx.id} {...common} {...requestRow(tx.asked, { onShow: () => onShowRequest(tx.asked), onRemove: () => onRemoveRequest(tx.asked) })} />;
+            if (tx.asked) return <HistoryRow key={tx.id} {...common} {...requestRow(tx.asked, { status: requestStatus[tx.asked.request], onShow: () => onShowRequest(tx.asked), onRemove: () => onRemoveRequest(tx.asked) })} />;
             if (tx.contactRequest) {
               const entry = tx.contactRequest;
               return <HistoryRow key={tx.id} {...common} {...contactRequestRow(entry, { payment: rowPayments[entry.request], onPay: () => onPay(entry.request, { requireUnpaid: true, listed: { received: { contact: entry.contact, hash: entry.hash } } }), onDecline: () => onDismissRequested(entry), onCancel: pendingContacts.has(entry.contact) ? null : () => onCancelRequested(entry), onHide: () => onHideRequested(entry) })} />;
@@ -5148,11 +5188,16 @@ function History({ transfers: paying, queued, gifts, requests, contactRows, intr
                 </>
               );
             } else if (tx.gift) {
+              // One the wallet never funded has no link to share, and goes
+              // without the warning a funded one gets.
+              // Removing one not claimed asks first, refused or not: the
+              // record holds its secret, and it may be this browser's only
+              // copy of a gift another wallet paid.
               const received = tx.gift.status === "claimed" || tx.giftHere === false;
-              const unverified = tx.giftHere === undefined;
+              const unverified = tx.giftHere === undefined && !tx.giftRefused;
               actions = (
                 <>
-                  {!received && <CopyLinkAction value={giftUrl(tx.gift.secret)} disabled={unverified} />}
+                  {!received && !tx.giftRefused && tx.giftFunded && <CopyLinkAction value={giftUrl(tx.gift.secret)} disabled={unverified} />}
                   {!(unverified && !received) && (
                     <BarAction
                       icon={DELETE_ICON}
@@ -5543,9 +5588,63 @@ export function App() {
     writeJson(SHOWN_REQUEST_KEY, request);
     setShownRequest(request);
   };
-  // Storage failures while matching payments leave the wallet open and
-  // expose a retry, while asks still require persistence before sending.
-  const { error: requestHistoryError, retry: retryRequestHistory, flush: reconcileRequestPayments } = useRequestPayments(requestHistory, transfers, JSON.stringify([metadataIdentity, walletGeneration.current]));
+  // How this wallet's own requests stand, as the wallet reads its history
+  // (`requestStatus`): kept for the view it was read under, and read again
+  // with each history read.
+  const [requestStatusShown, setRequestStatus] = useState({ view: null, of: {} });
+  const requestStatus = sameShown(requestStatusShown.view, walletView) ? requestStatusShown.of : {};
+  const requestsNow = useRef(requests);
+  requestsNow.current = requests;
+  // The wallet's saved lists could not be read: its metadata did not
+  // activate (browser storage refused the read or the registry write), so
+  // its binding is unavailable and nothing it keeps (the requests asked
+  // among them) shows. Checked whenever the binding changes; Retry loading
+  // asks for the saved requests through the wallet's lock, which activates
+  // the metadata again first, and the lists are read again once it has.
+  // Kept until a binding made afterwards reads, so a retry while storage
+  // is still broken leaves the action in place.
+  const [dataFailure, setDataFailure] = useState(null);
+  const readable = () => {
+    try {
+      metadata.bind().getItem(REQUESTS_KEY);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  useEffect(() => {
+    if (!metadataIdentity) return setDataFailure(null);
+    try {
+      requestHistory.read();
+      setDataFailure(null);
+    } catch (e) {
+      setDataFailure(uiError(e, "Browser storage unavailable"));
+    }
+  }, [requestHistory]);
+  // The update answers at once where the binding reads again (no change to
+  // save), and through the wallet's lock where it does not: awaited either
+  // way, so the banner goes, or says why, in both.
+  const retryData = async () => {
+    try {
+      await requestHistory.update((list) => list);
+      setDataFailure(null);
+    } catch (e) {
+      setDataFailure(readable() ? null : uiError(e, "Browser storage unavailable"));
+    }
+  };
+  const readRequestStatus = (view) => {
+    const own = requestsNow.current.filter((entry) => !entry.faucet).map((entry) => entry.request);
+    // A read that fails, while the wallet it was for is still the one
+    // shown, leaves none of them as they last read: each is unavailable
+    // (null), never a stale Open or Paid. One for another view says nothing
+    // of the rows on screen.
+    const unread = () => {
+      if (!sameView(shownView.current, view)) return;
+      const of = Object.fromEntries(own.map((request) => [request, null]));
+      setRequestStatus((now) => (sameView(now.view, view) ? { view, of: { ...now.of, ...of } } : { view, of }));
+    };
+    wallet.requestStatus(view, own).then((of) => setRequestStatus((now) => (sameView(now.view, view) && JSON.stringify(now.of) === JSON.stringify(of) ? now : { view, of })), unread);
+  };
   const requestActions = createRequestActions({ wallet, ready: opened, history: requestHistory, view: walletView });
   const readyRequestContext = useRef(null);
   const requestContextWaiters = useRef(new Set());
@@ -5555,7 +5654,7 @@ export function App() {
     requestContextWaiters.current.clear();
     for (const resolve of waiters) resolve();
     // A new view (another copy of the wallet read) makes new actions, bound to it.
-  }, [metadataIdentity, requestHistory, reconcileRequestPayments, faucetContext, walletView]);
+  }, [metadataIdentity, requestHistory, faucetContext, walletView]);
   // Initial loading may finish after a tap. Wait for the matching committed
   // context, so no address is issued through an inactive history binding.
   const requestContextWhenReady = async (owner, generation) => {
@@ -5817,8 +5916,10 @@ export function App() {
       setTransfers((prev) => (JSON.stringify(prev) === JSON.stringify(history) ? prev : history));
       writeCache({ balance: available, transfers: history, view });
       setBackupFailure(wallet.backupError());
+      readGiftFunding(view);
       checkGifts();
       checkWithdrawals(view);
+      readRequestStatus(view);
       // A payment being sent again has gone once nothing sent is pending.
       if (!history.some((t) => t.direction === "OUTGOING" && t.status === "PENDING")) setFailure((f) => (f?.resending ? null : f));
       // A payment to the request on screen ends it: show it arriving in
@@ -6465,6 +6566,22 @@ export function App() {
         refresh();
         return;
       }
+      // An earlier payment was cut short after it was signed (a closed tab,
+      // say), and the wallet refuses this one, once, making nothing: the
+      // earlier one is in Activity and carries on from there. The banner
+      // warns of it and offers this one nowhere, as a withdrawal is not
+      // offered: it may be the same. What this attempt made is the
+      // wallet's to say (`outcome`, "not-made" for this refusal), so the
+      // request it was for is released, as for any payment not made.
+      if (e?.paymentInterrupted) {
+        refresh();
+        report({
+          key: Date.now(),
+          title: "Check Activity before sending again",
+          detail: "An earlier payment was interrupted and is already in Activity. Nothing new was sent.",
+        }, outcome, { paymentInterrupted: true });
+        return;
+      }
       const ids = removed();
       if (outcome === "not-made" && ids.length) return rejectRemoved(ids);
       const landing = /not in the ledger yet/.test(e?.message);
@@ -6571,12 +6688,17 @@ export function App() {
       // was kept (`reviewPayment`). It may still be in the stored wallet, so
       // it is not offered again either: for a Lightning address that would
       // fetch a new invoice, and both could be paid.
-      if (e?.reviewPayment) {
+      // Any other attempt whose outcome the wallet could not say
+      // (`withdrawalOutcome` "unknown": its answer lost, or this tab's turn
+      // failing after it was asked) is not offered again either.
+      if (e?.reviewPayment || e?.withdrawalOutcome === "unknown") {
         refresh();
         report({
           key: Date.now(),
           title: "Check Activity before withdrawing again",
-          detail: "The wallet could not confirm whether this withdrawal was saved. Reload, then check Activity before withdrawing again.",
+          detail: e?.reviewPayment
+            ? "The wallet could not confirm whether this withdrawal was saved. Reload, then check Activity before withdrawing again."
+            : "The wallet could not tell whether this withdrawal was made. Check Activity before withdrawing again.",
         }, "unknown");
         return;
       }
@@ -6605,6 +6727,26 @@ export function App() {
   // background cycle delivers its proof like any payment's.
   // In the wallet of Send's view (`view`), which the gift's slide was made
   // in: refused (`walletChanged`) if another is open by now.
+  // Whether each gift was paid, as the wallet `view` names reads its whole
+  // history (`giftsFunded`), with every read of it: kept for that view, and
+  // shown only while the screen shows it. A read that fails, for the view
+  // still shown, leaves each unknown (null), never as it last read.
+  const [giftFundingShown, setGiftFunding] = useState({ view: null, of: {} });
+  const giftFunding = sameShown(giftFundingShown.view, walletView) ? giftFundingShown.of : {};
+  const giftsNow = useRef(gifts);
+  giftsNow.current = gifts;
+  const readGiftFunding = (view) => {
+    const addresses = giftsNow.current.filter((g) => g.status !== "claimed" && typeof g.address === "string").map((g) => g.address);
+    if (!addresses.length) return;
+    const answered = (of) => setGiftFunding((now) => (sameView(now.view, view) && JSON.stringify(now.of) === JSON.stringify(of) ? now : { view, of }));
+    wallet.giftsFunded(view, addresses).then(
+      (paid) => answered(Object.fromEntries(addresses.map((address) => [address, paid.includes(address)]))),
+      () => { if (sameView(shownView.current, view)) answered(Object.fromEntries(addresses.map((address) => [address, null]))); },
+    );
+  };
+  // The gifts this tab is paying now, by address: shown as being sent, not
+  // as unfunded, while the wallet is still making the payment.
+  const [givingGifts, setGivingGifts] = useState(() => new Set());
   const sendGift = async (amount, view) => {
     await opened;
     // Kept before it is paid: a reload before the link is copied would
@@ -6612,14 +6754,26 @@ export function App() {
     // Keep the saved entry on any error: the payment may already be signed
     // or submitted, and a failed recovery read cannot establish otherwise.
     // Unfunded attempts can be removed explicitly from Activity.
-    const secret = await wallet.giveGift(view, amount, (fresh) => {
-      // Persist this gift before paying. A storage error aborts the payment.
-      // The address its secret names here marks the network it is made on:
-      // on another, the same link would name an address nothing was paid to.
-      givenGiftStore.add({ secret: fresh, address: wallet.giftAddress(fresh), amount, created: new Date().toISOString() });
-      syncGifts();
-    });
-    refresh().then(() => wallet.deliverPending());
+    // Whether it was then paid is the wallet's to say: Activity asks it on
+    // the refresh that follows, made or not (`readGiftFunding`).
+    let giving = null;
+    let secret;
+    try {
+      secret = await wallet.giveGift(view, amount, (fresh) => {
+        // Persist this gift before paying. A storage error aborts the payment.
+        // The address its secret names here marks the network it is made on:
+        // on another, the same link would name an address nothing was paid to.
+        giving = wallet.giftAddress(fresh);
+        // The copy of the wallet that pays it (`owner`, `instance`): only
+        // its history can say the gift was not paid.
+        givenGiftStore.add({ secret: fresh, address: giving, amount, owner: view?.identity ?? null, instance: view?.instance ?? null, created: new Date().toISOString() });
+        setGivingGifts((now) => new Set(now).add(giving));
+        syncGifts();
+      });
+    } finally {
+      if (giving) setGivingGifts((now) => { const next = new Set(now); next.delete(giving); return next; });
+      refresh().then(() => secret && wallet.deliverPending());
+    }
     return giftUrl(secret);
   };
 
@@ -6826,6 +6980,16 @@ export function App() {
         action={<PressDepth className="h-8!" onClick={error.action}>Retry saving</PressDepth>}
       />
     )),
+    dataFailure && (
+      <CollapsibleBanner
+        key="wallet-data"
+        title="Wallet data not loaded"
+        description={`This wallet's saved requests, labels and queued payments could not be read: ${dataFailure}. Free some browser storage, then retry.`}
+        icon={<span className="text-[13px] font-semibold text-red-600 dark:text-red-400">!</span>}
+        dismissible={false}
+        action={<PressDepth className="h-8!" onClick={retryData}>Retry loading</PressDepth>}
+      />
+    ),
     publicationFailure && (
       <CollapsibleBanner
         key="publication"
@@ -6841,16 +7005,6 @@ export function App() {
           }
           refresh();
         }}>Retry publication</PressDepth>}
-      />
-    ),
-    requestHistoryError && (
-      <CollapsibleBanner
-        key="request-history"
-        title="Request history not saved"
-        description="Payments remain in your wallet. Free some browser storage, then retry saving their request status."
-        icon={<span className="text-[13px] font-semibold text-red-600 dark:text-red-400">!</span>}
-        dismissible={false}
-        action={<PressDepth className="h-8!" onClick={retryRequestHistory}>Retry saving</PressDepth>}
       />
     ),
     backupFailure && (
@@ -7007,7 +7161,12 @@ export function App() {
                                   onUnlockWithdrawals={() => openSend("", 0, null, true, true)}
                                   queued={shownQueued}
                                   gifts={gifts}
+                                  giftFunding={giftFunding}
+                                  givingGifts={givingGifts}
+                                  walletIdentity={walletView?.identity ?? null}
+                                  walletInstance={walletView?.instance ?? null}
                                   requests={requests}
+                                  requestStatus={requestStatus}
                                   contactRows={contactRequests.rows}
                                   introduced={introduced}
                                   contacts={book.contacts}

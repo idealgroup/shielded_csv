@@ -124,7 +124,7 @@ const publicationRetries = createPublicationRetries({
 function viewOf(w) {
   return makeView(w.identity(), w.instance(), metadata.generation);
 }
-const { serialized, bound, requireWallet, cycle, retryPublication, pay, payMany, giveGift, getHistory } = createWalletDriver({
+const { serialized, bound, attempt, requireWallet, cycle, retryPublication, pay, payMany, giveGift, getHistory } = createWalletDriver({
   locked, getWallet: () => wallet, publicationRetries, network, couriersUsed,
   emitWalletEvent, parseRequest, ensureReady, defaultCourier: DEFAULT_COURIER,
   giftSecret: () => GlassWallet.gift_secret(), viewOf,
@@ -1834,7 +1834,7 @@ const faucetTokens = {
 // wallet.md, Withdrawals). `available` is whether this network names a
 // bridge and the key its acknowledgements are checked under. Every
 // operation is bound to the wallet it was begun for (`createWithdrawals`).
-const withdrawals = createWithdrawals({ serialized, bound, requireWallet, viewOf, available: !!(network.bridge && network.bridge_key), chain: network.chain, bridge: network.bridge });
+const withdrawals = createWithdrawals({ serialized, bound, attempt, requireWallet, viewOf, available: !!(network.bridge && network.bridge_key), chain: network.chain, bridge: network.bridge });
 
 // The courier new requests name (`null`: none), the network's own, and
 // every courier chosen in this browser.
@@ -1901,6 +1901,31 @@ async function createRequest(view, amount, memo) {
   const ahead = await takeIssuedRequest();
   if (ahead) return bound(view, (w) => w.with_terms(ahead, amount ? BigInt(amount) : undefined, memo || undefined));
   return bound(view, (w) => w.new_request(amount ? BigInt(amount) : undefined, memo || undefined));
+}
+
+// How each of `requests`, this wallet's own (`createRequest`), stands, as
+// the wallet `view` names reads its history (`request_status`): `{ [request]:
+// { received, payments, pending, status } }`, the amounts decimal strings,
+// `status` "open", "partly_paid" or "paid" by confirmed payments alone;
+// null for one it cannot read.
+// Which of `addresses` (gift accounts) the wallet `view` names has paid:
+// read from its whole history, sent payments only, not from the transfers
+// Activity lists.
+function giftsFunded(view, addresses) {
+  const wanted = new Set(addresses);
+  return bound(view, (w) => [...new Set(w.history()
+    .filter((t) => t.direction === "sent" && wanted.has(t.counterparty))
+    .map((t) => t.counterparty))]);
+}
+
+function requestStatus(view, requests) {
+  return bound(view, (w) => Object.fromEntries(requests.map((request) => {
+    try {
+      return [request, w.request_status(request)];
+    } catch {
+      return [request, null];
+    }
+  })));
 }
 
 // Contacts, introductions and the requests sent between this wallet and its
@@ -2049,6 +2074,8 @@ ensureReady().catch(() => {});
 export {
   DEMO_STARTING_BALANCE,
   backupWords,
+  requestStatus,
+  giftsFunded,
   FAUCET,
   metadata,
   cleanupMetadata,

@@ -291,7 +291,7 @@ test("a gift is never paid if its secret cannot be stored", async () => {
     walletView: GIVER,
     wallet: { giftAddress: () => "address-a", giveGift: async (_view, _amount, keep) => { keep(SECRET_A); paid = true; } },
     givenGiftStore: createGivenGiftStore({ setItem: () => { throw new Error("storage full"); } }),
-    syncGifts: () => {},
+    syncGifts: () => {}, setGivingGifts: () => {}, refresh: async () => {},
     // React may defer updates: persistence must happen before scheduling one.
     setGifts: () => {},
     updateGifts: () => {},
@@ -320,7 +320,7 @@ test("a given gift's link is offered only on the network it was made on", async 
       setItem: (key, value) => stored.set(key, value),
       removeItem: (key) => stored.delete(key),
     }),
-    syncGifts: () => {}, refresh: async () => {}, giftUrl: (secret) => secret, crypto,
+    syncGifts: () => {}, setGivingGifts: () => {}, refresh: async () => {}, giftUrl: (secret) => secret, crypto,
   });
   const start = main.indexOf("  const sendGift = async (amount, view) => {");
   const end = main.indexOf("\n  };", start) + "\n  };".length;
@@ -347,7 +347,7 @@ test("a given gift's link is offered only on the network it was made on", async 
   assert.match(main, /\{!\(unverified && !received\) && \(\s+<BarAction\s+icon=\{DELETE_ICON\}/);
   assert.match(main, /<CopyLinkAction value=\{giftUrl\(tx\.gift\.secret\)\} disabled=\{unverified\} \/>/);
   // The Activity row offers the link only for a gift made here.
-  assert.match(main, /const received = tx\.gift\.status === "claimed" \|\| tx\.giftHere === false;\s+const unverified = tx\.giftHere === undefined;/);
+  assert.match(main, /const received = tx\.gift\.status === "claimed" \|\| tx\.giftHere === false;\s+const unverified = tx\.giftHere === undefined && !tx\.giftRefused;/);
   assert.match(main, /if \(!wallet\.givenHere\(g\)\) continue;/);
 });
 
@@ -496,9 +496,10 @@ test("a failed submit and failed recovery read retain the giver's saved secret",
         throw new Error("wallet history unavailable");
       },
       give: async () => {
-        // The wallet persisted its signed payment before the submit failed.
+        // The wallet persisted its signed payment before the submit failed,
+        // and could not confirm from storage how it stands.
         signedPayment = true;
-        throw new Error("submit answer lost");
+        throw Object.assign(new Error("submit answer lost"), { paymentOutcome: "unknown" });
       },
     }),
     opened: Promise.resolve(),
@@ -507,7 +508,7 @@ test("a failed submit and failed recovery read retain the giver's saved secret",
       getItem: (key) => stored.get(key) ?? null,
       setItem: (key, value) => stored.set(key, value),
     }),
-    syncGifts: () => {},
+    syncGifts: () => {}, setGivingGifts: () => {}, refresh: async () => {},
   });
   const give = giftGiver(context);
   context.walletView = GIVER;
@@ -517,7 +518,7 @@ test("a failed submit and failed recovery read retain the giver's saved secret",
   vm.runInContext(`${main.slice(sendStart, sendEnd)}\nglobalThis.sendGift = sendGift;`, context);
   await assert.rejects(context.sendGift(4, GIVER), /submit answer lost/);
   assert.equal(signedPayment, true);
-  assert.equal(reads, 2);
+  assert.equal(reads, 0, "the wallet's word decides, not the history");
   // Reloading still finds the gift's secret; the failure must not erase it.
   const recovered = context.givenGiftStore.list();
   assert.equal(recovered.length, 1);
@@ -651,7 +652,7 @@ test("an unrelated payment between wallet turns cannot make a rejected gift look
   };
   const w = {
     history: () => history,
-    give: async () => { throw new Error("previous payment still pending"); },
+    give: async () => { throw Object.assign(new Error("previous payment still pending"), { paymentOutcome: "not-made" }); },
   };
   const context = vm.createContext({
     ensureReady: async () => {}, DEFAULT_COURIER: "https://courier.example",
@@ -674,7 +675,8 @@ test("a gift made before submit failure still returns its recovery link", async 
       history: () => history,
       give: async () => {
         history.push({ direction: "sent", coin: COIN_A });
-        throw new Error("submit answer lost");
+        // Its coin is in the wallet: made, as the wallet says.
+        throw Object.assign(new Error("submit answer lost"), { paymentOutcome: "made" });
       },
     }),
   });

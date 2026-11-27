@@ -1102,6 +1102,7 @@ test("every wallet-scoped call is refused once another copy of the same wallet i
     "a handoff's preparation": () => adapter.prepareHandoff(view, 3),
     "the faucet's tokens": () => adapter.faucetTokens.finish(view, "issuer", "github", [], []),
     "the withdrawals": () => adapter.withdrawals.states(view),
+    "a request's status": () => adapter.requestStatus(view, ["fixture-request-1"]),
   };
   for (const [name, call] of Object.entries(calls)) {
     await assert.rejects(call(), (e) => e.walletChanged === true, name);
@@ -2836,4 +2837,21 @@ test("gift records still restoring beside more unclaimed gifts than fit give bot
   assert.equal((await adapter.saveKeyfile(await viewOf(adapter))).stale, "both");
   for (let i = 0; i < 20 && !adapter.backupError(); i++) await new Promise((resolve) => setImmediate(resolve));
   assert.match(adapter.backupError(), /free some browser storage so this wallet's gift records can finish restoring, and send unclaimed links or paste one into Send/);
+});
+
+test("which gifts the wallet paid is read from its whole history, sent payments only, for the view's wallet", async () => {
+  const app = harness({ sharedDb: new Map() });
+  const { adapter, fixture } = app;
+  await adapter.unlockStored();
+  const view = await viewOf(adapter);
+  const rows = [
+    ...Array.from({ length: 30 }, (_, i) => ({ id: i, direction: "received", counterparty: `addr-other-${i}` })),
+    { id: 40, direction: "sent", counterparty: "addr-gift-old" },
+    { id: 41, direction: "received", counterparty: "addr-gift-in" },
+  ];
+  fixture.history.set(ownerA, rows);
+  assert.deepEqual([...(await adapter.giftsFunded(view, ["addr-gift-old", "addr-gift-in", "addr-gift-none"]))], ["addr-gift-old"]);
+  // Asked of a wallet replaced since, it is refused.
+  await app.runLocked(async () => app.shareFromAnotherTab(ownerA, "copy-2"));
+  await assert.rejects(adapter.giftsFunded(view, ["addr-gift-old"]), (e) => e.walletChanged === true);
 });

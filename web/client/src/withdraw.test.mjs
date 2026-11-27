@@ -160,11 +160,12 @@ function withdrawing({ spent = [], fail = null, went = new Set() } = {}) {
     used: async (token) => went.has(token),
     withdraw: async (token) => {
       state.tried.push(token);
-      if (spent.includes(token)) throw Object.assign(new Error("spent"), { tokenRefused: true });
-      if (fail === "before") throw new Error("the publisher is out of reach");
+      if (spent.includes(token)) throw Object.assign(new Error("spent"), { tokenRefused: true, paymentOutcome: "not-made" });
+      // Each failure says what it made, as the wallet's do (`attempt`).
+      if (fail === "before") throw Object.assign(new Error("the publisher is out of reach"), { paymentOutcome: "not-made" });
       went.add(token);
-      // The wallet names the payment in a failure after its coin is made.
-      if (fail === "after") throw Object.assign(new Error("the bridge is out of reach"), { withdrawalId: 9 });
+      // Made, though nothing names the payment (its id could not be read).
+      if (fail === "after") throw Object.assign(new Error("the bridge is out of reach"), { paymentOutcome: "made" });
       return { token };
     },
   };
@@ -264,8 +265,12 @@ test("a withdrawal another tab makes meanwhile does not cost a failed one its to
 test("without a gate a failure still says whether its coin was made", async () => {
   const tokens = createWithdrawalTokens({ storage: memory() });
   const run = (error) => withdrawWithTokens({ withdraw: async () => { throw error; }, used: async () => false, tokens, owner: "me", gate: null });
-  await assert.rejects(run(new Error("the bridge cannot be reached")), (e) => e.withdrawalMade === false);
-  await assert.rejects(run(Object.assign(new Error("publishing failed"), { withdrawalId: 0 })), (e) => e.withdrawalMade === true);
+  await assert.rejects(run(Object.assign(new Error("the bridge cannot be reached"), { paymentOutcome: "not-made" })), (e) => e.withdrawalMade === false && e.withdrawalOutcome === "not-made");
+  await assert.rejects(run(Object.assign(new Error("publishing failed"), { paymentOutcome: "made" })), (e) => e.withdrawalMade === true);
+  // A payment id is no evidence of its own: what the wallet says is.
+  await assert.rejects(run(Object.assign(new Error("refused"), { withdrawalId: 0, paymentOutcome: "not-made" })), (e) => e.withdrawalMade === false);
+  // One that says nothing is unknown, and never offered again.
+  await assert.rejects(run(new Error("lost")), (e) => e.withdrawalOutcome === "unknown" && e.withdrawalMade === false);
   // With every token spent nothing was made either.
   const spent = createWithdrawalTokens({ storage: memory() });
   await assert.rejects(withdrawWithTokens({ withdraw: async () => ({}), used: async () => false, tokens: spent, owner: "me", gate }), (e) => e.noTokens && e.withdrawalMade === false);
@@ -438,7 +443,20 @@ function turns(installed) {
       return fn(installed.wallet);
     });
   };
-  return { serialized, bound, viewOf, requireWallet: () => installed.wallet };
+  // The driver's `attempt`, as `bound`, its failure carrying what it made.
+  const attempt = async (view, call) => {
+    let outcome = "not-made";
+    try {
+      return await bound(view, async (wallet) => {
+        outcome = "unknown";
+        try { const made = await call(wallet); outcome = "made"; return made; }
+        catch (e) { outcome = e?.paymentOutcome ?? "unknown"; throw e; }
+      });
+    } catch (e) {
+      throw Object.assign(new (e?.constructor ?? Error)(e?.message), { ...e, paymentOutcome: outcome });
+    }
+  };
+  return { serialized, bound, attempt, viewOf, requireWallet: () => installed.wallet };
 }
 
 function sdkWallet(identity, instance = "copy-1") {
@@ -589,7 +607,7 @@ test("a slow withdrawal keeps its token however long it takes, and a finished on
   assert.equal(other.left("me", gate), 0);
   assert.equal(other.take("me", gate), null);
   // It fails without a coin: its own token comes back, and its lock is let go.
-  fail(new Error("the publisher is out of reach"));
+  fail(Object.assign(new Error("the publisher is out of reach"), { paymentOutcome: "not-made" }));
   await failed;
   assert.equal(await two.held("t0"), false);
   assert.equal(other.left("me", gate), 1);
@@ -668,4 +686,42 @@ test("a bridge status is asked only of the wallet a screen is pinned to", async 
   installed.wallet = sdkWallet("wallet-a", "copy-2");
   await assert.rejects(withdrawals.status(pinned), (e) => e.walletChanged === true);
   await assert.rejects(withdrawals.status(), TypeError);
+});
+
+test("a withdrawal the wallet says it made spends its token and is not retried, whatever names it", async () => {
+  const store = createWithdrawalTokens({ storage: memory() });
+  store.save("me", gate, POST, ["t0", "t1"]);
+  // Its result could not be read back (no `withdrawalId`): made all the same.
+  await assert.rejects(withdrawWithTokens({
+    withdraw: async () => { throw Object.assign(new Error("serialize"), { paymentOutcome: "made" }); },
+    used: async () => assert.fail("not asked: the wallet said"),
+    tokens: store, owner: "me", gate,
+  }), (e) => e.withdrawalMade === true && e.withdrawalOutcome === "made");
+  assert.deepEqual(store.reserved("me", gate), []);
+  assert.equal(store.left("me", gate), 1, "t0 went with the coin");
+  // Unknown (this tab's turn failed after the wallet was asked): the token
+  // stays reserved for settling, and nothing says it can be tried again.
+  await assert.rejects(withdrawWithTokens({
+    withdraw: async () => { throw Object.assign(new Error("turn failed"), { paymentOutcome: "unknown" }); },
+    used: async () => assert.fail("not asked"),
+    tokens: store, owner: "me", gate,
+  }), (e) => e.withdrawalOutcome === "unknown" && e.withdrawalMade === false);
+  assert.deepEqual(store.reserved("me", gate).map((r) => r.token), ["t1"]);
+});
+
+test("a withdrawal the wallet made stays made when the token store cannot be written", async () => {
+  const store = createWithdrawalTokens({ storage: memory() });
+  store.save("me", gate, POST, ["t0", "t1"]);
+  // The browser's bookkeeping fails as the token would be spent.
+  const broken = { ...store, spend: () => { throw new DOMException("Storage full", "QuotaExceededError"); } };
+  await assert.rejects(withdrawWithTokens({
+    withdraw: async () => { throw Object.assign(new Error("publishing failed"), { paymentOutcome: "made" }); },
+    used: async () => assert.fail("not asked: the wallet said"),
+    tokens: broken, owner: "me", gate,
+  }), (e) => e.withdrawalMade === true && e.withdrawalOutcome === "made" && e.message === "publishing failed");
+  // A withdrawal that succeeded returns, its token left reserved for
+  // settling from the wallet's record.
+  const made = await withdrawWithTokens({ withdraw: async (token) => ({ token }), used: async () => true, tokens: broken, owner: "me", gate });
+  assert.equal(made.token, "t1");
+  assert.deepEqual(store.reserved("me", gate).map((r) => r.token), ["t0", "t1"]);
 });

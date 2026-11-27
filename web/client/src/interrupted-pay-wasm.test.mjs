@@ -45,6 +45,10 @@ test("a pay cut short before signing is unmade when the wallet is next opened", 
     const { wallet } = await GlassWallet.create(network);
     await wallet.mint(5n);
     const to = await wallet.new_request();
+    // How a request stands carries its amounts as decimal strings, which
+    // hold any total an address can receive, past a number's exact range.
+    const status = wallet.request_status(to);
+    assert.deepEqual([status.status, status.received, status.pending, status.payments], ["open", "0", "0", []]);
     const before = keyfile();
     // A payment is made only as reviewed: without its disclosure and intent
     // it is refused before the service is asked, and says it made nothing.

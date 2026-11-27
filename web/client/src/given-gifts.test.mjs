@@ -34,7 +34,7 @@ function tab(storage, wallet) {
     writeJson: (key, value) => storage.setItem(key, JSON.stringify(value)),
     useState: (initial) => { state = initial(); return [state, setState]; },
     useStoredBy: () => {}, useEffect: () => {},
-    wallet, opened: Promise.resolve(), refresh: async () => {}, giftUrl: () => "fake-link",
+    wallet, opened: Promise.resolve(), refresh: async () => {}, giftUrl: () => "fake-link", setGivingGifts: () => {},
     // The view of the wallet on screen, which the gift is given from.
     walletView: "giver-view",
   });
