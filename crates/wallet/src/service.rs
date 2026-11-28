@@ -3322,13 +3322,11 @@ impl<P: AccountProver> WalletService<P> {
         })
     }
 
-    /// The coin paying `request`, in memory only, its proof routed to
-    /// `courier`, with the courier the request named recorded beside it. It
-    /// pays the request's address, or, with `note` at a request that carries
-    /// its payee's identity, the address the note derives
-    /// ([`PaymentRequest::address_for`]); the handoff goes to the request's
-    /// mailbox either way. The payment records the contact it goes to
-    /// ([`Self::payee_at`]).
+    /// The coin paying `request`, in memory only, routed as
+    /// [`Self::route_coin`] routes it. It pays the request's address, or,
+    /// with `note` at a request that carries its payee's identity, the
+    /// address the note derives ([`PaymentRequest::address_for`]); the
+    /// handoff goes to the request's mailbox either way.
     fn create_coin(
         &mut self,
         request: &PaymentRequest,
@@ -3338,17 +3336,33 @@ impl<P: AccountProver> WalletService<P> {
         tell_sender: bool,
         shared_card: Option<u32>,
     ) -> Result<CoinCode, Error> {
-        let (to, requested) = (request.opening, request.courier.clone());
         let coin = self.wallet.send(request.address_for(note), amount)?;
+        let id = self.wallet.last_transfer().expect("just recorded").id;
+        let requested = request.courier.clone();
+        self.route_coin(id, request.opening, courier, requested, tell_sender, shared_card);
+        Ok(CoinCode::new(&coin))
+    }
+
+    /// Stamp and route the payment `id` to `to`, its proof going to
+    /// `courier`; `requested` is the courier its payment request named.
+    /// The payment records the contact it goes to ([`Self::payee_at`]).
+    fn route_coin(
+        &mut self,
+        id: u64,
+        to: MailboxOpening,
+        courier: Option<String>,
+        requested: Option<String>,
+        tell_sender: bool,
+        shared_card: Option<u32>,
+    ) {
         let now = self.now();
         let told = tell_sender.then(|| self.sender_card(&to)).flatten();
         let card_shared = told.is_none() && shared_card.is_some();
         let sender_card = told.or(shared_card);
         let payee = self.payee_at(&to).map(|contact| contact.id);
-        self.wallet.stamp_last_transfer(now);
+        self.wallet.stamp_transfer(id, now);
         self.wallet
-            .route_last_transfer(courier, requested, to, sender_card, card_shared, payee);
-        Ok(CoinCode::new(&coin))
+            .route_transfer(id, courier, requested, to, sender_card, card_shared, payee);
     }
 
     /// Pay every recipient on one sigil: the spec's payment flow end to end.
@@ -3356,7 +3370,7 @@ impl<P: AccountProver> WalletService<P> {
     /// proofs of its payments not yet handed over delivered to their
     /// couriers. Every recipient's amount and destination, and the total
     /// against the balance, are checked before any coin is made. Then one
-    /// coin per recipient ([`Self::create_outgoing_coin`]), one
+    /// coin per recipient, sixteen to a Send ([`Wallet::send_all`]), one
     /// [`Self::publish`], and, as soon as the receipt is held, a
     /// [`Self::deliver`] per recipient of its coin pending — each payee
     /// completes its proof once the sigil lands, so the sender may go
@@ -3777,34 +3791,44 @@ impl<P: AccountProver> WalletService<P> {
             });
         }
         let snapshot = self.wallet.clone();
+        // One payment a slot, sixteen a Send. A noted coin to a request that
+        // carries its payee's identity pays the address the note derives;
+        // its handoff still goes to the request's mailbox.
+        let payments: Vec<(Address, Value)> = recipients
+            .iter()
+            .zip(&planned)
+            .map(|(recipient, (amount, _))| {
+                (recipient.to.address_for(recipient.note.as_deref()), *amount)
+            })
+            .collect();
+        let first = self.wallet.history().len() as u64;
+        if let Err(e) = self.wallet.send_all(&payments) {
+            self.wallet = snapshot;
+            return Err(e.into());
+        }
         let mut ids = Vec::with_capacity(planned.len());
-        for ((recipient, (amount, destination)), card) in recipients.iter().zip(&planned).zip(cards)
+        for (id, ((recipient, (_, destination)), card)) in
+            (first..).zip(recipients.iter().zip(&planned).zip(cards))
         {
             let courier = match destination {
                 Destination::Courier(url) => Some(url.clone()),
                 _ => None,
             };
-            // A noted coin to a request that carries its payee's identity
-            // pays the address the note derives; its handoff still goes to
-            // the request's mailbox.
-            if let Err(e) = self.create_coin(
-                &recipient.to,
-                recipient.note.as_deref(),
-                *amount,
+            self.route_coin(
+                id,
+                recipient.to.opening,
                 courier,
+                recipient.to.courier.clone(),
                 recipient.tell_sender,
                 card,
-            ) {
-                self.wallet = snapshot;
-                return Err(e);
-            }
-            self.wallet.intend_last_transfer(recipient.intent.clone());
+            );
+            self.wallet.intend_transfer(id, recipient.intent.clone());
             if let Some(note) = &recipient.note {
-                let coin = self.wallet.last_transfer().expect("just recorded").coin;
+                let coin = self.wallet.history()[id as usize].coin;
                 self.wallet.keep_note(coin, note.clone());
             }
             self.tombstone_paid(&recipient.to);
-            ids.push(self.wallet.last_transfer().expect("just recorded").id);
+            ids.push(id);
         }
         // Saved with the coins: a process stopped from here on leaves the
         // record of them for the next open.
@@ -4805,8 +4829,8 @@ impl<P: AccountProver> WalletService<P> {
         let unspent = self.wallet.clone();
         self.wallet.withdraw(opening, amount)?;
         let now = self.now();
-        self.wallet.stamp_last_transfer(now);
         let id = self.wallet.last_transfer().expect("just recorded").id;
+        self.wallet.stamp_transfer(id, now);
         let key = self.wallet.withdrawal_key(id).expect("a withdrawal");
         if let Some(token) = token {
             self.wallet.set_withdrawal_token(id, token);
@@ -8059,7 +8083,8 @@ impl<P: AccountProver> WalletService<P> {
         self.wallet
             .receive_proof_with_note(&proof, &tie, note, noted_at)?;
         let now = self.now();
-        self.wallet.stamp_last_transfer(now);
+        let id = self.wallet.last_transfer().expect("just received").id;
+        self.wallet.stamp_transfer(id, now);
         let time = StateRoot::of(&time);
         if let Some(txid) = self.locate_sender_publication(&time).await {
             self.wallet.link_received(&time, &txid);

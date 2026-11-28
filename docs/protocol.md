@@ -208,9 +208,11 @@ as the ledger pair ingest opens it to. The anchor is checked at ingest for
 history. Fork recovery and account rollback are not implemented.
 
 **Coins are not posted to DA.** A coin is the value object that moves between
-accounts: `create_outgoing_coin` emits one, through one Send of sixteen slots,
-the payment in one and fillers (amount 0, recipient zero, a tag derived like
-the payment's) in the rest (`AccountState::send`, `AccountRecord::coins_for`), signing nothing — any number of Sends
+accounts: a Send has sixteen slots, the payments in the first and fillers
+(amount 0, recipient zero, a tag derived like a payment's) in the rest
+(`AccountState::send`, `AccountRecord::coins_for`). `create_outgoing_coin`
+makes one Send of one payment; `pay` packs its recipients sixteen to a Send
+(`Wallet::send_all`). Neither signs anything — any number of Sends
 accumulate in the pending tree until `publish` signs the one sigil that
 finalises them together; while a publication awaits `ratchet`, every
 transition on the account — a new coin, `publish`, `receive`, an exclusion —

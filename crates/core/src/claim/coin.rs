@@ -149,6 +149,12 @@ impl Coin {
         }
     }
 
+    /// Whether this is a Send's unused slot ([`Self::filler`]), whatever
+    /// tag the Send gave it.
+    pub fn is_filler(&self) -> bool {
+        self.recipient == Self::filler().recipient
+    }
+
     pub fn recipient(&self) -> Address {
         self.recipient
     }

@@ -188,7 +188,15 @@ fn pay(
     glass_core::transaction::Transaction,
 ) {
     let coin = w.send(to.address(), amount).unwrap();
-    w.route_last_transfer(None, None, to, None, false, None);
+    w.route_transfer(
+        w.last_transfer().unwrap().id,
+        None,
+        None,
+        to,
+        None,
+        false,
+        None,
+    );
     let (to, tiles, chain) = glass_core::testing::catch_up(
         vrpc,
         w.next_nullifier(),

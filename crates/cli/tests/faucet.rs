@@ -2007,7 +2007,8 @@ async fn recovery_gets_a_turn_before_the_normal_delivery_backlog() {
     normal.sort_unstable();
     assert_eq!(
         normal,
-        vec![0, glass_core::parameters::SEND_SLOTS as u64],
+        // The two later welcomes share one Send, slots 0 and 1.
+        vec![0, 1],
         "normal delivery gets a turn in the same pass"
     );
     drop(uploads);

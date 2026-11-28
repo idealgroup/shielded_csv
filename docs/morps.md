@@ -200,7 +200,7 @@ one.
   it opens against its own history (compat doc §3.5). Fixtures building sigil
   trees must use the anchor's `(root, N)`, not its signed root.
 - Pending-tree capacity: shielded_csv's append tree keeps a free position, so a
-  pending tree holds at most 4,080 coins (255 Sends), where `morps-scsv`
+  pending tree holds at most 4,080 coins (255 Sends of 16 slots), where `morps-scsv`
   `send` checks `N′ ≤ 4^{D_P}` (`morps-scsv/src/transition.rs`, compat doc
   §3.4 and §4.3). Harmless, since the native check is stricter; MORPS may keep
   it or tighten it to `N′ < 4^{D_P}`.

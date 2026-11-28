@@ -1858,19 +1858,21 @@ impl<P: AccountProver> Wallet<P> {
         self.history.last()
     }
 
-    /// Stamp the most recent transfer with the platform's clock.
-    pub fn stamp_last_transfer(&mut self, timestamp: Option<u64>) {
-        if let Some(last) = self.history.last_mut() {
-            last.timestamp = timestamp;
+    /// Stamp transfer `id` with the platform's clock.
+    pub fn stamp_transfer(&mut self, id: u64, timestamp: Option<u64>) {
+        if let Some(transfer) = self.history.get_mut(id as usize) {
+            transfer.timestamp = timestamp;
         }
     }
 
-    /// Name the courier the most recent transfer's coin proof is delivered
-    /// to, and the one its payment request named (the same unless the payer
-    /// chose another destination), the mailbox opening of the address it
-    /// pays, and the contact it went to ([`Transfer::payee`]).
-    pub fn route_last_transfer(
+    /// Name the courier transfer `id`'s coin proof is delivered to, and the
+    /// one its payment request named (the same unless the payer chose
+    /// another destination), the mailbox opening of the address it pays,
+    /// and the contact it went to ([`Transfer::payee`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_transfer(
         &mut self,
+        id: u64,
         courier: Option<String>,
         requested: Option<String>,
         recipient: MailboxOpening,
@@ -1878,13 +1880,13 @@ impl<P: AccountProver> Wallet<P> {
         card_shared: bool,
         payee: Option<ContactId>,
     ) {
-        if let Some(last) = self.history.last_mut() {
-            last.courier = courier;
-            last.request_courier = requested;
-            last.recipient_opening = Some(recipient);
-            last.sender_card = sender_card;
-            last.card_shared = card_shared;
-            last.payee = payee;
+        if let Some(transfer) = self.history.get_mut(id as usize) {
+            transfer.courier = courier;
+            transfer.request_courier = requested;
+            transfer.recipient_opening = Some(recipient);
+            transfer.sender_card = sender_card;
+            transfer.card_shared = card_shared;
+            transfer.payee = payee;
         }
     }
 
@@ -2524,10 +2526,10 @@ impl<P: AccountProver> Wallet<P> {
             .map(|t| t.id)
     }
 
-    /// Record the most recent transfer as made under `intent`.
-    pub(crate) fn intend_last_transfer(&mut self, intent: Option<String>) {
-        if let Some(last) = self.history.last_mut() {
-            last.intent = intent;
+    /// Record transfer `id` as made under `intent`.
+    pub(crate) fn intend_transfer(&mut self, id: u64, intent: Option<String>) {
+        if let Some(transfer) = self.history.get_mut(id as usize) {
+            transfer.intent = intent;
         }
     }
 
@@ -2550,8 +2552,8 @@ impl<P: AccountProver> Wallet<P> {
     ///
     /// `None`, and nothing changes, with no such payment, with a sigil
     /// pending, or if the wallet is anything but the recorded state plus
-    /// exactly those Sends: the payments must be its newest transfers, each
-    /// the first coin of one of its newest Sends, none of them finalised,
+    /// exactly those Sends: the payments must be its newest transfers, in
+    /// order the payment coins of its newest Sends, none of them finalised,
     /// and the recorded state must verify under its proof and its trees be
     /// the coins and finalisations that are left. Only the anchor and the
     /// trusted ledger state may have moved, and they move back.
@@ -2569,11 +2571,10 @@ impl<P: AccountProver> Wallet<P> {
         }
         let made = attempt.payments.len();
         let transfers = self.history.len().checked_sub(made)?;
-        let coins = self
-            .state
-            .sent_coins()
-            .len()
-            .checked_sub(made * SEND_SLOTS)?;
+        // The sent coins the recorded state held: no finalisation has
+        // happened since, as none is pending.
+        let coins =
+            self.finalised_count() + usize::try_from(attempt.state.pending_root().n).ok()?;
         let unsigned = attempt
             .payments
             .iter()
@@ -2581,10 +2582,14 @@ impl<P: AccountProver> Wallet<P> {
             .eq(transfers as u64..self.history.len() as u64)
             && self.history[transfers..]
                 .iter()
-                .zip(self.state.sent_coins()[coins..].iter().step_by(SEND_SLOTS))
-                .all(|(t, coin)| t.direction == Direction::Sent && t.coin == coin.tag)
-            // No coin a finalisation has taken in is unmade.
-            && coins >= self.finalised_count()
+                .map(|t| (t.direction, t.coin))
+                .eq(self
+                    .state
+                    .sent_coins()
+                    .get(coins..)?
+                    .iter()
+                    .filter(|coin| !coin.is_filler())
+                    .map(|coin| (Direction::Sent, coin.tag)))
             && AccountState::new(
                 attempt.state.clone(),
                 self.state.received_coins().to_vec(),
@@ -2617,30 +2622,45 @@ impl<P: AccountProver> Wallet<P> {
         Some(attempt.payments)
     }
 
-    /// Spend `amount` to `recipient`: a Send of one payment. Debits the
-    /// balance, appends the coin and fillers in the Send's other slots
-    /// ([`AccountState::send`]) to the pending tree, and returns the coin
-    /// for the recipient. Nothing is signed and no key moves — any number of
-    /// these accumulate on the current state until [`Self::finalise`]
-    /// publishes them together. A Send past the pending tree's capacity is
-    /// refused ([`BalanceError::PendingFull`]).
+    /// Spend `amount` to `recipient`: [`Self::send_all`] of one payment.
+    pub fn send(&mut self, recipient: Address, amount: Value) -> Result<Coin, WalletError> {
+        Ok(self.send_all(&[(recipient, amount)])?[0])
+    }
+
+    /// Spend each `(recipient, amount)` of `payments`, in order: Sends of
+    /// up to [`SEND_SLOTS`] payments each, the slots left in the last made
+    /// up with fillers ([`AccountState::send`]). Debits the balance, appends
+    /// the coins to the pending tree, records one transfer a payment, and
+    /// returns the payments' coins. Nothing is signed and no key moves — any
+    /// number of these accumulate on the current state until
+    /// [`Self::finalise`] publishes them together. A Send past the pending
+    /// tree's capacity is refused ([`BalanceError::PendingFull`]), with the
+    /// Sends before it kept: a caller restores its own copy.
     ///
     /// Refused while a ratchet is pending: the state a published sigil
     /// commits to is fixed until that sigil is ratcheted on, and a coin
     /// added now would belong to no state the relations could reach.
-    pub fn send(&mut self, recipient: Address, amount: Value) -> Result<Coin, WalletError> {
+    pub fn send_all(&mut self, payments: &[(Address, Value)]) -> Result<Vec<Coin>, WalletError> {
         if self.ratchet_pending() {
             return Err(WalletError::PublicationPending);
         }
-        let prior = self.state.record().clone();
-        let coins = self
-            .state
-            .send(&[(recipient, amount)])
-            .map_err(WalletError::Balance)?;
-        self.advance(prior, |prover, state, claimed, seed| {
-            prover.send(state, claimed, &coins, seed)
-        })?;
-        let coin = coins[0];
+        let mut sent = Vec::with_capacity(payments.len());
+        for batch in payments.chunks(SEND_SLOTS) {
+            let prior = self.state.record().clone();
+            let coins = self.state.send(batch).map_err(WalletError::Balance)?;
+            self.advance(prior, |prover, state, claimed, seed| {
+                prover.send(state, claimed, &coins, seed)
+            })?;
+            for (&(recipient, amount), coin) in batch.iter().zip(coins) {
+                self.record_sent(recipient, amount, coin);
+                sent.push(coin);
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Record the payment of `amount` to `recipient` as `coin`.
+    fn record_sent(&mut self, recipient: Address, amount: Value, coin: Coin) {
         self.record(Transfer {
             id: self.history.len() as u64,
             direction: Direction::Sent,
@@ -2665,7 +2685,6 @@ impl<P: AccountProver> Wallet<P> {
             payer_card: None,
             payee: None,
         });
-        Ok(coin)
     }
 
     /// Withdraw `amount` to the destination `opening` commits to: a
@@ -2991,7 +3010,7 @@ impl<P: AccountProver> Wallet<P> {
         let published_at = publication.root;
         let finalised: Vec<Coin> = self.state.sent_coins()[first..]
             .iter()
-            .step_by(SEND_SLOTS)
+            .filter(|coin| !coin.is_filler())
             .map(|coin| coin.anchored(published_at))
             .collect();
         // Preserve pending-handoff status; proof_delivered independently keeps
@@ -3047,13 +3066,13 @@ impl<P: AccountProver> Wallet<P> {
             .sum()
     }
 
-    /// The payments' coins this account has finalised (each Send's first
-    /// slot, the fillers left out), timed at its anchor: the form a coin
-    /// handoff carries and a receiver credits.
+    /// The payments' coins this account has finalised (the fillers left
+    /// out), timed at its anchor: the form a coin handoff carries and a
+    /// receiver credits.
     pub fn finalised_coins(&self) -> impl Iterator<Item = Coin> + '_ {
         self.state.sent_coins()[..self.finalised_count()]
             .iter()
-            .step_by(SEND_SLOTS)
+            .filter(|coin| !coin.is_filler())
             .map(|coin| coin.anchored(self.anchor()))
     }
 
@@ -4264,7 +4283,7 @@ mod tests {
         w.mint(Value(5)).unwrap();
         let to = Wallet::generate(&mut rng).address();
         let coin = w.send(to, Value(2)).unwrap();
-        w.stamp_last_transfer(Some(1_700_000_000));
+        w.stamp_transfer(w.last_transfer().unwrap().id, Some(1_700_000_000));
         let sent = w.history()[0].clone();
         assert_eq!(sent.direction, Direction::Sent);
         assert_eq!(sent.status, Status::Pending);
@@ -4881,6 +4900,47 @@ mod tests {
         assert_eq!(w.balance(), Value(0));
         assert_eq!(w.state.finalisations().len(), 2);
         assert_eq!(Wallet::from_keyfile(&w.to_keyfile()).unwrap(), w);
+    }
+
+    /// Seventeen payments at once fill one Send and start a second. Each is
+    /// recorded, an unsigned batch unmakes whole, and once ratcheted on
+    /// every payment is handed off, the fillers left out.
+    #[test]
+    fn payments_pack_sixteen_to_a_send() {
+        let mut archive = test_archive();
+        archive.ingest_block(
+            1,
+            [glass_core::testing::bundle(&[glass_core::testing::sigil(
+                1,
+            )])],
+        );
+        let mut w = wallet(3);
+        w.mint(Value(200)).unwrap();
+        let payments: Vec<(Address, Value)> =
+            (1..=17).map(|i| (wallet(1).address(), Value(i))).collect();
+        let before = w.clone();
+        let coins = w.send_all(&payments).unwrap();
+        assert_eq!(coins.len(), 17);
+        assert_eq!(w.sent_coins().len(), 2 * SEND_SLOTS);
+        assert_eq!(w.history().len(), before.history().len() + 17);
+        w.begin_payment(&before);
+        assert_eq!(w.unmake_payment().map(|ids| ids.len()), Some(17));
+        assert_eq!(w.balance(), before.balance());
+        assert!(w.sent_coins().is_empty());
+
+        let coins = w.send_all(&payments).unwrap();
+        let tx = w.sign().unwrap();
+        land(&mut w, &mut archive, 2, &tx);
+        assert!(
+            w.finalised_coins()
+                .map(|coin| coin.tag)
+                .eq(coins.iter().map(|coin| coin.tag))
+        );
+        for coin in &coins {
+            let proof = w.coin_proof(&CoinCode::new(coin)).unwrap();
+            assert_eq!(proof.coin.amount, coin.amount);
+            assert!(proof.check(&MOCK).is_ok());
+        }
     }
 
     /// The sigil commits to Σ — the state it *finalises*, coin already in
