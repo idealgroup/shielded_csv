@@ -284,17 +284,14 @@ impl StateRoot {
     /// that network's history from birth: every later root proves itself an
     /// append-only extension of this one, and no other network has it.
     pub fn genesis_of(network: &NetworkId) -> Self {
-        let mut history = History::default();
-        history.append(genesis_leaf(network));
-        Self(history.get_root())
+        Self::of(&LedgerRef::genesis_of(network))
     }
 
     /// The genesis root of the unbound identity ([`NetworkId::unbound`]):
     /// where unbound test ledgers start.
     #[cfg(any(test, feature = "testing"))]
     pub fn genesis() -> Self {
-        static ROOT: std::sync::OnceLock<Digest> = std::sync::OnceLock::new();
-        Self(*ROOT.get_or_init(|| Self::genesis_of(&NetworkId::unbound()).0))
+        Self::of(&LedgerRef::genesis())
     }
 
     /// The signed form of the ledger `at` names.
@@ -334,7 +331,8 @@ impl LedgerRef {
     /// The ledger of [`StateRoot::genesis`].
     #[cfg(any(test, feature = "testing"))]
     pub fn genesis() -> Self {
-        Self::genesis_of(&NetworkId::unbound())
+        static GENESIS: std::sync::OnceLock<LedgerRef> = std::sync::OnceLock::new();
+        *GENESIS.get_or_init(|| Self::genesis_of(&NetworkId::unbound()))
     }
 }
 
@@ -941,7 +939,7 @@ impl<I: SigilStore> Ledger<I> {
             records: Vec::new(),
         });
         self.openings.append(0, smt_root, sigil_root);
-        self.window.record_history(0, &sigil_root);
+        self.window.record_history(0, &smt_root, &sigil_root);
         self.sigils.append_block(0, &smt_root, &[]);
         debug_assert_eq!(self.root(), StateRoot::genesis_of(&self.network));
     }
@@ -1749,7 +1747,8 @@ impl<I: SigilStore> Ledger<I> {
         let accepted = self.accept(&candidates, |sigil| *sigil);
         let accepted_count = accepted.records.len();
         if accepted_count > 0 {
-            self.append_block(height, accepted.records);
+            let built = self.build_block(&accepted.records);
+            self.append_block(height, built, accepted.records);
         }
         self.last_height = Some(height);
 
@@ -1832,14 +1831,14 @@ impl<I: SigilStore> Ledger<I> {
     /// to it, or, when a block leaves it, it is rebuilt without that block,
     /// so a nullifier accepted here exactly `B` blocks after its last
     /// occurrence is held once.
-    fn append_block(&mut self, height: u32, records: Vec<SigilRecord>) {
+    /// Its window and sigil root are `built` ([`Self::build_block`]).
+    fn append_block(&mut self, height: u32, built: BuiltBlock, records: Vec<SigilRecord>) {
         debug_assert!(!records.is_empty(), "only nullifier-bearing blocks append");
-        let nullifiers: Vec<Nullifier> = records.iter().map(|record| record.nullifier).collect();
-        let expired = self.expired_prefix;
-        // The block's sigil tree: one leaf per accepted sigil, in order.
-        let mut sigils = BlockSigils::default();
-        sigils.batch_append(records.iter().map(SigilRecord::inclusion_leaf));
-        let sigil_root = sigils.get_root();
+        let BuiltBlock {
+            window,
+            smt_root,
+            sigil_root,
+        } = built;
         let ordinal = self.history_leaf_count();
         if let Some(retained) = &mut self.retained {
             retained.retain(ordinal, &records);
@@ -1859,11 +1858,11 @@ impl<I: SigilStore> Ledger<I> {
         {
             self.expired_prefix += 1;
         }
-        if self.expired_prefix == expired {
-            self.window.apply(&nullifiers);
-        } else {
-            let window = state::window_of(self.live_nullifiers());
-            self.window.set_window(window);
+        match window {
+            NextWindow::Grown => self
+                .window
+                .apply(records.iter().map(|record| &record.nullifier)),
+            NextWindow::Rebuilt(window) => self.window.set_window(window),
         }
         // Retention: drop history-only entries beyond `retention`.
         while self.blocks.len() > self.config.retention as usize {
@@ -1875,11 +1874,10 @@ impl<I: SigilStore> Ledger<I> {
             }
             self.expired_prefix -= 1;
         }
-        // The post-expiry window root: the block's history-leaf snapshot.
-        let smt_root = self.window.smt().get_root();
+        debug_assert_eq!(self.window.smt().get_root(), smt_root);
         self.blocks.back_mut().expect("just pushed").smt_root = smt_root;
         self.openings.append(height, smt_root, sigil_root);
-        self.window.record_history(height, &sigil_root);
+        self.window.record_history(height, &smt_root, &sigil_root);
         self.sigils.append_block(height, &smt_root, &records);
         // The live window is this block's snapshot only until the next append,
         // and several can follow before anything commits.
@@ -1891,25 +1889,31 @@ impl<I: SigilStore> Ledger<I> {
         self.replay_ready |= self.deferred_from.is_some();
     }
 
-    fn prospective_root(&self, height: u32, records: &[SigilRecord]) -> StateRoot {
+    /// The window and sigil root appending `records` makes, built without
+    /// changing the ledger: the window holds its last `B` blocks, so it
+    /// grows by this block, or is rebuilt without the block that leaves it.
+    fn build_block(&self, records: &[SigilRecord]) -> BuiltBlock {
         let added = records.iter().map(|record| &record.nullifier);
-        let smt_root = match self.leaving_window().len() {
-            // Nothing leaves: the window grows by this block's nullifiers.
-            0 => self
-                .window
-                .smt()
-                .root_after_appending(added.map(|nullifier| nullifier.0)),
+        let (window, smt_root) = match self.leaving_window().len() {
+            0 => (
+                NextWindow::Grown,
+                self.window
+                    .smt()
+                    .root_after_appending(added.map(|nullifier| nullifier.0)),
+            ),
             leaving => {
-                state::window_of(self.live_nullifiers().skip(leaving).chain(added)).get_root()
+                let window = state::window_of(self.live_nullifiers().skip(leaving).chain(added));
+                let root = window.get_root();
+                (NextWindow::Rebuilt(window), root)
             }
         };
         let mut sigils = BlockSigils::default();
         sigils.batch_append(records.iter().map(SigilRecord::inclusion_leaf));
-        let leaf = history_leaf(height, &smt_root, &sigils.get_root());
-        let history = self.window.history();
-        let (root, _) = History::root_after_append(&history.get_root(), &leaf, &history.frontier())
-            .expect("a tree's frontier is its root's");
-        StateRoot(root)
+        BuiltBlock {
+            window,
+            smt_root,
+            sigil_root: sigils.get_root(),
+        }
     }
 
     /// Checks available without the predecessor state, which are all a
@@ -2005,7 +2009,8 @@ impl<I: SigilStore> Ledger<I> {
             return None;
         }
         let ordinal = self.history_leaf_count();
-        self.append_block(block_height(ordinal), accepted.records);
+        let built = self.build_block(&accepted.records);
+        self.append_block(block_height(ordinal), built, accepted.records);
         let root = self.root();
         let published: Vec<_> = accepted.sigils.iter().map(Sigil::published).collect();
         let signature = key.sign_block(&self.network, ordinal, &published, &root);
@@ -2068,13 +2073,20 @@ impl<I: SigilStore> Ledger<I> {
         if accepted.rejected > 0 || accepted.records.is_empty() {
             return Err(refuse("the rules reject a sigil in it"));
         }
-        if self.prospective_root(block_height(block.ordinal), &accepted.records) != block.root {
+        let built = self.build_block(&accepted.records);
+        let leaf = history_leaf(
+            block_height(block.ordinal),
+            &built.smt_root,
+            &built.sigil_root,
+        );
+        let next = self.window.history().frontier().append(&leaf);
+        if StateRoot(next.expect("the history has room").root()) != block.root {
             return Err(BlockViolation::WrongRoot(format!(
                 "block {}: its body does not produce the root the validator signed",
                 block.ordinal
             )));
         }
-        self.append_block(block_height(block.ordinal), accepted.records);
+        self.append_block(block_height(block.ordinal), built, accepted.records);
         Ok(())
     }
 
@@ -2165,6 +2177,22 @@ fn note_applied(outcome: &mut BlockOutcome, block: &CarriedBlock, publisher: Opt
     {
         outcome.publishers.push(publisher);
     }
+}
+
+/// A block's window and sigil root, built before it is appended
+/// ([`Ledger::build_block`]).
+struct BuiltBlock {
+    window: NextWindow,
+    smt_root: Digest,
+    sigil_root: Digest,
+}
+
+/// The window once a block is appended.
+enum NextWindow {
+    /// No block leaves it: it grows by the block's nullifiers.
+    Grown,
+    /// A block leaves it: rebuilt from the blocks that stay and this one.
+    Rebuilt(Window),
 }
 
 /// The candidates a block accepts: see [`Ledger::accept`].

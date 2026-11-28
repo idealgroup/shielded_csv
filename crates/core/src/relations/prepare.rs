@@ -33,9 +33,7 @@ use crate::{
     hash::{Digest, hash, kind},
     ledger::{
         LedgerRef,
-        accumulator::{
-            AppendOnlyAccumulator, FinalisationOpening, Finalisations, InclusionAccumulator,
-        },
+        accumulator::{FinalisationOpening, Finalisations, InclusionAccumulator},
     },
     relations::{AccountProver, Mock, RelationError, ensure, state_transition::Account},
 };
@@ -153,7 +151,7 @@ pub(crate) fn check(
         } => {
             ensure(
                 Finalisations::verify_inclusion(
-                    &Finalisations::frontier_root(&state.finalisations),
+                    &state.finalisations.root(),
                     &finalisation.leaf(),
                     opening,
                 ),

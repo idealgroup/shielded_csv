@@ -157,7 +157,7 @@ mod tests {
             violated("genesis account has sent coins")
         );
         let mut finalised = state.clone();
-        finalised.finalisations = finalised.finalisations.append(&[1; 32]);
+        finalised.finalisations = finalised.finalisations.append(&[1; 32]).unwrap();
         assert_eq!(
             refused(&MOCK, &finalised, seed.salt()),
             violated("genesis account has finalisations")

@@ -76,8 +76,8 @@ impl WindowState {
 
     /// Add a block's nullifiers to the window, in accepted order: the
     /// window after a block when none left it.
-    pub fn apply(&mut self, nullifiers: &[Nullifier]) {
-        self.smt.batch_append(nullifiers.iter().map(|n| n.0));
+    pub fn apply<'a>(&mut self, nullifiers: impl IntoIterator<Item = &'a Nullifier>) {
+        self.smt.batch_append(nullifiers.into_iter().map(|n| n.0));
     }
 
     /// Replace the window with `window`, rebuilt from its blocks'
@@ -92,12 +92,12 @@ impl WindowState {
         self.smt.retrieve(&Window::key_of(&nullifier.0)).is_some()
     }
 
-    /// Record the block's history leaf — its height, the post-block window root,
-    /// and its sigil-tree root — into the history tree. Called once per
-    /// nullifier-bearing block, after apply + expiry.
-    pub fn record_history(&mut self, height: u32, sigil_root: &Digest) {
+    /// Record the block's history leaf — its height, `smt_root`, the
+    /// post-block window root, and its sigil-tree root — into the history
+    /// tree. Called once per nullifier-bearing block, after apply + expiry.
+    pub fn record_history(&mut self, height: u32, smt_root: &Digest, sigil_root: &Digest) {
         self.history
-            .append(history_leaf(height, &self.smt.get_root(), sigil_root));
+            .append(history_leaf(height, smt_root, sigil_root));
         let mut roots = self.roots.lock().unwrap();
         // Only a complete index is extended here; a lazily built one catches
         // up on its next lookup.
@@ -371,7 +371,7 @@ mod tests {
             let mut window = WindowState::open(&dir).unwrap();
             let roots: Vec<Digest> = (0..leaves)
                 .map(|height| {
-                    window.record_history(height as u32, &[height as u8; 32]);
+                    window.record_history(height as u32, &[height as u8; 32], &[height as u8; 32]);
                     window.history().get_root()
                 })
                 .collect();
@@ -380,7 +380,7 @@ mod tests {
         // As `Ledger::open` restores it: one append past the checkpoint,
         // which the restore discards.
         let mut window = WindowState::open(&dir).unwrap();
-        window.record_history(99, &[99; 32]);
+        window.record_history(99, &[99; 32], &[99; 32]);
         let discarded = window.history().get_root();
         window.truncate_history(counts.0, counts.1).unwrap();
         {
@@ -393,7 +393,7 @@ mod tests {
         }
         assert_eq!(window.leaf_count_of(&discarded), None);
         // New roots are indexed as they are recorded.
-        window.record_history(100, &[100; 32]);
+        window.record_history(100, &[100; 32], &[100; 32]);
         assert_eq!(window.roots.lock().unwrap().indexed, leaves + 1);
         assert_eq!(
             window.leaf_count_of(&window.history().get_root()),

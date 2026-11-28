@@ -109,7 +109,11 @@ mod tests {
         );
         // A pending tree holding part of a batch is no Send's.
         let mut odd = state.clone();
-        odd.state.pending = odd.state.pending.append(&Coin::filler().outgoing_leaf());
+        odd.state.pending = odd
+            .state
+            .pending
+            .append(&Coin::filler().outgoing_leaf())
+            .unwrap();
         refresh_account_stub(&mut odd);
         assert_eq!(
             refused(&odd, &claimed, &coins),

@@ -9882,7 +9882,7 @@ mod tests {
             coin.amount = Value(1);
         }
         for coin in &coins {
-            account.state.pending = account.state.pending.append(&coin.outgoing_leaf());
+            account.state.pending = account.state.pending.append(&coin.outgoing_leaf()).unwrap();
         }
         refresh_account_stub(&mut account);
         let state = AccountState::new(

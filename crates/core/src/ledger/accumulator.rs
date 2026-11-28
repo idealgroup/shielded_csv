@@ -78,10 +78,10 @@ pub trait InclusionAccumulator: Accumulator {
     -> bool;
 
     /// The insertion-order index of the leaf `proof` opens, as the proof
-    /// states it, or `None` if it states none. A proof that
+    /// states it. A proof that
     /// [`Self::verify_inclusion`] accepts under a root opens its item at
     /// this index of the tree that root commits to.
-    fn proven_index(proof: &Self::InclusionProof) -> Option<u64>;
+    fn proven_index(proof: &Self::InclusionProof) -> u64;
 
     /// Whether `proof` opens `item` under `root` at exactly `index`, not
     /// merely somewhere in the tree.
@@ -91,7 +91,7 @@ pub trait InclusionAccumulator: Accumulator {
         index: u64,
         proof: &Self::InclusionProof,
     ) -> bool {
-        Self::proven_index(proof) == Some(index) && Self::verify_inclusion(root, item, proof)
+        Self::proven_index(proof) == index && Self::verify_inclusion(root, item, proof)
     }
 }
 
@@ -100,9 +100,8 @@ pub trait InclusionAccumulator: Accumulator {
 /// opening is of the newest leaf, and a root advances by an append.
 ///
 /// An append needs the tree's *frontier* (the path of its first free position)
-/// beside the root. The prover keeps it; a party whose state holds only the
-/// root takes it as a witness, which [`Self::root_after_append`] checks
-/// against the root.
+/// beside the root, and determines the root. The prover keeps it; a party
+/// whose state holds only the frontier appends through it.
 pub trait AppendOnlyAccumulator: InclusionAccumulator {
     /// Proof that one root extends another by appended leaves; its default
     /// is the proof that a root extends itself by none.
@@ -161,12 +160,6 @@ pub trait AppendOnlyAccumulator: InclusionAccumulator {
     /// The frontier of this tree.
     fn frontier(&self) -> Self::Frontier;
 
-    /// The root of the tree `frontier` is the frontier of.
-    fn frontier_root(frontier: &Self::Frontier) -> Self::Root;
-
-    /// The number of leaves in the tree `frontier` is the frontier of.
-    fn frontier_len(frontier: &Self::Frontier) -> u64;
-
     /// Inclusion of leaf `index` in this tree as it stood after its first
     /// `count` leaves, so that it verifies under the root of that time.
     /// `None` unless `index < count` and the tree holds `count` leaves.
@@ -175,15 +168,6 @@ pub trait AppendOnlyAccumulator: InclusionAccumulator {
     /// Drop every leaf after the first `count`. An error if the tree holds
     /// fewer, or its storage cannot be cut back.
     fn truncate_to(&mut self, count: u64) -> Result<(), TruncateError>;
-
-    /// The root after appending `item` to the tree `root` commits to, and
-    /// the frontier after it, given `frontier`, that tree's frontier; `None`
-    /// if `frontier` is not the frontier of the tree `root` commits to.
-    fn root_after_append(
-        root: &Self::Root,
-        item: &Self::Item,
-        frontier: &Self::Frontier,
-    ) -> Option<(Self::Root, Self::Frontier)>;
 }
 
 /// [`AppendOnlyAccumulator::truncate_to`] could not cut the tree back.
@@ -233,16 +217,15 @@ pub trait NonInclusionAccumulator: Accumulator {
     /// verify if `key` holds an item. `None` if no item can be stored.
     fn get_insert_proof(&self, key: &Self::Key) -> Option<Self::InsertProof>;
 
-    /// The root after storing `item` under `key` in the tree `root` commits
+    /// The root after storing an item under `key` in the tree `root` commits
     /// to, at `count`, the next free position, which the caller holds beside
     /// the root; `None` if `proof` does not show `key` absent under `root`,
-    /// does not store at `count`, or `item` cannot be stored. This is how a
+    /// does not store at `count`, or no item can be stored. This is how a
     /// party holding only a root and its count inserts.
     fn root_after_insert(
         root: &Self::Root,
         count: u64,
         key: &Self::Key,
-        item: &Self::Item,
         proof: &Self::InsertProof,
     ) -> Option<Self::Root>;
 }

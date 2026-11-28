@@ -2419,7 +2419,7 @@ mod tests {
             Coin::filler(),
         );
         for coin in &slots {
-            account.state.pending = account.state.pending.append(&coin.outgoing_leaf());
+            account.state.pending = account.state.pending.append(&coin.outgoing_leaf()).unwrap();
         }
         let tip = {
             let ledger = vrpc.ledger().lock().unwrap();

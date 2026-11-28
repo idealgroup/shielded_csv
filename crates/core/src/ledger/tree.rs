@@ -363,10 +363,10 @@ impl<const D: usize> Tree<D> {
             index,
             siblings: (0..D)
                 .map(|level| {
-                    let parent = index >> (2 * (level + 1));
-                    let children =
-                        std::array::from_fn(|c| self.at(level, 4 * parent + c as u64, n));
-                    siblings_of(&children, digit(index, level))
+                    let (parent, d) = (index >> (2 * (level + 1)), digit(index, level));
+                    std::array::from_fn(|s| {
+                        self.at(level, 4 * parent + (s + usize::from(s >= d)) as u64, n)
+                    })
                 })
                 .collect(),
         })
@@ -436,8 +436,8 @@ impl<const D: usize> InclusionAccumulator for Tree<D> {
         proof.verifies::<D>(root, item)
     }
 
-    fn proven_index(proof: &Path) -> Option<u64> {
-        Some(proof.index)
+    fn proven_index(proof: &Path) -> u64 {
+        proof.index
     }
 }
 
@@ -483,16 +483,16 @@ pub struct PrefixProof {
 }
 
 impl PrefixProof {
-    /// Whether the tree of `self.from` leaves under `old_root` is a prefix of
-    /// the tree under `new_root` (raw roots of depth `D`). The newer tree's
-    /// count is not bound here; [`bound_root`] binds it.
-    pub fn verify<const D: usize>(&self, old_root: &Digest, new_root: &Digest) -> bool {
+    /// The raw roots (depth `D`) of the older tree, of `self.from` leaves,
+    /// and of a newer tree it is a prefix of; `None` if the proof shows no
+    /// such pair. The counts are not bound here; [`bound_root`] binds them.
+    fn roots<const D: usize>(&self) -> Option<(Digest, Digest)> {
         if self.from > self.to
             || !in_range::<D>(self.from)
             || self.old.len() != D
             || self.new.len() != D
         {
-            return false;
+            return None;
         }
         let (mut old, mut new) = (empty_root(0), self.next);
         for level in 0..D {
@@ -500,11 +500,11 @@ impl PrefixProof {
             let o = children(&self.old[level], d, old);
             let n = children(&self.new[level], d, new);
             if (0..d).any(|j| o[j] != n[j]) || (d + 1..4).any(|j| o[j] != empty_root(level)) {
-                return false;
+                return None;
             }
             (old, new) = (node(&o), node(&n));
         }
-        old == *old_root && new == *new_root
+        Some((old, new))
     }
 }
 
@@ -534,18 +534,19 @@ impl<const D: usize> Frontier<D> {
         (self.raw_root(), self.0.index)
     }
 
-    /// The frontier once `leaf` is appended.
-    ///
-    /// # Panics
-    ///
-    /// When the tree would then hold `4^D` leaves.
-    pub fn append(&self, leaf: &Digest) -> Self {
-        self.appended(leaf).expect("a frontier with room").1
+    /// The tree's root, bound to its count ([`bound_root`]).
+    pub fn root(&self) -> Digest {
+        bound_root(&self.raw_root(), self.0.index)
     }
 
-    /// The frontier once `leaf` is appended, and the raw root after it;
-    /// `None` when the tree would then hold `4^D` leaves.
-    fn appended(&self, leaf: &Digest) -> Option<(Digest, Self)> {
+    /// The tree's leaf count.
+    pub fn leaf_count(&self) -> u64 {
+        self.0.index
+    }
+
+    /// The frontier once `leaf` is appended; `None` when the tree would then
+    /// hold `4^D` leaves.
+    pub fn append(&self, leaf: &Digest) -> Option<Self> {
         let n = self.0.index;
         if !in_range::<D>(n + 1) || self.0.siblings.len() != D {
             return None;
@@ -564,14 +565,10 @@ impl<const D: usize> Frontier<D> {
             *slot = [empty_root(level); 3];
             current = node(&c);
         }
-        let root = self.0.root(leaf);
-        Some((
-            root,
-            Self(Path {
-                index: n + 1,
-                siblings,
-            }),
-        ))
+        Some(Self(Path {
+            index: n + 1,
+            siblings,
+        }))
     }
 }
 
@@ -648,8 +645,8 @@ impl<const D: usize> InclusionAccumulator for CountedTree<D> {
             && bound_root(&proof.path.root(item), proof.n) == *root
     }
 
-    fn proven_index(proof: &CountedPath) -> Option<u64> {
-        Some(proof.path.index)
+    fn proven_index(proof: &CountedPath) -> u64 {
+        proof.path.index
     }
 }
 
@@ -677,20 +674,9 @@ impl<const D: usize> AppendOnlyAccumulator for CountedTree<D> {
         if *proof == PrefixProof::default() {
             return (new_root == prev_root).then_some(0);
         }
-        let old = Path {
-            index: proof.from,
-            siblings: proof.old.clone(),
-        }
-        .root(&ZERO_DIGEST);
-        let new = Path {
-            index: proof.from,
-            siblings: proof.new.clone(),
-        }
-        .root(&proof.next);
-        (bound_root(&old, proof.from) == *prev_root
-            && bound_root(&new, proof.to) == *new_root
-            && proof.verify::<D>(&old, &new))
-        .then(|| proof.to - proof.from)
+        let (old, new) = proof.roots::<D>()?;
+        (bound_root(&old, proof.from) == *prev_root && bound_root(&new, proof.to) == *new_root)
+            .then(|| proof.to - proof.from)
     }
 
     fn proves_newest(proof: &CountedPath) -> bool {
@@ -706,14 +692,6 @@ impl<const D: usize> AppendOnlyAccumulator for CountedTree<D> {
         )
     }
 
-    fn frontier_root(frontier: &Frontier<D>) -> Digest {
-        bound_root(&frontier.raw_root(), frontier.0.index)
-    }
-
-    fn frontier_len(frontier: &Frontier<D>) -> u64 {
-        frontier.0.index
-    }
-
     fn get_inclusion_proof_as_of(&self, index: u64, count: u64) -> Option<CountedPath> {
         (index < count).then_some(())?;
         Some(CountedPath {
@@ -726,18 +704,6 @@ impl<const D: usize> AppendOnlyAccumulator for CountedTree<D> {
         self.0
             .truncate(count, completed::<D>(count))
             .map_err(|_| TruncateError)
-    }
-
-    fn root_after_append(
-        root: &Digest,
-        item: &Digest,
-        frontier: &Frontier<D>,
-    ) -> Option<(Digest, Frontier<D>)> {
-        if Self::frontier_root(frontier) != *root {
-            return None;
-        }
-        let (raw, next) = frontier.appended(item)?;
-        Some((bound_root(&raw, next.0.index), next))
     }
 }
 
@@ -1047,7 +1013,6 @@ impl<const D: usize> NonInclusionAccumulator for IndexedTree<D> {
         root: &Digest,
         count: u64,
         key: &Digest,
-        _item: &Digest,
         proof: &InsertProof,
     ) -> Option<Digest> {
         let low = &proof.low;
@@ -1183,19 +1148,14 @@ mod tests {
     fn frontier_appends_match_the_tree() {
         let mut tree = CountedTree::<2>::default();
         let mut frontier = Frontier::<2>::default();
-        let mut root = tree.get_root();
         for i in 0..15 {
-            let (next_root, next) =
-                CountedTree::<2>::root_after_append(&root, &leaf(i), &frontier).unwrap();
+            frontier = frontier.append(&leaf(i)).unwrap();
             tree.append(leaf(i));
-            assert_eq!(next_root, tree.get_root());
-            assert_eq!(next, tree.frontier());
-            (root, frontier) = (next_root, next);
+            assert_eq!(frontier.root(), tree.get_root());
+            assert_eq!(frontier, tree.frontier());
         }
-        assert_eq!(
-            CountedTree::<2>::root_after_append(&root, &leaf(15), &frontier),
-            None
-        );
+        assert_eq!(frontier.append(&leaf(15)), None);
+        let root = frontier.root();
         let opening = tree.get_inclusion_proof(&14).unwrap();
         assert!(CountedTree::<2>::verify_tip_inclusion(
             &root,
@@ -1217,11 +1177,8 @@ mod tests {
             &older
         ));
         tree.truncate_to(9).unwrap();
-        assert_eq!(
-            tree.get_root(),
-            CountedTree::<2>::frontier_root(&tree.frontier())
-        );
-        assert_eq!(CountedTree::<2>::frontier_len(&tree.frontier()), 9);
+        assert_eq!(tree.get_root(), tree.frontier().root());
+        assert_eq!(tree.frontier().leaf_count(), 9);
     }
 
     /// Inserting proven from the root alone reaches the tree's root, and
@@ -1239,11 +1196,11 @@ mod tests {
             let count = tree.len() as u64 + 1;
             for wrong in [count - 1, count + 1] {
                 assert_eq!(
-                    IndexedTree::<3>::root_after_insert(&root, wrong, &key, &leaf(i), &proof),
+                    IndexedTree::<3>::root_after_insert(&root, wrong, &key, &proof),
                     None
                 );
             }
-            let after = IndexedTree::<3>::root_after_insert(&root, count, &key, &leaf(i), &proof);
+            let after = IndexedTree::<3>::root_after_insert(&root, count, &key, &proof);
             tree.insert(&key, &leaf(i));
             assert_eq!(after, Some(tree.get_root()));
             assert_eq!(tree.retrieve(&key), Some(leaf(i)));
@@ -1259,7 +1216,6 @@ mod tests {
                     &tree.get_root(),
                     tree.len() as u64 + 1,
                     &key,
-                    &leaf(i),
                     &again
                 ),
                 None

@@ -183,7 +183,7 @@ impl AccountRecord {
     /// How many finalisations the account holds — the index the next one
     /// takes.
     pub fn finalised_count(&self) -> u64 {
-        Finalisations::frontier_len(&self.finalisations)
+        self.finalisations.leaf_count()
     }
 
     /// Commitment to this account state, hidden by `blind`: the proven
@@ -280,13 +280,10 @@ impl AccountRecord {
                 .balance
                 .checked_sub(coin.amount)
                 .ok_or(BalanceError::InsufficientBalance)?;
-            next.pending = PendingCoins::root_after_append(
-                &PendingCoins::frontier_root(&next.pending),
-                &coin.outgoing_leaf(),
-                &next.pending,
-            )
-            .ok_or(BalanceError::PendingFull)?
-            .1;
+            next.pending = next
+                .pending
+                .append(&coin.outgoing_leaf())
+                .ok_or(BalanceError::PendingFull)?;
         }
         *self = next;
         Ok(())
@@ -321,7 +318,6 @@ impl AccountRecord {
         let root = ReceivedCoins::root_after_insert(
             &self.received.root,
             self.received.n,
-            &coin.id(),
             &coin.id(),
             absence,
         )
@@ -360,13 +356,10 @@ impl AccountRecord {
             pending: self.pending_root(),
             published,
         };
-        self.finalisations = Finalisations::root_after_append(
-            &Finalisations::frontier_root(&self.finalisations),
-            &finalisation.leaf(),
-            &self.finalisations,
-        )
-        .ok_or(BalanceError::FinalisationsFull)?
-        .1;
+        self.finalisations = self
+            .finalisations
+            .append(&finalisation.leaf())
+            .ok_or(BalanceError::FinalisationsFull)?;
         self.pending = PendingFrontier::default();
         self.nf_cur = self.nf_next;
         self.nf_next = nf_next;
@@ -872,7 +865,7 @@ mod tests {
         };
         assert_eq!(s.finalisations(), &[finalisation]);
         assert!(Finalisations::verify_inclusion_at(
-            &Finalisations::frontier_root(&s.record().finalisations),
+            &s.record().finalisations.root(),
             &finalisation.leaf(),
             0,
             &s.finalisation_opening(0).unwrap()
@@ -1036,7 +1029,7 @@ mod tests {
             |r| r.nf_next[0] ^= 1,
             |r| r.ledger_state.n += 1,
             |r| r.anchor.root[0] ^= 1,
-            |r| r.finalisations = r.finalisations.append(&[1; 32]),
+            |r| r.finalisations = r.finalisations.append(&[1; 32]).unwrap(),
             |r| r.received.n += 1,
             |r| r.pending = PendingFrontier::default(),
             |r| r.balance = Value(r.balance.0 + 1),
