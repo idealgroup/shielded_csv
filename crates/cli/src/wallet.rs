@@ -408,8 +408,14 @@ enum ContactCommand {
     /// `introductions`) as a contact; the requests it carried are then listed
     /// by `request list` as the contact's, to pay or dismiss.
     Accept { mailbox: String, name: String },
-    /// Dismiss the introduction from a card's mailbox.
-    Dismiss { mailbox: String },
+    /// Dismiss the introduction from a card's mailbox, with the requests it
+    /// carried, named by the hashes `introductions` lists for it (none for
+    /// an introduction with no request). Refused, deleting nothing, if it
+    /// carries any other: list it again and decide.
+    Dismiss {
+        mailbox: String,
+        requests: Vec<String>,
+    },
     /// Tell a contact, or every contact, which courier this wallet's cards
     /// for them name: `--courier`, none with `--no-courier`, else the
     /// wallet's configured courier. The card is kept, unless `--new-card`
@@ -758,11 +764,17 @@ async fn contact(wallet: &mut WalletService, command: ContactCommand) -> anyhow:
                 println!("no introductions waiting");
             }
             for i in wallet.introductions() {
+                let hashes: Vec<String> = i
+                    .requests
+                    .iter()
+                    .map(|r| Ok(hex::encode(r.request.request_hash()?)))
+                    .collect::<anyhow::Result<_>>()?;
                 println!(
-                    "{}  {}  {} request(s)",
+                    "{}  {}  {} request(s){}",
                     hex::encode(i.card.mailbox().0),
                     i.posted_at,
-                    i.requests.len()
+                    i.requests.len(),
+                    hashes.iter().map(|h| format!("  {h}")).collect::<String>()
                 );
             }
         }
@@ -777,10 +789,18 @@ async fn contact(wallet: &mut WalletService, command: ContactCommand) -> anyhow:
                 );
             }
         }
-        ContactCommand::Dismiss { mailbox } => {
+        ContactCommand::Dismiss { mailbox, requests } => {
             let mailbox = parse_mailbox(&mailbox)?;
+            let hashes = requests
+                .iter()
+                .map(|hash| parse_hash(hash))
+                .collect::<anyhow::Result<Vec<_>>>()?;
             wallet.receive(Origin::Courier).await?;
-            wallet.dismiss_introduction(mailbox).await?;
+            if !wallet.dismiss_introduction(mailbox, &hashes).await? {
+                anyhow::bail!(
+                    "the introduction carries requests other than those named; list introductions and decide again"
+                );
+            }
         }
         ContactCommand::Update {
             contact,
@@ -994,6 +1014,7 @@ fn recipients(
                 destination,
                 tell_sender,
                 intent: None,
+                attach_card: None,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;

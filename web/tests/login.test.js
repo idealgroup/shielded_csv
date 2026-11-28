@@ -1,0 +1,57 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+import { build } from "esbuild";
+import { JSDOM } from "jsdom";
+import React, { act } from "react";
+
+const dom = new JSDOM("<body></body>", { url: "https://wallet.test" });
+globalThis.window = dom.window;
+globalThis.document = dom.window.document;
+globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+const { createRoot } = await import("react-dom/client");
+const require = createRequire(import.meta.url);
+// The real Login with the real word grid; only the interior controls, the
+// motion wrappers and the shell are stood in for.
+const stubs = {
+  name: "stubs",
+  setup(build) {
+    build.onResolve({ filter: /(press-depth|floating-label|motion\.jsx|shell\.jsx)$/ }, args => ({ path: args.path, namespace: "stub" }));
+    build.onLoad({ filter: /.*/, namespace: "stub" }, args => ({
+      loader: "js",
+      contents: args.path.includes("press-depth") ? `const React = require("react"); exports.PressDepth = ({ children, onClick, disabled }) => React.createElement("button", { onClick, disabled }, children);`
+        : args.path.includes("floating-label") ? `const React = require("react"); exports.FloatingLabelInput = ({ label, value, onChange, inputRef }) => React.createElement("input", { "aria-label": label, value, ref: inputRef, onChange: event => onChange(event.target.value) });`
+        : args.path.includes("motion") ? `const React = require("react"); exports.Swap = ({ children }) => React.createElement("span", null, children);`
+        : `exports.pickFile = async () => null;`,
+    }));
+  },
+};
+const code = (await build({
+  entryPoints: [fileURLToPath(new URL("../client/src/login.jsx", import.meta.url))], bundle: true, write: false, format: "cjs",
+  jsx: "automatic", external: ["react", "react-dom", "react/jsx-runtime"], plugins: [stubs],
+})).outputFiles[0].text;
+const module = { exports: {} };
+new Function("require", "module", "exports", code)(require, module, module.exports);
+const { Login } = module.exports;
+
+test("Login: I already have a wallet puts the focused word grid in place of the two buttons, and Cancel brings them back", async () => {
+  const host = document.createElement("div"); document.body.append(host);
+  const root = createRoot(host);
+  const button = text => [...host.querySelectorAll("button")].find(b => b.textContent === text);
+  const click = async text => { assert.ok(button(text), `button ${text}`); await act(async () => { button(text).click(); }); };
+  try {
+    await act(async () => { root.render(React.createElement(Login, { onCreate: async () => null, onRestore: async () => {} })); });
+    assert.ok(button("Create new wallet") && button("I already have a wallet"));
+    assert.equal(host.querySelector("input"), null);
+    await click("I already have a wallet");
+    assert.equal(host.querySelectorAll("input").length, 12, "the grid for the 12 words");
+    assert.equal(document.activeElement, host.querySelector('input[aria-label="Word 1"]'), "the first word is focused in the tap");
+    assert.equal(button("Create new wallet"), undefined, "in place of the buttons");
+    assert.equal(button("I already have a wallet"), undefined);
+    assert.equal(button("Restore").disabled, true);
+    await click("Cancel");
+    assert.equal(host.querySelector("input"), null);
+    assert.ok(button("Create new wallet") && button("I already have a wallet"), "the buttons again");
+  } finally { await act(async () => root.unmount()); host.remove(); }
+});

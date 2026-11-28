@@ -66,6 +66,22 @@ impl Introduction {
         }
     }
 
+    /// Whether it carries exactly the requests with hashes `hashes`, no
+    /// more and no fewer: what a caller that names the requests it saw
+    /// checks before deleting them. No hashes name an introduction with no
+    /// request.
+    fn carries_exactly(&self, hashes: &[Digest]) -> bool {
+        let carried: Vec<Digest> = self
+            .requests
+            .iter()
+            .filter_map(|r| r.request.request_hash().ok())
+            .collect();
+        carried.len() == self.requests.len()
+            && carried.len() == hashes.len()
+            && carried.iter().all(|hash| hashes.contains(hash))
+            && hashes.iter().all(|hash| carried.contains(hash))
+    }
+
     /// Every entry it was found in.
     fn arrivals(&self) -> impl Iterator<Item = &Arrival> {
         self.bare
@@ -546,21 +562,111 @@ impl<P: AccountProver> WalletService<P> {
     }
 
     /// Dismiss the introduction from the card with mailbox `card`, with the
-    /// requests it carried: they are deleted from the courier, each entry in
-    /// the mailbox it was found in, and not offered again.
-    pub async fn dismiss_introduction(&mut self, card: MailboxId) -> Result<(), Error> {
+    /// requests it carried, if it carries exactly the requests with hashes
+    /// `hashes` (those the caller showed the user; none for an introduction
+    /// with no request): they are deleted from the courier, each entry in
+    /// the mailbox it was found in, and not offered again. Checked in the
+    /// same call that deletes its entries, so a request that arrived since
+    /// the caller looked, one the user never saw, is not deleted with the
+    /// rest: the call returns false and deletes nothing, for the caller to
+    /// show the introduction as it is and ask again.
+    pub async fn dismiss_introduction(
+        &mut self,
+        card: MailboxId,
+        hashes: &[Digest],
+    ) -> Result<bool, Error> {
         self.settle().await?;
         let at = self
             .introductions
             .iter()
             .position(|i| i.card.mailbox() == card)
             .ok_or(Error::NoSuchIntroduction)?;
+        if !self.introductions[at].carries_exactly(hashes) {
+            return Ok(false);
+        }
         let introduction = self.introductions.remove(at);
         for arrival in introduction.arrivals() {
             self.delete_entry(&arrival.courier, arrival.index, &arrival.entry)
                 .await;
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// Whether this wallet paid the introduced request `request` itself: its
+    /// hash is recorded as settled (a payment to a signed request records it),
+    /// and a payment went to its address and mailbox ([`Self::has_paid`]).
+    /// An earlier payment to the same mailbox does not settle a different
+    /// signed request sent to it later.
+    pub fn paid_introduced(&self, request: &IntroducedRequest) -> bool {
+        request.request.request_hash().is_ok_and(|hash| {
+            self.wallet.contacts().is_dismissed(&hash) && self.has_paid(&request.request.opening)
+        })
+    }
+
+    /// Whether the introduced request `request` is settled: paid by this
+    /// wallet ([`Self::paid_introduced`]) and every payment it sent to the
+    /// request's address and mailbox confirmed. What
+    /// [`Self::dismiss_settled_introduction`] requires of each request;
+    /// front ends read it to decide when to ask.
+    pub fn settled_introduced(&self, request: &IntroducedRequest) -> bool {
+        let opening = request.request.opening;
+        self.paid_introduced(request)
+            && self
+                .wallet
+                .history()
+                .iter()
+                .filter(|t| {
+                    t.direction == Direction::Sent
+                        && t.counterparty == opening.address()
+                        && t.recipient_opening == Some(opening)
+                })
+                .all(|t| t.confirmation == crate::history::Confirmation::Confirmed)
+    }
+
+    /// Dismiss the introduction from the card with mailbox `card` once it has
+    /// nothing left to decide: it carries exactly the requests with hashes
+    /// `hashes` (those the caller saw), each paid by this wallet
+    /// and settled ([`Self::settled_introduced`]). Checked in the
+    /// same call that deletes its entries, so a request that arrived since
+    /// the caller looked keeps all its entries. Returns true if the settled
+    /// requests were removed. Entries carrying only a contact invitation
+    /// remain for the user to accept or dismiss.
+    pub async fn dismiss_settled_introduction(
+        &mut self,
+        card: MailboxId,
+        hashes: &[Digest],
+    ) -> Result<bool, Error> {
+        self.settle().await?;
+        let Some(index) = self
+            .introductions
+            .iter()
+            .position(|i| i.card.mailbox() == card)
+        else {
+            return Ok(false);
+        };
+        let introduction = &self.introductions[index];
+        let exact = !introduction.requests.is_empty() && introduction.carries_exactly(hashes);
+        if !exact
+            || !introduction
+                .requests
+                .iter()
+                .all(|r| self.settled_introduced(r))
+        {
+            return Ok(false);
+        }
+        // A standalone contact invitation remains for the user to accept or dismiss.
+        let introduction = &mut self.introductions[index];
+        let requests = std::mem::take(&mut introduction.requests);
+        if let Some(first) = introduction.bare.iter().map(|a| a.posted_at).min() {
+            introduction.posted_at = first;
+        } else {
+            self.introductions.remove(index);
+        }
+        for arrival in requests.into_iter().flat_map(|request| request.arrivals) {
+            self.delete_entry(&arrival.courier, arrival.index, &arrival.entry)
+                .await;
+        }
+        Ok(true)
     }
 
     /// Delete entry `entry` of the mailbox at blind index `index` at

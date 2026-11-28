@@ -31,7 +31,8 @@ export function isMnemonicComplete(words) {
   return words.length === WORD_COUNT && words.every((w) => WORDS.has(w));
 }
 
-export function MnemonicInput({ words, onChange, readOnly = false }) {
+// `firstRef`: the first word's field, for whoever opens the grid to focus.
+export function MnemonicInput({ words, onChange, readOnly = false, firstRef }) {
   const cells = useRef([]);
   const [focused, setFocused] = useState(-1);
   // The cell last typed in: its completions stay up while a tap on one takes focus.
@@ -87,7 +88,10 @@ export function MnemonicInput({ words, onChange, readOnly = false }) {
               hintRow={false}
               value={word}
               invalid={invalid}
-              inputRef={(el) => (cells.current[i] = el)}
+              inputRef={(el) => {
+                cells.current[i] = el;
+                if (i === 0 && firstRef) firstRef.current = el;
+              }}
               inputMode="text"
               autoComplete="off"
               autoCorrect="off"

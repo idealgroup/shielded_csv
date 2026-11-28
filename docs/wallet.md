@@ -1323,8 +1323,21 @@ under the same card is the record's. A request not taken before is taken from an
 introduction only on the public card, under the card accepted, and while that card
 is still the contact's current one: once the contact has replaced it, the card's key
 may have leaked, and only a request already recorded under it is found again;
-anything else is refused as malformed. `dismiss_introduction` deletes every entry
-of the introduction, each in the mailbox it was found in, requests included. The introducer applies the update
+anything else is refused as malformed. `dismiss_introduction(card, hashes)` deletes every entry
+of the introduction, each in the mailbox it was found in, requests included, only when the
+introduction carries exactly the requests `hashes` (those the caller showed the user; none for an
+introduction with no request), checked in the same call that deletes the entries: a request that
+arrived after the caller looked makes it return false and delete nothing, so a dismissal never takes
+a request the user was not shown, and the caller shows the introduction again for a fresh decision.
+The CLI's `contact introductions` lists each request's hash after the introduction's count, and
+`contact dismiss <mailbox> [<hash>...]` names them, refusing with an error if the pull it makes
+first found any other.
+`dismiss_settled_introduction(card, hashes)` deletes the request entries only when the introduction
+carries exactly the requests `hashes`, each paid by this wallet (its hash recorded as
+paid, and a payment sent to its address and mailbox: `paid_introduced`) with every
+payment to it confirmed (`settled_introduced`, which the wasm `introductions` lists
+as each request's `settled` for front ends to decide when to ask), checked in the same call that deletes the entries, so a
+request that arrived after the caller looked is never deleted unseen. Standalone contact invitations from the same card remain available to accept or dismiss. The introducer applies the update
 as the contact's first update, which ends `pending`. The sender's card in an
 introduction or update must be for this network and be neither an address of the
 wallet's own nor another contact's. An introduction and an acceptance must also name
@@ -1386,7 +1399,13 @@ contact from the received payment. `pay` issues a fresh address as that card
 (before the payments are signed, so unmaking one does not unissue it), records its
 index with the contacts, and keeps it as the transfer's `sender_card` with
 `card_shared`. A contact that has not accepted yet gets a fresh card the same way;
-an accepted contact gets nothing (`tell_sender` decides, as before). The card for a
+an accepted contact gets nothing (`tell_sender` decides, as before).
+`Recipient::attach_card` decides it for one payee instead of the setting:
+`Some(true)` attaches as above, `Some(false)` attaches nothing, and `None`, which
+the CLI passes, is the setting. `can_attach_card(recipient)` says whether a card
+could go at all (no accepted contact as payee, one awaiting confirmation of this
+wallet's acceptance included, and a courier for the card to name); front ends
+offer the choice only where it holds, and send the choice they showed. The card for a
 pending contact is not the one the wallet made for that contact: that card goes in
 the contact's own introductions, and a payee that had added the wallet from it, and
 been accepted, would take a later such introduction as a request from the contact
@@ -1717,7 +1736,8 @@ system's on native builds, the browser's (`Date.now`) in wasm.
 
 The browser calls (`crates/wallet-wasm`): `public_card`, `rotate_public_card`,
 `add_contact(name, card)`, `contacts`, `rename_contact`, `introductions`,
-`accept_introduction(address, name)`, `dismiss_introduction(address)`,
+`accept_introduction(address, name)`, `dismiss_introduction(address, hashes)`,
+`dismiss_settled_introduction(address, hashes)`,
 `send_contact_request(id, amount, memo)`, `cancel_contact_request(id, hash)`,
 `requests` (each with `id`, `hash`, `from`, `from_name`, `contested`: `id`
 names who asked for what, the request hash and the contact, so one request two
@@ -1731,7 +1751,7 @@ payment to it tells who paid, `{ contact, name }`, or `null`; see **Names**),
 `history` (each sent payment's `payee`, the contact `payee(transfer)` names, and
 `pay_again_to`, the contact `pay_again_to(transfer)` names, or `null`),
 `set_contacts_courier(id, courier)`, `new_contact_card(id)`, and `pay` with
-`tell_sender`.
+`tell_sender`, and `can_attach_card(request)`.
 
 
 ## Courier client

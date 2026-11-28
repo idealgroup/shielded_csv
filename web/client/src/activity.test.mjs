@@ -102,3 +102,14 @@ test("a sent payment carries the contact the wallet names it for", () => {
   const { transfers } = activityHistory({ history, receipt: false, incoming: [], requests: [] });
   assert.deepEqual(transfers.map((t) => t.payee), [0, null]);
 });
+
+test("an introduced request's paid and settled are the wallet's, not read from the history", () => {
+  const request = (mailbox, paid, settled) => ({ request: `r-${mailbox}`, hash: `h-${mailbox}`, mailbox, amount: 1, memo: null, timestamp: 1, paid, settled });
+  // A confirmed payment to "unsettled" does not settle it: the wallet says.
+  const history = [{ id: 1, coin: "c1", direction: "sent", amount: 1, counterparty: "addr", status: "confirmed", confirmation: "confirmed", timestamp: 1, recipient_mailbox: "unsettled" }];
+  const { introductions } = activityHistory({
+    history, receipt: false, incoming: [], requests: [],
+    introductions: [{ card: "card", mailbox: "intro", timestamp: 1, requests: [request("settled", true, true), request("unsettled", true, false), request("open", false, false)] }],
+  }, 20);
+  assert.deepEqual(introductions[0].requests.map((r) => [r.mailbox, r.paid, r.settled]), [["settled", true, true], ["unsettled", true, false], ["open", false, false]]);
+});

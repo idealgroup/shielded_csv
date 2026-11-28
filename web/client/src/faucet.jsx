@@ -1,4 +1,4 @@
-// The faucet is a contact: Request lists it among the contacts while it has
+// The faucet is a contact: every contacts card lists it, first while it has
 // something to pay, and asking it is an ask like any other, kept as an
 // Asked Faucet row in Activity until its payment shows there (main.jsx
 // keeps the row). This file is what the faucet offers this browser, the
@@ -84,7 +84,7 @@ export function faucetPays({ offers, welcomed, claims }) {
   return Boolean(claims?.claimable) || signable(offers, claims).length > 0 || (offers.welcome && !welcomed);
 }
 
-// The line under the Faucet's name among Request's contacts.
+// The line under the Faucet's name among the contacts.
 export function faucetLine({ offers, welcomed, welcomedAgo, claims }) {
   if (claims?.claimable) return claimAmount(offers, claims) ? `${formatBtc(claimAmount(offers, claims))} to claim today` : "Today's coins to claim";
   if (offers.providers.length && !signable(offers, claims).length && !(offers.welcome && !welcomed)) return claims?.enrolled === false ? "Not taking sign-ins now" : "Claimed today, more tomorrow";

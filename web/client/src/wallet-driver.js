@@ -216,7 +216,7 @@ export function createWalletDriver({
     });
   }
 
-  async function pay(request, sats, { beforePay, tellSender = false, intent } = {}) {
+  async function pay(request, sats, { beforePay, tellSender = false, intent, attachCard } = {}) {
     let owner, items;
     try {
       owner = acting();
@@ -225,7 +225,7 @@ export function createWalletDriver({
       if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("an amount is required");
       const to = String(request).trim();
       const parsed = await parseRequest(to);
-      items = [{ to, amount, manual: !parsed.courier, tell_sender: tellSender, ...(intent ? { intent } : {}) }];
+      items = [{ to, amount, manual: !parsed.courier, tell_sender: tellSender, attach_card: attachCard, ...(intent ? { intent } : {}) }];
     } catch (error) {
       throw paymentFailure(error, "not-made");
     }
@@ -238,9 +238,9 @@ export function createWalletDriver({
     try {
       owner = acting();
       items = await Promise.all(
-        recipients.map(async ({ to, amount, tellSender = false, intent }) => {
+        recipients.map(async ({ to, amount, tellSender = false, intent, attachCard }) => {
           const request = await parseRequest(to);
-          return { to: String(to).trim(), amount: Number(amount), manual: !request.courier, tell_sender: tellSender, ...(intent ? { intent } : {}) };
+          return { to: String(to).trim(), amount: Number(amount), manual: !request.courier, tell_sender: tellSender, attach_card: attachCard, ...(intent ? { intent } : {}) };
         }),
       );
     } catch (error) {

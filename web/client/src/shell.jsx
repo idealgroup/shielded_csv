@@ -3,13 +3,13 @@
 // (build.mjs), so Create on a first visit shows the wallet at once, before
 // any script has run.
 
-import { useCallback, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { HoldToConfirm } from "./components/interior/hold-to-confirm";
 import { PressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { ValueFlash } from "./components/interior/value-flash";
-import { IN, SPRING, Slide, Swap } from "./motion.jsx";
+import { Fade, IN, SPRING, Slide, Swap } from "./motion.jsx";
 
 export const TABS = [
   { value: "activity", label: "Activity" },
@@ -181,16 +181,34 @@ export function Balance({ balance, usd, text, label = "Balance in ₿" }) {
   );
 }
 
-// The Activity pane's layout: notices on top, then the history in a closed
-// frame filling the space left, with `message` above its rows, which scroll
-// inside (no scrollbar), and `foot`, a menu bar under the rows behind a line. A notice
-// brings its own space below it, so it can open and close without a gap
-// jumping.
-export function ActivityLayout({ top, message, history, foot }) {
+// A card's frame. Inside a `BoxFrame` the card leaves it to the frame, which
+// stays put while what it holds changes (`view`): the history, the contacts,
+// the settings pages.
+const BOX = "rounded-[12px] border border-black dark:border-white";
+const Framed = createContext(false);
+export const useBox = () => (useContext(Framed) ? "" : BOX);
+export function BoxFrame({ view, children }) {
+  return (
+    <div className={`relative flex min-h-0 flex-1 flex-col overflow-hidden ${BOX}`}>
+      <Framed.Provider value={true}>
+        <AnimatePresence initial={false}>
+          <Fade key={view} className="absolute inset-0 flex flex-col">
+            {children}
+          </Fade>
+        </AnimatePresence>
+      </Framed.Provider>
+    </div>
+  );
+}
+
+// The Activity pane's layout: the history in a closed frame filling the
+// space, with `message` above its rows, which scroll inside (no scrollbar),
+// and `foot`, a menu bar under the rows behind a line.
+export function ActivityLayout({ message, history, foot }) {
+  const box = useBox();
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {top}
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
+      <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${box}`}>
         {message}
         <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">{history}</div>
         {foot && <div className="flex shrink-0 items-center justify-end border-t border-black px-1.5 py-1 dark:border-white">{foot}</div>}
@@ -331,7 +349,7 @@ export function BackupWordsButton({ onClick }) {
       duration={1000}
       resetAfter={600}
       confirmLabel="Backup"
-      className="h-7! border-0! bg-transparent! px-1.5! text-[12px]! font-semibold! dark:bg-transparent!"
+      className="h-7! bg-transparent! px-2.5! text-[12px]! font-semibold! dark:bg-transparent!"
     >
       <span className="flex items-center gap-2">
         <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[20px]">

@@ -1862,17 +1862,25 @@ const contactBook = {
   add: (name, card) => serialized(() => requireWallet().add_contact(name, card)),
   rename: (id, name) => serialized(() => requireWallet().rename_contact(id, name)),
   acceptIntroduction: (address, name) => serialized(() => requireWallet().accept_introduction(address, name)),
-  dismissIntroduction: (address) => serialized(() => requireWallet().dismiss_introduction(address)),
+  // Dismiss it, with every request it carried, only if it carries exactly
+  // the requests `hashes` (those shown; none for a bare introduction), as
+  // the wallet checks in the same turn: whether it was.
+  dismissIntroduction: (address, hashes) => serialized(() => requireWallet().dismiss_introduction(address, hashes)),
+  // Dismiss it only if it carries exactly the requests `hashes`, each paid
+  // and landed, as the wallet checks in the same turn: whether it was.
+  dismissSettledIntroduction: (address, hashes) => serialized(() => requireWallet().dismiss_settled_introduction(address, hashes)),
   sendRequest: (id, amount, memo) => serialized(() => requireWallet().send_contact_request(id, amount ? BigInt(amount) : undefined, memo || undefined)),
   cancelRequest: (id, hash) => serialized(() => requireWallet().cancel_contact_request(id, hash)),
   dismissRequest: (hash) => serialized(() => requireWallet().dismiss_request(hash)),
-  // Whom a payment to `request` goes to and whom it can tell who paid, as
-  // the wallet decides, read in one turn so that the two agree: `{ payee,
-  // attribution }`, each `{ contact, name }` or null. Send names `payee` on
-  // the payment and `attribution` on its Tell switch.
+  // Whom a payment to `request` goes to, whom it can tell who paid, and
+  // whether it can carry this wallet's card, as the wallet decides, read in
+  // one turn so that they agree: `{ payee, attribution, attachable }`, the
+  // first two `{ contact, name }` or null. Send names `payee` on the
+  // payment, `attribution` on its Tell switch, and offers Attach only where
+  // `attachable` (an accepted contact gets no card, told or not).
   recipient: (request) => serialized(() => {
     const wallet = requireWallet();
-    return { payee: wallet.payee(request), attribution: wallet.attribution(request) };
+    return { payee: wallet.payee(request), attribution: wallet.attribution(request), attachable: wallet.can_attach_card(request) };
   }),
   // Whether payments to non-contacts carry a card for the payee to add this wallet from.
   shareCard: () => serialized(() => requireWallet().share_card()),
