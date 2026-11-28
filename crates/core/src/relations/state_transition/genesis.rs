@@ -1,4 +1,4 @@
-//! Genesis (MORPS `shielded-csv-compatibility.md` §4.1): check that a
+//! Genesis (`docs/morps.md` §5): check that a
 //! claimed [`AccountRecord`] is a well-formed genesis account. A genesis
 //! state is never published on-chain, so there is no sub-proof to verify
 //! here — only the hash binding its identity to the ledger it starts at and

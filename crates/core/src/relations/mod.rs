@@ -7,8 +7,8 @@
 //! signature, reads a receipt or attestation, or takes a vRPC response:
 //! those checks are its callers' (`docs/relations.md`).
 //!
-//! The relations are the two proofs of MORPS's two-proof design
-//! (`multi-proof-architecture.md` §1–§2): the account proof `A`, which every
+//! The relations are the two proofs of the MORPS prover's two-proof design
+//! (`docs/morps.md` §5): the account proof `A`, which every
 //! account transition makes ([`state_transition`]), and the prepare proof
 //! `P` ([`prepare`]), the one proof a sender hands over. A coin is a `P`
 //! with Merkle paths attached and no proof of its own ([`coin`]).
@@ -145,8 +145,8 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
     fn uniqueness_window(&self) -> u32;
 }
 
-/// Two ledgers on one chain, ordered by the prover — the witness bit of
-/// MORPS `shielded-csv-compatibility.md` §4.2 step 1 and §4.9 step 4 — with
+/// Two ledgers on one chain, ordered by the prover — a witness bit of
+/// Exclude and Receive (`docs/morps.md` §5) — with
 /// the one prefix proof from the older to the newer. Prefix is reflexive, so
 /// either order holds equal ledgers with the proof of no leaves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

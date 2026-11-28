@@ -1,5 +1,4 @@
-//! The publication check (MORPS `shielded-csv-compatibility.md` §4.5, the
-//! spec's `verifySigil`): a prepared sigil `ξd` with anchor `ℓ_t` was
+//! The publication check (`docs/morps.md` §5, the spec's `verifySigil`): a prepared sigil `ξd` with anchor `ℓ_t` was
 //! published in the newest block of a ledger `ℓ_pub` that extends `ℓ_t`,
 //! within `B` blocks of it. Ratchet runs it on the account's own prepared
 //! sigil, and a coin's check on the sender's ([`super::coin`]).

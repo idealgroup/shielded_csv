@@ -199,7 +199,7 @@ pub(crate) mod tag {
 /// identity = H_ID(ledger.root ‖ nf_0 ‖ salt ‖ ledger.n)   // bytes 0–31, 32–63, 64–95, 96–103
 /// ```
 ///
-/// (MORPS `shielded-csv-compatibility.md` §3.2). Every address of the account
+/// (`docs/morps.md` §4). Every address of the account
 /// opens to it; the blind that makes an address unlinkable enters at
 /// [`Address::open`]. Hashing the first nullifier in is what fixes it: two
 /// genesis states of one identity carry the same key, so at most one of them

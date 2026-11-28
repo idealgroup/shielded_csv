@@ -360,7 +360,7 @@ pub struct BlockOutcome {
 /// leaf = H_BLOCK(smt_root ‖ sigil_root ‖ height as u64)   // bytes 0–31, 32–63, 64–71
 /// ```
 ///
-/// (MORPS `shielded-csv.md` §3.1, whose `daHeight` it is).
+/// (`docs/morps.md` §3).
 ///
 /// `height` names the block, `smt_root` is the window after it (what
 /// historical non-inclusion verifies against), and `sigil_root` is the root of

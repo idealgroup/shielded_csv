@@ -3,8 +3,8 @@
 //! Everything downstream only ever sees 32-byte digests, so the hash choice is
 //! localised to this module. [`hash`] is the only hash: FIPS 202 `SHA3-256`
 //! (`Keccak-f[1600]`, rate 136 bytes, capacity 512 bits) of a payload in the
-//! MORPS proof system's fresh-sponge format, the format its prover
-//! arithmetizes, under a [`Tag`] whose type says the family.
+//! MORPS proof system's fresh-sponge format (`docs/morps.md` §2), the format
+//! its prover arithmetizes, under a [`Tag`] whose type says the family.
 //!
 //! # The format
 //!
@@ -25,13 +25,14 @@
 //!
 //! # The two families
 //!
-//! - **Proven** ([`Kind`], side channel `0x14`, morps-hash's `APPLICATION`):
-//!   the bare 128-byte payload a MORPS proof opens, one permutation. A
-//!   **record** lays its fields out from byte 0, zeros after them, and the
-//!   kind word `"SCSV" ‖ 0^3 ‖ kind` at bytes 120–127 ([`kind`]); a **tree
-//!   node** ([`node`]) is the payload of its four children, with no kind
-//!   word. Every proven payload is exactly 128 bytes, so no call admits two
-//!   lengths.
+//! - **Proven** ([`Kind`], side channel `0x14`, the proof system's
+//!   application domain): the bare 128-byte payload a proof opens, one
+//!   permutation. A **record** lays its fields out from byte 0, zeros after
+//!   them, and the kind word `"SCSV" ‖ 0^3 ‖ kind` at bytes 120–127
+//!   ([`kind`]); a **tree node** ([`node`]) is the payload of its four
+//!   children, with no kind word: no position is opened both as a node and
+//!   as a record (`docs/morps.md` §2). Every proven payload is exactly 128
+//!   bytes, so no call admits two lengths.
 //! - **Unproven** ([`Label`], [`Untagged`], side channel `0x15`): every
 //!   digest no proof opens, of the payload `len(data) as u64 LE ‖ data`. A
 //!   protocol string's `data` opens with its own [`Label`] byte from
@@ -57,11 +58,12 @@ pub type Digest = [u8; 32];
 /// The all-zero digest: the empty leaf `Z_0` of every tree.
 pub const ZERO_DIGEST: Digest = [0u8; 32];
 
-/// The proven family's side-channel byte; morps-hash's `APPLICATION`.
+/// The proven family's side-channel byte, the proof system's application
+/// domain.
 const PROVEN: u8 = 0x14;
 
-/// The unproven family's side-channel byte: MORPS's never-proven
-/// application byte.
+/// The unproven family's side-channel byte: the never-proven application
+/// domain (`docs/morps.md` §7).
 const UNPROVEN: u8 = 0x15;
 
 /// SHA3-256's rate in bytes (1088 bits). The capacity is 512 bits.
@@ -92,7 +94,7 @@ pub struct Label(pub u8);
 pub struct Untagged;
 
 /// The kinds of the proven records this crate lays out; the byte values are
-/// `morps_scsv::object`'s `KIND` constants.
+/// the proof system's (`docs/morps.md` §2).
 pub mod kind {
     use super::Kind;
 
@@ -154,13 +156,16 @@ pub fn hash(tag: impl Tag, parts: &[&[u8]]) -> Digest {
 
 impl Tag for Kind {
     fn digest(self, parts: &[&[u8]]) -> Digest {
+        assert!(
+            parts.iter().map(|part| part.len()).sum::<usize>() <= KIND_AT,
+            "a record's fields overrun its kind word"
+        );
         let mut payload = [0u8; PAYLOAD_BYTES];
         let mut at = 0;
         for part in parts {
             payload[at..at + part.len()].copy_from_slice(part);
             at += part.len();
         }
-        assert!(at <= KIND_AT, "a record's fields overrun its kind word");
         payload[KIND_AT..KIND_AT + 4].copy_from_slice(b"SCSV");
         payload[PAYLOAD_BYTES - 1] = self.0;
         sponge(PROVEN, &payload)
@@ -270,6 +275,12 @@ mod tests {
     /// 128 payload bytes hash differently as a proven payload and as a
     /// string.
     #[test]
+    #[should_panic(expected = "a record's fields overrun its kind word")]
+    fn records_past_the_payload_are_refused() {
+        hash(kind::LEDGER, &[&[0; 129]]);
+    }
+
+    #[test]
     fn families_are_apart() {
         let mut payload = [0u8; PAYLOAD_BYTES];
         payload[..8].copy_from_slice(&120u64.to_le_bytes());
@@ -283,8 +294,8 @@ mod tests {
     /// docs lay them out): these are consensus preimages, so an accidental
     /// change to a side-channel byte, the framing, the kind word or the
     /// padding must fail here. The 120-byte string fills one block's payload
-    /// exactly, and the 248-byte one two. The proven digests are also
-    /// morps-scsv's (`hash::{h, node}` and `object::Payload::digest`), with
+    /// exactly, and the 248-byte one two. The proven digests are also the
+    /// MORPS prover's (`docs/morps.md` §6), with
     /// field `i` of each record holding `[i + 1; 32]`, or `1000 + i` for a
     /// `u64`.
     #[test]

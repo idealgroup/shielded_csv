@@ -1108,7 +1108,9 @@ mod tests {
     }
 
     /// The wire bytes of an inclusion response, pinned by length and digest:
-    /// a wallet sends and persists it, and nothing else pins it.
+    /// a wallet sends and persists it, and nothing else pins it. Most of the
+    /// length is the fixed-depth paths (`docs/consensus.md`), whatever the
+    /// ledger holds.
     #[test]
     fn the_inclusion_response_encoding_is_pinned() {
         let mut vrpc = vrpc(4, 8);

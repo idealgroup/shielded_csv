@@ -1,7 +1,7 @@
 //! Coins: a coin is the sender's prepare proof `P` with the coin's leaf, its
 //! path in the pending tree `P` names and, for a sigil not yet ratcheted
-//! (`f = false`), the sigil's publication — no proof of its own (MORPS
-//! `multi-proof-architecture.md` §1.3). The handoffs that carry one, and
+//! (`f = false`), the sigil's publication — no proof of its own
+//! (`docs/morps.md` §5). The handoffs that carry one, and
 //! their encodings, are in [`crate::claim::coin`].
 //!
 //! [`SentCoin::check`] is the one check of a coin, hash-only beside the

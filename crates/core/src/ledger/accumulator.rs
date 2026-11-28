@@ -234,11 +234,13 @@ pub trait NonInclusionAccumulator: Accumulator {
     fn get_insert_proof(&self, key: &Self::Key) -> Option<Self::InsertProof>;
 
     /// The root after storing `item` under `key` in the tree `root` commits
-    /// to, given `proof` that `key` is absent from it; `None` if `proof` does
-    /// not show `key` absent under `root`, or `item` cannot be stored. This
-    /// is how a party holding only a root inserts.
+    /// to, at `count`, the next free position, which the caller holds beside
+    /// the root; `None` if `proof` does not show `key` absent under `root`,
+    /// does not store at `count`, or `item` cannot be stored. This is how a
+    /// party holding only a root and its count inserts.
     fn root_after_insert(
         root: &Self::Root,
+        count: u64,
         key: &Self::Key,
         item: &Self::Item,
         proof: &Self::InsertProof,

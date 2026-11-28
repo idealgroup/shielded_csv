@@ -1,5 +1,4 @@
-//! Receive (MORPS `shielded-csv-compatibility.md` §4.9,
-//! `multi-proof-architecture.md` §2.3): credit a coin to the receiving
+//! Receive (`docs/morps.md` §5): credit a coin to the receiving
 //! account. The account proof is slot 0 and the coin's prepare proof slot
 //! 1, so the receiver does the old coin proof's work itself.
 //!

@@ -5700,7 +5700,9 @@ impl<P: AccountProver> WalletService<P> {
             let (anchor, end) = (self.wallet.anchor(), StateRoot::of(&to));
             let (step, _) = proofs
                 .range_as_of(&nullifier, &anchor, &end, |step| {
-                    step.root == end && step.verify(&nullifier, &anchor, uniqueness_window)
+                    step.root == end
+                        && step.range.tiles.len() <= EXCLUSION_TILES
+                        && step.verify(&nullifier, &anchor, uniqueness_window)
                 })
                 .await?;
             let (chain, from) = self.chain_to(proofs, &to).await?;

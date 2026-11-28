@@ -1,5 +1,5 @@
-//! Prepare: the prepare proof `P`, the one proof a sender hands over (MORPS
-//! `multi-proof-architecture.md` §1.2, §2.2). It verifies the account's
+//! Prepare: the prepare proof `P`, the one proof a sender hands over
+//! (`docs/morps.md` §5). It verifies the account's
 //! proof and, by its witness, states one of two digests:
 //!
 //! - **`f = false`** ([`PrepareWitness::Sigil`]): the account is caught up,

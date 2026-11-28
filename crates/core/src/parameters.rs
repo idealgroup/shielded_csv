@@ -40,10 +40,9 @@ pub const PENDING_DEPTH: usize = 6;
 /// An account's finalisations, one leaf a ratchet.
 pub const FINALISATIONS_DEPTH: usize = 12;
 /// The coins one Send appends to the pending tree, fillers making up the
-/// rest (MORPS `shielded-csv-compatibility.md` §4.3).
+/// rest (`docs/morps.md` §5).
 pub const SEND_SLOTS: usize = 16;
-/// The window tiles one Exclude step checks (MORPS
-/// `shielded-csv-compatibility.md` §4.2).
+/// The window tiles one Exclude step checks (`docs/morps.md` §5).
 pub const EXCLUSION_TILES: usize = 3;
 
 /// The version of the consensus rules this build runs.
@@ -79,9 +78,9 @@ pub const EXCLUSION_TILES: usize = 3;
 // Version 21 removes the finalised index from account commitments.
 // Version 22 removes the Lightning withdrawal opening, its claim encoding and
 // hash domain 0x12; on-chain withdrawal hashes are unchanged.
-// Version 23 lays proven objects out as MORPS records under side channel
-// 0x14 and every other hash under 0x15, makes every tree 4-ary of fixed
-// depth, names ledgers by `(root, count)` pairs, and proves an account by
+// Version 23 lays proven objects out as MORPS records (`docs/morps.md`)
+// under side channel 0x14 and every other hash under 0x15, makes every tree
+// 4-ary of fixed depth, names ledgers by `(root, count)` pairs, and proves an account by
 // the two-proof design: Exclude moves the anchor, Prepare replaces the
 // prepared sigil and coin proof, a Send appends 16 coins to a pending tree,
 // and each ratchet appends one finalisation to the history tree. It

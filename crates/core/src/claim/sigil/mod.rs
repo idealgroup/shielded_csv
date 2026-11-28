@@ -183,7 +183,7 @@ impl PublishedSigil {
 }
 
 /// The sigil digest `ξd`, the proven record naming a sigil without its
-/// signature (MORPS `shielded-csv-compatibility.md` §3.5):
+/// signature (`docs/morps.md` §4):
 ///
 /// ```text
 /// ξd = H_XI(nf ‖ cm(σ) ‖ anchor.root ‖ anchor.n)   // bytes 0–31, 32–63, 64–95, 96–103
@@ -211,7 +211,7 @@ pub fn sigil_digest(
 /// ```
 ///
 /// with `ξd` the [`sigil_digest`] and `nonce` the signature's public nonce,
-/// the leaf's `sd` (MORPS `shielded-csv-compatibility.md` §3.5).
+/// the leaf's `sd` (`docs/morps.md` §4, §7).
 ///
 /// **This preimage and its ordering are consensus format**: every node computes
 /// the same leaf for the same sigil, and a verifier recomputes it from the

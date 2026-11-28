@@ -1,8 +1,8 @@
 //! Fixed-depth 4-ary Merkle trees: the ledger's history, a block's sigils,
 //! the window and an account's coins.
 //!
-//! The layouts are MORPS's (`shielded-csv.md` §1.4, §3, §4.3 and §7.1), so a
-//! proof opens these trees as built:
+//! The layouts are the MORPS prover's (`docs/morps.md` §3), so a proof
+//! opens these trees as built:
 //!
 //! - A [`Tree`] of depth `D` has `4^D` leaf positions, filled densely from
 //!   index 0. A node is [`node`] of its four children, and leaf `i` sits
@@ -464,8 +464,8 @@ pub struct CountedPath {
     pub path: Path,
 }
 
-/// The tree of `from` leaves is a prefix of the tree of `to` (MORPS
-/// `shielded-csv.md` §3.4): the paths of position `from` in both, which
+/// The tree of `from` leaves is a prefix of the tree of `to`
+/// (`docs/morps.md` §3): the paths of position `from` in both, which
 /// agree left of the path, and the older of which is empty right of it.
 /// The default is the proof of no leaves, which a root has over itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1041,15 +1041,20 @@ impl<const D: usize> NonInclusionAccumulator for IndexedTree<D> {
     }
 
     /// The gap `(k, k⁺)` holding `key` becomes `(k, key)`, and `(key, k⁺)`
-    /// fills the free position the proof names, below `4^D − 1`.
+    /// fills position `count`, below `4^D − 1`. The root does not bind the
+    /// count, so the position is checked against the caller's.
     fn root_after_insert(
         root: &Digest,
+        count: u64,
         key: &Digest,
         _item: &Digest,
         proof: &InsertProof,
     ) -> Option<Digest> {
         let low = &proof.low;
-        if !Self::verify_non_inclusion(root, key, low) || !in_range::<D>(proof.append.index + 1) {
+        if proof.append.index != count
+            || !Self::verify_non_inclusion(root, key, low)
+            || !in_range::<D>(count + 1)
+        {
             return None;
         }
         let rewritten = low.path.root(&gap_leaf(&low.key, key));
@@ -1091,8 +1096,8 @@ mod tests {
         hash(crate::hash::Untagged, &[&i.to_le_bytes()])
     }
 
-    /// The empty subtrees are morps-scsv's constants, recomputed with
-    /// Python's `hashlib` (`Z_1` is the proven hash of 128 zero bytes).
+    /// The empty subtrees, pinned against the MORPS prover's constants
+    /// (`docs/morps.md` §6) and recomputed with Python's `hashlib` (`Z_1` is the proven hash of 128 zero bytes).
     #[test]
     fn empty_roots_are_pinned() {
         assert_eq!(
@@ -1231,7 +1236,14 @@ mod tests {
             assert!(IndexedTree::<3>::verify_non_inclusion(
                 &root, &key, &proof.low
             ));
-            let after = IndexedTree::<3>::root_after_insert(&root, &key, &leaf(i), &proof);
+            let count = tree.len() as u64 + 1;
+            for wrong in [count - 1, count + 1] {
+                assert_eq!(
+                    IndexedTree::<3>::root_after_insert(&root, wrong, &key, &leaf(i), &proof),
+                    None
+                );
+            }
+            let after = IndexedTree::<3>::root_after_insert(&root, count, &key, &leaf(i), &proof);
             tree.insert(&key, &leaf(i));
             assert_eq!(after, Some(tree.get_root()));
             assert_eq!(tree.retrieve(&key), Some(leaf(i)));
@@ -1243,7 +1255,13 @@ mod tests {
             ));
             let again = tree.get_insert_proof(&key).unwrap();
             assert_eq!(
-                IndexedTree::<3>::root_after_insert(&tree.get_root(), &key, &leaf(i), &again),
+                IndexedTree::<3>::root_after_insert(
+                    &tree.get_root(),
+                    tree.len() as u64 + 1,
+                    &key,
+                    &leaf(i),
+                    &again
+                ),
                 None
             );
         }

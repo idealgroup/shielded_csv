@@ -44,8 +44,8 @@ pub type CoinId = Digest;
 /// H(0x22 ‖ account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le)
 /// ```
 ///
-/// No relation checks it: the tag is the sender's to choose (MORPS
-/// `shielded-csv-compatibility.md` §3.4). [`AccountRecord::hash`](crate::account::AccountRecord::hash)
+/// No relation checks it: the tag is the sender's to choose
+/// (`docs/morps.md` §4). [`AccountRecord::hash`](crate::account::AccountRecord::hash)
 /// binds the sender identity, balance and current nullifier, which changes
 /// at every finalisation, and the index tells apart the coins sent under
 /// one key, so an honest sender never repeats a tag.

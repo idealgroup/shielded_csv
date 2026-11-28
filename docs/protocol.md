@@ -705,7 +705,7 @@ the same values.
 - **One hash function everywhere** — `hash(tag, parts)` in
   `crates/core/src/hash.rs`: FIPS 202 SHA3-256 (Keccak-f[1600], rate 1088
   bits, capacity 512) of a payload in the MORPS proof system's fresh-sponge
-  format, the one its prover arithmetizes, under a tag whose type says the
+  format ([MORPS](morps.md#2-hash)), the one its prover arithmetizes, under a tag whose type says the
   family. A 136-byte rate block holds 128 payload bytes (lanes 0–15) and an
   8-byte side channel (lane 16) that no payload byte reaches:
   - payload byte `i` is byte `i mod 128` of block `⌊i / 128⌋`;
@@ -727,16 +727,17 @@ the same values.
   preimages.)
 - **Two families**, kept apart by the side-channel byte, so the same 128
   payload bytes hash differently in each:
-  - **Proven** (`Kind`, side channel `0x14`, morps-hash's `APPLICATION`): what
-    a MORPS proof opens. The payload is exactly 128 bytes, one permutation. A
+  - **Proven** (`Kind`, side channel `0x14`, the proof system's application
+    domain): what a proof opens. The payload is exactly 128 bytes, one permutation. A
     **record** lays its fields out from byte 0, zeros after them, and the kind
     word `"SCSV" ‖ 0^3 ‖ kind` at bytes 120–127; a **tree node** (`node`) is
-    the payload of its four 32-byte children, with no kind word. The record
-    layouts and kinds are the spec's [table](spec.md#hashes) and
-    `crate::hash::kind`, the byte values of `morps_scsv::object`'s `KIND`
-    constants.
-  - **Unproven** (`Label` and `Untagged`, side channel `0x15`, MORPS's
-    never-proven application byte): every digest no proof opens, of the payload
+    the payload of its four 32-byte children, with no kind word, which is
+    sound because no position is opened both as a node and as a record
+    ([MORPS](morps.md#2-hash)). The record layouts and kinds are the spec's
+    [table](spec.md#hashes) and `crate::hash::kind`, whose byte values are the
+    proof system's.
+  - **Unproven** (`Label` and `Untagged`, side channel `0x15`, the
+    never-proven application domain): every digest no proof opens, of the payload
     `len(data) as u64 LE ‖ data`. The length keeps a short payload apart from
     the same one followed by zeros. A protocol string's `data` opens with its
     own one-byte `Label` from the registry below, written `H(0x.. ‖ …)` in

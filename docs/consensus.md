@@ -14,7 +14,7 @@ Maintained per DA block; the demo lives in `crates/core/src/ledger`. Only **null
 blocks advance the window. `StateRoot(Digest)` (`ledger/mod.rs`) is what the
 validator signs — the **history tree**'s root bound to its leaf count, and
 nothing else. Every tree is a fixed-depth 4-ary Merkle tree laid out as MORPS
-opens it (`ledger/tree.rs`, [spec](spec.md#trees)), its nodes the proven hash of
+opens it ([MORPS](morps.md#3-trees-and-ledger), `ledger/tree.rs`, [spec](spec.md#trees)), its nodes the proven hash of
 their four children ([hashing](protocol.md#hashing)).
 
 The history tree (`History`, depth 16) holds one leaf per nullifier-bearing
@@ -46,6 +46,13 @@ range, gap and anchor-age rule below reads those ordinals. A proven object
 names a ledger by the pair; a node opens a signed root to its pair from its own
 history (`Ledger::ledger_ref_of`), and a block's opening names the ledger it is
 the newest leaf of (`BlockCommitment::ledger`).
+
+A path has three siblings a level and the tree's full depth, so its size is
+fixed whatever the tree holds: 1,536 bytes in the history and 768 in a sigil
+tree, with 1,440 more for a window tile's gap path. A sigil's inclusion
+response is 2,570 bytes (pinned in `vrpc` tests) and a window tile about 3 KB,
+the same for a near-empty ledger as for a full one; binary paths over a full
+ledger and full blocks would come to about 1.5 KB.
 
 Three structures hang off that one root:
 

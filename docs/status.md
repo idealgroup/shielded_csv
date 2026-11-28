@@ -6,8 +6,8 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 
 ## Implemented checks
 
-- The fixed-depth 4-ary trees laid out as MORPS opens them (the history, the
-  window, the per-block sigil tree, an account's pending, finalisations and
+- The fixed-depth 4-ary trees laid out as [MORPS](morps.md) opens them (the
+  history, the window, the per-block sigil tree, an account's pending, finalisations and
   received trees), the proven and unproven SHA3-256 hash families, BIP340
   verification, Merkle openings and prefix proofs are executable. Ledger roots
   bind their leaf count, `H_LEDGER(root ‖ N)`, so the block ordinals proofs

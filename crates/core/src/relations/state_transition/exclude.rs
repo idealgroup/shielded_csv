@@ -1,4 +1,4 @@
-//! Exclude (MORPS `shielded-csv-compatibility.md` §4.2): move the account's
+//! Exclude (`docs/morps.md` §5): move the account's
 //! anchor forward over blocks proven free of its current nullifier, three
 //! window tiles a step. A dormant account runs several steps; catching up
 //! is a step with `ℓ` the newer ledger.

@@ -1,5 +1,5 @@
 //! The account transitions: each makes an account proof `A` over the claimed
-//! output state (MORPS `multi-proof-architecture.md` §2.1). Each module holds
+//! output state (`docs/morps.md` §5). Each module holds
 //! one transition's check, which [`Mock`] runs.
 
 pub mod exclude;

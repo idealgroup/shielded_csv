@@ -1,5 +1,4 @@
-//! Ratchet (MORPS `shielded-csv-compatibility.md` §4.6,
-//! `multi-proof-architecture.md` §2.1): the transition run once the sigil
+//! Ratchet (`docs/morps.md` §5): the transition run once the sigil
 //! the account prepared is published. It finalises the pending tree into
 //! the account's finalisations and rotates its keys.
 //!

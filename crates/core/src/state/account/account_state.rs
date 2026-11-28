@@ -1,9 +1,9 @@
 //! The account state and its committed record — the live, shipping account
 //! model.
 //!
-//! [`AccountRecord`] is the data that is committed and proven: MORPS's keys,
-//! ledger and coins records under one account commitment (MORPS
-//! `shielded-csv-compatibility.md` §3.3). It carries no key — only the
+//! [`AccountRecord`] is the data that is committed and proven: the keys,
+//! ledger and coins records under one account commitment
+//! (`docs/morps.md` §4). It carries no key — only the
 //! nullifiers' digests; the wallet re-derives the keys from its seed and
 //! rotation index.
 //!
@@ -86,8 +86,8 @@ impl std::error::Error for BalanceError {}
 /// H_FIN(pending.root ‖ published.root ‖ pending.n ‖ published.n)   // bytes 0–31, 32–63, 64–71, 72–79
 /// ```
 ///
-/// a Ratchet appends to the account's finalisations (MORPS
-/// `shielded-csv-compatibility.md` §3.4). **Protocol format.**
+/// a Ratchet appends to the account's finalisations (`docs/morps.md` §4).
+/// **Protocol format.**
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finalisation {
     pub pending: PendingRoot,
@@ -136,8 +136,7 @@ pub struct AccountRecord {
     /// ([`Chain`](crate::relations::Chain)).
     pub ledger_state: LedgerRef,
     /// The ledger through which [`Self::nf_cur`] is proven unpublished since
-    /// the account's last finalisation (MORPS
-    /// `shielded-csv-compatibility.md` §3.3): a ratchet sets it to the
+    /// the account's last finalisation (`docs/morps.md` §4): a ratchet sets it to the
     /// publication ledger, and an exclusion moves it over blocks it proves
     /// free of the key. Every valid state holds it a prefix of
     /// [`Self::ledger_state`].
@@ -198,7 +197,7 @@ impl AccountRecord {
     /// coins  = H_COINS(received.root ‖ pending.root ‖ balance ‖ received.n ‖ pending.n)
     /// ```
     ///
-    /// (MORPS `shielded-csv-compatibility.md` §3.3). A sigil signs it, and an
+    /// (`docs/morps.md` §4). A sigil signs it, and an
     /// account transition's proof states it. `blind` hides the *state*,
     /// and is a different secret from the per-index address blinds.
     /// **Protocol format.**
@@ -268,7 +267,7 @@ impl AccountRecord {
         coins
     }
 
-    /// Send `coins` (MORPS `shielded-csv-compatibility.md` §4.3): each
+    /// Send `coins` (`docs/morps.md` §5): each
     /// amount debited, and the coins' leaves appended to the pending tree
     /// through its frontier. Refused with the record unchanged.
     pub fn send(&mut self, coins: &[Coin; SEND_SLOTS]) -> Result<(), BalanceError> {
@@ -319,12 +318,14 @@ impl AccountRecord {
         if coin.recipient != Address::open(&self.identity, blind) {
             return Err(BalanceError::WrongRecipient);
         }
-        if absence.append.index != self.received.n {
-            return Err(BalanceError::NotProvenUnreceived);
-        }
-        let root =
-            ReceivedCoins::root_after_insert(&self.received.root, &coin.id(), &coin.id(), absence)
-                .ok_or(BalanceError::NotProvenUnreceived)?;
+        let root = ReceivedCoins::root_after_insert(
+            &self.received.root,
+            self.received.n,
+            &coin.id(),
+            &coin.id(),
+            absence,
+        )
+        .ok_or(BalanceError::NotProvenUnreceived)?;
         self.balance = self
             .balance
             .checked_add(coin.amount)
@@ -337,7 +338,7 @@ impl AccountRecord {
         Ok(())
     }
 
-    /// Exclude (MORPS `shielded-csv-compatibility.md` §4.2): the anchor moves
+    /// Exclude (`docs/morps.md` §5): the anchor moves
     /// to `to`, and the ledger state to `ledger_state`, the newer of the two.
     /// The checks that make it valid are
     /// [`exclude`](crate::relations::state_transition::exclude)'s.
@@ -347,7 +348,7 @@ impl AccountRecord {
     }
 
     /// The ratchet once this state's sigil was published in `published`
-    /// (MORPS `shielded-csv-compatibility.md` §4.6): the pending tree's
+    /// (`docs/morps.md` §5): the pending tree's
     /// finalisation appended and the tree reset, the key schedule shifted
     /// down one slot (`nf_cur` takes `nf_next`, and `nf_next` follows), and
     /// `anchor` and `ledger_state` both at `published`. Refused with the

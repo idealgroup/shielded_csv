@@ -1,4 +1,4 @@
-//! Send (MORPS `shielded-csv-compatibility.md` §4.3): debit sixteen coin
+//! Send (`docs/morps.md` §5): debit sixteen coin
 //! slots from the sending account and append their leaves to its pending
 //! tree.
 //!
