@@ -2587,8 +2587,8 @@ impl<P: AccountProver> Wallet<P> {
         let transfers = self.history.len().checked_sub(made)?;
         // The sent coins the recorded state held: no finalisation has
         // happened since, as none is pending.
-        let coins =
-            self.finalised_count() + usize::try_from(attempt.state.pending_root().n).ok()?;
+        let coins = self.state.finalised_sent().len()
+            + usize::try_from(attempt.state.pending_root().n).ok()?;
         let unsigned = attempt
             .payments
             .iter()
@@ -2992,7 +2992,7 @@ impl<P: AccountProver> Wallet<P> {
         // Every coin sent so far is finalised by this publication: `send` is
         // refused while a ratchet is pending, so the pending tree is exactly
         // what the sigil committed to.
-        let first = self.finalised_count();
+        let first = self.state.finalised_sent().len();
         let prior = self.state.record().clone();
         self.state
             .ratchet(
@@ -3054,7 +3054,8 @@ impl<P: AccountProver> Wallet<P> {
     /// ([`Self::ratchet`]). `None` for a coin never sent by this account or
     /// still pending.
     fn finalised_coin_index(&self, code: &CoinCode) -> Option<usize> {
-        self.state.sent_coins()[..self.finalised_count()]
+        self.state
+            .finalised_sent()
             .iter()
             .position(|c| c.tag == code.identifier)
     }
@@ -3065,26 +3066,17 @@ impl<P: AccountProver> Wallet<P> {
     }
 
     /// Every coin this account has sent, fillers included, in order; those
-    /// below [`Self::finalised_count`] are finalised.
+    /// in [`AccountState::finalised_sent`] are finalised.
     pub fn sent_coins(&self) -> &[Coin] {
         self.state.sent_coins()
-    }
-
-    /// How many leading sent coins this account has finalised: the coins of
-    /// every finalisation's pending tree, zero before the first ratchet.
-    pub fn finalised_count(&self) -> usize {
-        self.state
-            .finalisations()
-            .iter()
-            .map(|f| f.pending.n as usize)
-            .sum()
     }
 
     /// The payments' coins this account has finalised (the fillers left
     /// out), timed at its anchor: the form a coin handoff carries and a
     /// receiver credits.
     pub fn finalised_coins(&self) -> impl Iterator<Item = Coin> + '_ {
-        self.state.sent_coins()[..self.finalised_count()]
+        self.state
+            .finalised_sent()
             .iter()
             .filter(|coin| !coin.is_filler())
             .map(|coin| coin.anchored(self.anchor()))
@@ -3166,8 +3158,10 @@ impl<P: AccountProver> Wallet<P> {
         let Some(pending) = &self.pending else {
             return Ok(None);
         };
-        let start = self.finalised_count();
-        let Some(index) = self.state.sent_coins()[start..]
+        let start = self.state.finalised_sent().len();
+        let Some(index) = self
+            .state
+            .pending_sent()
             .iter()
             .position(|c| c.tag == code.identifier)
         else {
@@ -4891,7 +4885,7 @@ mod tests {
         let tx = w.sign_on(&archive).unwrap();
         land(&mut w, &mut archive, 3, &tx);
         assert!(w.account().verify(&MOCK));
-        assert_eq!(w.finalised_count(), 2 * SEND_SLOTS);
+        assert_eq!(w.state.finalised_sent().len(), 2 * SEND_SLOTS);
         archive.ingest_block(
             4,
             [glass_core::testing::bundle(&[glass_core::testing::sigil(
@@ -6028,7 +6022,11 @@ mod tests {
         wallet.send(Address([3; 32]), Value(1)).unwrap();
         let bytes = wallet.to_keyfile();
         assert_eq!(
-            Wallet::from_keyfile(&bytes).unwrap().finalised_count(),
+            Wallet::from_keyfile(&bytes)
+                .unwrap()
+                .state
+                .finalised_sent()
+                .len(),
             SEND_SLOTS
         );
         for count in [Some(0), Some(2 * SEND_SLOTS as u64), None] {
@@ -6062,7 +6060,7 @@ mod tests {
         assert!(!w.ratchet_pending());
         assert_eq!(w.anchor(), publication.root);
         assert!(w.sent_coins().is_empty());
-        assert_eq!(w.finalised_count(), 0);
+        assert_eq!(w.state.finalised_sent().len(), 0);
         assert_eq!(w.ratcheted().len(), 1);
         // And the account can go on to pay.
         w.mint(Value(5)).unwrap();

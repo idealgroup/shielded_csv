@@ -517,6 +517,16 @@ impl AccountState {
         &self.sent_coins
     }
 
+    /// The sent coins the finalisations hold, fillers included, in order.
+    pub fn finalised_sent(&self) -> &[Coin] {
+        &self.sent_coins[..finalised_coins(&self.finalisations)]
+    }
+
+    /// The sent coins of the pending tree, fillers included, in order.
+    pub fn pending_sent(&self) -> &[Coin] {
+        &self.sent_coins[finalised_coins(&self.finalisations)..]
+    }
+
     /// The finalisations, in order.
     pub fn finalisations(&self) -> &[Finalisation] {
         &self.finalisations
