@@ -5,7 +5,7 @@
 
 use glass_core::{
     account::AccountRecord,
-    claim::{coin::Coin, sigil::Nullifier},
+    claim::coin::Coin,
     hash::Digest,
     ledger::{
         LedgerRef, accumulator::Accumulator, accumulator::History, accumulator::ReceivedAbsence,
@@ -186,14 +186,7 @@ fn a_newtype_prover_proves_and_decides_a_genesis_account() {
         randomness: seed,
         ledger,
     };
-    let nf =
-        |key: glass_core::resource::id::PrivateKey| Nullifier::from(key.derive_pubkey()).digest();
-    let state = AccountRecord::genesis(
-        id.identity(),
-        nf(id.genesis_privkey()),
-        nf(id.ephemeral_privkey(1)),
-        ledger,
-    );
+    let state = AccountRecord::genesis(&id);
 
     let account = prover.genesis(seed.salt(), state, 12, [0; 32]).unwrap();
     assert!(account.verify(&prover));

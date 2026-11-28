@@ -25,11 +25,7 @@ pub mod account_state;
 pub use account_state::{AccountRecord, AccountState, BalanceError, Finalisation};
 
 use crate::{
-    claim::{
-        coin::Coin,
-        sigil::{AccountStateCommitment, Nullifier},
-    },
-    ledger::LedgerRef,
+    claim::{coin::Coin, sigil::AccountStateCommitment},
     resource::{
         id::{Address, ID, PrivateKey},
         value::Value,
@@ -55,22 +51,18 @@ pub struct Account {
 impl Account {
     /// A fresh, zero-balance account for `id`/`privkey`, with its state
     /// commitment hidden by `blind`.
-    pub fn new(id: ID, blind: u128, ledger_state: LedgerRef) -> Self {
-        let privkey = id.genesis_privkey();
-        let nf =
-            |key: crate::resource::id::PrivateKey| Nullifier::from(key.derive_pubkey()).digest();
-        let record = AccountRecord::genesis(
-            id.identity(),
-            nf(privkey),
-            nf(id.ephemeral_privkey(1)),
-            ledger_state,
-        );
+    pub fn new(id: ID, blind: u128) -> Self {
         Self {
             id,
-            privkey,
+            privkey: id.genesis_privkey(),
             blind,
-            state: AccountState::new(record, Vec::new(), Vec::new(), Vec::new())
-                .expect("a genesis record holds no coins"),
+            state: AccountState::new(
+                AccountRecord::genesis(&id),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .expect("a genesis record holds no coins"),
         }
     }
 
@@ -134,7 +126,7 @@ impl Account {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resource::id::IDSeed;
+    use crate::{ledger::LedgerRef, resource::id::IDSeed};
 
     fn account(secret: u128, blind: u128) -> Account {
         let mut seed = [0u8; 32];
@@ -143,7 +135,7 @@ mod tests {
             randomness: IDSeed(seed),
             ledger: LedgerRef::genesis(),
         };
-        Account::new(id, blind, id.ledger)
+        Account::new(id, blind)
     }
 
     #[test]

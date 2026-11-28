@@ -848,7 +848,7 @@ impl<const D: usize> IndexedTree<D> {
     /// # Panics
     ///
     /// Past [`Self::CAPACITY`]; callers refuse that first.
-    fn insert_all(&mut self, entries: impl IntoIterator<Item = (Digest, Digest)>) {
+    pub(crate) fn insert_all(&mut self, entries: impl IntoIterator<Item = (Digest, Digest)>) {
         let held = self.gaps.len() as u64;
         let mut rewritten = Vec::new();
         for (key, item) in entries {

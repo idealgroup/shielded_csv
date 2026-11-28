@@ -137,7 +137,9 @@ use glass_core::relations::prepare::{PrepareStatement, PrepareWitness, Prepared}
 use glass_core::relations::publication::Publication;
 use glass_core::relations::state_transition::{Account, AccountValidityProof, exclude::Exclusion};
 use glass_core::relations::{self, AccountProver, Mock, RelationError};
-use glass_core::resource::id::{Address, IDSeed, MailboxId, MailboxOpening, PrivateKey, PublicKey};
+use glass_core::resource::id::{
+    Address, ID, IDSeed, MailboxId, MailboxOpening, PrivateKey, PublicKey,
+};
 use glass_core::resource::value::Value;
 use glass_core::transaction::{Transaction, TxProof};
 use glass_core::validator::AttestedRoot;
@@ -937,9 +939,10 @@ impl<P: AccountProver> Wallet<P> {
         prover: P,
     ) -> Result<Self, WalletError> {
         let seed = seed_of(entropy);
-        let mut state =
-            AccountRecord::genesis(IDSeed(seed).identity(&ledger), [0; 32], [0; 32], ledger);
-        Self::rotate_keys(&mut state, seed, &ledger, 0);
+        let state = AccountRecord::genesis(&ID {
+            randomness: IDSeed(seed),
+            ledger,
+        });
         let account = prover
             .genesis(IDSeed(seed).salt(), state, rng.random(), rng.random())
             .map_err(WalletError::Relation)?;
@@ -1018,8 +1021,12 @@ impl<P: AccountProver> Wallet<P> {
         // seed, the ID ledger and the rotation counter, so re-derive them: a
         // keyfile can then never carry a key that disagrees with its seed.
         let mut record = p.state;
-        record.identity = IDSeed(seed).identity(&p.id_ledger);
-        Self::rotate_keys(&mut record, seed, &p.id_ledger, p.index);
+        let id = ID {
+            randomness: IDSeed(seed),
+            ledger: p.id_ledger,
+        };
+        record.identity = id.identity();
+        Self::rotate_keys(&mut record, &id, p.index);
         // The plaintext coins and finalisations are the witnesses behind the
         // record's trees, so the roots have to be theirs.
         let state = AccountState::new(record, p.received_coins, p.sent_coins, p.finalisations)
@@ -1213,10 +1220,9 @@ impl<P: AccountProver> Wallet<P> {
     /// Called from [`Self::build`] on the loaded record, which re-derives
     /// what the index already implies; [`Self::ratchet`] reaches the same
     /// keys through [`AccountState::ratchet`] before it bumps the index.
-    fn rotate_keys(record: &mut AccountRecord, seed: [u8; 32], id_ledger: &LedgerRef, index: u32) {
-        let key = |index| key_digest(seed, id_ledger, index);
-        record.nf_cur = key(index);
-        record.nf_next = key(index + 1);
+    fn rotate_keys(record: &mut AccountRecord, id: &ID, index: u32) {
+        record.nf_cur = id.nullifier_digest(index);
+        record.nf_next = id.nullifier_digest(index + 1);
     }
 
     /// The account's identity digest — what all of its addresses open to, and
@@ -1512,7 +1518,15 @@ impl<P: AccountProver> Wallet<P> {
     /// account's key schedule at this rotation index, see
     /// [`IDSeed::ephemeral_privkey`].
     fn ephemeral_privkey(&self) -> PrivateKey {
-        IDSeed(self.seed).ephemeral_privkey(&self.id_accumulator(), self.index)
+        self.id().ephemeral_privkey(self.index)
+    }
+
+    /// The account's ID: its seed and the ledger it is bound to.
+    fn id(&self) -> ID {
+        ID {
+            randomness: IDSeed(self.seed),
+            ledger: self.id_ledger,
+        }
     }
 
     /// The signed root of the ledger this account's ID is bound to, which
@@ -2605,7 +2619,7 @@ impl<P: AccountProver> Wallet<P> {
         let attempt = self.attempt.take().expect("checked above");
         let mut record = attempt.state;
         // The keys are the rotation index's, which has not moved.
-        Self::rotate_keys(&mut record, self.seed, &self.id_ledger, self.index);
+        Self::rotate_keys(&mut record, &self.id(), self.index);
         self.state.undo(record);
         self.state_blind = attempt.blind;
         self.proof = attempt.proof;
@@ -2982,7 +2996,7 @@ impl<P: AccountProver> Wallet<P> {
         let prior = self.state.record().clone();
         self.state
             .ratchet(
-                key_digest(self.seed, &self.id_ledger, self.index + 2),
+                self.id().nullifier_digest(self.index + 2),
                 published.published_at,
             )
             .map_err(WalletError::Balance)?;
@@ -3607,22 +3621,14 @@ impl<P: AccountProver> Wallet<P> {
     }
 }
 
-/// The wallet seed of BIP39 `entropy`: the first 32 bytes of the BIP39
-/// seed (empty passphrase).
-/// The digest of the key at rotation `index` of the schedule `seed` derives
-/// at `id_ledger`: the nullifier digest a record names it by
-/// ([`Nullifier::digest`]).
-fn key_digest(seed: [u8; 32], id_ledger: &LedgerRef, index: u32) -> Digest {
-    let key = IDSeed(seed).ephemeral_privkey(&StateRoot::of(id_ledger).digest(), index);
-    Nullifier::from(key.derive_pubkey()).digest()
-}
-
 /// A fresh seed for a prove call, drawn from the OS RNG: the randomness a
 /// prover expands its own from. [`Mock`] ignores it.
 fn prover_seed() -> [u8; 32] {
     rand::make_rng::<StdRng>().random()
 }
 
+/// The wallet seed of BIP39 `entropy`: the first 32 bytes of the BIP39
+/// seed (empty passphrase).
 fn seed_of(entropy: [u8; 16]) -> [u8; 32] {
     let mnemonic = Mnemonic::from_entropy(&entropy).expect("16 bytes of entropy");
     let mut seed = [0u8; 32];
@@ -4228,9 +4234,10 @@ mod tests {
         ledger: LedgerRef,
         uniqueness_window: u32,
     ) -> Wallet {
-        let mut state =
-            AccountRecord::genesis(IDSeed(seed).identity(&ledger), [0; 32], [0; 32], ledger);
-        Wallet::<Mock>::rotate_keys(&mut state, seed, &ledger, 0);
+        let state = AccountRecord::genesis(&ID {
+            randomness: IDSeed(seed),
+            ledger,
+        });
         let Account { state, proof, .. } = Mock { uniqueness_window }
             .genesis(IDSeed(seed).salt(), state, state_blind, [0; 32])
             .unwrap();

@@ -33,7 +33,7 @@ use crate::ledger::accumulator::{
     ReceivedAbsence, ReceivedCoins, RemovableAccumulator,
 };
 use crate::parameters::SEND_SLOTS;
-use crate::resource::id::{Address, tag};
+use crate::resource::id::{Address, ID, tag};
 use crate::resource::value::Value;
 
 /// Why a balance operation was rejected.
@@ -154,19 +154,19 @@ pub struct AccountRecord {
 }
 
 impl AccountRecord {
-    /// The genesis state for `identity`: zero balance, no coins and no
-    /// finalisation, `anchor` and `ledger_state` both at `ledger`.
+    /// The genesis state of `id`: zero balance, no coins and no
+    /// finalisation, `anchor` and `ledger_state` both at its ledger.
     ///
     /// `nf_cur` is the digest of the key this state's own spend exposes —
-    /// the genesis key `identity` binds — and `nf_next` that of the key
+    /// the genesis key the identity binds — and `nf_next` that of the key
     /// that succeeds it.
-    pub fn genesis(identity: Digest, nf_cur: Digest, nf_next: Digest, ledger: LedgerRef) -> Self {
+    pub fn genesis(id: &ID) -> Self {
         Self {
-            identity,
-            nf_cur,
-            nf_next,
-            ledger_state: ledger,
-            anchor: ledger,
+            identity: id.identity(),
+            nf_cur: id.nullifier_digest(0),
+            nf_next: id.nullifier_digest(1),
+            ledger_state: id.ledger,
+            anchor: id.ledger,
             finalisations: FinalisationsFrontier::default(),
             received: ReceivedCoinsRoot::empty(),
             pending: PendingFrontier::default(),
@@ -452,9 +452,7 @@ impl Trees {
         finalisations: &[Finalisation],
     ) -> Option<Self> {
         let mut received = ReceivedCoins::default();
-        for coin in received_coins {
-            received.insert(&coin.id(), &coin.id());
-        }
+        received.insert_all(received_coins.iter().map(Coin::id).map(|id| (id, id)));
         let mut tree = Finalisations::default();
         tree.batch_append(finalisations.iter().map(Finalisation::leaf));
         let trees = Self {

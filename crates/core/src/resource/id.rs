@@ -62,6 +62,12 @@ impl ID {
         self.randomness
             .ephemeral_privkey(&self.ledger_accumulator(), index)
     }
+
+    /// The digest of the key at rotation `index`, 0 the genesis key: what a
+    /// record names the key by ([`Nullifier::digest`]).
+    pub fn nullifier_digest(&self, index: u32) -> Digest {
+        Nullifier::from(self.ephemeral_privkey(index).derive_pubkey()).digest()
+    }
 }
 
 /// Domain-separation tags for the account-side preimages below. Several of

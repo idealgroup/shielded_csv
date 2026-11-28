@@ -117,14 +117,7 @@ pub fn genesis_account_state_at(seed: IDSeed, ledger: LedgerRef) -> (ID, Account
         randomness: seed,
         ledger,
     };
-    let nf = |key: PrivateKey| Nullifier::from(key.derive_pubkey()).digest();
-    let state = AccountRecord::genesis(
-        id.identity(),
-        nf(id.genesis_privkey()),
-        nf(id.ephemeral_privkey(1)),
-        ledger,
-    );
-    (id, state)
+    (id, AccountRecord::genesis(&id))
 }
 
 /// A deterministic genesis [`AccountRecord`] at the genesis ledger, for tests
