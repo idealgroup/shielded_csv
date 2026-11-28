@@ -558,3 +558,24 @@ test("networks with different identities keep their wallets' metadata apart", ()
   assert.equal(on("network-2")("b").getItem(REQUESTS), '["on-2"]');
   assert.throws(() => createWalletMetadata({ storage: f.storage }).activate("a"), /network is required/);
 });
+
+test("an activation that cannot read the registry knows no generation, not the one it cached", () => {
+  const f = fixture();
+  const here = f.manager();
+  here.activate("a");
+  assert.equal(here.generation, 1);
+  // Another tab installs wallet b, then the original keyfile returns: the
+  // durable generation has moved on twice since this tab read it.
+  const other = f.manager();
+  other.activate("b");
+  other.activate("a");
+  assert.equal(f.registry().generation, 3);
+  // This tab's next turn cannot read the registry: the generation it
+  // cached (1) must not stand, or a view minted under it would pass.
+  f.state.reads = true;
+  here.activate("a");
+  assert.equal(here.generation, null);
+  f.state.reads = false;
+  here.activate("a");
+  assert.equal(here.generation, 3);
+});

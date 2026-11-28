@@ -4,6 +4,7 @@ import test from "node:test";
 import init, { GlassWallet } from "../pkg/glass_wallet.js";
 import { createPublicationRetries } from "./publication-retry.js";
 import { createWalletDriver } from "./wallet-driver.js";
+import { makeView } from "./wallet-view.js";
 
 // The fixture is a public deterministic test wallet, never a funded wallet.
 // Import its actual signed state through WASM, then exercise the production
@@ -68,13 +69,20 @@ test("an imported pending keyfile without sent history pauses after 507 and retr
     // the keyfile entry's text handed back, and storage untouched.
     assert.throws(() => GlassWallet.checked_keyfile({ ...network, marker: "5c06" }, new Uint8Array(bytes), false), /was made on network/);
     const staged = GlassWallet.checked_keyfile(network, new Uint8Array(bytes), false);
-    assert.equal(staged, Buffer.from(bytes).toString("hex"));
+    // The same wallet, re-encoded as a new copy of it (a fresh instance).
+    const file = Buffer.from(bytes).toString("hex");
+    assert.notEqual(staged, file);
+    assert.equal(GlassWallet.keyfile_identity(staged), GlassWallet.keyfile_identity(file));
     assert.equal(saved.size, 0);
     GlassWallet.import_keyfile(network, new Uint8Array(bytes), false);
-    assert.equal([...saved.values()][0], staged);
+    const stored = [...saved.values()][0];
+    assert.equal(GlassWallet.keyfile_identity(stored), GlassWallet.keyfile_identity(file));
     // Over a wallet stored here it is refused, as the import is.
     assert.throws(() => GlassWallet.checked_keyfile(network, new Uint8Array(bytes), false), /holds a wallet already/);
-    assert.equal(GlassWallet.checked_keyfile(network, new Uint8Array(bytes), true), staged);
+    // Asked to replace it, a copy again: every import is a new one.
+    const again = GlassWallet.checked_keyfile(network, new Uint8Array(bytes), true);
+    assert.notEqual(again, staged);
+    assert.equal(GlassWallet.keyfile_identity(again), GlassWallet.keyfile_identity(file));
     // A stored entry that cannot be read is not taken for none: the read's
     // failure is the answer, and the wallet stored is not replaced.
     const read = storage.getItem;
@@ -85,10 +93,10 @@ test("an imported pending keyfile without sent history pauses after 507 and retr
     } finally {
       storage.getItem = read;
     }
-    assert.equal([...saved.values()][0], staged);
+    assert.equal([...saved.values()][0], stored);
     // One that reads and is not a keyfile may go.
     saved.set("glass_wallet_keyfile", "not a keyfile");
-    assert.equal(GlassWallet.checked_keyfile(network, new Uint8Array(bytes), false), staged);
+    assert.equal(GlassWallet.keyfile_identity(GlassWallet.checked_keyfile(network, new Uint8Array(bytes), false)), GlassWallet.keyfile_identity(file));
     saved.set("glass_wallet_keyfile", staged);
     const imported = await GlassWallet.open(network);
     wallets.push(imported);
@@ -100,6 +108,7 @@ test("an imported pending keyfile without sent history pauses after 507 and retr
       const publicationRetries = createPublicationRetries({storage, network});
       return createWalletDriver({
         locked:async fn => fn(), getWallet:() => wallet, publicationRetries, network,
+        viewOf: (w) => makeView(w.identity(), w.instance(), 1),
         couriersUsed:() => [], emitWalletEvent:() => {},
       });
     };
@@ -118,7 +127,9 @@ test("an imported pending keyfile without sent history pauses after 507 and retr
     assert.equal((await next.getHistory()).publicationFailure, failure);
     assert.deepEqual(reopened.history(), []);
     assert.equal(reopened.pending_nullifier(), pending);
-    await assert.rejects(next.retryPublication(), error => error.publisherCode === "PersistenceRequired");
+    // Retried for the wallet its history read named.
+    const { view } = await next.getHistory();
+    await assert.rejects(next.retryPublication(view), error => error.publisherCode === "PersistenceRequired");
     assert.equal(submissions, 2, "manual retry submits exactly once");
     assert.equal(reopened.pending_nullifier(), pending);
     assert.equal((await next.getHistory()).publicationFailure, failure);

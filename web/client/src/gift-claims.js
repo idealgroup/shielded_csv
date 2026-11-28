@@ -23,7 +23,9 @@ export function createGiftClaims({
   waitMs = GIFT_WAIT_MS, retryMs = GIFT_RETRY_MS, absentMs = LEGACY_ABSENT_MS,
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 }) {
-  const { serialized, requireWallet } = walletDriver;
+  // `bound(view, fn)`: `fn(wallet)` in a wallet turn, only while the wallet
+  // open is still the one `view` names (wallet-driver.js).
+  const { bound } = walletDriver;
   const claiming = new Map();
   const addresses = new Map();
 
@@ -135,17 +137,23 @@ export function createGiftClaims({
     return glassWallet.gift_status({ ...network, courier: defaultCourier }, secret);
   }
 
-  function claimGift(secret, onProgress = () => {}) {
+  // Sweep the gift `secret` into the wallet `view` names, the one open as
+  // the claim began: every step of that wallet's (its destination, the
+  // signature, the credit) runs only while it is still that one, so a
+  // wallet another tab installs meanwhile, another copy of the same seed
+  // included, stops the claim before a destination is chosen in it. The
+  // gift stays saved, for a claim begun in the wallet open then.
+  function claimGift(view, secret, onProgress = () => {}) {
     if (!claiming.has(secret)) {
       claiming.set(
         secret,
-        sweepGift(secret, onProgress).finally(() => claiming.delete(secret)),
+        sweepGift(view, secret, onProgress).finally(() => claiming.delete(secret)),
       );
     }
     return claiming.get(secret);
   }
 
-  async function sweepGift(secret, onProgress) {
+  async function sweepGift(view, secret, onProgress) {
     await ensureReady();
     if (!defaultCourier) throw new Error("This network has no courier to receive a gift through");
     // The legacy entry already holds the secret. Keep it until a confirmed
@@ -156,7 +164,7 @@ export function createGiftClaims({
     // elsewhere (the landing's) can go.
     onProgress("saved");
     const giftNetwork = { ...network, courier: defaultCourier };
-    let issued = (await takeRequest()) ?? (await createInvoice()).encoded_invoice;
+    let issued = (await takeRequest()) ?? (await createInvoice(view)).encoded_invoice;
     // Tabs sweep one at a time: the account signs its state once, and a second
     // tab then finds the first one's keyfile.
     const lockName = `glass-gift-${giftAddress(secret)}`;
@@ -201,8 +209,8 @@ export function createGiftClaims({
           const prepared = await glassWallet.prepare_gift_sweep(giftNetwork, secret);
           if (prepared) {
             try {
-              await signSweep(issued, prepared.recipient(), async (destination) => {
-                await prepared.sign(requireWallet().with_courier(destination, defaultCourier));
+              await signSweep(view, issued, prepared.recipient(), async (destination, w) => {
+                await prepared.sign(w.with_courier(destination, defaultCourier));
                 issued = destination;
               });
             } finally {
@@ -220,8 +228,7 @@ export function createGiftClaims({
         delivered = true;
         if (!result.coin) throw new Error("The gift's delivered payment has no coin identifier");
         onProgress("receiving");
-        const credited = await serialized(async () => {
-          const w = requireWallet();
+        const credited = await bound(view, async (w) => {
           const received = () => w.history().some((t) => t.direction === "received" && t.coin === result.coin);
           // A background pull or another tab may have credited it already.
           if (received()) return true;
@@ -246,7 +253,8 @@ export function createGiftClaims({
       } catch (e) {
         // Operator action cannot be recovered by polling. Keep the gift's
         // saved account and recovery entry for a later explicit claim.
-        if (e?.publisherCode === "PersistenceRequired" || e?.giftCode === "GiftDestinationMissing") throw e;
+        // Nor can a claim whose wallet was replaced: it is that wallet's.
+        if (e?.publisherCode === "PersistenceRequired" || e?.giftCode === "GiftDestinationMissing" || e?.walletChanged) throw e;
         if (e?.giftCode === "AlreadySwept") {
           try {
             finishGift(secret);

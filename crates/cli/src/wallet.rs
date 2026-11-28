@@ -1015,6 +1015,9 @@ fn recipients(
                 tell_sender,
                 intent: None,
                 attach_card: None,
+                expect: None,
+                require_unpaid: false,
+                listed: None,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;

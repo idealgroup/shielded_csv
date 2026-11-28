@@ -303,6 +303,9 @@ async fn pay(
                 tell_sender: false,
                 intent: None,
                 attach_card: None,
+                expect: None,
+                require_unpaid: false,
+                listed: None,
             }],
             Duration::from_secs(60),
             |_| {

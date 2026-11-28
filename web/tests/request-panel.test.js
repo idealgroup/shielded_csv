@@ -41,7 +41,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
     metadata,
     pendingGifts: () => [], hasStoredWallet: () => false, hasTakenWallet: () => false, isGiftSecret: () => false,
     createWallet: async () => {}, courier: () => couriers,
-    checkCourier, setCourier: async url => { couriers = { ...couriers, current: url, known: [...new Set([...couriers.known, url])] }; },
+    checkCourier, setCourier: async (_view, url) => { couriers = { ...couriers, current: url, known: [...new Set([...couriers.known, url])] }; },
   };
   const context = {
     module: { exports: {} }, h: React.createElement, React,
@@ -77,6 +77,8 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
       if (name.includes("request-history")) return require("../client/src/request-history.js");
       if (name.includes("contact-book")) return require("../client/src/contact-book.js");
+      if (name === "./wallet-view.js") return require("../client/src/wallet-view.js");
+      if (name === "./payment-intent.js") return require("../client/src/payment-intent.js");
       if (name.includes("wallet-metadata")) return require("../client/src/wallet-metadata.js");
       return {};
     },

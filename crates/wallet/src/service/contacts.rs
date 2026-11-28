@@ -584,6 +584,17 @@ impl<P: AccountProver> WalletService<P> {
         if !self.introductions[at].carries_exactly(hashes) {
             return Ok(false);
         }
+        // Its requests are recorded as dismissed, and saved, before anything
+        // is deleted: another copy of the wallet (another tab) still showing
+        // the introduction reads the record when the save reaches it, and
+        // pays none of them from its listing ([`Self::pay`]'s `listed`).
+        if !hashes.is_empty() {
+            let before = self.wallet.clone();
+            self.wallet
+                .contacts_mut()
+                .dismissed_introduced(card, hashes);
+            self.persist_or_restore(before).await?;
+        }
         let introduction = self.introductions.remove(at);
         for arrival in introduction.arrivals() {
             self.delete_entry(&arrival.courier, arrival.index, &arrival.entry)

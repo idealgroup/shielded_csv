@@ -33,8 +33,9 @@ use glass_wallet::message::CourierMessage;
 use glass_wallet::publisher::PublisherStatus;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
-    Binding, Delivered, Destination, Error, Event, Gift, GiftStatus, Handoff, LedgerStateAdvance,
-    Origin, RatchetOutcome, Recipient, Source,
+    Binding, Delivered, Destination, Disclosure, Error, Event, Gift, GiftStatus, Handoff,
+    LedgerStateAdvance, Listed, Origin, PaymentOutcome, RatchetOutcome, Recipient, RequestPaid,
+    Source,
 };
 use glass_wallet::storage::{MemoryStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
@@ -229,6 +230,31 @@ async fn pays_and_receives_through_the_service() {
     let (mut bob, _) = nodes.wallet().await;
     assert_eq!(alice.mint(Value(10)).await.unwrap(), Value(10));
     let to = bob.new_request(None, None).await.unwrap();
+    // The same address asked for an amount, as a request issued there again
+    // asks: its payments are the address's.
+    let five = PaymentRequest {
+        amount: Some(Value(5)),
+        ..to.clone()
+    };
+    let status = |bob: &WalletService, request| {
+        let status = bob.request_status(request);
+        (
+            status.received,
+            status.payments,
+            status.pending,
+            status.state,
+        )
+    };
+    assert_eq!(
+        status(&bob, &five),
+        (Value(0), vec![], Value(0), RequestPaid::Open)
+    );
+    // Nothing received is open, a request for zero included.
+    let zero = PaymentRequest {
+        amount: Some(Value(0)),
+        ..to.clone()
+    };
+    assert_eq!(status(&bob, &zero).3, RequestPaid::Open);
 
     // Send: offline, the coin pending its finalisation.
     let sent = alice.create_outgoing_coin(&to, Value(3)).await.unwrap();
@@ -293,6 +319,18 @@ async fn pays_and_receives_through_the_service() {
     );
     // The receiver links the coin to the sender's sigil at the coin's time.
     assert_eq!(bob.history()[0].txid, Some(fake_txid(0)));
+    // Received, by a verified proof: part of five, and all an any-amount
+    // request asks.
+    assert_eq!(
+        status(&bob, &five),
+        (
+            Value(3),
+            vec![(0, Value(3))],
+            Value(0),
+            RequestPaid::PartlyPaid
+        )
+    );
+    assert_eq!(status(&bob, &to).3, RequestPaid::Paid);
 
     // The same coin is refused a second time; a bare code never credits.
     let again: Handoff = proven.proof.to_string().parse().unwrap();
@@ -345,12 +383,31 @@ async fn pays_and_receives_through_the_service() {
     assert_eq!(receipts.pending, 1);
     assert_eq!(bob.incoming().count(), 1);
     assert_eq!(bob.balance(), Value(3));
+    // Handed over pending its sigil: announced, not received.
+    assert_eq!(
+        status(&bob, &five),
+        (
+            Value(3),
+            vec![(0, Value(3))],
+            Value(2),
+            RequestPaid::PartlyPaid
+        )
+    );
 
     // The sigil lands; Bob's next ledger-state update completes the coin.
     nodes.flush_and_scan().await;
     bob.update_ledger_state().await.unwrap();
     assert_eq!(bob.balance(), Value(5));
     assert_eq!(bob.incoming().count(), 0);
+    assert_eq!(
+        status(&bob, &five),
+        (
+            Value(5),
+            vec![(0, Value(3)), (1, Value(2))],
+            Value(0),
+            RequestPaid::Paid
+        )
+    );
     assert!(alice.ratchet_pending());
 
     // Alice's own ratchet follows; the payment stays delivered, and the
@@ -528,6 +585,9 @@ fn recipient(
         tell_sender: false,
         intent: None,
         attach_card: None,
+        expect: None,
+        require_unpaid: false,
+        listed: None,
     }
 }
 
@@ -2631,6 +2691,13 @@ async fn a_wallet_is_restored_from_its_words_and_its_backup() {
     // beyond the backup's as issued.
     let mut restored = restore(&words).await.unwrap();
     assert_eq!(restored.wallet().mnemonic(), alice.wallet().mnemonic());
+    // Another copy of the wallet, of the same seed: a fresh instance, which
+    // a second restore from the same words changes again.
+    assert_ne!(restored.instance(), alice.instance());
+    assert_ne!(
+        restore(&words).await.unwrap().instance(),
+        restored.instance()
+    );
     assert_eq!(
         restored.wallet().pending_sigil(),
         alice.wallet().pending_sigil()
@@ -5653,6 +5720,562 @@ async fn a_request_from_the_contact_confirms_an_acceptance_whose_update_expired(
     )
     .await;
     assert!(!stored.contact(alices).unwrap().acceptance_unconfirmed());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A payment carries out what its payer reviewed, or nothing: where the
+/// contacts changed between the review and `pay` (another tab accepted the
+/// introduction, then the acceptance was confirmed), a reviewed card that
+/// can no longer go, or a reviewed contact the wallet would no longer tell,
+/// is refused before any coin or card is made. An anonymous review stays
+/// anonymous, and one without a card carries none, whatever the setting.
+#[tokio::test]
+async fn a_payment_carries_out_its_reviewed_disclosure_or_nothing() {
+    let (_nodes, _courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    bob.mint(Value(10)).await.unwrap();
+    bob.set_share_card(true).await.unwrap();
+    let public = bob.public_card().await.unwrap();
+    let id = alice.add_contact("bob".into(), &public).await.unwrap();
+    let first = alice
+        .send_contact_request(id, Some(Value(2)), None)
+        .await
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    // Reviewed: nobody told, Bob's card attached.
+    assert_eq!(bob.attribution(&first.opening).map(|c| c.id), None);
+    assert!(bob.can_attach_card(&first.opening));
+    let reviewed = |tell: Option<u32>, attach_card: bool| Recipient {
+        // What the review shows decides, not these.
+        tell_sender: tell.is_none(),
+        attach_card: Some(!attach_card),
+        expect: Some(Disclosure { tell, attach_card }),
+        ..recipient(&first, None, None)
+    };
+    let card = bob.introductions()[0].card.mailbox();
+    let alices = bob.accept_introduction(card, "alice".into()).await.unwrap();
+    let (balance, transfers, issued) = (
+        bob.wallet().balance(),
+        bob.history().len(),
+        bob.wallet().addresses_issued(),
+    );
+    let unchanged = |bob: &WalletService| {
+        assert_eq!(bob.wallet().balance(), balance);
+        assert_eq!(bob.history().len(), transfers);
+        assert_eq!(bob.wallet().addresses_issued(), issued);
+    };
+    // Accepted since: no card can go to her.
+    let refused = bob
+        .pay(
+            vec![recipient(&first, None, None), reviewed(None, true)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await;
+    assert!(matches!(
+        refused,
+        Err(Error::DisclosureChanged { index: 1 })
+    ));
+    assert_eq!(
+        refused.as_ref().err().map(Error::payment_outcome),
+        Some(PaymentOutcome::NotMade)
+    );
+    unchanged(&bob);
+    // Nor can she be told before the wallet confirms the acceptance.
+    assert!(matches!(
+        bob.pay(
+            vec![reviewed(Some(alices), false)],
+            Duration::ZERO,
+            |_| async {}
+        )
+        .await,
+        Err(Error::DisclosureChanged { index: 0 })
+    ));
+    unchanged(&bob);
+
+    // Her confirmation arrives: the wallet would name her now, and a
+    // payment reviewed as anonymous, without a card, goes as reviewed.
+    alice.receive(Origin::Courier).await.unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.attribution(&first.opening).map(|c| c.id), Some(alices));
+    let paid = bob
+        .pay(vec![reviewed(None, false)], Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    let anonymous = bob.history().iter().find(|t| t.id == paid.ids[0]).unwrap();
+    assert_eq!(anonymous.sender_card, None, "nobody told");
+    assert!(!anonymous.card_shared, "and no card, whatever the setting");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A payment of a request listed as open (`require_unpaid`) is refused,
+/// unmade, once the wallet has paid or dismissed that signed request, or
+/// where a batch names it twice.
+#[tokio::test]
+async fn a_request_listed_as_open_is_not_paid_once_settled_or_twice() {
+    let (_nodes, _courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    bob.mint(Value(10)).await.unwrap();
+    let public = bob.public_card().await.unwrap();
+    let id = alice.add_contact("bob".into(), &public).await.unwrap();
+    let first = alice
+        .send_contact_request(id, Some(Value(2)), None)
+        .await
+        .unwrap();
+    let second = alice
+        .send_contact_request(id, Some(Value(1)), None)
+        .await
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let open = |request| Recipient {
+        require_unpaid: true,
+        listed: None,
+        ..recipient(request, None, None)
+    };
+    let balance = bob.wallet().balance();
+    // Named twice in one batch, whether or not the other asks for the check.
+    for twice in [
+        vec![open(&first), open(&first)],
+        vec![recipient(&first, None, None), open(&first)],
+    ] {
+        let refused = bob.pay(twice, Duration::ZERO, |_| async {}).await;
+        assert!(matches!(refused, Err(Error::RequestAlreadySettled)));
+        assert_eq!(
+            refused.as_ref().err().map(Error::payment_outcome),
+            Some(PaymentOutcome::NotMade)
+        );
+        assert_eq!(bob.wallet().balance(), balance);
+    }
+    bob.pay(vec![open(&first)], Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    // A stale listing still offers it: paid, it is refused.
+    assert!(matches!(
+        bob.pay(
+            vec![open(&first), open(&second)],
+            Duration::ZERO,
+            |_| async {}
+        )
+        .await,
+        Err(Error::RequestAlreadySettled)
+    ));
+    // The other request is still open.
+    assert_eq!(bob.history().len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A request paid from where it was listed (`listed`) is paid only while
+/// that listing still holds it open: an introduction dismissed since (which
+/// records no dismissal of its requests), or a contact's request the
+/// contact cancelled since, is refused, unmade, though no paid or dismissed
+/// record names it.
+#[tokio::test]
+async fn a_request_is_paid_from_its_listing_only_while_the_listing_holds_it() {
+    let (_nodes, _courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    bob.mint(Value(10)).await.unwrap();
+    let public = bob.public_card().await.unwrap();
+    let id = alice.add_contact("bob".into(), &public).await.unwrap();
+    let first = alice
+        .send_contact_request(id, Some(Value(2)), None)
+        .await
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let card = bob.introductions()[0].card.mailbox();
+    let from = |listed| Recipient {
+        require_unpaid: true,
+        listed: Some(listed),
+        ..recipient(&first, None, None)
+    };
+    let introduced = Listed::Introduced {
+        card,
+        hash: first.request_hash().unwrap(),
+    };
+    let balance = bob.wallet().balance();
+    // Another request's hash under that introduction is not this one.
+    let other = Listed::Introduced {
+        card,
+        hash: [7; 32],
+    };
+    assert!(matches!(
+        bob.pay(vec![from(other)], Duration::ZERO, |_| async {})
+            .await,
+        Err(Error::RequestAlreadySettled)
+    ));
+    // Another tab of the wallet lists the same introduction.
+    let mut other_tab = open_saved_wallet(network.clone(), &bob.wallet().to_keyfile()).await;
+    other_tab.receive(Origin::Courier).await.unwrap();
+    assert_eq!(other_tab.introductions().len(), 1);
+    // Dismissed since in this one: the dismissal is saved, as a record of
+    // the request as that introduction carried it, before its entries go,
+    // so every copy reading the saved wallet knows it.
+    let hash = first.request_hash().unwrap();
+    assert!(bob.dismiss_introduction(card, &[hash]).await.unwrap());
+    let saved = bob.wallet().to_keyfile();
+    assert!(
+        open_saved_wallet(network.clone(), &saved)
+            .await
+            .wallet()
+            .contacts()
+            .introduction_dismissed(card, &hash)
+    );
+    // The other tab takes up the saved wallet at its next turn, as the
+    // browser's lock does, and its row pays nothing.
+    let storage = MemoryStorage::new();
+    storage.save(&saved).await.unwrap();
+    let mut other_tab = other_tab.reopen(Box::new(storage)).await.unwrap();
+    assert!(matches!(
+        other_tab
+            .pay(vec![from(introduced)], Duration::ZERO, |_| async {})
+            .await,
+        Err(Error::RequestAlreadySettled)
+    ));
+    // Nor does a row still showing it here.
+    let refused = bob
+        .pay(vec![from(introduced)], Duration::ZERO, |_| async {})
+        .await;
+    assert!(matches!(refused, Err(Error::RequestAlreadySettled)));
+    assert_eq!(
+        refused.as_ref().err().map(Error::payment_outcome),
+        Some(PaymentOutcome::NotMade)
+    );
+    assert_eq!(bob.wallet().balance(), balance);
+
+    // A contact's request, cancelled by the contact since it was listed.
+    let second = alice
+        .send_contact_request(id, Some(Value(1)), None)
+        .await
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let card = bob.introductions()[0].card.mailbox();
+    let alices = bob.accept_introduction(card, "alice".into()).await.unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let hash = second.request_hash().unwrap();
+    let listed = bob
+        .received_requests()
+        .iter()
+        .find(|r| r.hash == hash && r.from == alices)
+        .map(|r| Listed::Received(r.id()))
+        .expect("listed from Alice");
+    let pay_second = |listed| Recipient {
+        require_unpaid: true,
+        listed: Some(listed),
+        ..recipient(&second, None, None)
+    };
+    alice.cancel_contact_request(id, hash).await.unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    assert!(matches!(
+        bob.pay(vec![pay_second(listed)], Duration::ZERO, |_| async {})
+            .await,
+        Err(Error::RequestAlreadySettled)
+    ));
+    assert_eq!(bob.wallet().balance(), balance);
+    // One its listing still holds open is paid.
+    let third = alice
+        .send_contact_request(id, Some(Value(1)), None)
+        .await
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let hash = third.request_hash().unwrap();
+    let listed = bob
+        .received_requests()
+        .iter()
+        .find(|r| r.hash == hash)
+        .map(|r| Listed::Received(r.id()))
+        .expect("listed from Alice");
+    bob.pay(
+        vec![Recipient {
+            require_unpaid: true,
+            listed: Some(listed),
+            ..recipient(&third, None, None)
+        }],
+        Duration::ZERO,
+        |_| async {},
+    )
+    .await
+    .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Dismissing an introduction closes that introduction's listing of its
+/// requests, and no other: a request a contact sent, which another sender
+/// forwarded in an introduction, stays open and payable from the contact's
+/// row once the forwarded copy is dismissed, in this copy of the wallet and
+/// in one reopened from what it saved.
+#[tokio::test]
+async fn dismissing_a_forwarded_request_leaves_the_contacts_own_open() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let carol = fresh_wallet(&network).await;
+    bob.mint(Value(10)).await.unwrap();
+    let public = bob.public_card().await.unwrap();
+    // Alice is Bob's contact, and asks him for 2.
+    let id = alice.add_contact("bob".into(), &public).await.unwrap();
+    let asked = alice
+        .send_contact_request(id, Some(Value(2)), None)
+        .await
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let card = bob.introductions()[0].card.mailbox();
+    let alices = bob.accept_introduction(card, "alice".into()).await.unwrap();
+    let hash = asked.request_hash().unwrap();
+    // Carol, no contact, forwards Alice's request to Bob in an introduction.
+    let forwarded = glass_wallet::message::seal_message(
+        Chain::Local.hrp(),
+        &public.opening,
+        Some(&carol.wallet().mailbox_key(0)),
+        &CourierMessage::Introduction {
+            card: card_at(&carol, 0),
+            request: Some(Box::new(asked.clone())),
+            attribution: Vec::new(),
+        },
+    )
+    .unwrap();
+    courier
+        .post(&public.opening.mailbox(), &forwarded, unix_now())
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let carols = bob
+        .introductions()
+        .iter()
+        .find(|i| i.requests.iter().any(|r| r.request == asked))
+        .expect("Carol's introduction carries it")
+        .card
+        .mailbox();
+    assert!(bob.dismiss_introduction(carols, &[hash]).await.unwrap());
+    let alice_row = |bob: &WalletService| {
+        bob.received_requests()
+            .iter()
+            .find(|r| r.hash == hash && r.from == alices)
+            .map(|r| (r.state, Listed::Received(r.id())))
+            .expect("Alice's row")
+    };
+    // Carol's listing is closed; Alice's is not, here or once reopened.
+    let mut bob = open_saved_wallet(network.clone(), &bob.wallet().to_keyfile()).await;
+    assert!(
+        bob.wallet()
+            .contacts()
+            .introduction_dismissed(carols, &hash)
+    );
+    let (state, listed) = alice_row(&bob);
+    assert_eq!(state, glass_wallet::contacts::RequestState::Open);
+    bob.pay(
+        vec![Recipient {
+            require_unpaid: true,
+            listed: Some(listed),
+            ..recipient(&asked, None, None)
+        }],
+        Duration::ZERO,
+        |_| async {},
+    )
+    .await
+    .unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A request paid from its listing is one listed as open: naming the
+/// listing (`listed`) asks the same of the wallet as `require_unpaid`, so a
+/// caller that names only the listing does not pay an introduction's
+/// request twice while the introduction is still listed.
+#[tokio::test]
+async fn a_listed_request_is_paid_once_whatever_else_the_caller_asks() {
+    let (_nodes, _courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    bob.mint(Value(10)).await.unwrap();
+    let public = bob.public_card().await.unwrap();
+    let id = alice.add_contact("bob".into(), &public).await.unwrap();
+    let asked = alice
+        .send_contact_request(id, Some(Value(2)), None)
+        .await
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let listed = Listed::Introduced {
+        card: bob.introductions()[0].card.mailbox(),
+        hash: asked.request_hash().unwrap(),
+    };
+    let from_listing = || Recipient {
+        listed: Some(listed),
+        ..recipient(&asked, None, None)
+    };
+    bob.pay(vec![from_listing()], Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    // Still listed (its payment not yet settled), and paid: refused.
+    assert_eq!(bob.introductions().len(), 1);
+    let refused = bob
+        .pay(vec![from_listing()], Duration::ZERO, |_| async {})
+        .await;
+    assert!(matches!(refused, Err(Error::RequestAlreadySettled)));
+    assert_eq!(bob.wallet().balance(), Value(8), "paid once");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A request the user dismissed with an introduction is not listed from
+/// that card again: neither as another introduction's nor, once the sender
+/// is accepted from a later introduction, as the new contact's.
+#[tokio::test]
+async fn a_request_dismissed_with_an_introduction_stays_dismissed_once_its_sender_is_accepted() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut carol = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    bob.mint(Value(10)).await.unwrap();
+    let public = bob.public_card().await.unwrap();
+    let id = carol.add_contact("bob".into(), &public).await.unwrap();
+    let asked = carol
+        .send_contact_request(id, Some(Value(2)), None)
+        .await
+        .unwrap();
+    let hash = asked.request_hash().unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let card = bob.introductions()[0].card.mailbox();
+    assert!(bob.dismiss_introduction(card, &[hash]).await.unwrap());
+    // Carol introduces herself again, with no request, and Bob accepts.
+    let index = carol.contact(id).unwrap().mine[0];
+    courier
+        .post(
+            &public.opening.mailbox(),
+            &sealed_introduction(&carol, index, &public.opening),
+            unix_now(),
+        )
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let carols = bob.accept_introduction(card, "carol".into()).await.unwrap();
+    // Then the dismissed request arrives again from her card.
+    let again = glass_wallet::message::seal_message(
+        Chain::Local.hrp(),
+        &public.opening,
+        Some(&carol.wallet().mailbox_key(index)),
+        &CourierMessage::Introduction {
+            card: card_at(&carol, index),
+            request: Some(Box::new(asked.clone())),
+            attribution: Vec::new(),
+        },
+    )
+    .unwrap();
+    courier
+        .post(&public.opening.mailbox(), &again, unix_now())
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    assert!(
+        !bob.received_requests()
+            .iter()
+            .any(|r| r.hash == hash && r.from == carols),
+        "not listed as the new contact's"
+    );
+    assert!(bob.introductions().is_empty(), "nor as an introduction's");
+    // Nor when Carol, having heard of the acceptance and moved on from the
+    // card she was accepted from by more cards than Bob keeps of hers,
+    // sends the same signed request to the card Bob gave her, as a
+    // contact's request.
+    carol.receive(Origin::Courier).await.unwrap();
+    assert!(
+        !carol.contact(id).unwrap().pending,
+        "Carol has the acceptance"
+    );
+    for _ in 0..17 {
+        carol.new_contact_card(id).await.unwrap();
+        bob.receive(Origin::Courier).await.unwrap();
+        carol.receive(Origin::Courier).await.unwrap();
+    }
+    assert!(
+        bob.wallet().contacts().holding(card).is_none(),
+        "the card she was accepted from is no longer kept"
+    );
+    let bobs = carol.contact(id).unwrap().card.0.clone();
+    let current = carol.contact(id).unwrap().my_card();
+    let direct = glass_wallet::message::seal_message(
+        Chain::Local.hrp(),
+        &bobs.opening,
+        Some(&carol.wallet().mailbox_key(current)),
+        &CourierMessage::Request {
+            request: asked.clone(),
+        },
+    )
+    .unwrap();
+    courier
+        .post(&bobs.opening.mailbox(), &direct, unix_now())
+        .unwrap();
+    let rejected = bob.receive(Origin::Courier).await.unwrap().rejected;
+    assert_eq!(rejected, 0, "taken as the contact's message");
+    assert!(
+        !bob.received_requests().iter().any(|r| r.hash == hash),
+        "not listed from a contact's request either"
+    );
+    assert!(bob.requests().iter().all(|r| r.request != asked));
+    // Nor is it paid from the introduction's listing a row may still show.
+    let balance = bob.wallet().balance();
+    let refused = bob
+        .pay(
+            vec![Recipient {
+                listed: Some(Listed::Introduced { card, hash }),
+                ..recipient(&asked, None, None)
+            }],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await;
+    assert!(matches!(refused, Err(Error::RequestAlreadySettled)));
+    assert_eq!(bob.wallet().balance(), balance, "nothing paid");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A card goes only with a coin handed over through a courier: a payment
+/// handed over by file that was to carry one, reviewed or asked for, is
+/// refused before anything is made, and the sharing setting gives one
+/// handed over by file none, so no card is recorded that the payee never
+/// gets.
+#[tokio::test]
+async fn a_card_goes_only_with_a_courier_handoff() {
+    let (_nodes, _courier, dir, network) = contact_fixture().await;
+    let mut bob = fresh_wallet(&network).await;
+    let carol = fresh_wallet(&network).await;
+    bob.mint(Value(10)).await.unwrap();
+    bob.set_share_card(true).await.unwrap();
+    let to = carol.request_at(0, None, None).unwrap();
+    assert!(bob.can_attach_card(&to.opening));
+    let (balance, issued) = (bob.wallet().balance(), bob.wallet().addresses_issued());
+    for destination in [Destination::Manual, Destination::FileDownload] {
+        for refused in [
+            Recipient {
+                expect: Some(Disclosure {
+                    tell: None,
+                    attach_card: true,
+                }),
+                ..recipient(&to, Some(1), Some(destination.clone()))
+            },
+            Recipient {
+                attach_card: Some(true),
+                ..recipient(&to, Some(1), Some(destination.clone()))
+            },
+        ] {
+            let refused = bob.pay(vec![refused], Duration::ZERO, |_| async {}).await;
+            assert!(matches!(refused, Err(Error::CardNeedsCourier { index: 0 })));
+            assert_eq!(
+                refused.as_ref().err().map(Error::payment_outcome),
+                Some(PaymentOutcome::NotMade)
+            );
+            assert_eq!(bob.wallet().balance(), balance);
+            assert_eq!(bob.wallet().addresses_issued(), issued, "no card issued");
+        }
+    }
+    let paid = bob
+        .pay(
+            vec![recipient(&to, Some(1), Some(Destination::Manual))],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    let manual = bob.history().iter().find(|t| t.id == paid.ids[0]).unwrap();
+    assert!(!manual.card_shared, "the setting gives a file none");
+    assert_eq!(bob.wallet().addresses_issued(), issued);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -9682,6 +10305,11 @@ async fn pay_resends_a_backlogged_sigil_until_its_timeout() {
         Err(Error::PaymentAfterSpend { ids, cause })
             if ids == &[0] && matches!(**cause, Error::PublisherBacklogged)
     ));
+    // Made, as the wallet says: never to be paid again.
+    assert_eq!(
+        paid.as_ref().err().map(Error::payment_outcome),
+        Some(PaymentOutcome::Made)
+    );
     assert!(hits.load(std::sync::atomic::Ordering::SeqCst) > 1, "resent");
     assert!(alice.ratchet_pending());
 }
@@ -17215,11 +17843,17 @@ async fn a_withdraw_killed_after_signing_stands_and_is_not_repeated_silently() {
     assert_eq!(alice.wallet().pending_sigil(), Some(&signed));
     assert_eq!(alice.withdrawals().len(), 1);
     assert!(alice.wallet().used_withdrawal_token(&token));
-    // Refused whatever it is to: the interrupted one is named first.
+    // Refused whatever it is to: the interrupted one is named first. This
+    // call made nothing; the interrupted payment stands, as its own.
+    let refused = alice
+        .withdraw(p2wpkh(2), Value(2_000), Duration::ZERO, |_| async {})
+        .await;
+    assert_eq!(
+        refused.as_ref().err().map(Error::payment_outcome),
+        Some(PaymentOutcome::NotMade)
+    );
     assert!(matches!(
-        alice
-            .withdraw(p2wpkh(2), Value(2_000), Duration::ZERO, |_| async {})
-            .await,
+        refused,
         Err(Error::PaymentInterrupted { ids }) if ids == [0]
     ));
     assert_eq!(alice.history().len(), 1);
@@ -17398,6 +18032,10 @@ async fn an_unsigned_withdraw_with_unreadable_storage_is_uncertain() {
     assert!(
         matches!(outcome, Err(Error::PaymentOutcomeUncertain)),
         "{outcome:?}"
+    );
+    assert_eq!(
+        outcome.as_ref().err().map(Error::payment_outcome),
+        Some(PaymentOutcome::Unknown)
     );
     assert!(alice.withdrawals().is_empty());
     assert_eq!(alice.balance(), Value(10_000));

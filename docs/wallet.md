@@ -142,6 +142,34 @@ that closed, or whose queue write failed, before it marked a queued send
 done. A payment unmade as interrupted takes its transfers, and so its
 intents, with it, so asking again pays once.
 
+A `Recipient` may also carry `require_unpaid`, set for a request paid from where
+it was listed as open (an Activity row): before making any coin, `pay` checks the
+signed request's hash against the wallet's paid and dismissed records, and refuses
+a batch that names that request twice, with `Error::RequestAlreadySettled`. A
+listing left open in another tab, whose request this tab paid since, is refused
+rather than paid again. `Recipient::listed` names the listing itself
+(`Listed::Received`, a contact's request by its record id, or
+`Listed::Introduced`, one an introduction carried, by the introduction's card
+mailbox and the request hash), and `pay` refuses the same way unless that very
+listing still holds the request open: the contact's record still `Open`
+(not cancelled by the contact, declined or paid), or the introduction still
+waiting and still carrying it, and not recorded as dismissed from that introduction's
+card. A row left showing a request that was since cancelled, or whose introduction was
+dismissed (which records the request as dismissed from that card, and saves that, before
+it deletes the entries), is not paid from, in this copy of the wallet or another. Naming a listing asks for the
+`require_unpaid` check too, whatever the caller sets: a request listed as open is one
+paid from where it was listed.
+
+A failed `pay`, `give` or `withdraw` says what it did (`Error::payment_outcome`,
+the wasm's `paymentOutcome`): `Made` once its coins were saved
+(`PaymentAfterSpend`, `WithdrawalAfterSpend`), never to be made again, `Unknown`
+where storage could not confirm the outcome (`PaymentOutcomeUncertain`), and
+`NotMade` for every other failure, which made nothing in that call: a refusal
+before any coin (`IntentPaid`, `PaymentInterrupted`, `DisclosureChanged`,
+`RequestAlreadySettled`, a bad request or amount) or coins unmade. Front ends
+read the outcome there, not from the history, which another caller of the
+wallet may change between two reads.
+
 A failure to save the completed attempt reports an uncertain outcome. The browser
 keeps the queued intent for reconciliation. Nothing is awaited between that save
 and the return, so a caller cannot be stopped after the record is gone and before
@@ -1079,7 +1107,14 @@ that carries the account's secret.
   entry whose sweep has saved its account there is never set aside: that
   sweep found the gift, and every page opening resumes it.
   A claim takes its destination request before it waits for the gift, and
-  the wallet that issued it can be replaced or removed meanwhile. The browser
+  the wallet that issued it can be replaced or removed meanwhile. A claim is
+  the receiving wallet's that was open as it began (its view token,
+  `web/client/src/wallet-view.js`): every turn of that wallet's it takes, the
+  destination, the signature and the credit check, runs only while that wallet
+  is still the one open, so a wallet another tab installs before the
+  signature, another copy of the same seed included, stops the claim before
+  any destination is chosen in it, and the gift stays saved for a claim begun
+  in the wallet open then. The browser
   prepares the gift and checks its proofs before taking the receiving wallet's
   lock. Under that lock, it checks the destination against the current keyfile,
   signs the sweep and saves the pending sigil. Publication, ratcheting and
@@ -1329,6 +1364,17 @@ introduction carries exactly the requests `hashes` (those the caller showed the 
 introduction with no request), checked in the same call that deletes the entries: a request that
 arrived after the caller looked makes it return false and delete nothing, so a dismissal never takes
 a request the user was not shown, and the caller shows the introduction again for a fresh decision.
+Before anything is deleted, the requests it carried are recorded as dismissed from that
+introduction (by its card's mailbox and each request's hash) and saved: another copy of the wallet
+that still shows the introduction (another tab) reads the record once the save reaches it, pays
+none of them from that listing (`Recipient::listed`), and lists none of them from that card again.
+The record is the introduction's alone: the same request a contact sent, which the introducer
+forwarded, stays open and payable from the contact's row. It holds once the introducer is
+accepted, from a later introduction: the dismissed request arriving again from that card, in
+another introduction or as the contact's own request to the card this wallet gave it (however
+many cards the contact has moved on since: its first card's mailbox is kept for good), is not
+listed as the new contact's either. A later copy of the wallet must keep every such record to
+replace the backup (`preserves_requests`), as it keeps the tombstones.
 The CLI's `contact introductions` lists each request's hash after the introduction's count, and
 `contact dismiss <mailbox> [<hash>...]` names them, refusing with an error if the pull it makes
 first found any other.
@@ -1405,7 +1451,28 @@ an accepted contact gets nothing (`tell_sender` decides, as before).
 the CLI passes, is the setting. `can_attach_card(recipient)` says whether a card
 could go at all (no accepted contact as payee, one awaiting confirmation of this
 wallet's acceptance included, and a courier for the card to name); front ends
-offer the choice only where it holds, and send the choice they showed. The card for a
+offer the choice only where it holds, and send the choice they showed. A card
+goes only with a coin handed over through a courier: a handoff file carries
+none. A payment handed over by file (`Destination::Manual` or
+`FileDownload`, or to a request naming no courier) that was to carry one,
+reviewed or asked for with `Some(true)`, is refused before anything is made
+(`Error::CardNeedsCourier`), and the setting gives such a payment none, so no
+card is issued and recorded that the payee never gets; the wasm
+`can_attach_card(request)` is false for a request naming no courier. A
+payment may carry what its payer reviewed (`Recipient::expect`, a `Disclosure`:
+`tell`, the contact told who paid as `attribution` named it with Tell on, or
+`None` for an anonymous payment, and `attach_card`), which then decides whom it
+tells and whether it carries a card, in place of `tell_sender` and `attach_card`.
+`pay` decides both again under its lock, before any coin or card is made, and
+refuses the whole payment with `Error::DisclosureChanged { index }` (the
+recipient's place in the batch) where it can no longer do what was reviewed: a
+contact to tell that `attribution` no longer names (another tab changed the
+contact, or the acceptance is not confirmed yet), or a card where
+`can_attach_card` no longer holds (another tab accepted the payee's introduction,
+say). The payer then reviews it again. It never discloses more than was
+reviewed: an anonymous payment stays anonymous, and one reviewed without a card
+carries none, whatever the sharing setting. `None`, which the CLI passes, asks
+for no check. The card for a
 pending contact is not the one the wallet made for that contact: that card goes in
 the contact's own introductions, and a payee that had added the wallet from it, and
 been accepted, would take a later such introduction as a request from the contact
@@ -1590,7 +1657,17 @@ to `Declined`, `Cancelled` or `Dismissed`, so a replayed message changes nothing
 a payment settles any. A payment unmade as interrupted puts the records back as
 they were before it (`PaymentAttempt`), with the tombstones. The wallet's own QR
 requests (`new_request`) are not tracked by the wallet: the web app keeps its own
-list.
+list. How one stands is the wallet's to say all the same: `request_status(request)`
+(wasm `request_status`) reads the history for the coins received at its address,
+credited by a verified proof (`received`, and each as `payments`), and those
+handed over pending their sigil (`pending`, announced and not yet received), and
+calls it `Open`, `PartlyPaid` or `Paid` by the confirmed payments alone (anything
+received pays a request of any amount; nothing received is `Open`, a request
+for zero included). A coin waiting under more than one sigil candidate counts
+once in `pending`. A request issued again at the same address
+shares its payments. The web app shows that, not a sum it keeps: a wallet restored
+from an older backup, whose history lacks a payment, shows the request as that
+history has it.
 
 **Declines.** `dismiss_request(hash)` on a request open for one or more contacts
 also owes each of them a decline, and sends it at once, authenticated like a
@@ -1751,7 +1828,10 @@ payment to it tells who paid, `{ contact, name }`, or `null`; see **Names**),
 `history` (each sent payment's `payee`, the contact `payee(transfer)` names, and
 `pay_again_to`, the contact `pay_again_to(transfer)` names, or `null`),
 `set_contacts_courier(id, courier)`, `new_contact_card(id)`, and `pay` with
-`tell_sender`, and `can_attach_card(request)`.
+`tell_sender`, `disclosure` (`{ tell, attach }`, `Recipient::expect`; a refusal
+carries `disclosureChanged` and `disclosureIndex`) and `require_unpaid` (a refusal
+carries `requestAlreadySettled`), `can_attach_card(request)` and
+`request_status(request)`.
 
 
 ## Courier client
@@ -2243,7 +2323,7 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
-format 40, which records the courier each card given with a payment names,
+format 41, which adds the keyfile's instance (below), on format 40, which records the courier each card given with a payment names,
 keeps one record of each request a contact sent (see Contacts) and records
 the contact each payment went to, on format 39's share-card setting and format
 38; format 36 adds the record of a payment a `pay` is making and the intent each
@@ -2956,7 +3036,16 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 40 records the courier each card given with a
+Wallet keyfile and backup format 41 adds the keyfile's instance
+(`Wallet::instance`, `WalletService::instance`, wasm `instance()`): 16 random
+bytes that name this copy of the wallet. Every save and reload of the keyfile
+keeps them, so two tabs on one keyfile share them; a creation, every restore
+(from the words or the backup) and every keyfile import (`import_keyfile`,
+`checked_keyfile`, which re-encode the file, the one stored here included)
+make fresh ones. A copy of the same seed put in place of another, which can
+differ in addresses, contacts, requests and history, is told apart by it,
+where the identity, which the seed derives, cannot tell them. The backup holds
+no instance, and nothing signed or proved covers it. Format 40 records the courier each card given with a
 payment names, and keeps one record of each request a contact sent, with where its
 messages were found, in place of the bounded received history, the decline queue
 and the separate tombstone list; a dropped settled record leaves a tombstone;
@@ -2996,7 +3085,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 40.
+record and require format 41.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

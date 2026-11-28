@@ -36,6 +36,7 @@ import { createWalletMetadata, formerNetworkScopes } from "./wallet-metadata.js"
 import { createAppData, ownedBy } from "./app-data.js";
 import { createGivenGiftStore } from "./given-gifts.js";
 import { removalGuard } from "./previous-network.js";
+import { makeView, sameView } from "./wallet-view.js";
 
 const network = JSON.parse(document.getElementById("network").textContent);
 // Browser-only UI metadata belongs to the public wallet identity and the
@@ -45,7 +46,17 @@ const network = JSON.parse(document.getElementById("network").textContent);
 const metadata = createWalletMetadata({
   storage: localStorage,
   formerScopes: formerNetworkScopes(network),
-  transact: (change) => serialized(change),
+  // A change for a wallet view (`view`) runs only in that wallet's turn,
+  // after the lock has reconciled the keyfile (`bound`): another installed
+  // meanwhile, a copy of the same seed included, refuses it.
+  // The change may read that wallet, in that turn, as `turn` gives it:
+  // `requestStatus(request)`, how a request of its own stands (null where
+  // it cannot be read), so what it writes rests on the wallet as it is then.
+  transact: (change, view) => (view ? bound(view, (w) => change({
+    requestStatus: (request) => {
+      try { return w.request_status(request); } catch { return null; }
+    },
+  })) : serialized(change)),
 });
 // The courier this wallet's requests name: the network's by default, one
 // the user set, or none (`null`), when payers hand proofs over by file.
@@ -107,23 +118,32 @@ const publicationRetries = createPublicationRetries({
   storage: localStorage, network,
   changed: () => emitWalletEvent({ type: "publication_changed" }),
 });
-const { serialized, requireWallet, cycle, retryPublication, pay, payMany, giveGift, getHistory } = createWalletDriver({
+// The view token of the wallet `w` open now (wallet-view.js): its identity,
+// its keyfile's instance and the generation of its metadata. Only inside a
+// turn, where the wallet answers.
+function viewOf(w) {
+  return makeView(w.identity(), w.instance(), metadata.generation);
+}
+const { serialized, bound, attempt, requireWallet, cycle, retryPublication, pay, payMany, giveGift, getHistory } = createWalletDriver({
   locked, getWallet: () => wallet, publicationRetries, network, couriersUsed,
   emitWalletEvent, parseRequest, ensureReady, defaultCourier: DEFAULT_COURIER,
-  giftSecret: () => GlassWallet.gift_secret(),
-  walletIdentity: () => metadata.identity,
+  giftSecret: () => GlassWallet.gift_secret(), viewOf,
 });
 const { pendingGifts, giftAddress, givenHere, locateGiven, giftStatus, claimGift } = createGiftClaims({
   storage: localStorage, network, defaultCourier: DEFAULT_COURIER,
-  walletDriver: { serialized, requireWallet }, ensureReady, glassWallet: GlassWallet,
-  takeRequest: takeIssuedRequest, createInvoice: createLightningInvoice,
+  walletDriver: { bound }, ensureReady, glassWallet: GlassWallet,
+  takeRequest: takeIssuedRequest,
+  // A request of the claim's wallet's own, issued only while it is the one
+  // `view` names.
+  createInvoice: (view) => bound(view, async (w) => ({ encoded_invoice: await w.new_request(undefined, undefined) })),
   withGiftLock: (name, body) => navigator.locks ? navigator.locks.request(name, body) : body(),
-  // Check the destination and persist the signature in one wallet turn.
-  // A saved unsigned payment already has a destination, which must be held
-  // before signing. A new payment can use a fresh request.
-  signSweep: (issued, recipient, sign) =>
-    serialized(async () => {
-      const w = requireWallet();
+  // Check the destination and persist the signature in one wallet turn, of
+  // the wallet `view` names (the claim's): another installed meanwhile is
+  // refused before any destination is chosen in it. A saved unsigned
+  // payment already has a destination, which must be held before signing.
+  // A new payment can use a fresh request.
+  signSweep: (view, issued, recipient, sign) =>
+    bound(view, async (w) => {
       const addresses = await savedAddresses();
       if (recipient != null) {
         if (!addresses.has(recipient)) {
@@ -137,16 +157,16 @@ const { pendingGifts, giftAddress, givenHere, locateGiven, giftStatus, claimGift
             giftCode: "GiftDestinationMissing",
           });
         }
-        return sign(w.contact_card(index));
+        return sign(w.contact_card(index), w);
       }
       const held = addresses.has(GlassWallet.parse_request(network, issued).address);
-      if (held) return sign(issued);
+      if (held) return sign(issued, w);
       // The keyfile that holds the fresh address is shared before anything
       // is signed for it (`requireShared`): this call's own share comes
       // only as it ends, after the signature, and may fail.
       const fresh = await w.new_request(undefined, undefined);
       await requireShared();
-      return sign(fresh);
+      return sign(fresh, w);
     }),
 });
 
@@ -802,6 +822,12 @@ async function storedMnemonic() {
   return GlassWallet.stored_mnemonic() || "";
 }
 
+// The backup words of the wallet `view` names, which the backup view the
+// hold was made in shows: refused once another is installed.
+function backupWords(view) {
+  return bound(view, (w) => w.mnemonic() || "");
+}
+
 function load(instance) {
   activateMetadata(instance);
   wallet = instance;
@@ -1058,31 +1084,49 @@ const PROOF_PLACEHOLDER_SIZE = 200 * 1024;
 // shared. A payment whose courier has the proof shares a ~200 KB placeholder
 // (recursive proofs are stubs). A payment with no courier shares its handoff,
 // fetched ahead with `prepareHandoff`, and counts as delivered once it
-// is shared or saved. The file is made synchronously: share() must run within
-// the tap, before any await, or Safari refuses it.
+// is shared or saved. The file is made at the tap, from what was prepared,
+// and handed out in the wallet turn that checks it may be, as
+// `handOutRequest` hands out a request: share() is called there before
+// anything else is awaited, which a browser allows while the tap is recent.
 const PROOF_PLACEHOLDER_HEADER = "Shielded CSV coin proof for transfer ";
 
-async function shareHandoff(id, handoff = null) {
-  if (handoff && (handoff.owner !== metadata.identity || handoff.generation !== metadata.generation || handoff.id !== id)) return;
+// `view` is the screen's that offers the share; `handoff`, prepared for it
+// (`prepareHandoff`), is shared only for that view and payment. Either file
+// is handed out only while the wallet open is still the one `view` names,
+// checked under its lock before the share or download starts (`bound`):
+// a handoff prepared under a view that matches the screen's still names a
+// wallet another tab may have replaced since. The share is started in that
+// turn and not waited for there; the handoff is marked shared only in the
+// wallet the view names.
+async function shareHandoff(view, id, handoff = null) {
+  if (handoff && (!sameView(handoff.view, view) || handoff.id !== id)) return;
   const note = `${PROOF_PLACEHOLDER_HEADER}${id}\nPlaceholder: recursive proofs are stubs, so this file proves nothing.\n`;
   const content = handoff?.text ?? note.padEnd(PROOF_PLACEHOLDER_SIZE, ".");
   const filename = handoff ? "glass-handoff.txt" : `glass-coin-proof-${id}.txt`;
   const file = new File([content], filename, { type: "text/plain" });
+  // A share that fails falls back to a download, started only once the
+  // wallet is checked again under its lock: the share sheet may have been
+  // open while another tab replaced the wallet.
+  const { handed } = await bound(view, () => ({ handed: handOverHandoff(file, (start) => bound(view, start)) }));
+  if (handoff && (await handed)) await bound(view, (wallet) => wallet.mark_handoff_shared(BigInt(id)));
+}
+
+// Whether `file` was handed over: shared, or its download started. Not when
+// the user closed the share sheet. Starts at once, so a share sheet opens
+// within the call. A share that fails is saved instead, through
+// `checked(start)`, which starts the download only where the wallet is
+// still the one the file was made for (false, nothing started, otherwise).
+// That includes a share the browser refuses (`NotAllowedError`: Safari, once
+// the tap that asked is too long ago, as after a long wait for the wallet's
+// lock); only the user closing the share sheet (`AbortError`) saves nothing.
+function handOverHandoff(file, checked) {
   if (!navigator.canShare?.({ files: [file] })) {
     downloadHandoff(file);
-  } else {
-    try {
-      await navigator.share({ files: [file] });
-    } catch (e) {
-      if (e.name === "AbortError") return;
-      downloadHandoff(file);
-    }
+    return Promise.resolve(true);
   }
-  if (handoff) await serialized(() => {
-    const wallet = requireWallet();
-    if (wallet.identity() === handoff.owner && metadata.generation === handoff.generation) {
-      return wallet.mark_handoff_shared(BigInt(id));
-    }
+  return navigator.share({ files: [file] }).then(() => true, (e) => {
+    if (e?.name === "AbortError") return false;
+    return checked(() => downloadHandoff(file)).then(() => true, () => false);
   });
 }
 
@@ -1220,11 +1264,14 @@ async function restoreKeyfile(file) {
 // (a write was refused), "budget" (more gifts than the app data holds) or
 // "carried" (gift records not yet saved here took the room) or "both";
 // false where it holds them all. Resolves with `{ handed, stale }`.
-async function saveKeyfile() {
+// The wallet `view` names, as a file: the backup view's Save wallet file,
+// refused once another wallet (another copy of the same seed included) is
+// installed.
+async function saveKeyfile(view) {
   let stale = false;
-  const bytes = await serialized(async () => {
+  const bytes = await bound(view, async (w) => {
     try { stale = (await syncAppDataLocked()) ?? false; } catch { stale = "storage"; }
-    return requireWallet().export_keyfile();
+    return w.export_keyfile();
   });
   const handed = await shareKeyfile(bytes, `shielded-csv-wallet-${new Date().toISOString().slice(0, 10)}.wallet`);
   return { handed, stale };
@@ -1418,8 +1465,11 @@ async function giftMadeHere(secret) {
 }
 
 async function getBalance() {
-  const available = await serialized(() => Number(requireWallet().balance()));
-  return { available, owned: available, incoming: 0 };
+  const { available, view } = await serialized(() => {
+    const w = requireWallet();
+    return { available: Number(w.balance()), view: viewOf(w) };
+  });
+  return { available, owned: available, incoming: 0, view };
 }
 
 // Payment requests issued ahead, for this network: a few are kept in this
@@ -1772,17 +1822,19 @@ async function keptFaucetRequest() {
 // requests and the tokens the faucet's responses complete, both derived
 // from the seed inside the wallet, and the identity the kept tokens are
 // filed under.
+// The wallet's side of the faucet's claim tokens, for the wallet `view`
+// names: the ask that began for it, and no other.
 const faucetTokens = {
-  owner: () => serialized(() => requireWallet().identity()),
-  requests: (issuer, provider, keys) => serialized(() => requireWallet().faucet_token_requests(issuer, provider, keys)),
-  finish: (issuer, provider, keys, responses) => serialized(() => requireWallet().faucet_tokens(issuer, provider, keys, responses)),
+  owner: (view) => bound(view, (w) => w.identity()),
+  requests: (view, issuer, provider, keys) => bound(view, (w) => w.faucet_token_requests(issuer, provider, keys)),
+  finish: (view, issuer, provider, keys, responses) => bound(view, (w) => w.faucet_tokens(issuer, provider, keys, responses)),
 };
 
 // Withdrawals to Bitcoin through the network's bridge (withdraw.js; docs/
 // wallet.md, Withdrawals). `available` is whether this network names a
 // bridge and the key its acknowledgements are checked under. Every
 // operation is bound to the wallet it was begun for (`createWithdrawals`).
-const withdrawals = createWithdrawals({ serialized, requireWallet, available: !!(network.bridge && network.bridge_key), chain: network.chain, bridge: network.bridge });
+const withdrawals = createWithdrawals({ serialized, bound, attempt, requireWallet, viewOf, available: !!(network.bridge && network.bridge_key), chain: network.chain, bridge: network.bridge });
 
 // The courier new requests name (`null`: none), the network's own, and
 // every courier chosen in this browser.
@@ -1815,10 +1867,11 @@ function nameCourier(request) {
 // for all that, and the choice is remembered only once the wallet has it. With
 // none, the cards name no courier: contacts are to pay directly and send
 // nothing. A contact the update cannot reach yet is told by a later pull.
-function setCourier(url) {
+//
+// For the wallet `view` names, whose settings showed the choice.
+function setCourier(view, url) {
   const chosen = url ? url.replace(/\/+$/, "") : null;
-  return ensureReady().then(() => serialized(async () => {
-    const w = requireWallet();
+  return ensureReady().then(() => bound(view, async (w) => {
     const previous = network.courier;
     network.courier = chosen;
     try {
@@ -1838,57 +1891,89 @@ function setCourier(url) {
   }));
 }
 
-// Name `url` (or none) in this wallet's cards for contact `id` alone.
-function setContactCourier(id, url) {
-  return serialized(() => requireWallet().set_contacts_courier(id, url ? url.replace(/\/+$/, "") : undefined));
-}
-
 // A payment request for `amount` (none: any amount), with an optional note the payer sees, on
 // a fresh address of its own: a payment to that address answers it. The
-// request issued ahead takes them at once when there is one.
-async function createRequest(amount, memo) {
+// request issued ahead takes them at once when there is one. Issued by the
+// wallet `view` names, whose Request screen asked.
+async function createRequest(view, amount, memo) {
+  // None issued ahead is taken for a view that is no longer the wallet's.
+  await bound(view, () => {});
   const ahead = await takeIssuedRequest();
-  if (ahead) return serialized(() => requireWallet().with_terms(ahead, amount ? BigInt(amount) : undefined, memo || undefined));
-  return serialized(() => requireWallet().new_request(amount ? BigInt(amount) : undefined, memo || undefined));
+  if (ahead) return bound(view, (w) => w.with_terms(ahead, amount ? BigInt(amount) : undefined, memo || undefined));
+  return bound(view, (w) => w.new_request(amount ? BigInt(amount) : undefined, memo || undefined));
+}
+
+// How each of `requests`, this wallet's own (`createRequest`), stands, as
+// the wallet `view` names reads its history (`request_status`): `{ [request]:
+// { received, payments, pending, status } }`, the amounts decimal strings,
+// `status` "open", "partly_paid" or "paid" by confirmed payments alone;
+// null for one it cannot read.
+// Which of `addresses` (gift accounts) the wallet `view` names has paid:
+// read from its whole history, sent payments only, not from the transfers
+// Activity lists.
+function giftsFunded(view, addresses) {
+  const wanted = new Set(addresses);
+  return bound(view, (w) => [...new Set(w.history()
+    .filter((t) => t.direction === "sent" && wanted.has(t.counterparty))
+    .map((t) => t.counterparty))]);
+}
+
+function requestStatus(view, requests) {
+  return bound(view, (w) => Object.fromEntries(requests.map((request) => {
+    try {
+      return [request, w.request_status(request)];
+    } catch {
+      return [request, null];
+    }
+  })));
 }
 
 // Contacts, introductions and the requests sent between this wallet and its
 // contacts (docs/wallet.md, Contacts and authenticated messages). The wallet
 // keeps them in its keyfile and backup; reads are cheap, the mutations post
 // to the courier.
+//
+// Every call takes the view of the listing it acts on (`list`, `getHistory`)
+// and runs only in the wallet that view names: a contact id or mailbox read
+// from one wallet's book never acts in another's, even one the lock itself
+// brought in before the call's turn.
 const contactBook = {
-  publicCard: () => serialized(() => requireWallet().public_card()),
-  rotatePublicCard: () => serialized(() => requireWallet().rotate_public_card()),
-  add: (name, card) => serialized(() => requireWallet().add_contact(name, card)),
-  rename: (id, name) => serialized(() => requireWallet().rename_contact(id, name)),
-  acceptIntroduction: (address, name) => serialized(() => requireWallet().accept_introduction(address, name)),
+  publicCard: (view) => bound(view, (w) => w.public_card()),
+  rotatePublicCard: (view) => bound(view, (w) => w.rotate_public_card()),
+  add: (view, name, card) => bound(view, (w) => w.add_contact(name, card)),
+  rename: (view, id, name) => bound(view, (w) => w.rename_contact(id, name)),
+  acceptIntroduction: (view, address, name) => bound(view, (w) => w.accept_introduction(address, name)),
   // Dismiss it, with every request it carried, only if it carries exactly
   // the requests `hashes` (those shown; none for a bare introduction), as
   // the wallet checks in the same turn: whether it was.
-  dismissIntroduction: (address, hashes) => serialized(() => requireWallet().dismiss_introduction(address, hashes)),
+  dismissIntroduction: (view, address, hashes) => bound(view, (w) => w.dismiss_introduction(address, hashes)),
   // Dismiss it only if it carries exactly the requests `hashes`, each paid
   // and landed, as the wallet checks in the same turn: whether it was.
-  dismissSettledIntroduction: (address, hashes) => serialized(() => requireWallet().dismiss_settled_introduction(address, hashes)),
-  sendRequest: (id, amount, memo) => serialized(() => requireWallet().send_contact_request(id, amount ? BigInt(amount) : undefined, memo || undefined)),
-  cancelRequest: (id, hash) => serialized(() => requireWallet().cancel_contact_request(id, hash)),
-  dismissRequest: (hash) => serialized(() => requireWallet().dismiss_request(hash)),
+  dismissSettledIntroduction: (view, address, hashes) => bound(view, (w) => w.dismiss_settled_introduction(address, hashes)),
+  sendRequest: (view, id, amount, memo) => bound(view, (w) => w.send_contact_request(id, amount ? BigInt(amount) : undefined, memo || undefined)),
+  cancelRequest: (view, id, hash) => bound(view, (w) => w.cancel_contact_request(id, hash)),
+  dismissRequest: (view, hash) => bound(view, (w) => w.dismiss_request(hash)),
   // Whom a payment to `request` goes to, whom it can tell who paid, and
   // whether it can carry this wallet's card, as the wallet decides, read in
-  // one turn so that they agree: `{ payee, attribution, attachable }`, the
-  // first two `{ contact, name }` or null. Send names `payee` on the
+  // one turn so that they agree: `{ payee, attribution, attachable, view }`,
+  // the first two `{ contact, name }` or null. Send names `payee` on the
   // payment, `attribution` on its Tell switch, and offers Attach only where
-  // `attachable` (an accepted contact gets no card, told or not).
-  recipient: (request) => serialized(() => {
-    const wallet = requireWallet();
-    return { payee: wallet.payee(request), attribution: wallet.attribution(request), attachable: wallet.can_attach_card(request) };
-  }),
+  // `attachable` (an accepted contact gets no card, told or not); `view` is
+  // the wallet that decided, which the payment is made in.
+  recipient: (view, request) => bound(view, (w) => ({
+    payee: w.payee(request), attribution: w.attribution(request), attachable: w.can_attach_card(request), view: viewOf(w),
+  })),
   // Whether payments to non-contacts carry a card for the payee to add this wallet from.
-  shareCard: () => serialized(() => requireWallet().share_card()),
-  setShareCard: (on) => serialized(() => requireWallet().set_share_card(!!on)),
-  newCard: (id) => serialized(() => requireWallet().new_contact_card(id)),
-  setCourier: setContactCourier,
-  // The contacts, their sent requests and the introductions waiting.
-  list: () => serialized(() => ({ contacts: requireWallet().contacts(), introductions: requireWallet().introductions() })),
+  shareCard: (view) => bound(view, (w) => w.share_card()),
+  setShareCard: (view, on) => bound(view, (w) => w.set_share_card(!!on)),
+  newCard: (view, id) => bound(view, (w) => w.new_contact_card(id)),
+  // Name `url` (or none) in this wallet's cards for contact `id` alone.
+  setCourier: (view, id, url) => bound(view, (w) => w.set_contacts_courier(id, url ? url.replace(/\/+$/, "") : undefined)),
+  // The contacts and the introductions waiting, with the view they were read under.
+  list: () => serialized(() => {
+    const w = requireWallet();
+    return { contacts: w.contacts(), introductions: w.introductions(), view: viewOf(w) };
+  }),
 };
 
 // Copy or Share pressed on `request`, or on a contact card made from it:
@@ -1964,26 +2049,23 @@ function subscribeEvents(listener) {
   };
 }
 
-// Prepare a sealed share while the wallet is available, before the gesture.
-function prepareHandoff(id) {
-  return serialized(async () => {
-    const wallet = requireWallet();
-    const owner = wallet.identity();
-    const generation = metadata.generation;
-    const text = await wallet.prepare_handoff(BigInt(id));
-    return { id, owner, generation, text };
-  });
+// Prepare a sealed share while the wallet is available, before the gesture,
+// for payment `id` of the wallet `view` names (the history row's), with the
+// view it was prepared under.
+function prepareHandoff(view, id) {
+  return bound(view, async (w) => ({ id, view: viewOf(w), text: await w.prepare_handoff(BigInt(id)) }));
 }
 
-// Receive the coin a payer's sealed handoff carries. A shared placeholder carries
-// none: that coin arrives through the courier.
-async function importProof(file) {
+// Receive the coin a payer's sealed handoff carries, into the wallet `view`
+// names, whose settings the file was picked from. A shared placeholder
+// carries none: that coin arrives through the courier.
+async function importProof(view, file) {
   await ensureReady();
   if (file.size > GlassWallet.max_handoff_file_bytes()) throw new Error("Handoff file is too large");
   // Keep a leading BOM for the shared wire parser to reject.
   const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await file.arrayBuffer());
   if (text.startsWith(PROOF_PLACEHOLDER_HEADER)) return { placeholder: true };
-  return serialized(() => requireWallet().receive(text));
+  return bound(view, (w) => w.receive(text));
 }
 
 
@@ -1991,6 +2073,9 @@ ensureReady().catch(() => {});
 
 export {
   DEMO_STARTING_BALANCE,
+  backupWords,
+  requestStatus,
+  giftsFunded,
   FAUCET,
   metadata,
   cleanupMetadata,

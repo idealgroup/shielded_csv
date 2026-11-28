@@ -17,6 +17,7 @@ import { createFaucetActions, createTokenStore } from "../client/src/get-coins.j
 import { createWalletMetadata } from "../client/src/wallet-metadata.js";
 import { createFaucetHistory } from "../client/src/faucet-history.js";
 import { keepRequestHistory } from "../client/src/request-history.js";
+import { makeView, requireView } from "../client/src/wallet-view.js";
 
 const dom = new JSDOM("<body></body>", { url: "https://wallet.test" });
 globalThis.window = dom.window;
@@ -241,6 +242,15 @@ async function harness({ rows = [], transfers = [], sdkTransfers, returned = nul
   // clock: the hook's only one is the wait before a stalled ask is retried.
   const timers = new Map();
   let timerId = 0;
+  // The view of the wallet the tab shows (wallet-view.js), which the hook
+  // passes to the wallet's calls of its own: the module the hook is given
+  // takes it and passes the rest on, as client-wallet.js's bound calls do.
+  const viewNow = () => makeView(metadata.identity ?? "no-wallet", "copy-1", metadata.generation);
+  const boundModule = (module) => ({
+    ...module,
+    createRequest: (view, ...args) => { requireView(view); return module.createRequest(...args); },
+    faucetTokens: Object.fromEntries(Object.entries(module.faucetTokens).map(([name, call]) => [name, (view, ...args) => { requireView(view); return call(...args); }])),
+  });
   const vmContext = {
     module: { exports: {} }, window: tabWindow, sessionStorage: tabSession, localStorage: tokenStorage,
     setTimeout: (run, delay) => { timers.set(++timerId, { run, delay }); return timerId; },
@@ -250,7 +260,7 @@ async function harness({ rows = [], transfers = [], sdkTransfers, returned = nul
     require(name) {
       if (name === "react") return React;
       if (name === "react-dom") return { flushSync };
-      if (name.includes("client-wallet")) return {
+      if (name.includes("client-wallet")) return boundModule({
         FAUCET: "/faucet", requireRequestHeld: async (request) => { if (missing.has(request)) throw Object.assign(new Error("The saved wallet no longer holds this request's receiving address"), { code: "RequestAddressMissing" }); }, faucetRequest: async ({ provider = null, reuse = null } = {}) => {
           if (!provider) return request;
           const key = `fixture_claim:${metadata.bind().token}:${provider}`;
@@ -274,7 +284,7 @@ async function harness({ rows = [], transfers = [], sdkTransfers, returned = nul
         },
         ...wallet,
         subscribeEvents(listener) { walletListeners.add(listener); return () => walletListeners.delete(listener); },
-      };
+      });
       if (name.includes("captcha")) {
         const send = async (to) => { submitted.push(to); return submit(to); };
         return { CAPTCHA: "/create", retryWelcome: send, welcome: send,
@@ -329,7 +339,7 @@ async function harness({ rows = [], transfers = [], sdkTransfers, returned = nul
       },
     }), [bindingVersion]);
     React.useEffect(() => { setRequests(storedRows(storage)); setWelcome(JSON.parse(storage.getItem("glass_faucet_welcome") ?? "null")); }, [bindingVersion]);
-    const hook = useFaucetAsks({ offers: suppliedOffers, requests, welcome, transfers: history,
+    const hook = useFaucetAsks({ offers: suppliedOffers, requests, welcome, transfers: history, view: viewNow(),
       context: boundContext, openContext: async () => { await opening; return boundContext; } });
     current = { ...hook, requests, welcome };
     return React.createElement("pre", null, JSON.stringify({ requests, welcome, busy: hook.busy }));

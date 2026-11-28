@@ -8,6 +8,7 @@ import vm from "node:vm";
 import { transformSync } from "esbuild";
 import { JSDOM } from "jsdom";
 import React, { act } from "react";
+import { makeView } from "../client/src/wallet-view.js";
 
 const dom = new JSDOM("<body></body>", { url: "https://wallet.test" });
 globalThis.window = dom.window;
@@ -62,8 +63,12 @@ const decide = (book, requested, parse) => async text => {
     if (askers.size === 1) payee = book.contacts.find(c => askers.has(c.id)) ?? null;
   }
   const named = payee && { contact: payee.id, name: payee.name };
-  return { payee: named, attribution: payee && !payee.pending && !payee.unconfirmed ? named : null, attachable: !(payee && !payee.pending) };
+  // Decided under the view of the wallet the tests send from.
+  return { payee: named, attribution: payee && !payee.pending && !payee.unconfirmed ? named : null, attachable: !(payee && !payee.pending), view: SEND_VIEW };
 };
+
+// The wallet these tests send from, as its view token names it.
+const SEND_VIEW = makeView("wallet-a", "copy-1", 1);
 
 const PAYEE_ACTION = /^(?:Change|Remove) the payment to (.*)$/;
 const PAY = /^Pay (.*)$/;
@@ -85,6 +90,10 @@ async function harness({ book = defaultBook, requested = [], shareCard = false, 
     parseRequest,
     withdrawals: { available: false, bridge: "https://bridge.test", isAddress: async () => false, addressUsed: async () => false, status: async () => bridge, used: async () => false, ...withdrawals },
   };
+  // The bridge's status comes with the view of the wallet that read it, as
+  // client-wallet.js gives it, unless a test says otherwise.
+  const status = wallet.withdrawals.status;
+  wallet.withdrawals.status = async (...args) => ({ view: SEND_VIEW, owner: SEND_VIEW.identity, ...(await status(...args)) });
   const context = {
     module: { exports: {} }, h: React.createElement, React,
     window, document, crypto: webcrypto, btoa: window.btoa.bind(window), location: window.location, history: window.history,
@@ -111,6 +120,8 @@ async function harness({ book = defaultBook, requested = [], shareCard = false, 
         useReducedMotion: () => true, useIsPresent: () => true, useAnimate: () => [React.useRef(null), () => {}] };
       if (name.includes("client-wallet")) return wallet;
       if (name === "./contact-book.js") return require("../client/src/contact-book.js");
+      if (name === "./wallet-view.js") return require("../client/src/wallet-view.js");
+      if (name === "./payment-intent.js") return require("../client/src/payment-intent.js");
       if (name === "./given-gifts.js") return { createGivenGiftStore: () => ({ list: () => [] }) };
       if (name === "./captcha.js") return { GATED: true };
       if (name.includes("press-depth")) return { PressDepth: ({ children, onClick, disabled, type, ...props }) => React.createElement("button", { type: type ?? "button", onClick, disabled, "aria-label": props["aria-label"], "aria-current": props["aria-current"], "aria-pressed": props["aria-pressed"] }, children) };
@@ -137,12 +148,13 @@ async function harness({ book = defaultBook, requested = [], shareCard = false, 
   host.append(header, pane, foot);
   const root = createRoot(pane);
   await act(async () => {
-    root.render(React.createElement(context.module.exports.SendFlow, {
+    // Shown for the wallet the tests send from, as the App shows Send.
+    root.render(React.createElement(context.module.exports.WalletViewContext.Provider, { value: SEND_VIEW }, React.createElement(context.module.exports.SendFlow, {
       start: { address: "", amount: 0, ...start }, draft, balance: 100, price: 0, header, foot, onFoot() {},
       book, nameAtMailbox, faucet, actions: { shareCard: readShareCard, setShareCard: async on => { shares.push(on); }, recipient },
       onSend: (payment, onRejected) => { sent.push(payment); return onSend(payment, onRejected); }, onGift: amount => { gifts.push(amount); return Promise.resolve("https://wallet.test/#gift=test"); },
       onGiftLink() {}, onDone: () => { done++; },
-    }));
+    })));
     await tick();
   });
   return {
@@ -398,7 +410,7 @@ test("Send: a Bitcoin address already withdrawn to is warned of, and used only w
     withdrawals: {
       available: true,
       isAddress: async value => value.startsWith("bc1-"),
-      addressUsed: async value => value === "bc1-used",
+      addressUsed: async (_view, value) => value === "bc1-used",
     },
   };
   // A new address instead: the warning goes, and that one withdraws
@@ -800,6 +812,93 @@ test("Send: a rejected handoff shows its reason on the pad without consuming the
   } finally { await app.close(); }
 });
 
+test("Send: a slide confirms one frozen intent, the same again for nothing changed, a new one for new terms", async () => {
+  const app = await harness({ onSend: () => ({ accepted: false, reason: "Could not send payment" }) });
+  try {
+    await app.pay("Alice"); await app.click("5"); await app.click("Slide to send");
+    const [first] = app.sent.map((p) => p.reviewed);
+    assert.ok(Object.isFrozen(first) && Object.isFrozen(first.disclosure));
+    assert.deepEqual({ to: first.to, amount: first.amount, disclosure: { ...first.disclosure }, view: first.view }, { to: "alice", amount: 5, disclosure: { tell: 1, attach: false }, view: SEND_VIEW });
+    // Refused unmade: the same review slid again is the same intent.
+    await app.click("Slide to send");
+    assert.equal(app.sent[1].reviewed, first, "the same object, under the same id");
+    // Another amount, or another disclosure, is another review.
+    await app.click("Delete"); await app.click("6"); await app.click("Slide to send");
+    assert.notEqual(app.sent[2].reviewed.id, first.id);
+    assert.equal(app.sent[2].reviewed.amount, 6);
+    await app.click("Tell Alice it was me"); await app.click("Slide to send");
+    assert.equal(app.sent[3].reviewed.disclosure.tell, null, "Tell off: anonymous");
+    assert.notEqual(app.sent[3].reviewed.id, app.sent[2].reviewed.id);
+  } finally { await app.close(); }
+});
+
+test("Send: after a refused disclosure every payee of a batch is decided again before any slide", async () => {
+  const answers = [];
+  const recipient = (text) => new Promise((resolve) => answers.push({ text, resolve }));
+  let rejectSlide;
+  const app = await harness({ parseRequest: async (value) => invoice(value), recipient, onSend: (_payment, onRejected) => { rejectSlide = onRejected; return { accepted: true }; } });
+  const answerAll = () => app.settle(() => { for (const a of answers.splice(0)) a.resolve({ payee: null, attribution: null, attachable: false, view: SEND_VIEW }); });
+  try {
+    await app.type("first"); await answerAll(); await app.click("2");
+    await app.click("Add another payment");
+    await app.type("second"); await answerAll(); await app.click("3");
+    await app.click("Slide to send 2 payments");
+    assert.equal(app.sent.length, 1);
+    await app.settle(() => rejectSlide({ reason: "Who is told or whether your card goes has changed; nothing was sent", disclosureChanged: true }));
+    assert.equal(answers.length, 2, "both payees are asked of the wallet again");
+    await app.click("Slide to send 2 payments");
+    assert.equal(app.sent.length, 1, "no slide while any payee is undecided");
+    // One answers: still no slide.
+    await app.settle(() => answers.shift().resolve({ payee: null, attribution: null, attachable: false, view: SEND_VIEW }));
+    await app.click("Slide to send 2 payments");
+    assert.equal(app.sent.length, 1, "nor while one of them is");
+    await answerAll();
+    await app.click("Slide to send 2 payments");
+    assert.equal(app.sent.length, 2, "every payee decided afresh: the batch can go");
+  } finally { await app.close(); }
+});
+
+// A payee shown with no one to tell, whom the wallet attributes to a
+// contact when it decides again after a refusal, was never shown a Tell:
+// it goes anonymously until its pad is opened again.
+test("Send: a kept payee whose decision changed since its pad showed it is told nobody until reopened", async () => {
+  const strangers = { payee: null, attribution: null, attachable: false, view: SEND_VIEW };
+  const toAlice = { payee: { contact: 1, name: "Alice" }, attribution: { contact: 1, name: "Alice" }, attachable: false, view: SEND_VIEW };
+  let shop = strangers;
+  let rejectSlide;
+  const app = await harness({
+    parseRequest: async (value) => invoice(value),
+    recipient: async (text) => (text === "shop" ? shop : strangers),
+    onSend: (_payment, onRejected) => { rejectSlide = onRejected; return { accepted: true }; },
+  });
+  // Each payee's frozen disclosure, and whether it is told as App reads it.
+  const frozen = (n) => JSON.stringify(app.sent[n].batch.map((p) => [p.address, p.reviewed.disclosure, !!p.recipient?.attribution && (p.tell ?? true)]));
+  try {
+    await app.type("shop"); await app.click("2");
+    assert.equal(app.button("Tell Alice it was me"), undefined, "shown with no one to tell");
+    await app.click("Add another payment");
+    await app.type("other"); await app.click("3");
+    await app.click("Slide to send 2 payments");
+    assert.equal(frozen(0), '[["shop",{"tell":null,"attach":false},false],["other",{"tell":null,"attach":false},false]]');
+    shop = toAlice;
+    await app.settle(() => rejectSlide({ reason: "Who is told or whether your card goes has changed; nothing was sent", disclosureChanged: true }));
+    assert.ok(app.button("Payment to Alice"), "decided again: the shop's request is now Alice's");
+    await app.click("Slide to send 2 payments");
+    assert.equal(frozen(1), '[["shop",{"tell":null,"attach":false},false],["other",{"tell":null,"attach":false},false]]', "never shown a Tell: anonymous");
+    await app.settle(() => rejectSlide({ reason: "Could not send payment" }));
+    // Opened again, its pad shows the Tell, on by default, and the
+    // payment follows it.
+    await app.click("Change the payment to Alice");
+    assert.equal(app.button("Tell Alice it was me").getAttribute("aria-pressed"), "true");
+    await app.click("Slide to send 2 payments");
+    assert.equal(frozen(2), '[["shop",{"tell":1,"attach":false},true],["other",{"tell":null,"attach":false},false]]');
+    await app.settle(() => rejectSlide({ reason: "Could not send payment" }));
+    await app.click("Tell Alice it was me");
+    await app.click("Slide to send 2 payments");
+    assert.equal(frozen(3), '[["shop",{"tell":null,"attach":false},false],["other",{"tell":null,"attach":false},false]]', "turned off: anonymous");
+  } finally { await app.close(); }
+});
+
 for (const delayed of [false, true]) {
   for (const selected of [0, 1, 2, "all removed"]) {
     test(`Send: a ${delayed ? "background" : "synchronous"} queued-row refusal reconciles ${selected === "all removed" ? "an emptied draft" : `selection ${selected}`} immediately`, async () => {
@@ -941,7 +1040,7 @@ test("Send: opening Unlock waits for its bridge without offering recipient selec
     await app.settle(() => status.reject(new Error("Bridge offline")));
     assert.match(app.host.textContent, /Bridge offline/);
     assert.ok(app.button("Retry"));
-    app.wallet.withdrawals.status = async () => ({ ...bridge, gate: { issuer: "bridge", epoch: 1 }, post_code: "CODE" });
+    app.wallet.withdrawals.status = async () => ({ ...bridge, view: SEND_VIEW, owner: SEND_VIEW.identity, gate: { issuer: "bridge", epoch: 1 }, post_code: "CODE" });
     await app.click("Retry");
     assert.match(app.host.textContent, /Unlock form/);
     assert.equal(Boolean(app.button("Scan")), false);
@@ -1187,7 +1286,7 @@ test("Send: the opt-in names the contact the wallet attributes the payment to, a
   // Carol passed on Alice's request, listed first; the wallet decides Alice.
   const requested = [{ request: "shared-request", from: 2, fromName: "Carol", address: "a1" }, { request: "shared-request", from: 1, fromName: "Alice", address: "a1" }];
   const asked = [];
-  const app = await harness({ book, requested, parseRequest: async value => invoice(value), recipient: async text => { asked.push(text); return { payee: { contact: 1, name: "Alice" }, attribution: { contact: 1, name: "Alice" } }; } });
+  const app = await harness({ book, requested, parseRequest: async value => invoice(value), recipient: async text => { asked.push(text); return { payee: { contact: 1, name: "Alice" }, attribution: { contact: 1, name: "Alice" }, view: SEND_VIEW }; } });
   try {
     await app.type("shared-request"); await app.click("5");
     assert.deepEqual(asked, ["shared-request"], "the wallet is asked about the request read");
@@ -1198,7 +1297,7 @@ test("Send: the opt-in names the contact the wallet attributes the payment to, a
     assert.equal(app.sent[0].tell, true);
   } finally { await app.close(); }
   // The wallet attributes it to nobody: no opt-in, though contacts sent it.
-  const nobody = await harness({ book, requested, parseRequest: async value => invoice(value), recipient: async () => ({ payee: null, attribution: null }) });
+  const nobody = await harness({ book, requested, parseRequest: async value => invoice(value), recipient: async () => ({ payee: null, attribution: null, view: SEND_VIEW }) });
   try {
     await nobody.type("shared-request"); await nobody.click("5");
     assert.equal(nobody.button("Tell Alice it was me"), undefined);
@@ -1245,12 +1344,12 @@ const replaced = ({ clipboard }) => {
   const late = { alice: deferred(), shop: deferred() };
   return {
     late,
-    aliceAnswer: { payee: { contact: 1, name: "Alice" }, attribution: { contact: 1, name: "Alice" } },
-    shopAnswer: { payee: { contact: 3, name: "Shop" }, attribution: { contact: 3, name: "Shop" } },
+    aliceAnswer: { payee: { contact: 1, name: "Alice" }, attribution: { contact: 1, name: "Alice" }, view: SEND_VIEW },
+    shopAnswer: { payee: { contact: 3, name: "Shop" }, attribution: { contact: 3, name: "Shop" }, view: SEND_VIEW },
     options: {
       clipboard,
       parseRequest: async value => value === "shop" ? { ...invoice("alice"), mailbox: "mailbox-of-shop" } : invoice(value),
-      recipient: async text => late[text]?.promise ?? { payee: null, attribution: null },
+      recipient: async text => late[text]?.promise ?? { payee: null, attribution: null, view: SEND_VIEW },
     },
   };
 };
@@ -1468,6 +1567,8 @@ test("Send: a pasted payment whose pad was never opened goes anonymously with no
   // payee the wallet attributes it to, the switch on unless turned off),
   // and Attach as passed.
   const disclosed = app => JSON.stringify(app.sent[0].batch.map(p => [p.address, !!p.recipient?.attribution && (p.tell ?? true), p.attach]));
+  // The intent each payment is made as, frozen by the slide.
+  const frozen = app => JSON.stringify(app.sent[0].batch.map(p => p.reviewed.disclosure));
   for (const open of [false, true]) {
     // Alice is a contact, so her pad offers no Attach; Bob is not one.
     const app = await harness({ shareCard: true, parseRequest, clipboard: async () => "alice-fixed\nbob-fixed" });
@@ -1482,6 +1583,9 @@ test("Send: a pasted payment whose pad was never opened goes anonymously with no
       assert.equal(disclosed(app), open
         ? '[["alice-fixed",false,false],["bob-fixed",false,true]]'
         : '[["alice-fixed",false,false],["bob-fixed",false,false]]', open ? "opened, Bob gets what his pad showed" : "Bob's pad was never opened");
+      assert.equal(frozen(app), open
+        ? '[{"tell":null,"attach":false},{"tell":null,"attach":true}]'
+        : '[{"tell":null,"attach":false},{"tell":null,"attach":false}]');
     } finally { await app.close(); }
   }
   // Bob's pad shown first and Alice's never: Alice, a contact whose typed
@@ -1492,6 +1596,7 @@ test("Send: a pasted payment whose pad was never opened goes anonymously with no
     assert.equal(app.button("Attach my contact card").getAttribute("aria-pressed"), "true");
     await app.click("Slide to send 2 payments");
     assert.equal(disclosed(app), '[["bob-fixed",false,true],["alice-fixed",false,false]]');
+    assert.equal(frozen(app), '[{"tell":null,"attach":true},{"tell":null,"attach":false}]');
     assert.equal(app.sent[0].batch[1].tell, false, "an unopened entry sends Tell off explicitly");
   } finally { await app.close(); }
 });

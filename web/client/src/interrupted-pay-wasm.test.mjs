@@ -45,13 +45,31 @@ test("a pay cut short before signing is unmade when the wallet is next opened", 
     const { wallet } = await GlassWallet.create(network);
     await wallet.mint(5n);
     const to = await wallet.new_request();
+    // How a request stands carries its amounts as decimal strings, which
+    // hold any total an address can receive, past a number's exact range.
+    const status = wallet.request_status(to);
+    assert.deepEqual([status.status, status.received, status.pending, status.payments], ["open", "0", "0", []]);
     const before = keyfile();
+    // A payment is made only as reviewed: without its disclosure and intent
+    // it is refused before the service is asked, and says it made nothing.
+    for (const unreviewed of [{ to, amount: 1, manual: true }, { to, amount: 1, manual: true, intent: "no-disclosure" }, { to, amount: 1, manual: true, disclosure: { tell: null, attach: false } }]) {
+      await assert.rejects(wallet.pay([unreviewed], 0), (e) => e.paymentOutcome === "not-made");
+    }
+    // A listing that does not read (not 32 bytes of hex) is refused before
+    // the wallet is asked, as made nothing, not as an unknown outcome.
+    for (const listed of [{ received: { contact: 1, hash: "zz" } }, { introduced: { card: "ab", hash: "00".repeat(32) } }]) {
+      await assert.rejects(
+        wallet.pay([{ to, amount: 1, manual: true, disclosure: { tell: null, attach: false }, intent: "listed", require_unpaid: true, listed }], 0),
+        (e) => e.paymentOutcome === "not-made",
+      );
+    }
+    assert.equal(keyfile(), before);
 
     // A request that fails while the page stays is the service's failure:
     // the zero-timeout pay returns it, naming the coin it keeps for the
     // wallet's own publishing, and the coin is there on the next open.
     let failure = null;
-    wallet.pay([{ to, amount: 1, manual: true }], 0).catch((e) => { failure = e; });
+    wallet.pay([{ to, amount: 1, manual: true, disclosure: { tell: null, attach: false }, intent: "first" }], 0).catch((e) => { failure = e; });
     await pause();
     assert.notEqual(keyfile(), before, "the coin is saved before the publisher is asked");
     abort();
@@ -67,7 +85,7 @@ test("a pay cut short before signing is unmade when the wallet is next opened", 
     const { wallet: uncertain } = await GlassWallet.create(network);
     await uncertain.mint(5n);
     const unpaid = await uncertain.new_request();
-    const attempt = uncertain.pay([{ to: unpaid, amount: 1, manual: true }], 0);
+    const attempt = uncertain.pay([{ to: unpaid, amount: 1, manual: true, disclosure: { tell: null, attach: false }, intent: "unpaid" }], 0);
     await pause();
     const save = localStorage.setItem;
     localStorage.setItem = () => { throw new Error("Storage unavailable"); };
@@ -83,14 +101,14 @@ test("a pay cut short before signing is unmade when the wallet is next opened", 
     await queuing.mint(5n);
     const queuedTo = await queuing.new_request();
     let first = null;
-    queuing.pay([{ to: queuedTo, amount: 1, manual: true, intent: "queued-1" }], 0).catch((e) => { first = e; });
+    queuing.pay([{ to: queuedTo, amount: 1, manual: true, disclosure: { tell: null, attach: false }, intent: "queued-1" }], 0).catch((e) => { first = e; });
     await pause();
     abort();
     await pause();
     assert.deepEqual(first?.paymentIds, [0]);
     const retried = await GlassWallet.open(network);
     await assert.rejects(
-      retried.pay([{ to: queuedTo, amount: 1, manual: true, intent: "queued-1" }], 0),
+      retried.pay([{ to: queuedTo, amount: 1, manual: true, disclosure: { tell: null, attach: false }, intent: "queued-1" }], 0),
       (error) => error.paidIntents?.[0] === "queued-1" && error.paymentIdsPaid?.[0] === 0 && !error.paymentIds,
     );
     assert.equal(retried.balance(), 4n);
@@ -102,7 +120,7 @@ test("a pay cut short before signing is unmade when the wallet is next opened", 
     await leaving.mint(5n);
     const request = await leaving.new_request();
     let returned = false;
-    leaving.pay([{ to: request, amount: 1, manual: true }], 0).then(() => { returned = true; }, () => { returned = true; });
+    leaving.pay([{ to: request, amount: 1, manual: true, disclosure: { tell: null, attach: false }, intent: "leaving" }], 0).then(() => { returned = true; }, () => { returned = true; });
     await pause();
     const left = keyfile();
     // The page is left: its requests are aborted, and the pay stops there

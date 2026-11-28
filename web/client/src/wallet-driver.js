@@ -1,11 +1,15 @@
 import { activityHistory } from "./activity.js";
+import { isIntent } from "./payment-intent.js";
+import { requireView, sameView, walletChanged } from "./wallet-view.js";
 
 // App orchestration over the wallet SDK. Browser initialization supplies the
 // lock, current wallet and network adapters; tests import this same driver.
 // Signed account transitions and persistence remain in WalletService.
+// `viewOf(wallet)` is the view token of the wallet open (wallet-view.js),
+// called only inside a turn.
 export function createWalletDriver({
   locked, getWallet, publicationRetries, network, couriersUsed, emitWalletEvent,
-  parseRequest, ensureReady, defaultCourier, giftSecret, walletIdentity,
+  parseRequest, ensureReady, defaultCourier, giftSecret, viewOf,
 }) {
   let queue = Promise.resolve();
 
@@ -38,29 +42,29 @@ export function createWalletDriver({
     return wallet;
   }
 
-  // The wallet a payment was asked of, read as the call begins and before
-  // anything is awaited: its identity, or null where no wallet is open yet
-  // (the app showing its cached view while the stored wallet opens). It is
-  // the identity noted when the wallet was installed (`walletIdentity`), not
-  // asked of the wallet here: outside its turn the wallet refuses to answer
-  // while another call holds it, as the background cycle does for as long as
-  // it waits on the network, and the check must not lapse then.
-  function acting() {
-    return walletIdentity() ?? null;
-  }
-
-  // The wallet under the lock, if it is still the one a payment was asked
-  // of. A turn takes the latest keyfile, which is right for two tabs on one
-  // wallet; but a wallet made on the login screen may be replaced by another
-  // tab's restore until this tab has taken it, and coins the user meant to
-  // send from the wallet shown must not leave the one that replaced it. The
-  // identity derives from the seed, so the same wallet reopened passes.
-  function walletActedOn(owner) {
-    const wallet = requireWallet();
-    if (owner !== null && wallet.identity() !== owner) {
-      throw Object.assign(new Error("This wallet was replaced: check the wallet shown and send again"), { walletReplaced: true });
+  // `fn(wallet)` in a wallet turn, if the wallet is still the one `view`
+  // names: checked once the lock has reconciled and reopened the keyfile,
+  // before `fn` runs, so another tab's replacement, a same-seed one
+  // included, is refused (`walletChanged`) before anything is read or sent.
+  // A missing or malformed view is a TypeError, rejected before any turn.
+  function bound(view, fn) {
+    let expected;
+    try {
+      expected = requireView(view);
+    } catch (e) {
+      return Promise.reject(e);
     }
-    return wallet;
+    return serialized(() => {
+      // No wallet open (another tab removed it), or none whose metadata
+      // generation this turn could read: the wallet `view` names is not
+      // known to be the one here, and the screen that holds it is told so
+      // (`walletChanged`), as for any other.
+      const wallet = getWallet();
+      if (!wallet) throw walletChanged();
+      const now = viewOf(wallet);
+      if (now.generation === null || !sameView(now, expected)) throw walletChanged();
+      return fn(wallet);
+    });
   }
 
   // Never mutate a binding's error: it may be frozen, and its publisher or
@@ -79,51 +83,30 @@ export function createWalletDriver({
     return failure;
   }
 
-  function sentIds(wallet) {
-    try {
-      const ids = wallet.history().filter((transfer) => transfer.direction === "sent").map((transfer) => {
-        if (transfer.id === undefined || transfer.id === null) throw new Error("Missing payment id");
-        return String(transfer.id);
-      });
-      return new Set(ids);
-    } catch {
-      return null;
-    }
-  }
+  const OUTCOMES = new Set(["made", "not-made", "unknown"]);
 
-  // Both history snapshots and the failure they describe belong to this
-  // wallet turn. An unrelated payment can run only after this evidence is
-  // captured, and cannot turn this attempt's refusal into a made payment.
-  async function payItems(owner, items, beforePay) {
+  // What a payment the wallet was asked for did is the wallet's to say:
+  // every refusal of its `pay` carries it (`paymentOutcome`), its typed
+  // refusals (a disclosure changed, a request settled, a paid or
+  // interrupted intent) as made nothing, whatever the history shows; one
+  // that does not say (a failure in this tab after the call began) is
+  // unknown. Before the call, nothing was asked: not made.
+  //
+  // `attempt(view, call, before)` is that for any spend: `call(wallet)`, a
+  // payment or a withdrawal, in the turn of the wallet `view` names, after
+  // `before()`; its failure carries what it made (`paymentOutcome`).
+  async function attempt(view, call, before) {
     let outcome = "not-made";
     try {
-      return await serialized(async () => {
-        const wallet = walletActedOn(owner);
-        beforePay?.();
-        const before = sentIds(wallet);
+      return await bound(view, async (wallet) => {
+        before?.();
         outcome = "unknown";
         try {
-          const payment = await wallet.pay(items, 0);
+          const made = await call(wallet);
           outcome = "made";
-          return payment;
+          return made;
         } catch (error) {
-          if (Array.isArray(error?.paidIntents) && error.paidIntents.length) {
-            // Made by an earlier call under these intents; nothing now,
-            // for any recipient of this call.
-            outcome = "not-made";
-          } else if (error?.reviewPayment) {
-            outcome = "unknown";
-          } else if (Array.isArray(error?.paymentIds) && error.paymentIds.length) {
-            // WalletService names persisted coins even if reading history
-            // has failed, so this attempt must not be made again.
-            outcome = "made";
-          } else {
-            const after = sentIds(wallet);
-            if (before && after) {
-              if ([...after].some((id) => !before.has(id))) outcome = "made";
-              else if (before.size === after.size && [...before].every((id) => after.has(id))) outcome = "not-made";
-            }
-          }
+          outcome = OUTCOMES.has(error?.paymentOutcome) ? error.paymentOutcome : "unknown";
           throw error;
         }
       });
@@ -134,6 +117,7 @@ export function createWalletDriver({
       throw paymentFailure(error, outcome);
     }
   }
+  const payItems = (view, items, beforePay) => attempt(view, (wallet) => wallet.pay(items, 0), beforePay);
 
   // Keep older confirmed deliveries running while the SDK guards pending
   // account transitions. A failed ratchet that changed account state stops.
@@ -205,10 +189,10 @@ export function createWalletDriver({
     }
   }
 
-  // Manual operator-recovery retry submits the existing pending transaction.
-  function retryPublication() {
-    return serialized(async () => {
-      const w = requireWallet();
+  // Manual operator-recovery retry submits the existing pending transaction
+  // of the wallet `view` names, which the screen offering it showed.
+  function retryPublication(view) {
+    return bound(view, async (w) => {
       if (!w.ratchet_pending()) return;
       const published = await w.publish();
       publicationRetries.clear(w);
@@ -216,89 +200,92 @@ export function createWalletDriver({
     });
   }
 
-  async function pay(request, sats, { beforePay, tellSender = false, intent, attachCard } = {}) {
-    let owner, items;
-    try {
-      owner = acting();
-      if (!request) throw new Error("a payment request is required");
-      const amount = Number(sats || 0);
-      if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("an amount is required");
-      const to = String(request).trim();
-      const parsed = await parseRequest(to);
-      items = [{ to, amount, manual: !parsed.courier, tell_sender: tellSender, attach_card: attachCard, ...(intent ? { intent } : {}) }];
-    } catch (error) {
-      throw paymentFailure(error, "not-made");
-    }
-    const payment = await payItems(owner, items, beforePay);
-    return String(payment.ids[0]);
+  // A payment intent (payment-intent.js) as the wasm pays it: its request,
+  // amount, disclosure and id, and whether its request must still be open.
+  async function itemOf(intent) {
+    if (!isIntent(intent)) throw new TypeError("A payment intent is required");
+    const parsed = await parseRequest(intent.to);
+    return {
+      to: intent.to, amount: intent.amount, manual: !parsed.courier,
+      disclosure: { tell: intent.disclosure.tell, attach: intent.disclosure.attach }, intent: intent.id,
+      ...(intent.requireUnpaid ? { require_unpaid: true } : {}),
+      ...(intent.listed ? { listed: intent.listed } : {}),
+    };
   }
 
-  async function payMany(recipients, { beforePay } = {}) {
-    let owner, items;
+  // Pay `intent`, the payment a review confirmed, in the wallet `view`
+  // names: the one whose screen it was reviewed on (`intent.view`).
+  async function pay(view, intent, { beforePay } = {}) {
+    return (await payMany(view, [intent], { beforePay }))[0];
+  }
+
+  // Pay the reviewed `intents` on one sigil, all of the wallet `view` names.
+  async function payMany(view, intents, { beforePay } = {}) {
+    let items;
     try {
-      owner = acting();
-      items = await Promise.all(
-        recipients.map(async ({ to, amount, tellSender = false, intent, attachCard }) => {
-          const request = await parseRequest(to);
-          return { to: String(to).trim(), amount: Number(amount), manual: !request.courier, tell_sender: tellSender, attach_card: attachCard, ...(intent ? { intent } : {}) };
-        }),
-      );
+      requireView(view);
+      if (!Array.isArray(intents) || !intents.length) throw new TypeError("A payment intent is required");
+      // Each was reviewed on the screen of the wallet paying it.
+      if (intents.some((intent) => !sameView(intent?.view, view))) throw walletChanged();
+      items = await Promise.all(intents.map(itemOf));
     } catch (error) {
       throw paymentFailure(error, "not-made");
     }
-    const payment = await payItems(owner, items, beforePay);
+    const payment = await payItems(view, items, beforePay);
     return payment.ids.map(String);
   }
 
   // Preserve the gift handle before paying; one wallet turn owns the
   // before/after check even when another tab could otherwise make a payment.
-  async function giveGift(sats, onSecret) {
-    const owner = acting();
+  async function giveGift(view, sats, onSecret) {
+    requireView(view);
     const amount = Number(sats || 0);
     if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("an amount is required");
     if (!defaultCourier) throw new Error("This network has no courier to send a gift through");
     await ensureReady();
     const secret = giftSecret();
     onSecret(secret);
-    return serialized(async () => {
-      // Keep the baseline, payment and failure check in one wallet turn.
-      // Another tab's unrelated payment must not look like this gift's send.
-      // A wallet that replaced the giver's pays nothing: the entry saved
-      // above stays, unfunded, to be removed from Activity.
-      const w = walletActedOn(owner);
-      const sent = () => w.history().filter((t) => t.direction === "sent").length;
-      const before = sent();
-      try {
-        await w.give(secret, defaultCourier, BigInt(amount), 0);
-      } catch (e) {
-        // Record the pause while locked, retaining the gift link when the
-        // coin was created. Activity still exposes the publication failure.
-        if (e?.publisherCode === "PersistenceRequired") publicationRetries.record(w, e);
-        let after;
+    // A wallet that replaced the giver's pays nothing: the entry saved
+    // above stays, unfunded, to be removed from Activity.
+    // Once funded, the gift is the link's whatever fails after (the lock's
+    // own work as the turn ends): the link is returned, never that error.
+    let funded = false;
+    try {
+      return await bound(view, async (w) => {
         try {
-          after = sent();
-        } catch {
-          // The outcome is unknown. Surface the original error; the giver's
-          // saved entry remains available rather than claiming success.
-          throw e;
+          await w.give(secret, defaultCourier, BigInt(amount), 0);
+        } catch (e) {
+          // Record the pause while locked, retaining the gift link when the
+          // coin was created. Activity still exposes the publication failure.
+          if (e?.publisherCode === "PersistenceRequired") publicationRetries.record(w, e);
+          // Funded, as the wallet says (`paymentOutcome`): its coin is in the
+          // wallet, and the link is the gift's. Otherwise the original error
+          // stands, and the giver's saved entry remains, unclaimed as made.
+          if (e?.paymentOutcome !== "made") throw e;
         }
-        if (after <= before) throw e;
-      }
-      return secret;
-    });
+        funded = true;
+        return secret;
+      });
+    } catch (e) {
+      if (funded) return secret;
+      throw e;
+    }
   }
 
+  // The history and the contacts, with the view of the turn that read them,
+  // which every action on what they show takes.
   async function getHistory(limit = 20) {
     const snapshot = await serialized(() => {
       const w = requireWallet();
       return {
+        view: viewOf(w),
         history: w.history(), receipt: w.holds_receipt(), incoming: w.incoming(), requests: w.requests(),
         contacts: w.contacts(), introductions: w.introductions(),
         sentRequests: w.sent_requests(), receivedRequests: w.received_requests(), publicationFailure: publicationRetries.failure(w),
       };
     });
-    return { ...activityHistory(snapshot, limit), publicationFailure: snapshot.publicationFailure };
+    return { ...activityHistory(snapshot, limit), publicationFailure: snapshot.publicationFailure, view: snapshot.view };
   }
 
-  return { serialized, requireWallet, cycle, retryPublication, pay, payMany, giveGift, getHistory };
+  return { serialized, bound, attempt, requireWallet, cycle, retryPublication, pay, payMany, giveGift, getHistory };
 }

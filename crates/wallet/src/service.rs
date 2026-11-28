@@ -532,6 +532,80 @@ pub struct Recipient {
     /// accepted contact, so that they can add this wallet as a contact.
     /// `None` is the wallet's setting ([`WalletService::share_card`]).
     pub attach_card: Option<bool>,
+    /// What the payer reviewed this payment to disclose, which `pay`
+    /// carries out exactly or refuses ([`Disclosure`]); it then stands in
+    /// for `tell_sender` and `attach_card`. `None` (the CLI's) asks for no
+    /// check: those two decide.
+    pub expect: Option<Disclosure>,
+    /// Refuse the payment if `to`'s signed request is one this wallet has
+    /// recorded as paid or dismissed, or is repeated in this `pay`
+    /// ([`Error::RequestAlreadySettled`]): a request paid from where it was
+    /// listed as open, which another tab may have paid since.
+    pub require_unpaid: bool,
+    /// Where `to` was listed as open, for a request paid from that listing:
+    /// `pay` refuses it ([`Error::RequestAlreadySettled`]) unless that very
+    /// listing still holds it open, so a contact's cancellation or a
+    /// dismissed introduction since is not paid from a row that still shows
+    /// it. `None` checks no listing.
+    pub listed: Option<Listed>,
+}
+
+/// Where a request paid from a listing was listed ([`Recipient::listed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listed {
+    /// A request a contact sent this wallet, by its record
+    /// ([`WalletService::received_requests`]): still open, neither paid,
+    /// dismissed, nor cancelled by the contact.
+    Received(RequestId),
+    /// A request an introduction from the card with mailbox `card`
+    /// carried, by its hash: that introduction still waiting, and still
+    /// carrying it.
+    Introduced { card: MailboxId, hash: Digest },
+}
+
+/// What a payer reviewed a payment to disclose: whom it tells who paid, and
+/// whether it carries this wallet's card. `pay` decides both again under
+/// its lock, before any coin or card is made, and refuses the whole
+/// payment ([`Error::DisclosureChanged`]) where the wallet can no longer do
+/// what was reviewed: a contact to tell that the wallet would not tell
+/// now ([`WalletService::attribution`] names another or nobody), or a card
+/// where none can go now ([`WalletService::can_attach_card`]: another tab
+/// accepted the payee, say). It never discloses more than was reviewed: an
+/// anonymous payment is anonymous, and one reviewed without a card carries
+/// none, whatever the sharing setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Disclosure {
+    /// The contact told who paid, as `attribution` named it when reviewed
+    /// with Tell on; `None` pays anonymously.
+    pub tell: Option<ContactId>,
+    /// Whether the payment carries a card of this wallet's.
+    pub attach_card: bool,
+}
+
+/// How a request of this wallet's own stands
+/// ([`WalletService::request_status`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestStatus {
+    /// What the confirmed payments at its address brought, together.
+    pub received: Value,
+    /// Those payments: their history ids and amounts, oldest first.
+    pub payments: Vec<(u64, Value)>,
+    /// What coins handed over to its address, pending their sigil, would
+    /// bring: announced, not yet received.
+    pub pending: Value,
+    pub state: RequestPaid,
+}
+
+/// Whether a request of this wallet's own is answered, by confirmed
+/// payments alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestPaid {
+    /// Nothing received.
+    Open,
+    /// Less than its amount received.
+    PartlyPaid,
+    /// Its amount received, or anything for a request of any amount.
+    Paid,
 }
 
 /// What a [`WalletService::pay`] did.
@@ -874,6 +948,23 @@ pub enum Error {
     AlreadyContact(ContactId),
     /// The card is an address of this wallet's own.
     OwnCard,
+    /// What a payment would disclose is no longer what its payer reviewed
+    /// ([`Recipient::expect`]), for the recipient at `index`: nothing was
+    /// made.
+    DisclosureChanged {
+        index: usize,
+    },
+    /// The recipient at `index` was to carry this wallet's card, and its
+    /// coin is handed over by file ([`Destination::Manual`] or
+    /// [`Destination::FileDownload`]), which carries no card: nothing was
+    /// made.
+    CardNeedsCourier {
+        index: usize,
+    },
+    /// A payment of a request listed as open ([`Recipient::require_unpaid`])
+    /// would pay one this wallet recorded as paid or dismissed, or one named
+    /// twice: nothing was made.
+    RequestAlreadySettled,
     /// The request is not marked as a contact card: a request to pay is not one.
     NotACard,
     /// No introduction from this card is waiting.
@@ -907,6 +998,41 @@ pub enum Error {
     /// Another copy swept the gift, on validator-attested inclusion evidence:
     /// either this copy never signed, or a different sigil spent its key.
     AlreadySwept,
+}
+
+/// What a failed `pay`, `give` or `withdraw` did ([`Error::payment_outcome`]),
+/// as the wallet knows it, whatever another caller of the wallet did
+/// meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaymentOutcome {
+    /// Its coins are in the wallet, and it must never be made again: the
+    /// wallet's own publishing finishes it.
+    Made,
+    /// The call made nothing: refused before any coin, or its coins
+    /// unmade. A payment already made under its intent
+    /// ([`Error::IntentPaid`]) or interrupted earlier
+    /// ([`Error::PaymentInterrupted`]) stands, but is not this call's.
+    NotMade,
+    /// Storage could not confirm whether the payment was kept.
+    Unknown,
+}
+
+impl Error {
+    /// What the failed payment, gift or withdrawal this error ends did. Only
+    /// a failure after its coins were saved ([`Error::PaymentAfterSpend`],
+    /// [`Error::WithdrawalAfterSpend`]) made one, and only storage that
+    /// could not confirm the outcome ([`Error::PaymentOutcomeUncertain`])
+    /// leaves it unknown: `pay` and `withdraw` unmake the coins of any other
+    /// failure, and refuse everything else before making any.
+    pub fn payment_outcome(&self) -> PaymentOutcome {
+        match self {
+            Error::PaymentAfterSpend { .. } | Error::WithdrawalAfterSpend { .. } => {
+                PaymentOutcome::Made
+            }
+            Error::PaymentOutcomeUncertain => PaymentOutcome::Unknown,
+            _ => PaymentOutcome::NotMade,
+        }
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -1085,6 +1211,21 @@ impl std::fmt::Display for Error {
             ),
             Error::AlreadyContact(id) => write!(f, "the card is already contact {id}'s"),
             Error::OwnCard => write!(f, "the card is an address of this wallet's own"),
+            Error::DisclosureChanged { .. } => write!(
+                f,
+                "Who is told or whether your card goes has changed; nothing was sent. Review the \
+                 payment and slide again"
+            ),
+            Error::CardNeedsCourier { .. } => write!(
+                f,
+                "A card goes only with a payment handed over through a courier; nothing was sent. \
+                 Send it without your card"
+            ),
+            Error::RequestAlreadySettled => write!(
+                f,
+                "This request was already paid or dismissed, or is in this payment twice; nothing \
+                 was sent"
+            ),
             Error::NotACard => write!(f, "not a contact card: this is a payment request"),
             Error::NoSuchIntroduction => write!(f, "no introduction from this card is waiting"),
             Error::NoSuchRequest => write!(f, "no request with this hash was sent to the contact"),
@@ -1741,6 +1882,13 @@ impl<P: AccountProver> WalletService<P> {
         Ok(service)
     }
 
+    /// Which copy of the wallet this is ([`Wallet::instance`]): kept by
+    /// every save and by [`Self::reopen`], fresh after every creation,
+    /// restore and keyfile import.
+    pub fn instance(&self) -> [u8; 16] {
+        self.wallet.instance()
+    }
+
     /// Reopen a newer shared keyfile as part of this live session.
     /// Unlike a fresh [`Self::open`], a metadata-only reload retains whether
     /// the session already uploaded (or still owes) a backup. Real wallet
@@ -2134,6 +2282,78 @@ impl<P: AccountProver> WalletService<P> {
             .cloned()
     }
 
+    /// Carry out what the payer of `recipient` (at `index`) reviewed
+    /// ([`Recipient::expect`]): the contact to tell must be the one
+    /// [`Self::attribution`] names, and a card must be able to go
+    /// ([`Self::can_attach_card`]), or nothing is made. The review then
+    /// decides whom the payment tells and whether it carries a card.
+    ///
+    /// A card goes only with a coin handed over through a courier: a file
+    /// carries none ([`Self::detached_handoff_for`]). A payment to be handed
+    /// over by file that was to carry one, reviewed or asked for, is refused
+    /// ([`Error::CardNeedsCourier`]); the sharing setting gives such a
+    /// payment none, so no card is issued and recorded that the payee never
+    /// gets.
+    fn apply_disclosure(&self, index: usize, recipient: &mut Recipient) -> Result<(), Error> {
+        let by_courier = matches!(
+            (&recipient.destination, &recipient.to.courier),
+            (Some(Destination::Courier(_)), _) | (None, Some(_))
+        );
+        let Some(Disclosure { tell, attach_card }) = recipient.expect else {
+            if !by_courier {
+                if recipient.attach_card == Some(true) {
+                    return Err(Error::CardNeedsCourier { index });
+                }
+                recipient.attach_card = Some(false);
+            }
+            return Ok(());
+        };
+        if attach_card && !by_courier {
+            return Err(Error::CardNeedsCourier { index });
+        }
+        let opening = &recipient.to.opening;
+        if tell.is_some_and(|id| self.attribution(opening).map(|c| c.id) != Some(id))
+            || (attach_card && !self.can_attach_card(opening))
+        {
+            return Err(Error::DisclosureChanged { index });
+        }
+        recipient.tell_sender = tell.is_some();
+        recipient.attach_card = Some(attach_card);
+        Ok(())
+    }
+
+    /// Whether `listed` still holds `to` open ([`Recipient::listed`]): the
+    /// contact's record of exactly this request is open, or the
+    /// introduction from that card still carries exactly this request,
+    /// which no copy of the wallet has recorded as dismissed from that card
+    /// ([`Self::dismiss_introduction`] records it in the keyfile, for that
+    /// card alone: the same request listed from another sender stays
+    /// payable there).
+    fn still_listed(&self, listed: &Listed, to: &PaymentRequest) -> Result<bool, Error> {
+        let hash = to.request_hash()?;
+        Ok(match listed {
+            Listed::Received(id) => {
+                id.hash == hash
+                    && self
+                        .wallet
+                        .contacts()
+                        .received()
+                        .iter()
+                        .any(|r| r.id() == *id && r.state == RequestState::Open)
+            }
+            Listed::Introduced { card, hash: listed } => {
+                *listed == hash
+                    && !self.wallet.contacts().introduction_dismissed(*card, &hash)
+                    && self.introductions.iter().any(|i| {
+                        i.card.mailbox() == *card
+                            && i.requests
+                                .iter()
+                                .any(|r| r.request.request_hash().is_ok_and(|h| h == hash))
+                    })
+            }
+        })
+    }
+
     /// Whether payments to payees that are no contact carry a card of this
     /// wallet's for the payee, so that they can add this wallet as a contact.
     pub fn share_card(&self) -> bool {
@@ -2201,6 +2421,39 @@ impl<P: AccountProver> WalletService<P> {
     /// The transfer history, oldest first.
     pub fn history(&self) -> &[Transfer] {
         self.wallet.history()
+    }
+
+    /// How this wallet's own `request` stands ([`RequestStatus`]): the
+    /// coins received at its address, which a verified proof credited,
+    /// and those handed over pending their sigil, from this wallet's own
+    /// history, whatever was recorded of it elsewhere. A request issued
+    /// again at the same address shares its payments.
+    pub fn request_status(&self, request: &PaymentRequest) -> RequestStatus {
+        let address = request.opening.address();
+        let payments: Vec<(u64, Value)> = self
+            .wallet
+            .history()
+            .iter()
+            .filter(|t| t.direction == Direction::Received && t.counterparty == address)
+            .map(|t| (t.id, t.amount))
+            .collect();
+        let received = Value(payments.iter().map(|(_, amount)| amount.0).sum());
+        // Each coin once, under however many sigil candidates it waits.
+        let pending = self.wallet.pending_at(address);
+        // Nothing received is open, whatever it asks (a request for zero
+        // included); otherwise paid once what it asks has come in.
+        let state = match request.amount {
+            _ if received.0 == 0 => RequestPaid::Open,
+            Some(asked) if received.0 >= asked.0 => RequestPaid::Paid,
+            None => RequestPaid::Paid,
+            _ => RequestPaid::PartlyPaid,
+        };
+        RequestStatus {
+            received,
+            payments,
+            pending,
+            state,
+        }
     }
 
     /// Payments handed to this wallet pending their sigil's publication,
@@ -2498,6 +2751,9 @@ impl<P: AccountProver> WalletService<P> {
             // A gift carries no card: whoever opens it is no payee who
             // could add this wallet as a contact.
             attach_card: Some(false),
+            expect: None,
+            require_unpaid: false,
+            listed: None,
         };
         self.pay(vec![recipient], timeout, sleep).await
     }
@@ -2779,6 +3035,9 @@ impl<P: AccountProver> WalletService<P> {
                 tell_sender: false,
                 intent: None,
                 attach_card: Some(false),
+                expect: None,
+                require_unpaid: false,
+                listed: None,
             };
             // A sweep is resumed from the gift account's saved state, not
             // by its payment's id: its failure is the cause itself.
@@ -3138,8 +3397,36 @@ impl<P: AccountProver> WalletService<P> {
         F: Future<Output = ()>,
     {
         let mut waited = Duration::ZERO;
-        for recipient in &recipients {
+        let mut recipients = recipients;
+        for (index, recipient) in recipients.iter_mut().enumerate() {
             self.check_request(&recipient.to)?;
+            self.apply_disclosure(index, recipient)?;
+        }
+        // A request paid from where it was listed as open must still be
+        // open, and paid once.
+        // A request paid from its listing (`listed`) is one listed as open:
+        // the same check, whether or not the caller also asked for it.
+        let unpaid = |r: &Recipient| r.require_unpaid || r.listed.is_some();
+        if recipients.iter().any(unpaid) {
+            let hashes = recipients
+                .iter()
+                .map(|r| r.to.request_hash())
+                .collect::<Result<Vec<_>, _>>()?;
+            for (recipient, hash) in recipients.iter().zip(&hashes) {
+                if unpaid(recipient)
+                    && (self.wallet.contacts().is_dismissed(hash)
+                        || hashes.iter().filter(|other| *other == hash).count() > 1)
+                {
+                    return Err(Error::RequestAlreadySettled);
+                }
+            }
+        }
+        for recipient in &recipients {
+            if let Some(listed) = &recipient.listed
+                && !self.still_listed(listed, &recipient.to)?
+            {
+                return Err(Error::RequestAlreadySettled);
+            }
         }
         let mut deliveries = Vec::new();
         if self.wallet.ratchet_pending() {
@@ -5620,15 +5907,25 @@ impl<P: AccountProver> WalletService<P> {
             }
             (Some(from), CourierMessage::Request { request }) => {
                 let hash = request.request_hash().map_err(Error::Request)?;
+                // Nor one the user dismissed with an introduction from any
+                // card this contact has had: the one it was accepted from,
+                // which its origin keeps however many cards it has moved on
+                // since, or one of those kept. The same signed request sent
+                // again after the acceptance stays dismissed.
+                let contact = self.contact(from)?;
+                let dismissed = std::iter::once(contact.origin)
+                    .chain(contact.cards().map(PaymentRequest::mailbox))
+                    .any(|card| self.wallet.contacts().introduction_dismissed(card, &hash));
                 if request
                     .check_scope(self.network.chain, self.network.id())
                     .is_err()
                     || self.wallet.contacts().is_tombstoned(&hash, from)
+                    || dismissed
                 {
                     return Ok(Taken::Done(None));
                 }
                 // Authenticated under the contact's current card.
-                let card = self.contact(from)?.card.0.mailbox();
+                let card = contact.card.0.mailbox();
                 self.wallet
                     .contacts_mut()
                     .take_request(&request, hash, from, card, arrival);
@@ -5762,9 +6059,18 @@ impl<P: AccountProver> WalletService<P> {
                     if accepted {
                         self.answer_introduction(from, &card, &arrival)?;
                     }
+                    // A request the user dismissed with an introduction from
+                    // this card is not listed again from it, accepted since
+                    // or not.
                     let Some(request) = request.filter(|_| {
                         accepted
-                            && hash.is_some_and(|h| !self.wallet.contacts().is_tombstoned(&h, from))
+                            && hash.is_some_and(|h| {
+                                !self.wallet.contacts().is_tombstoned(&h, from)
+                                    && !self
+                                        .wallet
+                                        .contacts()
+                                        .introduction_dismissed(card.mailbox(), &h)
+                            })
                     }) else {
                         return Ok(Taken::Done(None));
                     };
@@ -5778,7 +6084,13 @@ impl<P: AccountProver> WalletService<P> {
                     );
                     return Ok(Taken::Kept);
                 }
-                if hash.is_some_and(|h| self.wallet.contacts().is_dismissed(&h)) {
+                if hash.is_some_and(|h| {
+                    self.wallet.contacts().is_dismissed(&h)
+                        || self
+                            .wallet
+                            .contacts()
+                            .introduction_dismissed(card.mailbox(), &h)
+                }) {
                     return Ok(Taken::Done(None));
                 }
                 let at = match self
@@ -7111,6 +7423,49 @@ mod tests {
     /// issued and, if it came through a mailbox, that mailbox's own address:
     /// not the address of another of the wallet's mailboxes, and, handed
     /// over directly, not an address it has yet to issue.
+    /// Only a failure after coins were saved made a payment, and only
+    /// storage that could not say leaves it unknown; every refusal, a paid
+    /// or interrupted intent included, made nothing in that call.
+    #[test]
+    fn a_payment_failure_says_what_it_made() {
+        let after = |cause| Error::PaymentAfterSpend {
+            ids: vec![0],
+            cause: Box::new(cause),
+        };
+        assert_eq!(
+            after(Error::PublisherBacklogged).payment_outcome(),
+            PaymentOutcome::Made
+        );
+        assert_eq!(
+            Error::WithdrawalAfterSpend {
+                id: 0,
+                key: Digest::default(),
+                cause: Box::new(Error::PublisherBacklogged),
+            }
+            .payment_outcome(),
+            PaymentOutcome::Made
+        );
+        assert_eq!(
+            Error::PaymentOutcomeUncertain.payment_outcome(),
+            PaymentOutcome::Unknown
+        );
+        for refusal in [
+            Error::IntentPaid {
+                intents: vec!["queued".into()],
+                ids: vec![0],
+            },
+            Error::PaymentInterrupted { ids: vec![0] },
+            Error::InvalidIntent,
+            Error::PublisherBacklogged,
+        ] {
+            assert_eq!(
+                refusal.payment_outcome(),
+                PaymentOutcome::NotMade,
+                "{refusal}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_coin_is_taken_only_from_its_addresss_own_mailbox() {
         let mut service = service();

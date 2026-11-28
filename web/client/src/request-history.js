@@ -20,12 +20,16 @@ export function createRequestHistory({ storage, key, changed = () => {} }) {
     }
   };
   const read = () => readFrom(storage);
-  const update = (change) => {
-    const apply = (view) => {
+  // `wallet`, when given, is the wallet view (wallet-view.js) the change
+  // is for: it runs only in that wallet's turn, as `change(list, turn)`,
+  // with `turn` what it may read of that wallet there (`requestStatus`).
+  // The unlocked preview has no turn.
+  const update = (change, wallet = null) => {
+    const apply = (view, turn) => {
       // Changes are pure: reapply under the lock to include another tab's
       // intervening writes, rather than persisting the unlocked preview.
       const current = readFrom(view);
-      const next = change(current);
+      const next = change(current, turn);
       if (JSON.stringify(next) !== JSON.stringify(current)) view.setItem(key, JSON.stringify(next));
       changed(next);
       return next;
@@ -37,7 +41,7 @@ export function createRequestHistory({ storage, key, changed = () => {} }) {
       // A failed activation leaves this binding unreadable. Enter the SDK
       // lock so it can retry activation and notify the UI to bind again;
       // the transaction still rejects a stale owner or generation.
-      return storage.transact(apply);
+      return storage.transact(apply, wallet);
     }
     const preview = change(previous);
     if (JSON.stringify(preview) === JSON.stringify(previous)) {
@@ -46,44 +50,47 @@ export function createRequestHistory({ storage, key, changed = () => {} }) {
       changed(previous);
       return previous;
     }
-    return storage.transact ? storage.transact(apply) : apply(storage);
+    return storage.transact ? storage.transact(apply, wallet) : apply(storage);
   };
   return { read, update };
 }
 
-export function createRequestActions({ wallet, ready, history }) {
+// Whether the wallet, in the turn that decides it (`turn`, from a history
+// update bound to its view), says `request` has been answered: paid in part
+// or in full, or a payment to it on its way. One it cannot say of (no turn,
+// as in the unlocked preview, or a status it cannot read) counts as
+// answered: an entry is never dropped for want of an answer.
+export function answeredIn(turn, request) {
+  const status = turn?.requestStatus?.(request);
+  if (!status) return true;
+  // `pending` is a decimal string (it may pass what a number holds).
+  try {
+    return status.status !== "open" || BigInt(status.pending ?? 0) > 0n;
+  } catch {
+    return true;
+  }
+}
+
+// `view` is the wallet's whose Request screen asks (wallet-view.js), which
+// issues the request and whose history is written.
+export function createRequestActions({ wallet, ready, history, view }) {
   const make = async (amount, memo) => {
     await ready;
-    const request = await wallet.createRequest(amount, memo);
+    const request = await wallet.createRequest(view, amount, memo);
     const { address } = await wallet.parseRequest(request);
-    return { request, address, amount, memo, courier: wallet.courier().current, created: new Date().toISOString(), paid: 0 };
+    return { request, address, amount, memo, courier: wallet.courier().current, created: new Date().toISOString() };
   };
   const create = async (amount, memo, replaces) => {
     const entry = await make(amount, memo);
-    // A request already paid stays in the history when it is replaced.
-    await history.update((list) => {
-      const original = list.find((e) => e.request === replaces && e.paid);
+    // A request already answered stays in the history when it is replaced,
+    // as the wallet says in the turn that writes the history.
+    await history.update((list, turn) => {
+      const original = list.find((e) => e.request === replaces && answeredIn(turn, e.request));
       // Reserve a place for the edited request even at the rolling limit;
       // otherwise editing the oldest paid request would still drop it.
       return keepRequestHistory([entry, ...(original ? [original] : []), ...list.filter((e) => e.request !== replaces)]);
-    });
+    }, view);
     return entry;
   };
   return { create };
-}
-
-// `entry` with the payments among `transfers` it has not kept yet: it has an
-// address of its own, so the payments received on that address answer it.
-export function withPayments(entry, transfers) {
-  // Faucet attempts reuse one address. Their baseline and recovery targets,
-  // rather than an address's accumulated payments, decide completion.
-  if (entry.faucet) return entry;
-  const fresh = transfers.filter(
-    (t) => t.direction === "INCOMING" && t.status !== "PRECONFIRMED" && t.counterparty === entry.address && !(t.id in (entry.payments ?? {})),
-  );
-  if (!fresh.length) return entry;
-  const payments = { ...entry.payments, ...Object.fromEntries(fresh.map((t) => [t.id, Number(t.amount)])) };
-  // An entry kept before payments were kept per transfer may know of more.
-  const sum = Object.values(payments).reduce((total, amount) => total + amount, 0);
-  return { ...entry, payments, paid: Math.max(entry.paid ?? 0, sum) };
 }

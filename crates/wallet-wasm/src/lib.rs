@@ -6,7 +6,14 @@
 //! ```js
 //! const wallet = await GlassWallet.open(network);   // or .create
 //! const request = await wallet.new_request();      // `tscsv1…`, naming this wallet's courier
-//! await wallet.pay([{ to: request, amount: 5 }], 0); // published; the timer finishes it
+//! // Every recipient names what its payer reviewed: whom it tells (`tell`, a
+//! // contact id, or null) and whether it carries a card, and an intent id the
+//! // same for every attempt of that review (a retry pays it at most once).
+//! try {
+//!   await wallet.pay([{ to: request, amount: 5, disclosure: { tell: null, attach: false }, intent: "review-1" }], 0);
+//! } catch (e) {
+//!   e.paymentOutcome; // "made", "not-made" or "unknown": never offer an unknown one again
+//! }
 //! async function tick() {
 //!   try {
 //!     if (wallet.ratchet_pending()) await wallet.ratchet();
@@ -78,8 +85,9 @@ use glass_core::resource::value::Value;
 use glass_wallet::faucet_tokens;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
-    Binding, Checks, Delivered, Destination, Event, Gift, GiftStatus, LedgerStateAdvance, Origin,
-    PreparedGiftSweep, Publication, RatchetOutcome, Ratcheted, Recipient,
+    Binding, Checks, Delivered, Destination, Disclosure, Event, Gift, GiftStatus,
+    LedgerStateAdvance, Listed, Origin, PaymentOutcome, PreparedGiftSweep, Publication,
+    RatchetOutcome, Ratcheted, Recipient, RequestPaid,
 };
 use glass_wallet::storage::{MemoryStorage, Storage, StorageError};
 use glass_wallet::transport::{
@@ -230,6 +238,41 @@ fn error<E: std::fmt::Display>(e: E) -> JsValue {
     js_sys::Error::new(&e.to_string()).into()
 }
 
+/// The keyfile `bytes` as an import stores them: checked to be a wallet
+/// made on `network`, and re-encoded with a fresh instance.
+fn imported_keyfile(network: &Network, bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    let mut wallet = glass_wallet::Wallet::from_keyfile(bytes).map_err(error)?;
+    network.check(&wallet).map_err(error)?;
+    wallet.renew_instance();
+    Ok(wallet.to_keyfile())
+}
+
+/// `value` (an error) with the outcome of the payment it is the failure
+/// of, as `paymentOutcome`: `"made"` (coins are in the wallet: never pay it
+/// again), `"not-made"` (nothing was made by this call), or `"unknown"`.
+/// Every `pay`, `give` and `withdraw` failure carries it, so the browser
+/// reads the outcome from the wallet rather than from its history.
+fn with_outcome(value: JsValue, outcome: PaymentOutcome) -> JsValue {
+    let outcome = match outcome {
+        PaymentOutcome::Made => "made",
+        PaymentOutcome::NotMade => "not-made",
+        PaymentOutcome::Unknown => "unknown",
+    };
+    let _ = js_sys::Reflect::set(&value, &"paymentOutcome".into(), &outcome.into());
+    value
+}
+
+/// A payment's failure in the service, with its outcome.
+fn payment_error(e: glass_wallet::service::Error) -> JsValue {
+    let outcome = e.payment_outcome();
+    with_outcome(service_error(e), outcome)
+}
+
+/// A payment refused before the service was asked: nothing was made.
+fn refused<E: std::fmt::Display>(e: E) -> JsValue {
+    with_outcome(error(e), PaymentOutcome::NotMade)
+}
+
 // Payment refusal codes come from the service error's origin and status,
 // never text supplied by a courier or another network peer. The browser uses
 // this code to pause automatic submission while retaining signed pending state.
@@ -279,6 +322,18 @@ fn service_error(e: glass_wallet::service::Error) -> JsValue {
         let ids: js_sys::Array = ids.iter().map(|id| JsValue::from(*id as f64)).collect();
         let _ = js_sys::Reflect::set(&value, &"paymentInterrupted".into(), &true.into());
         let _ = js_sys::Reflect::set(&value, &"interruptedIds".into(), &ids.into());
+    }
+    // Refused before any coin was made: whom it tells, or whether a card
+    // goes, is not what the payer reviewed. The browser asks for another
+    // look and slide.
+    if let glass_wallet::service::Error::DisclosureChanged { index } = &e {
+        let _ = js_sys::Reflect::set(&value, &"disclosureChanged".into(), &true.into());
+        let _ = js_sys::Reflect::set(&value, &"disclosureIndex".into(), &(*index as f64).into());
+    }
+    // Refused before any coin was made: a request this payment had to find
+    // open was paid, dismissed, or repeated in it.
+    if matches!(e, glass_wallet::service::Error::RequestAlreadySettled) {
+        let _ = js_sys::Reflect::set(&value, &"requestAlreadySettled".into(), &true.into());
     }
     if matches!(e, glass_wallet::service::Error::TokenRefused(_)) {
         let _ = js_sys::Reflect::set(&value, &"tokenRefused".into(), &true.into());
@@ -1181,16 +1236,15 @@ impl GlassWallet {
     /// are checked first, before anything is written or replaced: they have
     /// to parse as a wallet, and as one made on `network`. A keyfile of
     /// another network, stored, could not be opened and would stand in the
-    /// way of making a new wallet.
+    /// way of making a new wallet. What is stored is the keyfile with a
+    /// fresh `instance`: an import is a new copy of the wallet, even of the
+    /// file stored here.
     pub fn import_keyfile(
         network: JsValue,
         bytes: Uint8Array,
         replace: bool,
     ) -> Result<(), JsValue> {
-        let network = parse_network(network)?;
-        let bytes = bytes.to_vec();
-        let wallet = glass_wallet::Wallet::from_keyfile(&bytes).map_err(error)?;
-        network.check(&wallet).map_err(error)?;
+        let bytes = imported_keyfile(&parse_network(network)?, &bytes.to_vec())?;
         BrowserStorage::replace_sync(&bytes, replace).map_err(error)
     }
 
@@ -1204,10 +1258,7 @@ impl GlassWallet {
         bytes: Uint8Array,
         replace: bool,
     ) -> Result<String, JsValue> {
-        let network = parse_network(network)?;
-        let bytes = bytes.to_vec();
-        let wallet = glass_wallet::Wallet::from_keyfile(&bytes).map_err(error)?;
-        network.check(&wallet).map_err(error)?;
+        let bytes = imported_keyfile(&parse_network(network)?, &bytes.to_vec())?;
         BrowserStorage::may_replace(replace).map_err(error)?;
         Ok(hex::encode(bytes))
     }
@@ -1260,6 +1311,13 @@ impl GlassWallet {
 
     pub fn identity(&self) -> Result<String, JsValue> {
         Ok(hex::encode(self.service()?.wallet().identity()))
+    }
+
+    /// Which copy of the wallet is open, as hex (`WalletService::instance`):
+    /// the same for every tab on one keyfile, and another once a restore or
+    /// an import put a copy in its place, even one of the same seed.
+    pub fn instance(&self) -> Result<String, JsValue> {
+        Ok(hex::encode(self.service()?.instance()))
     }
 
     pub fn mnemonic(&self) -> Result<Option<String>, JsValue> {
@@ -1528,12 +1586,59 @@ impl GlassWallet {
     /// Whether a payment to `request` (text) can carry this wallet's card
     /// (`pay`'s `attach_card`): not to an accepted contact, one whose
     /// acceptance is not yet confirmed included (which `attribution` does
-    /// not name), and not with no courier for the card to name. Offer the
-    /// choice only where this is true.
+    /// not name), not with no courier for the card to name, and not to a
+    /// request that names no courier, whose coin is handed over by file,
+    /// which carries no card (`pay` refuses one with `attach_card`). Offer
+    /// the choice only where this is true.
     pub fn can_attach_card(&self, request: String) -> Result<bool, JsValue> {
         let service = self.service()?;
         let request = service.parse_request(&request).map_err(error)?;
-        Ok(service.can_attach_card(&request.opening))
+        Ok(request.courier.is_some() && service.can_attach_card(&request.opening))
+    }
+
+    /// How this wallet's own `request` (text) stands, from its history
+    /// (`WalletService::request_status`): `{ received, payments: [{ id,
+    /// amount }], pending, status }`, `received` what confirmed payments at
+    /// its address brought, `pending` what coins handed over to it pending
+    /// their sigil would bring, and `status` `open`, `partly_paid` or
+    /// `paid`, by confirmed payments alone. The amounts are decimal
+    /// strings: what an address reused for many payments received can pass
+    /// what a JavaScript number holds exactly. Front ends show this rather
+    /// than sums of their own, which a restored wallet's history may not
+    /// bear out.
+    pub fn request_status(&self, request: String) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct Payment {
+            id: u64,
+            amount: String,
+        }
+        #[derive(Serialize)]
+        struct View {
+            received: String,
+            payments: Vec<Payment>,
+            pending: String,
+            status: &'static str,
+        }
+        let service = self.service()?;
+        let request = service.parse_request(&request).map_err(error)?;
+        let status = service.request_status(&request);
+        to_js(&View {
+            received: status.received.0.to_string(),
+            payments: status
+                .payments
+                .into_iter()
+                .map(|(id, amount)| Payment {
+                    id,
+                    amount: amount.0.to_string(),
+                })
+                .collect(),
+            pending: status.pending.0.to_string(),
+            status: match status.state {
+                RequestPaid::Open => "open",
+                RequestPaid::PartlyPaid => "partly_paid",
+                RequestPaid::Paid => "paid",
+            },
+        })
     }
 
     /// Whether the publisher's receipt for the pending sigil is held, which
@@ -2092,20 +2197,36 @@ impl GlassWallet {
     }
 
     /// Pay every recipient on one sigil. `recipients` is an array of
-    /// `{ to, amount?, courier?, download?, manual?, tell_sender?, attach_card? }`. The signed
-    /// request supplies the default courier and may supply the amount.
-    /// `download: true` hands back sealed bytes. `manual: true` leaves
-    /// the handoff for a later share. `tell_sender: true` authenticates the
-    /// handoff under this wallet's card for the payee when it is a contact
-    /// (`to` its card or the request it sent), anonymous otherwise.
-    /// `attach_card` attaches a card of this wallet's for a payee that is no
-    /// accepted contact, or not (absent: `share_card`). Asks the ledger for up to
-    /// `timeout_ms` (0: publish and return; the timer's `ratchet` and
-    /// `deliver` finish the payments). A recipient's `intent` is the
-    /// caller's name for it (a queued send): kept with its payment, so a
-    /// call naming one already paid fails with `paidIntents` and
-    /// `paymentIdsPaid` and pays none of its recipients. Returns `{ ids, nullifier, balance, landed, deliveries: [{
-    /// id, delivered?, proof?, error? }] }`.
+    /// `{ to, amount?, courier?, download?, manual?, disclosure, intent,
+    /// require_unpaid? }`. The signed request supplies the default courier
+    /// and may supply the amount. `download: true` hands back sealed bytes.
+    /// `manual: true` leaves the handoff for a later share. `disclosure` is
+    /// what the payer reviewed (`Recipient::expect`), required: `{ tell,
+    /// attach }`, `tell` the contact told who paid (the one `attribution`
+    /// named, with Tell on; the handoff is then authenticated under this
+    /// wallet's card for them) or `null` for an anonymous payment, `attach`
+    /// whether it carries a card of this wallet's; one the wallet can no
+    /// longer carry out refuses the whole payment, unmade, with
+    /// `disclosureChanged` (and `disclosureIndex`). `intent`, required, is
+    /// the caller's name for what was reviewed, the same for every attempt
+    /// of it (a retry, a queued send): kept with its payment, so a call
+    /// naming one already paid fails with `paidIntents` and `paymentIdsPaid`
+    /// and pays none of its recipients. `require_unpaid: true` refuses, with
+    /// `requestAlreadySettled`, a request the wallet recorded as paid or
+    /// dismissed, or named twice. `listed`, for a request paid from where it
+    /// was listed, names that listing: `{ received: { contact, hash } }`
+    /// (a contact's request record) or `{ introduced: { card, hash } }`
+    /// (an introduction's, `card` its mailbox); the payment is refused the
+    /// same way unless that listing still holds the request open (a
+    /// contact's cancellation, or an introduction dismissed, since).
+    /// A card goes only with a courier handoff: `attach` with `manual` or
+    /// `download`, or to a request naming no courier, refuses the payment
+    /// (`CardNeedsCourier`). Asks the ledger for up to `timeout_ms` (0:
+    /// publish and return; the timer's `ratchet` and `deliver` finish the
+    /// payments). Returns `{ ids, nullifier, balance, landed, deliveries: [{
+    /// id, delivered?, proof?, error? }] }`. A failure carries the wallet's
+    /// `paymentOutcome` (`made`, `not-made` or `unknown`), as do `give`'s
+    /// and `withdraw`'s.
     pub async fn pay(&self, recipients: JsValue, timeout_ms: u32) -> Result<JsValue, JsValue> {
         #[derive(serde::Deserialize)]
         struct RecipientInput {
@@ -2116,24 +2237,60 @@ impl GlassWallet {
             download: bool,
             #[serde(default)]
             manual: bool,
-            /// Tell the payee, if it is a contact, who paid.
+            /// What the payer reviewed it to disclose, which decides.
+            disclosure: DisclosureInput,
+            /// The caller's name for what was reviewed.
+            intent: String,
             #[serde(default)]
-            tell_sender: bool,
-            /// The caller's name for this payment (a queued send).
+            require_unpaid: bool,
+            /// Where it was listed as open, which must still hold it.
             #[serde(default)]
-            intent: Option<String>,
-            /// Attach a card for a payee that is no accepted contact; absent
-            /// is the wallet's setting.
-            attach_card: Option<bool>,
+            listed: Option<ListedInput>,
         }
+        #[derive(serde::Deserialize)]
+        struct DisclosureInput {
+            tell: Option<u32>,
+            attach: bool,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum ListedInput {
+            /// A contact's request: `{ contact, hash }` of its record.
+            Received { contact: u32, hash: String },
+            /// One an introduction carried: `{ card, hash }`, `card` the
+            /// introduction's mailbox.
+            Introduced { card: String, hash: String },
+        }
+        let listed_of = |listed: Option<ListedInput>| -> Result<Option<Listed>, JsValue> {
+            Ok(match listed {
+                None => None,
+                Some(ListedInput::Received { contact, hash }) => {
+                    Some(Listed::Received(glass_wallet::contacts::RequestId {
+                        hash: parse_hash32(&hash)?,
+                        from: contact,
+                    }))
+                }
+                Some(ListedInput::Introduced { card, hash }) => Some(Listed::Introduced {
+                    card: glass_core::resource::id::MailboxId(parse_hash32(&card)?),
+                    hash: parse_hash32(&hash)?,
+                }),
+            })
+        };
         let inputs: Vec<RecipientInput> =
-            serde_wasm_bindgen::from_value(recipients).map_err(error)?;
+            serde_wasm_bindgen::from_value(recipients).map_err(refused)?;
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
+        let inputs = inputs
+            .into_iter()
+            .map(|mut input| Ok((listed_of(input.listed.take())?, input)))
+            .collect::<Result<Vec<_>, JsValue>>()
+            // A listing that does not read is refused before the wallet is
+            // asked: nothing was made.
+            .map_err(|e| with_outcome(e, PaymentOutcome::NotMade))?;
         let recipients = inputs
             .into_iter()
-            .map(|input| {
+            .map(|(listed, input)| {
                 Ok(Recipient {
                     to: service.borrow().parse_request(&input.to)?,
                     amount: input.amount.map(Value),
@@ -2143,13 +2300,19 @@ impl GlassWallet {
                         (false, false, Some(courier)) => Some(Destination::Courier(courier)),
                         (false, false, None) => None,
                     },
-                    tell_sender: input.tell_sender,
-                    intent: input.intent,
-                    attach_card: input.attach_card,
+                    tell_sender: input.disclosure.tell.is_some(),
+                    intent: Some(input.intent),
+                    attach_card: Some(input.disclosure.attach),
+                    expect: Some(Disclosure {
+                        tell: input.disclosure.tell,
+                        attach_card: input.disclosure.attach,
+                    }),
+                    require_unpaid: input.require_unpaid,
+                    listed,
                 })
             })
             .collect::<Result<Vec<_>, glass_wallet::service::Error>>()
-            .map_err(error)?;
+            .map_err(refused)?;
         let paid = service
             .borrow_mut()
             .pay(
@@ -2158,7 +2321,7 @@ impl GlassWallet {
                 |d| sleep(d.as_millis().try_into().unwrap_or(u32::MAX)),
             )
             .await
-            .map_err(service_error)?;
+            .map_err(payment_error)?;
         #[derive(Serialize)]
         struct View {
             ids: Vec<u64>,
@@ -2178,6 +2341,7 @@ impl GlassWallet {
                 .map(|(id, delivered)| DeliveredView::new(id, delivered))
                 .collect(),
         })
+        .map_err(|e| with_outcome(e, PaymentOutcome::Made))
     }
 
     /// A new gift secret: 32 hex digits naming a throwaway account, which
@@ -2204,7 +2368,7 @@ impl GlassWallet {
         // Under the turn: another call may hold the service mutably across
         // an await, and borrowing before the lock would panic instead of
         // queueing behind it.
-        let gift = Gift::from_secret(service.borrow().network(), &secret).map_err(error)?;
+        let gift = Gift::from_secret(service.borrow().network(), &secret).map_err(refused)?;
         let paid = service
             .borrow_mut()
             .give(
@@ -2215,7 +2379,7 @@ impl GlassWallet {
                 |d| sleep(d.as_millis().try_into().unwrap_or(u32::MAX)),
             )
             .await
-            .map_err(service_error)?;
+            .map_err(payment_error)?;
         #[derive(Serialize)]
         struct View {
             ids: Vec<u64>,
@@ -2227,6 +2391,7 @@ impl GlassWallet {
             balance: service.borrow().balance().0,
             landed: paid.ratcheted.is_some(),
         })
+        .map_err(|e| with_outcome(e, PaymentOutcome::Made))
     }
 
     /// The address of the gift account `secret` names on `network` (hex):
@@ -2682,7 +2847,7 @@ impl GlassWallet {
             claim_error: Option<String>,
             landed: bool,
         }
-        let token = token.map(hex::decode).transpose().map_err(error)?;
+        let token = token.map(hex::decode).transpose().map_err(refused)?;
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
@@ -2706,7 +2871,7 @@ impl GlassWallet {
         } else {
             let script =
                 script_of_address(destination, l1_network(service.borrow().network().chain))
-                    .map_err(error)?;
+                    .map_err(refused)?;
             let mut service = service.borrow_mut();
             let sleep =
                 |d: std::time::Duration| sleep(d.as_millis().try_into().unwrap_or(u32::MAX));
@@ -2720,7 +2885,7 @@ impl GlassWallet {
                     .await
             }
         }
-        .map_err(service_error)?;
+        .map_err(payment_error)?;
         to_js(&View {
             id: withdrawn.id,
             key: hex::encode(withdrawn.key),
@@ -2729,6 +2894,7 @@ impl GlassWallet {
             claim_error: withdrawn.claim_error,
             landed: withdrawn.ratcheted.is_some(),
         })
+        .map_err(|e| with_outcome(e, PaymentOutcome::Made))
     }
 
     /// Whether `token` (hex) was ever given to one of this wallet's

@@ -154,6 +154,9 @@ pub use crate::publisher::PublisherClient;
 #[derive(Clone, PartialEq, Eq)]
 pub struct Wallet<P: AccountProver = Mock> {
     seed: [u8; 32],
+    /// This copy's lineage ([`Self::instance`]): random, made afresh by
+    /// every creation, restore and keyfile import, and kept by every save.
+    instance: [u8; 16],
     /// Ephemeral rotation counter (see [`Wallet::ephemeral_privkey`]).
     index: u32,
     /// Blinding factor hiding the *state commitment* — distinct from the
@@ -253,6 +256,10 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 
 /// The format [`Persisted`] and [`Backup`] are written in.
 /// [`Wallet::from_keyfile`] and [`Wallet::from_backup`] refuse any other.
+// Format 41 adds the keyfile's instance ([`Wallet::instance`]), which a
+// restore or an import makes afresh, so a copy put in place of another of the
+// same seed is told apart from it, and the requests dismissed with an
+// introduction, by its card and their hashes.
 // Format 40 records the courier each card given with a payment names, and
 // keeps one record of each request a contact sent, with where its messages
 // were found, in place of the bounded received history, its decline queue
@@ -302,7 +309,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 /// The most opaque application data a wallet carries ([`Wallet::set_app_data`]).
 pub const MAX_APP_DATA_BYTES: usize = 64 * 1024;
 
-const KEYFILE_FORMAT: u32 = 40;
+const KEYFILE_FORMAT: u32 = 41;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Mailbox keys).
@@ -478,6 +485,8 @@ struct Persisted<P: AccountProver> {
     seed: [u8; 32],
     /// The BIP39 entropy the seed derives from.
     entropy: Option<[u8; 16]>,
+    /// [`Wallet::instance`]: the keyfile's, not the backup's.
+    instance: [u8; 16],
     account: AccountRecord<P>,
 }
 
@@ -733,6 +742,7 @@ impl<P: AccountProver> Wallet<P> {
                 format: KEYFILE_FORMAT,
                 seed,
                 entropy: Some(entropy),
+                instance: rng.random(),
                 account: AccountRecord {
                     revision: 0,
                     publication_cursor: 0,
@@ -771,6 +781,7 @@ impl<P: AccountProver> Wallet<P> {
         Persisted {
             seed,
             entropy,
+            instance,
             account: p,
             ..
         }: Persisted<P>,
@@ -826,6 +837,7 @@ impl<P: AccountProver> Wallet<P> {
         }
         let mut wallet = Self {
             seed,
+            instance,
             index: p.index,
             state_blind: p.state_blind,
             id_accumulator: p.id_accumulator,
@@ -1720,6 +1732,26 @@ impl<P: AccountProver> Wallet<P> {
         &self.incoming
     }
 
+    /// What the coins waiting to be received at `address` would bring: each
+    /// coin once, however many sigil candidates hand it over (a replacement
+    /// shares the coin, [`Self::incoming`]).
+    pub fn pending_at(&self, address: Address) -> Value {
+        let mut coins = Vec::new();
+        Value(
+            self.incoming
+                .iter()
+                .filter(|i| i.pending.coin.recipient == address)
+                .filter(|i| {
+                    let code = CoinCode::new(&i.pending.coin);
+                    let fresh = !coins.contains(&code);
+                    coins.push(code);
+                    fresh
+                })
+                .map(|i| i.pending.coin.amount.0)
+                .sum(),
+        )
+    }
+
     /// Drop only this sigil's candidates. A replacement shares its nullifier.
     pub fn drop_incoming(&mut self, sigil: &Sigil) -> Vec<IncomingCoin<P>> {
         let (dropped, kept) = std::mem::take(&mut self.incoming)
@@ -2575,12 +2607,30 @@ impl<P: AccountProver> Wallet<P> {
         Ok(())
     }
 
+    /// Which copy of the wallet this is: 16 random bytes in the keyfile,
+    /// made afresh by every creation, restore (from the words or a backup)
+    /// and keyfile import ([`Self::renew_instance`]), and kept by every save
+    /// and reload of the keyfile. Two tabs sharing one keyfile share it; a
+    /// copy put in place of another, even of the same seed, has another.
+    /// Front ends bind what they show to it. It is in no backup, and no part
+    /// of the account or of anything signed or proved.
+    pub fn instance(&self) -> [u8; 16] {
+        self.instance
+    }
+
+    /// Make this a new copy of the wallet: a fresh [`Self::instance`], as an
+    /// import of a keyfile gets before it is stored.
+    pub fn renew_instance(&mut self) {
+        self.instance = rand::make_rng::<StdRng>().random();
+    }
+
     /// Serialise for keyfile storage.
     pub fn to_keyfile(&self) -> Vec<u8> {
         let persisted = Persisted {
             format: KEYFILE_FORMAT,
             seed: self.seed,
             entropy: self.entropy,
+            instance: self.instance,
             account: self.account_record(),
         };
         bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
@@ -2645,6 +2695,7 @@ impl<P: AccountProver> Wallet<P> {
     /// future fields, signed pending state, receipts, proofs and wallet identity.
     pub(crate) fn same_backup_state(&self, other: &Self) -> bool {
         let mut state = self.clone();
+        state.instance = other.instance;
         state.revision = other.revision;
         state.publication_cursor = other.publication_cursor;
         state
@@ -2817,9 +2868,14 @@ impl<P: AccountProver> Wallet<P> {
 
     /// The wallet a backup by this wallet's seed holds: an earlier or later
     /// state of this one, or another account of the same seed.
+    /// It takes this wallet's instance: it is read to be compared with this
+    /// one, not put in its place.
     pub fn open_backup(&self, backup: &[u8]) -> Result<Self, WalletError> {
         let prover = self.prover.clone();
-        Self::restore(self.seed, self.entropy, backup, |_| prover)
+        Self::restore(self.seed, self.entropy, backup, |_| prover).map(|mut theirs| {
+            theirs.instance = self.instance;
+            theirs
+        })
     }
 
     fn restore(
@@ -2859,6 +2915,8 @@ impl<P: AccountProver> Wallet<P> {
                 format: KEYFILE_FORMAT,
                 seed,
                 entropy,
+                // A restore is a new copy of the wallet.
+                instance: rand::make_rng::<StdRng>().random(),
                 account: backup.account,
             },
             prover,
@@ -3483,6 +3541,7 @@ mod tests {
                 format: KEYFILE_FORMAT,
                 seed,
                 entropy: None,
+                instance: [0; 16],
                 account: AccountRecord {
                     revision: 0,
                     publication_cursor: 0,
@@ -3630,7 +3689,11 @@ mod tests {
         let mut restored = w.clone();
         restored.addresses_issued += RESTORE_LOOKAHEAD;
         restored.contacts.set_all_due();
-        assert_eq!(Wallet::from_backup(&words, &backup).unwrap(), restored);
+        let from_backup = Wallet::from_backup(&words, &backup).unwrap();
+        // A copy of its own: the instance is the keyfile's, never the backup's.
+        assert_ne!(from_backup.instance(), w.instance());
+        restored.instance = from_backup.instance();
+        assert_eq!(from_backup, restored);
         assert_eq!(w.open_backup(&backup).unwrap(), w);
         // Other words cannot open it, nor can a changed backup be opened.
         let other = Wallet::generate(&mut rng).mnemonic().unwrap();
@@ -3718,6 +3781,40 @@ mod tests {
         landed.count_revision();
         assert!(signed.precedes(&landed));
         assert!(!landed.precedes(&signed));
+    }
+
+    /// The instance names a copy of the wallet: every save and reload of its
+    /// keyfile keeps it, and a creation, a restore and an import each make a
+    /// fresh one, even of the same seed or the same file.
+    #[test]
+    fn the_instance_is_kept_by_saves_and_fresh_for_each_copy() {
+        let mut rng: StdRng = rand::make_rng();
+        let mut w = Wallet::generate(&mut rng);
+        let words = w.mnemonic().unwrap();
+        let instance = w.instance();
+        assert_ne!(Wallet::generate(&mut rng).instance(), instance);
+        w.new_address();
+        w.count_revision();
+        let saved = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
+        assert_eq!(saved.instance(), instance, "a save keeps it");
+        assert_eq!(saved, w);
+        let restored = Wallet::from_backup(&words, &w.seal_backup(&mut rng)).unwrap();
+        assert_eq!(restored.identity(), w.identity());
+        assert_ne!(restored.instance(), instance, "a restore is another copy");
+        let mut imported = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
+        imported.renew_instance();
+        assert_ne!(
+            imported.instance(),
+            instance,
+            "so is an import of the same file"
+        );
+        assert_eq!(
+            Wallet::from_keyfile(&imported.to_keyfile())
+                .unwrap()
+                .instance(),
+            imported.instance()
+        );
+        assert!(imported.same_backup_state(&w), "it changes nothing else");
     }
 
     /// A backup this seed sealed in a format this wallet does not read is an
@@ -4905,8 +5002,8 @@ mod tests {
                 hex::encode(glass_core::hash::hash_bytes(&keyfile))
             ),
             (
-                1796,
-                "56d75d79b9eb9f098bc2a8092004f78ef7c3c541fbad157ce99d33b9c333bfbb".to_string()
+                1813,
+                "cfcfa0de8f61b05d0845baea8d147e38ae142fa7fc1ab566b1af59b0303c0829".to_string()
             )
         );
     }
@@ -6058,6 +6155,8 @@ mod tests {
         assert!(!bob.receive_pending(old.clone(), None).unwrap());
         let mut bob = Wallet::from_keyfile(&bob.to_keyfile()).unwrap();
         assert_eq!(bob.incoming().len(), 2);
+        // Two candidates, one coin: it would bring its amount once.
+        assert_eq!(bob.pending_at(bob.address()), Value(3));
         bob.drop_incoming_coin(&old);
         assert_eq!(bob.incoming()[0].pending, replacement);
         bob.receive_pending(old.clone(), None).unwrap();

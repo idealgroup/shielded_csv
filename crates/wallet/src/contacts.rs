@@ -407,6 +407,12 @@ pub struct Contacts {
     /// The cards given with payments: like the public card, they take
     /// introductions.
     shared: Vec<SharedCard>,
+    /// The requests the user dismissed with an introduction, by the
+    /// introducer's card mailbox and the request's hash, oldest first: that
+    /// introducer's listing of it is closed, and it is not listed from that
+    /// card again. The same request sent by anyone else (a contact that
+    /// asked it first, whom the introducer forwarded it from) is not.
+    dismissed_introduced: Vec<(MailboxId, Digest)>,
 }
 
 /// A card given with a payment: its blind index, and the courier it names,
@@ -858,6 +864,30 @@ impl Contacts {
         changed
     }
 
+    /// The requests with hashes `hashes`, carried by the introduction from
+    /// the card with mailbox `card`, which the user dismissed: recorded for
+    /// that card alone, so that every copy of the wallet that reads this
+    /// state, another tab's included, neither lists nor pays them from that
+    /// introduction, while the same request listed from another sender
+    /// stays as it is.
+    pub(crate) fn dismissed_introduced(&mut self, card: MailboxId, hashes: &[Digest]) {
+        for hash in hashes {
+            let key = (card, *hash);
+            if !self.dismissed_introduced.contains(&key) {
+                self.dismissed_introduced.push(key);
+                if self.dismissed_introduced.len() > TOMBSTONES_KEPT {
+                    self.dismissed_introduced.remove(0);
+                }
+            }
+        }
+    }
+
+    /// Whether the user dismissed the request with hash `hash` as the
+    /// introduction from the card with mailbox `card` carried it.
+    pub fn introduction_dismissed(&self, card: MailboxId, hash: &Digest) -> bool {
+        self.dismissed_introduced.contains(&(card, *hash))
+    }
+
     /// A tombstone for `hash`, settled for everyone, unless a record of it
     /// already says so.
     fn leave_tombstone(&mut self, hash: Digest) {
@@ -977,6 +1007,12 @@ impl Contacts {
             RequestState::Paid | RequestState::Dismissed => self.is_dismissed(&r.hash),
             _ => self.is_tombstoned(&r.hash, r.from),
         }) && saved.tombstones.iter().all(|hash| self.is_dismissed(hash))
+            // So do the requests dismissed with an introduction, by its card:
+            // a copy that missed a dismissal would list them from it again.
+            && saved
+                .dismissed_introduced
+                .iter()
+                .all(|dismissed| self.dismissed_introduced.contains(dismissed))
             && saved.contacts.iter().all(|c| {
                 c.cancelled
                     .iter()
@@ -1281,6 +1317,26 @@ mod tests {
         assert!(contacts.is_tombstoned(&[9; 32], id));
         assert!(!contacts.is_tombstoned(&hash(0), id));
         assert!(contacts.is_tombstoned(&hash(CANCELLED_KEPT as u32 * 2), id));
+    }
+
+    /// A copy that missed a dismissal made with an introduction does not
+    /// replace the backup that has it: it would list the request from that
+    /// card again. The dismissal is that card's alone.
+    #[test]
+    fn a_later_copy_keeps_the_requests_dismissed_with_an_introduction() {
+        let card = MailboxId([7; 32]);
+        let older = Contacts::default();
+        let mut saved = older.clone();
+        saved.dismissed_introduced(card, &[hash(1)]);
+        assert!(saved.introduction_dismissed(card, &hash(1)));
+        assert!(!saved.introduction_dismissed(MailboxId([8; 32]), &hash(1)));
+        assert!(
+            !saved.is_dismissed(&hash(1)),
+            "nobody else's listing of it is closed"
+        );
+        assert!(!older.preserves_requests(&saved));
+        assert!(saved.preserves_requests(&older));
+        assert!(saved.clone().preserves_requests(&saved));
     }
 
     #[test]

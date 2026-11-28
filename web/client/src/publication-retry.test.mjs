@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createPublicationRetries } from "./publication-retry.js";
 import { createWalletDriver } from "./wallet-driver.js";
+import { makeView } from "./wallet-view.js";
+import { makeIntent } from "./payment-intent.js";
 
 // Execute the production browser orchestration, substituting only its browser
 // storage and WASM boundaries. Pending account operations reject just as the
@@ -22,8 +24,8 @@ function storage(map = new Map(), broken = false) {
   };
 }
 
-function wasmWallet({ pending = true, identity = "wallet-a", reject = persistenceError, historyRows } = {}) {
-  const state = { pending, receipt: false, nullifier: NULLIFIER, identity, bytes: pending ? SECRET_BYTES : null, reject, landed: false };
+function wasmWallet({ pending = true, identity = "wallet-a", instance = "copy-1", reject = persistenceError, historyRows } = {}) {
+  const state = { pending, receipt: false, nullifier: NULLIFIER, identity, instance, bytes: pending ? SECRET_BYTES : null, reject, landed: false };
   const calls = { publish: 0, pay: 0, give: 0, ratchet: 0, update: 0, deliver: 0, receive: 0, pendingDeliveries: 0, collected: [] };
   const rows = historyRows ?? [{ id: 0, direction: "sent", status: "confirmed", confirmation: "confirmed", proof_delivered: false, courier: NETWORK.courier, amount: 2, coin: "old-coin" }];
   const addPending = () => {
@@ -35,6 +37,7 @@ function wasmWallet({ pending = true, identity = "wallet-a", reject = persistenc
   const w = {
     state, calls,
     identity: () => state.identity,
+    instance: () => state.instance,
     ratchet_pending: () => state.pending,
     pending_nullifier: () => state.pending ? state.nullifier : undefined,
     holds_receipt: () => state.receipt,
@@ -45,8 +48,9 @@ function wasmWallet({ pending = true, identity = "wallet-a", reject = persistenc
       state.receipt = true;
       return { ids: [rows.length - 1], already_published: false };
     },
-    async pay() { calls.pay++; addPending(); return w.publish(); },
-    async give() { calls.give++; addPending(); return w.publish(); },
+    // A refusal after the coin was made, as the wasm's: made, as it says.
+    async pay() { calls.pay++; addPending(); return w.publish().catch((e) => { throw Object.assign(e, { paymentOutcome: "made" }); }); },
+    async give() { calls.give++; addPending(); return w.publish().catch((e) => { throw Object.assign(e, { paymentOutcome: "made" }); }); },
     async ratchet(observeOnly) {
       calls.observeOnly = observeOnly;
       calls.ratchet++;
@@ -68,13 +72,20 @@ function wasmWallet({ pending = true, identity = "wallet-a", reject = persistenc
   return w;
 }
 
+// The view of the wallet `w` (wallet-view.js), as client-wallet.js mints it.
+const viewOf = (w) => makeView(w.identity(), w.instance(), 1);
+// The view of the default wallet a test pays from.
+const VIEW = makeView("wallet-a", "copy-1", 1);
+// A reviewed payment of `amount` to `to`, in the wallet `view` names.
+const I = (to, amount, view = VIEW) => makeIntent({ to, amount, disclosure: { tell: null, attach: false }, view });
+
 function browser({ w = wasmWallet(), map = new Map(), network = NETWORK, brokenStorage = false, locked = async (fn) => fn() } = {}) {
   const localStorage = storage(map, brokenStorage);
   const changes = [];
   const events = [];
   const publicationRetries = createPublicationRetries({ storage: localStorage, network, changed: (...args) => changes.push(args) });
   const context = createWalletDriver({
-    locked, getWallet: () => w, walletIdentity: () => w.identity(), publicationRetries, network,
+    locked, getWallet: () => w, viewOf, publicationRetries, network,
     emitWalletEvent: (event) => events.push(event), couriersUsed: () => [network.courier],
     defaultCourier: network.courier, ensureReady: async () => {},
     parseRequest: async () => ({ courier: network.courier }),
@@ -86,7 +97,7 @@ function browser({ w = wasmWallet(), map = new Map(), network = NETWORK, brokenS
 for (const method of ["pay", "payMany", "giveGift"]) {
   test(`initial ${method} 507 is visible and is not resent by cycles or a reopened tab`, async () => {
     const b = browser({ w: wasmWallet({ pending: false }) });
-    const args = method === "pay" ? ["request", 1] : method === "payMany" ? [[{ to: "request", amount: 1 }]] : [1, () => {}];
+    const args = [VIEW, ...(method === "pay" ? [I("request", 1)] : method === "payMany" ? [[I("request", 1)]] : [1, () => {}])];
     if (method === "giveGift") assert.equal(await b.context[method](...args), "44".repeat(16));
     else await assert.rejects(b.context[method](...args), (error) => error.publisherCode === "PersistenceRequired");
     const failed = (await b.context.getHistory()).publicationFailure;
@@ -158,12 +169,12 @@ for (const historyRows of [[], [{ id: 0, direction: "received", status: "confirm
     await reopened.context.cycle();
     assert.equal(b.w.calls.publish, 1, "another tab reads the same publication pause");
     assert.equal((await reopened.context.getHistory()).publicationFailure, failed);
-    await assert.rejects(reopened.context.retryPublication(), (e) => e.publisherCode === "PersistenceRequired");
+    await assert.rejects(reopened.context.retryPublication(VIEW), (e) => e.publisherCode === "PersistenceRequired");
     assert.equal(b.w.calls.publish, 2);
     await reopened.context.cycle();
     assert.equal(b.w.calls.publish, 2, "a failed manual retry keeps automatic resubmission paused");
     b.w.state.reject = null;
-    await reopened.context.retryPublication();
+    await reopened.context.retryPublication(VIEW);
     assert.equal(b.w.calls.publish, 3);
     assert.equal(b.w.pending_nullifier(), pending);
     assert.equal(b.w.state.bytes, SECRET_BYTES);
@@ -224,18 +235,18 @@ test("manual retry resubmits the existing publication once and clears failure on
   const b = browser();
   await b.context.cycle();
   assert.ok(b.publicationRetries.failure(b.w));
-  await assert.rejects(b.context.retryPublication(), (e) => e.publisherCode === "PersistenceRequired");
+  await assert.rejects(b.context.retryPublication(VIEW), (e) => e.publisherCode === "PersistenceRequired");
   assert.ok(b.publicationRetries.failure(b.w));
   assert.equal(b.w.calls.publish, 2);
   await b.context.cycle();
   assert.equal(b.w.calls.publish, 2);
   b.w.state.reject = () => new Error("network request failed");
-  await assert.rejects(b.context.retryPublication(), /network request failed/);
+  await assert.rejects(b.context.retryPublication(VIEW), /network request failed/);
   assert.ok(b.publicationRetries.failure(b.w), "a failed manual retry cannot silently resume polling");
   await b.context.cycle();
   assert.equal(b.w.calls.publish, 3);
   b.w.state.reject = null;
-  await b.context.retryPublication();
+  await b.context.retryPublication(VIEW);
   assert.equal(b.w.calls.publish, 4);
   assert.equal(b.publicationRetries.failure(b.w), null);
   assert.equal(b.w.calls.pay, 0);
@@ -360,9 +371,9 @@ test("a wallet replaced between locked cycle steps cannot receive the old cycle'
 
 // A driver whose lock runs `swap` before each turn's body, as a turn does
 // when another tab saved a keyfile since: the wallet it finds is the latest.
-function payingDriver({ getWallet, swap = () => {}, secrets = [], walletIdentity = () => getWallet()?.identity() ?? null }) {
+function payingDriver({ getWallet, swap = () => {}, secrets = [] }) {
   return createWalletDriver({
-    getWallet, walletIdentity,
+    getWallet, viewOf,
     locked: async (body) => { swap(); return body(); },
     publicationRetries: { record: () => assert.fail("a replaced wallet is not a publisher refusal") },
     network: NETWORK, couriersUsed: () => [], emitWalletEvent: () => {},
@@ -378,13 +389,13 @@ test("a payment or gift asked of one wallet is not made from a wallet that repla
   let current = original;
   // Another tab's restore lands between the press and this tab's turn.
   const driver = payingDriver({ getWallet: () => current, swap: () => { current = replacement; } });
-  const replaced = (e) => e.walletReplaced === true && /This wallet was replaced/.test(e.message);
-  await assert.rejects(driver.pay("request", 5), replaced);
+  const replaced = (e) => e.walletChanged === true && /Wallet changed/.test(e.message);
+  await assert.rejects(driver.pay(VIEW, I("request", 5)), replaced);
   current = original;
-  await assert.rejects(driver.payMany([{ to: "request", amount: 5 }, { to: "other", amount: 1 }]), replaced);
+  await assert.rejects(driver.payMany(VIEW, [I("request", 5), I("other", 1)]), replaced);
   current = original;
   const saved = [];
-  await assert.rejects(driver.giveGift(5, (secret) => saved.push(secret)), replaced);
+  await assert.rejects(driver.giveGift(VIEW, 5, (secret) => saved.push(secret)), replaced);
   // The gift's entry was saved before the turn, as for any gift; it is
   // left unfunded.
   assert.deepEqual(saved, ["gift-secret"]);
@@ -394,7 +405,8 @@ test("a payment or gift asked of one wallet is not made from a wallet that repla
     assert.equal(w.calls.publish, 0);
   }
   // The refusal does not hold up what is asked next of the wallet now open.
-  await driver.pay("request", 5);
+  const b = makeView("wallet-b", "copy-1", 1);
+  await driver.pay(b, I("request", 5, b));
   assert.equal(replacement.calls.pay, 1);
 });
 
@@ -406,14 +418,14 @@ test("a wallet busy with another call when a payment is asked is still the one i
   original.identity = () => { throw new Error("the wallet is busy with another call"); };
   let current = original;
   const driver = payingDriver({
-    getWallet: () => current, swap: () => { current = replacement; }, walletIdentity: () => "wallet-a",
+    getWallet: () => current, swap: () => { current = replacement; },
   });
-  const replaced = (e) => e.walletReplaced === true;
-  await assert.rejects(driver.pay("request", 5), replaced);
+  const replaced = (e) => e.walletChanged === true;
+  await assert.rejects(driver.pay(VIEW, I("request", 5)), replaced);
   current = original;
-  await assert.rejects(driver.payMany([{ to: "request", amount: 5 }]), replaced);
+  await assert.rejects(driver.payMany(VIEW, [I("request", 5)]), replaced);
   current = original;
-  await assert.rejects(driver.giveGift(5, () => {}), replaced);
+  await assert.rejects(driver.giveGift(VIEW, 5, () => {}), replaced);
   assert.equal(replacement.calls.pay + replacement.calls.give, 0);
 });
 
@@ -423,11 +435,29 @@ test("the same wallet opened again from a newer keyfile still pays", async () =>
   const reopened = quiet();
   let current = original;
   const driver = payingDriver({ getWallet: () => current, swap: () => { current = reopened; } });
-  assert.equal(await driver.pay("request", 5), "1");
-  assert.deepEqual(await driver.payMany([{ to: "request", amount: 5 }]), ["2"]);
-  assert.equal(await driver.giveGift(5, () => {}), "gift-secret");
+  assert.equal(await driver.pay(VIEW, I("request", 5)), "1");
+  assert.deepEqual(await driver.payMany(VIEW, [I("request", 5)]), ["2"]);
+  assert.equal(await driver.giveGift(VIEW, 5, () => {}), "gift-secret");
   assert.equal(original.calls.pay + original.calls.give, 0);
   assert.deepEqual([reopened.calls.pay, reopened.calls.give], [2, 1]);
+});
+
+test("a copy of the same seed put in place of the wallet asked is refused, and a missing view is a TypeError", async () => {
+  const original = quiet();
+  // Another tab restored an older backup of the same words: same identity,
+  // another instance.
+  const restored = wasmWallet({ pending: false, reject: null, instance: "copy-2" });
+  let current = original;
+  const driver = payingDriver({ getWallet: () => current, swap: () => { current = restored; } });
+  const changed = (e) => e.walletChanged === true;
+  await assert.rejects(driver.pay(VIEW, I("request", 5)), changed);
+  await assert.rejects(driver.payMany(VIEW, [I("request", 5)]), changed);
+  await assert.rejects(driver.giveGift(VIEW, 5, () => {}), changed);
+  await assert.rejects(driver.retryPublication(VIEW), changed);
+  assert.equal(restored.calls.pay + restored.calls.give + restored.calls.publish, 0);
+  // An unbound call cannot be written by accident.
+  await assert.rejects(driver.bound(undefined, () => assert.fail("no turn for an unbound call")), TypeError);
+  await assert.rejects(driver.retryPublication(), TypeError);
 });
 
 test("a payment asked while the stored wallet is still opening is made once it is open", async () => {
@@ -437,13 +467,14 @@ test("a payment asked while the stored wallet is still opening is made once it i
   // turn of the same queue.
   const driver = payingDriver({ getWallet: () => current });
   const opening = driver.serialized(() => { current = stored; });
-  const paying = driver.pay("request", 5);
+  const paying = driver.pay(VIEW, I("request", 5));
   await opening;
   assert.equal(await paying, "1");
   assert.equal(stored.calls.pay, 1);
-  // With no wallet at all it is refused as before.
+  // With no wallet at all (another tab removed it) the view is refused as
+  // changed, so the screen that holds it retires the action.
   current = null;
-  await assert.rejects(driver.pay("request", 5), /Wallet is locked/);
+  await assert.rejects(driver.pay(VIEW, I("request", 5)), (e) => e.walletChanged === true && e.paymentOutcome === "not-made");
 });
 
 test("failed pending handoffs do not block settled delivery during a publication pause", async () => {
