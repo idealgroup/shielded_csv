@@ -4390,24 +4390,29 @@ function GiftQr({ gift, amount, onBack }) {
 function useGift() {
   const [notice, setNotice] = useState(giftLink && !freshGift ? { title: "Opening your gift" } : null);
 
-  const take = async (secret, view = null) => {
-    setNotice({ title: "Opening your gift" });
+  const take = async (secret, view = null, takingBack = false) => {
+    setNotice({ title: takingBack ? "Taking back the gift" : "Opening your gift" });
     try {
       await opened;
       const claimer = view ?? (await wallet.getBalance()).view;
       const { alreadyReceived } = await wallet.claimGift(claimer, secret, (stage) =>
         stage === "saved" ? (keptLandingGift() === secret && keepLandingGift(null), giftFromLink(location.href) === secret && clearProtocolPayload(["gift"])) : setNotice(
           stage === "waiting"
-            ? { title: "Waiting for your gift", description: "It arrives once the sender's payment is on the ledger" }
+            ? {
+                title: takingBack ? "Waiting to take back the gift" : "Waiting for your gift",
+                description: "Your wallet will keep trying while it waits for the payment or proof.",
+              }
             : stage === "receiving"
-              ? { title: "Verifying your gift" }
-              : { title: "Moving your gift into your wallet" },
+              ? { title: takingBack ? "Verifying the returned gift" : "Verifying your gift" }
+              : { title: takingBack ? "Returning the gift to your wallet" : "Moving your gift into your wallet" },
         ),
       );
       if (keptLandingGift() === secret) keepLandingGift(null);
-      setNotice({ title: alreadyReceived ? "This gift was already received" : "Gift received" });
+      setNotice({ title: alreadyReceived ? "This gift was already received" : takingBack ? "Gift returned to your wallet" : "Gift received" });
+      return true;
     } catch (e) {
-      setNotice({ title: "Gift not received", description: uiError(e, "Could not open the gift") });
+      setNotice({ title: takingBack ? "Could not take back the gift" : "Gift not received", description: uiError(e, "Could not open the gift") });
+      return false;
     }
   };
 
@@ -5076,7 +5081,7 @@ function FaucetHistoryRow({ ref, entry, context, ...row }) {
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order). A tap opens a row's actions; one row at a time.
-function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], contacts = [], rowPayments = {}, balance = null, paidRequests, price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onPayNow, onAcceptIntroduction, onDismissIntroduction, onResend, onRemove, onRemoveGift, onShowRequest, onRemoveRequest, onDismissRequested, onCancelRequested, onHideRequested, onRetryFaucet, onUnlockWithdrawals, onName }) {
+function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), takingBackGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], contacts = [], rowPayments = {}, balance = null, paidRequests, price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onPayNow, onAcceptIntroduction, onDismissIntroduction, onResend, onRemove, onRemoveGift, onTakeBackGift, onShowRequest, onRemoveRequest, onDismissRequested, onCancelRequested, onHideRequested, onRetryFaucet, onUnlockWithdrawals, onName }) {
   const [openId, setOpenId] = useState(null);
   const [naming, setNaming] = useState(null);
   // A name form's field, focused in the tap that opens it, keyboard and all
@@ -5086,8 +5091,7 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
     flushSync(() => setNaming(id));
     if (id) nameField.current?.focus({ preventScroll: true });
   };
-  // The unclaimed gift whose Remove was tapped once: its row is the only
-  // copy of the secret, so a second tap removes it.
+  // A gift row asks before moving its coins or removing its saved link.
   const [confirming, setConfirming] = useState(null);
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
@@ -5116,6 +5120,7 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
     // it was; its record and secret stay until the user removes it.
     const said = giftFunding[g.address];
     const giving = givingGifts.has(g.address);
+    const takingBack = takingBackGifts.has(g.id);
     const funded = said === true || g.status === "ready" || g.status === "claimed";
     // A payment absent from a wallet's history says the gift was not paid
     // only if that wallet is the very copy that made it (`owner`, its
@@ -5136,11 +5141,14 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
       created: g.created,
       // Past the courier's 7 days its status may not be told any more: the
       // row stands as last known, and says the link may not work.
-      memo: g.status === "claimed" ? "" : here === false ? "Its link no longer works here" : giving ? "Sending the gift's payment." : refused ? "Not funded: the wallet sent nothing. Remove it." : elsewhere ? "Not paid from this wallet: it may be another's. Its link waits for that." : !funded ? (said === null ? "Its payment could not be checked: the link is offered once it is." : "Checking its payment.") : giftOld(g) ? "Not claimed in 7 days: its link may no longer work." : "Not claimed yet. Copy the link to share it.",
+      memo: g.status === "claimed" ? "" : here === false ? "Its link no longer works here" : takingBack ? "Taking back the gift…" : giving ? "Sending the gift's payment." : refused ? "Not funded: the wallet sent nothing. Remove it." : elsewhere ? "Not paid from this wallet: it may be another's. Its link waits for that." : !funded ? (said === null ? "Its payment could not be checked: the link is offered once it is." : "Checking its payment.") : giftOld(g) ? "Not claimed in 7 days: its link may no longer work." : "Not claimed yet. Copy the link to share it.",
       gift: g,
       giftHere: here,
       giftFunded: funded,
       giftRefused: refused,
+      giftTakingBack: takingBack,
+      canTakeBack: here === true && funded && !giving && g.status !== "claimed" && !!walletIdentity &&
+        (g.owner ? g.owner === walletIdentity : said === true || !!funding),
     };
   });
   // One payment, one row: a request of this wallet's own that was paid is
@@ -5213,6 +5221,7 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
             // that contact holds now.
             const again = !incoming && !tx.withdrawal ? payAgainOf(tx) : undefined;
             const nameable = !incoming && tx.recipientMailbox && !tx.withdrawal && !contact && !gifts.some((g) => g.address === tx.counterparty) && (nameOf(tx) === undefined || labelOf(tx) !== undefined);
+            const confirmingGift = confirming?.id === tx.id ? confirming.action : null;
             let actions = null;
             if (tx.queued) {
               actions = (
@@ -5229,15 +5238,27 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
               // copy of a gift another wallet paid.
               const received = tx.gift.status === "claimed" || tx.giftHere === false;
               const unverified = tx.giftHere === undefined && !tx.giftRefused;
-              actions = (
+              actions = confirmingGift === "takeBack" && tx.canTakeBack ? (
                 <>
-                  {!received && !tx.giftRefused && tx.giftFunded && <CopyLinkAction value={giftUrl(tx.gift.secret)} disabled={unverified} />}
+                  <BarAction icon={CLOSE_ICON} label="Cancel" onClick={() => setConfirming(null)} />
+                  <BarAction icon={RESEND_ICON} label="Confirm take back" primary onClick={() => {
+                    setConfirming(null);
+                    onTakeBackGift(tx.gift);
+                  }} />
+                </>
+              ) : (
+                <>
+                  {!received && !tx.giftRefused && tx.giftFunded && <CopyLinkAction value={giftUrl(tx.gift.secret)} disabled={unverified || tx.giftTakingBack} />}
+                  {tx.canTakeBack && (
+                    <BarAction icon={RESEND_ICON} label="Take back" disabled={tx.giftTakingBack} onClick={() => setConfirming({ id: tx.id, action: "takeBack" })} />
+                  )}
                   {!(unverified && !received) && (
                     <BarAction
                       icon={DELETE_ICON}
-                      label={confirming === tx.id ? "Remove anyway" : "Remove"}
-                      primary={confirming === tx.id}
-                      onClick={() => (received || confirming === tx.id ? (setOpenId(null), onRemoveGift(tx.gift)) : setConfirming(tx.id))}
+                      label={confirmingGift === "remove" ? "Remove anyway" : "Remove"}
+                      primary={confirmingGift === "remove"}
+                      disabled={tx.giftTakingBack}
+                      onClick={() => (received || confirmingGift === "remove" ? (setOpenId(null), onRemoveGift(tx.gift)) : setConfirming({ id: tx.id, action: "remove" }))}
                     />
                   )}
                 </>
@@ -5294,7 +5315,8 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
                 right={right}
                 notes={
                   tx.queued && landing ? <p className="text-[12px] leading-snug">The last payment is still landing</p>
-                    : confirming === tx.id ? <p role="alert" className="text-[12px] leading-snug">Removing hides this gift here and in future restores, and this browser stops showing its link. A link already shared still works until the gift is claimed or its coins are taken back.</p>
+                    : confirmingGift === "takeBack" && tx.canTakeBack ? <p className="text-[12px] leading-snug">Move this gift back to your wallet if it is still unclaimed.</p>
+                    : confirmingGift === "remove" ? <p role="alert" className="text-[12px] leading-snug">Removing hides this gift here and in future restores, and this browser stops showing its link. A link already shared still works until the gift is claimed or its coins are taken back.</p>
                     : null
                 }
                 actions={actions}
@@ -6878,6 +6900,34 @@ export function App() {
   // The gifts this tab is paying now, by address: shown as being sent, not
   // as unfunded, while the wallet is still making the payment.
   const [givingGifts, setGivingGifts] = useState(() => new Set());
+  // Take the same gift-claim path as a recipient, with the sending wallet's
+  // view pinned. Only a verified receipt or an already-claimed result ends
+  // the gift's eligibility, and a failed claim retains its recovery state.
+  const takingBack = useRef(new Set());
+  const [takingBackGifts, setTakingBackGifts] = useState(() => new Set());
+  const takeBackGift = async (entry, view) => {
+    if (!sameView(view, shownView.current) || takingBack.current.has(entry.id)) return;
+    const gift = readGifts().find((g) => g.id === entry.id && g.address === entry.address);
+    if (!gift || gift.status === "claimed" || wallet.givenHere(gift) !== true || (gift.owner && gift.owner !== view.identity)) return;
+    takingBack.current.add(gift.id);
+    setTakingBackGifts(new Set(takingBack.current));
+    try {
+      if (await takeGift(gift.secret, view, true)) {
+        try {
+          givenGiftStore.advance(gift.id, "claimed");
+        } catch {
+          // The wallet has settled the claim. A subsequent status read can
+          // still update the row when local storage becomes writable again.
+        }
+        syncGifts();
+      }
+    } finally {
+      takingBack.current.delete(gift.id);
+      setTakingBackGifts(new Set(takingBack.current));
+      refreshRef.current?.();
+    }
+  };
+
   const sendGift = async (amount, view) => {
     await opened;
     // Kept before it is paid: a reload before the link is copied would
@@ -7294,6 +7344,7 @@ export function App() {
                                   gifts={gifts}
                                   giftFunding={giftFunding}
                                   givingGifts={givingGifts}
+                                  takingBackGifts={takingBackGifts}
                                   walletIdentity={walletView?.identity ?? null}
                                   walletInstance={walletView?.instance ?? null}
                                   requests={requests}
@@ -7342,6 +7393,7 @@ export function App() {
                                   onResend={(q) => openSend(q.address, q.amount, q.id, false, false, choicesOf(q))}
                                   onRemove={(q) => removeQueued(q.id)}
                                   onRemoveGift={forgetGift}
+                                  onTakeBackGift={(gift) => takeBackGift(gift, walletView)}
                                   onShowRequest={(entry) => {
                                     showRequest(entry.request);
                                     openRequest("qr");

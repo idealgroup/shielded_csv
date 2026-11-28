@@ -370,6 +370,11 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
         list: () => givenGifts, handlesStorageEvent: () => false,
         // Saved before a gift is paid.
         add: (gift) => { const saved = { ...gift, id: `gift-${givenGifts.length + 1}` }; givenGifts.push(saved); return saved; },
+        advance: (id, status) => {
+          const gift = givenGifts.find((entry) => entry.id === id);
+          const statuses = ["not_ready", "ready", "claimed"];
+          if (gift && statuses.indexOf(status) > statuses.indexOf(gift.status)) gift.status = status;
+        },
         remove: (id) => {
           if (givenGifts.removeFails) throw new DOMException("Storage write blocked", "QuotaExceededError");
           const at = givenGifts.findIndex((g) => g.id === id); if (at >= 0) givenGifts.splice(at, 1);
@@ -4657,6 +4662,46 @@ test("real App: a funded gift whose payment is past Activity's page on the first
     assert.doesNotMatch(app.host.textContent, /payment has not shown yet/);
   } finally { await app.close(); }
 });
+
+for (const outcome of ["returned", "claimed", "failed"]) {
+  test(`real App: Activity confirms taking back a funded gift (${outcome})`, async () => {
+    const secret = "e".repeat(32);
+    const gift = { id: "gift-own", secret, address: `addr-${secret}`, amount: 5, owner: "wallet-a", status: "ready", created: new Date().toISOString() };
+    const other = { ...gift, id: "gift-other", secret: "c".repeat(32), address: `addr-${"c".repeat(32)}`, owner: "wallet-b", amount: 7 };
+    const app = await harness({ initiallyActive: "wallet-a", givenGifts: [other, gift] });
+    let finish;
+    app.wallet.claimGift = (value, onProgress) => {
+      assert.equal(value, secret);
+      onProgress("waiting");
+      return new Promise((resolve, reject) => {
+        finish = () => outcome === "failed" ? reject(new Error("Courier unavailable")) : resolve({ alreadyReceived: outcome === "claimed" });
+      });
+    };
+    try {
+      await app.activate("wallet-a");
+      await app.expand("₿ 7");
+      assert.equal(app.button("Take back"), undefined);
+      await app.expand("₿ 5");
+      await app.click("Take back");
+      assert.equal(finish, undefined, "first tap asks for confirmation");
+      await app.click("Cancel");
+      await app.click("Take back");
+      await app.click("Confirm take back");
+      assert.equal(app.button("Take back").disabled, true);
+      assert.match(app.host.textContent, /Waiting to take back the gift/);
+      await app.settle(finish);
+      if (outcome === "failed") {
+        assert.match(app.host.textContent, /Could not take back the gift/);
+        assert.equal(app.button("Take back").disabled, false);
+        assert.equal(gift.status, "ready");
+      } else {
+        assert.match(app.host.textContent, outcome === "claimed" ? /This gift was already received/ : /Gift returned to your wallet/);
+        assert.equal(gift.status, "claimed");
+        assert.equal(app.button("Take back"), undefined);
+      }
+    } finally { await app.close(); }
+  });
+}
 
 // A gift is saved before it is paid; whether it then was is the wallet's to
 // say, from its whole history (`giftsFunded`), read with every refresh.

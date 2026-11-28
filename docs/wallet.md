@@ -1159,7 +1159,10 @@ that carries the account's secret.
   it as `receive` does, and pays the whole balance to the request `to`, a fresh
   address of the recipient's wallet, which then receives it as any payment. A
   wallet that already exists is therefore never replaced: the gift comes
-  into it as one more received coin, and one with no wallet makes one first. The
+  into it as one more received coin, and one with no wallet makes one first.
+  The browser's Activity page lets a giver confirm Take back for an unclaimed
+  funded gift on its original network. It uses the same sweep, with the
+  giver's open wallet as the destination. The first valid sweep settles the gift. The
   sweep is an ordinary payment, so it needs the publisher and lands as a sigil.
   Keep the gift account's storage until `sweep` reports it delivered: called
   again after an interruption, `sweep` finishes the payment already signed
