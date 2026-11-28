@@ -235,6 +235,55 @@ impl Payment {
     }
 }
 
+/// `coins` as their sender hands them over before publication: the genesis
+/// account of `seed` sent them, sixteen to a Send, proved under `window`,
+/// and prepared its sigil anchored at `anchor`, with `publisher`'s receipt.
+/// The state is set up directly (its anchor moved to `anchor`) and its stub
+/// proof refreshed: the prepare proof is decided, not the account's chain.
+pub fn pending_coins(
+    seed: IDSeed,
+    coins: &[Coin],
+    window: u32,
+    anchor: LedgerRef,
+    publisher: &PublisherKey,
+) -> Vec<PendingCoin> {
+    let prover = Mock {
+        uniqueness_window: window,
+    };
+    let (id, state) = genesis_account_state_at(seed, LedgerRef::genesis());
+    let mut account = prover.genesis(seed.salt(), state, 0, SEED).unwrap();
+    let mut slots = coins.to_vec();
+    slots.resize(
+        coins.len().div_ceil(SEND_SLOTS) * SEND_SLOTS,
+        Coin::filler(),
+    );
+    for coin in &slots {
+        account.state.pending = account.state.pending.append(&coin.outgoing_leaf()).unwrap();
+    }
+    (account.state.anchor, account.state.ledger_state) = (anchor, anchor);
+    refresh_account_stub(&mut account);
+    let prepared = prover
+        .prepare(&account, &PrepareWitness::Sigil, SEED)
+        .unwrap();
+    let sigil = id
+        .genesis_privkey()
+        .sign_account_state(&account.proof.commitment, StateRoot::of(&anchor).digest());
+    let state = AccountState::new(account.state, Vec::new(), slots, Vec::new()).unwrap();
+    let receipt = publisher.receipt(&sigil);
+    (coins.iter().enumerate())
+        .map(|(index, coin)| PendingCoin {
+            coin: SentCoin {
+                prepared: prepared.clone(),
+                coin: *coin,
+                opening: state.sent_opening(index as u64).expect("sent"),
+                publication: None,
+            },
+            sigil,
+            receipt,
+        })
+        .collect()
+}
+
 /// A validly-signed [`Sigil`] by `key` committing to `commitment`, anchored
 /// at the genesis root — a second transition under a key a wallet already
 /// used, for tests of what a publication has to match.

@@ -2161,7 +2161,6 @@ where
 mod tests {
     use super::*;
     use crate::publications::{PublishedBlock, PublishedTx};
-    use glass_core::account::AccountState;
     use glass_core::claim::coin::Coin;
     use glass_core::claim::sigil::Nullifier;
     use glass_core::claim::sigil::PublisherKey;
@@ -2170,14 +2169,12 @@ mod tests {
     use glass_core::ledger::accumulator::{
         Accumulator, AppendOnlyAccumulator, Finalisations, InclusionAccumulator,
     };
-    use glass_core::parameters::SEND_SLOTS;
     use glass_core::relations::prepare::PrepareWitness;
     use glass_core::relations::{AccountProver, Mock};
     use glass_core::resource::id::IDSeed;
     use glass_core::resource::value::Value;
     use glass_core::testing::{
-        SEED, bundle, genesis_account_at, genesis_account_state_at, range_vrpc,
-        refresh_account_stub, sigil, sigil_anchored,
+        SEED, bundle, genesis_account_at, range_vrpc, refresh_account_stub, sigil, sigil_anchored,
     };
     use glass_core::vrpc::{FullVrpc, Vrpc, VrpcConfig};
     use secp256k1::SecretKey;
@@ -2384,12 +2381,9 @@ mod tests {
     }
 
     /// The pending coin for `coins[index]` of the genesis account of
-    /// `seed`, which sent `coins`, sixteen to a Send, proved under
-    /// `window`, and prepared its sigil anchored at `vrpc`'s tip, with the
-    /// publisher's receipt. The state is set up directly (its anchor moved
-    /// to the tip) and its stub proof refreshed: the bridge decides the
-    /// prepare proof, not the account's chain. One key and one pending tree
-    /// whatever the tip, so a later call re-signs the same coins.
+    /// `seed`, proved under `window`, its sigil anchored at `vrpc`'s tip
+    /// ([`glass_core::testing::pending_coins`]). One key and one pending
+    /// tree whatever the tip, so a later call re-signs the same coins.
     fn pending_at<S: SigilStore>(
         vrpc: &VrpcService<S>,
         seed: IDSeed,
@@ -2397,50 +2391,12 @@ mod tests {
         index: usize,
         window: u32,
     ) -> PendingCoin {
-        let prover = Mock {
-            uniqueness_window: window,
-        };
-        let (id, state) = genesis_account_state_at(seed, LedgerRef::genesis());
-        let mut account = prover.genesis(seed.salt(), state, 7, SEED).unwrap();
-        let mut slots = coins.to_vec();
-        slots.resize(
-            coins.len().div_ceil(SEND_SLOTS) * SEND_SLOTS,
-            Coin::filler(),
-        );
-        for coin in &slots {
-            account.state.pending = account.state.pending.append(&coin.outgoing_leaf()).unwrap();
-        }
         let tip = {
             let ledger = vrpc.ledger().lock().unwrap();
             ledger.ledger_ref_of(&ledger.root()).unwrap()
         };
-        (account.state.anchor, account.state.ledger_state) = (tip, tip);
-        refresh_account_stub(&mut account);
-        let prepared = prover
-            .prepare(&account, &PrepareWitness::Sigil, SEED)
-            .unwrap();
-        let signed = id
-            .genesis_privkey()
-            .sign_account_state(&account.proof.commitment, StateRoot::of(&tip).digest());
-        let opening = AccountState::new(
-            account.state.clone(),
-            Vec::new(),
-            slots.to_vec(),
-            Vec::new(),
-        )
-        .expect("the record's coins")
-        .sent_opening(index as u64)
-        .expect("sent");
-        PendingCoin {
-            coin: SentCoin {
-                prepared,
-                coin: coins[index],
-                opening,
-                publication: None,
-            },
-            sigil: signed,
-            receipt: publisher().receipt(&signed),
-        }
+        glass_core::testing::pending_coins(seed, coins, window, tip, &publisher())
+            .swap_remove(index)
     }
 
     #[test]

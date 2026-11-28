@@ -9867,49 +9867,18 @@ mod tests {
     /// the genesis account of seed `seed`, prepared under the service's
     /// window and its sigil signed at the genesis root.
     fn pending(service: &WalletService, seed: u8, ids: [u8; 2]) -> [PendingCoin; 2] {
-        use glass_core::account::AccountState;
-        use glass_core::relations::prepare::PrepareWitness;
-        use glass_core::testing::{SEED, genesis_account_state_at, refresh_account_stub};
-        let prover = Mock {
-            uniqueness_window: service.network.consensus.uniqueness_window,
-        };
+        let coins = ids.map(|id| Coin {
+            tag: [id; 32],
+            recipient: service.wallet.address_at(0),
+            amount: Value(1),
+            ..Coin::filler()
+        });
         let seed = glass_core::resource::id::IDSeed([seed; 32]);
-        let (id, state) = genesis_account_state_at(seed, LedgerRef::genesis());
-        let mut account = prover.genesis(seed.salt(), state, 0, SEED).unwrap();
-        let mut coins = [Coin::filler(); glass_core::parameters::SEND_SLOTS];
-        for (coin, id) in coins.iter_mut().zip(ids) {
-            coin.tag = [id; 32];
-            coin.recipient = service.wallet.address_at(0);
-            coin.amount = Value(1);
-        }
-        for coin in &coins {
-            account.state.pending = account.state.pending.append(&coin.outgoing_leaf()).unwrap();
-        }
-        refresh_account_stub(&mut account);
-        let state = AccountState::new(
-            account.state.clone(),
-            Vec::new(),
-            coins.to_vec(),
-            Vec::new(),
-        )
-        .unwrap();
-        let prepared = prover
-            .prepare(&account, &PrepareWitness::Sigil, SEED)
-            .unwrap();
-        let sigil = id
-            .genesis_privkey()
-            .sign_account_state(&account.proof.commitment, StateRoot::genesis().digest());
-        let receipt = glass_core::testing::test_publisher().receipt(&sigil);
-        std::array::from_fn(|index| PendingCoin {
-            coin: SentCoin {
-                prepared: prepared.clone(),
-                coin: coins[index],
-                opening: state.sent_opening(index as u64).unwrap(),
-                publication: None,
-            },
-            sigil,
-            receipt,
-        })
+        let window = service.network.consensus.uniqueness_window;
+        let publisher = glass_core::testing::test_publisher();
+        glass_core::testing::pending_coins(seed, &coins, window, LedgerRef::genesis(), &publisher)
+            .try_into()
+            .unwrap()
     }
 
     #[test]
