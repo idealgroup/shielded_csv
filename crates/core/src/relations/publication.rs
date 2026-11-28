@@ -43,6 +43,18 @@ pub struct Publication {
     pub prefix: HistoryExtension,
 }
 
+impl Publication {
+    /// The publication `inclusion` proves, in the ledger its block is the
+    /// newest of, which `prefix` proves an extension of the sigil's anchor.
+    pub fn new(inclusion: SigilInclusion, prefix: HistoryExtension) -> Self {
+        Self {
+            published_at: inclusion.block.ledger(),
+            inclusion,
+            prefix,
+        }
+    }
+}
+
 /// Check that `publication` publishes the sigil `xi`, anchored at `anchor`,
 /// within `uniqueness_window` blocks of it; the ledger it was published in.
 pub fn check_publication(

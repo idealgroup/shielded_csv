@@ -538,6 +538,11 @@ impl AccountState {
         self.trees.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether a coin with ID `id` has been received.
+    pub fn has_received(&self, id: &CoinId) -> bool {
+        self.trees().received.retrieve(id).is_some()
+    }
+
     /// Non-inclusion of `id` in the received set, as the proof of its
     /// insert — the witness [`AccountRecord::receive`] and the receive
     /// relation take. `None` if a coin with that ID has been received, or

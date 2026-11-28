@@ -240,8 +240,9 @@ impl<P: AccountProver> Record<P> {
         self.completed.as_ref().is_some_and(|proof| {
             proof.prepared.uniqueness_window == uniqueness_window
                 && proof.coin == pending.coin.coin
-                && time_of(proof).is_some_and(|time| hex::encode(time.digest()) == payout.anchor)
-                && proof.check(prover).is_ok()
+                && proof
+                    .check(prover)
+                    .is_ok_and(|time| hex::encode(StateRoot::of(&time).digest()) == payout.anchor)
         })
     }
 }
@@ -569,12 +570,6 @@ impl<P: AccountProver> Store<P> {
     }
 }
 
-/// A coin's time as the root the ledger signed: the ledger its sigil was
-/// published in ([`SentCoin::time`]).
-fn time_of<P: AccountProver>(coin: &SentCoin<P>) -> Option<StateRoot> {
-    coin.time().map(|time| StateRoot::of(&time))
-}
-
 /// The ledger a pending coin's sigil is anchored at, as its prepare proof
 /// states it.
 fn anchor_of<P: AccountProver>(pending: &PendingCoin<P>) -> Option<glass_core::ledger::LedgerRef> {
@@ -735,10 +730,10 @@ pub struct Bridge<S: SigilStore, P: AccountProver = Mock> {
     gate: Option<Gate>,
     /// One payout pass at a time: two would spend the same outputs.
     paying: Mutex<()>,
-    /// The held completed proofs that verified, so one waiting for
-    /// publication evidence is verified once, not every pass. A replacement
-    /// is verified anew.
-    verified_proofs: std::sync::Mutex<HashSet<Digest>>,
+    /// The held completed proofs that verified, with their times, so one
+    /// waiting for publication evidence is verified once, not every pass. A
+    /// replacement is verified anew.
+    verified_proofs: std::sync::Mutex<std::collections::HashMap<Digest, StateRoot>>,
     // Rebuilt on restart. Deep reorgs beyond six confirmations need an operator.
     final_payouts: std::sync::Mutex<HashSet<Digest>>,
     build_reported: std::sync::Mutex<HashSet<Digest>>,
@@ -973,8 +968,8 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
                     return Err(SubmitError::UnknownEnd);
                 }
             }
-            CoinHandoff::Coin(coin) => match time_of(coin) {
-                Some(time) if self.ledger_had(&time).await => {}
+            CoinHandoff::Coin(coin) => match coin.time() {
+                Some(time) if self.ledger_had(&StateRoot::of(&time)).await => {}
                 _ => return Err(SubmitError::UnknownAnchor),
             },
         }
@@ -1033,9 +1028,8 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
                             // Different bytes alone do not advance settlement.
                             // Repair missing evidence once; alternating proofs
                             // cannot force durable full-claim writes.
-                            time_of(old).is_some_and(|t| self.index.publications_at(&t).is_none())
-                                && time_of(new)
-                                    .is_some_and(|t| self.index.publications_at(&t).is_some())
+                            let held = |t| self.index.publications_at(&StateRoot::of(&t)).is_some();
+                            old.time().is_some_and(|t| !held(t)) && new.time().is_some_and(held)
                         }
                         (CoinHandoff::Pending(_), CoinHandoff::Coin(_)) => true,
                         _ => false,
@@ -1121,7 +1115,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             self.verified_proofs
                 .lock()
                 .unwrap()
-                .retain(|key| held.contains(key));
+                .retain(|key, _| held.contains(key));
         }
         for batch in pending.chunks(SETTLE_BATCH) {
             let (outcomes, scan) = {
@@ -1147,7 +1141,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
                 // A payout's depth check and log write are one step to the
                 // scan's rewinds ([`PublicationIndex::hold_rewinds`]).
                 let _rewinds = match outcome {
-                    Outcome::Proven(_) => Some(self.index.hold_rewinds().await),
+                    Outcome::Proven(..) => Some(self.index.hold_rewinds().await),
                     _ => None,
                 };
                 // Waits for the store and the disk: off the async workers.
@@ -1205,13 +1199,19 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
     /// Whether a held completed proof verifies: checked once for each claim
     /// held, since nothing it rests on changes while the bridge runs.
     fn proof_outcome(&self, key: &Digest, proof: &SentCoin<P>) -> Outcome<P> {
-        if !self.verified_proofs.lock().unwrap().contains(key) {
-            if proof.check(&self.prover).is_err() {
-                return Outcome::Rejected("completed proof does not verify".into());
+        let verified = self.verified_proofs.lock().unwrap().get(key).copied();
+        let time = match verified {
+            Some(time) => time,
+            None => {
+                let Ok(time) = proof.check(&self.prover) else {
+                    return Outcome::Rejected("completed proof does not verify".into());
+                };
+                let time = StateRoot::of(&time);
+                self.verified_proofs.lock().unwrap().insert(*key, time);
+                time
             }
-            self.verified_proofs.lock().unwrap().insert(*key);
-        }
-        Outcome::Proven(Box::new(proof.clone()))
+        };
+        Outcome::Proven(Box::new(proof.clone()), time)
     }
 
     /// Log and apply what a settlement pass found for `record`, held at
@@ -1245,8 +1245,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             }
             Outcome::Expired => ClaimState::Expired,
             Outcome::Rejected(reason) => ClaimState::Rejected { reason },
-            Outcome::Proven(proof) => {
-                let anchor = time_of(&proof).expect("a checked coin carries its time");
+            Outcome::Proven(proof, anchor) => {
                 let landed = self.landed(record, &anchor);
                 // A completed proof whose anchor has no indexed complete
                 // publication is not waiting for confirmations: no block
@@ -1639,13 +1638,9 @@ fn pending_outcome<S: SigilStore, P: AccountProver>(
     else {
         return Outcome::Waiting;
     };
-    // The publication's block is its root's newest, which names the ledger.
-    let published_at = publication.inclusion.block.ledger();
-    match pending
-        .clone()
-        .complete(publication, published_at, chain, prover)
-    {
-        Ok(coin) => Outcome::Proven(Box::new(coin)),
+    let time = StateRoot::of(&publication.inclusion.block.ledger());
+    match pending.clone().complete(publication, chain, prover) {
+        Ok(coin) => Outcome::Proven(Box::new(coin), time),
         Err(e) => Outcome::Rejected(format!("{e:?}")),
     }
 }
@@ -1679,7 +1674,8 @@ enum Outcome<P: AccountProver> {
     Waiting,
     Expired,
     Rejected(String),
-    Proven(Box<SentCoin<P>>),
+    /// The completed coin, and its time as [`SentCoin::check`] found it.
+    Proven(Box<SentCoin<P>>, StateRoot),
 }
 
 // ---- HTTP
@@ -2206,14 +2202,7 @@ mod tests {
             .root_consistency_between(&StateRoot(pending.sigil.anchor), &root)
             .unwrap()
             .proof;
-        let proof = pending
-            .complete(
-                publication.clone(),
-                publication.inclusion.block.ledger(),
-                chain,
-                &MOCK,
-            )
-            .unwrap();
+        let proof = pending.complete(publication.clone(), chain, &MOCK).unwrap();
         let claim = WithdrawalClaim {
             handoff: CoinHandoff::Coin(Box::new(proof)),
             opening,
@@ -2245,7 +2234,7 @@ mod tests {
             let settled = bridge.settle().await.unwrap();
             assert_eq!((settled.waiting, settled.recorded.len()), (1, 0));
         }
-        assert!(bridge.verified_proofs.lock().unwrap().contains(&key));
+        assert!(bridge.verified_proofs.lock().unwrap().contains_key(&key));
         let record = bridge.record(&key).unwrap();
         assert_eq!(record.state, ClaimState::Acknowledged);
         assert_eq!(record.waiting.as_deref(), Some(NO_PUBLICATION_EVIDENCE));
@@ -3589,14 +3578,7 @@ mod tests {
             .root_consistency_between(&StateRoot(pending.sigil.anchor), &root)
             .unwrap()
             .proof;
-        let proof = pending
-            .complete(
-                publication.clone(),
-                publication.inclusion.block.ledger(),
-                chain,
-                &MOCK,
-            )
-            .unwrap();
+        let proof = pending.complete(publication.clone(), chain, &MOCK).unwrap();
         let claim = WithdrawalClaim {
             handoff: CoinHandoff::Coin(Box::new(proof)),
             opening,
@@ -3871,12 +3853,7 @@ mod tests {
                     .proof;
                 (**pending)
                     .clone()
-                    .complete(
-                        publication.clone(),
-                        publication.inclusion.block.ledger(),
-                        chain,
-                        &MOCK,
-                    )
+                    .complete(publication.clone(), chain, &MOCK)
                     .unwrap()
             }
             _ => unreachable!(),
@@ -3952,7 +3929,6 @@ mod tests {
             .clone()
             .complete(
                 publication.clone(),
-                publication.inclusion.block.ledger(),
                 chain,
                 &Mock {
                     uniqueness_window: window.uniqueness_window,
@@ -4106,14 +4082,7 @@ mod tests {
             .proof;
         let proven = WithdrawalClaim {
             handoff: CoinHandoff::Coin(Box::new(
-                pending
-                    .complete(
-                        publication.clone(),
-                        publication.inclusion.block.ledger(),
-                        chain,
-                        &MOCK,
-                    )
-                    .unwrap(),
+                pending.complete(publication.clone(), chain, &MOCK).unwrap(),
             )),
             opening: claim.opening.clone(),
         };
@@ -4388,12 +4357,7 @@ mod tests {
             .proof;
         let proof = pending
             .clone()
-            .complete(
-                publication.clone(),
-                publication.inclusion.block.ledger(),
-                chain,
-                &MOCK,
-            )
+            .complete(publication.clone(), chain, &MOCK)
             .unwrap();
         let index = PublicationIndex::default();
         land(&index, 2, root, nullifier);
@@ -4964,12 +4928,7 @@ mod tests {
                         .proof;
                     replacement.handoff = CoinHandoff::Coin(Box::new(
                         new.clone()
-                            .complete(
-                                publication.clone(),
-                                publication.inclusion.block.ledger(),
-                                chain,
-                                &MOCK,
-                            )
+                            .complete(publication.clone(), chain, &MOCK)
                             .unwrap(),
                     ));
                     land(&index, replacement_height, root, new.nullifier());
@@ -5086,12 +5045,7 @@ mod tests {
             .proof;
         let proof = new
             .clone()
-            .complete(
-                publication.clone(),
-                publication.inclusion.block.ledger(),
-                chain,
-                &MOCK,
-            )
+            .complete(publication.clone(), chain, &MOCK)
             .unwrap();
         assert!(proof.check(&MOCK).is_ok());
         let proven = WithdrawalClaim {
@@ -5211,12 +5165,7 @@ mod tests {
                         .proof;
                     replacement.handoff = CoinHandoff::Coin(Box::new(
                         new.clone()
-                            .complete(
-                                publication.clone(),
-                                publication.inclusion.block.ledger(),
-                                chain,
-                                &MOCK,
-                            )
+                            .complete(publication.clone(), chain, &MOCK)
                             .unwrap(),
                     ));
                 }

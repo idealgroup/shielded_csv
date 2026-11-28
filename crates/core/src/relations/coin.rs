@@ -64,7 +64,10 @@ impl<P: AccountProver> SentCoin<P> {
             "coin's prepare proof does not verify",
         )?;
         ensure(
-            self.opens(prover),
+            self.prepared
+                .statement
+                .pending()
+                .opens(&self.coin.outgoing_leaf(), &self.opening),
             "coin does not open in the prepared pending tree",
         )?;
         match &self.prepared.statement {

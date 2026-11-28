@@ -7157,7 +7157,7 @@ impl<P: AccountProver> WalletService<P> {
         posted_at: u64,
         note: Option<Vec<u8>>,
     ) -> Result<Option<Received>, Error> {
-        if self.wallet.has_received(&handoff.coin().tag) {
+        if self.wallet.has_received(&handoff.coin().id()) {
             return Ok(None);
         }
         match handoff {
@@ -7353,7 +7353,7 @@ impl<P: AccountProver> WalletService<P> {
             Some((index, opening)) => (Some(opening), Some(index)),
             None => (note, None),
         };
-        if self.wallet.has_received(&pending.coin.coin.tag) {
+        if self.wallet.has_received(&pending.coin.coin.id()) {
             return Err(WalletError::Balance(BalanceError::AlreadyReceived).into());
         }
         let cached = self.check_prepared(&pending)?;
@@ -7580,7 +7580,6 @@ impl<P: AccountProver> WalletService<P> {
         pending
             .complete(
                 publication.proof.clone(),
-                publication.proof.inclusion.block.ledger(),
                 publication.consistency.clone(),
                 prover,
             )
@@ -8062,7 +8061,7 @@ impl<P: AccountProver> WalletService<P> {
             Some((index, opening)) => (Some(opening), Some(index)),
             None => (note, None),
         };
-        if self.wallet.has_received(&proof.coin.tag) {
+        if self.wallet.has_received(&proof.coin.id()) {
             return Err(WalletError::Balance(BalanceError::AlreadyReceived).into());
         }
         let uniqueness_window = self.network.consensus.uniqueness_window;
@@ -8074,14 +8073,16 @@ impl<P: AccountProver> WalletService<P> {
             return Err(WalletError::CoinProofRejected.into());
         }
         let (ledger_state, tie) = self.attest_anchor(&proof, attested).await?;
-        let Ok(time) = proof.check(self.wallet.prover()) else {
-            self.proofs_seen.verify_failed(hash);
-            return Err(WalletError::CoinProofRejected.into());
-        };
         let amount = proof.coin.amount;
         // Drops any pending coin kept for the same tag.
-        self.wallet
-            .receive_proof_with_note(&proof, &tie, note, noted_at)?;
+        let time = self
+            .wallet
+            .receive_proof_with_note(&proof, &tie, note, noted_at)
+            .inspect_err(|error| {
+                if *error == WalletError::CoinProofRejected {
+                    self.proofs_seen.verify_failed(hash);
+                }
+            })?;
         let now = self.now();
         let id = self.wallet.last_transfer().expect("just received").id;
         self.wallet.stamp_transfer(id, now);

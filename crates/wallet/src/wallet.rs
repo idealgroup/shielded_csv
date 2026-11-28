@@ -126,7 +126,7 @@ use serde::{Deserialize, Serialize};
 
 use glass_core::account::{AccountRecord, AccountState, BalanceError};
 use glass_core::claim::coin::Coin;
-use glass_core::claim::coin::{CoinHandoff, PendingCoin};
+use glass_core::claim::coin::{CoinHandoff, CoinId, PendingCoin};
 use glass_core::claim::sigil::{AccountStateCommitment, Nullifier, Sigil, Signature};
 use glass_core::claim::withdrawal::{WithdrawalClaim, WithdrawalOpening, withdrawal_key};
 use glass_core::hash::Digest;
@@ -1859,12 +1859,9 @@ impl<P: AccountProver> Wallet<P> {
         }
     }
 
-    /// Whether a coin with this tag has been credited.
-    pub fn has_received(&self, tag: &Digest) -> bool {
-        self.state
-            .received_coins()
-            .iter()
-            .any(|coin| &coin.tag == tag)
+    /// Whether a coin with this ID has been credited.
+    pub fn has_received(&self, id: &CoinId) -> bool {
+        self.state.has_received(id)
     }
 
     /// The most recent transfer.
@@ -2053,11 +2050,12 @@ impl<P: AccountProver> Wallet<P> {
     /// Whether the coin's time is a root the validator signed is the
     /// caller's check, made before this ([`SentCoin::anchor_is_attested`]).
     /// A pending coin kept for the same tag is dropped: the coin settles it.
+    /// The coin's time, once credited.
     pub fn receive_proof(
         &mut self,
         proof: &SentCoin<P>,
         chain: &relations::Chain,
-    ) -> Result<(), WalletError> {
+    ) -> Result<LedgerRef, WalletError> {
         self.receive_proof_with_note(proof, chain, None, None)
     }
 
@@ -2111,7 +2109,7 @@ impl<P: AccountProver> Wallet<P> {
         chain: &relations::Chain,
         note: Option<Vec<u8>>,
         noted_at: Option<u32>,
-    ) -> Result<(), WalletError> {
+    ) -> Result<LedgerRef, WalletError> {
         let paid = proof.coin.recipient;
         let (note, noted) = if self.index_of_address(paid).is_some() {
             (note.or_else(|| self.candidate_note(proof)), None)
@@ -2138,9 +2136,6 @@ impl<P: AccountProver> Wallet<P> {
         let blind = self
             .opening_blind(coin.recipient, opening)
             .ok_or(WalletError::Balance(BalanceError::WrongRecipient))?;
-        if self.has_received(&coin.tag) {
-            return Err(WalletError::Balance(BalanceError::AlreadyReceived));
-        }
         let prior = self.state.record().clone();
         let absence = self
             .state
@@ -2156,7 +2151,7 @@ impl<P: AccountProver> Wallet<P> {
         self.incoming
             .retain(|incoming| incoming.pending.coin.coin.tag != coin.tag);
         self.kept_proofs.retain(|kept| kept.coin.tag != coin.tag);
-        Ok(())
+        Ok(time)
     }
 
     /// Keep a coin handed over before its sigil landed, to be credited once
@@ -2214,7 +2209,7 @@ impl<P: AccountProver> Wallet<P> {
         {
             return Err(WalletError::Balance(BalanceError::WrongRecipient));
         }
-        if self.has_received(&sent.coin.tag) {
+        if self.has_received(&sent.coin.id()) {
             return Err(WalletError::Balance(BalanceError::AlreadyReceived));
         }
         if self.incoming.iter().any(|i| {
@@ -2984,11 +2979,7 @@ impl<P: AccountProver> Wallet<P> {
         ) {
             return Err(WalletError::UnchainableRoot);
         }
-        let published = Publication {
-            inclusion: publication.inclusion.clone(),
-            published_at: publication.inclusion.block.ledger(),
-            prefix: consistency.clone(),
-        };
+        let published = Publication::new(publication.inclusion.clone(), consistency.clone());
         // Every coin sent so far is finalised by this publication: `send` is
         // refused while a ratchet is pending, so the pending tree is exactly
         // what the sigil committed to.
@@ -3000,24 +2991,10 @@ impl<P: AccountProver> Wallet<P> {
                 published.published_at,
             )
             .map_err(WalletError::Balance)?;
-        let ratcheted = self.prover.ratchet(
-            &prepared,
-            prior.clone(),
-            self.state_blind,
-            self.state.record().clone(),
-            &published,
-            prover_seed(),
-        );
-        match ratcheted {
-            Ok(account) => {
-                self.state_blind = account.blind();
-                self.proof = account.proof;
-            }
-            Err(error) => {
-                self.state.undo(prior);
-                return Err(WalletError::Relation(error));
-            }
-        }
+        self.advance(prior, |prover, account, claimed, seed| {
+            let blind = account.blind();
+            prover.ratchet(&prepared, account.state, blind, claimed, &published, seed)
+        })?;
         self.index += 1;
         self.pending = None;
         self.ratcheted.push(nullifier);
@@ -4130,7 +4107,11 @@ mod tests {
 
     /// Credit `coin` to `w` ([`Wallet::receive_proof`]), its time placed
     /// against `w`'s ledger state ([`glass_core::testing::chain_between`]).
-    fn credit(w: &mut Wallet, ranges: &impl Ranges, coin: &SentCoin) -> Result<(), WalletError> {
+    fn credit(
+        w: &mut Wallet,
+        ranges: &impl Ranges,
+        coin: &SentCoin,
+    ) -> Result<LedgerRef, WalletError> {
         let time = coin.time().expect("a coin with its time");
         let chain = glass_core::testing::chain_between(ranges, &w.ledger(), &time);
         w.receive_proof(coin, &chain)
@@ -6435,10 +6416,9 @@ mod tests {
             .root_consistency_between(&StateRoot(pending.sigil.anchor), &publication.root)
             .unwrap()
             .proof;
-        let published = publication.inclusion.block.ledger();
         let proof = pending
             .clone()
-            .complete(publication.clone(), published, chain.clone(), &MOCK)
+            .complete(publication.clone(), chain.clone(), &MOCK)
             .unwrap();
         assert!(alice.ratchet_pending());
         credit(&mut bob, &archive, &proof).unwrap();
@@ -6635,14 +6615,7 @@ mod tests {
             .root_consistency_between(&StateRoot(old.sigil.anchor), &publication.root)
             .unwrap()
             .proof;
-        let proof = old
-            .complete(
-                publication.clone(),
-                publication.inclusion.block.ledger(),
-                chain,
-                &MOCK,
-            )
-            .unwrap();
+        let proof = old.complete(publication.clone(), chain, &MOCK).unwrap();
         credit(&mut bob, &archive, &proof).unwrap();
         assert!(bob.incoming().is_empty());
         assert_eq!(bob.balance(), Value(3));

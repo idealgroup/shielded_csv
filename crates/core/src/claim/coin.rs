@@ -15,7 +15,7 @@ use crate::{
     claim::sigil::{Nullifier, Sigil, Signature},
     hash::{Digest, ZERO_DIGEST, hash, kind},
     ledger::{
-        LedgerRef, StateRoot,
+        StateRoot,
         accumulator::{
             AppendOnlyAccumulator, History, HistoryExtension, InclusionAccumulator, PendingCoins,
             PendingOpening,
@@ -266,16 +266,15 @@ impl<P: AccountProver> PendingCoin<P> {
         self.sigil.nullifier()
     }
 
-    /// The coin, once the sigil landed: `publication` proves it under
-    /// `published_at`, which `prefix` proves an extension of the sigil's
-    /// anchor, checked with `prover` ([`SentCoin::check`]). The publication
+    /// The coin, once the sigil landed: `publication` proves it in the
+    /// ledger its block is the newest of, which `prefix` proves an extension
+    /// of the sigil's anchor ([`Publication::new`]), checked with `prover` ([`SentCoin::check`]). The publication
     /// must match the signed sigil, signature included
     /// ([`InclusionResponse::matches_sigil`]): the check reads only the
     /// published fields, so this public helper makes the match itself.
     pub fn complete(
         self,
         publication: InclusionResponse,
-        published_at: LedgerRef,
         prefix: HistoryExtension,
         prover: &P,
     ) -> Result<SentCoin<P>, RelationError> {
@@ -285,11 +284,7 @@ impl<P: AccountProver> PendingCoin<P> {
             ));
         }
         let coin = SentCoin {
-            publication: Some(Publication {
-                inclusion: publication.inclusion,
-                published_at,
-                prefix,
-            }),
+            publication: Some(Publication::new(publication.inclusion, prefix)),
             ..self.coin
         };
         coin.check(prover)?;
@@ -418,12 +413,7 @@ mod tests {
 
         let response = pay.vrpc.inclusion(pay.sigil.nullifier()).unwrap();
         let completed = pending
-            .complete(
-                response,
-                pay.publication.published_at,
-                pay.publication.prefix.clone(),
-                &MOCK,
-            )
+            .complete(response, pay.publication.prefix.clone(), &MOCK)
             .unwrap();
         assert_eq!(completed, pay.coin(1));
     }
@@ -446,12 +436,7 @@ mod tests {
         );
         assert!(
             forged
-                .complete(
-                    response,
-                    pay.publication.published_at,
-                    pay.publication.prefix.clone(),
-                    &MOCK,
-                )
+                .complete(response, pay.publication.prefix.clone(), &MOCK)
                 .is_err()
         );
     }
