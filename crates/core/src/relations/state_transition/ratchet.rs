@@ -188,18 +188,9 @@ mod tests {
         pay.vrpc
             .ingest_block(2, [crate::testing::bundle(&[forged])]);
         let inclusion = pay.vrpc.inclusion(forged.nullifier()).unwrap();
-        let publication = Publication {
-            published_at: crate::testing::ledger_ref(&pay.vrpc, &inclusion.root),
-            prefix: pay
-                .vrpc
-                .root_consistency_between(
-                    &crate::ledger::StateRoot(pay.sigil.anchor),
-                    &inclusion.root,
-                )
-                .unwrap()
-                .proof,
-            inclusion: inclusion.inclusion,
-        };
+        let anchor = crate::ledger::StateRoot(pay.sigil.anchor);
+        let prefix = crate::testing::Ranges::chain(&pay.vrpc, &anchor, &inclusion.root);
+        let publication = Publication::new(inclusion.inclusion, prefix);
         let mut rekeyed = pay.prepared.clone();
         if let PrepareStatement::Sigil { nf, .. } = &mut rekeyed.statement {
             *nf = forged.nullifier().digest();

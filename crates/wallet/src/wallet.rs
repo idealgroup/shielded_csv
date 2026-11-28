@@ -4172,24 +4172,10 @@ mod tests {
     ) -> InclusionResponse {
         archive.ingest_block(height, [glass_core::testing::bundle(&[tx.sigil])]);
         let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
-        let chain = chain(archive, w, &publication);
+        let chain = archive.chain(&w.ledger_state(), &publication.root);
         w.ratchet(&publication, &attest(publication.root), &chain)
             .unwrap();
         publication
-    }
-
-    /// The consistency proof [`Wallet::ratchet`] needs to move `w` onto
-    /// `publication`'s root: the archive's proof over the gap — a real one,
-    /// since the sigil's anchor is a root before its block.
-    fn chain(
-        archive: &glass_core::archive::Archive,
-        w: &Wallet,
-        publication: &InclusionResponse,
-    ) -> HistoryExtension {
-        archive
-            .root_consistency_between(&w.ledger_state(), &publication.root)
-            .unwrap()
-            .proof
     }
 
     fn test_archive() -> glass_core::archive::Archive {
@@ -4852,12 +4838,7 @@ mod tests {
         let (coin, tx) = pay(&mut sender, w.address(), Value(4));
         let publication = land(&mut sender, &mut archive, 2, &tx);
         let coin = sender.coin_proof(&CoinCode::new(&coin)).unwrap();
-        let chain = relations::Chain::Extends(
-            archive
-                .root_consistency_between(&w.ledger_state(), &publication.root)
-                .unwrap()
-                .proof,
-        );
+        let chain = relations::Chain::Extends(archive.chain(&w.ledger_state(), &publication.root));
         w.receive_proof(&coin, &chain).unwrap();
         assert!(w.account().verify(&MOCK));
         assert_eq!(w.ledger_state(), publication.root);
@@ -5401,7 +5382,7 @@ mod tests {
         let (coin, tx) = pay(&mut alice, bob.address(), Value(3));
         archive.ingest_block(1, [glass_core::testing::bundle(&[tx.sigil])]);
         let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
-        let chain = chain(&archive, &alice, &publication);
+        let chain = archive.chain(&alice.ledger_state(), &publication.root);
 
         let mut forged = alice.clone();
         let pending = forged.pending.as_mut().unwrap();
@@ -5594,7 +5575,7 @@ mod tests {
             .ratchet(
                 &publication,
                 &attest(publication.root),
-                &chain(&archive, &alice, &publication),
+                &archive.chain(&alice.ledger_state(), &publication.root),
             )
             .unwrap();
         let proof = alice.coin_proof(&code).unwrap();
@@ -5684,7 +5665,7 @@ mod tests {
             .ratchet(
                 &publication,
                 &attest(publication.root),
-                &chain(&archive, &alice, &publication),
+                &archive.chain(&alice.ledger_state(), &publication.root),
             )
             .unwrap();
         assert_eq!(alice.ledger_state(), publication.root);
@@ -5723,7 +5704,7 @@ mod tests {
             .ratchet(
                 &publication1,
                 &attest(publication1.root),
-                &chain(&archive, &alice, &publication1),
+                &archive.chain(&alice.ledger_state(), &publication1.root),
             )
             .unwrap();
         let old_code = CoinCode::new(&old_coin);
@@ -5737,7 +5718,7 @@ mod tests {
             .ratchet(
                 &publication2,
                 &attest(publication2.root),
-                &chain(&archive, &alice, &publication2),
+                &archive.chain(&alice.ledger_state(), &publication2.root),
             )
             .unwrap();
         let root2 = publication2.root;
@@ -5831,7 +5812,7 @@ mod tests {
         w.ratchet(
             &publication,
             &attest(publication.root),
-            &chain(&archive, &w, &publication),
+            &archive.chain(&w.ledger_state(), &publication.root),
         )
         .unwrap();
     }
@@ -5857,7 +5838,7 @@ mod tests {
             .ratchet(
                 &publication,
                 &attest(publication.root),
-                &chain(&archive, &alice, &publication),
+                &archive.chain(&alice.ledger_state(), &publication.root),
             )
             .unwrap();
         assert_eq!(alice.ratcheted().len(), 1);
@@ -6132,7 +6113,7 @@ mod tests {
             .ratchet(
                 &publication_a,
                 &attest(publication_a.root),
-                &chain(&archive, &alice, &publication_a),
+                &archive.chain(&alice.ledger_state(), &publication_a.root),
             )
             .unwrap();
         let proof = alice.coin_proof(&CoinCode::new(&coin)).unwrap();
@@ -6207,7 +6188,7 @@ mod tests {
             .ratchet(
                 &publication,
                 &attest(publication.root),
-                &chain(&archive, &alice, &publication),
+                &archive.chain(&alice.ledger_state(), &publication.root),
             )
             .unwrap();
         let root2 = publication.root;
@@ -6237,7 +6218,7 @@ mod tests {
             .ratchet(
                 &publication_c,
                 &attest(publication_c.root),
-                &chain(&archive, &alice, &publication_c),
+                &archive.chain(&alice.ledger_state(), &publication_c.root),
             )
             .unwrap();
         let proof_c = alice.coin_proof(&CoinCode::new(&coin_c)).unwrap();
@@ -6274,7 +6255,7 @@ mod tests {
             .ratchet(
                 &publication,
                 &attest(publication.root),
-                &chain(&archive, &alice, &publication),
+                &archive.chain(&alice.ledger_state(), &publication.root),
             )
             .unwrap();
         let root1 = publication.root;
@@ -6340,7 +6321,7 @@ mod tests {
             .ratchet(
                 &publication_c,
                 &attest(publication_c.root),
-                &chain(&archive, &alice, &publication_c),
+                &archive.chain(&alice.ledger_state(), &publication_c.root),
             )
             .unwrap();
         let proof_c = alice.coin_proof(&CoinCode::new(&coin_c)).unwrap();

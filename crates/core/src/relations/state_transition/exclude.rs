@@ -133,7 +133,9 @@ mod tests {
     use crate::claim::sigil::Nullifier;
     use crate::ledger::accumulator::{AppendOnlyAccumulator, HistoryExtension};
     use crate::relations::AccountProver;
-    use crate::testing::{SEED, bundle, genesis_account_at, ledger_ref, sigil, sigil_anchored};
+    use crate::testing::{
+        SEED, bundle, chain_between, genesis_account_at, ledger_ref, sigil, sigil_anchored,
+    };
     use crate::vrpc::{FullVrpc, VrpcConfig};
 
     /// A window of 4 blocks, so a few blocks make a dormant span.
@@ -220,14 +222,6 @@ mod tests {
         }
     }
 
-    fn extends(vrpc: &FullVrpc, from: &LedgerRef, to: &LedgerRef) -> Chain {
-        Chain::Extends(
-            vrpc.root_consistency_between(&StateRoot::of(from), &StateRoot::of(to))
-                .expect("a prefix")
-                .proof,
-        )
-    }
-
     fn claimed(state: &AccountRecord, step: &Exclusion) -> AccountRecord {
         let mut claimed = state.clone();
         let newer = step.chain.newer(&state.ledger_state, &step.to).unwrap();
@@ -274,7 +268,7 @@ mod tests {
             key(),
             [3, 7, 8],
             middle,
-            extends(&vrpc, &genesis, &middle),
+            chain_between(&vrpc, &genesis, &middle),
         );
         let moved = MOCK
             .exclude(
@@ -296,7 +290,7 @@ mod tests {
             key(),
             [11, 11, 12],
             tip,
-            extends(&vrpc, &middle, &tip),
+            chain_between(&vrpc, &middle, &tip),
         );
         let caught_up = MOCK
             .exclude(moved.clone(), claimed(&moved.state, &second), &second, SEED)
@@ -308,11 +302,7 @@ mod tests {
         ahead.state.ledger_state = tip;
         crate::testing::refresh_account_stub(&mut ahead);
         let within = Exclusion {
-            chain: Chain::Within(
-                vrpc.root_consistency_between(&StateRoot::of(&middle), &StateRoot::of(&tip))
-                    .unwrap()
-                    .proof,
-            ),
+            chain: chain_between(&vrpc, &tip, &middle),
             ..first
         };
         let moved = MOCK
@@ -337,7 +327,7 @@ mod tests {
             key(),
             [7, 7, 8],
             middle,
-            extends(&vrpc, &anchor, &middle),
+            chain_between(&vrpc, &anchor, &middle),
         );
         assert_eq!(step.tiles[0].block.ordinal, anchor.n - 1 + u64::from(B));
         MOCK.exclude(account.clone(), claimed(&account.state, &step), &step, SEED)
@@ -351,7 +341,7 @@ mod tests {
         let account = account_at(LedgerRef::genesis(), key());
         let genesis = account.state.ledger_state;
         let middle = at(&vrpc, 9);
-        let chain = extends(&vrpc, &genesis, &middle);
+        let chain = chain_between(&vrpc, &genesis, &middle);
         let good = step(&vrpc, key(), [3, 7, 8], middle, chain.clone());
         let refused = |account: &Account, step: &Exclusion, claimed: &AccountRecord| {
             MOCK.exclude(account.clone(), claimed.clone(), step, SEED)

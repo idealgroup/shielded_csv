@@ -73,10 +73,10 @@ pub(crate) fn check(
 mod tests {
     use super::*;
     use crate::account::AccountState;
-    use crate::ledger::{LedgerRef, StateRoot, accumulator::HistoryExtension};
+    use crate::ledger::{LedgerRef, accumulator::HistoryExtension};
     use crate::relations::AccountProver;
     use crate::resource::{id::IDSeed, value::Value};
-    use crate::testing::{MOCK, SEED, genesis_account_at, payment};
+    use crate::testing::{MOCK, SEED, chain_between, genesis_account_at, payment};
 
     /// The receiver, at the genesis ledger, and the address blind of its
     /// address 0.
@@ -93,16 +93,6 @@ mod tests {
         crate::resource::id::Address::open(&account.state.identity, &blind)
     }
 
-    /// The prefix proof from the genesis ledger to `to`, the coin's time.
-    fn extends(pay: &crate::testing::Payment, to: &LedgerRef) -> Chain {
-        Chain::Extends(
-            pay.vrpc
-                .root_consistency_between(&StateRoot::genesis(), &StateRoot::of(to))
-                .unwrap()
-                .proof,
-        )
-    }
-
     #[test]
     fn credits_a_published_coin_and_moves_onto_its_time() {
         let pay = payment(&[(address(), Value(5))]);
@@ -117,7 +107,7 @@ mod tests {
                 &coin,
                 blind,
                 &absence,
-                &extends(&pay, &time),
+                &chain_between(&pay.vrpc, &LedgerRef::genesis(), &time),
                 SEED,
             )
             .unwrap();
@@ -157,7 +147,7 @@ mod tests {
                 &coin,
                 blind,
                 &absence,
-                &extends(&pay, &published),
+                &chain_between(&pay.vrpc, &LedgerRef::genesis(), &published),
                 SEED,
             )
             .unwrap();
@@ -172,7 +162,7 @@ mod tests {
         let (account, state, blind) = receiver();
         let coin = pay.coin(0);
         let time = coin.check(&MOCK).unwrap();
-        let chain = extends(&pay, &time);
+        let chain = chain_between(&pay.vrpc, &LedgerRef::genesis(), &time);
         let mut credited = state.clone();
         let absence = credited.receive(&coin.coin, &blind, time).unwrap();
         let claimed = credited.record().clone();

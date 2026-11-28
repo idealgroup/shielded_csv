@@ -2174,7 +2174,8 @@ mod tests {
     use glass_core::resource::id::IDSeed;
     use glass_core::resource::value::Value;
     use glass_core::testing::{
-        SEED, bundle, genesis_account_at, range_vrpc, refresh_account_stub, sigil, sigil_anchored,
+        Ranges, SEED, bundle, genesis_account_at, range_vrpc, refresh_account_stub, sigil,
+        sigil_anchored,
     };
     use glass_core::vrpc::{FullVrpc, Vrpc, VrpcConfig};
     use secp256k1::SecretKey;
@@ -2195,10 +2196,7 @@ mod tests {
         vrpc.ingest_block(2, [sigil_bundle]);
         let publication = vrpc.inclusion(nullifier).unwrap();
         let root = publication.root;
-        let chain = vrpc
-            .root_consistency_between(&StateRoot(pending.sigil.anchor), &root)
-            .unwrap()
-            .proof;
+        let chain = vrpc.chain(&StateRoot(pending.sigil.anchor), &root);
         let proof = pending.complete(publication.clone(), chain, &MOCK).unwrap();
         let claim = WithdrawalClaim {
             handoff: CoinHandoff::Coin(Box::new(proof)),
@@ -3530,10 +3528,7 @@ mod tests {
             .unwrap();
         let publication = vrpc.inclusion(nullifier).unwrap();
         let root = publication.root;
-        let chain = vrpc
-            .root_consistency_between(&StateRoot(pending.sigil.anchor), &root)
-            .unwrap()
-            .proof;
+        let chain = vrpc.chain(&StateRoot(pending.sigil.anchor), &root);
         let proof = pending.complete(publication.clone(), chain, &MOCK).unwrap();
         let claim = WithdrawalClaim {
             handoff: CoinHandoff::Coin(Box::new(proof)),
@@ -3804,9 +3799,7 @@ mod tests {
                 let chain = vrpc
                     .lock()
                     .await
-                    .root_consistency_between(&StateRoot(pending.sigil.anchor), &root)
-                    .unwrap()
-                    .proof;
+                    .chain(&StateRoot(pending.sigil.anchor), &root);
                 (**pending)
                     .clone()
                     .complete(publication.clone(), chain, &MOCK)
@@ -3877,10 +3870,7 @@ mod tests {
         let publication = full.inclusion(nullifier).unwrap();
         let original_root = publication.root;
         land(&index, 2, original_root, nullifier);
-        let chain = full
-            .root_consistency_between(&StateRoot(pending.sigil.anchor), &original_root)
-            .unwrap()
-            .proof;
+        let chain = full.chain(&StateRoot(pending.sigil.anchor), &original_root);
         let completed = pending
             .clone()
             .complete(
@@ -4033,9 +4023,7 @@ mod tests {
         let chain = vrpc
             .lock()
             .await
-            .root_consistency_between(&StateRoot(pending.sigil.anchor), &root)
-            .unwrap()
-            .proof;
+            .chain(&StateRoot(pending.sigil.anchor), &root);
         let proven = WithdrawalClaim {
             handoff: CoinHandoff::Coin(Box::new(
                 pending.complete(publication.clone(), chain, &MOCK).unwrap(),
@@ -4307,10 +4295,7 @@ mod tests {
         vrpc.ingest_block(2, [sigil_bundle]);
         let publication = vrpc.inclusion(nullifier).unwrap();
         let root = publication.root;
-        let chain = vrpc
-            .root_consistency_between(&StateRoot(pending.sigil.anchor), &root)
-            .unwrap()
-            .proof;
+        let chain = vrpc.chain(&StateRoot(pending.sigil.anchor), &root);
         let proof = pending
             .clone()
             .complete(publication.clone(), chain, &MOCK)
@@ -4876,12 +4861,7 @@ mod tests {
                     }
                     let publication = vrpc.lock().await.inclusion(new.nullifier()).unwrap();
                     let root = publication.root;
-                    let chain = vrpc
-                        .lock()
-                        .await
-                        .root_consistency_between(&StateRoot(new.sigil.anchor), &root)
-                        .unwrap()
-                        .proof;
+                    let chain = vrpc.lock().await.chain(&StateRoot(new.sigil.anchor), &root);
                     replacement.handoff = CoinHandoff::Coin(Box::new(
                         new.clone()
                             .complete(publication.clone(), chain, &MOCK)
@@ -4993,12 +4973,7 @@ mod tests {
         let settled = bridge.settle().await.unwrap();
         assert_eq!(settled.recorded, vec![old_claim.key()]);
         // The replacement finalised this coin: its completed proof verifies.
-        let chain = vrpc
-            .lock()
-            .await
-            .root_consistency_between(&StateRoot(new.sigil.anchor), &root)
-            .unwrap()
-            .proof;
+        let chain = vrpc.lock().await.chain(&StateRoot(new.sigil.anchor), &root);
         let proof = new
             .clone()
             .complete(publication.clone(), chain, &MOCK)
@@ -5113,12 +5088,7 @@ mod tests {
                     opening: opening.clone(),
                 };
                 if completed {
-                    let chain = vrpc
-                        .lock()
-                        .await
-                        .root_consistency_between(&StateRoot(new.sigil.anchor), &root)
-                        .unwrap()
-                        .proof;
+                    let chain = vrpc.lock().await.chain(&StateRoot(new.sigil.anchor), &root);
                     replacement.handoff = CoinHandoff::Coin(Box::new(
                         new.clone()
                             .complete(publication.clone(), chain, &MOCK)

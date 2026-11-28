@@ -191,14 +191,8 @@ pub fn payment(payments: &[(Address, Value)]) -> Payment {
     let mut vrpc = range_vrpc();
     vrpc.ingest_block(1, [bundle(&[sigil])]);
     let inclusion = vrpc.inclusion(sigil.nullifier()).expect("published");
-    let publication = Publication {
-        published_at: ledger_ref(&vrpc, &inclusion.root),
-        prefix: vrpc
-            .root_consistency_between(&StateRoot::genesis(), &inclusion.root)
-            .expect("a prefix")
-            .proof,
-        inclusion: inclusion.inclusion,
-    };
+    let prefix = vrpc.chain(&StateRoot::genesis(), &inclusion.root);
+    let publication = Publication::new(inclusion.inclusion, prefix);
     Payment {
         vrpc,
         id,
