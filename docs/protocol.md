@@ -314,7 +314,7 @@ fillers included, batch by batch), with the trees over them kept built: never
 serialised, built once when the state is opened (`AccountState::new`, which
 refuses lists that do not reproduce the record's roots, so `Wallet::build`
 refuses such a keyfile), and advanced with each transition. A send appends
-through the frontier the record holds (`PendingCoins::root_after_append`); a
+through the frontier the record holds (`Frontier::append`); a
 receive takes the ID's insertion proof, the gap leaf that holds it and the path
 of the next free position, and recomputes the root with the ID inserted
 (`ReceivedCoins::root_after_insert`), so the relation moves the root from the

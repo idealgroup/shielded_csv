@@ -99,9 +99,9 @@ is an alias of the tree serving it (`CountedTree<D>`, `IndexedTree<D>`,
 inclusion with the index read from the proof (`verify_inclusion_at`, and
 `verify_tip_inclusion` for the newest leaf), a prefix between roots
 (`verified_extension`, or `verify_consistency` without the count), absence
-(`verify_non_inclusion`), and the root after an append given the tree's
-frontier (`root_after_append`) or after an insert given an insertion proof
-(`root_after_insert`). The relations, the account state and the wallet name
+(`verify_non_inclusion`), and the root after an insert given an insertion
+proof (`root_after_insert`); a counted tree's frontier appends and gives its
+root itself (`Frontier::append`, `Frontier::root`). The relations, the account state and the wallet name
 the role, so swapping a tree changes an alias.
 
 An inclusion proof is therefore two levels (`ledger::SigilInclusion`, which
