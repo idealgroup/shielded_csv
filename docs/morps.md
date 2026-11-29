@@ -147,14 +147,14 @@ against this code, by who moves.
   sigil's BIP340 public nonce, not `hash_bytes(vk ‖ sig)` (compat doc §3.5,
   `object::sigil::SD`); the block leaf's `daHeight` is the block's ordinal
   under validator sequencing. No constraint reads any of them.
-- Reserve or drop the objects with no counterpart here: `coin_stmt` (`0x0D`),
-  `coin` (`0x18`), `coin_id::DEP` (`0x12`), `dep_nf` (`0x16`) and the
-  `ReceiveDeposit` transition. shielded_csv has no coin proof and no deposits
-  yet, and its spec credits a deposit coin with the ordinary Receive. Open.
+- Reserve or drop `coin_stmt` (`0x0D`) and `coin` (`0x18`): shielded_csv has
+  no coin proof. The deposit objects stay live: `coin_id::DEP` (`0x12`),
+  `dep_nf` (`0x16`) and `ReceiveDeposit` are the spec's deposit construction
+  ([spec](spec.md#deposit-account)), which shielded_csv has yet to implement.
 - Optional tightenings, where MORPS's circuit admits more than this code:
   ledger `N ≤ 4^16`, pending `N′ ≤ 4^6` and finalisations `F′ ≤ 4^12`, against
-  `4^D − 1` here. The native checks are stricter, so nothing is admitted that
-  should not be.
+  `4^D − 1` here (a deposit tree, never appended to, may fill all `4^6`). The
+  native checks are stricter, so nothing is admitted that should not be.
 
 **Confirmed compatible**
 
@@ -168,7 +168,10 @@ design doc §3.4), a ledger's over itself included, with its full path;
 finalisation; no Mint; `ξd = H_XI(nf ‖ cm ‖ anchor.root ‖ anchor.n)`; the
 received set keyed by the coin ID; three tiles a step with a gap of 0 admitted;
 the `H_FIN` leaf; the nullifier digest `H(0x29 ‖ key)`, so MORPS never sees a
-key or a signature; randomness from each call's 256-bit seed.
+key or a signature; randomness from each call's 256-bit seed; the deposit
+construction (`nf_dep`, `H_DEP`, zero constants, absent sigil fields as zero
+bytes, the coins' order and the anchor `ℓ`), whose tag the circuit reads as
+given.
 
 ## 8. The prover
 
