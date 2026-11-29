@@ -124,7 +124,9 @@ const LOCK_POLL: Duration = Duration::from_millis(2);
 /// Version 3 keeps the coin proof a pending coin's settlement completed, so
 /// its payout is re-decided with the verifier that holds the log.
 /// Version 4 drops Lightning claim state; older stores are refused as before.
-const STORE_FORMAT: u32 = 4;
+/// Version 5 holds claims and completed coins under consensus version 23: a
+/// coin is a prepare proof with its paths and publication, not a coin proof.
+const STORE_FORMAT: u32 = 5;
 const FORMAT_FILE: &str = "withdrawals.format";
 /// Largest claim body accepted: a handoff with its Merkle paths, and room
 /// for a PCD-sized proof.
@@ -2331,7 +2333,7 @@ mod tests {
         assert!(
             matches!(Store::<Mock>::open(Some(&dir), &MOCK, B), Err(error) if error.kind() == io::ErrorKind::InvalidData && error.to_string().contains("older bridge store format"))
         );
-        for older in [b"1\n", b"2\n", b"3\n"] {
+        for older in [b"1\n", b"2\n", b"3\n", b"4\n"] {
             std::fs::write(dir.join(FORMAT_FILE), older).unwrap();
             assert!(
                 matches!(Store::<Mock>::open(Some(&dir), &MOCK, B), Err(error) if error.kind() == io::ErrorKind::InvalidData && error.to_string().contains("incompatible bridge store format"))

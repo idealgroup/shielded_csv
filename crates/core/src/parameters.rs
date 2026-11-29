@@ -79,7 +79,14 @@ pub const EXCLUSION_TILES: usize = 3;
 // Version 21 removes the finalised index from account commitments.
 // Version 22 removes the Lightning withdrawal opening, its claim encoding and
 // hash domain 0x12; on-chain withdrawal hashes are unchanged.
-pub const CONSENSUS_VERSION: u32 = 22;
+// Version 23 lays proven objects out as MORPS records under side channel
+// 0x14 and every other hash under 0x15, makes every tree 4-ary of fixed
+// depth, names ledgers by `(root, count)` pairs, and proves an account by
+// the two-proof design: Exclude moves the anchor, Prepare replaces the
+// prepared sigil and coin proof, a Send appends 16 coins to a pending tree,
+// and each ratchet appends one finalisation to the history tree. It
+// changes every hash, root, proof and signature.
+pub const CONSENSUS_VERSION: u32 = 23;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);

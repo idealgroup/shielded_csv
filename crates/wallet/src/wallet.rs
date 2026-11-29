@@ -271,6 +271,13 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // the Lightning payout service. It no longer holds Lightning withdrawal
 // openings or pending payout state, and holds consensus version 22's ledger
 // roots.
+// Format 43 holds state under consensus version 23: the account record with
+// its pending and finalisation trees, every coin sent (fillers included)
+// and the finalisations in place of prepared sigils, coin proofs and
+// publications; every commitment, identifier and root changed. It keeps
+// format 42's notes, note-taking mailboxes and Lightning payments; the
+// coins a mailbox refused for want of their note are kept as sent coins,
+// not coin proofs.
 // Format 40 records the courier each card given with a payment names, and
 // keeps one record of each request a contact sent, with where its messages
 // were found, in place of the bounded received history, its decline queue
@@ -320,7 +327,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 /// The most opaque application data a wallet carries ([`Wallet::set_app_data`]).
 pub const MAX_APP_DATA_BYTES: usize = 64 * 1024;
 
-const KEYFILE_FORMAT: u32 = 42;
+const KEYFILE_FORMAT: u32 = 43;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Mailbox keys).
@@ -5471,7 +5478,7 @@ mod tests {
             ),
             (
                 5880,
-                "78151f5667e3579781a5e970f0a40a17d7e7bab6a2d0bdf54f731f32eab1ec4e".to_string()
+                "cdb4b2fa50458de6c79e49cf5d710dbb2ce363a2326faf1e10ec448490e90bd7".to_string()
             )
         );
     }
