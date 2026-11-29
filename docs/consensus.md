@@ -69,8 +69,11 @@ Three structures hang off that one root:
    and positions past it are empty. Answers "was this ever accepted?" →
    **finality**.
 2. **Window** (`Window`, depth 15) — an indexed tree of gap leaves
-   `H_GAP(key ‖ next)` over the nullifier digests `nf = H(0x29 ‖ key)` of the
-   last `uniqueness_window` (**B**) blocks, in arrival order: the retained
+   `H_GAP(key ‖ next)` over the nullifier digests of the last
+   `uniqueness_window` (**B**) blocks, in arrival order (a published sigil's
+   `nf = H(0x29 ‖ key)`, computed as it is accepted, or a deposit sigil's
+   `nf_dep`; each digest is its own key, and the sigil log, its index and every
+   lookup are keyed by it too, `Nullifier`): the retained
    blocks' nullifiers inserted into an empty tree, oldest block first. Ingest
    appends a block's nullifiers when no block leaves the window and rebuilds it
    from the retained blocks when one does. Its post-block root is in that
@@ -130,6 +133,23 @@ of its nodes and wallets computes from its configuration; no other network has
 it. The all-zero `StateRoot::empty()` is never a ledger root and survives only
 as the "untimed" sentinel on a coin that has not been finalised.
 
+A ledger configured with a **genesis deposit** (`LedgerConfig::genesis_deposit`,
+`[genesis_deposit] recipient, amount`; the spec's
+[genesis deposit](spec.md#genesis-deposit)) seeds block 1 right after the
+genesis leaf (`Ledger::seed_genesis`): the deposit sigil alone
+(`GenesisDeposit::record`), anchored at the genesis ledger, its nullifier
+`nf_dep(ℓ₀)` entering the window like any other. Its height is the scan start
+height under L1 sequencing, which such a ledger must set
+(`InvalidLedgerBounds::GenesisDepositUnplaced`), and 1 under validator
+sequencing. Every node builds it from its own configuration, so no DA payload
+or carried block holds it, and published sigils start in block 2. The deposit
+is not in the [network identity](#network-identity); a node configured with
+another computes another block 1 and so other roots, refuses the validator's
+blocks (their signed roots do not match), and refuses a data directory
+written under another (the sidecar records it). Its record has a zero nonce
+and no publisher (`SigilRecord::publisher` is `None`), and inclusion lookups
+serve it by its nullifier.
+
 Node shapes differ along exactly one axis, which `ledger/state.rs` makes
 type-level. Every `Ledger` owns the same `WindowState` (the window and the
 history tree), so **all shapes sign identical roots**. The `SigilStore` parameter decides
@@ -180,7 +200,7 @@ they outweigh the retained blocks; then the retained blocks are written to
 the next `blocks.<n+1>.log`, synced, the sidecar switched to it, and only
 then the old file removed. Open removes whichever of the two a crash left
 behind. An unbounded-retention archive never drops a block, so it never
-rewrites the log. This layout is sidecar format 24; a directory written in an
+rewrites the log. This layout is sidecar format 25; a directory written in an
 earlier format is refused like any other and re-synced, not migrated.
 The saved consensus is checked before opening the backing files, so
 incompatible root encodings are refused independently of the layout version.
@@ -584,8 +604,11 @@ the same origin. Incompatible protocol changes bump the consensus version.
 Independent deployments with the same consensus and pinned keys use distinct
 DA markers. Starting a fresh history with every input unchanged reuses the
 identity and genesis root, so wallets still accept the previous history’s root
-signatures under the same validator key. The L1 chain, scan origin and bridge
-script are outside the identity preimage.
+signatures under the same validator key. The L1 chain, scan origin, bridge
+script and genesis deposit are outside the identity preimage. The genesis
+deposit is deliberately so: it pays an account bound to the genesis ledger,
+which the identity fixes; block 1 binds it instead (see the
+[genesis leaf](#consensus-state-one-accumulator-block-structured) above).
 
 Tests and in-process fixtures can use the **unbound identity**, `H(0x2c)`.
 It lets one set of fixtures serve ledgers of every window. The node, CLI
@@ -597,7 +620,7 @@ root, account identity, address, commitment and signed root differs from
 consensus version 13, with the other format changes of version 14. The
 network identity also covers the consensus version, so each later version
 change gives a new genesis leaf and history. Nodes
-require sidecar format 24 and refuse incompatible data directories (exit 65),
+require sidecar format 25 and refuse incompatible data directories (exit 65),
 which are then re-synced.
 Wallets require keyfile format 43 and refuse older keyfiles without migration.
 In both sequencing modes a wallet needs the network's `marker`, windows and
@@ -1542,6 +1565,12 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
+Consensus version 24 keys the window, the sigil log and every lookup by
+nullifier digest and adds the genesis deposit in block 1. Ledger sidecar
+format 25 holds the digests and the genesis deposit, publisher index format
+11 the digests, bridge store format 6 (staging data directory `bridge-v6`)
+records with an optional publisher, and wallet keyfile and backup format 44
+each received coin's kind.
 Consensus version 23 moves every proven object onto MORPS's layouts, the
 4-ary trees, the account's records and the account and prepare proofs. Wallet
 keyfile and backup format 43 holds the new records, sent coins with their

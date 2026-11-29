@@ -13,12 +13,18 @@ proofs of the spec ([relations](spec.md#relations)): the account proof, which
 every account transition makes, and the prepare proof, the one proof a sender
 hands over.
 
-- `state_transition` holds the five account transitions, one module each:
+- `state_transition` holds the six account transitions, one module each:
   `genesis`, `exclude` (with its witness `Exclusion { to, chain, tiles }`, three
   tiles a step, `Exclusion::padded` repeating the first tile for a shorter
-  step), `outgoing_coin` (Send, sixteen slots), `ratchet` and `incoming_coin`
-  (Receive), plus `check_mint`, the demo's unbacked issuance, which only `Mock`
-  proves.
+  step), `outgoing_coin` (Send, sixteen slots), `ratchet`, `incoming_coin`
+  (Receive) and `deposit` (ReceiveDeposit, with its witness `DepositCoin {
+  ledger, deposits, coin, opening, inclusion }`: the ledger `ℓ` and deposit tree
+  `(R, N)` the deposit sigil is recomputed from (`claim::deposit`), the coin and
+  its path, and the sigil's inclusion in its block, the newest of the coin's
+  time; `DepositCoin::check` checks it from public data), plus `check_mint`,
+  the demo's unbacked issuance, which only `Mock` proves. ReceiveDeposit then
+  runs Receive's one credit (`incoming_coin::credit`) with the coin's ID
+  `H_DEP(seed)`.
 - `prepare` holds the prepare proof: `PrepareWitness::{Sigil, Finalised}` is
   its bit `f`, `PrepareStatement::{Sigil, Finalised}` the preimage of the one
   digest it states (`PrepareStatement::digest`: `H_PREP(ξd ‖ R ‖ N)` or the
@@ -38,12 +44,14 @@ newer. Exclude and Receive take one.
 
 The relations hold only the checks a proof system will arithmetize. The claimed
 record they check is built by an `AccountRecord` method (`send`, `receive`,
-`exclude`, `ratchet`, `mint`), which the relations also build their expected
+`receive_deposit`, `exclude`, `ratchet`, `mint`), which the relations also build their expected
 record with; the wallet reaches each through the `AccountState` method of the
 same name, which moves the state to that record in place, updating the coins,
 finalisations and trees the state keeps, and returns the witness the relation
 takes (the sixteen coins a Send appends, or the insertion proof a Receive was
-inserted under); `AccountState::undo` returns it to the record before. The
+inserted under), and keeps each received coin with its kind
+(`claim::coin::Received::{Sent, Deposit}`), which fixes the ID its received
+set holds; `AccountState::undo` returns it to the record before. The
 state also supplies the other witnesses (`received_absence`, `sent_opening`,
 `finalisation_opening`). A step past a tree's capacity is refused with a typed
 `BalanceError` (`PendingFull`, `FinalisationsFull`, `ReceivedFull`). Everything
@@ -53,7 +61,7 @@ vRPC responses and the mailbox key.
 
 The relations are the proof system's seam, the trait `AccountProver`: one prove
 method per transition (`genesis`, `mint`, `send`, `exclude`, `ratchet`,
-`receive`) and one for the prepare proof (`prepare`), and one decide method per
+`receive`, `receive_deposit`) and one for the prepare proof (`prepare`), and one decide method per
 proof kind (`verify_account`, `verify_prepared`). Every prove method takes a
 caller-supplied 256-bit `seed`, the one seed the prover's randomness is
 expanded from; `Mock` ignores it, tests pin it, and the wallet draws it from the

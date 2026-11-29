@@ -224,6 +224,12 @@ impl std::fmt::Display for Consensus {
 /// sequencing the pinned validator, which orders the blocks, and under L1
 /// sequencing always `0x00`. **Protocol format.**
 ///
+/// A ledger's genesis deposit
+/// ([`LedgerConfig::genesis_deposit`](crate::ledger::LedgerConfig::genesis_deposit))
+/// is deliberately not in it: the deposit pays an account bound to the
+/// genesis ledger, which this identity fixes, so the identity cannot name
+/// that account. Block 1 binds the deposit instead (`docs/consensus.md`).
+///
 /// The publisher is in it because the pinned key decides which bundles
 /// count and which key the ledger leaves attribute sigils to: two
 /// deployments alike in everything else but pinning different publishers

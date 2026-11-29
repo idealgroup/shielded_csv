@@ -127,7 +127,7 @@ The ledger advances in **L2 blocks** (Shielded CSV blocks), each containing at l
 | L2 block time | $T_{\mathsf{L2}}\ge T_{\mathsf{L1}}$; not a deployment parameter | A deployment parameter; may be shorter than $T_{\mathsf{L1}}$ |
 | Confirmation order | Preconfirmation → first L1 confirmation → L2 confirmation | Preconfirmation → L2 confirmation → first L1 confirmation |
 | Additional trust before L1 publication | No validator-chosen ordering; light clients still trust signed roots | Validator must make signed blocks available and avoid conflicting blocks |
-| Deposits | Defined in this version | Future work |
+| Deposits | Defined in this version | Future work, except the [genesis deposit](#genesis-deposit) |
 
 In either mode, senders submit to the [publisher](#publisher). Under L1 sequencing, the validator signs roots every full node can derive from L1; it does not order sigils. Under validator sequencing, the publisher runs with the validator and passes sigils to it.
 
@@ -518,7 +518,7 @@ $\mathsf{txid}$ is the transaction’s 32-byte hash in Bitcoin’s internal byte
 
 #### Deposit account
 
-Consider an L1 block with at least one deposit output, whose deposits enter the ledger in the L2 block at height $h$. Let $\ell$ be the ledger root at height $h-1$. That L2 block is the one derived from the L1 block; deposits are defined under L1 sequencing only (see [Future work](#future-work)). The block’s **deposit account state** $\Sigma_{\mathsf{dep}}$ is a function of $\ell$ and the block’s deposit outputs alone:
+Consider an L1 block with at least one deposit output, whose deposits enter the ledger in the L2 block at height $h$. Let $\ell$ be the ledger root at height $h-1$. That L2 block is the one derived from the L1 block; deposits are defined under L1 sequencing only (see [Future work](#future-work)), apart from the [genesis deposit](#genesis-deposit), which both modes carry. The block’s **deposit account state** $\Sigma_{\mathsf{dep}}$ is a function of $\ell$ and the block’s deposit outputs alone:
 
 * $\mathsf{nf}_{\mathsf{cur}}:=\mathsf{nf}_{\mathsf{dep}}(\ell)=\mathsf{H}_{\mathsf{DEP\_NF}}(\ell.\mathsf{root}\,\|\,\ell.N)$, a proven record. An account’s nullifier digest is an unproven hash of a key, so no account has a deposit nullifier and nobody can sign for one. Consensus and the receiver both compute it from $\ell$; it is never a free witness.
 * $\mathsf{nf}_{\mathsf{next}}:=0^{32}$. The account is never ratcheted, so it is unused.
@@ -537,7 +537,19 @@ $$
 \xi_{\mathsf{dep}}=\mathsf{H}_{\mathsf{XI}}(\mathsf{nf}_{\mathsf{dep}}(\ell)\,\|\,\mathsf{cm}(\Sigma_{\mathsf{dep}})\,\|\,\ell.\mathsf{root}\,\|\,\ell.N)
 $$
 
-as the first accepted sigil of block $h$, with leaf $\mathsf{H}_{\mathsf{SIGIL}}(\xi_{\mathsf{dep}}\,\|\,0^{32}\,\|\,0^{32})$: it has no signature and no publisher, and each absent field is 32 zero bytes. Consensus produces it from the L1 block, and every full node recomputes it. Its anchor is the root at height $h-1$, so it satisfies the anchor-age rule. Its nullifier is specific to $\ell$, so it never collides within the uniqueness window. No other sigil carries a deposit nullifier: consensus refuses a published sigil whose nullifier is one, and no account has one to sign with.
+as the first accepted sigil of block $h$, with leaf $\mathsf{H}_{\mathsf{SIGIL}}(\xi_{\mathsf{dep}}\,\|\,0^{32}\,\|\,0^{32})$: it has no signature and no publisher, and each absent field is 32 zero bytes. Consensus produces it from the L1 block, and every full node recomputes it. Its anchor is the root at height $h-1$, so it satisfies the anchor-age rule. Its nullifier is specific to $\ell$, so it never collides within the uniqueness window. No other sigil carries a deposit nullifier: consensus computes a published sigil's nullifier itself, as the unproven digest of the key it was signed with, so by construction it is never a proven $\mathsf{H}_{\mathsf{DEP\_NF}}$ digest, and no account has one to sign with.
+
+#### Genesis deposit
+
+A network may be configured with one **genesis deposit**, a coin of $\mathsf{amount}$ paying a $\mathsf{recipient}$ address, which funds a faucet. It is a deposit account and sigil as above with $\ell=\ell_0$, the genesis ledger, and one coin, whose seed is $\mathsf{depSeed}$ with the network identity in place of the txid and output 0,
+
+$$
+\mathsf{seed}=\mathsf{H}(0x30\,\|\,\mathsf{net}\,\|\,0_{\mathrm{le32}}),
+$$
+
+which no real outpoint's seed equals in practice. Its deposit sigil is alone in block 1, the block after the genesis leaf. Under L1 sequencing block 1 is at the network's scan start height, which a network with a genesis deposit must fix; under validator sequencing it is block 1 of the validator's numbering. Every full node builds block 1 from its configuration when it starts the ledger, so no DA payload carries it, and published sigils start in block 2.
+
+The genesis deposit is consensus configuration that every node reads, but it is not part of the [network identity](#parameters): the recipient is an address of an account bound to $\ell_0$, which the identity fixes, so the identity cannot name it. It is bound into the ledger instead: a node configured with another genesis deposit computes another block 1, hence other roots, and the validator's signed roots expose the mismatch. The recipient's account is an ordinary one, created by $\mathsf{Genesis}$ at $\ell_0$ before the network starts, and credits the coin with [ReceiveDeposit](#6-receive-deposit). The deposit, its recipient and its amount are public, as every deposit is.
 
 #### Invoices and payment requests
 
@@ -1130,7 +1142,7 @@ $R$, $N$ and the time are the same for every coin one sigil finalises. One $\pi_
 4. Constrain $0\le\mathsf{value}\le\mathsf{MAX\_MONEY}$. A Bitcoin output cannot exceed $\mathsf{MAX\_MONEY}$, which is no lower than Bitcoin’s own limit on an output’s value, so this always holds for a real deposit and no deposit is made unreceivable by it.
 5. The coin’s time is $\ell_{\mathsf{pub}}$.
 
-No prepare proof and no exclusion evidence are involved. No account has a deposit nullifier, and consensus refuses a published sigil carrying one, so the sigil enters a $\mathsf{sigilRoot}$ only by consensus inserting it from the L1 block. Consensus inserts one per block, under a nullifier specific to that block’s $\ell$, so no earlier publication of it can exist. The relation does not tie $\ell$ to the deposit block or check the coins’ order: a wrong $\ell$ or $(R,N)$ gives a $\xi_{\mathsf{dep}}$ consensus never inserted.
+No prepare proof and no exclusion evidence are involved. No account has a deposit nullifier, and consensus computes every published sigil's nullifier from its key, so the sigil enters a $\mathsf{sigilRoot}$ only by consensus inserting it from the L1 block or, for the genesis deposit, from its configuration. Consensus inserts one per block, under a nullifier specific to that block’s $\ell$, so no earlier publication of it can exist. The relation does not tie $\ell$ to the deposit block or check the coins’ order: a wrong $\ell$ or $(R,N)$ gives a $\xi_{\mathsf{dep}}$ consensus never inserted.
 
 > **Soundness note.** The commitment is binding and the blinding is fixed. A deposit tree other than the one consensus extracted from L1 therefore yields a different $\mathsf{cm}(\Sigma_{\mathsf{dep}})$, hence a sigil in no $\mathsf{sigilRoot}$. The check shows that the coin is one of the deposits consensus recorded for that block, and nothing more. Whether consensus extracted L1 faithfully is the audit described under the [deposit flow](#deposit-flow).
 
