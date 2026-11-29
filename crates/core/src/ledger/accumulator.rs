@@ -103,9 +103,9 @@ pub trait InclusionAccumulator: Accumulator {
 /// beside the root, and determines the root. The prover keeps it; a party
 /// whose state holds only the frontier appends through it.
 pub trait AppendOnlyAccumulator: InclusionAccumulator {
-    /// Proof that one root extends another by appended leaves; its default
-    /// is the proof that a root extends itself by none.
-    type ExtensionProof: Default;
+    /// Proof that one root extends another by appended leaves, a root
+    /// itself by none among them.
+    type ExtensionProof;
     /// What an append needs beside the root; its default is the empty
     /// tree's.
     type Frontier: Default;
@@ -119,12 +119,12 @@ pub trait AppendOnlyAccumulator: InclusionAccumulator {
 
     /// Proof that the tree after its first `to` leaves extends the tree
     /// after its first `from`; `None` unless
-    /// `from < to <= ` [`Self::leaf_count`].
+    /// `from <= to <= ` [`Self::leaf_count`].
     fn get_extension_proof(&self, from: u64, to: u64) -> Option<Self::ExtensionProof>;
 
     /// The number of leaves `new_root` extends `prev_root` by, if `proof`
-    /// shows it an append-only extension of it; `Some(0)` for equal roots
-    /// and the proof of no leaves.
+    /// shows it an append-only extension of it; `Some(0)` for a root over
+    /// itself.
     fn verified_extension(
         new_root: &Self::Root,
         prev_root: &Self::Root,
@@ -145,6 +145,14 @@ pub trait AppendOnlyAccumulator: InclusionAccumulator {
     /// opens under, as the proof states the tree's size. The root binds the
     /// size, so this holds of the root once [`Self::verify_inclusion`] does.
     fn proves_newest(proof: &Self::InclusionProof) -> bool;
+
+    /// The extension of a root over itself, from the opening of its newest
+    /// leaf `leaf`; `None` unless [`Self::proves_newest`] holds of it. It
+    /// verifies under the root the opening does.
+    fn reflexive_extension(
+        newest: &Self::InclusionProof,
+        leaf: &Self::Item,
+    ) -> Option<Self::ExtensionProof>;
 
     /// Whether `proof` opens `item` under `root` at `index` as the newest
     /// leaf of the tree `root` commits to.

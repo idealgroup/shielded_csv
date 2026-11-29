@@ -467,8 +467,8 @@ pub struct CountedPath {
 /// The tree of `from` leaves is a prefix of the tree of `to`
 /// (`docs/morps.md` §3): the paths of position `from` in both, which
 /// agree left of the path, and the older of which is empty right of it.
-/// The default is the proof of no leaves, which a root has over itself.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// A root has one over itself, of no leaves (`docs/consensus.md`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrefixProof {
     /// The older tree's count.
     pub from: u64,
@@ -672,7 +672,7 @@ impl<const D: usize> AppendOnlyAccumulator for CountedTree<D> {
     }
 
     fn get_extension_proof(&self, from: u64, to: u64) -> Option<PrefixProof> {
-        (from < to).then(|| self.0.prefix(from, to)).flatten()
+        self.0.prefix(from, to)
     }
 
     fn verified_extension(
@@ -680,9 +680,6 @@ impl<const D: usize> AppendOnlyAccumulator for CountedTree<D> {
         prev_root: &Digest,
         proof: &PrefixProof,
     ) -> Option<u64> {
-        if *proof == PrefixProof::default() {
-            return (new_root == prev_root).then_some(0);
-        }
         let (old, new) = proof.roots::<D>()?;
         (bound_root(&old, proof.from) == *prev_root && bound_root(&new, proof.to) == *new_root)
             .then(|| proof.to - proof.from)
@@ -690,6 +687,24 @@ impl<const D: usize> AppendOnlyAccumulator for CountedTree<D> {
 
     fn proves_newest(proof: &CountedPath) -> bool {
         proof.path.index.checked_add(1) == Some(proof.n)
+    }
+
+    /// From the frontier the newest path gives (`docs/consensus.md`).
+    fn reflexive_extension(newest: &CountedPath, leaf: &Digest) -> Option<PrefixProof> {
+        if !Self::proves_newest(newest) {
+            return None;
+        }
+        let frontier = Frontier::<D> {
+            path: newest.path.clone(),
+        }
+        .append(leaf)?;
+        Some(PrefixProof {
+            from: newest.n,
+            to: newest.n,
+            old: frontier.path.siblings.clone(),
+            new: frontier.path.siblings,
+            next: empty_root(0),
+        })
     }
 
     fn frontier(&self) -> Frontier<D> {
@@ -1119,7 +1134,7 @@ mod tests {
             tree.append(leaf(i));
         }
         for from in 0..30 {
-            for to in [from + 1, 30] {
+            for to in [from, from + 1, 30] {
                 let proof = tree.get_extension_proof(from, to).unwrap();
                 let (old, new) = (
                     tree.get_root_as_of(from).unwrap(),
@@ -1129,10 +1144,12 @@ mod tests {
                     CountedTree::<3>::verified_extension(&new, &old, &proof),
                     Some(to - from)
                 );
-                assert_eq!(
-                    CountedTree::<3>::verified_extension(&old, &new, &proof),
-                    None
-                );
+                if from < to {
+                    assert_eq!(
+                        CountedTree::<3>::verified_extension(&old, &new, &proof),
+                        None
+                    );
+                }
                 let lie = PrefixProof {
                     to: to + 1,
                     ..proof.clone()
@@ -1140,16 +1157,45 @@ mod tests {
                 assert_eq!(CountedTree::<3>::verified_extension(&new, &old, &lie), None);
             }
         }
+        // A root over itself takes the proof too: no paths prove nothing.
         let root = tree.get_root();
+        let empty = PrefixProof {
+            from: 30,
+            to: 30,
+            old: Vec::new(),
+            new: Vec::new(),
+            next: ZERO_DIGEST,
+        };
         assert_eq!(
-            CountedTree::<3>::verified_extension(&root, &root, &PrefixProof::default()),
-            Some(0)
-        );
-        let other = tree.get_root_as_of(3).unwrap();
-        assert_eq!(
-            CountedTree::<3>::verified_extension(&root, &other, &PrefixProof::default()),
+            CountedTree::<3>::verified_extension(&root, &root, &empty),
             None
         );
+    }
+
+    /// The extension of a root over itself, from its newest leaf's opening,
+    /// is the tree's; no older opening makes one.
+    #[test]
+    fn reflexive_extensions_from_the_newest_opening_are_the_trees() {
+        let mut tree = CountedTree::<2>::default();
+        for i in 0..15 {
+            tree.append(leaf(i));
+            let n = i + 1;
+            let newest = tree.get_inclusion_proof(&i).unwrap();
+            let proof = CountedTree::<2>::reflexive_extension(&newest, &leaf(i));
+            assert_eq!(proof, tree.get_extension_proof(n, n));
+            let root = tree.get_root();
+            assert_eq!(
+                CountedTree::<2>::verified_extension(&root, &root, &proof.unwrap()),
+                Some(0)
+            );
+            if i > 0 {
+                let older = tree.get_inclusion_proof(&(i - 1)).unwrap();
+                assert_eq!(
+                    CountedTree::<2>::reflexive_extension(&older, &leaf(i - 1)),
+                    None
+                );
+            }
+        }
     }
 
     /// An append through the frontier is the tree's, every step of the way,

@@ -73,7 +73,7 @@ pub(crate) fn check(
 mod tests {
     use super::*;
     use crate::account::AccountState;
-    use crate::ledger::{LedgerRef, accumulator::HistoryExtension};
+    use crate::ledger::LedgerRef;
     use crate::relations::AccountProver;
     use crate::resource::{id::IDSeed, value::Value};
     use crate::testing::{MOCK, SEED, chain_between, genesis_account_at, payment};
@@ -204,7 +204,7 @@ mod tests {
             refused(&account, &claimed, &swapped, &blind, &absence, &chain),
             violated("coin does not open in the prepared pending tree")
         );
-        let unchained = Chain::Within(HistoryExtension::default());
+        let unchained = chain_between(&pay.vrpc, &time, &time);
         assert_eq!(
             refused(&account, &claimed, &coin, &blind, &absence, &unchained),
             violated("coin's time is not on the account's chain")
@@ -223,7 +223,7 @@ mod tests {
         let mut received = account.clone();
         received.state = credited.record().clone();
         crate::testing::refresh_account_stub(&mut received);
-        let at_time = Chain::Extends(HistoryExtension::default());
+        let at_time = chain_between(&pay.vrpc, &time, &time);
         assert_eq!(
             refused(&received, &claimed, &coin, &blind, &absence, &at_time),
             violated("coin is not proven unreceived")

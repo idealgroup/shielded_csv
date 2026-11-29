@@ -680,8 +680,10 @@ state may lie either way round, and the Receive relation merges them in the
 order a prefix proof shows (`relations::Chain`): when the attested root is the
 coin's time and the wallet holds a newer one, the proof runs from the time to
 the wallet's ledger state (`Chain::Within`); otherwise from the wallet's ledger
-state to the time (`Chain::Extends`). Receiving a coin does not move the wallet
-to the tip. The prefix proof is fetched once, so a service that goes out
+state to the time (`Chain::Extends`). When they are the same ledger, a
+published coin's proof is derived from its publication's block, that ledger's
+newest, and a finalised coin's is asked of a service. Receiving a coin does
+not move the wallet to the tip. The prefix proof is fetched once, so a service that goes out
 between the check and the credit cannot leave the coin uncredited. The
 sender's countdown to a
 stale anchor asks for a proof of at most `A` blocks and reads a refusal as
@@ -756,7 +758,7 @@ next is asked.
 
 Two things are settled in the layer because no flow can be left to work them
 out alone. A current root is offered only together with the prefix proof
-from the root the wallet holds: services lag one another, a wallet that took a
+from the root the wallet holds, or as that root itself: services lag one another, a wallet that took a
 root from the archive may be ahead of its vRPC, and a root behind the wallet's
 is not one it can move onto, so the next service is asked. Each service names
 its root in a response of fixed size (the vRPC's window probe, the archive's

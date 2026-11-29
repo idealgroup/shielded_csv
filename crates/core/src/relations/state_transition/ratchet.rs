@@ -84,7 +84,7 @@ pub(crate) fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ledger::accumulator::HistoryExtension;
+    use crate::ledger::accumulator::{AppendOnlyAccumulator, History};
     use crate::relations::{AccountProver, prepare::PrepareWitness};
     use crate::testing::{MOCK, Payment, SEED, payment, refresh_account_stub};
 
@@ -170,8 +170,11 @@ mod tests {
             refused(&fin, sender, blind, &claimed, &pay.publication),
             violated("prepare proof is not of a prepared sigil")
         );
+        // The publication ledger over itself, from its newest block.
+        let block = &pay.publication.inclusion.block;
         let mut unchained = pay.publication.clone();
-        unchained.prefix = HistoryExtension::default();
+        unchained.prefix =
+            History::reflexive_extension(&block.history_proof, &block.leaf()).unwrap();
         assert_eq!(
             refused(&pay.prepared, sender, blind, &claimed, &unchained),
             violated("publication ledger does not extend the sigil's anchor")

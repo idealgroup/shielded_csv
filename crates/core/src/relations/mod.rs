@@ -148,7 +148,7 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
 /// Two ledgers on one chain, ordered by the prover — a witness bit of
 /// Exclude and Receive (`docs/morps.md` §5) — with
 /// the one prefix proof from the older to the newer. Prefix is reflexive, so
-/// either order holds equal ledgers with the proof of no leaves.
+/// either order holds equal ledgers with the ledger's proof over itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Chain {
     /// The other ledger extends the account's ledger state.

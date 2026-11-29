@@ -3836,7 +3836,7 @@ impl std::error::Error for WalletError {}
 mod tests {
     use super::*;
     use glass_core::hash::ZERO_DIGEST;
-    use glass_core::testing::Ranges;
+    use glass_core::testing::{Ranges, unchained};
 
     fn wallet(secret: u8) -> Wallet {
         wallet_with_window(secret, B)
@@ -5214,7 +5214,7 @@ mod tests {
         let root2 = ledger.root();
         let range = ledger.range_to(w.next_nullifier(), &w.anchor(), &root2);
         let to = range.range.tiles.last().unwrap().block.ledger();
-        let unchained = relations::Chain::Extends(HistoryExtension::default());
+        let unchained = relations::Chain::Extends(unchained());
         assert_eq!(
             w.clone().exclude(to, &range.range.tiles, unchained.clone()),
             Err(WalletError::UnchainableRoot)
@@ -5605,14 +5605,11 @@ mod tests {
         let wire: SentCoin = proof.to_string().parse().unwrap();
         assert_eq!(wire, proof);
         assert_eq!(wire.check(&alice.prover), Ok(published));
-        assert!(wire.anchor_is_attested(
-            &attest(publication.root),
-            &glass_core::ledger::accumulator::HistoryExtension::default()
-        ));
-        assert!(!wire.anchor_is_attested(
-            &attest(StateRoot::genesis()),
-            &glass_core::ledger::accumulator::HistoryExtension::default()
-        ));
+        // The time over itself, from the publication's block.
+        let block = &publication.inclusion.block;
+        let itself = History::reflexive_extension(&block.history_proof, &block.leaf()).unwrap();
+        assert!(wire.anchor_is_attested(&attest(publication.root), &itself));
+        assert!(!wire.anchor_is_attested(&attest(StateRoot::genesis()), &itself));
         credit(&mut bob, &archive, &wire).unwrap();
         assert_eq!(bob.balance(), Value(3));
         assert_eq!(bob.received_coins(), &[finalised[0]]);
@@ -5768,11 +5765,7 @@ mod tests {
         archive.ingest_block(1, [bundle(&[other])]);
         let publication = archive.inclusion(other.nullifier()).unwrap();
         assert_eq!(
-            w.ratchet(
-                &publication,
-                &attest(publication.root),
-                &HistoryExtension::default(),
-            ),
+            w.ratchet(&publication, &attest(publication.root), &unchained(),),
             Err(WalletError::NotOurPublication)
         );
         assert!(w.ratchet_pending());
@@ -5793,20 +5786,12 @@ mod tests {
         let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
 
         assert_eq!(
-            w.ratchet(
-                &publication,
-                &attest(StateRoot::genesis()),
-                &HistoryExtension::default(),
-            ),
+            w.ratchet(&publication, &attest(StateRoot::genesis()), &unchained(),),
             Err(WalletError::PublicationRejected)
         );
         let someone_elses = archive.inclusion(sigil(1).nullifier()).unwrap();
         assert_eq!(
-            w.ratchet(
-                &someone_elses,
-                &attest(someone_elses.root),
-                &HistoryExtension::default(),
-            ),
+            w.ratchet(&someone_elses, &attest(someone_elses.root), &unchained(),),
             Err(WalletError::PublicationRejected)
         );
         assert!(w.ratchet_pending());
@@ -5852,7 +5837,7 @@ mod tests {
         assert_eq!(again.root, publication.root);
         // Refused before any consistency proof is read.
         assert_eq!(
-            alice.ratchet(&again, &attest(again.root), &HistoryExtension::default(),),
+            alice.ratchet(&again, &attest(again.root), &unchained()),
             Err(WalletError::AlreadyRatcheted)
         );
         assert_eq!(alice.ratcheted().len(), 1);
@@ -6055,11 +6040,7 @@ mod tests {
         let root1 = at_one.root;
         // Without the chain from 1 to 2, or with an unrelated one, refused.
         assert_eq!(
-            w.ratchet(
-                &publication,
-                &attest(publication.root),
-                &HistoryExtension::default(),
-            ),
+            w.ratchet(&publication, &attest(publication.root), &unchained(),),
             Err(WalletError::UnchainableRoot)
         );
         let unrelated = archive
@@ -6151,15 +6132,16 @@ mod tests {
         assert_eq!(bob.ledger_state(), root1);
 
         // Ratcheted on, the account moves again: it is anchored at its own
-        // block, which is the coin's time, so the coin needs no chain.
+        // block, which is the coin's time, so the coin chains it over itself.
         let publication_b = archive.inclusion(tx_b.sigil.nullifier()).unwrap();
         bob.ratchet(&publication_b, &attest(publication_b.root), &advance.proof)
             .unwrap();
         assert_eq!(bob.anchor(), publication_b.root);
         assert_eq!(Some(bob.state.record().anchor), proof.time());
+        let time = StateRoot::of(&proof.time().unwrap());
         bob.receive_proof(
             &proof,
-            &relations::Chain::Extends(HistoryExtension::default()),
+            &relations::Chain::Extends(archive.chain(&time, &time)),
         )
         .unwrap();
         assert_eq!(bob.balance(), Value(7));
@@ -6195,13 +6177,14 @@ mod tests {
         let root2 = publication.root;
         let proof = alice.coin_proof(&CoinCode::new(&coin)).unwrap();
 
-        // Bob holds root 1, before the coin's time: the identity chains
-        // nothing, and the forward proof moves him onto the coin's time.
+        // Bob holds root 1, before the coin's time: root 1 over itself
+        // chains nothing, and the forward proof moves him onto the coin's
+        // time.
         bob.set_ledger_state(ledger_of(archive.ledger(), &root1));
         assert_eq!(
             bob.receive_proof(
                 &proof,
-                &relations::Chain::Extends(HistoryExtension::default())
+                &relations::Chain::Extends(archive.chain(&root1, &root1))
             ),
             Err(WalletError::UnchainableRoot)
         );
@@ -6269,7 +6252,7 @@ mod tests {
         assert_eq!(
             bob.receive_proof(
                 &proof,
-                &relations::Chain::Within(HistoryExtension::default())
+                &relations::Chain::Within(archive.chain(&root2, &root2))
             ),
             Err(WalletError::UnchainableRoot)
         );
@@ -6313,7 +6296,7 @@ mod tests {
         );
         assert_eq!(bob.balance(), Value(3));
 
-        // A wallet exactly at the coin's time needs no proof.
+        // A wallet exactly at the coin's time chains it over itself.
         let mut carol = wallet_with_window(3, archive.window());
         let (coin_c, tx_c) = pay_on(&mut alice, &archive, carol.address(), Value(2));
         archive.ingest_block(3, [bundle(&[tx_c.sigil])]);
@@ -6327,10 +6310,11 @@ mod tests {
             .unwrap();
         let proof_c = alice.coin_proof(&CoinCode::new(&coin_c)).unwrap();
         carol.set_ledger_state(publication_c.inclusion.block.ledger());
+        let time = StateRoot::of(&proof_c.time().unwrap());
         carol
             .receive_proof(
                 &proof_c,
-                &relations::Chain::Extends(HistoryExtension::default()),
+                &relations::Chain::Extends(archive.chain(&time, &time)),
             )
             .unwrap();
         assert_eq!(carol.balance(), Value(2));
@@ -7183,7 +7167,7 @@ mod tests {
             w.clone().exclude(
                 to,
                 &range.range.tiles,
-                relations::Chain::Extends(HistoryExtension::default())
+                relations::Chain::Extends(unchained())
             ),
             Err(WalletError::UnchainableRoot)
         );

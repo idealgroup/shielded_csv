@@ -70,7 +70,7 @@ use glass_core::claim::sigil::{Nullifier, Sigil, verify_receipt};
 use glass_core::claim::withdrawal::{PolicyError, WithdrawalOpening, verify_acknowledgement};
 use glass_core::hash::{Digest, Untagged, ZERO_DIGEST, hash};
 use glass_core::ledger::{
-    LedgerRef, StateRoot,
+    BlockCommitment, LedgerRef, StateRoot,
     accumulator::{AppendOnlyAccumulator, History, HistoryExtension},
 };
 use glass_core::lightning::parse_lightning_invoice;
@@ -86,7 +86,7 @@ use glass_core::resource::{
 };
 use glass_core::validator::AttestedRoot;
 use glass_core::vrpc::{InclusionResponse, InclusionStart, RangeNonInclusionResponse};
-use proofs::{Proofs, Sought};
+use proofs::{Onto, Proofs, Sought};
 
 /// A publication bound to both authenticated history and the requested start.
 struct LocatedPublication {
@@ -5682,9 +5682,7 @@ impl<P: AccountProver> WalletService<P> {
             self.network.consensus.uniqueness_window,
         )?;
         // The range ends at the root the validator attested; the sigil anchors there.
-        let advance = self
-            .catch_up(proofs, &range, &extension.consistency, extension.via)
-            .await?;
+        let advance = self.catch_up(proofs, &range, &extension.onto).await?;
         Ok(Checks {
             ledger_state: advance,
             tip_height: range.tip_height,
@@ -5699,17 +5697,16 @@ impl<P: AccountProver> WalletService<P> {
     /// step but the last ends at the ledger its last tile is the newest of
     /// ([`BlockCommitment::ledger`]), over a range to that ledger the
     /// services serve, which opens its tiles under it; the last takes
-    /// `range`'s own tiles. `consistency` (served `via`) chains the ledger
-    /// state held to the range's end, for a catch-up of one step; a step
-    /// after another is chained by a proof fetched for it.
+    /// `range`'s own tiles. `onto` places the range's end against the
+    /// ledger state held, for a catch-up of one step; any other step is
+    /// chained by [`Self::chain_onto`].
     ///
     /// [`BlockCommitment::ledger`]: glass_core::ledger::BlockCommitment::ledger
     async fn catch_up(
         &mut self,
         proofs: &Proofs,
         range: &RangeNonInclusionResponse,
-        consistency: &HistoryExtension,
-        via: Source,
+        onto: &Onto,
     ) -> Result<LedgerStateAdvance, Error> {
         let tiles = &range.range.tiles;
         let held = self.wallet.ledger_state();
@@ -5724,7 +5721,6 @@ impl<P: AccountProver> WalletService<P> {
         }
         let nullifier = self.wallet.next_nullifier();
         let uniqueness_window = self.network.consensus.uniqueness_window;
-        let mut via = via;
         let mut start = 0;
         while tiles.len() - start > EXCLUSION_TILES {
             let to = tiles[start + EXCLUSION_TILES - 1].block.ledger();
@@ -5736,26 +5732,53 @@ impl<P: AccountProver> WalletService<P> {
                         && step.verify(&nullifier, &anchor, uniqueness_window)
                 })
                 .await?;
-            let (chain, from) = self.chain_to(proofs, &to).await?;
+            let newest = &step
+                .range
+                .tiles
+                .last()
+                .expect("a verified range has tiles")
+                .block;
+            let (chain, _) = self.chain_onto(proofs, newest).await?;
             self.wallet.exclude(to, &step.range.tiles, chain)?;
-            (via, start) = (from, start + EXCLUSION_TILES);
+            start += EXCLUSION_TILES;
         }
-        let chain = if start == 0 {
-            relations::Chain::Extends(consistency.clone())
-        } else {
-            let (chain, from) = self.chain_to(proofs, &to).await?;
-            via = from;
-            chain
+        let (chain, via) = match onto {
+            Onto::Extends { proof, via } if start == 0 => {
+                (relations::Chain::Extends(proof.clone()), Some(*via))
+            }
+            _ => {
+                let newest = &tiles.last().expect("a verified range has tiles").block;
+                self.chain_onto(proofs, newest).await?
+            }
         };
         self.wallet.exclude(to, &tiles[start..], chain)?;
-        Ok(if StateRoot::of(&to) == held {
-            LedgerStateAdvance::Unchanged
-        } else {
-            LedgerStateAdvance::Advanced {
+        // A chain derived here is of the ledger state over itself.
+        Ok(match via {
+            Some(via) if StateRoot::of(&to) != held => LedgerStateAdvance::Advanced {
                 to: StateRoot::of(&to),
                 via,
-            }
+            },
+            _ => LedgerStateAdvance::Unchanged,
         })
+    }
+
+    /// [`Self::chain_to`] the ledger `newest` is the newest block of, with
+    /// the service that served it. When that ledger is the ledger state, the
+    /// chain is derived from `newest`'s opening, and no service is asked or
+    /// named.
+    async fn chain_onto(
+        &self,
+        proofs: &Proofs,
+        newest: &BlockCommitment,
+    ) -> Result<(relations::Chain, Option<Source>), Error> {
+        let to = newest.ledger();
+        if self.wallet.ledger() == to
+            && let Some(proof) = History::reflexive_extension(&newest.history_proof, &newest.leaf())
+        {
+            return Ok((relations::Chain::Extends(proof), None));
+        }
+        let (chain, via) = self.chain_to(proofs, &to).await?;
+        Ok((chain, Some(via)))
     }
 
     /// How the ledger `to` sits against the wallet's ledger state, by a
@@ -5768,13 +5791,7 @@ impl<P: AccountProver> WalletService<P> {
         to: &LedgerRef,
     ) -> Result<(relations::Chain, Source), Error> {
         let held = self.wallet.ledger();
-        if held == *to {
-            return Ok((
-                relations::Chain::Extends(HistoryExtension::default()),
-                Source::Vrpc,
-            ));
-        }
-        if held.n < to.n {
+        if held.n <= to.n {
             let (proof, via) = proofs
                 .consistency(&StateRoot::of(&held), &StateRoot::of(to))
                 .await?;
@@ -5854,10 +5871,13 @@ impl<P: AccountProver> WalletService<P> {
         let held = self.wallet.ledger_state();
         // Each chain is reported as from the service that gave it, which
         // need not be the range's.
-        let (onto_tip, chained_by) = match chains.into_iter().find(|(from, ..)| *from == held) {
-            _ if held == tip => (HistoryExtension::default(), via),
-            Some((_, chain, chained_by)) => (chain, chained_by),
-            None => proofs.consistency(&held, &tip).await?,
+        let onto_tip = match chains.into_iter().find(|(from, ..)| *from == held) {
+            _ if held == tip => Onto::Held,
+            Some((_, proof, via)) => Onto::Extends { proof, via },
+            None => {
+                let (proof, via) = proofs.consistency(&held, &tip).await?;
+                Onto::Extends { proof, via }
+            }
         };
         let signed = self.wallet.clone();
         let abandoned = self.wallet.abandon_dead_finalisation(
@@ -5868,10 +5888,7 @@ impl<P: AccountProver> WalletService<P> {
         );
         // The state is signed again at the tip, caught up onto it.
         let replaced = match abandoned {
-            Ok(()) => {
-                self.catch_up(&proofs, &lifetime, &onto_tip, chained_by)
-                    .await
-            }
+            Ok(()) => self.catch_up(&proofs, &lifetime, &onto_tip).await,
             Err(e) => Err(e.into()),
         };
         let advance = match replaced {
@@ -8111,8 +8128,10 @@ impl<P: AccountProver> WalletService<P> {
     /// place it against the wallet's ledger state: the [`Chain`] the Receive
     /// merges the two by, and the advance it makes, onto the coin's time
     /// when that is newer. Nothing to check when the time is the very root
-    /// this wallet already trusts. Otherwise the time is attested in one of
-    /// two ways. With an attestation of it, which the caller verified
+    /// this wallet already trusts: a coin published there chains it over
+    /// itself from its publication's block, the ledger's newest, and any
+    /// other coin by a proof a service serves. Otherwise the time is
+    /// attested in one of two ways. With an attestation of it, which the caller verified
     /// (`attested`), nothing more is asked of any service about it. Without
     /// one, a current root attested by the validator that extends the one
     /// this wallet holds ([`Proofs::tip`]) must be the time or provably
@@ -8132,10 +8151,25 @@ impl<P: AccountProver> WalletService<P> {
         let time = proof.time().ok_or(WalletError::CoinProofRejected)?;
         let anchor = StateRoot::of(&time);
         if self.wallet.ledger_state() == anchor {
-            return Ok((
-                LedgerStateAdvance::Unchanged,
-                relations::Chain::Extends(HistoryExtension::default()),
-            ));
+            let published = proof
+                .publication
+                .as_ref()
+                .filter(|publication| publication.published_at == time)
+                .and_then(|publication| {
+                    let block = &publication.inclusion.block;
+                    History::reflexive_extension(&block.history_proof, &block.leaf())
+                });
+            let chain = match published {
+                Some(proof) => relations::Chain::Extends(proof),
+                None => {
+                    let proofs = self.proofs()?.ok_or(Error::MissingConfig(
+                        "vrpc and validator_url are required: a coin finalised in the ledger \
+                         this wallet holds is chained to it by a proof a service serves",
+                    ))?;
+                    self.chain_to(&proofs, &time).await?.0
+                }
+            };
+            return Ok((LedgerStateAdvance::Unchanged, chain));
         }
         let proofs = self.proofs()?.ok_or(Error::MissingConfig(
             "vrpc and validator_url are required: the coin's anchor is not the root this wallet \
@@ -8173,16 +8207,12 @@ impl<P: AccountProver> WalletService<P> {
                  extends — not crediting",
             )
         };
-        if let Some(attested) = attested.filter(|attested| attested.root() == *anchor) {
-            return proof
-                .anchor_is_attested(&attested, &HistoryExtension::default())
-                .then_some(None)
-                .ok_or_else(unattested);
+        // An attestation of the time itself attests it.
+        if attested.is_some_and(|attested| attested.root() == *anchor) {
+            return Ok(None);
         }
         let consistency = match proofs.tip(&self.wallet.ledger_state()).await {
-            Ok(extension) if extension.tip.root() == *anchor => {
-                Ok((extension, HistoryExtension::default()))
-            }
+            Ok(extension) if extension.tip.root() == *anchor => return Ok(None),
             Ok(extension) => match proofs.consistency(anchor, &extension.tip.root()).await {
                 Ok((consistency, _)) => Ok((extension, consistency)),
                 // No service chains the anchor to this tip: a wallet whose
@@ -8205,13 +8235,7 @@ impl<P: AccountProver> WalletService<P> {
             // asked to attest the anchor itself.
             Err(_) => match self.chain_from(proofs, anchor).await {
                 Some(chain) => Ok(Some(chain)),
-                None => {
-                    let attested = proofs.attest(anchor).await?;
-                    proof
-                        .anchor_is_attested(&attested, &HistoryExtension::default())
-                        .then_some(None)
-                        .ok_or_else(unattested)
-                }
+                None => proofs.attest(anchor).await.map(|_| None),
             },
         }
     }

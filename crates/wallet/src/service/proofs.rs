@@ -71,11 +71,39 @@ use glass_core::vrpc::{
 pub(super) struct Extension {
     /// The root, attested.
     pub(super) tip: AttestedRoot,
-    /// The consistency proof from the root held to `tip`: the identity when
-    /// they are the same root. Verified, as [`Proofs::consistency`]'s is.
-    pub(super) consistency: HistoryExtension,
-    /// The service the consistency proof is from.
-    pub(super) via: Source,
+    /// How `tip` stands to the root held.
+    pub(super) onto: Onto,
+}
+
+/// How a root stands to the one a wallet holds.
+pub(super) enum Onto {
+    /// It is the root held.
+    Held,
+    /// It extends the root held by `proof`, verified as
+    /// [`Proofs::consistency`]'s is, which `via` served.
+    Extends {
+        proof: HistoryExtension,
+        via: Source,
+    },
+}
+
+impl Onto {
+    /// The blocks the root is past the one held, `held`, to the root `tip`;
+    /// an error, `invalid`, if the proof shows no extension.
+    fn blocks(
+        &self,
+        held: &StateRoot,
+        tip: &StateRoot,
+        invalid: &'static str,
+    ) -> Result<u64, Error> {
+        match self {
+            Self::Held => Ok(0),
+            Self::Extends { proof, .. } => {
+                History::verified_extension(&tip.digest(), &held.digest(), proof)
+                    .ok_or(Error::InvalidProof(invalid))
+            }
+        }
+    }
 }
 
 /// A range non-inclusion proof from a root to an attested one, verified
@@ -377,14 +405,11 @@ impl Proofs {
             if let Some(reach) = asked.answer(reach) {
                 let age = match reach {
                     Reach::TooFar => return Ok(limit),
-                    Reach::Extends(extension) => History::verified_extension(
-                        &extension.tip.root().digest(),
-                        &held.digest(),
-                        &extension.consistency,
-                    )
-                    .ok_or(Error::InvalidProof(
+                    Reach::Extends(extension) => extension.onto.blocks(
+                        held,
+                        &extension.tip.root(),
                         "invalid publication tip consistency proof",
-                    ))?,
+                    )?,
                 };
                 if age >= limit {
                     return Ok(limit);
@@ -435,21 +460,20 @@ impl Proofs {
         tip: AttestedRoot,
         max: Option<u64>,
     ) -> Result<Reach, Error> {
-        let (consistency, via) = if tip.root() == *held {
-            (HistoryExtension::default(), Source::Vrpc)
-        } else if let Some(max) = max {
-            match self.consistency_within(held, &tip.root(), max).await? {
-                Some(chain) => chain,
-                None => return Ok(Reach::TooFar),
-            }
+        let onto = if tip.root() == *held {
+            Onto::Held
         } else {
-            self.consistency(held, &tip.root()).await?
+            let (proof, via) = if let Some(max) = max {
+                match self.consistency_within(held, &tip.root(), max).await? {
+                    Some(chain) => chain,
+                    None => return Ok(Reach::TooFar),
+                }
+            } else {
+                self.consistency(held, &tip.root()).await?
+            };
+            Onto::Extends { proof, via }
         };
-        Ok(Reach::Extends(Extension {
-            tip,
-            consistency,
-            via,
-        }))
+        Ok(Reach::Extends(Extension { tip, onto }))
     }
 
     /// A root-consistency proof from root `from` to root `to`, addressed by
@@ -680,12 +704,9 @@ impl Proofs {
         uniqueness_window: u32,
     ) -> Result<(RangeNonInclusionResponse, Extension), Error> {
         let reach = |extension: &Extension| {
-            History::verified_extension(
-                &extension.tip.root().digest(),
-                &held.digest(),
-                &extension.consistency,
-            )
-            .ok_or(Error::InvalidProof("invalid tip consistency proof"))
+            extension
+                .onto
+                .blocks(held, &extension.tip.root(), "invalid tip consistency proof")
         };
         // Every configured service names its tip: one that names none may
         // be the one that has seen what another has not.
@@ -894,8 +915,13 @@ impl Proofs {
         let attested = self
             .attested(&proof.root, response.attestation.as_ref())
             .await?;
+        // The root over itself, from the publication's block, its newest.
+        let block = &proof.inclusion.block;
         let chained = if start.root() == proof.root {
-            Ok(Some(HistoryExtension::default()))
+            Ok(History::reflexive_extension(
+                &block.history_proof,
+                &block.leaf(),
+            ))
         } else if let Some(max) = max_gap {
             self.consistency_within(&start.root(), &proof.root, max.into())
                 .await

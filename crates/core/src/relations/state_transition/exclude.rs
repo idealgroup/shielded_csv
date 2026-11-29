@@ -131,7 +131,7 @@ pub(crate) fn check(
 mod tests {
     use super::*;
     use crate::claim::sigil::Nullifier;
-    use crate::ledger::accumulator::{AppendOnlyAccumulator, HistoryExtension};
+    use crate::ledger::accumulator::AppendOnlyAccumulator;
     use crate::relations::AccountProver;
     use crate::testing::{
         SEED, bundle, chain_between, genesis_account_at, ledger_ref, sigil, sigil_anchored,
@@ -237,7 +237,7 @@ mod tests {
         let vrpc = vrpc(12);
         let to = at(&vrpc, 13);
         let tiles = [3, 7, 11, 12].map(|ordinal| tile(&vrpc, key(), ordinal, &to));
-        let chain = Chain::Extends(HistoryExtension::default());
+        let chain = chain_between(&vrpc, &to, &to);
         let padded = Exclusion::padded(to, chain.clone(), &tiles[3..]).unwrap();
         assert_eq!(
             padded.tiles,
@@ -357,8 +357,9 @@ mod tests {
             refused(&stale, &good, &claim),
             violated("account validity proof does not verify")
         );
+        // A real prefix proof, of the step's ledger over itself.
         let unchained = Exclusion {
-            chain: Chain::Extends(HistoryExtension::default()),
+            chain: chain_between(&vrpc, &middle, &middle),
             ..good.clone()
         };
         assert_eq!(

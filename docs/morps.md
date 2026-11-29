@@ -156,21 +156,14 @@ against this code, by who moves.
   `4^D − 1` here. The native checks are stricter, so nothing is admitted that
   should not be.
 
-**shielded_csv, owed**
-
-- A prefix proof between equal ledgers is the empty
-  `PrefixProof::default()`, which `verified_extension` accepts as a special
-  case. MORPS's prefix gadget needs the full path, which it accepts for a
-  ledger against itself, so such a step (a Receive whose coin's time is the
-  receiver's ledger state, say) cannot be witnessed yet.
-
 **Confirmed compatible**
 
 The proven record format (`0x14`, the bare 128-byte payload, the kind word at
 bytes 120–127, untagged 4-ary nodes); every record layout and kind byte; the
 other depths; capacities of `4^D − 1` (append trees) and `4^D − 2` (indexed
 trees); an indexed insert at the stored count; the prefix proof algorithm (the
-design doc §3.4); `B` fixed by the key; Ratchet binding the finalisation's
+design doc §3.4), a ledger's over itself included, with its full path;
+`B` fixed by the key; Ratchet binding the finalisation's
 `(R, N)` through `P`; Genesis's `ℓ.N ≥ 1`; `P` with `f = true` at any past
 finalisation; no Mint; `ξd = H_XI(nf ‖ cm ‖ anchor.root ‖ anchor.n)`; the
 received set keyed by the coin ID; three tiles a step with a gap of 0 admitted;

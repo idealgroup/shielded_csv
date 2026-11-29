@@ -12227,7 +12227,6 @@ async fn imported_pending_keyfile_without_sent_history_keeps_its_publication_ide
 /// entry available when the proof service recovers, without reopening a wallet.
 #[tokio::test]
 async fn a_bad_node_consistency_proof_does_not_consume_a_courier_payment() {
-    use glass_core::ledger::accumulator::HistoryExtension;
     use glass_core::vrpc::RootConsistencyResponse;
     use glass_wallet::transport::{BoxFuture, Response, Transport, TransportError};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -12258,7 +12257,7 @@ async fn a_bad_node_consistency_proof_does_not_consume_a_courier_payment() {
                 if url.contains(&self.path) && self.bad.swap(false, Ordering::SeqCst) {
                     let mut proof: RootConsistencyResponse =
                         wire::decode_exact(&response.body).unwrap();
-                    proof.proof = HistoryExtension::default();
+                    proof.proof = glass_core::testing::unchained();
                     response.body = wire::encode(&proof);
                 }
                 Ok(response)
@@ -14369,7 +14368,7 @@ impl glass_wallet::transport::Transport for PendingProofFault {
             {
                 let mut proof: RootConsistencyResponse =
                     wire::decode_exact(&response.body).unwrap();
-                proof.proof = glass_core::ledger::accumulator::HistoryExtension::default();
+                proof.proof = glass_core::testing::unchained();
                 response.body = wire::encode(&proof);
                 return Ok(response);
             }
@@ -14463,7 +14462,7 @@ impl glass_wallet::transport::Transport for PendingProofFault {
             } else if self.mode.starts_with("/consistency-roots/") && url.contains(&self.mode) {
                 let mut proof: RootConsistencyResponse =
                     wire::decode_exact(&response.body).unwrap();
-                proof.proof = glass_core::ledger::accumulator::HistoryExtension::default();
+                proof.proof = glass_core::testing::unchained();
                 response.body = wire::encode(&proof);
             }
             Ok(response)

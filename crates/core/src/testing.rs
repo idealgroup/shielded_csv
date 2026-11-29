@@ -8,7 +8,7 @@ use crate::archive::Archive;
 use crate::claim::coin::{Coin, PendingCoin};
 use crate::claim::sigil::{AccountStateCommitment, Nullifier, PublisherKey, Sigil, encode_bundle};
 use crate::hash::ZERO_DIGEST;
-use crate::ledger::accumulator::HistoryExtension;
+use crate::ledger::accumulator::{AppendOnlyAccumulator, History, HistoryExtension};
 use crate::ledger::batch::L2Block;
 use crate::ledger::{Archival, HistoricalNonInclusion, Ledger, LedgerRef, SigilStore, StateRoot};
 use crate::parameters::SEND_SLOTS;
@@ -414,6 +414,15 @@ impl Ranges for Ledger<Archival> {
     fn window(&self) -> u32 {
         self.config().consensus.uniqueness_window
     }
+}
+
+/// A real prefix proof that chains no ledger: the empty history's over
+/// itself, which every ledger, holding its genesis block, has grown past. A
+/// chain's tamper.
+pub fn unchained() -> HistoryExtension {
+    History::default()
+        .get_extension_proof(0, 0)
+        .expect("the empty history is a prefix of itself")
 }
 
 /// How `other` stands against `held`, both ledgers of `ranges`: by its

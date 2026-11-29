@@ -2671,19 +2671,17 @@ impl<I: SigilStore> Ledger<I> {
     }
 
     /// [`Self::history_consistency_proof`] between two roots this history
-    /// has had — the identity proof when they are the same root. `None` if
-    /// either root is unknown or `to` is earlier than `from`.
+    /// has had, or a root and itself. `None` if either root is
+    /// unknown or `to` is earlier than `from`.
     pub fn history_consistency_between_roots(
         &self,
         from: &Digest,
         to: &Digest,
     ) -> Option<HistoryExtension> {
-        let from_leaves = self.history_leaf_count_of(from)?;
-        let to_leaves = self.history_leaf_count_of(to)?;
-        if from_leaves == to_leaves {
-            return Some(HistoryExtension::default());
-        }
-        self.history_consistency_proof(from_leaves, to_leaves)
+        self.history_consistency_proof(
+            self.history_leaf_count_of(from)?,
+            self.history_leaf_count_of(to)?,
+        )
     }
 
     /// The prover inputs for a range's tiles ([`serving::range_non_inclusion`]).

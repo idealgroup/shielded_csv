@@ -77,10 +77,9 @@ impl std::fmt::Display for ConsistencyRefusal {
 impl std::error::Error for ConsistencyRefusal {}
 
 impl<I: SigilStore> Ledger<I> {
-    /// A prefix proof between two roots this history has had, spanning at
-    /// most `max_leaves` appended leaves: two index lookups and two paths,
-    /// `O(D)` hashes whatever the gap. The identity when the roots are the
-    /// same.
+    /// A prefix proof between two roots this history has had, or a root and
+    /// itself, spanning at most `max_leaves` appended leaves: two index
+    /// lookups and two paths, `O(D)` hashes whatever the gap.
     pub fn history_consistency_within(
         &self,
         from: &Digest,
@@ -92,9 +91,6 @@ impl<I: SigilStore> Ledger<I> {
                 .ok_or(ConsistencyRefusal::NoSuchRoots)
         };
         let (from_leaves, to_leaves) = (leaves_at(from)?, leaves_at(to)?);
-        if from_leaves == to_leaves {
-            return Ok(HistoryExtension::default());
-        }
         let leaves = to_leaves
             .checked_sub(from_leaves)
             .ok_or(ConsistencyRefusal::NoSuchRoots)?;
@@ -455,12 +451,11 @@ mod tests {
             let mid = roots[5].digest();
             let served = consistency_between_roots(&ledger, &mid, &tip, 4).unwrap();
             assert!(History::verify_consistency(&tip, &mid, &served));
-            // The same root twice is the identity whatever the bound; roots
-            // out of order or unknown are no range at all.
-            assert_eq!(
-                consistency_between_roots(&ledger, &tip, &tip, 0),
-                Ok(HistoryExtension::default())
-            );
+            // The same root twice is served whatever the bound; roots out of
+            // order or unknown are no range at all.
+            let same = consistency_between_roots(&ledger, &tip, &tip, 0).unwrap();
+            assert_eq!(Some(same.clone()), ledger.history_consistency_proof(10, 10));
+            assert_eq!(History::verified_extension(&tip, &tip, &same), Some(0));
             for (from, to) in [(tip, genesis), ([7; 32], tip), (genesis, [7; 32])] {
                 assert_eq!(
                     consistency_between_roots(&ledger, &from, &to, u64::MAX),

@@ -150,8 +150,11 @@ mod tests {
             check_publication(&xi, &anchor, &later, b),
             Err(violated("publication proof does not verify"))
         );
+        // The publication ledger over itself, from its newest block.
+        let block = &publication.inclusion.block;
         let mut unchained = publication.clone();
-        unchained.prefix = HistoryExtension::default();
+        unchained.prefix =
+            History::reflexive_extension(&block.history_proof, &block.leaf()).unwrap();
         assert_eq!(
             check_publication(&xi, &anchor, &unchained, b),
             Err(violated(

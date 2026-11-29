@@ -16,7 +16,7 @@ use secp256k1::SecretKey;
 use glass_core::archive::Archive;
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::claim::sigil::{Nullifier, decode_bundle, encode_bundle};
-use glass_core::ledger::{LedgerRef, StateRoot, accumulator::HistoryExtension};
+use glass_core::ledger::{LedgerRef, StateRoot};
 use glass_core::resource::value::Value;
 use glass_core::testing::Ranges;
 use glass_core::validator::{AttestedRoot, ValidatorKey};
@@ -155,11 +155,12 @@ async fn wallet_publishes_after_advancing_its_anchor_from_the_vrpc() {
     assert_eq!(finalised, vec![coin.anchored(landed.root)]);
     let proof = wallet.coin_proof(&CoinCode::new(&coin)).unwrap();
     anchor(&mut recipient_wallet, &vrpc, landed.root);
+    let itself = vrpc
+        .root_consistency_between(&landed.root, &landed.root)
+        .unwrap()
+        .proof;
     recipient_wallet
-        .receive_proof(
-            &proof,
-            &glass_core::relations::Chain::Extends(HistoryExtension::default()),
-        )
+        .receive_proof(&proof, &glass_core::relations::Chain::Extends(itself))
         .unwrap();
     assert_eq!(recipient_wallet.balance(), Value(3));
 

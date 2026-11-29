@@ -197,7 +197,7 @@ impl Coin {
 impl<P: AccountProver> SentCoin<P> {
     /// Whether the coin's time is a root the ledger's validator stands
     /// behind: `consistency` must prove the attested `tip` an append-only
-    /// extension of it — the identity proof when the two are the same root.
+    /// extension of it, or of itself when the two are the same root.
     /// `false` for a coin with no time yet (a prepared sigil's coin before
     /// its publication).
     ///
@@ -470,15 +470,19 @@ mod tests {
     }
 
     /// The time is attested once a root the pinned validator signed either
-    /// is the coin's time or provably extends it; a stranger's signature, a
-    /// missing consistency proof or a coin with no time all fail.
+    /// is the coin's time or provably extends it; a stranger's signature, the
+    /// time's proof over itself for a later root, or a coin with no time all
+    /// fail.
     #[test]
     fn the_time_is_attested_by_a_signed_root_that_contains_it() {
         let key = validator_key(5);
         let mut pay = pay();
         let coin = pay.coin(0);
         let at_time = StateRoot::of(&pay.publication.published_at);
-        assert!(coin.anchor_is_attested(&attested(&key, at_time), &HistoryExtension::default()));
+        // The time over itself, from the publication's block.
+        let block = &pay.publication.inclusion.block;
+        let itself = History::reflexive_extension(&block.history_proof, &block.leaf()).unwrap();
+        assert!(coin.anchor_is_attested(&attested(&key, at_time), &itself));
         assert!(
             key.sign(&crate::parameters::NetworkId::unbound(), at_time)
                 .attested(
@@ -496,7 +500,7 @@ mod tests {
             .root_consistency_between(&at_time, &tip.root())
             .expect("a real gap");
         assert!(coin.anchor_is_attested(&tip, &consistency.proof));
-        assert!(!coin.anchor_is_attested(&tip, &HistoryExtension::default()));
+        assert!(!coin.anchor_is_attested(&tip, &itself));
 
         let mut untimed = coin;
         untimed.publication = None;

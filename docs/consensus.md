@@ -27,9 +27,11 @@ history_leaf = H_BLOCK(window_root ‖ sigil_root ‖ height_le64)
 so it transitively commits to every accepted sigil *and* every historical window
 root. Being append-only, any older root is provably a prefix of a newer one by
 a prefix proof (`PrefixProof`, the paths of the older count's first free
-position in both trees) — which is what lets an account move its ledger state
+position in both trees), which is what lets an account move its ledger state
 forward, and why the whole state root (not one hand-picked field of it) can be
-the value an ID binds.
+the value an ID binds. A root is a prefix of itself, by its frontier twice
+and the empty leaf; the opening of its newest leaf gives that frontier, as
+the newest path's siblings with the leaf appended.
 
 A ledger is the pair `LedgerRef { root, n }` of the tree's raw root and leaf
 count; the root a validator signs, and sigils, coins and receipts carry, is
