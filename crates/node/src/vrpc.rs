@@ -24,6 +24,9 @@
 //!   `AttestedResponse<`[`RangeNonInclusionResponse`](glass_core::vrpc::RangeNonInclusionResponse)`>`
 //!   tiling history from the account anchor root `anchor` (hex) to the tip
 //!   (bincode); 404 if the anchor is unknown or an older hop is pruned.
+//!   With `?max_tiles=N` the range ends at the ledger right after the block
+//!   of its `N`-th tile when the tip is further, the root the response
+//!   names (400 for `0` or a malformed value).
 //! - `GET /non-inclusion-range/{hex}/{anchor}/{end}` — the same, ending at
 //!   the root `end` (hex) and verifying under it.
 //! - `GET /non-inclusion-range/{hex}/{anchor}/deadline` — an
@@ -55,7 +58,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::publications::PublicationIndex;
-use crate::rpc::{ConsistencyQuery, parse_nullifier, proving, reading};
+use crate::rpc::{ConsistencyQuery, RangeQuery, parse_nullifier, proving, reading};
 use crate::validator::Attestations;
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::{SharedLedger, SigilStore, StateRoot};
@@ -230,6 +233,7 @@ where
 async fn range_non_inclusion<S>(
     State(state): State<VrpcState<S>>,
     Path((nullifier, anchor)): Path<(String, String)>,
+    Query(query): Query<RangeQuery>,
 ) -> impl IntoResponse
 where
     S: SigilStore + Send + 'static,
@@ -239,8 +243,10 @@ where
         (Err(response), _) | (_, Err(response)) => return response,
     };
     let ledger = state.ledger().await;
+    let max_tiles = query.max_tiles;
     let response =
-        proving(move || vrpc::range_non_inclusion(&ledger, nullifier, &anchor, None)).await;
+        proving(move || vrpc::range_non_inclusion_to_tip(&ledger, nullifier, &anchor, max_tiles))
+            .await;
     match response {
         Some(response) => state.serve(&response, &response.root).await,
         None => (
@@ -389,6 +395,92 @@ mod tests {
     use super::*;
     use crate::testing::health;
     use glass_core::testing::{bundle, sigil, test_vrpc};
+
+    /// `?max_tiles=` on the range to the tip, on the vRPC and the archive:
+    /// a range the tip is more tiles away for ends at the ledger right
+    /// after the block of its last tile allowed, the root the response
+    /// names; a cap it fits, or none, is the range to the tip; `0` and a
+    /// value that is not a count are refused with `400`.
+    #[tokio::test]
+    async fn the_range_to_the_tip_takes_a_tile_cap() {
+        use glass_core::validator::AttestedResponse;
+        use glass_core::vrpc::RangeNonInclusionResponse;
+        // Twelve blocks under windows of 8: a grid tile at ordinal 7 and
+        // the tip's at 12.
+        let mut service = test_vrpc();
+        for i in 1..=12u128 {
+            service.ingest_block(i as u32, [bundle(&[sigil(i)])]);
+        }
+        let ledger = service.ledger().clone();
+        let (tip, page_end) = {
+            let ledger = ledger.lock().unwrap();
+            (ledger.root(), ledger.root_after(7).unwrap())
+        };
+        let genesis = StateRoot::genesis();
+        let fresh = sigil(999).nullifier();
+        let service = Arc::new(Mutex::new(service));
+        let serve = |router: Router| async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(crate::rpc::serve(listener, router));
+            url
+        };
+        let vrpc = serve(router(
+            service.clone(),
+            Default::default(),
+            Default::default(),
+        ))
+        .await;
+        let archive = serve(crate::archive::router(
+            service.clone(),
+            Default::default(),
+            Default::default(),
+        ))
+        .await;
+        let client = reqwest::Client::new();
+        for base in [&vrpc, &archive] {
+            let route = format!(
+                "{base}/non-inclusion-range/{}/{}",
+                hex::encode(fresh.0),
+                hex::encode(genesis.digest())
+            );
+            let get = |query: &'static str| {
+                let (client, url) = (client.clone(), format!("{route}{query}"));
+                async move {
+                    let response = client.get(url).send().await.unwrap();
+                    let status = response.status().as_u16();
+                    let body = response.bytes().await.unwrap();
+                    (status, body)
+                }
+            };
+            let range = |body: &[u8]| {
+                glass_core::wire::decode_exact::<AttestedResponse<RangeNonInclusionResponse>>(body)
+                    .unwrap()
+                    .response
+            };
+            for (query, root, tiles) in [
+                ("", tip, 2),
+                ("?max_tiles=2", tip, 2),
+                ("?max_tiles=5", tip, 2),
+                ("?max_tiles=1", page_end, 1),
+            ] {
+                let (status, body) = get(query).await;
+                assert_eq!(status, 200, "{base}{query}");
+                let range = range(&body);
+                assert_eq!(range.root, root, "{base}{query}");
+                assert_eq!(range.range.tiles.len(), tiles, "{base}{query}");
+                assert!(range.verify(&fresh, &genesis, 8));
+            }
+            for query in [
+                "?max_tiles=0",
+                "?max_tiles=many",
+                "?max_tiles=-1",
+                "?max_tiles=",
+            ] {
+                assert_eq!(get(query).await.0, 400, "{base}{query}");
+            }
+        }
+    }
 
     /// A route that reads the ledger waits for it, and hashes, off the
     /// runtime's threads. With the ledger held, as it is while a block is

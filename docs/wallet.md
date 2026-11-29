@@ -288,10 +288,72 @@ the archive over all history; the wallet asks both through one layer (see
 `crates/wallet/src/service.rs` (`update_ledger_state`) and
 `crates/wallet/src/service/proofs.rs` (`Proofs::consistency`).
 
-Catch-up downloads the lifetime range before dividing it into Exclude steps.
-The wallet's 16 MiB HTTP response limit allows about 5,500 fixed-depth tiles,
-or about 1.1 million blocks at `B = 200`. Longer spans need paginated proof
-serving before the wallet can catch up.
+A lifetime range has a tile, about 3 KB with its fixed-depth paths, for every
+`B` blocks since the anchor, so the wallet takes it in **pages**
+(`WalletService::check_lifetime_uniqueness`, which `publish` and
+`update_ledger_state` run). It asks for the range to the tip with a cap,
+`?max_tiles=` (`RANGE_PAGE_TILES`, 1,023 tiles, about 3 MiB, well inside the
+16 MiB the wallet takes in one response; `set_range_page_tiles` changes it,
+to no fewer than two). A service whose range to its tip would take more
+tiles ends it instead at the ledger right after the block of the last tile
+allowed, which is the range to that root and verifies under it. Each page
+starts at the account's anchor as the last page left it; the wallet has the
+validator attest the page's root, verifies it with
+`Wallet::verify_lifetime_uniqueness`, and catches up onto it with Exclude
+steps before asking for the next. A full page can end behind the ledger
+state, for an account that received a coin while its anchor stayed behind;
+its steps are then chained within the ledger state, which stays where it is.
+Before a service's full page is taken, its end is placed on the history of
+the ledger state: it is the ledger state, or a consistency proof from the
+services, verified, shows one extending the other (`Proofs::range_page`). A
+page whose end no service chains that way, such as one a vRPC on an
+abandoned history serves, attested and verifying, is no answer, and the
+next service (the archive) is asked for the page before the wallet moves.
+The proof is kept with the page, and chains the catch-up's last step onto
+the page's end while the steps before have left the ledger state where it
+was, so it is not fetched twice. A page with fewer tiles than the cap ends
+at a service's tip, which has to be the ledger state or extend it, as a
+single range did, and is the last. A service that ignores the cap and sends
+its whole range has sent a full page: the wallet catches up onto it and asks
+once more from there. A full page that does not move the anchor is refused
+(`Error::InvalidProof`), so no service can keep the wallet asking. The
+wallet is saved after every Exclude step but a catch-up's last and after
+every full page, so a step or page that fails, or a reload, leaves storage,
+and a wallet reopened from it, at the last step made. A save that fails
+leaves the wallet in memory where storage has it: if storage, read back,
+holds another keyfile, the wallet is put back to the last state saved
+(`persist_or_restore`), so a retry makes the lost steps again; if storage
+cannot be read back, the wallet is kept as it is and the next save writes
+it. `update_ledger_state` saves the catch-up's last step itself, the same
+way, and saves whatever storage is not known to hold even when this call
+moved nothing, so a retry after a failed save never reports the tip while
+storage is short of it. A save can also replace the keyfile and then fail to
+make it durable; storage then reads back the new keyfile, and the next
+`update_ledger_state` writes those same bytes again, at the same revision,
+before it reports the tip. `publish` saves the last step with the sigil it
+signs over it: a failed save there keeps the signed sigil in memory, and
+every later attempt saves it before the publisher is sent it. A step costs
+two proof-service requests and a proof, and a save writes the keyfile
+locally, so a save per step adds little to it and loses no step. Neither
+caller is harmed by those saves: both run the catch-up with no sigil
+pending, `publish` before it signs, and a `pay` whose save of its coins came
+first is unmade on reopen as it would be without them. Replacing a stale
+sigil saves nothing until the replacement is signed (see below). The `Checks` of a paged catch-up give the tiles of the whole
+range, the last page's tip height and service, and the ledger state's
+advance over all pages.
+
+Two checks still take a range to a service's tip in one response, and so
+are refused for a gap longer than about 5,500 tiles, about 1.1 million
+blocks at `B = 200`. Proving a stale pending sigil dead
+(`abandon_dead_finalisation`) ranges from the sigil's anchor to the tip: the
+account cannot be caught up page by page first, since Exclude is refused
+while a sigil is pending, and the sigil is dropped and its replacement's
+root taken with no request between them. A wallet whose sigil stayed
+unpublished for longer than that gap can therefore neither replace it nor
+make any other transition. `behind_its_account`, which tells the Lightning
+payout service whether its wallet is an older copy of its account, ranges
+from the account's anchor to the freshest tip; a catch-up
+(`update_ledger_state`) shortens it to the blocks since.
 
 Each wallet transition runs the spec relation that checks it
 (`crates/core/src/relations/state_transition`) through the wallet's prover

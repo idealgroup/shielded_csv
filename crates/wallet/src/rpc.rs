@@ -81,8 +81,14 @@ pub enum BoundedConsistency {
     TooFar,
 }
 
-/// The most a proof service may answer with. Range proofs grow with the gap
-/// they cover, but no gap a wallet asks for comes near this.
+/// The most a proof service may answer with. A range proof grows with the
+/// gap it covers, about 3 KB a tile, one tile per `B` blocks, so this holds
+/// about 5,500 tiles. A catch-up takes its lifetime range in pages well
+/// inside that (`RANGE_PAGE_TILES` in the service). A range that has to end
+/// at a service's tip in one response, as the proof that a stale pending
+/// sigil is dead and the check that the wallet is not an older copy of its
+/// account do, is refused past this (see "Client root-update" in
+/// `docs/wallet.md`).
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// A thin HTTP client for a proof RPC endpoint: the transport, the base URL,

@@ -1039,7 +1039,12 @@ tile to be the newest leaf of the root the tiles verify under. Produced by
 `Ledger::range_non_inclusion` on every ledger shape; served by the vRPC (within
 B') and the archive (any gap — the dormant-client fallback) as
 `RangeNonInclusionResponse` over `GET /non-inclusion-range/{hex}/{anchor}`,
-with clients on both.
+with clients on both. With `?max_tiles=N` a range the tip is more than `N`
+tiles away for ends at the ledger right after the block of its `N`-th tile
+(`Ledger::root_after`), chosen in the hold that plans the range, which is
+then the range to that root (`serving::range_non_inclusion_to_tip`): every
+tile but the tip's is on the grid, so those are the first `N` tiles of the
+range to the tip.
 
 **Consumed by the account's Exclude steps:** `Wallet::verify_lifetime_uniqueness`
 checks a `RangeNonInclusionResponse` for the wallet's current key against the
@@ -1049,7 +1054,13 @@ later block, or by stopping short of the tip) to trivialise it.
 `crates/wallet/src/service.rs`'s `publish` runs it before every fresh signing,
 with tiles from the vRPC within B' and the archive beyond, has the validator
 attest the root the range ends at, and then catches the account up to that
-root (`WalletService::catch_up`): Exclude steps of at most three tiles each
+root (`WalletService::catch_up`). It takes the range a page of at most
+`RANGE_PAGE_TILES` tiles at a time, each page from the anchor the last one
+reached and verified there: a range that stops short of the tip is a page to
+go on from, once a consistency proof places its end on the history of the
+ledger state, behind it or past it, and only one with fewer tiles than the
+cap, at a tip that extends the ledger state, ends the catch-up. Each page enters as Exclude
+steps of at most three tiles each
 (`Wallet::exclude`, a shorter step padded by repeating its first tile), each
 step but the last ending at the ledger its last tile is the newest of
 (`BlockCommitment::ledger`), over a range to that ledger the services serve.

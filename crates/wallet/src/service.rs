@@ -31,6 +31,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::AtomicI64;
 use std::time::Duration;
@@ -1479,6 +1480,9 @@ pub struct WalletService<P: AccountProver = Mock> {
     /// storage holds the sigil is settled by reading it back before
     /// anything goes on from either ([`Self::settle`]).
     sign_in_doubt: Option<Box<Wallet<P>>>,
+    /// The most tiles asked for in one page of a lifetime range
+    /// ([`Self::check_lifetime_uniqueness`]).
+    range_page_tiles: NonZeroU32,
 }
 
 /// A payment handed to this wallet before its sigil landed: a
@@ -1559,6 +1563,13 @@ enum Taken {
 /// session, the newest, so that anyone posting to the public card cannot grow
 /// the list without end. Nothing from a card no contact holds is saved.
 pub const INTRODUCTIONS_KEPT: usize = 50;
+
+/// The most tiles a wallet asks for in one page of a lifetime range
+/// ([`WalletService::set_range_page_tiles`]). A tile, with its fixed-depth
+/// paths, is about 3 KB, so a page is about 3 MiB, well inside what the
+/// wallet takes in one response (16 MiB); a range of any length is taken a
+/// page at a time.
+pub const RANGE_PAGE_TILES: u32 = 1023;
 
 /// How many verified prepare proofs, and how many failed proofs,
 /// [`ProofsSeen`] keeps each: the newest, so that junk posted to a mailbox
@@ -2082,6 +2093,7 @@ impl<P: AccountProver> WalletService<P> {
             unmade_unsaved: false,
             unsaved_sign: None,
             sign_in_doubt: None,
+            range_page_tiles: NonZeroU32::new(RANGE_PAGE_TILES).expect("nonzero"),
         }
     }
 
@@ -5212,7 +5224,11 @@ impl<P: AccountProver> WalletService<P> {
             "vrpc, validator and validator_url are required to publish: the next \
              nullifier has to be proven unspent before it is signed",
         ))?;
-        match self.check_lifetime_uniqueness(&proofs).await {
+        // The catch-up's last step is saved with the sigil signed over it
+        // ([`Self::publish_from`]); a step before it whose save fails puts
+        // the wallet back as storage holds it.
+        let mut saved = self.wallet.clone();
+        match self.check_lifetime_uniqueness(&proofs, &mut saved).await {
             Ok(checked) => Ok(checked),
             Err(e) => {
                 // If the ledger holds a sigil under the key, the wallet is
@@ -5664,31 +5680,119 @@ impl<P: AccountProver> WalletService<P> {
     /// catch the wallet up onto the attested root the range reaches
     /// ([`Self::catch_up`]). The range's last tile is the current window's
     /// own non-inclusion, so this is also the window check. Tiles come from
-    /// whichever proof service has them ([`Proofs::range_extending`]).
-    async fn check_lifetime_uniqueness(&mut self, proofs: &Proofs) -> Result<Checks, Error> {
+    /// whichever proof service has them ([`Proofs::range_page`]).
+    ///
+    /// The range is taken a page of at most [`Self::range_page_tiles`]
+    /// tiles at a time, so that a range of any length arrives in responses
+    /// of bounded size. Each page starts at the account's anchor as the
+    /// last one left it, is verified there under its attested root, and is
+    /// caught up onto before the next is asked for. A full page ends where
+    /// its last tile is the newest block, which may be behind the ledger
+    /// state the wallet holds; the catch-up chains it either way. A page
+    /// with fewer tiles ends at a service's tip that extends the ledger
+    /// state, and is the last. A full page ends on the history of the
+    /// ledger state, behind it or past it, or its service is passed over
+    /// for the next ([`Proofs::range_page`]). A full page that does not
+    /// move the anchor is refused, so a service cannot keep the wallet
+    /// asking.
+    ///
+    /// The wallet is saved after each Exclude step but the catch-up's
+    /// last, and after each full page, so a step or page that fails later
+    /// leaves storage, and a reopened wallet, at the step reached. `saved`
+    /// is the wallet as of the last of those saves, or as it was when
+    /// called: a save that fails, with storage holding another keyfile, puts
+    /// the wallet back to it ([`Self::persist_or_restore`]), so the wallet
+    /// in memory is never further on than storage after a failed save. The
+    /// last step is left to the caller to save, and to put back to `saved`
+    /// if that save fails.
+    async fn check_lifetime_uniqueness(
+        &mut self,
+        proofs: &Proofs,
+        saved: &mut Wallet<P>,
+    ) -> Result<Checks, Error> {
+        let uniqueness_window = self.network.consensus.uniqueness_window;
+        let held = self.wallet.ledger_state();
         let nullifier = self.wallet.next_nullifier();
-        let anchor = self.wallet.anchor();
-        let (range, extension, via) = proofs
-            .range_extending(
-                &nullifier,
-                &anchor,
-                &self.wallet.ledger_state(),
-                self.network.consensus.uniqueness_window,
-            )
-            .await?;
-        self.wallet.verify_lifetime_uniqueness(
-            &range,
-            &extension.tip,
-            self.network.consensus.uniqueness_window,
-        )?;
-        // The range ends at the root the validator attested; the sigil anchors there.
-        let advance = self.catch_up(proofs, &range, &extension.onto).await?;
-        Ok(Checks {
-            ledger_state: advance,
-            tip_height: range.tip_height,
-            tiles: range.range.tiles.len(),
-            via,
-        })
+        let mut tiles = 0;
+        let mut advanced = None;
+        let mut first = true;
+        loop {
+            let anchor = self.wallet.anchor();
+            let page = proofs
+                .range_page(
+                    &nullifier,
+                    &anchor,
+                    &self.wallet.ledger(),
+                    self.range_page_tiles,
+                    uniqueness_window,
+                )
+                .await?;
+            self.wallet.verify_lifetime_uniqueness(
+                &page.range,
+                &page.attested,
+                uniqueness_window,
+            )?;
+            // The range ends at the root the validator attested; the sigil
+            // anchors there.
+            let advance = self
+                .catch_up(proofs, &page.range, Some(&page.onto), Some(saved))
+                .await?;
+            if let LedgerStateAdvance::Advanced { via, .. } = advance {
+                advanced = Some(via);
+            }
+            // A page after the first opens with the tile the last ended on.
+            let range = &page.range.range;
+            let repeated = !first
+                && range
+                    .tiles
+                    .first()
+                    .is_some_and(|tile| tile.block.ordinal == range.anchor_block.ordinal);
+            tiles += range.tiles.len() - usize::from(repeated);
+            first = false;
+            if page.last {
+                let now = self.wallet.ledger_state();
+                return Ok(Checks {
+                    ledger_state: match advanced {
+                        Some(via) if now != held => LedgerStateAdvance::Advanced { to: now, via },
+                        _ => LedgerStateAdvance::Unchanged,
+                    },
+                    tip_height: page.range.tip_height,
+                    tiles,
+                    via: page.via,
+                });
+            }
+            if self.wallet.anchor() == anchor {
+                return Err(Error::InvalidProof(
+                    "a full page of a lifetime range does not move the account's anchor",
+                ));
+            }
+            self.persist_catch_up(saved).await?;
+        }
+    }
+
+    /// Save a step of a catch-up ([`Self::check_lifetime_uniqueness`]):
+    /// `saved` is the wallet as of the last save storage holds, which the
+    /// wallet is put back to if this save fails and storage holds another
+    /// keyfile ([`Self::persist_or_restore`]), and which becomes the wallet
+    /// as saved here once it succeeds.
+    async fn persist_catch_up(&mut self, saved: &mut Wallet<P>) -> Result<(), Error> {
+        self.persist_or_restore(saved.clone()).await?;
+        saved.clone_from(&self.wallet);
+        Ok(())
+    }
+
+    /// The most tiles the wallet takes in one page of a lifetime range
+    /// ([`Self::check_lifetime_uniqueness`]).
+    pub fn range_page_tiles(&self) -> NonZeroU32 {
+        self.range_page_tiles
+    }
+
+    /// Set the most tiles the wallet takes in one page of a lifetime range,
+    /// [`RANGE_PAGE_TILES`] unless set. A page that opens with the tile at
+    /// the account's anchor moves it one tile less than it holds, so a page
+    /// holds at least two.
+    pub fn set_range_page_tiles(&mut self, tiles: u32) {
+        self.range_page_tiles = NonZeroU32::new(tiles.max(2)).expect("at least two");
     }
 
     /// Catch the account up to the end of `range`, a verified lifetime
@@ -5698,15 +5802,23 @@ impl<P: AccountProver> WalletService<P> {
     /// ([`BlockCommitment::ledger`]), over a range to that ledger the
     /// services serve, which opens its tiles under it; the last takes
     /// `range`'s own tiles. `onto` places the range's end against the
-    /// ledger state held, for a catch-up of one step; any other step is
-    /// chained by [`Self::chain_onto`].
+    /// ledger state held, verified: the last step is chained by it while
+    /// the steps before have left the ledger state where it was (each kept
+    /// within it), so the services are not asked for the same proof twice.
+    /// Any other step, and the last of a range given none, is chained by
+    /// [`Self::chain_onto`], which places a ledger behind the ledger state
+    /// within it. With `saved`, the wallet as storage last held it, the
+    /// wallet is saved after each step but the last, which its caller
+    /// saves, so a step that fails leaves storage at the last step made
+    /// ([`Self::persist_catch_up`]).
     ///
     /// [`BlockCommitment::ledger`]: glass_core::ledger::BlockCommitment::ledger
     async fn catch_up(
         &mut self,
         proofs: &Proofs,
         range: &RangeNonInclusionResponse,
-        onto: &Onto,
+        onto: Option<&Onto>,
+        mut saved: Option<&mut Wallet<P>>,
     ) -> Result<LedgerStateAdvance, Error> {
         let tiles = &range.range.tiles;
         let held = self.wallet.ledger_state();
@@ -5724,53 +5836,80 @@ impl<P: AccountProver> WalletService<P> {
         let mut start = 0;
         while tiles.len() - start > EXCLUSION_TILES {
             let to = tiles[start + EXCLUSION_TILES - 1].block.ledger();
-            let (anchor, end) = (self.wallet.anchor(), StateRoot::of(&to));
-            // The served range covers the anchor's own block too. On a grid
-            // boundary this adds a tile before the three that advance it.
-            let anchor_tile = |step: &RangeNonInclusionResponse| {
-                usize::from(
-                    step.range
-                        .tiles
-                        .first()
-                        .is_some_and(|tile| tile.block.ordinal == step.range.anchor_block.ordinal),
-                )
-            };
-            let (step, _) = proofs
-                .range_as_of(&nullifier, &anchor, &end, |step| {
-                    step.root == end
-                        && step.range.tiles.len() <= EXCLUSION_TILES + anchor_tile(step)
-                        && step.verify(&nullifier, &anchor, uniqueness_window)
-                })
+            self.exclude_step(proofs, &nullifier, to, uniqueness_window)
                 .await?;
-            let newest = &step
-                .range
-                .tiles
-                .last()
-                .expect("a verified range has tiles")
-                .block;
-            let (chain, _) = self.chain_onto(proofs, newest).await?;
-            self.wallet
-                .exclude(to, &step.range.tiles[anchor_tile(&step)..], chain)?;
             start += EXCLUSION_TILES;
-        }
-        let (chain, via) = match onto {
-            Onto::Extends { proof, via } if start == 0 => {
-                (relations::Chain::Extends(proof.clone()), Some(*via))
+            // Each step is saved as it is made: a step that fails later, or
+            // a reload, then loses none of those before it.
+            if let Some(saved) = saved.as_deref_mut() {
+                self.persist_catch_up(saved).await?;
             }
-            _ => {
+        }
+        let carried = match onto {
+            _ if self.wallet.ledger_state() != held => None,
+            Some(Onto::Extends { proof, via }) => {
+                Some((relations::Chain::Extends(proof.clone()), Some(*via)))
+            }
+            Some(Onto::Within { proof, via }) => {
+                Some((relations::Chain::Within(proof.clone()), Some(*via)))
+            }
+            Some(Onto::Held) | None => None,
+        };
+        let (chain, via) = match carried {
+            Some(carried) => carried,
+            None => {
                 let newest = &tiles.last().expect("a verified range has tiles").block;
                 self.chain_onto(proofs, newest).await?
             }
         };
         self.wallet.exclude(to, &tiles[start..], chain)?;
-        // A chain derived here is of the ledger state over itself.
+        // A chain derived here is of the ledger state over itself. A range
+        // ending behind the ledger state leaves it where it was.
+        let now = self.wallet.ledger_state();
         Ok(match via {
-            Some(via) if StateRoot::of(&to) != held => LedgerStateAdvance::Advanced {
-                to: StateRoot::of(&to),
-                via,
-            },
+            Some(via) if now != held => LedgerStateAdvance::Advanced { to: now, via },
             _ => LedgerStateAdvance::Unchanged,
         })
+    }
+
+    /// An Exclude step of a catch-up ([`Self::catch_up`]) from the account's
+    /// anchor to the ledger `to`, the newest of the step's last tile, over
+    /// the range to it the services serve.
+    async fn exclude_step(
+        &mut self,
+        proofs: &Proofs,
+        nullifier: &Nullifier,
+        to: LedgerRef,
+        uniqueness_window: u32,
+    ) -> Result<(), Error> {
+        let (anchor, end) = (self.wallet.anchor(), StateRoot::of(&to));
+        // The served range covers the anchor's own block too. On a grid
+        // boundary this adds a tile before the three that advance it.
+        let anchor_tile = |step: &RangeNonInclusionResponse| {
+            usize::from(
+                step.range
+                    .tiles
+                    .first()
+                    .is_some_and(|tile| tile.block.ordinal == step.range.anchor_block.ordinal),
+            )
+        };
+        let (step, _) = proofs
+            .range_as_of(nullifier, &anchor, &end, |step| {
+                step.root == end
+                    && step.range.tiles.len() <= EXCLUSION_TILES + anchor_tile(step)
+                    && step.verify(nullifier, &anchor, uniqueness_window)
+            })
+            .await?;
+        let newest = &step
+            .range
+            .tiles
+            .last()
+            .expect("a verified range has tiles")
+            .block;
+        let (chain, _) = self.chain_onto(proofs, newest).await?;
+        self.wallet
+            .exclude(to, &step.range.tiles[anchor_tile(&step)..], chain)?;
+        Ok(())
     }
 
     /// [`Self::chain_to`] the ledger `newest` is the newest block of, with
@@ -5899,7 +6038,11 @@ impl<P: AccountProver> WalletService<P> {
         );
         // The state is signed again at the tip, caught up onto it.
         let replaced = match abandoned {
-            Ok(()) => self.catch_up(&proofs, &lifetime, &onto_tip).await,
+            // Nothing is saved before the state is signed again.
+            Ok(()) => {
+                self.catch_up(&proofs, &lifetime, Some(&onto_tip), None)
+                    .await
+            }
             Err(e) => Err(e.into()),
         };
         let advance = match replaced {
@@ -6092,10 +6235,22 @@ impl<P: AccountProver> WalletService<P> {
         if self.wallet.ratchet_pending() {
             return Err(WalletError::PublicationPending.into());
         }
-        let anchor = self.wallet.anchor();
-        let advance = self.check_lifetime_uniqueness(&proofs).await?.ledger_state;
-        self.refresh_publications_with(&proofs, anchor != self.wallet.anchor())
-            .await?;
+        let mut saved = self.wallet.clone();
+        let advance = self
+            .check_lifetime_uniqueness(&proofs, &mut saved)
+            .await?
+            .ledger_state;
+        // Whatever storage is not known to hold is saved: the catch-up's
+        // last step, and one an earlier call made and could not save when
+        // storage could not be read back to tell. A save that fails with
+        // storage holding another keyfile puts the wallet back to what it
+        // holds, so a retry makes those steps again rather than finding
+        // nothing to do and leaving them unsaved. A keyfile storage read
+        // back after a save that failed (written, then not made durable) is
+        // saved again as the same bytes, with no new revision, so success is
+        // not reported for an anchor a crash could still lose.
+        self.save_unsaved(saved, true).await?;
+        self.refresh_publications_with(&proofs, false).await?;
         self.emit_ledger_state(advance);
         Ok(advance)
     }

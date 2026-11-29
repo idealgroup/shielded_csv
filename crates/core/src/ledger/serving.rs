@@ -14,13 +14,14 @@
 //! ledger is shared.
 
 use super::accumulator::{AppendOnlyAccumulator, HistoryExtension};
-use super::snapshots::{Held, TileSource, range_ordinals, tile_source};
+use super::snapshots::{Held, RangeGrid, TileSource, range_ordinals, tile_source};
 use super::{
     BlockCommitment, HistoricalNonInclusion, Ledger, RangeNonInclusion, SharedLedger, SigilStore,
     StateRoot,
 };
 use crate::claim::sigil::Nullifier;
 use crate::hash::Digest;
+use std::num::NonZeroUsize;
 
 /// Brief access to a ledger: each call is one hold of whatever guards it.
 /// A proof served through this never does history-sized work inside a call.
@@ -225,6 +226,37 @@ impl<I: SigilStore> Ledger<I> {
         })
     }
 
+    /// Where a range from `anchor`'s newest block to the tip ends if it is
+    /// to take at most `max_tiles` tiles: `Some(None)` at the tip, when
+    /// that plan has no more; else the root right after the block of its
+    /// `max_tiles`-th tile, to which the range's tiles are that plan's
+    /// first `max_tiles` ([`range_ordinals`] puts every tile but the tip's
+    /// on the grid, whatever the end). `None` if `anchor` is unknown. The
+    /// plan is worked out ([`RangeGrid`]), not listed, so this costs the
+    /// same however far behind `anchor` is.
+    fn capped_range_end(
+        &self,
+        anchor: &StateRoot,
+        max_tiles: NonZeroUsize,
+    ) -> Option<Option<StateRoot>> {
+        let start = self
+            .history_leaf_count_of(&anchor.digest())?
+            .checked_sub(1)?;
+        let leaf_count = self.history_leaf_count();
+        let grid = RangeGrid::new(
+            start,
+            leaf_count,
+            leaf_count,
+            self.config.consensus.uniqueness_window,
+        )?;
+        let max_tiles = u64::try_from(max_tiles.get()).unwrap_or(u64::MAX);
+        if grid.len() <= max_tiles {
+            return Some(None);
+        }
+        let last = grid.get(max_tiles - 1)?;
+        Some(Some(self.root_after(last)?))
+    }
+
     /// What this ledger has towards the tile at `ordinal` of a range ending
     /// at the root of `as_of_leaves` leaves ([`tile_source`]).
     fn tile_source(
@@ -271,7 +303,41 @@ pub fn range_non_inclusion<I: SigilStore>(
     anchor: &StateRoot,
     end: Option<&StateRoot>,
 ) -> Option<ServedRange> {
-    let mut plan = ledger.with_ledger(|ledger| ledger.range_plan(nullifier, anchor, end, false))?;
+    let plan = ledger.with_ledger(|ledger| ledger.range_plan(nullifier, anchor, end, false))?;
+    served_range(ledger, nullifier, plan)
+}
+
+/// [`range_non_inclusion`] begun at the tip, of at most `max_tiles` tiles
+/// if that is given: a range the tip's plan would take more tiles for ends
+/// instead at the ledger whose newest block is the `max_tiles`-th tile's
+/// ([`Ledger::root_after`]), and is the range [`range_non_inclusion`] serves
+/// to that root. A client too far behind for one response to hold its
+/// range takes it a page at a time, each from the root the last ended at.
+/// The end is chosen in the hold that settles the plan, so the cap is
+/// applied to the tip the range is begun at.
+pub fn range_non_inclusion_to_tip<I: SigilStore>(
+    ledger: &impl WithLedger<I>,
+    nullifier: &Nullifier,
+    anchor: &StateRoot,
+    max_tiles: Option<NonZeroUsize>,
+) -> Option<ServedRange> {
+    let plan = ledger.with_ledger(|ledger| {
+        let end = match max_tiles {
+            Some(max_tiles) => ledger.capped_range_end(anchor, max_tiles)?,
+            None => None,
+        };
+        ledger.range_plan(nullifier, anchor, end.as_ref(), false)
+    })?;
+    served_range(ledger, nullifier, plan)
+}
+
+/// The range `plan` settles, its tiles made as [`range_non_inclusion`]
+/// documents.
+fn served_range<I: SigilStore>(
+    ledger: &impl WithLedger<I>,
+    nullifier: &Nullifier,
+    mut plan: RangePlan,
+) -> Option<ServedRange> {
     let tiles = range_tiles(ledger, nullifier, &mut plan)?;
     Some(ServedRange {
         range: RangeNonInclusion {
@@ -547,6 +613,64 @@ mod tests {
                 Some(served.range)
             );
         }
+    }
+
+    /// A range to the tip of at most `n` tiles is, when the tip's has more,
+    /// the range to the root right after the block of its `n`-th tile:
+    /// what a range to that root serves, verifying under it and opening its
+    /// newest block. With a cap the tip's range fits, it is that range.
+    /// From the genesis root, from a root mid-window and from the root a
+    /// page before ended at, which puts the anchor's own block on the grid.
+    #[test]
+    fn a_capped_range_ends_at_its_last_tile() {
+        let fresh = sigil(10_000).nullifier();
+        let (ledger, roots) = ledger(30, None);
+        let tip = roots[30];
+        let whole = range_non_inclusion(&ledger, &fresh, &StateRoot::genesis(), None).unwrap();
+        // Windows of 4: grid tiles at ordinals 3, 7, ..., 27 and the tip's.
+        assert_eq!(whole.range.tiles.len(), 8);
+        for anchor in [StateRoot::genesis(), roots[5], roots[3]] {
+            let uncapped = range_non_inclusion(&ledger, &fresh, &anchor, None).unwrap();
+            let plan = uncapped.range.tiles.len();
+            for cap in 1..=plan + 2 {
+                let max = NonZeroUsize::new(cap).unwrap();
+                let capped =
+                    range_non_inclusion_to_tip(&ledger, &fresh, &anchor, Some(max)).unwrap();
+                if cap >= plan {
+                    assert_eq!(capped.root, tip);
+                    assert_eq!(capped.range, uncapped.range);
+                    continue;
+                }
+                assert_eq!(capped.range.tiles.len(), cap);
+                let last = capped.range.tiles.last().unwrap().block.ordinal;
+                assert_eq!(last, uncapped.range.tiles[cap - 1].block.ordinal);
+                assert_eq!(capped.root, ledger.root_after(last).unwrap());
+                assert_eq!(
+                    ledger.range_non_inclusion(&fresh, &anchor, &capped.root),
+                    Some(capped.range.clone())
+                );
+                assert!(
+                    capped
+                        .range
+                        .verify(&capped.root.digest(), &fresh, &anchor, 4)
+                );
+                assert!(
+                    !capped.range.verify(&tip.digest(), &fresh, &anchor, 4),
+                    "it ends short of the tip"
+                );
+            }
+            // No cap is the tip's range.
+            assert_eq!(
+                range_non_inclusion_to_tip(&ledger, &fresh, &anchor, None)
+                    .unwrap()
+                    .range,
+                uncapped.range
+            );
+        }
+        // An unknown anchor has no range, capped or not.
+        let unknown = StateRoot([7; 32]);
+        let one = NonZeroUsize::new(1);
+        assert!(range_non_inclusion_to_tip(&ledger, &fresh, &unknown, one).is_none());
     }
 
     /// A snapshot the ledger does not have at hand is not made while the

@@ -29,6 +29,7 @@
 //! separately, by the validator it pins — see [`crate::validator`].
 
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -242,6 +243,21 @@ impl<S: SigilStore> VrpcService<S> {
         anchor: &StateRoot,
     ) -> Option<RangeNonInclusionResponse> {
         range_non_inclusion(&self.ledger, nullifier, anchor, None)
+    }
+
+    /// [`Self::range_non_inclusion`] of at most `max_tiles` tiles: a range
+    /// the tip is more tiles away for ends at an earlier root, the ledger
+    /// right after the block of its `max_tiles`-th tile, under which it
+    /// verifies, as [`Self::range_non_inclusion_as_of`] to that root would
+    /// ([`serving::range_non_inclusion_to_tip`]). The response's root says
+    /// where it ended.
+    pub fn range_non_inclusion_capped(
+        &self,
+        nullifier: Nullifier,
+        anchor: &StateRoot,
+        max_tiles: NonZeroUsize,
+    ) -> Option<RangeNonInclusionResponse> {
+        range_non_inclusion_to_tip(&self.ledger, nullifier, anchor, Some(max_tiles))
     }
 
     /// [`Self::range_non_inclusion`] ending at `end` rather than the tip: a
@@ -483,6 +499,25 @@ pub fn range_non_inclusion<I: SigilStore>(
     end: Option<&StateRoot>,
 ) -> Option<RangeNonInclusionResponse> {
     let served = serving::range_non_inclusion(ledger, &nullifier, anchor, end)?;
+    Some(RangeNonInclusionResponse {
+        nullifier,
+        range: served.range,
+        root: served.root,
+        tip_height: served.tip_height,
+    })
+}
+
+/// [`range_non_inclusion`] to the tip, of at most `max_tiles` tiles if that
+/// is given: a range the tip is more tiles away for ends at the root right
+/// after the block of its `max_tiles`-th tile
+/// ([`serving::range_non_inclusion_to_tip`]).
+pub fn range_non_inclusion_to_tip<I: SigilStore>(
+    ledger: &impl WithLedger<I>,
+    nullifier: Nullifier,
+    anchor: &StateRoot,
+    max_tiles: Option<NonZeroUsize>,
+) -> Option<RangeNonInclusionResponse> {
+    let served = serving::range_non_inclusion_to_tip(ledger, &nullifier, anchor, max_tiles)?;
     Some(RangeNonInclusionResponse {
         nullifier,
         range: served.range,

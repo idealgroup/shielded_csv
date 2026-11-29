@@ -8,6 +8,8 @@
 //! it to relay; a caller has the root attested by the validator it pins
 //! either way ([`crate::validator::ValidatorClient::attest_relayed`]).
 
+use std::num::NonZeroU32;
+
 use crate::rpc::{BlockPublications, HttpClient, PublicationLocation};
 use crate::transport::SharedTransport;
 use glass_core::claim::sigil::Nullifier;
@@ -98,20 +100,23 @@ impl VrpcClient {
     /// nullifier-bearing block from the account anchor root `anchor` to the
     /// tip (`GET /non-inclusion-range/{hex}/{anchor}`). `Ok(None)` if the
     /// anchor is not in the vRPC's history or an older hop is pruned beyond
-    /// its retention (HTTP 404) — the caller falls back to an archive. The
-    /// response verifies under the root it names via
-    /// [`RangeNonInclusionResponse::verify`].
+    /// its retention (HTTP 404) — the caller falls back to an archive. With
+    /// `max_tiles`, at most that many tiles (`?max_tiles=`): a range the tip
+    /// is further than that ends at an earlier root. The response verifies
+    /// under the root it names via [`RangeNonInclusionResponse::verify`].
     pub async fn range_non_inclusion(
         &self,
         nullifier: &Nullifier,
         anchor: &StateRoot,
+        max_tiles: Option<NonZeroU32>,
     ) -> Result<Option<AttestedResponse<RangeNonInclusionResponse>>, ClientError> {
         self.http
             .get_attested_optional(
                 &format!(
-                    "non-inclusion-range/{}/{}",
+                    "non-inclusion-range/{}/{}{}",
                     hex::encode(nullifier.0),
-                    hex::encode(anchor.digest())
+                    hex::encode(anchor.digest()),
+                    max_tiles.map_or(String::new(), |max| format!("?max_tiles={max}")),
                 ),
                 &self.consensus,
             )
@@ -324,7 +329,7 @@ mod tests {
         // The range from the start of history to the tip round-trips and
         // verifies for the caller's known window B = 4.
         let response = client
-            .range_non_inclusion(&fresh, &empty)
+            .range_non_inclusion(&fresh, &empty, None)
             .await
             .unwrap()
             .unwrap()
@@ -333,7 +338,7 @@ mod tests {
         // An anchor the ledger never had is out of range → 404 (None).
         assert!(
             client
-                .range_non_inclusion(&fresh, &StateRoot([9u8; 32]))
+                .range_non_inclusion(&fresh, &StateRoot([9u8; 32]), NonZeroU32::new(1))
                 .await
                 .unwrap()
                 .is_none()

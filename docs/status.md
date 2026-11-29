@@ -181,6 +181,13 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   wallet does where it accepts only a short extension, when it checks a
   pending coin's publication against the anchor-age limit. An account
   dormant for `T` blocks folds its range in by `⌈T/(3B)⌉` Exclude steps.
+  The wallet takes that range in pages of at most 1,023 tiles
+  (`?max_tiles=`), so a catch-up has no length limit. Proving a stale
+  pending sigil dead, and the Lightning payout service's check that its
+  wallet is not an older copy, still take the range to a tip in one
+  response, which the wallet's 16 MiB response limit bounds at about 5,500
+  tiles, about 1.1 million blocks at `B = 200`
+  ([wallet](wallet.md#client-root-update)).
 - **DA reorganisations do not roll the ledger back.** The node detects a
   reorganisation from its scan trail and rescans from the fork point; ledger
   blocks from orphaned DA blocks stay, and rescanned bundles change nothing.

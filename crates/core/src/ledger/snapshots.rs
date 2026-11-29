@@ -470,3 +470,120 @@ pub(super) fn range_ordinals(
     }
     Some(ordinals)
 }
+
+/// [`range_ordinals`]' plan as arithmetic: how many tiles it has and which
+/// ordinal each is, in constant time whatever the range's length, for a
+/// caller that needs one of them and not the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RangeGrid {
+    /// The first tile's ordinal: the tip's, or the smallest grid ordinal
+    /// covering the anchor.
+    first: u64,
+    tip: u64,
+    uniqueness_window: u64,
+    len: u64,
+}
+
+impl RangeGrid {
+    /// The plan [`range_ordinals`] makes for these arguments; `None` where
+    /// it makes none.
+    pub(super) fn new(
+        anchor: u64,
+        as_of_leaves: u64,
+        leaf_count: u64,
+        uniqueness_window: u32,
+    ) -> Option<Self> {
+        let tip = as_of_leaves.checked_sub(1)?;
+        if anchor > tip || as_of_leaves > leaf_count || uniqueness_window == 0 {
+            return None;
+        }
+        let b = u64::from(uniqueness_window);
+        // As in `range_ordinals`: the tip alone when its window covers the
+        // anchor, else grid ordinals `b` apart from the one covering the
+        // anchor (below the tip, as `anchor + b <= tip`), then the tip.
+        let (first, len) = if anchor.checked_add(b).is_none_or(|end| end > tip) {
+            (tip, 1)
+        } else {
+            let first = anchor + (b - 1 - anchor % b);
+            (first, (tip - first).div_ceil(b) + 1)
+        };
+        Some(Self {
+            first,
+            tip,
+            uniqueness_window: b,
+            len,
+        })
+    }
+
+    /// How many tiles the plan has.
+    pub(super) fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// The ordinal of the plan's `index`-th tile, from 0; `None` past its
+    /// last.
+    pub(super) fn get(&self, index: u64) -> Option<u64> {
+        if index >= self.len {
+            None
+        } else if index == self.len - 1 {
+            Some(self.tip)
+        } else {
+            // Short of the tip, so it does not overflow.
+            Some(self.first + index * self.uniqueness_window)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The grid agrees with the list [`range_ordinals`] builds, in length
+    /// and tile for tile, over anchors on and off the grid, tips near and
+    /// far, windows of several sizes and every index to past the end; and
+    /// makes no plan where the list has none.
+    #[test]
+    fn the_range_grid_agrees_with_the_ordinals_it_stands_for() {
+        for window in [1u32, 2, 3, 4, 7] {
+            for leaves in 0..40u64 {
+                for anchor in 0..=leaves + 1 {
+                    for leaf_count in [leaves.saturating_sub(1), leaves, leaves + 1] {
+                        let list = range_ordinals(anchor, leaves, leaf_count, window);
+                        let grid = RangeGrid::new(anchor, leaves, leaf_count, window);
+                        let at = format!("anchor {anchor}, {leaves} leaves, window {window}");
+                        let Some(list) = list else {
+                            assert_eq!(grid, None, "{at}");
+                            continue;
+                        };
+                        let grid = grid.expect("a plan");
+                        assert_eq!(grid.len(), list.len() as u64, "{at}");
+                        for index in 0..list.len() as u64 + 3 {
+                            assert_eq!(
+                                grid.get(index),
+                                list.get(index as usize).copied(),
+                                "{at}, tile {index}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A plan over a history of any length is made without walking it,
+    /// near the top of the ordinal range too.
+    #[test]
+    fn the_range_grid_of_a_long_range_is_made_at_once() {
+        let grid = RangeGrid::new(0, u64::MAX, u64::MAX, 200).unwrap();
+        let tip = u64::MAX - 1;
+        assert_eq!(grid.get(0), Some(199));
+        assert_eq!(grid.len(), (tip - 199).div_ceil(200) + 1);
+        assert_eq!(grid.get(grid.len() - 1), Some(tip));
+        let before = grid.get(grid.len() - 2).unwrap();
+        assert_eq!(before, 199 + (grid.len() - 2) * 200);
+        assert!(before < tip && tip - before <= 200);
+        // An anchor whose window passes the largest ordinal is the tip's.
+        let near = RangeGrid::new(u64::MAX - 3, u64::MAX, u64::MAX, 200).unwrap();
+        assert_eq!((near.len(), near.get(0)), (1, Some(tip)));
+    }
+}

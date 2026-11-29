@@ -128,6 +128,17 @@ impl Archive {
         crate::vrpc::range_non_inclusion(&self.ledger, nullifier, anchor, None)
     }
 
+    /// [`Self::range_non_inclusion`] of at most `max_tiles` tiles (see
+    /// [`FullVrpc::range_non_inclusion_capped`](crate::vrpc::FullVrpc::range_non_inclusion_capped)).
+    pub fn range_non_inclusion_capped(
+        &self,
+        nullifier: Nullifier,
+        anchor: &StateRoot,
+        max_tiles: std::num::NonZeroUsize,
+    ) -> Option<RangeNonInclusionResponse> {
+        crate::vrpc::range_non_inclusion_to_tip(&self.ledger, nullifier, anchor, Some(max_tiles))
+    }
+
     /// [`Self::range_non_inclusion`] ending at, and verifying under, the
     /// root `end` (see
     /// [`FullVrpc::range_non_inclusion_as_of`](crate::vrpc::FullVrpc::range_non_inclusion_as_of)).

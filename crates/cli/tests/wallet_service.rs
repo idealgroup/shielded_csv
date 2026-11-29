@@ -3622,6 +3622,613 @@ async fn a_dormant_account_catches_up_in_several_exclude_steps() {
     alice.publish().await.unwrap();
 }
 
+/// Land `blocks` blocks of one unrelated sigil each, every one anchored at
+/// the vRPC's root then.
+async fn land_filler(nodes: &mut Nodes, first: u128, blocks: u32) {
+    for i in 0..blocks {
+        let root = nodes
+            .vrpc
+            .lock()
+            .await
+            .non_inclusion(Nullifier::RESERVED)
+            .root;
+        nodes
+            .publisher
+            .lock()
+            .await
+            .submit(glass_core::testing::sigil_anchored(
+                first + u128::from(i),
+                root,
+            ))
+            .unwrap();
+        nodes.flush_and_scan().await;
+    }
+}
+
+/// What [`PagingTransport`] does to a request for a page of a lifetime
+/// range (one with `?max_tiles=`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pages {
+    /// Sent on as asked.
+    Served,
+    /// Sent on without the cap, as to a service that ignores it.
+    Uncapped,
+    /// Failed, unless it starts at the anchor `.0` (hex).
+    FailingPast(&'static str),
+    /// Served, and every range to a named root (an Exclude step's) after
+    /// the first `.0` of them failed.
+    StepsFailingAfter(usize),
+    /// Asked, if of the service at `.0`, of the one at `.1` instead: a
+    /// service whose pages are from another history.
+    Redirected(&'static str, &'static str),
+}
+
+/// A transport that counts the pages of a lifetime range a wallet asks for,
+/// and serves them as [`Pages`] says.
+struct PagingTransport {
+    inner: glass_wallet::transport::SharedTransport,
+    pages: std::sync::Mutex<Pages>,
+    asked: std::sync::atomic::AtomicUsize,
+    /// Ranges to a named root asked for.
+    steps: std::sync::atomic::AtomicUsize,
+}
+
+impl PagingTransport {
+    fn shared(pages: Pages) -> Arc<Self> {
+        Arc::new(Self {
+            inner: ReqwestTransport::shared(),
+            pages: std::sync::Mutex::new(pages),
+            asked: Default::default(),
+            steps: Default::default(),
+        })
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl glass_wallet::transport::Transport for PagingTransport {
+    fn request<'a>(
+        &'a self,
+        method: &'static str,
+        url: &'a str,
+        authorization: Option<String>,
+        body: Vec<u8>,
+        cap: usize,
+    ) -> glass_wallet::transport::BoxFuture<
+        'a,
+        Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+    > {
+        self.inner.request(method, url, authorization, body, cap)
+    }
+
+    fn get<'a>(
+        &'a self,
+        url: &'a str,
+        cap: usize,
+    ) -> glass_wallet::transport::BoxFuture<
+        'a,
+        Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+    > {
+        Box::pin(async move {
+            let Some(at) = url.find("?max_tiles=") else {
+                let step = url
+                    .split_once("/non-inclusion-range/")
+                    .is_some_and(|(_, path)| {
+                        path.matches('/').count() == 2 && !path.ends_with("/deadline")
+                    });
+                if let Pages::StepsFailingAfter(served) = *self.pages.lock().unwrap()
+                    && step
+                    && self.steps.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= served
+                {
+                    return Err("the proof service is out".into());
+                }
+                return self.inner.get(url, cap).await;
+            };
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let pages = *self.pages.lock().unwrap();
+            match pages {
+                Pages::Served => self.inner.get(url, cap).await,
+                Pages::Uncapped => self.inner.get(&url[..at], cap).await,
+                Pages::FailingPast(anchor) if !url[..at].ends_with(anchor) => {
+                    Err("the proof service is out".into())
+                }
+                Pages::Redirected(from, to) => match url.strip_prefix(from) {
+                    Some(rest) => self.inner.get(&format!("{to}{rest}"), cap).await,
+                    None => self.inner.get(url, cap).await,
+                },
+                Pages::FailingPast(_) | Pages::StepsFailingAfter(_) => {
+                    self.inner.get(url, cap).await
+                }
+            }
+        })
+    }
+
+    fn post<'a>(
+        &'a self,
+        url: &'a str,
+        ty: &'static str,
+        body: Vec<u8>,
+        cap: usize,
+    ) -> glass_wallet::transport::BoxFuture<
+        'a,
+        Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+    > {
+        self.inner.post(url, ty, body, cap)
+    }
+
+    fn put<'a>(
+        &'a self,
+        url: &'a str,
+        ty: &'static str,
+        body: Vec<u8>,
+        cap: usize,
+    ) -> glass_wallet::transport::BoxFuture<
+        'a,
+        Result<glass_wallet::transport::Response, glass_wallet::transport::TransportError>,
+    > {
+        self.inner.put(url, ty, body, cap)
+    }
+}
+
+/// The tiles of the lifetime range for `wallet`'s key from its anchor to
+/// the archive's tip, in one piece, and that tip.
+async fn whole_range(nodes: &Nodes, wallet: &WalletService) -> (usize, StateRoot) {
+    let archive = nodes.archive.lock().await;
+    let tip = archive.ledger().root();
+    let tiles = archive
+        .range_non_inclusion_as_of(
+            wallet.wallet().next_nullifier(),
+            &wallet.wallet().anchor(),
+            &tip,
+        )
+        .unwrap()
+        .range
+        .tiles
+        .len();
+    (tiles, tip)
+}
+
+/// A dormant account whose lifetime range is several pages long takes it a
+/// page at a time, each from the anchor the last one reached, and signs at
+/// the tip over the whole of it.
+#[tokio::test]
+async fn a_dormant_account_catches_up_a_page_at_a_time() {
+    let window = 4;
+    let mut nodes = Nodes::with_consensus(Consensus::new(window, window)).await;
+    let transport = PagingTransport::shared(Pages::Served);
+    let (mut alice, _) = WalletService::create(
+        nodes.network.clone(),
+        transport.clone(),
+        Box::new(MemoryStorage::new()),
+    )
+    .await
+    .unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    land_filler(&mut nodes, 25_000, 12 * window + 1).await;
+    let (tiles, tip) = whole_range(&nodes, &alice).await;
+    alice.set_range_page_tiles(4);
+    assert!(tiles > 3 * 4, "{tiles} tiles take more than three pages");
+
+    let finalised = alice.publish().await.unwrap();
+    let checks = finalised.checks.unwrap();
+    assert!(transport.asked() >= 4, "{} pages", transport.asked());
+    assert_eq!(checks.tiles, tiles);
+    assert!(matches!(
+        checks.ledger_state,
+        LedgerStateAdvance::Advanced { to, .. } if to == tip
+    ));
+    assert_eq!(alice.wallet().anchor(), tip);
+    assert_eq!(alice.wallet().ledger_state(), tip);
+    nodes.flush_and_scan().await;
+    assert!(matches!(
+        alice.ratchet().await.unwrap(),
+        RatchetOutcome::Landed(_)
+    ));
+}
+
+/// A page can end behind the ledger state the wallet holds: an account
+/// dormant since its anchor that received a coin since holds the sender's
+/// newer ledger. Each such page is chained within the ledger state, which
+/// stays where it is until the last page passes it.
+#[tokio::test]
+async fn a_page_behind_the_ledger_state_is_chained_within_it() {
+    let window = 4;
+    let mut nodes = Nodes::with_consensus(Consensus::new(window, window)).await;
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    alice.mint(Value(1)).await.unwrap();
+    bob.mint(Value(10)).await.unwrap();
+    let to = alice.new_request(None, None).await.unwrap();
+    land_filler(&mut nodes, 26_000, 12 * window + 1).await;
+    let anchor = alice.wallet().anchor();
+
+    let sent = bob.create_outgoing_coin(&to, Value(3)).await.unwrap();
+    bob.publish().await.unwrap();
+    nodes.flush_and_scan().await;
+    let RatchetOutcome::Landed(ratcheted) = bob.ratchet().await.unwrap() else {
+        panic!("the sigil landed");
+    };
+    let handoff: Handoff = bob
+        .coin_proof(sent.code)
+        .await
+        .unwrap()
+        .proof
+        .to_string()
+        .parse()
+        .unwrap();
+    alice.receive(Origin::Handoff(handoff)).await.unwrap();
+    assert_eq!(alice.wallet().anchor(), anchor);
+    assert_eq!(alice.wallet().ledger_state(), ratcheted.anchored_at);
+    land_filler(&mut nodes, 27_000, 2).await;
+    let (tiles, tip) = whole_range(&nodes, &alice).await;
+    alice.set_range_page_tiles(3);
+    assert!(tiles > 3 * 3, "{tiles} tiles take more than three pages");
+
+    assert!(matches!(
+        alice.update_ledger_state().await.unwrap(),
+        LedgerStateAdvance::Advanced { to, .. } if to == tip
+    ));
+    assert_eq!(alice.wallet().anchor(), tip);
+    assert_eq!(alice.wallet().ledger_state(), tip);
+    assert_eq!(alice.balance(), Value(4));
+    alice.publish().await.unwrap();
+}
+
+/// A service that ignores the cap and sends the range to its tip whole has
+/// sent a full page: the wallet catches up onto it, asks once more from
+/// the tip, and stops at the short page that answers.
+#[tokio::test]
+async fn a_service_that_ignores_the_page_cap_is_caught_up_on_whole() {
+    let window = 4;
+    let mut nodes = Nodes::with_consensus(Consensus::new(window, window)).await;
+    let transport = PagingTransport::shared(Pages::Uncapped);
+    let (mut alice, _) = WalletService::create(
+        nodes.network.clone(),
+        transport.clone(),
+        Box::new(MemoryStorage::new()),
+    )
+    .await
+    .unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    land_filler(&mut nodes, 28_000, 6 * window + 1).await;
+    let (tiles, tip) = whole_range(&nodes, &alice).await;
+    alice.set_range_page_tiles(3);
+    assert!(tiles > 3);
+
+    assert!(matches!(
+        alice.update_ledger_state().await.unwrap(),
+        LedgerStateAdvance::Advanced { to, .. } if to == tip
+    ));
+    assert_eq!(alice.wallet().anchor(), tip);
+    // The vRPC, beyond its retention, then the archive, for each page.
+    assert_eq!(transport.asked(), 3, "the whole range, then the tip's");
+    alice.publish().await.unwrap();
+}
+
+/// Each full page is saved once caught up on: a later page that fails
+/// leaves storage at the anchor reached, and the wallet reopened from it
+/// goes on from there.
+#[tokio::test]
+async fn a_catch_up_that_fails_part_way_resumes_from_the_page_reached() {
+    let window = 4;
+    let mut nodes = Nodes::with_consensus(Consensus::new(window, window)).await;
+    let storage = Arc::new(MemoryStorage::new());
+    let (mut alice, _) = WalletService::create(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(SharedStorage(storage.clone())),
+    )
+    .await
+    .unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    land_filler(&mut nodes, 29_000, 12 * window + 1).await;
+    let (_, tip) = whole_range(&nodes, &alice).await;
+    let anchor = alice.wallet().anchor();
+    let keyfile = alice.wallet().to_keyfile();
+    drop(alice);
+
+    let first: &'static str = Box::leak(hex::encode(anchor.digest()).into_boxed_str());
+    let transport = PagingTransport::shared(Pages::FailingPast(first));
+    let mut alice = WalletService::open(
+        nodes.network.clone(),
+        transport.clone(),
+        Box::new(SharedStorage(storage.clone())),
+    )
+    .await
+    .unwrap();
+    alice.set_range_page_tiles(4);
+    assert!(alice.update_ledger_state().await.is_err());
+    let reached = alice.wallet().anchor();
+    assert_ne!(reached, anchor, "the first page was caught up on");
+    assert_ne!(reached, tip);
+    drop(alice);
+    let saved = storage.load().await.unwrap().unwrap();
+    assert_ne!(saved, keyfile);
+
+    let mut alice = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(SharedStorage(storage)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(alice.wallet().anchor(), reached);
+    alice.set_range_page_tiles(4);
+    alice.update_ledger_state().await.unwrap();
+    assert_eq!(alice.wallet().anchor(), tip);
+    alice.publish().await.unwrap();
+}
+
+/// Each Exclude step of a catch-up is saved once made: a later step that
+/// fails leaves storage anchored where the last one made ended, and the
+/// wallet reopened from it goes on from there.
+#[tokio::test]
+async fn a_catch_up_whose_later_step_fails_resumes_from_the_step_reached() {
+    let window = 4;
+    let mut nodes = Nodes::with_consensus(Consensus::new(window, window)).await;
+    let storage = Arc::new(MemoryStorage::new());
+    // Two steps' ranges served (each asked of the vRPC, beyond its
+    // retention, then of the archive), then none.
+    let transport = PagingTransport::shared(Pages::StepsFailingAfter(4));
+    let (mut alice, _) = WalletService::create(
+        nodes.network.clone(),
+        transport.clone(),
+        Box::new(SharedStorage(storage.clone())),
+    )
+    .await
+    .unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    land_filler(&mut nodes, 30_000, 12 * window + 1).await;
+    let (tiles, tip) = whole_range(&nodes, &alice).await;
+    assert!(tiles > 4 * glass_core::parameters::EXCLUSION_TILES);
+    let anchor = alice.wallet().anchor();
+
+    assert!(alice.update_ledger_state().await.is_err());
+    let reached = alice.wallet().anchor();
+    assert_ne!(reached, anchor, "a step was made");
+    assert_ne!(reached, tip);
+    drop(alice);
+
+    let mut alice = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(SharedStorage(storage)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(alice.wallet().anchor(), reached);
+    alice.update_ledger_state().await.unwrap();
+    assert_eq!(alice.wallet().anchor(), tip);
+    alice.publish().await.unwrap();
+}
+
+/// A vRPC can serve a full page of a lifetime range, verified and
+/// attested, that ends on another history than the ledger state the wallet
+/// holds: the wallet could not catch up onto it. Such a page is no answer,
+/// and the archive is asked for the page instead, before the wallet moves.
+#[tokio::test]
+async fn a_full_page_from_another_history_is_passed_over_for_the_archives() {
+    let window = 4;
+    let mut nodes = Nodes::with_consensus(Consensus::new(window, window)).await;
+    // Another history from the same genesis, whose roots the validator's
+    // key signs as well.
+    let mut other = Nodes::with_consensus(Consensus::new(window, window)).await;
+    let leak = |url: Option<String>| -> &'static str { Box::leak(url.unwrap().into_boxed_str()) };
+    let transport = PagingTransport::shared(Pages::Redirected(
+        leak(nodes.network.vrpc.clone()),
+        leak(other.network.archive.clone()),
+    ));
+    let (mut alice, _) = WalletService::create(
+        nodes.network.clone(),
+        transport.clone(),
+        Box::new(MemoryStorage::new()),
+    )
+    .await
+    .unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    land_filler(&mut nodes, 31_000, 12 * window + 1).await;
+    land_filler(&mut other, 32_000, 12 * window + 1).await;
+    let (tiles, tip) = whole_range(&nodes, &alice).await;
+    let (_, elsewhere) = whole_range(&other, &alice).await;
+    assert_ne!(tip, elsewhere, "two histories");
+    alice.set_range_page_tiles(4);
+    assert!(tiles > 3 * 4, "{tiles} tiles take more than three pages");
+
+    assert!(matches!(
+        alice.update_ledger_state().await.unwrap(),
+        LedgerStateAdvance::Advanced { to, .. } if to == tip
+    ));
+    assert_eq!(alice.wallet().anchor(), tip);
+    assert_eq!(alice.wallet().ledger_state(), tip);
+    alice.publish().await.unwrap();
+}
+
+/// The anchor of the wallet `storage` holds.
+async fn stored_anchor(nodes: &Nodes, storage: &FailNextSave) -> StateRoot {
+    WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(SharedStorage(storage.inner.clone())),
+    )
+    .await
+    .unwrap()
+    .wallet()
+    .anchor()
+}
+
+/// A dormant account in `storage`, `blocks` filler blocks behind the tip
+/// on windows of 4, and that tip.
+async fn dormant_in(
+    storage: &FailNextSave,
+    blocks: u32,
+    first: u128,
+) -> (Nodes, WalletService, StateRoot) {
+    let window = 4;
+    let mut nodes = Nodes::with_consensus(Consensus::new(window, window)).await;
+    let (mut alice, _) = WalletService::create(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    land_filler(&mut nodes, first, blocks).await;
+    let (_, tip) = whole_range(&nodes, &alice).await;
+    (nodes, alice, tip)
+}
+
+/// A save that fails part way through a catch-up of several pages, before
+/// anything is written or after the keyfile is, leaves the wallet in
+/// memory where storage has it; a retry goes on from there to the tip, and
+/// storage holds that.
+#[tokio::test]
+async fn a_catch_up_page_whose_save_fails_leaves_the_wallet_as_saved() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for (written, first) in [(false, 33_000), (true, 34_000)] {
+        let storage = FailNextSave::default();
+        let (nodes, mut alice, tip) = dormant_in(&storage, 12 * 4 + 1, first).await;
+        let anchor = alice.wallet().anchor();
+        alice.set_range_page_tiles(4);
+        // A page of four tiles is two Exclude steps, the first saved, then
+        // the page: the second page's first step fails to save.
+        storage.written.store(written, SeqCst);
+        storage.skip.store(2, SeqCst);
+        storage.fail.store(true, SeqCst);
+        assert!(alice.update_ledger_state().await.is_err());
+        assert!(!storage.fail.load(SeqCst), "a save failed");
+        let saved = stored_anchor(&nodes, &storage).await;
+        assert_eq!(alice.wallet().anchor(), saved, "written: {written}");
+        assert_ne!(saved, anchor);
+        assert_ne!(saved, tip);
+
+        assert!(matches!(
+            alice.update_ledger_state().await.unwrap(),
+            LedgerStateAdvance::Advanced { to, .. } if to == tip
+        ));
+        assert_eq!(stored_anchor(&nodes, &storage).await, tip);
+        alice.publish().await.unwrap();
+    }
+}
+
+/// The same of a catch-up of one page and several Exclude steps.
+#[tokio::test]
+async fn a_catch_up_step_whose_save_fails_leaves_the_wallet_as_saved() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let storage = FailNextSave::default();
+    let (nodes, mut alice, tip) = dormant_in(&storage, 12 * 4 + 1, 35_000).await;
+    let anchor = alice.wallet().anchor();
+    storage.skip.store(1, SeqCst);
+    storage.fail.store(true, SeqCst);
+    assert!(alice.update_ledger_state().await.is_err());
+    assert!(!storage.fail.load(SeqCst), "a save failed");
+    let saved = stored_anchor(&nodes, &storage).await;
+    assert_eq!(alice.wallet().anchor(), saved);
+    assert_ne!(saved, anchor);
+    assert_ne!(saved, tip);
+
+    alice.update_ledger_state().await.unwrap();
+    assert_eq!(alice.wallet().anchor(), tip);
+    assert_eq!(stored_anchor(&nodes, &storage).await, tip);
+    alice.publish().await.unwrap();
+}
+
+/// The catch-up's last step is saved by the update itself. A save of it
+/// that fails puts the wallet back where storage has it, or, when storage
+/// cannot be read back to tell, leaves it unsaved for the retry to save:
+/// either way a retry does not report the tip while storage is short of it.
+#[tokio::test]
+async fn a_catch_up_whose_last_save_fails_is_saved_by_the_retry() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for (blind, first) in [(false, 36_000), (true, 37_000)] {
+        let storage = FailNextSave::default();
+        let (nodes, mut alice, tip) = dormant_in(&storage, 12 * 4 + 1, first).await;
+        let (tiles, _) = whole_range(&nodes, &alice).await;
+        // Every step but the last is saved before it.
+        storage.skip.store(
+            (tiles - 1) / glass_core::parameters::EXCLUSION_TILES,
+            SeqCst,
+        );
+        storage.blind.store(blind, SeqCst);
+        storage.fail.store(true, SeqCst);
+        assert!(alice.update_ledger_state().await.is_err());
+        assert!(!storage.fail.load(SeqCst), "a save failed");
+        storage.unreadable.store(false, SeqCst);
+        let saved = stored_anchor(&nodes, &storage).await;
+        assert_ne!(saved, tip, "the last step was not saved");
+        if blind {
+            assert_eq!(alice.wallet().anchor(), tip, "kept, storage unknown");
+        } else {
+            assert_eq!(alice.wallet().anchor(), saved);
+        }
+
+        alice.update_ledger_state().await.unwrap();
+        assert_eq!(alice.wallet().anchor(), tip);
+        assert_eq!(stored_anchor(&nodes, &storage).await, tip, "blind: {blind}");
+        alice.publish().await.unwrap();
+    }
+}
+
+/// The last save can replace the keyfile and then fail to make it durable.
+/// Storage reads back the new keyfile, so the wallet keeps the tip, but a
+/// retry does not take that for saved: it writes the same keyfile again, at
+/// the same revision, before it reports the tip.
+#[tokio::test]
+async fn a_catch_up_whose_last_save_is_not_durable_is_saved_again_by_the_retry() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let storage = FailNextSave::default();
+    let (nodes, mut alice, tip) = dormant_in(&storage, 12 * 4 + 1, 39_000).await;
+    let (tiles, _) = whole_range(&nodes, &alice).await;
+    storage.skip.store(
+        (tiles - 1) / glass_core::parameters::EXCLUSION_TILES,
+        SeqCst,
+    );
+    storage.written.store(true, SeqCst);
+    storage.fail.store(true, SeqCst);
+    assert!(alice.update_ledger_state().await.is_err());
+    assert!(!storage.fail.load(SeqCst), "a save failed");
+    assert_eq!(alice.wallet().anchor(), tip, "storage holds the tip");
+    assert_eq!(stored_anchor(&nodes, &storage).await, tip);
+    let (revision, saves) = (alice.wallet().revision(), storage.saves.load(SeqCst));
+
+    alice.update_ledger_state().await.unwrap();
+    assert!(
+        storage.saves.load(SeqCst) > saves,
+        "the keyfile is saved again"
+    );
+    assert_eq!(alice.wallet().revision(), revision, "as the same revision");
+    assert_eq!(stored_anchor(&nodes, &storage).await, tip);
+    // Known saved, a further update writes nothing.
+    let saves = storage.saves.load(SeqCst);
+    alice.update_ledger_state().await.unwrap();
+    assert_eq!(storage.saves.load(SeqCst), saves);
+}
+
+/// Publishing catches up the same way: a page whose save fails leaves the
+/// wallet where storage has it, and publishing again signs at the tip.
+#[tokio::test]
+async fn a_publish_whose_catch_up_save_fails_leaves_the_wallet_as_saved() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let storage = FailNextSave::default();
+    let (nodes, mut alice, tip) = dormant_in(&storage, 12 * 4 + 1, 38_000).await;
+    let anchor = alice.wallet().anchor();
+    alice.set_range_page_tiles(4);
+    storage.skip.store(2, SeqCst);
+    storage.fail.store(true, SeqCst);
+    assert!(alice.publish().await.is_err());
+    assert!(!storage.fail.load(SeqCst), "a save failed");
+    let saved = stored_anchor(&nodes, &storage).await;
+    assert_eq!(alice.wallet().anchor(), saved);
+    assert_ne!(saved, anchor);
+    assert!(!alice.wallet().ratchet_pending(), "nothing signed");
+
+    alice.publish().await.unwrap();
+    assert_eq!(alice.wallet().anchor(), tip);
+    assert_eq!(stored_anchor(&nodes, &storage).await, tip);
+}
+
 /// A wallet on `network` with nothing in it.
 async fn fresh_wallet(network: &Network) -> WalletService {
     WalletService::create(
@@ -17255,6 +17862,8 @@ struct FailNextSave {
     /// Whether storage cannot be read once a save has failed.
     blind: Arc<std::sync::atomic::AtomicBool>,
     unreadable: Arc<std::sync::atomic::AtomicBool>,
+    /// Saves asked for, failed ones included.
+    saves: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl Storage for FailNextSave {
     fn load(
@@ -17277,6 +17886,7 @@ impl Storage for FailNextSave {
     {
         Box::pin(async move {
             use std::sync::atomic::Ordering::SeqCst;
+            self.saves.fetch_add(1, SeqCst);
             let skip = self.skip.load(SeqCst);
             if self.fail.load(SeqCst) && skip > 0 {
                 self.skip.store(skip - 1, SeqCst);
