@@ -18,8 +18,7 @@ WALLET = ROOT / "crates/wallet/src/wallet.rs"
 
 SOURCE = r'''
 use glass_core::{
-    archive::Archive,
-    ledger::{LedgerConfig, StateRoot},
+    ledger::LedgerRef,
     parameters::{CONSENSUS_VERSION, Consensus, NetworkId, Sequencing},
     resource::value::Value,
 };
@@ -47,22 +46,12 @@ fn main() {
     let network = NetworkId::derive(&consensus, "", Some(&publisher), Some(&validator));
     let mut wallet = Wallet::generate_at_with_window(
         &mut rng,
-        StateRoot::genesis_of(&network),
+        LedgerRef::genesis_of(&network),
         consensus.uniqueness_window,
     ).on_network(network);
     wallet.mint(Value(5)).unwrap();
-    let archive = Archive::with_config(LedgerConfig {
-        consensus,
-        unbound_for_testing: false,
-        publisher: Some(publisher),
-        validator: Some(validator),
-        ..LedgerConfig::unbounded_retention(200)
-    });
-    let range = archive
-        .range_non_inclusion(wallet.next_nullifier(), &wallet.anchor())
-        .unwrap();
-    assert!(range.verify(&wallet.next_nullifier(), &wallet.anchor(), 200));
-    FINALISE
+    // A wallet at genesis is caught up: it prepares its sigil at once.
+    wallet.finalise().unwrap();
     assert!(wallet.history().is_empty());
     assert!(wallet.ratchet_pending());
     assert!(wallet.pending_receipt().is_none());
@@ -90,17 +79,9 @@ fn main() {
 def main():
     wallet_source = WALLET.read_text()
     format_match = re.search(r"const KEYFILE_FORMAT: u32 = (\d+);", wallet_source)
-    signature = re.search(r"pub fn finalise\((.*?)\)\s*->", wallet_source, re.S)
-    if not format_match or not signature:
+    if not format_match or "pub fn finalise(&mut self)" not in wallet_source:
         raise SystemExit("Cannot identify the wallet fixture API on this branch")
     version = int(format_match[1])
-    # PR165 prepares the former account-proof handoff; PR128 adds the explicit
-    # verifier-owned uniqueness window to prepared-sigil finalisation.
-    call = (
-        "wallet.finalise(range, 200).unwrap();"
-        if "uniqueness_window" in signature[1]
-        else "wallet.finalise(range).unwrap();"
-    )
     example_name = f"regenerate_pending_fixture_{os.getpid()}"
     example = ROOT / "crates/wallet/examples" / f"{example_name}.rs"
     example.parent.mkdir(parents=True, exist_ok=True)
@@ -110,7 +91,7 @@ def main():
     try:
         with example.open("x") as source:
             created = True
-            source.write(SOURCE.replace("FINALISE", call))
+            source.write(SOURCE)
         subprocess.run(
             ["cargo", "run", "--locked", "-p", "glass-wallet", "--example", example_name,
              "--", str(output), str(manifest)],
