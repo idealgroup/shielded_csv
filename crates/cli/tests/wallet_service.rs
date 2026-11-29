@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 use glass_core::archive::Archive;
 use glass_core::claim::coin::CoinHandoff;
 use glass_core::claim::sigil::{Nullifier, PublisherKey};
-use glass_core::ledger::StateRoot;
+use glass_core::ledger::{LedgerConfig, StateRoot};
 use glass_core::parameters::{
     CONSENSUS_VERSION, Consensus, ConsensusMismatch, InvalidWindowBounds, MAX_MONEY,
 };
@@ -70,6 +70,15 @@ fn fake_txid(height: u32) -> String {
 
 impl Nodes {
     async fn start() -> Self {
+        Self::with_consensus(CONSENSUS).await
+    }
+
+    async fn with_consensus(consensus: Consensus) -> Self {
+        let Consensus {
+            uniqueness_window,
+            max_anchor_age,
+            ..
+        } = consensus;
         let da = MemoryDa::default();
         let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
         let vpub = validator.public();
@@ -78,17 +87,20 @@ impl Nodes {
             PublisherConfig {
                 max_bundle_size: 4,
                 max_queue: 10_000,
-                uniqueness_window: B,
-                max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
+                uniqueness_window,
+                max_anchor_age,
             },
             PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()),
         )));
         let vrpc = Arc::new(Mutex::new(Vrpc::new(VrpcConfig {
-            uniqueness_window: B,
-            max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
-            retention: B,
+            uniqueness_window,
+            max_anchor_age,
+            retention: uniqueness_window,
         })));
-        let archive = Arc::new(Mutex::new(Archive::new(B)));
+        let archive = Arc::new(Mutex::new(Archive::with_config(LedgerConfig {
+            consensus,
+            ..LedgerConfig::unbounded_retention(uniqueness_window)
+        })));
         let index = PublicationIndex::default();
         // The validator attests from the archive's ledger: the only key
         // holder, and the one node with every root. The archive signs the
@@ -109,7 +121,7 @@ impl Nodes {
                     Attestations::remote(
                         &validator_url,
                         vpub,
-                        CONSENSUS,
+                        consensus,
                         "",
                         glass_core::parameters::NetworkId::unbound(),
                     ),
@@ -134,7 +146,7 @@ impl Nodes {
                     .0,
             ),
             validator_url: Some(validator_url),
-            consensus: CONSENSUS,
+            consensus,
             marker: String::new(),
             unbound_for_testing: true,
             explorer: Some("https://explorer.test/".into()),
@@ -3556,18 +3568,17 @@ async fn a_landed_pending_coin_is_credited_from_a_pruned_vrpc_alone() {
     assert_eq!(bob.balance(), Value(3));
 }
 
-/// An account dormant for more than three tiles' worth of blocks catches
-/// up in several Exclude steps ([`WalletService::update_ledger_state`]):
-/// each step but the last over a range the services serve to its third
-/// tile's ledger, chained by a proof fetched for it. It ends at the tip,
-/// anchor and ledger state both, and can publish from there.
+/// A dormant account catches up over at least three Exclude steps. Its
+/// second intermediate range starts on the grid and includes a tile at
+/// the anchor, so the wallet uses just the three tiles after the anchor.
 #[tokio::test]
 async fn a_dormant_account_catches_up_in_several_exclude_steps() {
-    let mut nodes = Nodes::start().await;
+    let window = 4;
+    let mut nodes = Nodes::with_consensus(Consensus::new(window, window)).await;
     let (mut alice, _) = nodes.wallet().await;
     alice.mint(Value(10)).await.unwrap();
     let anchor = alice.wallet().anchor();
-    for i in 0..3 * B + 1 {
+    for i in 0..6 * window + 1 {
         let root = nodes
             .vrpc
             .lock()
@@ -3596,8 +3607,8 @@ async fn a_dormant_account_catches_up_in_several_exclude_steps() {
         .tiles
         .len();
     assert!(
-        tiles > glass_core::parameters::EXCLUSION_TILES,
-        "{tiles} tiles take more than one step"
+        tiles > 2 * glass_core::parameters::EXCLUSION_TILES,
+        "{tiles} tiles take more than two steps"
     );
     assert!(matches!(
         alice.update_ledger_state().await.unwrap(),
@@ -11639,7 +11650,14 @@ async fn relayed_signatures_spare_the_wallet_the_validator_round_trip() {
             root: StateRoot::genesis()
         }
     );
-    let (mut bob, _) = nodes.wallet().await;
+    let storage = Arc::new(MemoryStorage::new());
+    let (mut bob, _) = WalletService::create(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(SharedStorage(storage.clone())),
+    )
+    .await
+    .unwrap();
     alice.mint(Value(10)).await.unwrap();
     let to = bob.new_request(None, None).await.unwrap();
 
@@ -11663,10 +11681,16 @@ async fn relayed_signatures_spare_the_wallet_the_validator_round_trip() {
         receipts.received[0].ledger_state,
         LedgerStateAdvance::Advanced { .. }
     ));
+    let tip = bob.wallet().ledger_state();
+    assert_eq!(bob.wallet().anchor(), StateRoot::genesis());
     assert_eq!(
         bob.update_ledger_state().await.unwrap(),
         LedgerStateAdvance::Unchanged
     );
+    assert_eq!(bob.wallet().anchor(), tip);
+    let saved = storage.load().await.unwrap().unwrap();
+    let reopened = open_saved_wallet(nodes.network.clone(), &saved).await;
+    assert_eq!(reopened.wallet().anchor(), tip);
 }
 
 /// The validator may be a block behind the vRPC that serves a publication.

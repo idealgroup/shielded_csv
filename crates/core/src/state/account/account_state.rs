@@ -32,7 +32,7 @@ use crate::ledger::accumulator::{
     InclusionAccumulator, NonInclusionAccumulator, PendingCoins, PendingFrontier, PendingOpening,
     ReceivedAbsence, ReceivedCoins, RemovableAccumulator,
 };
-use crate::parameters::SEND_SLOTS;
+use crate::parameters::{FINALISATIONS_DEPTH, PENDING_DEPTH, SEND_SLOTS};
 use crate::resource::id::{Address, ID, tag};
 use crate::resource::value::Value;
 
@@ -451,13 +451,42 @@ impl Trees {
         sent_coins: &[Coin],
         finalisations: &[Finalisation],
     ) -> Option<Self> {
+        let pending_capacity = (1 << (2 * PENDING_DEPTH)) - 1;
+        let finalisations_capacity = (1 << (2 * FINALISATIONS_DEPTH)) - 1;
+        if received_coins.len() > ReceivedCoins::CAPACITY
+            || finalisations.len() > finalisations_capacity
+        {
+            return None;
+        }
+
+        let mut pending = sent_coins;
+        for finalisation in finalisations {
+            let count = usize::try_from(finalisation.pending.n).ok()?;
+            if count > pending_capacity {
+                return None;
+            }
+            let (batch, rest) = pending.split_at_checked(count)?;
+            if pending_tree(batch).reference_at(finalisation.pending.n)
+                != Some((finalisation.pending.root, finalisation.pending.n))
+            {
+                return None;
+            }
+            pending = rest;
+        }
+        if pending.len() > pending_capacity {
+            return None;
+        }
+
         let mut received = ReceivedCoins::default();
         received.insert_all(received_coins.iter().map(Coin::id).map(|id| (id, id)));
+        if received.len() != received_coins.len() {
+            return None;
+        }
         let mut tree = Finalisations::default();
         tree.batch_append(finalisations.iter().map(Finalisation::leaf));
         let trees = Self {
             received,
-            pending: pending_tree(sent_coins.get(finalised_coins(finalisations)..)?),
+            pending: pending_tree(pending),
             finalisations: tree,
         };
         trees.are_of(record).then_some(trees)
@@ -483,9 +512,8 @@ impl Trees {
 
 impl AccountState {
     /// The state of `record` holding these lists, its trees built once from
-    /// them; `None` unless they are the record's: the received set, the
-    /// pending tree (the sent coins past the finalised batches) and the
-    /// finalisations its roots.
+    /// them; `None` unless the received set, the pending tree, every
+    /// finalised batch and the finalisations agree with the record.
     pub fn new(
         record: AccountRecord,
         received_coins: Vec<Coin>,
@@ -532,6 +560,16 @@ impl AccountState {
         &self.finalisations
     }
 
+    /// Each finalisation in order with the sent coins its pending root binds.
+    pub fn finalised_batches(&self) -> impl Iterator<Item = (&Finalisation, &[Coin])> {
+        let mut remaining = self.sent_coins.as_slice();
+        self.finalisations.iter().map(move |finalisation| {
+            let (batch, rest) = remaining.split_at(finalisation.pending.n as usize);
+            remaining = rest;
+            (finalisation, batch)
+        })
+    }
+
     /// The trees, locked for reading.
     fn trees(&self) -> MutexGuard<'_, Trees> {
         // As in `Trees::held`: a poisoned lock holds whole trees.
@@ -560,20 +598,14 @@ impl AccountState {
     /// The opening of sent coin `index` (an index of [`Self::sent_coins`])
     /// in the pending tree it was sent into, the current one or a finalised
     /// batch's, which is rebuilt for it. `None` past the sent coins.
-    pub fn sent_opening(&self, index: u64) -> Option<PendingOpening> {
-        let index = usize::try_from(index).ok()?;
-        let mut start = 0;
-        for finalisation in &self.finalisations {
-            let end = start + finalisation.pending.n as usize;
-            if index < end {
-                return pending_tree(&self.sent_coins[start..end])
-                    .get_inclusion_proof(&((index - start) as u64));
+    pub fn sent_opening(&self, mut index: u64) -> Option<PendingOpening> {
+        for (_, batch) in self.finalised_batches() {
+            if index < batch.len() as u64 {
+                return pending_tree(batch).get_inclusion_proof(&index);
             }
-            start = end;
+            index -= batch.len() as u64;
         }
-        self.trees()
-            .pending
-            .get_inclusion_proof(&((index.checked_sub(start)?) as u64))
+        self.trees().pending.get_inclusion_proof(&index)
     }
 
     /// The opening of finalisation `index` in the finalisations tree — the

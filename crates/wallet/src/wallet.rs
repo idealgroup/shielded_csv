@@ -124,7 +124,7 @@ use crate::contacts::{Card, ContactId, Contacts, ReceivedRequest};
 use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use serde::{Deserialize, Serialize};
 
-use glass_core::account::{AccountRecord, AccountState, BalanceError};
+use glass_core::account::{AccountRecord, AccountState, BalanceError, Finalisation};
 use glass_core::claim::coin::Coin;
 use glass_core::claim::coin::{CoinHandoff, CoinId, PendingCoin};
 use glass_core::claim::sigil::{AccountStateCommitment, Nullifier, Sigil, Signature};
@@ -769,7 +769,7 @@ struct SavedAccount<P: AccountProver> {
     /// [`AccountState`]'s, its trees rebuilt on load ([`Wallet::build`]).
     received_coins: Vec<Coin>,
     sent_coins: Vec<Coin>,
-    finalisations: Vec<glass_core::account::Finalisation>,
+    finalisations: Vec<Finalisation>,
     /// The withdrawals among the sent coins, with their openings.
     withdrawals: Vec<Withdrawal>,
     /// Opaque application data, at most [`MAX_APP_DATA_BYTES`]; the wallet
@@ -3049,24 +3049,40 @@ impl<P: AccountProver> Wallet<P> {
         self.state.sent_coins()
     }
 
-    /// The payments' coins this account has finalised (the fillers left
-    /// out), timed at its anchor: the form a coin handoff carries and a
-    /// receiver credits.
+    /// The payments' coins this account has finalised, timed at the
+    /// publication that finalised each batch.
     pub fn finalised_coins(&self) -> impl Iterator<Item = Coin> + '_ {
         self.state
-            .finalised_sent()
-            .iter()
-            .filter(|coin| !coin.is_filler())
-            .map(|coin| coin.anchored(self.anchor()))
+            .finalised_batches()
+            .flat_map(|(finalisation, coins)| {
+                let time = StateRoot::of(&finalisation.published);
+                coins
+                    .iter()
+                    .filter(|coin| !coin.is_filler())
+                    .map(move |coin| coin.anchored(time))
+            })
     }
 
-    /// The coin `code` names as this account hands it over — timed at the
-    /// account's current anchor — or `None` for a coin not among its
-    /// finalised sent coins: never sent by it, or its publication not yet
-    /// ratcheted on ([`Self::ratchet`]).
+    /// The coin `code` names, timed at the publication that finalised it,
+    /// or `None` if this account has yet to finalise that coin.
     pub fn finalised_coin(&self, code: &CoinCode) -> Option<Coin> {
-        self.finalised_coin_index(code)
-            .map(|index| self.state.sent_coins()[index].anchored(self.anchor()))
+        let index = self.finalised_coin_index(code)?;
+        let (_, finalisation) = self.finalisation_for(index)?;
+        Some(self.state.sent_coins()[index].anchored(StateRoot::of(&finalisation.published)))
+    }
+
+    /// The finalisation of a coin by its index in the sent coins.
+    fn finalisation_for(&self, mut index: usize) -> Option<(usize, &Finalisation)> {
+        self.state
+            .finalised_batches()
+            .enumerate()
+            .find_map(|(position, (finalisation, coins))| {
+                if index < coins.len() {
+                    return Some((position, finalisation));
+                }
+                index -= coins.len();
+                None
+            })
     }
 
     /// The keys this account has ratcheted on, oldest first — the
@@ -3087,16 +3103,8 @@ impl<P: AccountProver> Wallet<P> {
         let index = self
             .finalised_coin_index(code)
             .ok_or(WalletError::NotFinalised)?;
-        let mut end = 0;
         let (k, finalisation) = self
-            .state
-            .finalisations()
-            .iter()
-            .enumerate()
-            .find(|(_, f)| {
-                end += f.pending.n as usize;
-                index < end
-            })
+            .finalisation_for(index)
             .ok_or(WalletError::NotFinalised)?;
         let witness = PrepareWitness::Finalised {
             finalisation: *finalisation,
@@ -5709,7 +5717,7 @@ mod tests {
         let root1 = publication1.root;
 
         // Second payment, confirmed at root 2: the account's anchor moves on.
-        let (_new_coin, tx2) = pay_on(&mut alice, &archive, bob.address(), Value(2));
+        let (new_coin, tx2) = pay_on(&mut alice, &archive, bob.address(), Value(2));
         archive.ingest_block(2, [bundle(&[tx2.sigil])]);
         let publication2 = archive.inclusion(tx2.sigil.nullifier()).unwrap();
         alice
@@ -5722,6 +5730,15 @@ mod tests {
         let root2 = publication2.root;
         assert_ne!(root1, root2);
         assert_eq!(alice.anchor(), root2);
+        assert_eq!(
+            alice.finalised_coin(&old_code),
+            Some(old_coin.anchored(root1))
+        );
+        assert!(
+            alice
+                .finalised_coins()
+                .eq([old_coin.anchored(root1), new_coin.anchored(root2)])
+        );
 
         // The old coin is timed at its own finalisation, root 1, and its
         // prepare proof states that finalisation, the account's first.
@@ -5990,6 +6007,27 @@ mod tests {
                 Some(WalletError::BadKeyfile)
             );
         }
+        let mut saved: Persisted<Mock> = glass_core::wire::decode_exact(&bytes).unwrap();
+        saved.account.sent_coins[0].amount = Value(2);
+        let tampered =
+            bincode::serde::encode_to_vec(&saved, bincode::config::standard()).expect("serialises");
+        assert_eq!(
+            Wallet::from_keyfile(&tampered).err(),
+            Some(WalletError::BadKeyfile)
+        );
+
+        let mut saved: Persisted<Mock> = glass_core::wire::decode_exact(&bytes).unwrap();
+        let full_pending = 1 << (2 * glass_core::parameters::PENDING_DEPTH);
+        saved
+            .account
+            .sent_coins
+            .resize(SEND_SLOTS + full_pending, Coin::filler());
+        let oversized =
+            bincode::serde::encode_to_vec(&saved, bincode::config::standard()).expect("serialises");
+        assert_eq!(
+            Wallet::from_keyfile(&oversized).err(),
+            Some(WalletError::BadKeyfile)
+        );
     }
 
     /// A publication with nothing pending is a bare ratchet: legal, finalises

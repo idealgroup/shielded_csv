@@ -5725,10 +5725,20 @@ impl<P: AccountProver> WalletService<P> {
         while tiles.len() - start > EXCLUSION_TILES {
             let to = tiles[start + EXCLUSION_TILES - 1].block.ledger();
             let (anchor, end) = (self.wallet.anchor(), StateRoot::of(&to));
+            // The served range covers the anchor's own block too. On a grid
+            // boundary this adds a tile before the three that advance it.
+            let anchor_tile = |step: &RangeNonInclusionResponse| {
+                usize::from(
+                    step.range
+                        .tiles
+                        .first()
+                        .is_some_and(|tile| tile.block.ordinal == step.range.anchor_block.ordinal),
+                )
+            };
             let (step, _) = proofs
                 .range_as_of(&nullifier, &anchor, &end, |step| {
                     step.root == end
-                        && step.range.tiles.len() <= EXCLUSION_TILES
+                        && step.range.tiles.len() <= EXCLUSION_TILES + anchor_tile(step)
                         && step.verify(&nullifier, &anchor, uniqueness_window)
                 })
                 .await?;
@@ -5739,7 +5749,8 @@ impl<P: AccountProver> WalletService<P> {
                 .expect("a verified range has tiles")
                 .block;
             let (chain, _) = self.chain_onto(proofs, newest).await?;
-            self.wallet.exclude(to, &step.range.tiles, chain)?;
+            self.wallet
+                .exclude(to, &step.range.tiles[anchor_tile(&step)..], chain)?;
             start += EXCLUSION_TILES;
         }
         let (chain, via) = match onto {
@@ -6090,9 +6101,10 @@ impl<P: AccountProver> WalletService<P> {
         &mut self,
         proofs: &Proofs,
     ) -> Result<LedgerStateAdvance, Error> {
+        let anchor = self.wallet.anchor();
         let advance = self.check_lifetime_uniqueness(proofs).await?.ledger_state;
         let refreshed = self.link_landed_publications(proofs).await;
-        if advance != LedgerStateAdvance::Unchanged || refreshed == PublicationRefresh::Linked {
+        if anchor != self.wallet.anchor() || refreshed == PublicationRefresh::Linked {
             self.persist().await?;
         } else if refreshed == PublicationRefresh::Attempted {
             self.persist_metadata().await?;

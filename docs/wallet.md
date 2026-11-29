@@ -273,14 +273,22 @@ another key, is told apart from one that is behind (`Error::NotAValidator`,
 client catches its account up with Exclude (`Wallet::exclude`): window tiles that
 show its current key absent from every block after its **account anchor**, and a
 prefix proof that orders the new root against its **ledger state**. The anchor
-moves to the new root, and the ledger state to the newer of the two. Each flow
-fetches its evidence: `publish` needs a lifetime exclusion range; `ratchet`
+moves to the new root, and the ledger state to the newer of the two. Each
+Exclude step covers up to three tiles. A served range may start with a tile
+at the current anchor, so the wallet verifies the range and omits that tile
+when proving a step that advances the anchor. Each flow fetches its evidence:
+`publish` needs a lifetime exclusion range; `ratchet`
 needs the pending sigil's publication; `receive` needs the sender's coin and a
 history connection to the receiver's ledger state. The vRPC supplies proofs within its retention and
 the archive over all history; the wallet asks both through one layer (see
 "Where proofs come from" below). See `crates/wallet/src/wallet.rs`,
 `crates/wallet/src/service.rs` (`update_ledger_state`) and
 `crates/wallet/src/service/proofs.rs` (`Proofs::consistency`).
+
+Catch-up downloads the lifetime range before dividing it into Exclude steps.
+The wallet's 16 MiB HTTP response limit allows about 5,500 fixed-depth tiles,
+or about 1.1 million blocks at `B = 200`. Longer spans need paginated proof
+serving before the wallet can catch up.
 
 Each wallet transition runs the spec relation that checks it
 (`crates/core/src/relations/state_transition`) through the wallet's prover
@@ -526,9 +534,10 @@ Attempts and the next eligible time are saved with the cursor, surviving
 reopen, another tab's updates, backup restore, and ledger-root changes.
 A batch that only records unsuccessful attempts saves this local metadata
 and increments its revision for backup ordering without marking a backup due.
-A link written, or a ledger-state change, uses the normal save and marks the
-backup due. An update that only skips cooling-down keys does not save or bump
-revision. The native service has a clock and the browser supplies one. Without
+A new publication link or a change to the account anchor or ledger state uses
+the normal save and marks the backup due. An update that only skips
+cooling-down keys does not save or bump revision. The native service has a
+clock and the browser supplies one. Without
 a clock, a previously untried key gets one attempt, then waits until a clock
 is supplied rather than retrying on every update. The initial best-effort
 ratchet/receive lookup is separate from this periodic schedule. Lookup failures
@@ -857,18 +866,20 @@ account proof, the transfer history, the plaintext received coins, sent coins
 (fillers included, batch by batch) and finalisations behind the record's tree
 roots, and a revision counting the saves). It keeps no prepare proof of a
 finalised batch: `coin_proof` proves one from the current account for any
-finalised coin. The wallet holds the record and the coins as one `AccountState`, whose
-trees over the coins are not stored: they are built once on load, checked
-against the record's roots, and kept up to date with each transition. Keys, salt and address blinds re-derive from the
+finalised coin. On load, `AccountState` rebuilds the active trees and checks
+them against the account record. It also checks the coins of each finalised
+batch against its committed root so they can be re-delivered under the
+original publication. The active trees stay current with each transition.
+Keys, salt and address blinds re-derive from the
 seed, bound accumulator, and counters; pending state and coin witnesses do
 not, and must be preserved. On disk, `FileStorage` writes a temporary file,
 syncs it, and renames it over the keyfile, so a crash cannot leave a truncated
 keyfile without its pending sigil; it holds an exclusive lock on
 `<keyfile>.lock` while open, so two processes cannot save over each other. The
 keyfile is **not encrypted**: the seed and the BIP39 entropy are stored in the
-clear, protected only by file permissions (the keyfile and its temporary file
-are created mode 0600, in directories created 0700), and there is no integrity
-check beyond the format version. Anyone who can read the file owns the account,
+clear, protected by file permissions (the keyfile and its temporary file
+are created mode 0600, in directories created 0700). The file has no
+authentication of its own. Anyone who can read it owns the account,
 so back it up to media with the same protection. The browser wallet stores the
 same bytes as hex in the page's `localStorage`, readable by any script on the
 origin. (The courier backup, below, is encrypted, but holds no seed.) A browser wallet holds a Web Lock for each call into it, and a tab first
@@ -2115,9 +2126,11 @@ and makes a backup due, like any change. It is encrypted like the rest of the
 backup, and it holds gift secrets, so the backup key protects them: whoever
 holds the 12 words can read them.
 
-**Size.** A courier keeps backups up to 1 MiB (`MAX_BACKUP_BYTES`). Each
-payment adds about 200 bytes (its coin, its ratchet, its history row), so
-some 4,000 payments fill it. The history is not needed to resume, only the
+**Size.** A courier keeps backups up to 1 MiB (`MAX_BACKUP_BYTES`).
+A standalone outgoing payment uses all sixteen stored coin slots of a Send
+and adds about 2 KiB with its finalisation and history row. A few hundred
+such payments can fill the backup. Batching payments in one Send shares
+the slots and reduces the space per payment. The history is not needed to resume, only the
 coins and ratchets are, but it stays in the backup, since a restored wallet
 is expected to show it. A backup over the limit is refused (`413`,
 `Error::BackupTooLarge`), which the CLI warns of after each command and the
