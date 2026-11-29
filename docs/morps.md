@@ -35,11 +35,10 @@ its main branch.
   (`morps_hash::domain::APPLICATION`; design doc §1.2). A record's kind word
   `"SCSV" ‖ 0^3 ‖ kind` sits at bytes 120–127 (design doc §1.3); the kind bytes
   are `morps-scsv`'s `object` `KIND` constants.
-- **Unproven family**, side byte `0x17`, for every digest no proof opens: the
-  first byte `morps_hash::domain` leaves free, since `0x15` is its family key
-  (`FAMILY`) and `0x16` its transcript chain. MORPS has yet to register it (§7).
-  A side byte is not a kind byte: FIN's kind is also `0x17`, in the kind word
-  of a `0x14` record.
+- **Unproven family**, side byte `0x17`, for every digest no proof opens:
+  `morps_hash::domain::UNPROVEN`, which no MORPS crate hashes under (`0x15` is
+  its family key and `0x16` its transcript chain). A side byte is not a kind
+  byte: FIN's kind is also `0x17`, in the kind word of a `0x14` record.
 - **Tree nodes carry no tag.** A node's payload is its four children, which
   fill all 128 bytes, under the same `0x14`. The design doc §1.3 argues why
   this is sound: every position a digest can occupy is opened under one
@@ -121,29 +120,21 @@ compat doc §4.2 step 1 and §4.9 step 4.
 
 The relations in [relations](relations.md) are what a MORPS prover must
 prove, at the layouts of §2–§4. These are the differences found by checking
-MORPS's Shielded CSV application (branch `claude/morps-public-interface`)
-against this code, by who moves.
+MORPS's Shielded CSV application (on MORPS's master) against this code, by
+who moves.
 
-**MORPS, in progress** (branch `claude/scsv-window-15`)
+**MORPS, done**
 
-- The window at depth `D_W = 15`, not 10 (the design doc §1.3 and §4.3, the
-  `morps-scsv` fixtures). Exclude grows from about 121 to about 136 hashes,
-  within `A`'s class (§8).
-- The window built in arrival order, by inserts into an empty gap tree (the
-  retained blocks oldest first, each block's nullifiers in accepted order), not
-  sorted (`morps-scsv/src/tree.rs` `GapTree::sorted`, the design doc §4.3, the
-  compat doc §3.6). The absence check takes the gap leaf's position as witness,
-  so only fixtures change.
-- The network's identity in the genesis block leaf's sigil-root slot,
-  `H_BLOCK(W_∅ ‖ net ‖ 0)`, where the compat doc and the design doc §3.1 have
-  `S_∅`. Every network's genesis `StateRoot` differs.
+- The window at depth `D_W = 15`, built in arrival order (the design doc §1.3
+  and §4.3), and the network's identity in the genesis block leaf's sigil-root
+  slot, `H_BLOCK(W_∅ ‖ net ‖ 0)` (the design doc §3.1). Exclude is about 136
+  hashes, within `A`'s class (§8).
+- Side byte `0x17` registered as the never-proven application family,
+  `morps_hash::domain::UNPROVEN` (the hash doc §5). A side byte is not a kind
+  byte: FIN's kind is also `0x17`.
 
 **MORPS, owed**
 
-- Register side byte `0x17` as the never-proven application family in the hash
-  doc §5 and `morps_hash::domain`, so nothing else takes it. It is the first
-  byte that table leaves free (`0x15` is `FAMILY`, `0x16` the transcript
-  chain); a side byte is not a kind byte, and FIN's kind is also `0x17`.
 - Documents only: the withdrawal commitment in the compat doc §3.9 is the
   unproven `H(0x0e ‖ len(script)_le16 ‖ script ‖ salt)`, its payload prefixed
   by `len_le64` like every unproven string; the sigil leaf's `sd` is the
@@ -180,7 +171,7 @@ given.
 
 MORPS proves the two proofs as one family `{A, P}`, in crates `morps` (the
 public interface: `Family`, `KeyDir`, `Prover`, `Verifier`, `morps::app`) and
-`morps-scsv` (the relations), on the branch of §7.
+`morps-scsv` (the relations), on MORPS's master.
 
 | Proof | Mode | Children | Hash class | Statement |
 | --- | --- | --- | --- | --- |
@@ -193,7 +184,10 @@ constant, so one key serves every network; the networks here still configure
 it (`Consensus`), and each must use that constant. The key
 arrives as bytes (`KeyDir::decode`; `for_verifier` keeps the verifier's part),
 the library does no IO, and each prove call takes a 32-byte `ProverSeed`.
-Proofs are opaque bytes.
+Proofs are opaque bytes. A coin is a [`SentCoin`](relations.md), not MORPS's
+coin file (`morps_scsv::coin`), which also carried the family key: a receiver
+decides a coin's `P` under the key it has loaded, and a coin made under
+another key fails as an invalid proof.
 
 A MORPS `AccountProver` lives in this repository, since MORPS cannot depend on
 it, and uses only public API. It:
