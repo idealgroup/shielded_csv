@@ -5,6 +5,9 @@
 //! the coin's note, and is paid over Lightning once the service holds the
 //! coin preconfirmed, or paid back when Lightning fails.
 
+#[path = "../../../deploy/pr269-preview/lightning.rs"]
+mod preview;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -238,9 +241,12 @@ impl Payments for Lnd {
         self.fee_limits.lock().unwrap().push(fee);
         let mut script = self.script.lock().unwrap();
         let outcome = if script.is_empty() {
-            Payment::Succeeded {
-                preimage: hex::encode(self.preimages.lock().unwrap()[hash]),
-                fee_msat: fee.min(1) * 1000,
+            match self.preimages.lock().unwrap().get(hash) {
+                Some(preimage) => Payment::Succeeded {
+                    preimage: hex::encode(preimage),
+                    fee_msat: fee.min(1) * 1000,
+                },
+                None => Payment::Failed("Unknown test invoice".into()),
             }
         } else {
             script.remove(0)

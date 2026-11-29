@@ -958,3 +958,5 @@ handoff can be credited directly even when the incoming queue is full.
 
 Run the Activity and status mapping regressions with
 `node --test web/client/src/activity.test.mjs web/client/src/transfer-progress.test.js` from the repository root.
+
+The manual PR 269 VPS preview is packaged with the [gift-preview release configuration](../deploy/pr269-preview/README.md).
