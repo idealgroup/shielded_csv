@@ -868,8 +868,8 @@ record: the committed `AccountRecord` whole, plus the wallet-only material
 around it (rotation index, state blind, ID ledger, issued-address
 counter, the pending sigil as prepared, the pending incoming coins, the
 account proof, the transfer history, the plaintext received coins, sent coins
-(fillers included, batch by batch) and finalisations behind the record's tree
-roots, and a revision counting the saves). It keeps no prepare proof of a
+(batch by batch, each filler kept as its seed alone, since fillers differ only
+in their seeds) and finalisations behind the record's tree roots, and a revision counting the saves). It keeps no prepare proof of a
 finalised batch: `coin_proof` proves one from the current account for any
 finalised coin. On load, `AccountState` rebuilds the active trees and checks
 them against the account record. It also checks the coins of each finalised
@@ -2132,9 +2132,11 @@ backup, and it holds gift secrets, so the backup key protects them: whoever
 holds the 12 words can read them.
 
 **Size.** A courier keeps backups up to 1 MiB (`MAX_BACKUP_BYTES`).
-A standalone outgoing payment uses all sixteen stored coin slots of a Send
-and adds about 2 KiB with its finalisation and history row. A few hundred
-such payments can fill the backup. Batching payments in one Send shares
+A standalone outgoing payment uses all sixteen stored coin slots of a Send,
+but its fifteen fillers are stored as their 32-byte seeds, so it adds about
+840 bytes with its finalisation and history row (sixteen whole coins would
+take about 1.5 KiB on their own). About twelve hundred such payments can fill
+the backup. Batching payments in one Send shares
 the slots and reduces the space per payment. The history is not needed to resume, only the
 coins and ratchets are, but it stays in the backup, since a restored wallet
 is expected to show it. A backup over the limit is refused (`413`,
@@ -3500,7 +3502,8 @@ refusal, and the earlier payment may still arrive.
 Wallet keyfile and backup format 43 holds consensus version 23's state: the
 account record's keys, ledger and coins fields (ledgers as `(root, n)` pairs,
 the pending and finalisations frontiers, the received set's root and next
-index), every sent coin with the fillers of its Send, the finalisations, the
+index), every sent coin with the fillers of its Send (a filler as its seed
+alone, any other coin whole), the finalisations, the
 ID's ledger, and a pending sigil as its prepare proof, sigil and receipt; it
 keeps no publication or prepared range of a finalised batch. The completed
 coins a mailbox refused for want of their note (`Wallet::kept_proofs`) are

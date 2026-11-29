@@ -768,6 +768,9 @@ struct SavedAccount<P: AccountProver> {
     /// The plaintext coins and finalisations behind the record's trees: the
     /// [`AccountState`]'s, its trees rebuilt on load ([`Wallet::build`]).
     received_coins: Vec<Coin>,
+    /// A Send's unused slots are saved as their seeds alone
+    /// ([`saved_sent`]).
+    #[serde(with = "saved_sent")]
     sent_coins: Vec<Coin>,
     finalisations: Vec<Finalisation>,
     /// The withdrawals among the sent coins, with their openings.
@@ -784,6 +787,51 @@ struct SavedAccount<P: AccountProver> {
     /// Completed coins refused for want of their note, kept until it comes
     /// ([`Wallet::keep_proof`]).
     kept_proofs: Vec<SentCoin<P>>,
+}
+
+/// The sent coins as a keyfile and a backup hold them. A Send fills the
+/// slots its payments leave with fillers ([`Coin::filler`]), which differ
+/// from one another only in their seeds, so a filler is saved as its seed
+/// and read back as the filler of that seed. A standalone payment then
+/// keeps one whole coin and fifteen seeds, under two fifths of sixteen
+/// whole coins. Any other coin is saved whole, so the list read is the list
+/// written.
+mod saved_sent {
+    use glass_core::claim::coin::Coin;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    enum Saved {
+        Coin(Coin),
+        Filler([u8; 32]),
+    }
+
+    fn filler(seed: [u8; 32]) -> Coin {
+        Coin {
+            seed,
+            ..Coin::filler()
+        }
+    }
+
+    pub fn serialize<S: Serializer>(coins: &[Coin], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(coins.iter().map(|coin| {
+            if *coin == filler(coin.seed) {
+                Saved::Filler(coin.seed)
+            } else {
+                Saved::Coin(*coin)
+            }
+        }))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Coin>, D::Error> {
+        Ok(Vec::<Saved>::deserialize(deserializer)?
+            .into_iter()
+            .map(|saved| match saved {
+                Saved::Coin(coin) => coin,
+                Saved::Filler(seed) => filler(seed),
+            })
+            .collect())
+    }
 }
 
 impl Wallet {
@@ -5429,8 +5477,8 @@ mod tests {
                 ))
             ),
             (
-                5901,
-                "f51577b6474555a40e922f8748a56922ef60dedc832b0cb2f5f6d37c98562c3b".to_string()
+                3983,
+                "d4ed8bb8e7ebe6bfda8d9fdd5500c613196b16702f257b023bf3d3669384b027".to_string()
             )
         );
     }
@@ -6028,6 +6076,84 @@ mod tests {
             Wallet::from_keyfile(&oversized).err(),
             Some(WalletError::BadKeyfile)
         );
+    }
+
+    /// A keyfile and a backup keep a Send's fillers as their seeds: the sent
+    /// coins read back are the ones written, pending or finalised, and a
+    /// standalone payment adds far less than sixteen whole coins.
+    #[test]
+    fn sent_fillers_are_saved_as_seeds_and_read_back_whole() {
+        fn reopened(w: &Wallet) {
+            let loaded = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
+            assert_eq!(loaded.sent_coins(), w.sent_coins());
+            assert_eq!(loaded.to_keyfile(), w.to_keyfile());
+            let backup = w.seal_backup(&mut rand::make_rng::<StdRng>());
+            assert_eq!(w.open_backup(&backup).unwrap().sent_coins(), w.sent_coins());
+        }
+
+        let mut w = wallet(1);
+        let mut archive = test_archive();
+        w.mint(Value(10)).unwrap();
+        let (_, tx) = pay(&mut w, wallet(2).address(), Value(1));
+        land(&mut w, &mut archive, 1, &tx);
+        let before = w.to_keyfile().len();
+
+        let (_, tx) = pay_on(&mut w, &archive, wallet(3).address(), Value(1));
+        assert_eq!(w.sent_coins().len(), 2 * SEND_SLOTS);
+        assert_eq!(
+            w.sent_coins().iter().filter(|c| c.is_filler()).count(),
+            2 * (SEND_SLOTS - 1)
+        );
+        reopened(&w);
+        land(&mut w, &mut archive, 2, &tx);
+        assert_eq!(w.state.finalised_sent().len(), 2 * SEND_SLOTS);
+        reopened(&w);
+
+        let whole = bincode::serde::encode_to_vec(Coin::filler(), bincode::config::standard())
+            .unwrap()
+            .len();
+        let growth = w.to_keyfile().len() - before;
+        // About 840 bytes, where its sixteen whole coins alone would take
+        // 1,552.
+        assert!(
+            growth < 1024,
+            "a standalone payment adds {growth} bytes; a whole coin is {whole}"
+        );
+
+        // Only a coin equal to a filler but for its seed is saved as one.
+        #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+        struct Sent(#[serde(with = "saved_sent")] Vec<Coin>);
+        let filler = Coin {
+            seed: [4; 32],
+            ..Coin::filler()
+        };
+        let lookalikes = [
+            filler,
+            Coin::filler(),
+            Coin {
+                amount: Value(1),
+                ..filler
+            },
+            filler.anchored(StateRoot([5; 32])),
+            Coin {
+                recipient: Address([6; 32]),
+                ..filler
+            },
+        ];
+        let encode = |coins: &[Coin]| {
+            bincode::serde::encode_to_vec(Sent(coins.to_vec()), bincode::config::standard())
+                .unwrap()
+        };
+        assert_eq!(
+            glass_core::wire::decode_exact::<Sent>(&encode(&lookalikes)),
+            Some(Sent(lookalikes.to_vec()))
+        );
+        assert!(encode(&lookalikes[..1]).len() < whole);
+        for coin in &lookalikes[2..] {
+            assert!(encode(&[*coin]).len() > whole, "{coin:?} is saved whole");
+        }
+        // No sent coins encode as an empty list.
+        assert_eq!(encode(&[]), vec![0]);
     }
 
     /// A publication with nothing pending is a bare ratchet: legal, finalises
