@@ -46,6 +46,7 @@ pub struct Publication {
 impl Publication {
     /// The publication `inclusion` proves, in the ledger its block is the
     /// newest of, which `prefix` proves an extension of the sigil's anchor.
+    /// Pass an inclusion whose block opening has already been verified.
     pub fn new(inclusion: SigilInclusion, prefix: HistoryExtension) -> Self {
         Self {
             published_at: inclusion.block.ledger(),

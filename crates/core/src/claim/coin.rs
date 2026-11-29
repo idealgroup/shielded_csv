@@ -267,21 +267,29 @@ impl<P: AccountProver> PendingCoin<P> {
         self.sigil.nullifier()
     }
 
-    /// The coin, once the sigil landed: `publication` proves it in the
-    /// ledger its block is the newest of, which `prefix` proves an extension
-    /// of the sigil's anchor ([`Publication::new`]), checked with `prover` ([`SentCoin::check`]). The publication
-    /// must match the signed sigil, signature included
-    /// ([`InclusionResponse::matches_sigil`]): the check reads only the
-    /// published fields, so this public helper makes the match itself.
+    /// Complete the handoff after its sigil lands. The prepare statement and
+    /// publication must name the signed sigil, and the publication's block
+    /// must open as the newest block under the response's root. Then
+    /// [`SentCoin::check`] verifies the coin and the prefix from the sigil's
+    /// anchor to that ledger.
     pub fn complete(
         self,
         publication: InclusionResponse,
         prefix: HistoryExtension,
         prover: &P,
     ) -> Result<SentCoin<P>, RelationError> {
-        if !publication.matches_sigil(&self.sigil) {
+        if !self.names_its_sigil() || !publication.matches_sigil(&self.sigil) {
             return Err(RelationError::Violated(
                 "publication proof does not match the signed sigil",
+            ));
+        }
+        if !publication
+            .inclusion
+            .block
+            .newest(&publication.root.digest())
+        {
+            return Err(RelationError::Violated(
+                "publication block does not open under the response root",
             ));
         }
         let coin = SentCoin {
@@ -439,6 +447,21 @@ mod tests {
             forged
                 .complete(response, pay.publication.prefix.clone(), &MOCK)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn a_pending_coin_rejects_a_publication_under_the_wrong_response_root() {
+        let pay = pay();
+        let mut response = pay.vrpc.inclusion(pay.sigil.nullifier()).unwrap();
+        response.root = StateRoot::genesis();
+
+        assert_eq!(
+            pay.pending(0)
+                .complete(response, pay.publication.prefix, &MOCK),
+            Err(RelationError::Violated(
+                "publication block does not open under the response root",
+            )),
         );
     }
 

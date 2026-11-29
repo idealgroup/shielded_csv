@@ -488,7 +488,7 @@ impl PrefixProof {
     /// such pair. The counts are not bound here; [`bound_root`] binds them.
     fn roots<const D: usize>(&self) -> Option<(Digest, Digest)> {
         if self.from > self.to
-            || !in_range::<D>(self.from)
+            || !in_range::<D>(self.to)
             || self.old.len() != D
             || self.new.len() != D
         {
@@ -555,7 +555,8 @@ impl<const D: usize> Frontier<D> {
     /// hold `4^D` leaves.
     pub fn append(&self, leaf: &Digest) -> Option<Self> {
         let n = self.path.index;
-        if !in_range::<D>(n + 1) || self.path.siblings.len() != D {
+        let next = n.checked_add(1)?;
+        if !in_range::<D>(next) || self.path.siblings.len() != D {
             return None;
         }
         let mut siblings = self.path.siblings.clone();
@@ -574,7 +575,7 @@ impl<const D: usize> Frontier<D> {
         }
         Some(Self {
             path: Path {
-                index: n + 1,
+                index: next,
                 siblings,
             },
         })
@@ -588,6 +589,9 @@ impl<const D: usize> CountedTree<D> {
     }
 
     pub(crate) fn check_files(dir: &FsPath, leaves: u64, nodes: u64) -> io::Result<()> {
+        if !in_range::<D>(leaves) {
+            return Err(inconsistent());
+        }
         Tree::<D>::check_files(dir, leaves, nodes)
     }
 
@@ -598,6 +602,9 @@ impl<const D: usize> CountedTree<D> {
 
     /// Truncate back to a checkpoint ([`Tree::truncate`]).
     pub fn truncate(&mut self, leaves: u64, nodes: u64) -> io::Result<()> {
+        if !in_range::<D>(leaves) {
+            return Err(inconsistent());
+        }
         self.0.truncate(leaves, nodes)
     }
 
@@ -650,7 +657,7 @@ impl<const D: usize> InclusionAccumulator for CountedTree<D> {
     fn verify_inclusion(root: &Digest, item: &Digest, proof: &CountedPath) -> bool {
         proof.path.index < proof.n
             && proof.path.siblings.len() == D
-            && in_range::<D>(proof.path.index)
+            && in_range::<D>(proof.n)
             && bound_root(&proof.path.root(item), proof.n) == *root
     }
 
@@ -726,8 +733,7 @@ impl<const D: usize> AppendOnlyAccumulator for CountedTree<D> {
     }
 
     fn truncate_to(&mut self, count: u64) -> Result<(), TruncateError> {
-        self.0
-            .truncate(count, completed::<D>(count))
+        self.truncate(count, completed::<D>(count))
             .map_err(|_| TruncateError)
     }
 }
@@ -1041,9 +1047,9 @@ impl<const D: usize> NonInclusionAccumulator for IndexedTree<D> {
         proof: &InsertProof,
     ) -> Option<Digest> {
         let low = &proof.low;
-        if proof.append.index != count
+        if !in_range::<D>(count.checked_add(1)?)
+            || proof.append.index != count
             || !Self::verify_non_inclusion(root, key, low)
-            || !in_range::<D>(count + 1)
         {
             return None;
         }
@@ -1196,6 +1202,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn counted_proofs_require_a_free_position() {
+        // A plain tree may fill its last position. A counted tree cannot.
+        let mut tree = Tree::<1>::default();
+        for i in 0..4 {
+            tree.append(leaf(i));
+        }
+        let full = bound_root(&tree.root(), 4);
+        let opening = CountedPath {
+            n: 4,
+            path: tree.path_at(3, 4).unwrap(),
+        };
+        assert!(!CountedTree::<1>::verify_inclusion(
+            &full,
+            &leaf(3),
+            &opening
+        ));
+
+        let proof = tree.prefix(3, 4).unwrap();
+        let prior = bound_root(&tree.root_at(3).unwrap(), 3);
+        assert_eq!(
+            CountedTree::<1>::verified_extension(&full, &prior, &proof),
+            None
+        );
     }
 
     /// An append through the frontier is the tree's, every step of the way,

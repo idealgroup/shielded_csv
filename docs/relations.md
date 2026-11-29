@@ -118,6 +118,8 @@ it, BIP340 signature included (`InclusionResponse::matches_sigil`), so a
 different response scalar cannot open the same leaf: `Wallet::ratchet`,
 `PendingCoin::complete` (so every pending-coin completion, the wallet
 service's and the bridge's included) and the bridge's settlement.
+`PendingCoin::complete` verifies the newest block opening under the response's
+root before deriving the publication ledger from that opening.
 
 **No relation verifies a validator signature.** This design keeps BIP340 root
 authentication outside the hash-only relation checks. Every ledger checked by a

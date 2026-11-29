@@ -446,6 +446,9 @@ impl BlockCommitment {
     /// The ledger this block is the newest of, read off its opening under
     /// any later one ([`tree::Path::newest`]): where an Exclude step whose
     /// last tile is this block moves the anchor.
+    ///
+    /// Use [`Self::verify`] or [`Self::newest`] to authenticate the opening
+    /// under its history root before deriving the ledger.
     pub fn ledger(&self) -> LedgerRef {
         LedgerRef {
             root: self.history_proof.path.newest().root(&self.leaf()),
@@ -1589,7 +1592,7 @@ impl<I: SigilStore> Ledger<I> {
     pub fn root_after(&self, ordinal: u64) -> Option<StateRoot> {
         self.window
             .history()
-            .get_root_as_of(ordinal + 1)
+            .get_root_as_of(ordinal.checked_add(1)?)
             .map(StateRoot)
     }
 

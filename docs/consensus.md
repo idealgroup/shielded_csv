@@ -102,9 +102,10 @@ inclusion with the index read from the proof (`verify_inclusion_at`, and
 `verify_tip_inclusion` for the newest leaf), a prefix between roots
 (`verified_extension`, or `verify_consistency` without the count), absence
 (`verify_non_inclusion`), and the root after an insert given an insertion
-proof (`root_after_insert`); a counted tree's frontier appends and gives its
-root itself (`Frontier::append`, `Frontier::root`). The relations, the account state and the wallet name
-the role, so swapping a tree changes an alias.
+proof (`root_after_insert`). Counted inclusion and prefix checks require each
+count to leave at least one free position. A counted tree's frontier appends and
+gives its root itself (`Frontier::append`, `Frontier::root`). The relations, the
+account state and the wallet name the role, so swapping a tree changes an alias.
 
 An inclusion proof is therefore two levels (`ledger::SigilInclusion`, which
 `vrpc::InclusionResponse`, the one inclusion response type the `Claim` seam
@@ -921,7 +922,7 @@ disk-constrained archives) — it grows without bound, so a vRPC persists nothin
 and stays B'-bounded. The original implementation notes reported rebuilds of
 roughly 0.2 ms/nullifier with tree work dominating, but did not record the machine
 or revision. Measure with `crates/core/examples/snapshot_bench.rs` before making
-a performance claim; disk reloads avoid rebuilding the tree.
+a performance claim. Disk reloads rebuild the tree from the saved nullifiers.
 
 A range from an old root has a tile for every `B` blocks since, so it is as
 long as the history it spans, and the node's publisher, validator, vRPC and archive share one
