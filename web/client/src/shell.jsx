@@ -281,8 +281,8 @@ export function PeopleToggles({ contacts, back, settingsOn, onContacts, onSettin
 export function ActivityFoot({ withdraw, more }) {
   return (
     <>
-      {withdraw}
       {more}
+      {withdraw}
     </>
   );
 }
@@ -290,7 +290,7 @@ export function ActivityFoot({ withdraw, more }) {
 // Get coins, in the history card's foot: the faucet's page.
 export function GetCoinsLink({ onClick }) {
   return (
-    <PressDepth depth={0} onClick={onClick} className={TEXT_ACTION}>
+    <PressDepth depth={0} wrapperClassName="mr-auto" onClick={onClick} className={TEXT_ACTION}>
       <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[20px]">
         <path d={COINS_ICON} />
       </svg>
@@ -317,7 +317,7 @@ export function ExplorerLink() {
 // Withdraw to Bitcoin: opens Send for a Bitcoin address.
 export function WithdrawButton({ onClick }) {
   return (
-    <PressDepth depth={0} onClick={onClick} className={TEXT_ACTION}>
+    <PressDepth depth={0} wrapperClassName="ml-auto" onClick={onClick} className={TEXT_ACTION}>
       <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[20px]">
         <path d={WITHDRAW_ICON} />
       </svg>

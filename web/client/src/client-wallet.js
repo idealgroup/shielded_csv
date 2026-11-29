@@ -1841,7 +1841,7 @@ const withdrawals = createWithdrawals({ serialized, bound, attempt, requireWalle
 // docs/wallet.md, Lightning payments): available wherever network.json
 // names one (`lightning`), with or without a bridge. Each payment is bound to
 // the wallet view it was begun for, as withdrawals are.
-const lightning = createLightning({ serialized, bound, attempt, requireWallet, viewOf, available: !!network.lightning, journal: (change) => metadata.bind().held(change) });
+const lightning = createLightning({ endpoint: network.lightning, serialized, bound, attempt, requireWallet, viewOf, available: !!network.lightning, journal: (change) => metadata.bind().held(change) });
 
 // The courier new requests name (`null`: none), the network's own, and
 // every courier chosen in this browser.

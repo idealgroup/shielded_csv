@@ -46,7 +46,7 @@ import { isoTime, timeAgo, timeAgoAt } from "./time-ago.js";
 import { contactRequestRows, requestMeta, requestTitle } from "./contact-requests.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, Fade, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
-import { claimWithdrawals, createWithdrawalTokens, isPostAddress, ADDRESS_USED_WARNING, withdrawPrompt, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
+import { claimWithdrawals, createWithdrawalTokens, isPostAddress, ADDRESS_USED_WARNING, withdrawPrompt, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
 import { LIGHTNING_CHECK_MS, isLightningInvoice, lightningAddress, lightningAddressRange, lightningLabel, lightningMemo, lightningRefusal, openLightning } from "./lightning.js";
 import { routeReceived } from "./received-notice.js";
 import { ActivityBalance, ActivityFoot, ActivityLayout, BackupWordsButton, BoxFrame, CARD_AMOUNT_SIZE, CLOSE_ICON, EXPLORE_ICON, EmptyState, GetCoinsLink, HISTORY_ICON, NoTransactions, PERSON_ICON, PeopleToggles, SETTINGS_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WithdrawButton, formatBtc, pickFile, useBox, useFit } from "./shell.jsx";
@@ -1535,9 +1535,27 @@ function Steps({ items }) {
   );
 }
 
+// The rails Withdraw pays out on: what each is called, what its page's
+// field asks for, and the two lines under its name where both are offered
+// (what it pays to, and whether a fee comes out of the amount: the bridge
+// pays the script the coin's value less a size fee, while a Lightning
+// payment's review shows the routing fee cap the payer approves, and what
+// the route does not use comes back).
+const BITCOIN_ICON = "M360-120v-80H240v-80h80v-400h-80v-80h120v-80h80v80h80v-80h80v85q52 14 86 56.5t34 98.5q0 29-10 55.5T682-497q35 21 56.5 57t21.5 80q0 66-47 113t-113 47v80h-80v-80h-80v80h-80Zm40-400h160q33 0 56.5-23.5T640-600q0-33-23.5-56.5T560-680H400v160Zm0 240h200q33 0 56.5-23.5T680-360q0-33-23.5-56.5T600-440H400v160Z";
+const BOLT_ICON = "m320-80 40-280H160l360-520h80l-40 320h240L400-80h-80Z";
+const RAILS = {
+  bitcoin: { name: "Bitcoin", icon: BITCOIN_ICON, field: "Bitcoin address", takes: "To a Bitcoin address", fee: "Network fee taken from the amount" },
+  lightning: { name: "Lightning", icon: BOLT_ICON, field: "Invoice or name@domain", takes: "To an invoice or name@domain", fee: "Routing fee shown before you pay" },
+};
+// How long a typed Lightning amount must stay unchanged before its routing
+// fee is asked for. Each quote has the payout service look up the payee's
+// terms, fetch a real invoice and ask LND for a route under a small shared
+// pool of lookups; an aborted fetch does not stop that work, so a quote per
+// keypress could crowd out the one for the amount finally typed.
+const QUOTE_SETTLE_MS = 350;
 // A mode's place in Send, so a change of mode slides forward (from the
 // right) or back.
-const SEND_ORDER = { amount: -1, to: 0, pad: 1, scan: 2, unlock: 2, link: 3 };
+const SEND_ORDER = { amount: -1, rail: -1, to: 0, pad: 1, scan: 2, unlock: 2, link: 3 };
 
 // Filtering a draft keeps its selected survivor, or the next surviving
 // payment when that selection was removed. An empty draft starts afresh.
@@ -1577,7 +1595,7 @@ function undecideSendDraft(saved) {
 const SEND_WALLET_REPLACED = "This wallet was replaced: close Send and review the payment again";
 const SEND_AMOUNT_REQUIRED = "Choose an amount";
 
-function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price, header, onTop, foot, onFoot, book, nameAtMailbox, actions, faucet, onSend, onRequest, onGift, gifts = [], onTakeBackGift, onGiftLink, onDone, onUnlocked }) {
+function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, draft, balance, price, header, onTop, foot, onFoot, book, nameAtMailbox, actions, faucet, onSend, onRequest, onGift, gifts = [], onTakeBackGift, onGiftLink, onDone, onUnlocked }) {
   const reduced = useReducedMotion();
   // The wallet the screen shows.
   const walletView = useWalletView();
@@ -1609,7 +1627,18 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
   }, [replaced]);
   // The amount keypad, recipient selection, payment review, scanner, gift
   // link or withdrawal unlock, and the direction its pane slides in from.
-  const [view, setView] = useState({ mode: start.unlock ? "unlock" : start.address || restored?.list[restored.at].address ? "pad" : start.withdraw || restored?.list.length > 1 ? "to" : "amount", side: 1 });
+  // Withdraw in the Activity card: where the network pays out to both
+  // Bitcoin and Lightning the rail is chosen first, and its page then asks
+  // for that rail's destination; with one rail its page opens at once.
+  const rails = [wallet.withdrawals.available && "bitcoin", wallet.lightning.available && "lightning"].filter(Boolean);
+  const [rail, setRail] = useState(() => (inActivity && rails.length === 1 ? rails[0] : null));
+  // The screen Withdraw opens on, which its card's close control returns
+  // to before closing the flow: the chooser where there are two rails, the
+  // rail's own page where there is one.
+  const withdrawEntry = rails.length > 1 ? "rail" : "to";
+  // Start the withdrawal camera only after the user chooses to scan.
+  const [withdrawInput, setWithdrawInput] = useState("idle");
+  const [view, setView] = useState({ mode: start.unlock ? "unlock" : start.address || restored?.list[restored.at].address ? "pad" : inActivity ? withdrawEntry : start.withdraw || restored?.list.length > 1 ? "to" : "amount", side: 1 });
   const { mode, side } = view;
   const [inlinePicker, setInlinePicker] = useState(false);
   const entryAmount = useRef(restored?.list[restored.at].amount ?? 0);
@@ -1622,6 +1651,7 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
   // no answer from an earlier attempt, can send it.
   const awaitingPost = useRef(start.unlock ? {} : null);
   const move = (next) => {
+    if (inActivity && next !== "to") setWithdrawInput("idle");
     if (next !== "scan" && !(mode === "scan" && next === "amount")) setInlinePicker(false);
     setView((v) => ({ mode: next, side: reduced ? 0 : SEND_ORDER[next] < SEND_ORDER[v.mode] ? -1 : 1 }));
   };
@@ -1657,7 +1687,8 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
   // Lightning destination is on the pad; null until it answers.
   const [payout, setPayout] = useState(null);
   // What Withdraw asks for: the destinations this network pays out to.
-  const payoutPrompt = withdrawPrompt({ onchain: wallet.withdrawals.available, lightning: wallet.lightning.available });
+  // On a rail's page it names that rail's alone.
+  const payoutPrompt = withdrawPrompt(rail ? { onchain: rail === "bitcoin", lightning: rail === "lightning" } : { onchain: wallet.withdrawals.available, lightning: wallet.lightning.available });
   // The returned link belongs to the amount captured when Gift was tapped.
   const [gift, setGift] = useState(null);
   const [giftReview, setGiftReview] = useState(null);
@@ -1692,9 +1723,28 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
   // until set, which reads as on).
   const [recipient, setRecipient] = useState(null);
   const [recipientError, setRecipientError] = useState("");
+  // The script type of the Bitcoin address on the pad, which the bridge's
+  // fee is given by (`{ address, type }`): asked once for each address, not
+  // as the amount is typed. A lookup that fails leaves no type, and so no
+  // fee line.
+  const onchainTo = recipient?.withdraw && !recipient.lightning ? recipient.withdraw : null;
+  const [addressType, setAddressType] = useState(null);
+  useEffect(() => {
+    if (!onchainTo) return;
+    let current = true;
+    Promise.resolve()
+      .then(() => wallet.withdrawals.addressType(onchainTo))
+      .then((type) => current && setAddressType({ address: onchainTo, type: type ?? null }), () => current && setAddressType({ address: onchainTo, type: null }));
+    return () => { current = false; };
+  }, [onchainTo]);
+  const onchainType = onchainTo && addressType?.address === onchainTo ? addressType.type : null;
   // The Bitcoin address Send warned was withdrawn to before, while the
   // warning shows: the user takes a new one or asks for it all the same.
   const [reused, setReused] = useState(null);
+  // A destination of the other rail read on a rail's page, while its
+  // warning shows (`{ rail, value, message }`): the page names what it
+  // takes, and the user moves to that rail to withdraw there.
+  const [crossed, setCrossed] = useState(null);
   // Unset (null, which reads as on) until the switch is turned or a kept
   // payment restores it.
   const [tell, setTell] = useState(() => restored?.list[restored.at].tell ?? start.tell ?? null);
@@ -1796,6 +1846,39 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
   // A request that names its amount fixes the pad.
   const amount = useAmount({ price, initial: start.amount, limit: exceeds, fixed: requested !== null });
   const { sats, shake } = amount;
+  const [feeAnswer, setFeeAnswer] = useState(null);
+  const [quoteAttempt, setQuoteAttempt] = useState(0);
+  const quoteTo = recipient?.lightning && payout && sats > 0 ? recipient.withdraw : null;
+  // What the last quote effect ran for, so a change of the typed amount
+  // alone can be told from a new destination, new terms or a Retry.
+  const quoted = useRef(null);
+  const quotePayee = recipient?.lightning ? recipient.withdraw : null;
+  useEffect(() => {
+    const previous = quoted.current;
+    quoted.current = { payee: quotePayee, payout, quoteAttempt, sats };
+    if (!quoteTo) return;
+    // Only an amount being typed is waited out: the first quote for a
+    // destination, new terms and Retry ask at once.
+    const typing = previous && previous.payee === quotePayee && previous.payout === payout && previous.quoteAttempt === quoteAttempt && previous.sats !== sats;
+    const abort = new AbortController();
+    let current = true;
+    const ask = () => {
+      wallet.lightning.quote(quoteTo, sats, abort.signal).then(cap => {
+        if (!Number.isSafeInteger(cap) || cap < 0 || cap > payout.fee_limit_sats) throw new Error("Invalid routing fee cap");
+        if (current) setFeeAnswer({ to: quoteTo, sats, payout, cap, quoteAttempt });
+      }).catch(error => {
+        if (current) setFeeAnswer({ to: quoteTo, sats, payout, error: uiError(error, "No routing fee quote available"), quoteAttempt });
+      });
+    };
+    const timer = typing ? setTimeout(ask, QUOTE_SETTLE_MS) : null;
+    if (!typing) ask();
+    return () => { current = false; clearTimeout(timer); abort.abort(); };
+  }, [quotePayee, quoteTo, sats, payout, quoteAttempt]);
+  const quote = quoteTo && feeAnswer?.to === quoteTo && feeAnswer.sats === sats && feeAnswer.payout === payout && feeAnswer.quoteAttempt === quoteAttempt ? feeAnswer : null;
+  const feeCap = quote?.cap;
+  const recipientSats = requested == null ? sats - feeCap : sats;
+  const maxDebit = recipientSats + feeCap;
+
 
   // A terminal read failure gives recipient selection back its controls.
   // The payee keeps its address and amount, since the same read may succeed
@@ -1853,8 +1936,13 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
   // Read what was typed, pasted or scanned: a payment request, a contact's
   // card or a gift link. One that reads moves on to the pad (true); one that
   // does not stays on the first step with the reason (false).
-  const resolve = async (value, { preserve = false, reuse = false, scanned = false, read = ++reads.current } = {}) => {
+  // On a rail's page (`page`, the rail chosen) where the network offers
+  // both, a destination of the other rail stops there with a warning and
+  // the choice to withdraw on that rail instead, before anything is asked
+  // for it: what the page says it takes is what it reads.
+  const resolve = async (value, { preserve = false, reuse = false, scanned = false, read = ++reads.current, page = rail } = {}) => {
     setReused(null);
+    setCrossed(null);
     setReading(true);
     setRecipientError("");
     setRequested(null);
@@ -1865,6 +1953,13 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
       setPayments((list) => list.map((p, i) => i === at ? { ...p, intent: {}, queued: undefined, slid: null, requireUnpaid: false, listed: null, kept: false, pasted: false, shown: null } : p));
     }
     const fail = (message) => failRead(message, read);
+    const railed = inActivity && rails.length > 1 ? page : null;
+    const cross = (other, message) => {
+      if (read !== reads.current) return;
+      setCrossed({ rail: other, value, message });
+      setWithdrawInput("typing");
+      return fail(message);
+    };
     // A gift link is swept into this wallet, as when it is opened.
     const gift = giftFromLink(value);
     if (gift) {
@@ -1885,6 +1980,7 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
     // invoice of the amount on every attempt.
     const named = wallet.lightning.available ? lightningAddress(normalized) : null;
     if (named || (wallet.lightning.available && isLightningInvoice(normalized))) {
+      if (railed === "bitcoin") return cross("lightning", named ? "That is a Lightning address, not a Bitcoin address" : "That is a Lightning invoice, not a Bitcoin address");
       let payee;
       try {
         payee = named ? await wallet.lightning.address(named) : await wallet.lightning.invoice(normalized);
@@ -1941,6 +2037,7 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
     // Bitcoin addresses withdraw through the bridge.
     if (wallet.withdrawals.available && (await wallet.withdrawals.isAddress(normalized).catch(() => false))) {
       if (read !== reads.current) return;
+      if (railed === "lightning") return cross("bitcoin", "That is a Bitcoin address, not a Lightning invoice or address");
       // A Bitcoin address already withdrawn to stops here with a warning,
       // before an amount is entered: the wallet refuses it at the slide
       // unless the user asked for it (`reuse`, from Use anyway).
@@ -2101,7 +2198,11 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
       shake();
       return false;
     }
-    if (exceeds(sats)) {
+    if (recipient.lightning && quoteTo && feeCap == null) {
+      setStatus(quote?.error || "Checking routing fee");
+      return false;
+    }
+    if (exceeds(recipient.lightning && feeCap != null ? maxDebit : sats)) {
       setStatus("Not enough balance");
       shake();
       return false;
@@ -2115,7 +2216,7 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
       // coin is made: a coin outside the service's would only come back, and
       // a coin the bridge will not pay is spent all the same.
       const refusal = recipient.lightning
-        ? payout ? lightningRefusal(payout, recipient.lightning, sats, formatBtc) : "Checking Lightning"
+        ? payout ? lightningRefusal(payout, recipient.lightning, recipientSats, formatBtc) : "Checking Lightning"
         : bridge ? withdrawalRefusal(bridge, sats, formatBtc) : "Checking the bridge";
       if (refusal) {
         setStatus(refusal);
@@ -2203,7 +2304,7 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
   // render, since a Send opened again while this one slides away reads it
   // during its first render, before this one is gone.
   useEffect(() => {
-    if (!present) return;
+    if (!present || !draft) return;
     const leaving = submitting || queued ? null : { list: withPad(), at };
     const hasAmount = sats > 0 && !start.withdraw && !giftFunding && ["amount", "to", "scan"].includes(mode);
     draft.current = leaving && (hasAmount || leaving.list.some((p) => p.address)) ? leaving : null;
@@ -2591,12 +2692,26 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
     </div>
   );
 
+  // Beside the warning for a destination of the other rail: withdraw on
+  // that rail, reading the same destination again there.
+  const crossChoice = crossed && recipientError === crossed.message && (
+    <PressDepth
+      onClick={() => {
+        setRail(crossed.rail);
+        setTyping(false);
+        resolve(crossed.value, { page: crossed.rail });
+      }}
+    >
+      {`Withdraw to ${RAILS[crossed.rail].name}`}
+    </PressDepth>
+  );
+
   const withdrawal = () => ({ withdraw: { to: recipient.withdraw, amount: sats, gate: bridge.gate ?? null, owner: bridge.owner, view: bridge.view, ...(recipient.reuse ? { reuse: true } : {}) } });
   // Lightning is paid to the Lightning payout service, under the view its
   // terms were answered with: the address, or the canonical invoice.
   // A Lightning address goes with its payment details as shown here, and is
   // paid only while it gives the same.
-  const lightningPayment = () => ({ lightning: { to: recipient.withdraw, amount: sats, view: payout.view, ...(recipient.lightning?.address ? { metadata: recipient.lightning.metadata } : {}) } });
+  const lightningPayment = () => ({ lightning: { to: recipient.withdraw, amount: recipientSats, ...(requested == null && feeCap ? { budget: sats } : {}), feeCap, view: payout.view, ...(recipient.lightning?.address ? { metadata: recipient.lightning.metadata } : {}) } });
 
   // The post checked. Read through a ref when the check answers, so it
   // sees Send as it is then. Only the first answer while the withdrawal
@@ -2622,7 +2737,7 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
 
   // A released pointer or keyboard hold belongs to the terms it began on.
   // Include every payee because their disclosure decisions resolve independently.
-  const slideTerms = JSON.stringify([confirmation, mode, ...standing.map(p => [
+  const slideTerms = JSON.stringify([confirmation, mode, feeCap, ...standing.map(p => [
     p.address, p.amount, p.recipient?.attribution?.contact, told(p), carries(p),
   ])]);
   const slide = useMemo(() => ({}), [slideTerms]);
@@ -2689,9 +2804,9 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
       if (!payout) return "Checking Lightning";
       if (request.lightning.address) {
         const { min, max } = lightningAddressRange(payout, request.lightning);
-        return `${formatBtc(min)} to ${formatBtc(max)} · routing fee covered`;
+        return `${formatBtc(min)} to ${formatBtc(max)}`;
       }
-      return "Choose how much to receive · routing fee covered";
+      return "Choose a total including routing fee";
     }
     if (request?.withdraw) {
       return bridge
@@ -2703,8 +2818,12 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
     return [via, request.memo && `“${request.memo}”`].filter(Boolean).join(" · ");
   };
 
+  // A Bitcoin withdrawal's estimated network fee and what the address then
+  // receives, for the amount on the pad; "" where the bridge names no fee.
+  const onchainFee = onchainTo ? withdrawalFee(bridge, onchainType, sats, formatBtc) : "";
+
   // A withdrawal is made on its own: nothing to add beside it.
-  const withdrawing = !!(start.withdraw || recipient?.withdraw);
+  const withdrawing =!!(start.withdraw || recipient?.withdraw);
 
   // A request or list typed or corrected (or, for a withdrawal, an address
   // or invoice): in the contacts card in place of the list, or for a
@@ -2725,14 +2844,33 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
       }}
       className="flex flex-col gap-2"
     >
-      {recipientError && <p role="alert" className="text-[12px] text-red-600 dark:text-red-400">{recipientError}</p>}
+      {!inActivity && recipientError && <p role="alert" className="text-[12px] text-red-600 dark:text-red-400">{recipientError}</p>}
       {!start.withdraw && reuseChoice}
       {listErrors?.length > 0 && (
         <ul id="send-list-errors" role="alert" className="max-h-24 overflow-y-auto text-[12px] text-red-600 dark:text-red-400">
           {listErrors.map(({ entry, message }) => <li key={entry}>{`Entry ${entry}: ${message}`}</li>)}
         </ul>
       )}
-      {start.withdraw ? (
+      {inActivity ? (
+        <label className="flex flex-col gap-2 text-sm font-semibold">
+          {RAILS[rail]?.field ?? "Address or invoice"}
+          <textarea
+            ref={typedField}
+            rows={2}
+            placeholder="Type or paste here"
+            value={typed}
+            onChange={event => { cancelRead(); setTyped(event.target.value); setRecipientError(""); }}
+            onKeyDown={event => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                event.currentTarget.form.requestSubmit();
+              }
+            }}
+            autoCapitalize="none" autoComplete="off" spellCheck={false}
+            className="w-full resize-none rounded-[10px] border border-current bg-transparent px-3 py-2 text-base font-normal leading-5"
+          />
+        </label>
+      ) : start.withdraw ? (
         <FloatingLabelInput label="Address, invoice or name@domain" value={typed} onChange={(value) => { setTyped(value); setRecipientError(""); }} inputRef={typedField} autoComplete="off" hintRow={false} />
       ) : (
         <>
@@ -2777,9 +2915,30 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
           <p id="send-list-help" className="text-[12px]">For multiple recipients, type a comma or a new line after each payment request.</p>
         </>
       )}
-      <PressDepth type="submit" disabled={!start.withdraw && reading} wrapperClassName="self-end">
-        Done
-      </PressDepth>
+      {inActivity ? (
+        <div className="flex items-center justify-between gap-2">
+          {/* The clipboard's text is read as Done would read it; where the
+              browser does not hand it over, the field is focused for the
+              system's own paste. */}
+          <PressDepth disabled={reading} onClick={async () => {
+            typedField.current?.focus({ preventScroll: true });
+            let text = "";
+            try { text = (await navigator.clipboard.readText()).trim(); } catch {}
+            if (!text) return;
+            setTyped(text);
+            resolve(text);
+          }}>
+            <Icon path={PASTE_ICON} className="size-[20px]" />
+            Paste
+          </PressDepth>
+          {reading && <span role="status" className="text-[12px]">Reading…</span>}
+          <PressDepth type="submit" disabled={reading || !typed.trim()}>Done</PressDepth>
+        </div>
+      ) : (
+        <PressDepth type="submit" disabled={!start.withdraw && reading} wrapperClassName="self-end">
+          Done
+        </PressDepth>
+      )}
     </form>
   );
 
@@ -2803,12 +2962,25 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
       )}
     </>
   );
+  const paymentTotal = recipient?.lightning ? (
+    <div className="px-2 py-1 text-[13px]" aria-live="polite">
+      {feeCap != null && recipientSats > 0 ? (
+        <><dl className="grid grid-cols-[1fr_auto] gap-x-3">
+          <dt>Recipient gets</dt><dd className="text-right">{formatBtc(recipientSats)}</dd>
+          <dt>Routing fee cap</dt><dd className="text-right">{formatBtc(feeCap)}</dd>
+          <dt className="font-semibold">Max debit</dt><dd className="text-right font-semibold">{formatBtc(maxDebit)}</dd>
+        </dl>{exceeds(maxDebit) && <p>Max debit exceeds your balance</p>}</>
+      ) : quote?.error ? (
+        <button type="button" onClick={() => setQuoteAttempt(n => n + 1)}>{quote.error} · Retry</button>
+      ) : sats > 0 ? (feeCap != null ? "Amount must cover the routing fee" : "Checking routing fee…") : "Enter an amount to estimate the fee"}
+    </div>
+  ) : <div className="flex justify-between px-2 py-1 font-semibold"><span>Total</span><span>{formatBtc(sats + others)}</span></div>;
   const sendSlider = (
     <SlideToConfirm
       key={slideTerms}
       // Nothing to slide for while the payee is being read, or
       // while the wallet decides whom it can tell.
-      disabled={replaced || reading || deciding}
+      disabled={replaced || reading || deciding || Boolean(quoteTo && (feeCap == null || recipientSats <= 0 || exceeds(maxDebit)))}
       onConfirm={confirm}
       label={many ? `Slide to send ${payments.length} payments` : recipient?.lightning ? "Slide to pay" : recipient?.withdraw ? "Slide to withdraw" : "Slide to send"}
       confirmedLabel="Sending"
@@ -2894,7 +3066,7 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
   const contactReview = mode === "pad" && !!address && contacts.some(c => normalizeScannedPayment(c.card) === address);
   const hasFootActions = mode === "link" || mode === "scan" || ((mode === "amount" || mode === "to") && !start.withdraw);
   const footerMode = contactReview ? "hidden" : mode === "to" && !start.withdraw ? "picker" : hasFootActions ? "actions" : "contacts";
-  useLayoutEffect(() => { onFoot(footerMode); }, [footerMode, onFoot]);
+  useLayoutEffect(() => { onFoot?.(footerMode); }, [footerMode, onFoot]);
   const contactFormOpen = !start.withdraw && (inlinePicker || mode === "to") && NAMED_VIEWS.includes(panel.view);
   const chooseContact = (filter, inline = true) => (
     <ContactRows inline={inline} bottomDivider contacts={contacts.filter(c => c.name.toLowerCase().includes(filter))}
@@ -2949,7 +3121,25 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
 
   return (
     <>
-      {header &&
+      {inActivity && (mode === "rail" || mode === "to" || mode === "pad") && (
+        <div className={`relative flex h-12 shrink-0 items-center justify-center border-b border-current ${mode === "pad" ? "withdraw-review-heading" : ""}`}>
+          <h1 className="font-semibold">{mode !== "rail" && RAILS[rail] ? `Withdraw to ${RAILS[rail].name}` : "Withdraw"}</h1>
+          <div className="absolute right-1"><CardClose disabled={submitting} label={mode === withdrawEntry ? "Close withdrawal" : "Return to Withdraw"} onClick={() => {
+            if (mode !== withdrawEntry) {
+              if (mode === "pad") abort();
+              setTyped("");
+              setCrossed(null);
+              setRecipientError("");
+              go(withdrawEntry);
+            } else {
+              cancelRead();
+              onDone();
+            }
+          }} /></div>
+        </div>
+      )}
+      {inActivity && mode === "unlock" && <div className="relative h-24 shrink-0">{top}</div>}
+      {!inActivity && header &&
         createPortal(
           <AnimatePresence initial={false} custom={side}>
             {top}
@@ -3038,14 +3228,31 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
             </AmountCard>
           </Slide>
         )}
+        {mode === "rail" && (
+          <Slide key="rail" dir={side} className="flex min-h-0 flex-1 flex-col gap-3 p-3">
+            {rails.map(name => (
+              <PressDepth key={name} wrapperClassName="min-h-0 flex-1" className="h-full! w-full flex-col gap-1! px-3!" onClick={() => {
+                setRail(name);
+                setWithdrawInput("idle");
+                go("to");
+              }}>
+                <Icon path={RAILS[name].icon} className="size-6" />
+                <span className="font-semibold">{RAILS[name].name}</span>
+                <span className="text-[12px] font-normal">{RAILS[name].takes}</span>
+                <span className="text-[12px] font-normal">{RAILS[name].fee}</span>
+              </PressDepth>
+            ))}
+          </Slide>
+        )}
         {mode === "to" && (!contactFormOpen || settings) && (
           <Slide key="to" dir={side} className="relative flex min-h-0 flex-1 flex-col">
-            {start.withdraw && recipientTools}
+            {start.withdraw && !inActivity && <div className="px-2 pt-2">{recipientTools}</div>}
             <AnimatePresence initial={false}>
               {(start.withdraw || !typing) && !settings && (recipientError || sendError) && (
-                <motion.div key={recipientError || sendError} {...FADE} className="mb-2 flex shrink-0 items-center gap-2 px-2">
+                <motion.div key={recipientError || sendError} {...FADE} className={`flex shrink-0 items-center gap-2 ${inActivity ? "px-3 pt-2" : "mb-2 px-2"}`}>
                   <p role="alert" className="min-w-0 flex-1 text-[12px] text-red-600 dark:text-red-400">{sentence(recipientError || sendError)}</p>
                   {reuseChoice}
+                  {crossChoice}
                   <PressDepth depth={0} aria-label="Dismiss" onClick={() => { setRecipientError(""); setSendError(""); }} className="h-8! w-8! shrink-0 border-0! px-0!">
                     <Icon path={CLOSE_ICON} className="size-[12px]" />
                   </PressDepth>
@@ -3054,7 +3261,27 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
             </AnimatePresence>
             {/* Opened for a withdrawal: an address is pasted or scanned. */}
             {/* The address or invoice typed, in a box under the tiles. */}
-            {typing && start.withdraw ? (
+            {inActivity ? (
+              <div className="no-scrollbar flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3">
+                {withdrawInput === "scanning" ? (
+                  <Scanner active={present} onResult={async value => {
+                    if (!(await resolve(value, { scanned: true }))) setWithdrawInput("typing");
+                  }} />
+                ) : (
+                  <div className={withdrawInput === "typing" ? "flex shrink-0 justify-center" : "flex min-h-0 flex-1 items-center justify-center"}>
+                    <button type="button"
+                      className={withdrawInput === "typing"
+                        ? "flex items-center justify-center gap-2 px-3 py-2 text-sm"
+                        : "flex aspect-square max-h-full w-full max-w-[280px] flex-col items-center justify-center gap-2 rounded-[14px] border border-current text-sm"}
+                      onClick={() => { setRecipientError(""); setWithdrawInput("scanning"); }}>
+                      <Icon path={SCAN_ICON} className={withdrawInput === "typing" ? "size-4" : "size-6"} />
+                      {withdrawInput === "typing" ? "Scan QR" : "Click to scan"}
+                    </button>
+                  </div>
+                )}
+                <div className="shrink-0">{typedForm}</div>
+              </div>
+            ) : typing && start.withdraw ? (
               <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black p-3 dark:border-white">
                 {typedForm}
               </div>
@@ -3127,7 +3354,30 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
             ) : <p role="status">Checking the bridge</p>}
           </Slide>
         )}
-        {mode === "pad" && fixedScan && (
+        {mode === "pad" && inActivity && (
+          <Slide key="withdraw-review" dir={side} className="withdraw-review flex min-h-0 flex-1 flex-col gap-1 px-3 pb-3 pt-[clamp(8px,calc(8dvh_-_30px),16px)]">
+            <div className="flex items-center justify-between gap-2" inert={submitting || undefined}>
+              <div className="min-w-0">
+                <p className="break-words text-sm font-semibold leading-tight">{label(standing[at])}</p>
+                {(!recipient?.lightning || requested === null) && <p className="text-xs leading-tight">{details(standing[at])}</p>}
+              </div>
+              <AmountField amount={amount} price={price} compact current pad label={`Amount for ${label(standing[at])}`} />
+            </div>
+            {recipient?.lightning?.description && <p aria-label="Payment description" className="break-words text-xs leading-tight">{recipient.lightning.description}</p>}
+            {onchainFee && <p className="text-xs leading-tight">{onchainFee}</p>}
+            {reading && <p role="status">Reading request…</p>}
+            {paymentError}
+            {status && <Notice>{status}</Notice>}
+            <div inert={submitting || undefined} className="withdraw-keypad-slot flex min-h-0 flex-1 items-center">
+              {requested === null && !reading && <NumberPad amount={amount} />}
+            </div>
+            <div className="shrink-0" inert={submitting || undefined}>
+              {paymentTotal}
+              {sendSlider}
+            </div>
+          </Slide>
+        )}
+        {mode === "pad" && !inActivity && fixedScan && (
           <Slide key="fixed-review" dir={side} className="flex min-h-0 flex-1 flex-col">
             <BoxFrame view="fixed-review">
               <div className="min-h-0 flex-1 overflow-y-auto p-3" inert={submitting || undefined}>
@@ -3143,31 +3393,31 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
                     {carries(standing[at]) && <p className="text-xs">My contact card is attached</p>}
                     <p className="break-words text-xs">{details(standing[at])}</p>
                   </div>
-                  <TextAction icon={CLOSE_ICON} label="Cancel the payment" onClick={abort}>Cancel</TextAction>
+                  {!inActivity && <TextAction icon={CLOSE_ICON} label="Cancel the payment" onClick={abort}>Cancel</TextAction>}
                 </div>
                 <div className="mt-3 border-t border-current pt-3">
                   <AmountLine amount={amount} price={price} large sub={status ? <Notice>{status}</Notice> : amount.inUsd ? formatBtc(sats) : formatUsd(sats, price)} />
                 </div>
               </div>
               <div className="shrink-0 border-t border-current p-2" inert={submitting || undefined}>
-                <div className="flex justify-between pb-1 font-semibold"><span>Total</span><span>{formatBtc(sats)}</span></div>
+                {paymentTotal}
                 {sendSlider}
               </div>
             </BoxFrame>
           </Slide>
         )}
-        {mode === "pad" && !fixedScan && (
+        {mode === "pad" && !inActivity && !fixedScan && (
           <Slide key="pad" dir={side} className="send-review flex min-h-0 flex-1 flex-col gap-1 overflow-hidden">
             <div className="send-review-receivers min-h-[92px] flex-1">{paymentList}</div>
             {reading && <p role="status">Reading request…</p>}
             <div className="no-scrollbar min-h-0 overflow-y-auto" inert={submitting || undefined}>
-              <div className="flex min-h-8 items-center">
+              {!inActivity && <div className="flex min-h-8 items-center">
                 {sharingControls}
                 {/* Cancel drops every payment kept and goes back to choosing a payee. */}
                 <div className="ml-auto shrink-0">
                   <TextAction icon={CLOSE_ICON} label="Cancel the payment" onClick={abort}>Cancel</TextAction>
                 </div>
-              </div>
+              </div>}
               {/* What a Lightning address's service says the payment is
                   for, in full: the slide confirms it, and the Lightning payout service
                   checks each invoice it fetches against these details. */}
@@ -3177,12 +3427,16 @@ function SendFlow({ acceptCards, onCourierChanged, start, draft, balance, price,
                 </p>
               )}
               {recipient?.withdraw && <p className="pb-2 text-[12px]">From a demo pool, while it lasts</p>}
+              {/* A Bitcoin payout pays the address the amount less its
+                  network fee, as the bridge estimates it for the address's
+                  type. */}
+              {onchainFee && <p className="pb-2 text-[12px]">{onchainFee}</p>}
               {recipient?.lightning && <p className="pb-2 text-[12px] leading-snug">Paid within seconds. If Lightning fails, your coins come back automatically.</p>}
               {status && <Notice>{status}</Notice>}
               {!many && requested === null && !reading && <NumberPad amount={amount} />}
             </div>
             <div className="shrink-0" inert={submitting || undefined}>
-              <div className="flex justify-between px-2 py-1 font-semibold"><span>Total</span><span>{formatBtc(sats + others)}</span></div>
+              {paymentTotal}
               {sendSlider}
             </div>
           </Slide>
@@ -3397,7 +3651,7 @@ function NumberPad({ amount, onChange = amount.enter }) {
     <div ref={ref} role="group" aria-label="Number pad" className="mt-2 grid w-full grid-cols-3 gap-x-2 gap-y-1">
       {["1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "0", "del"].map(key => (
         <PressDepth key={key} depth={1} aria-label={key === "del" ? "Delete" : key === "." ? "Decimal point" : key}
-          disabled={key === "." && !amount.inUsd} onClick={() => press(key)} className="h-[clamp(26px,5dvh,44px)]! w-full text-xl!">
+          disabled={key === "." && !amount.inUsd} onClick={() => press(key)} className="number-pad-key w-full text-xl!">
           {key === "del" ? <Icon path={BACKSPACE_ICON} className="size-5" /> : key}
         </PressDepth>
       ))}
@@ -6845,10 +7099,10 @@ export function App() {
   // service's quote, which pays the Lightning address or invoice within
   // seconds or pays the coins back. Once the payment is made, Activity
   // follows it (`checkLightning`).
-  const sendLightning = async ({ to, amount, view, metadata }, report) => {
+  const sendLightning = async ({ to, amount, view, metadata, feeCap, budget }, report) => {
     try {
       await opened;
-      const payment = await wallet.lightning.pay(view, to, amount, metadata);
+      const payment = await wallet.lightning.pay(view, to, amount, metadata, feeCap, budget);
       if (payment.recovered) {
         report({ key: Date.now(), title: "Earlier payment found", detail: "Activity shows the earlier payment for this amount. You can start a separate payment from Send." }, "unknown");
       }
@@ -7124,6 +7378,7 @@ export function App() {
   };
   const acceptCards = useAcceptCards();
   const people = usePeople(walletView);
+  const activityWithdraw = activityView === "withdraw" || activityView === "unlock";
   const activitySettings = activityView === "settings";
   const courierChanged = async () => { await changeCourier(); showRequest(null); };
 
@@ -7263,6 +7518,38 @@ export function App() {
     </div>
   );
 
+  const renderSend = (inActivity) => (
+    <SendFlow
+      acceptCards={acceptCards}
+      onCourierChanged={courierChanged}
+      inActivity={inActivity}
+      start={inActivity ? { withdraw: true, unlock: activityView === "unlock" } : sendStart}
+      draft={inActivity ? null : sendDraft.current}
+      header={sendTop}
+      onTop={inActivity ? undefined : setSendHasTop}
+      foot={!inActivity && sendHasFoot ? sendFoot : null}
+      onFoot={inActivity ? undefined : setSendFooterMode}
+      book={book}
+      nameAtMailbox={nameAtMailbox}
+      actions={contactActions}
+      faucet={faucetContact}
+      balance={balance}
+      price={price}
+      onSend={send}
+      onRequest={(c) => openRequest("contacts", c)}
+      onGift={sendGift}
+      gifts={gifts}
+      onTakeBackGift={(entry, view) => {
+        setActivityView("history");
+        showTab("activity");
+        takeBackGift(entry, view);
+      }}
+      onGiftLink={takeGift}
+      onDone={() => { setActivityView("history"); showTab("activity"); }}
+      onUnlocked={claimAfterUnlock}
+    />
+  );
+
   // The login and the wallet cross-fade, as do the top sections; a pane
   // slides in from its tab's side while the one it replaces fades out toward
   // the other (popLayout takes the leaving one out of the layout at once).
@@ -7375,8 +7662,8 @@ export function App() {
                   <Pane key={tab === "send" ? `send-${sendStart.key}` : tab} dir={shift}>
                     {tab === "activity" && (
                       <div className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden">
-                      <BoxFrame view={activityView === "contacts" || activitySettings ? activityView : "history"}>
-                      {activityView === "contacts" ? (
+                      <BoxFrame view={activityView === "contacts" || activitySettings || activityWithdraw ? activityView : "history"}>
+                      {activityWithdraw ? renderSend(true) : activityView === "contacts" ? (
                           <ContactRows
                             contacts={book.contacts}
                             introductions={book.introductions}
@@ -7396,7 +7683,7 @@ export function App() {
                       ) : (
                       <ActivityLayout
                         foot={(wallet.withdrawals.available || wallet.lightning.available || wallet.FAUCET) && (
-                          <ActivityFoot withdraw={wallet.withdrawals.available || wallet.lightning.available ? <WithdrawButton onClick={() => openSend("", 0, null, true)} /> : null} more={wallet.FAUCET ? <GetCoinsLink onClick={openFaucet} /> : null} />
+                          <ActivityFoot withdraw={wallet.withdrawals.available || wallet.lightning.available ? <WithdrawButton onClick={() => setActivityView("withdraw")} /> : null} more={wallet.FAUCET ? <GetCoinsLink onClick={openFaucet} /> : null} />
                         )}
                         history={
                           <AnimatePresence initial={false} mode="wait">
@@ -7404,7 +7691,7 @@ export function App() {
                               {transfers.length || shownQueued.length || gifts.length || requests.length || contactRequests.rows.length || introduced.length ? (
                                 <History
                                   transfers={shownTransfers}
-                                  onUnlockWithdrawals={() => openSend("", 0, null, true, true)}
+                                  onUnlockWithdrawals={() => setActivityView("unlock")}
                                   queued={shownQueued}
                                   gifts={gifts}
                                   giftFunding={giftFunding}
@@ -7519,36 +7806,7 @@ export function App() {
                         faucet={wallet.FAUCET ? { address: faucetContactAddress, request: faucetPayRequest, offers, asks: faucetAsks, welcomed, busy: faucetBusy, onOpen: openFaucet, notice: faucetNotice, coordinationAvailable: canCoordinateFaucet, claims: faucetClaims } : null}
                       />
                     )}
-                    {tab === "send" && (
-                      <SendFlow
-                        acceptCards={acceptCards}
-                        onCourierChanged={courierChanged}
-                        start={sendStart}
-                        draft={sendDraft.current}
-                        header={sendTop}
-                        onTop={setSendHasTop}
-                        foot={sendHasFoot ? sendFoot : null}
-                        onFoot={setSendFooterMode}
-                        book={book}
-                        nameAtMailbox={nameAtMailbox}
-                        actions={contactActions}
-                        faucet={faucetContact}
-                        balance={balance}
-                        price={price}
-                        onSend={send}
-                        onRequest={(c) => openRequest("contacts", c)}
-                        onGift={sendGift}
-                        gifts={gifts}
-                        onTakeBackGift={(entry, view) => {
-                          setActivityView("history");
-                          showTab("activity");
-                          takeBackGift(entry, view);
-                        }}
-                        onGiftLink={takeGift}
-                        onDone={() => showTab("activity")}
-                        onUnlocked={claimAfterUnlock}
-                      />
-                    )}
+                    {tab === "send" && renderSend(false)}
                   </Pane>
                 </AnimatePresence>
               </div>

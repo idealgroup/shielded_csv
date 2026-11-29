@@ -37,11 +37,21 @@ function lookup(ask, ms) {
 // waited for (`LIGHTNING_LOOKUP_MS`).
 // `storage` (localStorage) keeps the intent of each payment whose outcome
 // has not been heard (`pendingIntents`).
-export function createLightning({ serialized, bound, attempt, requireWallet, viewOf, available, storage = null, journal = (change) => change(storage), timeout = LIGHTNING_LOOKUP_MS }) {
+export function createLightning({ serialized, bound, attempt, requireWallet, viewOf, available, endpoint, storage = null, journal = (change) => change(storage), timeout = LIGHTNING_LOOKUP_MS }) {
   const pending = pendingIntents(journal);
   const answered = new Set();
   return {
     available,
+    async quote(to, sats, signal) {
+      const response = await fetch(endpoint.replace(/\/$/, "") + "/fee-quote", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ to, sats }), signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]), credentials: "omit", redirect: "error",
+      });
+      if (!response.ok) throw new Error("No routing fee quote available");
+      const { fee_cap_sats: cap } = await response.json();
+      if (!Number.isSafeInteger(cap) || cap < 0) throw new Error("Invalid routing fee quote");
+      return cap;
+    },
     // What the Lightning payout service pays (`{ network, min_sats, max_sats,
     // fee_limit_sats, retry_secs, courier }`), with `view`, the view a
     // payment is to be asked under. The terms are the network's, the same
@@ -87,9 +97,9 @@ export function createLightning({ serialized, bound, attempt, requireWallet, vie
     // It is asked under the intent of an earlier attempt of the same terms
     // whose outcome was never heard, a reload or a closed tab ago even, so
     // that one is answered rather than paid again; else under a new one.
-    pay: async (view, to, sats, metadata) => {
-      const key = await fingerprint([ownerOf(view), String(to).trim().replace(/^lightning:/i, "").toLowerCase(), String(sats)]);
-      const details = await fingerprint(metadata ?? null);
+    pay: async (view, to, sats, metadata, feeCap = 0, budget = sats) => {
+      const key = await fingerprint([ownerOf(view), String(to).trim().replace(/^lightning:/i, "").toLowerCase(), String(budget)]);
+      const details = await fingerprint(feeCap ? [metadata ?? null, feeCap] : metadata ?? null);
       // The intent this attempt is asked under, once it is taken; null
       // while nothing was asked.
       let taken = null;
@@ -121,7 +131,7 @@ export function createLightning({ serialized, bound, attempt, requireWallet, vie
           }
           taken = intent.intent;
           try {
-            return await wallet.pay_lightning(String(to), BigInt(sats), metadata ?? undefined, intent.intent, 0);
+            return await wallet.pay_lightning(String(to), BigInt(sats), metadata ?? undefined, intent.intent, 0, BigInt(feeCap));
           } catch (error) {
             const outcome = paymentOutcome(error, before, sentIds(wallet));
             // An attempt whose outcome is unknown keeps its intent, for a

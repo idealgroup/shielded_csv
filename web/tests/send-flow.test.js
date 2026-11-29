@@ -82,7 +82,7 @@ async function harness({ book = defaultBook, requested = [], shareCard = false, 
 }, recipient = decide(book, requested, parseRequest), onGift = async () => "https://wallet.test/#gift=test", getUserMedia } = {}) {
   const stored = new Map();
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
-  const sent = [], gifts = [], shares = [], navigationTimers = new Map();
+  const sent = [], gifts = [], shares = [], navigationTimers = new Map(), quoteTimers = new Map();
   let scanner, done = 0;
   // Each render's onUnlocked, so a check can answer after Back.
   const checks = [];
@@ -91,9 +91,9 @@ async function harness({ book = defaultBook, requested = [], shareCard = false, 
     metadata: { owns: () => false }, hasStoredWallet: () => true, hasTakenWallet: () => true, settleUnusedHint: async () => false, unlockStored: async () => true,
     pendingGifts: () => [], isGiftSecret,
     parseRequest,
-    withdrawals: { available: false, isAddress: async () => false, addressUsed: async () => false, status: async () => bridge, used: async () => false, ...withdrawals },
+    withdrawals: { available: false, isAddress: async () => false, addressType: async () => undefined, addressUsed: async () => false, status: async () => bridge, used: async () => false, ...withdrawals },
     lightning: {
-      available: false, terms: async () => payoutTerms, invoice: async value => lightningInvoice(value),
+      available: false, quote: async () => 0, terms: async () => payoutTerms, invoice: async value => lightningInvoice(value),
       address: async () => assert.fail("no Lightning address is resolved"), pay: async () => assert.fail("Send does not pay itself"), ...lightning,
     },
   };
@@ -113,9 +113,11 @@ async function harness({ book = defaultBook, requested = [], shareCard = false, 
     addEventListener() {}, removeEventListener() {},
     setTimeout(fn, delay, ...args) {
       if (delay === 450) { const timer = {}; navigationTimers.set(timer, () => fn(...args)); return timer; }
+      // The wait for a typed Lightning amount to settle, run when a test says.
+      if (delay === 350) { const timer = {}; quoteTimers.set(timer, () => fn(...args)); return timer; }
       return setTimeout(fn, delay, ...args);
     },
-    clearTimeout(timer) { if (!navigationTimers.delete(timer)) clearTimeout(timer); },
+    clearTimeout(timer) { if (!navigationTimers.delete(timer) && !quoteTimers.delete(timer)) clearTimeout(timer); },
     setInterval, clearInterval,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
     ResizeObserver: class { observe() {} disconnect() {} },
@@ -216,6 +218,9 @@ async function harness({ book = defaultBook, requested = [], shareCard = false, 
     },
     async pasteFromClipboard() { await this.type(await clipboard()); },
     async type(value) { await this.openEditor(); await this.fill(value); await this.click("Done"); },
+    // Whether a typed amount's routing fee quote is still waited out.
+    quoteWaiting() { return quoteTimers.size; },
+    async settleQuote() { await this.settle(() => { for (const [timer, finish] of quoteTimers) { quoteTimers.delete(timer); finish(); } }); },
     async finishNavigation() { await this.settle(() => { for (const [timer, finish] of navigationTimers) { navigationTimers.delete(timer); finish(); } }); },
     async close() { await act(async () => { root.unmount(); await tick(); }); host.remove(); },
   };
@@ -1268,14 +1273,79 @@ test("Send: a check from an abandoned post step does not send the next slide's w
 test("Send: Lightning asks for no post, even where Bitcoin withdrawals do", async () => {
   const app = await gatedWithdrawal({
     start: { withdraw: true, address: "lightning:LNTBS1AMOUNTLESS", amount: 5 },
-    lightning: { available: true },
+    lightning: { available: true, quote: async () => 3 },
   });
   try {
     await app.click("Slide to pay");
     assert.doesNotMatch(app.host.textContent, /Unlock form/);
     assert.equal(app.sent.length, 1);
-    assert.deepEqual(JSON.parse(JSON.stringify(app.sent[0])), { lightning: { to: "lntbs1amountless", amount: 5, view: { ...SEND_VIEW } } });
+    assert.deepEqual(JSON.parse(JSON.stringify(app.sent[0])), { lightning: { to: "lntbs1amountless", amount: 2, feeCap: 3, budget: 5, view: { ...SEND_VIEW } } });
     assert.equal(app.sent[0].withdraw, undefined, "no withdrawal, so no token");
+  } finally { await app.close(); }
+});
+
+test("Send: a Bitcoin withdrawal's review shows the bridge's network fee and what the address receives", async () => {
+  const types = [];
+  const app = await harness({
+    start: { withdraw: true, address: "bc1-target" },
+    withdrawals: {
+      available: true, isAddress: async value => value === "bc1-target",
+      addressType: async value => { types.push(value); return "p2wpkh"; },
+      status: async () => ({ ...bridge, fees: { p2tr: 4, p2wpkh: 3 } }),
+    },
+  });
+  try {
+    assert.match(app.host.textContent, /From a demo pool/);
+    assert.match(app.host.textContent, /Network fee about ₿ 3(?! ·)/, "the fee alone before an amount");
+    assert.match(app.host.textContent, /, less the network fee/);
+    await app.amountKey("5");
+    assert.match(app.host.textContent, /Network fee about ₿ 3 · the address receives about ₿ 2/);
+    await app.amountKey("0");
+    assert.match(app.host.textContent, /Network fee about ₿ 3 · the address receives about ₿ 47/);
+    assert.deepEqual(types, ["bc1-target"], "the type is asked once for the address, not as the amount is typed");
+    await app.click("Slide to withdraw");
+    assert.equal(app.sent[0].withdraw.amount, 50, "the amount withdrawn is the one entered, the fee coming out of it");
+  } finally { await app.close(); }
+});
+
+test("Send: a withdrawal's review shows no fee where the bridge names none for the address's type", async () => {
+  for (const [why, withdrawals] of [
+    ["no fees", { status: async () => ({ ...bridge, fees: {} }), addressType: async () => "p2wpkh" }],
+    ["an older bridge", { addressType: async () => "p2wpkh" }],
+    ["an unknown type", { status: async () => ({ ...bridge, fees: { p2wpkh: 3 } }), addressType: async () => undefined }],
+    ["a type with no fee", { status: async () => ({ ...bridge, fees: { p2wpkh: 3 } }), addressType: async () => "p2pkh" }],
+    ["a failed lookup", { status: async () => ({ ...bridge, fees: { p2wpkh: 3 } }), addressType: async () => { throw new Error("No wallet"); } }],
+    ["a lookup that throws at once", { status: async () => ({ ...bridge, fees: { p2wpkh: 3 } }), addressType: () => { throw new Error("No wallet"); } }],
+  ]) {
+    const app = await harness({
+      start: { withdraw: true, address: "bc1-target" },
+      withdrawals: { available: true, isAddress: async value => value === "bc1-target", ...withdrawals },
+    });
+    try {
+      await app.amountKey("5");
+      assert.match(app.host.textContent, /From a demo pool/, why);
+      assert.doesNotMatch(app.host.textContent, /Network fee about|receives about/, why);
+      assert.ok(app.button("Slide to withdraw"), `${why}: the review still withdraws`);
+    } finally { await app.close(); }
+  }
+});
+
+test("Send: a Lightning review shows no network fee, whatever the bridge's fees", async () => {
+  const types = [];
+  const app = await harness({
+    start: { withdraw: true, address: "lightning:LNTBS1AMOUNTLESS" },
+    withdrawals: {
+      available: true, isAddress: async value => value === "bc1-target",
+      addressType: async value => { types.push(value); return "p2tr"; },
+      status: async () => ({ ...bridge, fees: { p2tr: 4 } }),
+    },
+    lightning: { available: true },
+  });
+  try {
+    await app.amountKey("5");
+    assert.ok(app.button("Slide to pay"));
+    assert.doesNotMatch(app.host.textContent, /Network fee about|receives about/);
+    assert.deepEqual(types, [], "no address type is asked for a Lightning payment");
   } finally { await app.close(); }
 });
 
@@ -1319,8 +1389,8 @@ test("Send: an amountless Lightning invoice is paid at the chosen amount through
   });
   try {
     assert.match(app.host.textContent, /Lightning ·/);
-    assert.match(app.host.textContent, /Choose how much to receive/);
-    assert.match(app.host.textContent, /routing fee covered/);
+    assert.match(app.host.textContent, /Choose a total including routing fee/);
+
     assert.match(app.host.textContent, /Paid within seconds\. If Lightning fails, your coins come back automatically\./);
     assert.doesNotMatch(app.host.textContent, /bridge/i);
     const digit = new window.KeyboardEvent("keydown", { key: "4", bubbles: true, cancelable: true });
@@ -1328,12 +1398,104 @@ test("Send: an amountless Lightning invoice is paid at the chosen amount through
     assert.equal(digit.defaultPrevented, true, "Lightning keeps physical keyboard amount entry");
     await app.click("5");
     assert.ok(!app.button("Add another payee"), "a Lightning payment is made on its own, with no + key");
+    await app.settleQuote();
     await app.click("Slide to pay");
     assert.equal(app.sent.length, 1);
-    assert.deepEqual(JSON.parse(JSON.stringify(app.sent[0])), { lightning: { to: "lntbs1amountless", amount: 45, view: { ...SEND_VIEW } } });
+    assert.deepEqual(JSON.parse(JSON.stringify(app.sent[0])), { lightning: { to: "lntbs1amountless", amount: 45, feeCap: 0, view: { ...SEND_VIEW } } });
     assert.equal(app.draft.current, null, "the accepted payment retires its draft");
     await app.finishNavigation();
     assert.equal(app.done(), 1);
+  } finally { await app.close(); }
+});
+
+// A quote has the payout service look up and price a real route, which an
+// aborted fetch does not stop: a typed amount is quoted once it settles.
+const quoteLog = (answer = async () => 1) => {
+  const asked = [];
+  return { asked, quote: (to, sats, signal) => { asked.push({ to, sats, signal }); return answer(sats, asked.length); } };
+};
+const slide = app => app.button("Slide to pay");
+
+test("Send: a typed Lightning amount is quoted once, for the amount it settles on", async () => {
+  const log = quoteLog();
+  const app = await harness({ start: { withdraw: true, address: "lntbs1amountless" }, lightning: { available: true, quote: log.quote } });
+  try {
+    // Within a balance of ₿ 100.
+    await app.click("9"); await app.click("8");
+    assert.deepEqual(log.asked, [], "no quote for an amount passed through while typing");
+    assert.equal(app.quoteWaiting(), 1, "one wait, for the latest amount");
+    assert.match(app.host.textContent, /Checking routing fee…/);
+    assert.equal(slide(app).disabled, true, "no slide without a quote");
+    await app.settleQuote();
+    assert.deepEqual(log.asked.map(q => q.sats), [98]);
+    assert.match(app.host.textContent, /Routing fee cap/);
+    assert.equal(slide(app).disabled, false);
+  } finally { await app.close(); }
+});
+
+test("Send: a Lightning amount already fixed is quoted at once, as is Retry", async () => {
+  const fixed = quoteLog(async () => 3);
+  const invoiced = await harness({
+    start: { withdraw: true, address: "lntbs210n1fixed" },
+    lightning: { available: true, quote: fixed.quote, invoice: async value => ({ ...lightningInvoice(value), amount_msat: 21_000 }) },
+  });
+  try {
+    assert.deepEqual(fixed.asked.map(q => q.sats), [21], "an invoice naming its amount");
+    assert.equal(invoiced.quoteWaiting(), 0);
+  } finally { await invoiced.close(); }
+
+  const reopened = quoteLog(async () => 3);
+  const restored = await harness({ start: { withdraw: true, address: "lntbs1amountless", amount: 5 }, lightning: { available: true, quote: reopened.quote } });
+  try {
+    assert.deepEqual(reopened.asked.map(q => q.sats), [5], "a review reopened with its amount");
+    assert.equal(restored.quoteWaiting(), 0);
+  } finally { await restored.close(); }
+
+  const retried = quoteLog(async (sats, n) => { if (n === 1) throw new Error("Lightning payout service is busy"); return 2; });
+  const app = await harness({ start: { withdraw: true, address: "lntbs1amountless" }, lightning: { available: true, quote: retried.quote } });
+  try {
+    await app.click("7");
+    await app.settleQuote();
+    const retry = [...app.host.querySelectorAll("button")].find(button => / · Retry$/.test(button.textContent));
+    assert.ok(retry, "a failed quote offers Retry");
+    assert.equal(slide(app).disabled, true);
+    await app.click(retry);
+    assert.deepEqual(retried.asked.map(q => q.sats), [7, 7], "Retry asks again at once");
+    assert.equal(app.quoteWaiting(), 0);
+    assert.match(app.host.textContent, /Routing fee cap/);
+  } finally { await app.close(); }
+});
+
+test("Send: leaving a Lightning review before its amount settles asks for no quote", async () => {
+  const log = quoteLog();
+  const app = await harness({ start: { withdraw: true, address: "lntbs1amountless" }, lightning: { available: true, quote: log.quote } });
+  await app.click("4");
+  assert.equal(app.quoteWaiting(), 1);
+  await app.close();
+  assert.equal(app.quoteWaiting(), 0, "the wait is cancelled");
+  assert.deepEqual(log.asked, []);
+});
+
+test("Send: a routing fee quote for an earlier amount is never shown", async () => {
+  const answers = [deferred(), deferred()];
+  const log = quoteLog((sats, n) => answers[n - 1].promise);
+  const app = await harness({ start: { withdraw: true, address: "lntbs1amountless" }, lightning: { available: true, quote: log.quote } });
+  try {
+    await app.click("3");
+    await app.settleQuote();
+    assert.deepEqual(log.asked.map(q => q.sats), [3]);
+    await app.click("0");
+    assert.equal(log.asked[0].signal.aborted, true, "a change cancels the outstanding fetch");
+    await app.settle(() => answers[0].resolve(2));
+    assert.doesNotMatch(app.host.textContent, /Routing fee cap/, "the answer for ₿ 3 is not shown for ₿ 30");
+    assert.match(app.host.textContent, /Checking routing fee…/);
+    assert.equal(slide(app).disabled, true);
+    await app.settleQuote();
+    assert.deepEqual(log.asked.map(q => q.sats), [3, 30]);
+    await app.settle(() => answers[1].resolve(4));
+    assert.deepEqual([...app.host.querySelectorAll("dd")].map(el => el.textContent.match(/[0-9]+/g)?.join("")), ["26", "4", "30"]);
+    await app.click("Slide to pay");
+    assert.deepEqual(JSON.parse(JSON.stringify(app.sent[0])), { lightning: { to: "lntbs1amountless", amount: 26, feeCap: 4, budget: 30, view: { ...SEND_VIEW } } });
   } finally { await app.close(); }
 });
 
@@ -1352,7 +1514,7 @@ for (const failure of ["unreachable", "sub-satoshi amount", "expired"]) {
     });
     try {
       if (failure === "expired") {
-        await app.click("1"); await app.click("Slide to pay");
+        await app.click("1"); await app.settleQuote(); await app.click("Slide to pay");
       }
       assert.equal(app.sent.length, 0);
       assert.equal(Boolean(app.button("Slide to pay")), false, "a refused invoice returns to recipient selection");
@@ -1410,10 +1572,12 @@ test("Send: the Lightning payout service's limits refuse an amount before confir
   });
   try {
     await app.click("5");
+    await app.settleQuote();
     await app.click("Slide to pay");
     assert.equal(app.sent.length, 0);
     assert.match(app.host.textContent, /Pay at least ₿ 10 over Lightning/);
     await app.click("5");
+    await app.settleQuote();
     await app.click("Slide to pay");
     assert.equal(app.sent.length, 0);
     assert.match(app.host.textContent, /Pay at most ₿ 50 over Lightning at a time/);
@@ -1925,10 +2089,11 @@ test("Send: Add contact opens from an empty picker", async () => {
 test("Send: a Lightning invoice naming its amount fixes the pad to it", async () => {
   const app = await harness({
     start: { withdraw: true, address: "lntbs210n1fixed" },
-    lightning: { available: true, invoice: async value => ({ ...lightningInvoice(value), amount_msat: 21_000 }) },
+    lightning: { available: true, quote: async () => 3, invoice: async value => ({ ...lightningInvoice(value), amount_msat: 21_000 }) },
   });
   try {
     assert.equal(Boolean(app.button("5")), false, "the fixed invoice hides the keypad");
+    assert.deepEqual([...app.host.querySelectorAll("dd")].map(el => el.textContent.match(/[0-9]+/g)?.join("")), ["21", "3", "24"]);
     await app.click("Slide to pay");
     assert.equal(app.sent.length, 1);
     assert.equal(app.sent[0].lightning.to, "lntbs210n1fixed");
@@ -1955,13 +2120,14 @@ for (const prefix of ["", "lightning:", "LIGHTNING:"]) {
     try {
       assert.deepEqual(asked, ["refund@lnurl.mutinynet.com"]);
       assert.match(app.host.textContent, /Lightning · refund@lnurl\.mutinynet\.com/);
-      assert.match(app.host.textContent, /₿ 1 to ₿ 100 · routing fee covered/, "the address's limits within the service's");
+      assert.match(app.host.textContent, /₿ 1 to ₿ 100/, "the address's limits within the service's");
       assert.equal(app.host.querySelector('[aria-label="Payment description"]')?.textContent, "“Sats for refund”", "the description in full, not in the truncated row");
       assert.match(app.host.textContent, /your coins come back automatically/);
       await app.click("4"); await app.click("5");
+      await app.settleQuote();
       await app.click("Slide to pay");
       assert.equal(app.sent.length, 1);
-      assert.deepEqual(JSON.parse(JSON.stringify(app.sent[0])), { lightning: { to: "refund@lnurl.mutinynet.com", amount: 45, view: { ...SEND_VIEW }, metadata: payRequest().metadata } }, "the Lightning payout service fetches the invoice, under the details shown");
+      assert.deepEqual(JSON.parse(JSON.stringify(app.sent[0])), { lightning: { to: "refund@lnurl.mutinynet.com", amount: 45, feeCap: 0, view: { ...SEND_VIEW }, metadata: payRequest().metadata } }, "the Lightning payout service fetches the invoice, under the details shown");
       assert.equal(asked.length, 1, "the pad asks once");
     } finally { await app.close(); }
   });
@@ -1976,6 +2142,7 @@ test("Send: the Lightning address shown and paid is the one entered, whatever th
     assert.match(app.host.textContent, /Lightning · refund@lnurl\.mutinynet\.com/);
     assert.doesNotMatch(app.host.textContent, /mallory/);
     await app.click("4"); await app.click("5");
+    await app.settleQuote();
     await app.click("Slide to pay");
     assert.equal(app.sent.length, 1);
     assert.equal(app.sent[0].lightning.to, "refund@lnurl.mutinynet.com");
@@ -1990,10 +2157,12 @@ test("Send: a Lightning address's own limits refuse an amount before confirmatio
   try {
     assert.match(app.host.textContent, /₿ 10 to ₿ 50/);
     await app.click("5");
+    await app.settleQuote();
     await app.click("Slide to pay");
     assert.equal(app.sent.length, 0);
     assert.match(app.host.textContent, /takes at least ₿ 10/);
     await app.click("5");
+    await app.settleQuote();
     await app.click("Slide to pay");
     assert.equal(app.sent.length, 0);
     assert.match(app.host.textContent, /takes at most ₿ 50/);

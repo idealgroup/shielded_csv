@@ -179,3 +179,29 @@ body {
     .send-review li > button { padding-block: 2px; }
     .send-review [aria-label="Number pad"] { margin-top: 0; row-gap: 1px; }
 }
+
+.number-pad-key {
+    height: min(clamp(26px, 5dvh, 44px), var(--key-height-limit, 44px));
+}
+
+.withdraw-keypad-slot {
+    container-type: size;
+}
+
+.withdraw-keypad-slot [aria-label="Number pad"] {
+    /* Four 1px key shadows and three 4px gaps share this slot. */
+    --key-height-limit: calc(25cqh - 4px);
+    margin-block: 0;
+}
+
+@media (max-height: 600px) {
+    .withdraw-review-heading { height: 32px; }
+    .withdraw-review dl {
+        grid-auto-flow: column;
+        grid-template: auto auto / repeat(3, minmax(0, 1fr));
+        column-gap: 4px;
+        line-height: 1.15;
+    }
+    .withdraw-review dt { font-size: 11px; }
+    .withdraw-review dd { text-align: start; }
+}

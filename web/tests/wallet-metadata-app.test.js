@@ -165,7 +165,7 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     claimGift: async (secret) => { wallet.claimed.push(secret); return { alreadyReceived: false }; },
     // No bridge or payout service on this network: Activity offers no withdrawal.
     withdrawals: { available: false },
-    lightning: { available: false, list: async () => [], ...lightning },
+    lightning: { available: false, quote: async () => 0, list: async () => [], ...lightning },
     getBalance: async () => { metadata.activate(metadata.identity); return { available: 5 }; },
     getHistory: async () => ({ transfers: [], requested: book.requested, sentRequests: book.sent, receivedRequests: book.received, contacts: book.contacts, introductions: book.introductions, publicationFailure: null }),
     backupError: () => null,
@@ -434,8 +434,8 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
         Balance: ({ balance }) => React.createElement("p", null, `Balance ${balance}`, action),
         NoTransactions: () => React.createElement("p", null, "No transactions yet"),
         EmptyState: ({ children }) => React.createElement("p", null, children),
-        ActivityFoot: ({ more }) => React.createElement(React.Fragment, null, more), HISTORY_ICON: "", ExplorerLink: () => null, EXPLORE_ICON: "",
-        BackupWordsButton: ({ onClick }) => React.createElement("button", { onClick }, "Hold for backup"), WithdrawButton: () => null,
+        ActivityFoot: ({ withdraw, more }) => React.createElement(React.Fragment, null, more, withdraw), HISTORY_ICON: "", ExplorerLink: () => null, EXPLORE_ICON: "",
+        BackupWordsButton: ({ onClick }) => React.createElement("button", { onClick }, "Hold for backup"), WithdrawButton: ({ onClick }) => React.createElement("button", { onClick }, "Withdraw"),
       };
       if (name === "./mnemonic-input.jsx") return { MnemonicInput: ({ words }) => React.createElement("ol", null, words.map((word, i) => React.createElement("li", { key: i }, word))) };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
@@ -580,6 +580,197 @@ test("real App: identity activation hydrates its stored requests and selected QR
     await app.click("Activity"); await app.expand("NEW WALLET REQUEST"); await app.click("Show this request");
     assert.match(app.card().getAttribute("aria-label"), /₿ 7, NEW WALLET REQUEST/);
     assert.equal(app.metadata.getItem("glass_shown_request"), '"selected"');
+  } finally { await app.close(); }
+});
+
+test("real App: Withdraw with one rail opens its page inside the Activity card", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", lightning: payoutRails });
+  try {
+    await app.activate("wallet-a");
+    const card = app.button("Withdraw").closest("[data-card]");
+    await app.click("Withdraw");
+    assert.match(card.textContent, /Withdraw to Lightning/);
+    assert.equal(app.button("Back to Bitcoin or Lightning"), undefined, "one rail leaves nothing to go back to");
+    assert.equal(card.querySelector('[aria-label="QR scanner"]'), null);
+    const field = card.querySelector("textarea");
+    assert.equal(field?.rows, 2);
+    assert.match(field.closest("label").textContent, /Invoice or name@domain/);
+    assert.ok(card.contains(app.button("Paste")));
+    assert.equal(app.button("Done").disabled, true);
+    await act(async () => { field.focus(); await tick(); });
+    assert.ok(card.contains(app.button("Click to scan")), "focusing the field keeps the scan box in place");
+    await app.click("Click to scan");
+    await act(async () => { field.focus(); await tick(); });
+    assert.ok(card.querySelector('[aria-label="QR scanner"]'));
+    // The rail's page is where Withdraw opens, so its close control closes
+    // the flow in one press: there is no chooser of one tile to pass.
+    assert.equal(app.button("Return to Withdraw"), undefined);
+    await app.click("Close withdrawal");
+    assert.ok(card.contains(app.button("Withdraw")), "back to history");
+    assert.equal(card.querySelector("textarea"), null);
+    assert.equal(card.querySelector('[aria-label="QR scanner"]'), null);
+    // From the review it returns to the rail's page, then closes.
+    await app.click("Withdraw");
+    await enterDestination(app, card, "lntbs1amountless");
+    assert.equal(card.querySelector("textarea"), null, "on to the review");
+    await app.click("Return to Withdraw");
+    assert.equal(card.querySelector("h1").textContent, "Withdraw to Lightning", "the rail's page, not a chooser");
+    assert.equal(card.querySelector("textarea")?.value, "", "the destination typed is cleared");
+    assert.ok(app.button("Close withdrawal"));
+    await app.click("Close withdrawal");
+    assert.ok(card.contains(app.button("Withdraw")), "back to history");
+    assert.equal(card.querySelector("textarea"), null);
+  } finally { await app.close(); }
+});
+
+test("real App: Withdraw with two rails asks which first", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", lightning: { available: true } });
+  try {
+    app.wallet.withdrawals.available = true;
+    await app.activate("wallet-a");
+    const card = app.button("Withdraw").closest("[data-card]");
+    await app.click("Withdraw");
+    assert.equal(card.querySelector('[aria-label="QR scanner"]'), null, "no camera before a rail is chosen");
+    assert.equal(card.querySelector("textarea"), null);
+    const tile = name => [...card.querySelectorAll("button")].find(button => button.textContent.startsWith(name));
+    await app.click(tile("Bitcoin"));
+    assert.match(card.textContent, /Withdraw to Bitcoin/);
+    assert.equal(card.querySelector('[aria-label="QR scanner"]'), null);
+    await app.click("Click to scan");
+    assert.ok(card.querySelector('[aria-label="QR scanner"]'));
+    assert.match(card.querySelector("textarea").closest("label").textContent, /Bitcoin address/);
+    assert.equal(app.button("Back to Bitcoin or Lightning"), undefined);
+    await app.click("Return to Withdraw");
+    assert.equal(card.querySelector("textarea"), null);
+    await app.click(tile("Lightning"));
+    assert.match(card.textContent, /Withdraw to Lightning/);
+    assert.equal(card.querySelector('[aria-label="QR scanner"]'), null);
+    assert.ok(card.contains(app.button("Click to scan")));
+    assert.match(card.querySelector("textarea").closest("label").textContent, /Invoice or name@domain/);
+    await app.click("Return to Withdraw");
+    assert.equal(card.querySelector("h1").textContent, "Withdraw");
+    assert.equal(card.querySelector("textarea"), null);
+    await app.click("Close withdrawal");
+    assert.ok(card.contains(app.button("Withdraw")));
+  } finally { await app.close(); }
+});
+
+test("real App: each Withdraw tile says whether a fee comes out of the amount", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", lightning: { available: true } });
+  try {
+    app.wallet.withdrawals.available = true;
+    await app.activate("wallet-a");
+    const card = app.button("Withdraw").closest("[data-card]");
+    await app.click("Withdraw");
+    const tile = name => [...card.querySelectorAll("button")].find(button => button.textContent.startsWith(name));
+    const lines = name => [...tile(name).querySelectorAll("span.text-\\[12px\\]")].map(line => line.textContent);
+    assert.deepEqual(lines("Bitcoin"), ["To a Bitcoin address", "Network fee taken from the amount"]);
+    assert.deepEqual(lines("Lightning"), ["To an invoice or name@domain", "Routing fee shown before you pay"]);
+  } finally { await app.close(); }
+});
+
+// The Lightning payout service and the bridge, as a rail's page reads them.
+const payoutRails = {
+  available: true,
+  invoice: async value => ({ invoice: value.toLowerCase(), expires_at: Math.floor(Date.now() / 1000) + 3_600 }),
+  address: async () => assert.fail("no Lightning address is resolved"),
+  terms: async () => ({ network: "signet", min_sats: 1, max_sats: 100, fee_limit_sats: 10, retry_secs: 600, courier: "https://courier.test" }),
+};
+const bridgeRail = {
+  available: true, isAddress: async value => value === "bitcoin-destination", addressUsed: async () => false,
+  owner: async () => "wallet-a", states: async () => [], list: async () => [],
+  status: async () => ({ owner: "wallet-a", min_value: 1, max_value: 20 }),
+};
+// Types `value` into the rail's field and presses Done.
+async function enterDestination(app, card, value) {
+  const field = card.querySelector("textarea");
+  await act(async () => {
+    field.focus();
+    Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set.call(field, value);
+    field.dispatchEvent(new window.Event("input", { bubbles: true }));
+    await tick();
+  });
+  await app.click("Done");
+}
+
+test("real App: a Lightning invoice on the Bitcoin page warns and offers Lightning", async () => {
+  const invoices = [];
+  // The payout service's first answer waits, so the page can be seen
+  // while it reads.
+  let answer;
+  const answered = new Promise(resolve => { answer = resolve; });
+  const app = await harness({ initiallyActive: "wallet-a", lightning: { ...payoutRails, invoice: async (value, network) => {
+    invoices.push(value);
+    if (invoices.length === 1) await answered;
+    return payoutRails.invoice(value, network);
+  } } });
+  try {
+    Object.assign(app.wallet.withdrawals, bridgeRail);
+    await app.activate("wallet-a");
+    const card = app.button("Withdraw").closest("[data-card]");
+    await app.click("Withdraw");
+    await app.click([...card.querySelectorAll("button")].find(button => button.textContent.startsWith("Bitcoin")));
+    await enterDestination(app, card, "lntbs1amountless");
+    assert.match(card.querySelector('[role="alert"]').textContent, /That is a Lightning invoice, not a Bitcoin address/);
+    assert.deepEqual(invoices, [], "nothing is asked of the payout service until Lightning is chosen");
+    assert.match(card.textContent, /Withdraw to Bitcoin/);
+    assert.ok(card.querySelector("textarea"), "the page stays, field shown");
+    assert.equal(card.querySelector('[aria-label="QR scanner"]'), null);
+    // Editing the field takes the warning away.
+    await enterDestination(app, card, "lntbs1amountless");
+    await act(async () => {
+      const field = card.querySelector("textarea");
+      Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set.call(field, "lntbs1amountles");
+      field.dispatchEvent(new window.Event("input", { bubbles: true }));
+      await tick();
+    });
+    assert.equal(app.button("Withdraw to Lightning"), undefined);
+    await enterDestination(app, card, "lntbs1amountless");
+    await app.click("Withdraw to Lightning");
+    assert.deepEqual(invoices, ["lntbs1amountless"]);
+    assert.match(card.textContent, /Withdraw to Lightning/, "the page is Lightning's while the invoice is read");
+    assert.match(card.querySelector("textarea").closest("label").textContent, /Invoice or name@domain/);
+    assert.equal(card.querySelector('[role="alert"]'), null);
+    await app.settle(() => answer());
+    assert.equal(card.querySelector("textarea"), null, "on to the review");
+    assert.match(app.host.textContent, /Lightning ·/);
+    assert.equal(app.button("Cancel the payment"), undefined);
+    await app.click("Return to Withdraw");
+    assert.equal(card.querySelector("h1").textContent, "Withdraw");
+    assert.equal(card.querySelector("textarea"), null);
+  } finally { await app.close(); }
+});
+
+test("real App: a Bitcoin address on the Lightning page warns and offers Bitcoin", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", lightning: payoutRails });
+  try {
+    Object.assign(app.wallet.withdrawals, bridgeRail, { addressUsed: async () => assert.fail("nothing is asked of the bridge until Bitcoin is chosen") });
+    await app.activate("wallet-a");
+    const card = app.button("Withdraw").closest("[data-card]");
+    await app.click("Withdraw");
+    await app.click([...card.querySelectorAll("button")].find(button => button.textContent.startsWith("Lightning")));
+    await enterDestination(app, card, "bitcoin-destination");
+    assert.match(card.querySelector('[role="alert"]').textContent, /That is a Bitcoin address, not a Lightning invoice or address/);
+    app.wallet.withdrawals.addressUsed = async () => false;
+    await app.click("Withdraw to Bitcoin");
+    assert.equal(card.querySelector("textarea"), null, "on to the review");
+    assert.ok(app.button("Slide to withdraw"));
+    assert.equal(app.button("Cancel the payment"), undefined);
+    await app.click("Return to Withdraw");
+    assert.equal(card.querySelector("h1").textContent, "Withdraw");
+    assert.equal(card.querySelector("textarea"), null);
+  } finally { await app.close(); }
+});
+
+test("real App: with one rail its page reads its destination as before", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", lightning: payoutRails });
+  try {
+    await app.activate("wallet-a");
+    const card = app.button("Withdraw").closest("[data-card]");
+    await app.click("Withdraw");
+    await enterDestination(app, card, "lntbs1amountless");
+    assert.equal(card.querySelector("textarea"), null, "on to the review");
+    assert.match(app.host.textContent, /Lightning ·/);
   } finally { await app.close(); }
 });
 
