@@ -189,13 +189,10 @@ in `Wallet::withdrawals`, so the script is not counted as withdrawn to
 ([Withdrawals](#withdrawals)) and the token is not counted as used
 (`Wallet::used_withdrawal_token`). The claim, which is what gives the bridge
 the coin and spends the token, is made only after the sigil is signed. Before
-the coin is made the bridge has been asked two things that reserve nothing: at
-a gated bridge whether it would take the token (`POST /tokens/check`, which
-sends the whole token), and for Lightning whether it would pay the invoice
-(`POST /lightning/check`, which sends the invoice and the amount). So the
-bridge has seen the token, or the invoice and amount, but holds no claim: the
-token is still good and the invoice unclaimed. Making the withdrawal again
-then withdraws once. A withdrawal stopped after its sigil was
+the coin is made a gated bridge has been asked whether it would take the
+token (`POST /tokens/check`, which sends the whole token), which reserves
+nothing. So the bridge has seen the token but holds no claim: the token is
+still good. Making the withdrawal again then withdraws once. A withdrawal stopped after its sigil was
 signed stands with its opening: the next `withdraw` or `pay` is refused once
 with `Error::PaymentInterrupted`, and `publish`, `ratchet` and
 `claim_withdrawal` (`wallet withdrawals`) carry it on. Unlike a `pay` with
@@ -369,6 +366,7 @@ format** (`crates/core/src/resource/id.rs`, documented side by side there):
 | backup message | `H_bak(len ‖ origin ‖ H(previous) ‖ H(backup))` | what a backup upload's signature is over: the BIP340 tagged SHA-256 hash (tag `scsv/backup`) of the courier's origin and the SHA-256 digests of the backup it replaces and the new one ([Backup and restore](#backup-and-restore)) |
 | request hash | `H_req(len ‖ hrp ‖ records)` | what a request's signature is over ([payment requests](protocol.md#payment-requests)) |
 | faucet token key | `H(0x11 ‖ seed)` | the secret the wallet's [faucet claim tokens](#faucet) derive from |
+| note blind | `H(0x16 ‖ note)` | the blind of the address a note derives, `H(0x14 ‖ identity ‖ note blind)`, at a payee that opted in ([notes](#notes-with-coins)) |
 
 The ephemeral key at rotation index `i` is the BIP32 child `i` of that master
 (`IDSeed::ephemeral_privkey`); the genesis key `P` is child 0. The whole key
@@ -1834,6 +1832,236 @@ carries `requestAlreadySettled`), `can_attach_card(request)` and
 `request_status(request)`.
 
 
+## Notes with coins
+
+A payer may send its payee a **note** with a coin (`Recipient::note`): at
+most 2048 bytes, opaque to the wallet, what a service paid this way needs to
+know about the payment. It is sealed with the coin in every handoff of it,
+pending and completed (`CourierMessage::NotedHandoff`), and kept with the coin
+on both sides (`Wallet::note`). A note goes only in an anonymous handoff
+through a courier with no card, and a noted coin is never handed over as a
+file, which carries no note. This is judged by what the payment would
+disclose: a reviewed disclosure (`Recipient::expect`) stands in for
+`tell_sender` and `attach_card`, so a noted payment that would tell its
+sender or carry a card, asked for or reviewed, is refused whole before
+anything is made (`Error::InvalidNote`), never sent without the card or with
+the note in an authenticated handoff. The sharing setting alone
+(`attach_card: None`) gives a noted payment no card.
+
+**Note-derived recipients.** A plain request is paid at its own address, note
+or not, and nothing binds the note to the coin. A payee can opt an address in
+to binding them: `WalletService::new_noted_request` issues a fresh address,
+marks its mailbox as one that takes note-derived coins
+(`Wallet::accept_noted_at`, saved before the request is handed out) and signs
+a request that carries the account's identity
+(`Wallet::signed_noted_request`, [type 15](protocol.md#payment-requests)). A
+coin paid to such a request with a note pays the address that exact note
+derives under that identity, `Address::of_note(identity, note)`
+([derivation](protocol.md#note-derived-addresses)), and its handoff, with the
+note, still goes to the request's mailbox. Only the payee can open the address,
+and only with those bytes. The coin format, its identifier and the receive
+relation are unchanged.
+
+**What a payee accepts.** A coin that arrives in a mailbox is taken if it
+pays that mailbox's own address, and one handed over with no mailbox if it
+pays an address the wallet issued, as for any coin (`check_payee`). A mailbox
+that takes note-derived coins also takes a coin whose recipient the note it
+came with opens under this account's identity, and nothing else: a coin to
+another issued address of the same wallet is refused there, whatever note
+comes with it, so it is neither credited nor counted toward that address's
+request through a mailbox not its own. No other
+mailbox takes one, whatever note comes with it (`WrongRecipient`; a noted
+handoff of one is left on the courier, below). If any mailbox
+took note-derived coins, someone who knows the published identity could post
+one to another mailbox they suspect is this account's and learn from whether
+it was taken that both belong to one account. The recipient decides which
+note is the coin's: the one that opens its recipient. A note that does not, even
+one changed in a single byte, is not that coin's note, and the handoff is
+refused. For a coin paid to an issued address the note is uncommitted. A proof
+that comes with none keeps the note its pending candidates agree on. The
+candidates that decide are those of the same coin, at the same index of its
+sender's sent coins, taken under the finalisation the proof is from, as they
+are of the very sigil it proves; with none there, every candidate of that
+coin at that index, under whichever finalisation of the sender it came (a
+proof from a later one holds the coin at that index under a longer root).
+They agree when all carry the same note, a candidate with none counting as
+one that disagrees; otherwise the coin is credited with no note. The same pending handoff that arrives again with a
+note, when the candidate was taken without one, gives the candidate that
+note (`Wallet::receive_pending_with_note`), since a coin to an issued address
+may come first without its note and the note may be all a service paid this
+way has to go by (a refund request, say). That is saved before the entry is
+deleted: a save that fails leaves the entry for the next pull, and a note
+the incoming bounds have no room for is deferred as a coin they have no room
+for is, its entry kept. A candidate held with a note keeps it against
+another, so a duplicate never changes which note a coin is credited with. A
+handoff given by hand or as a file carries no note.
+
+A pending note-derived coin is kept with its note and the issued index of
+the mailbox that took it (`IncomingCoin::noted_at`). Every place that takes
+a coin in uses one opening rule (`Wallet::opening_blind`): pending intake, both
+credit paths, and the check of every pending coin when a keyfile or backup is
+opened. Without a kept mailbox index, only an issued address opens, under its
+seed-derived blind. With one, only the address the kept note derives opens,
+under the note blind, where that mailbox takes such coins; never an issued
+address, so a coin to one is never kept as note-derived. A keyfile whose
+pending coin no longer opens so, or that keeps a mailbox index without a
+note, is refused. No blind is stored.
+A proof of that coin that arrives later, with no note or in a file, inherits
+the acceptance from the kept candidate whose note opens it
+(`Wallet::saved_noted`): at a mailbox, only a candidate that mailbox took. A
+proof handed over with no mailbox and no such candidate is refused: no
+explicit receive context takes a note-derived coin by hand. A handoff, pending
+or completed, that arrives at an opted-in mailbox with no note of its own, for
+an address other than the mailbox's, with no kept candidate, is not taken: it
+is refused and its entry deleted. The payer sends the note with every handoff
+of a noted coin (`CourierMessage::NotedHandoff`, for the pending coin and for
+its completed proof alike), so that handoff alone credits it.
+
+**Kept proofs.** A completed proof that comes without its note, followed by
+the pending handoff that brings it, would otherwise leave the pending coin to
+be completed from the ledger's history, which may be pruned with no archive
+to serve it, though the wallet was handed all it needs. So a completed proof
+an opted-in mailbox refuses is refused and its entry deleted all the same, but
+the wallet may keep the proof itself (`Wallet::kept_proofs`, in the keyfile and
+the backup): if it passes every check a credit makes but the opening (the coin
+is neither credited nor kept already, the proof is of the network's window and
+not one that failed before, its anchor is a root the validator attests or one
+such a root extends, and it verifies). A proof whose anchor cannot be placed
+now (the proof services out, the anchor not attested yet) is not kept: leaving
+its entry on the courier to be tried again would make what becomes of the
+entry depend on the ledger services. At most `KEPT_PROOFS` (8) are kept, one
+per coin, in at most `KEPT_PROOF_BYTES` (128 KiB) encoded, the oldest giving
+way to a newer one; a credit of the coin, by any path, drops its kept proof.
+When a pending candidate of the same coin is taken, the coin is credited from
+the kept proof with the candidate's note, through the credit any proof takes,
+its publication not sought: as the pending handoff is taken while its sigil's
+endpoint cannot be opened, and in every completion pass (`complete_incoming`),
+which a pull ends with. The same coin is the coin as its sender appended it
+(identifier, recipient and amount) at the same index of the sender's sent
+coins, not necessarily under the sent coins the candidate's sigil exposes: a
+sender proves a coin from the finalisation it last ratcheted on, which, once
+it has paid again, holds the same coin at the same index under a longer root.
+A proof settles every candidate of its coin, as one handed over by courier
+does; the credit needs of the candidate only its note, and verifies the proof
+again. A kept proof is dropped when the credit refuses it for what it is (it
+does not verify or is of another window, its coin is credited already, its
+recipient does not open, it would overflow the balance), and the candidate is
+then completed as any is. It is kept for the next pass when the credit fails
+for want of evidence: a proof service out, or one answering with evidence
+that does not verify (`Error::InvalidProof` names a service's bad answer as
+well as an anchor that is not attested, and a proof kept was checked against
+its anchor when it was kept), an anchor not placeable now, or a save that
+failed. While a kept proof of a coin is held, no pending candidate of that
+coin is dropped, though its own sigil is found unable to land (a sender that signed its payment again at a newer anchor leaves the
+original candidate, with the note, and the replacement's proof): the
+candidate may hold the only copy of the note that opens the coin, and a pass
+whose credit failed for a reason that passes would otherwise leave the proof
+with nothing to open it. Such a candidate is counted deferred, and goes with
+the first pass after the proof does: refused, aged out of the set, or its
+coin credited. A keyfile or backup whose kept proofs exceed the bounds, repeat a
+coin, include a credited coin or do not verify is refused. A kept proof is
+saved without making the backup due, so a refused entry causes no upload; it
+reaches the backup with the next one. A proof to be kept whose save fails
+leaves its entry on the courier, neither deleted nor counted refused, and the
+pull returns the storage error; the next pull keeps it and deletes the entry.
+Which proofs are kept, and so which entries wait on storage, depends only on
+the proof and never on whose address the coin pays.
+
+The proof is kept whatever its recipient: one to another issued address of
+this wallet is never opened by a note, and ages out of the set. What becomes
+of the entry is the same, and so is the work, but for a coin already credited,
+which is a copy: dropped before any check, its entry deleted.
+
+**Backup takeover.** A pending coin and its note are in the keyfile and its
+backup, but a backup gives way to any later state of the wallet, and what makes
+a state later (`Wallet::precedes`) does not compare pending coins or kept
+proofs, since a wallet rightly drops a pending coin that never lands, and a
+kept proof ages out or is used; requiring a later state to keep them would
+lock a copy that dropped one out of backing up for good. A copy of the wallet
+that never took a noted handoff, saved more often than the one that did, would
+then replace the backup holding the only copy of the note. So before
+`back_up` replaces a backup that is an earlier state of this wallet, it takes
+over from it each pending coin that carries a note, through the wallet's
+pending intake under the mailbox it was taken at (every intake check and the
+opening rule apply, and `precedes` keeps that mailbox's opt-in), and each kept
+proof while there is room. A coin the wallet has credited, or that no longer
+opens, is not taken. One it holds as the same candidate (the same coin under
+the same prepared sigil) with no note takes the backup's note, and nothing
+else, as for a duplicate handoff from the courier: a coin to an issued
+address may have come to the two copies with and without its note. One it
+holds with another note keeps its own, so a takeover never changes which
+note a coin is credited with. A note-derived candidate always holds the note
+its recipient derives from, so it is never held without one. One the incoming bounds have
+no room for (`INCOMING_KEPT` coins, `INCOMING_BYTES`, or `INCOMING_PER_COIN`
+candidates of one coin), or a note taken onto a candidate held here that
+`INCOMING_BYTES` has no room for, stops the upload: nothing is taken and the backup
+stays in place (`Error::BackupAwaitsIncoming`, which says it waits for this
+wallet's pending coins; the CLI warns of it after each command and the web app
+shows it as "Not backed up"), since its note is in no other place a restore
+reads. Once this wallet's pending coins land and are credited, or are dropped
+as dead, the next upload takes the coin over and replaces the backup. A kept
+proof with no room is left out: it only spares a coin the lookup of its
+publication, which completes it, or its payer hands it over again. The merged
+state is saved, a failed save being the call's error, and its backup
+uploaded. A coin taken over is an ordinary
+pending candidate from then on, credited by the next pull or completion pass
+once its sigil lands. Pending coins without a note are not taken over: their
+payer hands them over again, as to any copy that missed them.
+
+Every coin an opted-in mailbox does not take is refused alike
+(`WrongRecipient`, its entry deleted): one to another issued address of this
+wallet, one to an address the wallet does not know, and one whose note does not
+open it. None is kept on the courier and none is answered, so a courier, or
+whoever posts there, cannot tell from what becomes of an entry whether its
+recipient is one of this wallet's addresses.
+
+A noted handoff (`CourierMessage::NotedHandoff`) at a mailbox that does not
+take note-derived coins, for a coin to another address than that mailbox's
+own, is neither taken nor refused: the pull leaves its entry on the courier
+and passes over it for the rest of the session. Its payer may hold a request
+the mailbox opted in for that this wallet no longer knows of: an opt-in is
+saved before its request is handed out, but reaches the backup only with the
+next upload, so a wallet restored from a backup written before it holds that
+address unmarked (a fresh address as one of the restore's lookahead
+addresses). Deleting the entry would destroy a payment the wallet would take.
+Left, it is taken by a later session once the address is opted in again
+(`WalletService::accept_noted_at`; the payout service opts its standing
+address in at every start), or it expires at the courier (seven days by
+default). Every such handoff is left alike, whether or not its note opens its
+coin under this account's identity, so what becomes of the entry does not
+tell that the mailbox is this account's; a coin already credited is a copy,
+deleted as any copy is. The cost is that whoever can post to such a mailbox
+can leave noted entries there until they expire, filling it sooner than
+entries the wallet deletes. A plain handoff of such a coin there is refused
+and deleted (`WrongRecipient`): the payer sends a noted coin's note with every
+handoff of it.
+
+**Bookkeeping.** Request status (`request_status`) goes by the address each
+coin pays, so a note-derived coin does not count toward the opted-in request,
+which is a standing one any number of noted payments reuse. The payee's history
+names the derived address as the coin's counterparty. On the payer's side the
+payment is recorded against the request's mailbox opening as any other, and
+counts as a payment of the request (`has_paid`, `settled_introduced`) by that
+opening and the note it was sent with, though its counterparty is the derived
+address. The opt-ins are kept in the keyfile and the backup (`precedes`
+requires a later copy to keep them). A wallet restored from its words alone
+takes no note-derived coins until an address is opted in again; the noted
+handoffs that came meanwhile wait on the courier, as above.
+
+**Privacy.** A request that carries the identity publishes the payee's
+account identity to whoever holds it. Revealing a coin's blind lets a third
+party verify that the coin's recipient opens under that identity. Verifying what the note
+says needs the exact note bytes. Separately, the identity also enters the
+identifiers of coins the payee later *sends* (`coin_identifier` over
+`AccountState::hash`, which covers the identity, the post-payment balance and
+the current public key): someone who receives a coin from an account whose
+identity is published can verify a guess of that account's balance right
+after that payment if the relevant public key and balance are known or
+guessable, and may thereby link the account to a ledger key. Publishing the
+identity alone reveals neither. Through this mechanism it reveals nothing of
+payers' identities or balances. An account should opt an address in only if
+that is acceptable.
+
 ## Courier client
 
 `courier::CourierClient` is one courier as the wallet uses it: built from the
@@ -1860,7 +2088,8 @@ The account is backed up, encrypted, at a courier after every change, so the
 **What it holds.** The backup is the keyfile's account record — the bound ID
 accumulator, the account state and its validity proof, the plaintext coins
 behind the accumulator roots, the pending sigil as prepared with its receipt,
-the last finalisation, the pending incoming coins, the rotation index, state
+the last finalisation, the pending incoming coins, the proofs kept for a
+note ([notes](#notes-with-coins)), the rotation index, state
 blind, issued-address counter, history and
 revision — and never the seed, the BIP39 entropy or any private key: the keys,
 salt and address blinds re-derive from the seed and the record
@@ -1887,7 +2116,9 @@ is expected to show it. A backup over the limit is refused (`413`,
 `Error::BackupTooLarge`), which the CLI warns of after each command and the
 web app shows as "Not backed up"; the keyfile still holds the whole wallet.
 The service then reports that error without sealing or uploading the backup
-again until the wallet next changes.
+again until the wallet next changes. The bounded parts are a small share of
+the limit: pending coins take at most 256 KiB (`INCOMING_BYTES`), kept proofs
+128 KiB (`KEPT_PROOF_BYTES`) and app data 64 KiB.
 
 **Keys.** From the seed alone, not the accumulator, so the words find the
 backup that holds the accumulator: a backup signing key
@@ -1953,7 +2184,11 @@ that has not changed. A session first reads the backup the courier holds
 (a new wallet skips this). When the courier holds another backup than the one
 named (`409`), the wallet reads it and replaces it, once, only if it decrypts
 to this wallet or an earlier state of it, or opens under this seed and holds
-an older format (`WalletError::OlderBackup`). An earlier state, as checked by
+an older format (`WalletError::OlderBackup`). Before it replaces an earlier
+state, it takes over that state's noted pending coins and kept proofs ([backup
+takeover](#notes-with-coins)) and the further-along states of the Lightning
+payments both hold ([Lightning payments](#lightning-payments)), saves, and
+uploads the backup of the merged state. An earlier state, as checked by
 `Wallet::precedes`, belongs to the same account, has fewer saves, and records
 ratchets, coins, addresses, transfers and recovered routing windows that the
 wallet still holds. The replacement also preserves saved contact-card
@@ -2082,8 +2317,6 @@ withdrawn to (`GlassWallet.withdrawal_address_used`), so the app warns before
 an amount is entered and offers a new address or Use anyway
 ([web app](../web/README.md#withdraw)); its `withdraw` refuses a used address
 with `scriptReused` on the error unless called with `reuse_script: true`.
-Lightning withdrawals have their own rule, one invoice one
-withdrawal, [below](#lightning-withdrawals).
 
 Then one coin, one `publish`, and
 as soon as the receipt is held the **claim** — the coin's `CoinHandoff`, the
@@ -2104,7 +2337,7 @@ that the returned key is the requested withdrawal's and verifies the returned
 acknowledgement under the pinned `bridge_key`. A wrong key or invalid
 acknowledgement is a hard error and leaves that withdrawal retryable, including
 after reload. A payout reply from polling or claim submission must also match
-the withdrawal's payment rail, key, destination and amount. A mismatch returns
+the withdrawal's key, script and amount. A mismatch returns
 `WrongPayout` before recording the acknowledgement or outcome. Hex fields are
 compared as decoded bytes. Polling continues past failed requests and invalid replies, saves
 valid outcomes for the other withdrawals, then returns the first error. A save
@@ -2146,8 +2379,6 @@ demo's bridge broadcasts nothing, so there is no transaction to see. Reporting
 The first three are a bounded addition; the last is new light-client
 machinery or a protocol change, and is why the wallet stops at the bridge's
 word. Users can check the payout in their own Bitcoin wallet.
-For Lightning, the wallet shows a settled outcome only after the bridge reports
-`paid` and the wallet verifies the invoice's settlement preimage.
 An **expired** outcome requires evidence covering the full admissible interval
 under the bridge's own canonical ledger. The bridge verifies a window proof
 or checks the retained sigil records against the history commitments for those
@@ -2173,8 +2404,8 @@ for confirmations; it is paid with no further request if the bridge's index
 comes to hold the anchor's block. The wallet does not show that reason yet:
 `wallet withdrawals` reports such a claim as acknowledged.
 The withdrawal key stays the same; replay replaces that key's unpaid record,
-so reopening preserves one claim. A recorded on-chain payout or settled
-Lightning payment makes that claim final. A verified retry returns the stored
+so reopening preserves one claim. A recorded on-chain payout makes that claim
+final. A verified retry returns the stored
 acknowledgement and outcome with `new: false`, without writing another record
 or paying again. This lets `wallet withdrawals` recover a lost acknowledgement,
 including after wallet reload, using either the pending handoff or its completed
@@ -2230,83 +2461,13 @@ to recover the existing payment. A publication error does not establish whether
 the publisher accepted the sigil. The opening and signed state remain persisted;
 a publication retry resends that signed state rather than creating another coin.
 The CLI is `wallet withdraw --to <address|hex script> --amount <sats>
-[--reuse-script]` and `wallet withdrawals`; an address is checked against the DA chain's network
+[--reuse-script]` and `wallet withdrawals` (a Lightning destination given to
+`withdraw` is paid through the Lightning payout service instead: [Lightning
+payments](#lightning-payments)); an address is checked against the DA chain's network
 (signet for Mutinynet, regtest for `da = "regtest"`). Both Bitcoin test chains
 use the `tscsv` payment-request prefix; only memory DA uses local `rscsv`.
 Raw hex scripts have no address-network check. A memory ledger accepts
 addresses from any network.
-
-### Lightning withdrawals
-
-`WalletService::withdraw_lightning_with` takes a signed BOLT11 invoice and the
-amount chosen in Glass, in whole satoshis. The receiver creates an invoice in
-their Lightning wallet without entering an amount, then pastes it into Glass
-and enters the amount there; or the invoice names exactly the chosen amount,
-which is what a Lightning address's LNURL-pay service hands out when asked for
-that amount. The browser wallet withdraws to Lightning addresses this way: the
-bridge resolves the address and fetches the invoice
-([API](../API.md#lightning-addresses)), and the browser checks the invoice
-before withdrawing to it ([web app](../web/README.md#lightning-withdrawals)). The bridge advertises Lightning
-support and its network in `/status`; the wallet checks that capability, the
-pinned bridge identity, invoice signature, network, expiry, positive amount,
-millisatoshi overflow, and the bridge's value bounds before making a coin.
-The invoice must have at least ten minutes of lifetime left
-(`MIN_INVOICE_LIFETIME_SECS`): the bridge pays only after confirmation depth,
-and an invoice that expires during that wait leaves the coin spent and unpaid.
-An invoice naming any amount other than the chosen one, a fraction of a
-satoshi included, is refused (`AmountMismatch`); so is a coin of another
-value in a claim for it, at the bridge (`WithdrawalOpening::validate_amount`,
-part of `WithdrawalClaim::verify`). The bridge then pays such an invoice
-without an amount of its own, as LND requires, and still checks the paid
-amount against the coin's. A clock is required for expiry checks, including
-in the browser.
-
-The CLI accepts the invoice in `--to` and the chosen sats in `--amount`:
-`wallet withdraw --to '<BOLT11 invoice>' --amount 12345`.
-`wallet withdrawals` follows the saved claim, including after a reload or timeout.
-
-The coin amount is the exact amount the Lightning recipient receives. Routing
-fees are sponsored by the bridge, up to its advertised cap. The opening holds
-the canonical invoice and a fresh salt, under the distinct Lightning withdrawal
-hash domain; the coin leaf and acknowledgement also bind the chosen amount.
-The invoice is retained in the keyfile before publication, and retries reuse
-that same withdrawal rather than creating another payment. Each invoice is
-single-use: the wallet rejects a payment hash already in its withdrawal history,
-and asks the bridge's `POST /lightning/check` whether the invoice was claimed or
-paid before spending. The check reserves nothing; concurrent use of one invoice
-can still leave a second claim unpaid, so request a fresh invoice for each
-withdrawal.
-
-The bridge waits for the existing own-ledger verification and DA confirmation
-depth before attempting a Lightning payment. `LightningPending` means the Glass
-coin is final but the Lightning payout is still unpaid; it is kept across
-reloads and continues polling. A reported `Paid` result must match the original
-key, invoice and amount and supply a preimage whose SHA256 equals the invoice's
-payment hash. A timeout is not proof of payment failure. The bridge recovers the
-original attempt by payment hash instead of creating a fresh payout.
-
-Invoice expiry can happen while waiting for finality or routing. After the coin
-is spent, its invoice cannot be changed, and there is no automatic refund or
-replacement-invoice mechanism. The pending status retains the reason for
-operator recovery. A reason the bridge gives, for a pending or a rejected
-claim, is no part of what it signs, and the wallet keeps it in the keyfile
-and the backup: it is read without control characters and cut to 200
-characters (`rpc::service_text`). Use an invoice with enough lifetime for confirmations and
-routing. Mutinynet is a custom Signet: its BOLT11 prefix does not distinguish it
-from another Signet, so the Lightning node and receiving wallet must both be
-configured for Mutinynet.
-
-Consensus version 12 adds the typed opening and Lightning claim encoding while
-preserving the on-chain commitment preimage. Accepting invoices that name the
-coin's amount changes no hash preimage or encoding: the opening still commits
-to the canonical invoice text, and the coin leaf binds the amount as before.
-It widens admission only. A wallet or bridge without it refuses such an
-invoice before the coin is spent (the bridge at `POST /lightning/check`), and
-keyfiles and claim logs holding one are not readable by it; the protocol has
-no users yet, so neither format number changed. Wallet keyfile and backup format
-23 store typed openings and Lightning pending state; older formats are refused
-without migration. This remains an unbacked, unaudited test-funds demo with stub
-recursive proofs; Lightning payouts use the bridge's separately funded channels.
 
 Earlier withdrawal compatibility: consensus version 11 introduced the three
 on-chain withdrawal hash domains and claim/acknowledgement encodings over version 10. Sigil ingestion
@@ -2323,6 +2484,17 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
+format 42, which keeps the notes sent and received with coins
+(`Recipient::note`), a pending coin's with each of its candidates, so the
+coin credited keeps the note its accepted handoff came with, the addresses
+whose mailboxes take note-derived coins, with a pending coin so paid the
+index of the mailbox that took it, the completed proofs such a mailbox
+refused for want of the note that opens them, kept until a pending handoff of
+the same coin brings it ([notes](#notes-with-coins)), and the
+Lightning payments made through the Lightning payout service
+([Lightning payments](#lightning-payments)), and no longer holds
+Lightning withdrawal openings or pending payout state: consensus version 22
+removed the Lightning withdrawal opening, so a withdrawal is on-chain only. It is on
 format 41, which adds the keyfile's instance (below), on format 40, which records the courier each card given with a payment names,
 keeps one record of each request a contact sent (see Contacts) and records
 the contact each payment went to, on format 39's share-card setting and format
@@ -2380,6 +2552,266 @@ still reports the recorded payout, and the transaction's id is read from the
 bridge (`GET /claims/{key}`). The
 wallet trusts the bridge for liveness as deposits would trust it for custody;
 the acknowledgement and the coin proof are its evidence of an unpaid claim.
+
+## Lightning payments
+
+A wallet pays Lightning through the network's payout service (`glass lightning`,
+[API](../API.md#lightning-payout-service)), named by `Network::lightning`
+(`--lightning` or `[wallet] lightning`, else `[lightning] addr`, in the CLI;
+`lightning` in the browser's `network.json`). Starting a new Lightning payment
+requires this setting. The service
+runs a Glass wallet of its own and an LND node; what it pays is an ordinary
+Glass payment to it, so there is no Lightning-specific opening, claim or
+bridge state.
+
+`WalletService::pay_lightning` takes a Lightning address (`name@domain`) or
+a BOLT11 invoice, amountless or naming exactly the amount, the amount in
+whole sats, for an address optionally its payment details (LNURL-pay
+metadata) as the user saw and approved them (`WalletService::lightning_address`),
+and optionally an intent, the caller's name for the payment:
+
+1. It settles an earlier payment or withdrawal that never returned, as `pay`
+   does, before anything else: one that signed refuses this payment, once
+   (`PaymentInterrupted`), so a retry after a lost answer is not paid again.
+   Asked again under an intent it already holds a payment of, it returns that
+   payment even if no payout service is configured. Reusing an intent with
+   different terms (destination, amount, an address's details) pays nothing and
+   fails as `IntentConflict`. It lands the wallet's last payment first, as
+   `pay` does, up to the given wait: a sigil the publisher never confirmed
+   taking is sent again, one that can no longer land is replaced, the ratchet
+   is waited on, and the completed proofs of the payments it lands are handed
+   over. It reads the service's terms (`GET /status`), and pays nothing
+   through a service that says it is paused (`paused`: its files are behind
+   what LND or the ledger shows, which its operator settles): the Lightning network,
+   the bounds of one payout, its courier, which must be the wallet's own,
+   since that is where the refund is delivered, and its standing request,
+   naming no amount and that courier, and carrying the service's account
+   identity. A pasted invoice is checked here
+   (signature, that network, unexpired, the amount, and at most
+   `lightning::MAX_INVOICE_CHARS` characters, so its instructions fit in a
+   note); an address without
+   approved details is asked for its terms through the service, and the
+   amount checked against them; so is the balance.
+2. It makes a refund request on a fresh address (no amount, the wallet's
+   courier) and keeps the withdrawal in the keyfile (`LightningPayment`,
+   state `Recorded`): a random withdrawal id, the destination with the
+   SHA-256 of the address's metadata (not the metadata, which may run to
+   tens of kilobytes and would otherwise be carried in the keyfile and its
+   backup for every payment; the instructions, a retry's terms and the
+   evidence of payment need only the digest), the amount, the refund request, a random 32-byte
+   salt, the intent, and the payout service's URL as the wallet is
+   configured with it (`LightningPayment::service`), where the payment is
+   followed. The record is saved before the payment is made, so
+   a retry under the same intent, after a restart even, pays under the same
+   withdrawal, which the service pays once; a retry of one recorded but
+   never paid keeps its withdrawal id, refund request and salt too, so it
+   sends the same instructions and its coin pays the same address. Instructions too long for a note are refused here,
+   before anything is recorded: the refund address is saved with the record,
+   in one save, so a payment refused leaves no unused address to pull.
+3. It pays the standing request the amount as it pays anyone
+   (`WalletService::pay`), with the given wait, under the intent
+   `lightning:<withdrawal>`, with the withdrawal's instructions
+   (`lightning::Instructions`: the withdrawal, the destination, the amount,
+   the Lightning network the terms named, the refund request, for an
+   address its metadata's SHA-256, so the note stays small whatever the
+   metadata holds, and the salt) as the coin's note
+   (`Recipient::note`). The standing request carries the service's
+   identity, so the coin pays the address those exact instructions derive
+   under it ([note-derived recipients](#notes-with-coins)), not the
+   request's own; the service takes only such a coin as a payout, and
+   returns any other to the refund request its note names, or keeps it if
+   it cannot. Once the payment is in the history the record names
+   it and is `Sending`, in the same save that ends `pay`'s record of the
+   payment under way, so storage never holds the payment made with its record
+   still recorded. The running wallet takes the record only once that save
+   succeeded, and the call then returns with nothing more awaited: a caller
+   that stops waiting earlier leaves the payment's record under way, and the
+   next payment is refused once. A confirmed refusal before spending drops the
+   unpaid record and returns the payment error. A payment made whose record could
+   not then be saved fails as `PaymentAfterSpend`, naming it, so that the
+   caller does not pay twice. A record left `Recorded` is settled from the
+   history by that intent on the next Lightning call: `Sending` if its payment
+   is there. An unpaid record with a caller intent keeps its withdrawal ID, refund
+   request and approved terms across status refreshes and restarts; it is
+   resumed while the service pays on the same network through the same
+   standing request, judged by its terms, the identity it carries included
+   (the recorded note derives the coin's address under it), not by the
+   nonce the service signs it with anew on every start; otherwise the
+   retry pays nothing. The retry and later status checks use the saved
+   service URL. A standing request is public and identifies the coin's
+   recipient, so serving the same request at a new URL does not move the
+   payment there. An unnamed unpaid record can be discarded.
+
+From there the wallet may close. The service pays Lightning as soon as it
+holds the coin preconfirmed, which is seconds after the payment, so a
+pasted invoice practically never expires and an address never does: it is
+asked for a fresh invoice on every attempt. If Lightning keeps failing, the
+service returns the coin to the refund request after its retry window
+(`retry_secs`, ten minutes by default, or a pasted invoice's expiry if
+sooner); the refund is an ordinary incoming payment the wallet takes on its
+next courier pull. The service can do neither before the coin reaches its
+courier: the CLI says so when the handoff failed, and `wallet withdrawals`
+hands pending and completed proofs over again before it asks the service.
+A pending coin is handed over only with the publisher's receipt for its
+sigil, so a payment whose wallet stopped after signing, before the
+publisher answered (a process killed, an answer lost), cannot be handed
+over as it stands: `wallet withdrawals` first sends a pending sigil that
+has no receipt again, as `wallet publish` does (`WalletService::publish`
+resends a signed sigil unchanged), and then hands the coin over. Such a
+payment also stands as cut short after it signed, so the next payment is
+refused once (`PaymentInterrupted`), as after any `pay`; its record reads
+`recorded` until the service's status names it made.
+
+`WalletService::refresh_lightning` asks where each payment not yet paid or
+paid back stands (`GET /payouts/{id}`), at the service it was made through
+(`LightningPayment::service`), and keeps it:
+`Sending`, `Paid`, `Refunding`, `Refunded`, `Lost` or `Kept`, with the
+service's reason (why the last attempt failed, the coins are coming back, or
+the coin is kept). `Lost` is the service's `lost`: its wallet dropped the coin
+as never to land, so nothing was paid over Lightning and the service holds
+nothing to return. `Kept` is its `kept`: it holds the coin and cannot return
+it (the coin carries no usable refund request), and its operator may settle
+it. Neither is final, and both are asked about again: should a lost coin land
+after all (the paying wallet re-signs a sigil that can no longer land, the
+payment still in it), the service pays it or returns it, and a kept one may
+be settled. A payment moves forward only (`LightningState::yields_to`):
+`Sending`, `Lost` and `Kept` are one stage and replace one another as the
+service says, then `Refunding`, then `Paid` or `Refunded`, so an answer
+older than one already kept (two scans crossing) never moves a payment back
+and nothing moves a final one. A lookup started while the wallet shows `Refunding` can
+replace that state with `Lost` if the service reports that the coin never landed.
+An earlier lookup can describe the coin before it was found again, so its
+`Lost` answer leaves the pending refund and its reason in place. `Kept` does not replace `Refunding`: a coin is kept only for want
+of a usable refund request, which one being refunded has, and either way
+the service holds it. A retry under the intent of a lost or kept payment,
+as of any made, returns that payment and pays nothing: its coin is spent in
+the paying wallet's history, and is paid on or returned should it land or
+be settled, so a second payment could pay twice. It is the three steps
+`lightning_status_requests` (reads the wallet: the open payments' ids,
+grouped by their services, with a client of each), `fetch_lightning_statuses`
+(asks each service of its own payments, holding nothing of the wallet) and
+`apply_lightning_statuses` (keeps the answers, each only from the service
+its payment names), which the browser runs apart so that a slow service
+holds no wallet call up. The lookups are made eight at a time, the next as
+soon as any is answered, so a service that does not answer holds a refresh
+up for about one request timeout (30 s natively; the browser's own in the
+browser) for each eight of its lookups, not one per lookup, and the other
+services' lookups are made meanwhile. The answers are kept together once
+all are in: the wait is then bounded by about that one timeout, which a
+single slow lookup already costs, so keeping each service's answers apart,
+in a save of their own, is not worth the saves it would add. In the
+browser, `apply_lightning_statuses` keeps nothing, and returns the payments
+as they are, unless the handle is live and storage holds the very keyfile
+this session last opened or saved, as `lightning_payments(true)` checks:
+a restore, a removal or another tab's save while the lookups were out
+would otherwise be written over by the older state, even by an empty
+batch, which can save to confirm durability. The service configured now has no part in it: a
+withdrawal's id alone is what its service answers with the payment's
+destination and status, so it is never sent to another service, which
+could not follow it anyway, and a wallet whose configuration has moved to
+another service, or names none, still follows its payments where they were
+made. The browser asks the
+service's terms and an address's the same way: `payout_client` reads the
+service's URL from the network, and the request is made with nothing of the
+wallet held. A refresh fails only
+when no lookup was answered with a status accepted for its payment and
+nothing changed: one good answer, even one that leaves its payment as it
+was, makes it succeed beside lookups that failed. A status must name the
+withdrawal and its amount. A payment is `Paid` only on evidence that verifies
+against what it paid for: the invoice paid parses as one of the Lightning
+network the terms named when it was paid (`LightningPayment::network`); for a pasted
+invoice it is that very invoice, naming the amount or none; for an address
+it names exactly the amount and, when it commits to a description by hash,
+commits to the metadata it was paid under; and its payment hash is the SHA-256 of the
+preimage given. The status says where it paid (`destination`), and that
+is the address and metadata, or the very invoice, of the payment: two
+addresses can share metadata, so an invoice that fits does not show the
+payee, and a status naming another, or none for an address, is no evidence
+of this payment (a pasted invoice is its own, being the very invoice paid).
+A destination is read the same for a payment, the record a retry is matched
+against and an address lookup (`lightning::destination`): without the
+white space around it or a `lightning:` prefix in whatever letter case. Evidence that does not verify leaves the payment as it was
+and is reported as a malformed answer. The answers are kept on a copy of
+the wallet, which becomes the running wallet only once storage holds it:
+saved, or read back after a save that failed (the refresh then still
+fails, the state not being known durable). A save storage does not hold,
+or that its caller stops waiting for, leaves the running wallet, and
+everything it shows (the list, the browser's Activity, a retry under the
+payment's intent), as storage is known to hold it. While it is not known
+whether storage holds the copy (the caller stopped waiting, or storage
+could not be read back), its revision is kept and the question is settled
+by what storage holds before the next call that can save the wallet, as a
+payment in doubt is: if storage holds the copy, the running wallet takes
+its Lightning payments whole and its backup falls due, so no later save
+moves storage back and the backup follows; while
+storage cannot be read, or answers no keyfile that decodes, the question
+stays open and that call fails. The
+revision is counted on the running wallet before the write, so whatever
+is saved next is a later revision than a keyfile the save left behind.
+The
+routing fee is the service's, up to its fee limit, and never taken from the
+amount: the amount is exactly what the Lightning payee receives. Mutinynet
+is a custom Signet whose BOLT11 prefix does not tell it from another
+Signet, so the service's Lightning node and the receiving wallet must both
+be configured for Mutinynet.
+
+**Backups.** The payments are in the keyfile and its backup, and a `Paid`
+state's invoice and preimage are the payer's evidence of payment, which
+nothing else keeps should the service forget the payment or be gone. What
+makes one copy of a wallet a later state of another (`Wallet::precedes`)
+does not compare payment states, so a copy restored from the same backup,
+still showing a payment `Sending`, could save more often and replace the
+backup of the copy that learnt it was paid. So when `back_up` replaces a
+backup that is an earlier state of the wallet, it first takes over, for each
+payment both hold, the state the backup holds if it is strictly further
+along (`LightningState::progress`) and one the service's word would move the
+payment to (`yields_to`): `Paid` or `Refunded` there is never lost, and an
+earlier copy's `Sending`, `Lost` or `Kept` never replaces this one's, which
+the next refresh asks the service about anyway. It must be the same payment,
+under the same terms (withdrawal, service, destination, amount, network,
+request, refund, salt and intent), made in this wallet's history. A backup
+opens only under the wallet's seed, so its own copy wrote it, and that copy
+kept `Paid` only on evidence it verified; the evidence is verified again all
+the same, as a status is (the invoice of the payment's network and amount,
+under the address's metadata, its payment hash the preimage's SHA-256). The
+merged state is saved before its backup is uploaded. A payment only the
+backup holds is not taken: one made there is among its sent coins, which a
+later state holds too, so its record, saved before the payment, is here as
+well.
+
+The trust is the operator's: from the payment until the Lightning payout or
+the refund, the service holds the coins, and its word that it paid is
+checked only as far as the preimage goes. In this demo the operator also
+runs the publisher, which signs the receipt the service pays on.
+
+What the wallet holds is a record that its coin was committed to those exact
+instructions: the coin's recipient and the note sent with it, kept with the
+payment (`Wallet::note`). Revealing the coin's blind lets a third party
+verify that the recipient opens under the service's published identity;
+verifying the Lightning destination and terms needs the exact note bytes,
+refund request included. Neither shows that the Lightning payment settled,
+and the operator still controls that payment. The salt keeps the note, and
+so the address and blind, unguessable even for a destination of few
+possibilities. Publishing the service's identity exposes the service's own
+balance to a guess its refund recipients can check
+([API](../API.md#lightning-payout-service)), not a payer's identity or
+balance; a payer who discloses its payout note discloses the instructions in
+it.
+
+The CLI pays Lightning with `wallet withdraw --to <address or invoice>
+--amount <sats> [--intent <name>]`, taking whatever details the address
+gives, and `wallet
+withdrawals` lists the Lightning payments with the withdrawals, refreshed.
+The bridge and the payout service are asked apart: a network with no bridge
+still lists its Lightning payments, and a bridge that cannot be reached is
+reported after them. Everything the keyfile holds is listed, as last known
+where it is not refreshed; the command then fails after the listing, with
+the bridge's error or, when the Lightning payments could not be refreshed
+(the service out of reach, or the wallet not saved with its answer), that
+one, so a script does not take a stale listing for a current one. The bridge's withdrawals are refreshed only with
+the bridge named; Lightning payments still open are refreshed at the
+service each was made through, with or without the payout service named,
+since each names its own.
 
 ## Faucet
 
@@ -3036,7 +3468,13 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
-Wallet keyfile and backup format 41 adds the keyfile's instance
+Wallet keyfile and backup format 42 keeps the notes sent and received with
+coins, a pending coin's with each of its candidates, the issued addresses
+whose mailboxes take note-derived coins, with a pending coin paid to the
+address its note derives the issued index of the mailbox that took it, the
+completed proofs such a mailbox refused for want of their note
+(`Wallet::kept_proofs`, [notes](#notes-with-coins)), and the Lightning
+payments made through the Lightning payout service. Wallet keyfile and backup format 41 adds the keyfile's instance
 (`Wallet::instance`, `WalletService::instance`, wasm `instance()`): 16 random
 bytes that name this copy of the wallet. Every save and reload of the keyfile
 keeps them, so two tabs on one keyfile share them; a creation, every restore

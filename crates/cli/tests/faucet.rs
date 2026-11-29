@@ -132,6 +132,7 @@ impl Nodes {
             explorer: None,
             bridge: None,
             bridge_key: None,
+            lightning: None,
         };
         Self {
             da,
@@ -2287,6 +2288,7 @@ async fn coins_paid_to_the_faucets_own_request_are_received() {
                 expect: None,
                 require_unpaid: false,
                 listed: None,
+                note: None,
             }],
             std::time::Duration::ZERO,
             |_| async {},
@@ -2375,6 +2377,7 @@ async fn status_gives_the_balance_saved_when_a_pull_fails_after_a_coin() {
                 expect: None,
                 require_unpaid: false,
                 listed: None,
+                note: None,
             }],
             std::time::Duration::ZERO,
             |_| async {},

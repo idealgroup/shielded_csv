@@ -22,11 +22,9 @@
 // `owner` is the identity the withdrawal tokens are kept under.
 // `attempt(view, call)` is the wallet driver's: `call(wallet)` in that
 // wallet's turn, its failure carrying what it made (`paymentOutcome`).
-export function createWithdrawals({ serialized, bound, attempt, requireWallet, viewOf, available, chain, bridge }) {
+export function createWithdrawals({ serialized, bound, attempt, requireWallet, viewOf, available, chain }) {
   return {
     available,
-    // The bridge's URL, which resolves Lightning addresses.
-    bridge,
     // What a post calls the chain withdrawals pay on.
     l1: l1Name(chain),
     // Whether `to` is a Bitcoin address of this network's chain: the same
@@ -37,8 +35,6 @@ export function createWithdrawals({ serialized, bound, attempt, requireWallet, v
     // reuse it: payouts are public on Bitcoin, and two to one address are
     // linked there.
     addressUsed: (view, to) => bound(view, (wallet) => wallet.withdrawal_address_used(String(to))),
-    // Parse the actual BOLT11 destination, independently of Glass requests.
-    invoice: (to, network) => serialized(() => requireWallet().parse_lightning_invoice(String(to), network)),
     // What the bridge pays, its post gate and this wallet's post code, with
     // the view the rest is to be asked under (`view`, the one asked of) and
     // its `owner`: asked only of the wallet `view` names, so a screen pinned
@@ -218,7 +214,7 @@ export function withdrawalRefusal(status, sats, format = String) {
 
 // Whether a withdrawal in `state` still has something to hear from the
 // bridge, or a claim to make.
-export const unsettledWithdrawal = (state) => state === "unclaimed" || state === "acknowledged" || state === "lightning_pending";
+export const unsettledWithdrawal = (state) => state === "unclaimed" || state === "acknowledged";
 // Whether a withdrawal in `state` was given up on by the bridge but can
 // still be claimed again: an expired or rejected attempt is replaced by a
 // later one, and a replacement that failed for a passing reason (the bridge
@@ -406,141 +402,19 @@ export const WITHDRAWAL_MEMOS = {
   rejected: "The bridge could not pay this; trying again",
 };
 
-// This only chooses the parser; the wallet validates the signed invoice.
-export const isLightningInvoice = (text) => /^(?:lightning:)?ln(?:bc|tb)/i.test(String(text).trim());
+export const withdrawalLabel = (withdrawal) => WITHDRAWAL_LABELS[withdrawal.state] ?? "Withdrawing";
 
-export function withdrawalLabel(withdrawal) {
-  if (withdrawal.state === "paid" && withdrawal.kind === "lightning") return "Withdrawn to Lightning";
-  if (withdrawal.state === "lightning_pending") return withdrawal.reason ? "Lightning unpaid" : "Withdrawing to Lightning";
-  return WITHDRAWAL_LABELS[withdrawal.state] ?? "Withdrawing";
-}
-
-export function withdrawalMemo(withdrawal) {
-  if (withdrawal.state === "lightning_pending") return withdrawal.reason || "Waiting for the Lightning payment";
-  const memo = WITHDRAWAL_MEMOS[withdrawal.state] ?? "";
-  return withdrawal.kind === "lightning" ? memo.replace("Bitcoin", "Lightning") : memo;
-}
-
-// Lightning addresses (LUD-16): `name@domain`, or `lightning:name@domain`,
-// paid through the domain's LNURL-pay service (LUD-06). The bridge pays
-// only a signed BOLT11 invoice, which the claim commits to before the coin
-// is spent, so at confirmation the wallet gets an invoice of exactly the
-// chosen amount and withdraws to that, as to a pasted invoice.
-//
-// The bridge asks the service on the wallet's behalf (`GET
-// /lightning/address/…`, API.md): a browser can read a service only when
-// its CORS headers are valid, and lnurl.mutinynet.com sends
-// `Access-Control-Allow-Origin` twice, which browsers reject. The bridge
-// sees the invoice either way, when it checks it before the coin is made.
-// What it relays is checked here again: the invoice by the wallet's own
-// check, its amount, and its description hash against the metadata.
-
-const LIGHTNING_ADDRESS = /^(?:lightning:)?([a-z0-9\-_.+]+)@((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})$/i;
-
-// The address `text` names, lower-cased, or null.
-export function lightningAddress(text) {
-  const match = LIGHTNING_ADDRESS.exec(String(text ?? "").trim());
-  return match ? `${match[1]}@${match[2]}`.toLowerCase() : null;
-}
-
-const ADDRESS_TIMEOUT_MS = 30 * 1000;
-
-// GET `path` of the bridge at `bridge`: its JSON, or its refusal's text.
-async function bridgeGet(bridge, path, fetch) {
-  let response;
-  try {
-    response = await fetch(`${String(bridge).replace(/\/+$/, "")}${path}`, {
-      headers: { accept: "application/json" },
-      // An invoice is single-use: never one a cache kept for another
-      // wallet asking the same amount of the same address.
-      cache: "no-store",
-      signal: globalThis.AbortSignal?.timeout?.(ADDRESS_TIMEOUT_MS),
-    });
-  } catch {
-    throw new Error("The bridge cannot be reached");
-  }
-  if (!response.ok) {
-    const reason = await response.text().catch(() => "");
-    throw new Error(reason.slice(0, 300) || "The bridge cannot be reached");
-  }
-  const body = await response.json().catch(() => null);
-  if (!body || typeof body !== "object") throw new Error("The bridge answered with nothing usable");
-  return body;
-}
-
-const addressPath = (name) => `/lightning/address/${encodeURIComponent(name)}`;
-
-// What `address`'s LNURL-pay service takes, through the bridge at
-// `bridge`: `{ address, min_msat, max_msat, metadata, description }`.
-// Throws, with a reason to show, when it does not resolve.
-export async function resolveLightningAddress(address, { bridge, fetch = globalThis.fetch } = {}) {
-  const name = lightningAddress(address);
-  if (!name) throw new Error("Not a Lightning address");
-  const { min_msat, max_msat, metadata } = await bridgeGet(bridge, addressPath(name), fetch);
-  if (!Number.isSafeInteger(min_msat) || !Number.isSafeInteger(max_msat) || min_msat < 1 || max_msat < min_msat || typeof metadata !== "string") {
-    throw new Error(`${name} is not a Lightning address this wallet can pay`);
-  }
-  let description = "";
-  try {
-    description = JSON.parse(metadata).find((entry) => entry?.[0] === "text/plain")?.[1] ?? "";
-  } catch {}
-  return { address: name, min_msat, max_msat, metadata, description: String(description) };
-}
-
-// The whole sats `payee` (as `resolveLightningAddress` gives) takes:
-// `{ min, max }`, `min > max` when it takes none.
-export const lightningAddressLimits = (payee) => ({ min: Math.ceil(payee.min_msat / 1000), max: Math.floor(payee.max_msat / 1000) });
-
-// Why `sats` cannot be sent to `payee`, or "".
-export function lightningAddressRefusal(payee, sats, format = String) {
-  if (!payee?.address) return "";
-  const { min, max } = lightningAddressLimits(payee);
-  if (min > max) return `${payee.address} takes no whole-sat amount`;
-  if (sats < min) return `${payee.address} takes at least ${format(min)}`;
-  if (sats > max) return `${payee.address} takes at most ${format(max)}`;
-  return "";
-}
-
-// The amounts a withdrawal to `payee` can be under the bridge's `status`
-// too: `{ min, max }`.
-export function lightningAddressRange(status, payee) {
-  const { min, max } = lightningAddressLimits(payee);
-  const ceiling = status?.max_value;
-  return { min: Math.max(min, status?.min_value ?? 0), max: ceiling == null ? max : Math.min(max, ceiling) };
-}
-
-const hex = (bytes) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
-
-// An invoice of exactly `sats` from `address`'s service, through the bridge
-// at `bridge`, checked here: `parse(invoice)` is the wallet's own invoice
-// check (signature, network, lifetime: `withdrawals.invoice`), and the
-// invoice must name exactly `sats`, come with the very `metadata` the
-// payer was shown and confirmed (`resolveLightningAddress`; its
-// description among it) and, when it commits to a description by hash,
-// commit to that metadata (LUD-06). Payment details changed since are
-// refused (`payeeChanged`), to be shown and confirmed again. Returns the
-// canonical invoice to withdraw to. Nothing is spent here; the wallet and
-// the bridge check the invoice again before the coin is made.
-export async function invoiceForLightningAddress(address, sats, { bridge, parse, metadata: confirmed, fetch = globalThis.fetch, subtle = globalThis.crypto?.subtle } = {}) {
-  const name = lightningAddress(address);
-  if (!name) throw new Error("Not a Lightning address");
-  if (typeof confirmed !== "string") throw new Error(`${name}'s payment details were not confirmed`);
-  const { invoice, metadata } = await bridgeGet(bridge, `${addressPath(name)}/invoice/${sats}`, fetch);
-  if (typeof invoice !== "string" || typeof metadata !== "string") throw new Error(`${name} sent no invoice`);
-  if (metadata !== confirmed) {
-    throw Object.assign(new Error(`${name} changed its payment details since you confirmed. Nothing was sent; check them and slide again`), { payeeChanged: true });
-  }
-  const info = await parse(invoice);
-  if (info.amount_msat == null || Number(info.amount_msat) !== sats * 1000) throw new Error(`${name} sent an invoice for another amount`);
-  if (info.description_hash) {
-    const digest = hex(await subtle.digest("SHA-256", new TextEncoder().encode(metadata)));
-    if (digest !== String(info.description_hash).toLowerCase()) throw new Error(`${name} sent an invoice for another payee`);
-  }
-  return info.invoice;
-}
+export const withdrawalMemo = (withdrawal) => WITHDRAWAL_MEMOS[withdrawal.state] ?? "";
 
 // What Send warns of a Bitcoin address the wallet has already withdrawn to.
 export const ADDRESS_USED_WARNING = "You already withdrew to this address. Payouts are public on Bitcoin, so the two can be linked.";
 
-// What Withdraw asks for when it has no destination.
+// What Withdraw asks for when it has no destination: what this network
+// pays out to, Bitcoin through the bridge (`onchain`) and Lightning through
+// the Lightning payout service (`lightning`).
 export const WITHDRAW_PROMPT = "Enter a Bitcoin address, Lightning invoice or Lightning address";
+export function withdrawPrompt({ onchain = true, lightning = true } = {}) {
+  if (onchain && !lightning) return "Enter a Bitcoin address";
+  if (lightning && !onchain) return "Enter a Lightning invoice or Lightning address";
+  return WITHDRAW_PROMPT;
+}

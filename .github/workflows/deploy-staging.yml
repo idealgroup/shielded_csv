@@ -1,17 +1,24 @@
 # Called by deploy.yml after main succeeds: deploy the dev staging site with
 # the same binary and web wallet built for the demo host, on a network
-# of its own whose configuration differs in three ways, all of them in
+# of its own whose configuration differs in four ways, all of them in
 # deploy/staging/glass_coins.toml. The validator sequences it; the faucet
-# runs a campaign with GitHub and X sign-ins; and a bridge pays withdrawals
-# behind a post gate. Nothing else is staging's own, so staging shows what
-# main's wallet does with those three switched on.
+# runs a campaign with GitHub and X sign-ins; a bridge pays withdrawals
+# behind a post gate; and a Lightning payout service pays Lightning for coins. Nothing
+# else is staging's own, so staging shows what main's wallet does with
+# those four switched on.
 # A manual dispatch deploys the dispatched ref, whichever it is, so a change
 # can be tried on staging before it merges; the next merge to main puts
 # main's revision back.
 #
 # The job installs the binary, the config, the units, the app and the Caddy
-# site from deploy/staging, then restarts the node, the faucet, the stand-in
-# for X and the app. The faucet keeps its wallet and its enrolment records
+# site from deploy/staging, in this order: it restarts the node, then the app
+# and the Caddy site that go with it, then the faucet, the stand-in for X and
+# the Lightning payout service. A node and an app of different builds may
+# not work together (another consensus version, say), so nothing is waited
+# on between the two that could fail the job and leave them apart. The
+# Lightning payout service keeps its wallet
+# and payout log under /var/lib, since refunds are owed from them. The
+# faucet keeps its wallet and its enrolment records
 # under /run, so each deploy starts it with no sign-ins: an account that
 # enrolled before a deploy can enrol again after it, with a new wallet.
 #
@@ -155,6 +162,7 @@ jobs:
             deploy/staging/glass_coins.toml deploy/staging/site.caddy deploy/staging/x-standin.mjs \
             deploy/staging/glass-faucet-test-node.service deploy/staging/glass-faucet-test-faucet.service \
             deploy/staging/glass-faucet-test-app.service deploy/staging/glass-faucet-test-xstandin.service \
+            deploy/staging/glass-faucet-test-lightning.service \
             deploy/rebuild-l2-ledger.sh deploy/staging/restart-node.sh \
             "deploy:$stage/"
 
@@ -175,7 +183,7 @@ jobs:
             install -d /opt/glass-faucet-test
             install -m 755 "$stage/glass" /opt/glass-faucet-test/glass
             install -m 644 "$stage/glass_coins.toml" /opt/glass-faucet-test/glass_coins.toml
-            for name in node faucet app xstandin; do
+            for name in node faucet app xstandin lightning; do
               install -m 644 "$stage/glass-faucet-test-$name.service" "/etc/systemd/system/glass-faucet-test-$name.service"
             done
             # The node unit sets its state directory itself; a drop-in that
@@ -189,28 +197,11 @@ jobs:
             bash "$stage/restart-node.sh" "$stage"
           REMOTE
 
-      # Restarting the faucet is what frees the accounts that signed in
-      # before this deploy: its records are under /run. The stand-in for X
-      # keeps its posts in memory, and they go with its restart too.
-      - name: Restart the faucet and the stand-in for X
-        run: |
-          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
-            set -e
-            stage=$1
-            install -m 644 "$stage/x-standin.mjs" /opt/glass-faucet-test/x-standin.mjs
-            systemctl enable glass-faucet-test-faucet glass-faucet-test-xstandin
-            systemctl restart glass-faucet-test-faucet glass-faucet-test-xstandin
-            for _ in $(seq 60); do
-              if curl --max-time 2 -fs -o /dev/null http://127.0.0.1:9540/status \
-                && curl --max-time 2 -fs -o /dev/null http://127.0.0.1:9570/; then
-                exit 0
-              fi
-              sleep 1
-            done
-            journalctl -u glass-faucet-test-faucet -u glass-faucet-test-xstandin -n 30 --no-pager
-            exit 1
-          REMOTE
-
+      # The browser bundle that matches the node goes in right after it, and
+      # the Caddy site with it, before any other service is waited on: the
+      # Lightning payout service answers only once it has reached LND, so an
+      # LND outage fails the job at its readiness check below, and by then
+      # the node, the app and the site are already of one build.
       - name: Install and restart the app
         run: |
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
@@ -261,6 +252,40 @@ jobs:
             exit 1
           REMOTE
 
+      # Restarting the faucet is what frees the accounts that signed in
+      # before this deploy: its records are under /run. The stand-in for X
+      # keeps its posts in memory, and they go with its restart too. The
+      # payout service restarts with them onto the new binary; its wallet and
+      # payout log are kept.
+      - name: Restart the faucet, the stand-in for X and the Lightning payout service
+        run: |
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
+            set -e
+            stage=$1
+            install -m 644 "$stage/x-standin.mjs" /opt/glass-faucet-test/x-standin.mjs
+            systemctl enable glass-faucet-test-faucet glass-faucet-test-xstandin glass-faucet-test-lightning
+            systemctl restart glass-faucet-test-faucet glass-faucet-test-xstandin glass-faucet-test-lightning
+            for _ in $(seq 60); do
+              # The payout service is up once it answers /status. Its /health
+              # is 503 whenever it holds payouts back (a pause the operator
+              # has to settle, or its first look through LND not finished
+              # yet), which is reported here and does not fail the deploy:
+              # the node, the app and the site are on the new build already,
+              # and a hold lifts, or is settled, without another deploy.
+              if curl --max-time 2 -fs -o /dev/null http://127.0.0.1:9540/status \
+                && curl --max-time 2 -fs -o /dev/null http://127.0.0.1:9570/ \
+                && curl --max-time 2 -fs -o /dev/null http://127.0.0.1:9575/status; then
+                if ! curl --max-time 2 -fs -o /dev/null http://127.0.0.1:9575/health; then
+                  echo "::warning::The Lightning payout service is up but holding payouts back: $(curl --max-time 2 -s http://127.0.0.1:9575/health)"
+                fi
+                exit 0
+              fi
+              sleep 1
+            done
+            journalctl -u glass-faucet-test-faucet -u glass-faucet-test-xstandin -u glass-faucet-test-lightning -n 30 --no-pager
+            exit 1
+          REMOTE
+
       - name: Check HTTPS
         env:
           DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
@@ -273,9 +298,13 @@ jobs:
           curl -fsS -o /dev/null "https://$FAUCET_HOST/faucet/status"
           curl -fsS "https://$DEPLOY_HOST/bridge/status" | python3 -c '
           import json, sys
-          status = json.load(sys.stdin)
-          if not status.get("gate") or (status.get("lightning") or {}).get("network") != "signet":
-              sys.exit("staging bridge must advertise the post gate and Signet Lightning")
+          if not json.load(sys.stdin).get("gate"):
+              sys.exit("staging bridge must advertise the post gate")
+          '
+          curl -fsS "https://$DEPLOY_HOST/lightning/status" | python3 -c '
+          import json, sys
+          if json.load(sys.stdin).get("network") != "signet":
+              sys.exit("staging payout service must pay Lightning on Signet")
           '
 
       # Whatever happened above, the host keeps no staged copy of the files ...

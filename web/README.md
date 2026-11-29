@@ -100,9 +100,9 @@ regardless of whether status or the lookup finishes first.
 
 ## Withdraw
 
-Where `client/network.json` names a `bridge` and its `bridge_key`, the history card's bottom row has Withdraw on the right, with Hold for backup on the left, and it opens Send's first step with Scan and Paste tiles and Enter address or invoice (no Gift tile and no contacts), headed "Withdraw" with the available balance and a Back to Activity, so it does not look like Send. These accept a Bitcoin address or, when enabled by the bridge, a Lightning invoice or Lightning address; the typed field reads "Address, invoice or name@domain", and here Paste opens it too, as it does a request: focused in the tap (so a phone raises its keyboard and paste menu), it takes what the clipboard holds once the browser hands it over (which may ask first), and waits for a paste or typing where it does not. It otherwise reads "Request or address", and a Bitcoin address of the network's chain pasted, typed or scanned on the first step turns the pad into a withdrawal ([withdrawals](../docs/wallet.md#withdrawals); `client/src/withdraw.js`, with the wallet's side in `client-wallet.js` as `withdrawals`). Each of the wallet's withdrawal operations is bound to the wallet it was begun for (`createWithdrawals`): the bridge's status comes back with that wallet's identity, every later call names it, and the call checks inside the wallet's turn that the same wallet is still installed, so a withdrawal that waited behind another tab's restore is refused instead of spending the replacement wallet's coins. Its row in the list over the pad shows the address and what the bridge pays (its least and, when it has one, greatest withdrawal, less the network fee, from the bridge's unsigned `/status`), the pad says above the amount that the money comes from a demo pool while it lasts, the line under the amount shows what is available as Send's does, there is no + key and no + under the list, and the slide reads "Slide to withdraw". The pool is whatever the bridge's payout key was funded with; nothing in the app says the coins are backed. An amount outside the bridge's limits is refused on the pad, in red under the figure ("Withdraw at least ₿ 1 000"), before any coin is made, since a coin the bridge will not pay is spent all the same. A withdrawal is made on its own, never with other payees on one sigil.
+Where `client/network.json` names a `bridge` and its `bridge_key`, or a Lightning payout service (`lightning`, [Lightning](#lightning-withdrawals)), the history card's bottom row has Withdraw on the right, with Hold for backup on the left, and it opens Send's first step with Scan and Paste tiles and Enter address or invoice (no Gift tile and no contacts), headed "Withdraw" with the available balance and a Back to Activity, so it does not look like Send. These accept a Bitcoin address where there is a bridge, and a Lightning invoice or Lightning address where there is a Lightning payout service; the prompt names only what the network pays out to; the typed field reads "Address, invoice or name@domain", and here Paste opens it too, as it does a request: focused in the tap (so a phone raises its keyboard and paste menu), it takes what the clipboard holds once the browser hands it over (which may ask first), and waits for a paste or typing where it does not. It otherwise reads "Request or address", and a Bitcoin address of the network's chain pasted, typed or scanned on the first step turns the pad into a withdrawal ([withdrawals](../docs/wallet.md#withdrawals); `client/src/withdraw.js`, with the wallet's side in `client-wallet.js` as `withdrawals`). Each of the wallet's withdrawal operations is bound to the wallet it was begun for (`createWithdrawals`): the bridge's status comes back with that wallet's identity, every later call names it, and the call checks inside the wallet's turn that the same wallet is still installed, so a withdrawal that waited behind another tab's restore is refused instead of spending the replacement wallet's coins. Its row in the list over the pad shows the address and what the bridge pays (its least and, when it has one, greatest withdrawal, less the network fee, from the bridge's unsigned `/status`), the pad says above the amount that the money comes from a demo pool while it lasts, the line under the amount shows what is available as Send's does, there is no + key and no + under the list, and the slide reads "Slide to withdraw". The pool is whatever the bridge's payout key was funded with; nothing in the app says the coins are backed. An amount outside the bridge's limits is refused on the pad, in red under the figure ("Withdraw at least ₿ 1 000"), before any coin is made, since a coin the bridge will not pay is spent all the same. A withdrawal is made on its own, never with other payees on one sigil.
 
-At a bridge with a [post gate](../API.md#post-gate) each new withdrawal takes one token and a public post on X earns a batch. With no token kept, the slide opens the unlock step: the wallet's code and the words the bridge requires, Post on X (X's compose window with the post written, "Unshielding to mainnet from shielded-0112ab… @ShieldedCSV": the chain it pays on, which reads "testnet" on any network whose chain is not Bitcoin's own, the wallet's code, then the required words; it names no amount, since a public post that states one could be matched to a payout of that size, and it can be edited as long as the code and the required words stay), a field for the post's link and Unlock withdrawals. The bridge is told the post and its secret, not where a withdrawal will go, and its refusals (no such post, no code, the account's tokens already taken) show under the field. Once the post is checked, the withdrawal the slide asked for goes out with no second slide, from the pad, so a refusal (the bridge's limits, say) shows its reason there; a Lightning invoice that expired meanwhile returns to the first step for a new one. Only the first check to answer while the withdrawal waits sends it: one answering after Back, after Send closes, after another answer, or for a post step since left and opened again by a new slide sends nothing, and its tokens are kept for the next slide. The tokens derive from the seed and the same post always gives the same ones, so the browser keeps only the post's link, the tokens and how many are used (`glass_withdrawal_tokens` in `localStorage`, by wallet identity, issuer and epoch); a token is handed out and counted as used in one step, under a lock shared by the browser's tabs (`take`), before anything is done with it, so a page closed while its coin is being made, or after the bridge took the claim, does not find the token free on its next load, and two tabs are never handed the same one. Each token is used or not on its own. Whether a token went with a withdrawal is the wallet's to say: it keeps the hash of every token its withdrawals were given (`GlassWallet.withdrawal_token_used`), in the keyfile and the backup, and the browser's record is brought in line with that (`settleTokens`) when a Bitcoin address goes on the pad, after a post is claimed and before recovery. So a restored browser learns which tokens are used without asking the bridge, and a withdrawal another tab makes never decides the fate of this tab's token. If the wallet reports that the bridge will not take a token, which it asks before making any coin, that token is passed over for the next (`withdrawWithTokens`); with none left nothing is sent and the app says the post's withdrawals are used up. A failure after the coin is made names its payment (the wallet's error carries `withdrawalId`), which is how the app tells an attempt that made its coin, followed from Activity, from one that made nothing, shown as a failure with Retry; neither is judged by the wallet's transfer count, which another tab's payment would move. After any other failure the token is given back only if the wallet says it went with no withdrawal, and a reservation nobody finished is given back the same way once no page holds that token's lock: a withdrawal holds its token's own lock, from the browser's lock manager, for as long as it is being made, so a slow one keeps its token however long it takes and a closed page's token comes back at once (`tokenLocks`; where the browser has no lock manager, after two minutes).
+At a bridge with a [post gate](../API.md#post-gate) each new withdrawal takes one token and a public post on X earns a batch. With no token kept, the slide opens the unlock step: the wallet's code and the words the bridge requires, Post on X (X's compose window with the post written, "Unshielding to mainnet from shielded-0112ab… @ShieldedCSV": the chain it pays on, which reads "testnet" on any network whose chain is not Bitcoin's own, the wallet's code, then the required words; it names no amount, since a public post that states one could be matched to a payout of that size, and it can be edited as long as the code and the required words stay), a field for the post's link and Unlock withdrawals. The bridge is told the post and its secret, not where a withdrawal will go, and its refusals (no such post, no code, the account's tokens already taken) show under the field. Once the post is checked, the withdrawal the slide asked for goes out with no second slide, from the pad, so a refusal (the bridge's limits, say) shows its reason there. Only the first check to answer while the withdrawal waits sends it: one answering after Back, after Send closes, after another answer, or for a post step since left and opened again by a new slide sends nothing, and its tokens are kept for the next slide. The tokens derive from the seed and the same post always gives the same ones, so the browser keeps only the post's link, the tokens and how many are used (`glass_withdrawal_tokens` in `localStorage`, by wallet identity, issuer and epoch); a token is handed out and counted as used in one step, under a lock shared by the browser's tabs (`take`), before anything is done with it, so a page closed while its coin is being made, or after the bridge took the claim, does not find the token free on its next load, and two tabs are never handed the same one. Each token is used or not on its own. Whether a token went with a withdrawal is the wallet's to say: it keeps the hash of every token its withdrawals were given (`GlassWallet.withdrawal_token_used`), in the keyfile and the backup, and the browser's record is brought in line with that (`settleTokens`) when a Bitcoin address goes on the pad, after a post is claimed and before recovery. So a restored browser learns which tokens are used without asking the bridge, and a withdrawal another tab makes never decides the fate of this tab's token. If the wallet reports that the bridge will not take a token, which it asks before making any coin, that token is passed over for the next (`withdrawWithTokens`); with none left nothing is sent and the app says the post's withdrawals are used up. A failure after the coin is made names its payment (the wallet's error carries `withdrawalId`), which is how the app tells an attempt that made its coin, followed from Activity, from one that made nothing, shown as a failure with Retry; neither is judged by the wallet's transfer count, which another tab's payment would move. After any other failure the token is given back only if the wallet says it went with no withdrawal, and a reservation nobody finished is given back the same way once no page holds that token's lock: a withdrawal holds its token's own lock, from the browser's lock manager, for as long as it is being made, so a slow one keeps its token however long it takes and a closed page's token comes back at once (`tokenLocks`; where the browser has no lock manager, after two minutes).
 
 Activity shows an on-chain withdrawal, with its destination in the meta ("2 min ago · to tb1qw508d6…xw7kxpjzsx"), as Withdrawing ("Publishing the withdrawal" until its payment is published, "Requesting the Bitcoin payout" while the bridge has not yet confirmed it holds the payout request, which Activity keeps sending, then "Waiting for the Bitcoin payout"), Payout recorded, Withdrawal expired or Withdrawal rejected, from the state the wallet records. Payout recorded appears as soon as the bridge records the payout, even before a transaction is signed. Users can verify receipt in their Bitcoin wallet. Payout recorded is the bridge's word, not something the wallet saw on Bitcoin ([withdrawals](../docs/wallet.md#withdrawals)).
 
@@ -112,68 +112,121 @@ A withdrawal can also be refused because an earlier payment or withdrawal was cu
 
 While one is unsettled, each refresh asks the bridge where the claims stand at most every 20 s (`GlassWallet.withdrawals`) and makes any claim the bridge does not hold. An expired or rejected withdrawal is claimed again too, every 5 minutes and at once after a reload (`withdrawalCheckDue`): its replacement may have failed only because the bridge or the publisher was out of reach, which leaves the recorded outcome as it was. Which are unsettled comes from the wallet's own record (`GlassWallet.withdrawal_states`), not from Activity's page of recent transfers, so a withdrawal is followed however many payments came after it. When the bridge refuses a claim for its token and no kept token is left to try, the withdrawal's row says "A post on X is needed to finish this" and offers Unlock, which opens Send on the post step alone. While its bridge status is loading it shows Checking the bridge and Back; a failed status read shows its reason and Retry, without exposing the payee picker. Once the post is claimed, Activity makes the waiting claim with the new token at once. A claim the bridge refused for its token is made again with the next kept token (`claimWithdrawals`), which is taken before it is offered, because the wallet keeps it with that withdrawal from then on, and is given back only when the answer says no withdrawal was given it. That is also how a restored wallet recovers: claiming its post again starts the count from the first token, and each one the bridge refuses as already spent is passed over for the next until one is taken or none is left.
 
-### Lightning withdrawals
+<a id="lightning-withdrawals"></a>
 
-When the bridge advertises Lightning support, Withdraw also accepts a BOLT11
-invoice pasted or scanned from a receiving Lightning wallet. For an amountless
-invoice, enter the amount to receive on Glass's existing keypad; an invoice
-naming its amount fixes the pad to it, as a payment request does (one naming
-a fraction of a sat is refused, since the bridge pays whole sats). Review the
-routing-fee and expiry notice, and slide to withdraw. The bridge sponsors
-routing fees up to its configured cap, so the selected amount is both the
-Glass balance spent and the exact number of sats received. Expired, invalid
-and wrong-network invoices, and ones with under ten minutes of lifetime left,
-are refused before spending. Test recipients must use the same Mutinynet
-Lightning network as the bridge.
+### Lightning
 
-It also accepts a Lightning address (LUD-16), `name@domain` or
-`lightning:name@domain`, such as `refund@lnurl.mutinynet.com` on Mutinynet
-(`lightningAddress` in `client/src/withdraw.js`). Before the pad opens, the
-bridge resolves it through the domain's LNURL-pay service
-(`GET /lightning/address/{address}`, [API](../API.md#lightning-addresses);
-`resolveLightningAddress`), and one it cannot resolve is refused with the
-bridge's reason. The pad's row shows "Lightning · name@domain" and the
-amounts both the service (its least and greatest, in whole sats) and the
-bridge take, and above the amount the service's description (its
-metadata's `text/plain`) shows in full, wrapped and scrolling when long, so
-what the slide confirms can be read whole; an amount outside either is refused on the pad. No invoice is
-asked for until the slide: the withdrawal then asks the bridge for one of
-exactly the chosen amount (`invoiceForLightningAddress`, run in the app's
-`sendWithdrawal` before any post token is taken or coin made), checks it
-here with the wallet's own invoice check (signature, network, ten minutes of
-lifetime), checks that it names exactly that amount, that it comes with the very
-metadata shown on the pad when the slide confirmed it (the withdrawal
-carries it) and, when it commits to a description by hash, that the hash is
-of that metadata (LUD-06), and withdraws to that invoice as to a pasted one.
-A service whose details changed since is refused as "Payment details
-changed", with nothing spent. If Send is still open, the pad reads the
-address again at once and shows the details as they are now: the slide is
-disabled until they arrive, and a slide begun before they did is voided
-(the control is replaced), so only a slide begun on the new details
-confirms them; otherwise Retry opens Send again with
-them. Either way the next slide confirms the new details. The bridge's answers are fetched
-with `cache: "no-store"`, so no cached single-use invoice is reused. A service or bridge that
-cannot be reached, refuses, or answers with another amount or payee shows as
-a failed withdrawal with Retry, and nothing is spent. Activity then shows
-the withdrawal by its invoice.
+Where `client/network.json` names a Lightning payout service (`lightning`, its URL;
+[API](../API.md#lightning-payout-service), [wallet](../docs/wallet.md#lightning-payments)),
+Send and Withdraw also take a BOLT11 invoice, pasted or scanned from a
+receiving Lightning wallet, or a Lightning address (LUD-16: `name@domain` or
+`lightning:name@domain`, such as `refund@lnurl.mutinynet.com` on Mutinynet).
+Lightning needs no bridge: it is an ordinary Glass payment to the payout
+service's standing request, with the payout's instructions sealed with the
+coin, which the service pays out over Lightning within seconds of holding
+the coin, or returns to the wallet once Lightning has kept failing for its
+retry window. No post on X, withdrawal token or bridge claim is
+involved, whatever the bridge's post gate. Without `lightning`, invoices and
+`name@domain` text are not read as destinations at all (a `bitcoin:` URI's
+`lightning=` invoice is passed over for its address). The browser side is
+`client/src/lightning.js`, with the wallet's side in `client-wallet.js` as
+`lightning` (`createLightning`); each call that spends or lists takes the
+view of the wallet its terms were read from and is refused
+(`walletChanged`) once another is installed, as withdrawals' calls are.
 
-The bridge asks the service, not the browser: a browser can read a service
-only when its CORS headers are valid, and lnurl.mutinynet.com sends
-`Access-Control-Allow-Origin` twice, which every browser rejects. The bridge
-sees the invoice anyway when it checks it before the coin is made, so it
-learns only the address's name besides; the service sees the bridge, not the
-browser. The browser does not take the bridge's word for the invoice: it
-checks it as above.
+An invoice longer than 1 024 characters is refused (with its other
+instructions it would not fit in the coin's note). For an amountless
+invoice, enter the amount on the keypad; one naming its
+amount fixes the pad to it, as a payment request does (one naming a fraction
+of a sat is refused, since the service pays whole sats). The invoice is
+checked by the wallet before the pad opens (signature, unexpired with at
+least two minutes left) and again, once the service's terms arrive
+(`GlassWallet.lightning_terms`), against the Lightning network the service pays
+on; an invalid, expired or other-network invoice returns to the first step.
+A Lightning address is resolved through the Lightning payout service
+(`GlassWallet.lightning_address`), since a browser reads an LNURL-pay
+service only when its CORS headers are valid and lnurl.mutinynet.com sends
+`Access-Control-Allow-Origin` twice; one that does not resolve is refused
+with the reason, and so is an answer that names another address than the one
+entered: the address shown and paid is the one entered. Both lookups, the
+service's terms and an address's, ask the service outside the wallet's turn,
+so a slow service or LNURL server holds up no wallet call in any tab, and
+each is given up after 30 seconds ("The Lightning payout service did not
+answer"; a later answer is ignored). The terms are then kept in one short
+turn bound to the wallet Send was opened for: if another wallet was installed
+while they were asked, they are refused (`walletChanged`) rather than shown
+for it. Its row shows "Lightning · name@domain" and the amounts both
+the address and the service take, and above the amount the address's
+description (its metadata's `text/plain`) shows in full, wrapped and
+scrolling when long. No invoice is fetched in the browser: the service asks
+the address for a fresh one of exactly the amount on every attempt and
+checks it against the same metadata. The metadata shown goes with the
+payment: the service pays only invoices made under it, and returns the coin
+if the address has changed its details since.
 
-Activity keeps polling pending Lightning payouts across reloads. Its row's
-meta names the invoice by its start and end ("to lntb1u1p5…q9xyz"), and it
-shows Withdrawn to Lightning once the wallet verifies the settlement preimage.
-An invoice that expires after the coin is spent remains unpaid and needs
-bridge-operator recovery. There is no automatic refund or replacement invoice.
-Use an invoice with ample expiry and use it for only one withdrawal. The
-optional LND setup and payment recovery
-requirements are in [API](../API.md#lightning-payouts). Browser adapter and mounted
-UI coverage, Lightning addresses included: `node --test web/client/src/withdraw.test.mjs web/tests/send-flow.test.js`.
+The pad says "Paid within seconds. If Lightning fails, your coins come back
+automatically." and, in the row, "routing fee covered": the service pays the
+routing fee, never taken from the amount. An amount outside the service's
+least and greatest (`min_sats`, `max_sats`) or the address's own is refused
+on the pad, and no slide is taken while the terms are being read ("Checking
+Lightning"). The slide reads "Slide to pay" and sends
+`GlassWallet.pay_lightning`, which does not wait for an earlier payment: one
+still landing refuses it as "Last payment still landing", with Retry. A
+failure says whether it made its payment, from the wallet's history in the
+same turn: one that did is followed from Activity, one that did not is a
+failure with Retry, and one that cannot be told reads "Payment outcome
+unavailable", with no Retry, as is one the wallet asks to review (an
+earlier payment interrupted, or this one's save unconfirmed): a retry would
+be a new withdrawal and could pay twice. So that a retry of one whose answer
+was lost is not, each payment is asked under an intent saved in wallet-scoped browser metadata before the debit.
+The journal keeps fingerprints of the destination, amount and approved details.
+A reload while the wallet is syncing keeps the intent available. Repeating
+the payment retrieves any earlier debit and identifies it in the UI. If the
+address details changed while the outcome was unknown, Send asks the payer
+to check Activity before explicitly starting a separate payment. Unresolved
+intents survive until the outcome is known, the payer explicitly cancels an
+unpaid attempt, or the wallet is removed. Each Lightning payment uses its own sigil.
+
+Activity shows the payment to the service, whose row has no Proof action
+(its instructions travel as the coin's note, which a file handoff does not
+carry, so it is handed over only through the courier), as Paying over Lightning (with the
+address it pays, or "Retrying: …" and the last attempt's reason), Paid over
+Lightning, Lightning failed ("Your coins are coming back"), Lightning
+failed · coins returned, Lightning not paid ("It did not reach the service;
+nothing was paid": the service reports its coin lost, never landed) or
+Lightning not paid · coins held ("The service holds your coins and could not
+return them", with the service's reason: it reports the coin kept, with no
+usable refund request); the refund itself arrives as an ordinary incoming
+payment on the next courier pull. While one is recorded, sending, being paid
+back, lost or held, the app asks the service it was made through about it every 15 s,
+whatever service `client/network.json` names now ([wallet](../docs/wallet.md#lightning-payments)) (`checkLightning` in
+`main.jsx`), apart from the withdrawals' check, and refreshes Activity when
+one changes. The service is asked outside the wallet's turn
+(`GlassWallet.lightning_statuses`), so a slow one holds up no other wallet
+call in any tab, and its answers are kept in one short turn
+(`GlassWallet.apply_lightning_statuses`), bound to the wallet they were
+asked for. One scan runs at a time in a tab, and an answer older than one
+already kept (scans in two tabs crossing) never moves a payment back.
+The asking (`lightning_statuses`), and the lookups of the terms and of an
+address, return promises that own what they need of the wallet rather than
+borrowing it,
+so a wallet replaced while one is out (another tab's restore, a reload of a
+newer keyfile) is freed as usual, and the late answer touches only what its
+promise kept. An address's limits come from the wallet as decimal strings of
+millisatoshis, exact beyond what a JS number holds (an address may name any
+`u64`), and are read as whole sats (`lightningAddressLimits`) and set against
+the service's own bounds. Keeping the answers, whether in the one call that asks and
+applies (`lightning_payments(true)`) or in `apply_lightning_statuses` after
+`lightning_statuses`, first checks that the handle is live and that the
+stored keyfile is still the one its session last opened or saved; if not
+(another tab's restore or save, or the wallet removed, while the service was
+asked), nothing is kept or saved, and the payments are returned as the
+handle holds them. The service's lookups are made several at once, so one
+that does not answer holds a scan up for about one request timeout rather
+than one per payment.
+Browser adapter and mounted UI coverage, Lightning addresses included:
+`node --test web/client/src/lightning.test.mjs web/tests/send-flow.test.js`;
+the compiled package: `node --test web/client/src/lightning-wasm.test.mjs`.
 
 ## The faucet
 

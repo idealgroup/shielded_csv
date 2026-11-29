@@ -626,11 +626,7 @@ impl<P: AccountProver> WalletService<P> {
                 .wallet
                 .history()
                 .iter()
-                .filter(|t| {
-                    t.direction == Direction::Sent
-                        && t.counterparty == opening.address()
-                        && t.recipient_opening == Some(opening)
-                })
+                .filter(|t| self.paid_to(t, &opening))
                 .all(|t| t.confirmation == crate::history::Confirmation::Confirmed)
     }
 

@@ -101,7 +101,7 @@ await esbuild.build({
       'import { startingBalance } from "./demo.js";',
       'import network from "../network.json";',
       "export const login = renderToString(<Login onCreate={() => {}} onRestore={async () => {}} />);",
-      "export const walletShell = renderToString(<NewWalletShell balance={startingBalance(network)} withdraw={!!(network.bridge && network.bridge_key)} />);",
+      "export const walletShell = renderToString(<NewWalletShell balance={startingBalance(network)} withdraw={!!((network.bridge && network.bridge_key) || network.lightning)} />);",
     ].join("\n"),
     resolveDir: "client/src",
     loader: "jsx",

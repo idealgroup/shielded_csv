@@ -59,6 +59,9 @@ export function activityHistory({ history, receipt, incoming, requests, contacts
       // it paid, current or earlier. None for a payment of a request, whoever
       // `payee` names: a request says who asked, not whose mailbox it is.
       payAgainTo: t.pay_again_to ?? null,
+      // A payment to the Lightning payout service: the Lightning payment it
+      // is and where it stands.
+      lightning: t.lightning ?? null,
     };
   });
   // Requests contacts sent this wallet, not yet paid or dismissed, as the

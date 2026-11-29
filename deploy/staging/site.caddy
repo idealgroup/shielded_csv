@@ -1,6 +1,6 @@
 # The staging site (.github/workflows/deploy-staging.yml), a file of its own
 # that the host's Caddyfile imports from /etc/caddy/conf.d: the app, the six
-# node services and bridge on the wallet origin, and the faucet UI/OAuth on
+# node services, the bridge and the Lightning payout service on the wallet origin, and the faucet UI/OAuth on
 # a host of its own. The workflow puts the wallet's host name in place of
 # DEPLOY_HOST and the faucet's (FAUCET_HOST in its env) in place of
 # FAUCET_HOST.
@@ -28,6 +28,10 @@ DEPLOY_HOST {
 	}
 	handle_path /bridge/* {
 		reverse_proxy 127.0.0.1:9560
+	}
+	# glass lightning (glass-faucet-test-lightning.service): Lightning for coins.
+	handle_path /lightning/* {
+		reverse_proxy 127.0.0.1:9575
 	}
 	# A stand-in for X: the bridge's post gate reads posts made here.
 	redir /x-standin /x-standin/

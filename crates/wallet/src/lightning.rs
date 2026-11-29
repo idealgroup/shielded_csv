@@ -1,0 +1,336 @@
+//! HTTP client for the Lightning payout service (`glass lightning`), which pays
+//! Lightning for coins paid to it; checking its answers belongs to the
+//! wallet ([`crate::WalletService::pay_lightning`]).
+
+use serde::{Deserialize, Serialize};
+
+use crate::rpc::HttpClient;
+use crate::transport::{Response, SharedTransport, TransportError};
+use glass_core::claim::withdrawal::L1Network;
+
+/// Most of a Lightning payout service's response the wallet reads.
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// The Lightning payout service at one URL.
+#[derive(Debug, Clone)]
+pub struct PayoutClient {
+    http: HttpClient,
+}
+
+/// What the service pays: `GET /status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PayoutTerms {
+    /// The Bitcoin network Lightning is paid on, as `bitcoin` names it
+    /// ([`Self::network`]).
+    pub network: String,
+    pub min_sats: u64,
+    pub max_sats: u64,
+    /// The routing fee the service pays, at most, on a payment.
+    pub fee_limit_sats: u64,
+    /// How long a failing payment is retried before the coins come back.
+    pub retry_secs: u64,
+    /// The courier its standing request names and refunds are delivered
+    /// through.
+    pub courier: String,
+    /// The service's standing payment request, naming no amount: every
+    /// Lightning payment is a payment to it, with its [`Instructions`] as the
+    /// coin's note.
+    pub request: String,
+    /// Why the service pays nothing out now, if it is paused (its files are
+    /// behind what happened; its operator settles it): no new Lightning
+    /// payment is made through it. The service's words, read as any
+    /// service's are ([`crate::rpc::service_text`]).
+    #[serde(default, deserialize_with = "reason")]
+    pub paused: Option<String>,
+}
+
+impl PayoutTerms {
+    /// The network Lightning is paid on, if this build knows it.
+    pub fn network(&self) -> Option<L1Network> {
+        self.network.parse().ok()
+    }
+}
+
+/// What a Lightning address's service takes: `GET /address/{address}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddressTerms {
+    pub address: String,
+    pub min_msat: u64,
+    pub max_msat: u64,
+    /// The service's metadata, verbatim: an invoice's description hash
+    /// commits to its SHA-256.
+    pub metadata: String,
+}
+
+/// Where a payout pays, as the service tells it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Destination {
+    Address {
+        address: String,
+        metadata_hash: String,
+    },
+    Invoice {
+        invoice: String,
+        payment_hash: String,
+        expires_at: u64,
+    },
+}
+
+/// A Lightning destination as typed or scanned, without the white space
+/// around it or a `lightning:` prefix, in whatever letter case the prefix
+/// is written (a URI scheme is case-insensitive): the one reading for a
+/// payment, the record a retry is matched against and an address lookup,
+/// so what is paid, kept and asked about is the same text.
+pub fn destination(text: &str) -> &str {
+    let text = text.trim();
+    match text.get(..10) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("lightning:") => text[10..].trim_start(),
+        _ => text,
+    }
+}
+
+/// The longest BOLT11 invoice paid through the service: with the rest of
+/// the instructions it fits in a note ([`crate::message::MAX_NOTE_BYTES`]).
+pub const MAX_INVOICE_CHARS: usize = 1024;
+
+/// What a coin paid to the service's standing request asks of it, sealed
+/// with the coin as its note ([`crate::service::Recipient::note`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Instructions {
+    /// The withdrawal this coin pays: 16 random bytes in hex, chosen by the
+    /// wallet. The service pays one coin under it; any other is returned.
+    /// Its status is `GET /payouts/{withdrawal}`.
+    pub withdrawal: String,
+    /// A Lightning address (lower-cased) or a canonical BOLT11 invoice.
+    pub to: String,
+    /// The sats the Lightning payee is paid: the coin's amount.
+    pub amount: u64,
+    /// The Lightning network the payer took the service to pay on, as the
+    /// service names it (`signet`, `regtest`): a service now paying on
+    /// another returns the coin.
+    pub network: String,
+    /// The wallet's signed payment request, naming no amount, that the coin
+    /// is returned to if it is not paid out; through the service's own
+    /// courier.
+    pub refund: String,
+    /// For a Lightning address, the SHA-256 in hex of its LNURL-pay
+    /// metadata as the payer took it ([`Self::metadata_hash`]): only
+    /// invoices made under that metadata are paid. The hash, not the
+    /// metadata, which may be large, keeps the instructions within a note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_hash: Option<String>,
+    /// 32 random bytes in hex, chosen by the wallet with the withdrawal
+    /// and kept with it, so these bytes, and the address of the service's
+    /// they derive ([`crate::request::PaymentRequest::address_for`]), cannot
+    /// be guessed from the rest, however few the destinations it could be.
+    /// Required: instructions without one are not read.
+    pub salt: String,
+}
+
+impl Instructions {
+    /// What [`Self::metadata_hash`] names for LNURL-pay `metadata`.
+    pub fn metadata_hash(metadata: &str) -> String {
+        hex::encode(glass_core::lightning::lnurl_metadata_hash(metadata))
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("instructions encode")
+    }
+
+    /// A fresh [`Self::salt`].
+    pub fn new_salt() -> String {
+        hex::encode(rand::random::<[u8; 32]>())
+    }
+
+    /// Read a coin's note as instructions; `None` if it is not one, or
+    /// carries no [`Self::salt`] of 32 bytes in hex.
+    pub fn decode(note: &[u8]) -> Option<Self> {
+        serde_json::from_slice::<Self>(note)
+            .ok()
+            .filter(|instructions| {
+                instructions.salt.len() == 64
+                    && instructions.salt.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+    }
+}
+
+/// Where a payout stands: `GET /payouts/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PayoutStatus {
+    pub id: String,
+    /// `sending`, `paid`, `refunding`, `refunded`, `lost` (the payment to
+    /// the service never landed) or `kept` (it cannot be returned).
+    pub state: String,
+    pub amount: u64,
+    #[serde(default)]
+    pub destination: Option<Destination>,
+    #[serde(default)]
+    pub invoice: Option<String>,
+    #[serde(default)]
+    pub preimage: Option<String>,
+    #[serde(default)]
+    pub fee_msat: Option<u64>,
+    /// Why a payout is retrying, failed or was paid back: the service's
+    /// words, kept with the payment and shown, so read as any service's are
+    /// ([`crate::rpc::service_text`]).
+    #[serde(default, deserialize_with = "reason")]
+    pub reason: Option<String>,
+}
+
+fn reason<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(deserializer)
+        .map(|reason| reason.map(|reason| crate::rpc::service_text(&reason)))
+}
+
+/// A payout service request that failed.
+#[derive(Debug)]
+pub enum ClientError {
+    Http(TransportError),
+    /// The service refused (`422`), with its reason for the user.
+    Refused(String),
+    /// The service answered another error.
+    Rejected {
+        status: u16,
+        message: String,
+    },
+    Malformed,
+}
+
+impl std::fmt::Display for ClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http(e) => write!(f, "Lightning payout request failed: {e}"),
+            Self::Refused(reason) => f.write_str(reason),
+            Self::Rejected { status, message } => {
+                write!(
+                    f,
+                    "the Lightning payout service returned {status}: {message}"
+                )
+            }
+            Self::Malformed => {
+                f.write_str("the Lightning payout service returned a malformed response")
+            }
+        }
+    }
+}
+impl std::error::Error for ClientError {}
+impl From<TransportError> for ClientError {
+    fn from(e: TransportError) -> Self {
+        Self::Http(e)
+    }
+}
+
+fn body(response: Response) -> Result<Vec<u8>, ClientError> {
+    if response.is_success() {
+        return Ok(response.body);
+    }
+    let message = crate::rpc::service_body(&response.body);
+    Err(match response.status {
+        422 => ClientError::Refused(message),
+        status => ClientError::Rejected { status, message },
+    })
+}
+
+fn json<T: for<'de> Deserialize<'de>>(response: Response) -> Result<T, ClientError> {
+    serde_json::from_slice(&body(response)?).map_err(|_| ClientError::Malformed)
+}
+
+/// `text` as one path segment.
+fn segment(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'@' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+impl PayoutClient {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        Self {
+            http: HttpClient::new(base_url),
+        }
+    }
+
+    pub fn with_transport(base_url: impl Into<String>, transport: SharedTransport) -> Self {
+        Self {
+            http: HttpClient::with_transport(base_url, transport),
+        }
+    }
+
+    pub async fn status(&self) -> Result<PayoutTerms, ClientError> {
+        json(
+            self.http
+                .transport()
+                .get(&self.http.url("status"), MAX_RESPONSE_BYTES)
+                .await?,
+        )
+    }
+
+    /// The terms of the Lightning address `address`, as the service reads
+    /// them from the address's own service. They are those of the address
+    /// asked for, in whatever letter case: an answer naming another is
+    /// refused ([`ClientError::Malformed`]), as a payer shown it would
+    /// approve, and pay, a payee it never entered. The address is read as
+    /// a payment reads it ([`destination`]).
+    pub async fn address(&self, address: &str) -> Result<AddressTerms, ClientError> {
+        let address = destination(address);
+        let terms: AddressTerms = json(
+            self.http
+                .transport()
+                .get(
+                    &self.http.url(&format!("address/{}", segment(address))),
+                    MAX_RESPONSE_BYTES,
+                )
+                .await?,
+        )?;
+        if !terms.address.eq_ignore_ascii_case(address.trim()) {
+            return Err(ClientError::Malformed);
+        }
+        Ok(terms)
+    }
+
+    /// Payout `id`; `None` if the service holds none.
+    pub async fn payout(&self, id: &str) -> Result<Option<PayoutStatus>, ClientError> {
+        let response = self
+            .http
+            .transport()
+            .get(
+                &self.http.url(&format!("payouts/{}", segment(id))),
+                MAX_RESPONSE_BYTES,
+            )
+            .await?;
+        if response.status == 404 {
+            return Ok(None);
+        }
+        json(response).map(Some)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A payout's reason is kept with the payment and shown, so it is read
+    /// short and without control characters.
+    #[test]
+    fn a_payouts_reason_is_read_short_and_printable() {
+        let status = |reason: serde_json::Value| -> PayoutStatus {
+            serde_json::from_value(serde_json::json!({
+                "id": "a", "state": "sending", "amount": 1,
+                "destination": {"address": {"address": "a@b.c", "metadata_hash": "00"}},
+                "reason": reason,
+            }))
+            .unwrap()
+        };
+        let reason = status(format!("no\u{1b}[2J\n{}", "x".repeat(60_000)).into())
+            .reason
+            .unwrap();
+        assert!(reason.starts_with("no[2Jxxx"));
+        assert_eq!(reason.chars().count(), crate::rpc::SERVICE_TEXT_CHARS);
+        assert_eq!(status(serde_json::Value::Null).reason, None);
+    }
+}

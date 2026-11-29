@@ -663,6 +663,76 @@ impl Proofs {
         ))
     }
 
+    /// The range a wallet is told current on: from `anchor` through a root
+    /// no older than the newest tip any proof service names that extends
+    /// `held`. A service that lags (its tip before a publication another
+    /// one has seen, or behind a vRPC whose retention no longer reaches
+    /// back) proves nothing short of that tip, and a service whose tip
+    /// cannot be read, or that names none, leaves the freshest tip unknown,
+    /// which is an error: no proof is taken over a tip that may not be the
+    /// newest. A service whose tip the root held extends is behind the
+    /// wallet, and holds nothing up: another's proof covers it.
+    pub(super) async fn range_to_freshest(
+        &self,
+        nullifier: &Nullifier,
+        anchor: &StateRoot,
+        held: &StateRoot,
+        uniqueness_window: u32,
+    ) -> Result<(RangeNonInclusionResponse, Extension), Error> {
+        let reach = |extension: &Extension| {
+            MmrAccumulator::verified_extension(
+                &extension.tip.root().digest(),
+                &held.digest(),
+                &extension.consistency,
+            )
+            .ok_or(Error::InvalidProof("invalid tip consistency proof"))
+        };
+        // Every configured service names its tip: one that names none may
+        // be the one that has seen what another has not.
+        let mut freshest = 0;
+        for service in self.services() {
+            let Some((root, relayed)) = service.tip().await? else {
+                return Err(Error::Pruned(
+                    "a proof service names no current root, so the newest is not known",
+                ));
+            };
+            let tip = self.attested(&root, relayed.as_ref()).await?;
+            match self.reach(held, tip, None).await {
+                Ok(Reach::Extends(tip)) => freshest = freshest.max(reach(&tip)?),
+                Ok(Reach::TooFar) => unreachable!("no bound was given"),
+                // No chain from the root held to the tip: the tip is behind
+                // it, and so no newer than another service's, if the root
+                // held extends it; on neither side, it is on another
+                // history, and the error stands.
+                Err(Error::Pruned(_)) => {
+                    self.consistency(&root, held).await?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let mut asked = Asked::default();
+        for service in self.services() {
+            let range = self
+                .range_extending_from(service, nullifier, anchor, held, uniqueness_window)
+                .await
+                .and_then(|range| match range {
+                    Some((_, extension)) if reach(&extension)? < freshest => Err(Error::Pruned(
+                        "a range non-inclusion proof ends before the newest tip a proof \
+                         service names",
+                    )),
+                    range => Ok(range),
+                });
+            if let Some(range) = asked.answer(range) {
+                return Ok(range);
+            }
+        }
+        asked.none()?;
+        Err(Error::Pruned(
+            "no proof service proves the key unspent through the newest tip a proof service \
+             names",
+        ))
+    }
+
     async fn range_extending_from(
         &self,
         service: Service<'_>,

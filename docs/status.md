@@ -71,15 +71,17 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   the whole flow against a local `bitcoind -regtest`
   (`crates/cli/tests/regtest_withdrawal.rs`). See
   [wallet](wallet.md#withdrawals) and [API](../API.md#bridge).
-- BOLT11 Lightning withdrawal destinations (amountless, or naming exactly the
-  coin's amount, as LNURL-pay Lightning addresses hand out) use a separate typed
-  commitment to the signed invoice. The invoice parser checks its signature,
-  network and expiry without adding network access to core; the selected
-  satoshi amount belongs to the coin's existing leaf. A Lightning payout
-  requires a separately funded Lightning node, outbound channel liquidity,
-  durable retry state and a preimage matching the invoice payment hash. It
-  remains a trusted bridge payout after the configured L1 confirmation depth,
-  with the same unbacked demo issuance and stub-proof limitations.
+- Lightning is paid through the Lightning payout service (`glass lightning`), not the bridge:
+  a wallet pays the service's standing request as an ordinary Glass payment,
+  with the payout's instructions as the coin's note, and the
+  service pays a BOLT11 invoice or a Lightning address from its own LND node
+  once it holds the coin preconfirmed, or returns the coin to the wallet's
+  refund request. The service's operator is trusted with the coins in between;
+  the wallet calls a payment paid only when the preimage the service reports
+  hashes to the invoice's payment hash. It needs a separately funded Lightning
+  node and outbound channel liquidity, and carries the same unbacked demo
+  issuance and stub-proof limitations. See [wallet](wallet.md#lightning-payments)
+  and [API](../API.md#lightning-payout-service).
 - Publisher bundles authenticate attribution, and ingest accepts only the
   configured publisher's bundles (under validator sequencing, only blocks the
   pinned validator signed, the validator being the publisher). The Bitcoin

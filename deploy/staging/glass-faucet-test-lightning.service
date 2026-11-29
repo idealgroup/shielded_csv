@@ -1,0 +1,23 @@
+[Unit]
+Description=Glass Coins staging Lightning payout service
+After=network-online.target glass-faucet-test-node.service
+Wants=network-online.target
+Requires=glass-faucet-test-node.service
+PartOf=glass-faucet-test-node.service
+
+[Service]
+User=glass-faucet-test
+ExecStart=/opt/glass-faucet-test/glass lightning --config /opt/glass-faucet-test/glass_coins.toml
+# /var/lib/glass-faucet-test/lightning: the payout wallet and its payout log outlive
+# a restart, since refunds are owed from them ([lightning] data_dir).
+StateDirectory=glass-faucet-test/lightning
+StateDirectoryMode=0700
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

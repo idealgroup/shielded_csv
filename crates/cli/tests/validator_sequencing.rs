@@ -181,6 +181,7 @@ impl ValidatorNode {
             explorer: Some("https://explorer.test/".into()),
             bridge: None,
             bridge_key: None,
+            lightning: None,
         };
         Self {
             publisher,
@@ -306,6 +307,7 @@ async fn pay(
                 expect: None,
                 require_unpaid: false,
                 listed: None,
+                note: None,
             }],
             Duration::from_secs(60),
             |_| {

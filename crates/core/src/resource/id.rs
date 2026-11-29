@@ -116,9 +116,9 @@ pub(crate) mod tag {
     /// [`IDSeed::faucet_token_key`] — the secret a wallet's faucet claim
     /// tokens derive from.
     pub const FAUCET_TOKEN_KEY: u8 = 0x11;
-    /// A Lightning withdrawal commitment to a canonical signed BOLT11
-    /// invoice and a fresh salt (`claim::withdrawal`).
-    pub const LIGHTNING_WITHDRAWAL: u8 = 0x12;
+    // 0x12 is retired: it was the Lightning withdrawal commitment, removed
+    // in consensus version 22 (Lightning is paid through the Lightning payout service).
+    // Never reuse it.
     /// The message a validator's signature over a block it sequenced is
     /// over: the network's identity, the block's ordinal, its body digest
     /// and its root (`crate::validator`).
@@ -128,6 +128,10 @@ pub(crate) mod tag {
     pub const ADDRESS_BINDING: u8 = 0x14;
     /// [`IDSeed::mailbox_key`] — the per-index key of an address's mailbox.
     pub const MAILBOX_KEY: u8 = 0x15;
+    /// [`Address::note_blind`] — the blind of an address derived from a
+    /// payer's note, `H(0x16 ‖ note)`: kept apart from every seed-derived
+    /// blind ([`ADDRESS_BLIND`]), so a note never names an issued address.
+    pub const NOTE_BLIND: u8 = 0x16;
 
     // The ledger-side preimages. They start at 0x20, leaving the values
     // below for account-side tags.
@@ -517,6 +521,23 @@ impl Address {
         Self(Self::binding(identity, blind))
     }
 
+    /// The blind an address derives from the exact bytes of a note,
+    /// `H(0x16 ‖ note)`: what opens [`Self::of_note`]. The hash takes the
+    /// note's length too ([`hash_bytes`]), so no two notes share a blind.
+    pub fn note_blind(note: &[u8]) -> Digest {
+        let mut preimage = Vec::with_capacity(1 + note.len());
+        preimage.push(tag::NOTE_BLIND);
+        preimage.extend_from_slice(note);
+        hash_bytes(&preimage)
+    }
+
+    /// The address of `identity` derived from `note`,
+    /// `Address::open(identity, Address::note_blind(note))`: a coin paid
+    /// here is bound to that exact note, since only its bytes open it.
+    pub fn of_note(identity: &Digest, note: &[u8]) -> Self {
+        Self::open(identity, &Self::note_blind(note))
+    }
+
     pub fn to_bytes(self) -> Digest {
         self.0
     }
@@ -785,6 +806,88 @@ mod tests {
         assert_ne!(key_of(&[8; 32]), leaf);
     }
 
+    /// Every tag of the registry is a value of its own, so no two
+    /// preimages share a first byte; and a note-derived blind is never the
+    /// seed-derived blind of the same bytes, whatever the note.
+    #[test]
+    fn the_tags_are_distinct_and_a_note_blind_is_no_address_blind() {
+        let tags = [
+            tag::IDENTITY,
+            tag::SALT,
+            tag::ADDRESS_BLIND,
+            tag::MAILBOX,
+            tag::KEY_SCHEDULE,
+            tag::SIGIL_MESSAGE,
+            tag::RECEIPT_MESSAGE,
+            tag::BACKUP_KEY,
+            tag::BACKUP_CIPHER,
+            tag::MMR_ROOT,
+            tag::WITHDRAWAL,
+            tag::WITHDRAWAL_KEY,
+            tag::ACKNOWLEDGEMENT_MESSAGE,
+            tag::FAUCET_TOKEN_KEY,
+            tag::BLOCK_MESSAGE,
+            tag::ADDRESS_BINDING,
+            tag::MAILBOX_KEY,
+            tag::NOTE_BLIND,
+            tag::ACCOUNT_COMMITMENT,
+            tag::ACCOUNT_STATE_HASH,
+            tag::COIN_IDENTIFIER,
+            tag::RECEIVED_LEAF,
+            tag::OUTGOING_LEAF,
+            tag::INCLUSION_LEAF,
+            tag::BUNDLE_MESSAGE,
+            tag::HISTORY_LEAF,
+            tag::SMT_NODE,
+            tag::SMT_KEY,
+            tag::MMR_LEAF,
+            tag::SIGIL_ROOT,
+            tag::NETWORK,
+            tag::ROOT_MESSAGE,
+            tag::BLOCK_BODY,
+            tag::NODE,
+            tag::DEPOSIT_COIN_IDENTIFIER,
+        ];
+        for (i, a) in tags.iter().enumerate() {
+            assert!(!tags[i + 1..].contains(a), "tag {a:#04x} is used twice");
+        }
+        // Retired values are never reused.
+        assert!(![0x0a, 0x0b, 0x0c, 0x12].contains(&tag::NOTE_BLIND));
+
+        // The note blind is `H(0x16 ‖ note)`.
+        let mut preimage = vec![0x16];
+        preimage.extend_from_slice(b"pay lnbc1...");
+        assert_eq!(Address::note_blind(b"pay lnbc1..."), hash_bytes(&preimage));
+        // A note laid out as the address blind's preimage after its tag,
+        // `seed ‖ i_le`, still gives another blind.
+        let seed = IDSeed([7u8; 32]);
+        let mut as_address_preimage = seed.0.to_vec();
+        as_address_preimage.extend_from_slice(&0u32.to_le_bytes());
+        assert_ne!(
+            Address::note_blind(&as_address_preimage),
+            seed.address_blind(0)
+        );
+        // So the note-derived address is not the issued one.
+        let identity = seed.identity(&[1u8; 32]);
+        assert_ne!(
+            Address::of_note(&identity, &as_address_preimage),
+            Address::open(&identity, &seed.address_blind(0))
+        );
+        assert_eq!(
+            Address::of_note(&identity, b"x"),
+            Address::open(&identity, &Address::note_blind(b"x"))
+        );
+        // One byte changed is another address; the empty note has one too.
+        assert_ne!(
+            Address::of_note(&identity, b"x"),
+            Address::of_note(&identity, b"y")
+        );
+        assert_ne!(
+            Address::of_note(&identity, b""),
+            Address::of_note(&identity, b"\0")
+        );
+    }
+
     /// The account-side derivations are protocol format — a circuit and
     /// every wallet recompute them — so their outputs are pinned for one
     /// seed and accumulator.
@@ -844,6 +947,10 @@ mod tests {
         assert_eq!(
             hex(&seed.backup_cipher_key()),
             "df0528d7c4dbb9567e6e41385664c278c8ebd53fc4394b24df87bb99c3bfce4c"
+        );
+        assert_eq!(
+            hex(&Address::of_note(&identity, b"note").0),
+            "1b6e23b52b0e3fe4ae1b50ef8bf008d2bf9a70c8cfed585f5a82b9ee32c8e56b"
         );
         assert_eq!(
             hex(&seed.faucet_token_key()),

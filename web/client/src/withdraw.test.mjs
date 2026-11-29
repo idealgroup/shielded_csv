@@ -4,28 +4,13 @@ import test from "node:test";
 
 import {
   RESERVED_MS, WITHDRAWAL_CHECK_MS, WITHDRAWAL_RETRY_MS, claimWithdrawals, createWithdrawalTokens, createWithdrawals, isPostAddress, l1Name, postIntent, postText,
-  isLightningInvoice, retryableWithdrawal, settleTokens, tokenLocks, unsettledWithdrawal, withdrawWithTokens, withdrawalCheckDue, withdrawalLabel, withdrawalMemo, withdrawalRefusal,
+  retryableWithdrawal, settleTokens, tokenLocks, unsettledWithdrawal, withdrawWithTokens, withdrawPrompt, withdrawalCheckDue, withdrawalLabel, withdrawalMemo, withdrawalRefusal,
 } from "./withdraw.js";
 
 function memory() {
   const map = new Map();
   return { getItem: (k) => map.get(k) ?? null, setItem: (k, v) => map.set(k, v) };
 }
-
-test("Lightning payments remain unpaid and followed until settlement succeeds", () => {
-  const pending = { kind: "lightning", state: "lightning_pending", reason: null };
-  assert.equal(unsettledWithdrawal(pending.state), true);
-  assert.equal(retryableWithdrawal(pending.state), false, "poll the existing claim without creating another");
-  assert.equal(withdrawalCheckDue([pending], WITHDRAWAL_CHECK_MS), true);
-  assert.equal(withdrawalLabel(pending), "Withdrawing to Lightning");
-  assert.match(withdrawalMemo(pending), /Waiting for the Lightning payment/);
-  const failed = { ...pending, reason: "Invoice expired; contact the bridge operator" };
-  assert.equal(withdrawalLabel(failed), "Lightning unpaid");
-  assert.equal(withdrawalMemo(failed), failed.reason);
-  const paid = { ...pending, state: "paid" };
-  assert.equal(withdrawalLabel(paid), "Withdrawn to Lightning");
-  assert.equal(withdrawalCheckDue([paid], WITHDRAWAL_CHECK_MS), false);
-});
 
 test("a recorded Bitcoin payout ends withdrawal polling", () => {
   const recorded = { kind: "onchain", state: "payout_recorded" };
@@ -34,13 +19,6 @@ test("a recorded Bitcoin payout ends withdrawal polling", () => {
   assert.equal(unsettledWithdrawal(recorded.state), false);
   assert.equal(retryableWithdrawal(recorded.state), false);
   assert.equal(withdrawalCheckDue([recorded], WITHDRAWAL_RETRY_MS), false);
-});
-
-test("Lightning prefixes choose the signed-invoice parser without accepting Glass requests", () => {
-  for (const invoice of ["lnbc1invoice", "lntb1invoice", "lntbs1invoice", "lnbcrt1invoice", "LIGHTNING:LNTBS1INVOICE"]) {
-    assert.equal(isLightningInvoice(invoice), true);
-  }
-  for (const other of ["tscsv1request", "tb1qaddress", "lno1offer", ""]) assert.equal(isLightningInvoice(other), false);
 });
 
 const gate = { issuer: "https://bridge.example", epoch: "one", tokens: 3, require: ["@ShieldedCSV"] };
@@ -466,7 +444,6 @@ function sdkWallet(identity, instance = "copy-1") {
     identity: () => identity,
     instance: () => instance,
     is_l1_address: () => true,
-    parse_lightning_invoice: (text) => { calls.push(["invoice", text]); return { invoice: text, expires_at: 2000000000 }; },
     bridge_status: async () => ({ min_value: 800, gate: null }),
     withdraw: async (...args) => { calls.push(["withdraw", ...args]); return { id: 0 }; },
     withdrawals: async (...args) => { calls.push(["withdrawals", ...args]); return []; },
@@ -476,12 +453,17 @@ function sdkWallet(identity, instance = "copy-1") {
   };
 }
 
-test("amountless Lightning uses the chosen amount and the same owner-bound withdrawal path", async () => {
+test("a withdrawal passes its amount as a bigint, asking the ledger for no wait", async () => {
   const installed = { wallet: sdkWallet("wallet-a") };
   const withdrawals = createWithdrawals({ ...turns(installed), available: true });
-  const invoice = await withdrawals.invoice("lntbs1invoice");
-  await withdrawals.withdraw(viewAt("wallet-a"), invoice.invoice, 12345, null);
-  assert.deepEqual(installed.wallet.calls, [["invoice", "lntbs1invoice"], ["withdraw", "lntbs1invoice", 12345n, undefined, 0, false]]);
+  await withdrawals.withdraw(viewAt("wallet-a"), "bc1qexample", 12345, null);
+  assert.deepEqual(installed.wallet.calls, [["withdraw", "bc1qexample", 12345n, undefined, 0, false]]);
+});
+
+test("Withdraw asks for the destinations the network pays out to", () => {
+  assert.equal(withdrawPrompt({ onchain: true, lightning: true }), "Enter a Bitcoin address, Lightning invoice or Lightning address");
+  assert.equal(withdrawPrompt({ onchain: true, lightning: false }), "Enter a Bitcoin address");
+  assert.equal(withdrawPrompt({ onchain: false, lightning: true }), "Enter a Lightning invoice or Lightning address");
 });
 
 test("a withdrawal queued behind a restore does not spend from the replacement wallet", async () => {

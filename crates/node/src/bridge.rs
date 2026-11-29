@@ -79,7 +79,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, Path as RoutePath, State},
-    http::{StatusCode, header},
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -87,7 +87,6 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::gate::{Gate, IssueError, TOKEN_LEN};
-use crate::lightning::{LightningCapability, Lnd, Payment};
 use crate::payout::{Payer, PayoutError, SignedPayout};
 use crate::publications::{BlockPublications, PublicationIndex};
 use crate::rpc::{Caller, parse_hex32};
@@ -96,7 +95,7 @@ use ::bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use glass_core::claim::coin::{CoinHandoff, PendingCoin};
 use glass_core::claim::sigil::{Signature, verify_receipt};
 use glass_core::claim::withdrawal::{
-    BridgeKey, ClaimError, ScriptType, WithdrawalClaim, WithdrawalPolicy, parse_lightning_invoice,
+    BridgeKey, ClaimError, ScriptType, WithdrawalClaim, WithdrawalPolicy,
 };
 use glass_core::hash::Digest;
 use glass_core::ledger::serving::{WithLedger, consistency_between_roots};
@@ -123,7 +122,8 @@ const LOCK_POLL: Duration = Duration::from_millis(2);
 /// Version 2 records the proof's consensus uniqueness window in each claim.
 /// Version 3 keeps the coin proof a pending coin's settlement completed, so
 /// its payout is re-decided with the verifier that holds the log.
-const STORE_FORMAT: u32 = 3;
+/// Version 4 drops Lightning claim state; older stores are refused as before.
+const STORE_FORMAT: u32 = 4;
 const FORMAT_FILE: &str = "withdrawals.format";
 /// Largest claim body accepted: a handoff with its Merkle paths, and room
 /// for a PCD-sized proof.
@@ -176,17 +176,6 @@ pub struct Payout {
     pub confirmations: u32,
     /// Unix seconds.
     pub recorded_at: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lightning: Option<LightningPayout>,
-}
-
-/// Evidence of a completed Lightning payout; fees are bridge-funded.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LightningPayout {
-    pub invoice: String,
-    pub payment_hash: String,
-    pub preimage: String,
-    pub fee_msat: u64,
 }
 
 /// Where a claim stands.
@@ -195,12 +184,7 @@ pub struct LightningPayout {
 pub enum ClaimState {
     /// Verified and acknowledged; its sigil has not landed with depth yet.
     Acknowledged,
-    /// Finalised on Glass; awaiting an actual Lightning payment.
-    LightningPending {
-        payout: Payout,
-        reason: Option<String>,
-    },
-    /// An on-chain payout record or a completed Lightning payout.
+    /// An on-chain payout record.
     // Keep the original withdrawal log tag so replay retains signed payouts.
     #[serde(rename = "paid")]
     Recorded { payout: Payout },
@@ -224,9 +208,6 @@ pub struct Record<P: AccountProver = Mock> {
     /// The signed Bitcoin payout transaction, once the payer has logged it.
     /// It is the only transaction this withdrawal ever has.
     pub transaction: Option<SignedPayout>,
-    /// Node identity written before the first outbound payment.
-    pub lightning_node: Option<String>,
-    pub lightning_fee_limit_sats: Option<u64>,
     /// The coin proof settlement completed from a pending handoff: the
     /// evidence that authorised its payout, decided again by the bridge's
     /// prover on every reopen and before any payment. `None` for a
@@ -247,7 +228,7 @@ impl<P: AccountProver> Record<P> {
             return false;
         }
         let payout = match &self.state {
-            ClaimState::Recorded { payout } | ClaimState::LightningPending { payout, .. } => payout,
+            ClaimState::Recorded { payout } => payout,
             _ => return true,
         };
         let CoinHandoff::Pending(pending) = &self.claim.handoff else {
@@ -309,11 +290,6 @@ enum LogEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         completed: Option<String>,
     },
-    LightningAttempt {
-        key: String,
-        node_id: String,
-        fee_limit_sats: u64,
-    },
     /// The signed Bitcoin payout transaction, written before its first broadcast.
     Signed {
         key: String,
@@ -330,8 +306,6 @@ struct Store<P: AccountProver = Mock> {
     signing_order: Vec<Digest>,
     /// The nonces of the withdrawal tokens claims were admitted with.
     spent: HashSet<String>,
-    /// Payment hashes stay reserved even if their claim expires or fails.
-    lightning_hashes: std::collections::HashMap<Digest, Digest>,
     // Drop after the log handle; never unlink a lock file another opener can use.
     _lock: Option<File>,
 }
@@ -344,7 +318,6 @@ impl<P: AccountProver> Default for Store<P> {
             write_failed: false,
             signing_order: Vec::new(),
             spent: HashSet::new(),
-            lightning_hashes: Default::default(),
             _lock: None,
         }
     }
@@ -488,17 +461,6 @@ impl<P: AccountProver> Store<P> {
                 let claim: WithdrawalClaim<P> = claim
                     .parse()
                     .map_err(|_| io::Error::other(ClaimLogOfAnotherVerifier))?;
-                if claim.opening.lightning_invoice().is_some() {
-                    let hash =
-                        lightning_hash(&claim).ok_or_else(|| invalid("bad Lightning invoice"))?;
-                    if self
-                        .lightning_hashes
-                        .get(&hash)
-                        .is_some_and(|owner| *owner != key)
-                    {
-                        return Err(invalid("Lightning payment hash belongs to two claims"));
-                    }
-                }
                 let acknowledgement = hex::decode(acknowledgement)
                     .ok()
                     .and_then(|bytes| secp256k1::schnorr::Signature::from_slice(&bytes).ok())
@@ -520,33 +482,9 @@ impl<P: AccountProver> Store<P> {
                     received_at,
                     state: ClaimState::Acknowledged,
                     transaction: None,
-                    lightning_node: None,
-                    lightning_fee_limit_sats: None,
                     completed: None,
                     waiting: None,
                 });
-            }
-            LogEntry::LightningAttempt {
-                key,
-                node_id,
-                fee_limit_sats,
-            } => {
-                let key = parse_digest(&key).ok_or_else(|| invalid("bad lightning key"))?;
-                let record = self
-                    .records
-                    .iter_mut()
-                    .find(|r| r.key == key)
-                    .ok_or_else(|| invalid("lightning attempt of an unknown claim"))?;
-                if !matches!(record.state, ClaimState::LightningPending { .. })
-                    || record.lightning_node.is_some()
-                {
-                    return Err(invalid("invalid lightning attempt"));
-                }
-                if fee_limit_sats > i64::MAX as u64 / 1000 {
-                    return Err(invalid("invalid Lightning fee limit"));
-                }
-                record.lightning_node = Some(node_id);
-                record.lightning_fee_limit_sats = Some(fee_limit_sats);
             }
             LogEntry::Signed {
                 key,
@@ -616,9 +554,6 @@ impl<P: AccountProver> Store<P> {
     }
 
     fn put(&mut self, record: Record<P>) {
-        if let Some(hash) = lightning_hash(&record.claim) {
-            self.lightning_hashes.insert(hash, record.key);
-        }
         if let Some(held) = self.records.iter_mut().find(|r| r.key == record.key) {
             *held = record;
         } else {
@@ -651,14 +586,6 @@ fn decides<P: AccountProver>(
             CoinHandoff::Proof(proof) => prover.verify_coin(proof),
             CoinHandoff::Pending(pending) => pending.verify(prover),
         }
-}
-
-fn lightning_hash<P: AccountProver>(claim: &WithdrawalClaim<P>) -> Option<Digest> {
-    claim
-        .opening
-        .lightning_invoice()
-        .and_then(|invoice| parse_lightning_invoice(invoice, None, 0).ok())
-        .map(|invoice| invoice.payment_hash)
 }
 
 fn parse_digest(hex: &str) -> Option<Digest> {
@@ -705,7 +632,6 @@ pub enum SubmitError {
     Unpayable {
         min: u64,
     },
-    Lightning(String),
 }
 
 impl std::fmt::Display for SubmitError {
@@ -718,20 +644,13 @@ impl std::fmt::Display for SubmitError {
                 f.write_str("the proof's anchor is not a root this ledger has had")
             }
             Self::Settled(state) => match state.as_ref() {
-                ClaimState::Recorded { payout } if payout.lightning.is_some() => {
-                    f.write_str("this Lightning payment has settled")
-                }
                 ClaimState::Recorded { .. } => f.write_str("this Bitcoin payout has been recorded"),
                 ClaimState::Expired => f.write_str("this coin's sigil can no longer land"),
                 ClaimState::Rejected { reason } => {
                     write!(f, "this coin's proof was rejected: {reason}")
                 }
-                ClaimState::LightningPending { .. } => {
-                    f.write_str("this withdrawal is awaiting Lightning settlement")
-                }
                 ClaimState::Acknowledged => f.write_str("already acknowledged"),
             },
-            Self::Lightning(reason) => f.write_str(reason),
             Self::TokenRequired => f.write_str("a withdrawal token is required"),
             Self::BadToken => f.write_str("not a withdrawal token of this bridge"),
             Self::TokenSpent => f.write_str("this withdrawal token has been spent"),
@@ -808,9 +727,6 @@ pub struct Bridge<S: SigilStore, P: AccountProver = Mock> {
     store: std::sync::Mutex<Store<P>>,
     /// The L1 key payouts are made from; without one they are recorded only.
     payer: Option<Payer>,
-    lightning: Option<Lnd>,
-    /// Resolves Lightning addresses for wallets, while Lightning is enabled.
-    lnurl: Option<crate::lnurl::Lnurl>,
     /// The post gate; without one any verified claim is admitted.
     gate: Option<Gate>,
     /// One payout pass at a time: two would spend the same outputs.
@@ -888,8 +804,6 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             index,
             store: std::sync::Mutex::new(store),
             payer: None,
-            lightning: None,
-            lnurl: None,
             gate: None,
             paying: Mutex::new(()),
             verified_proofs: Default::default(),
@@ -912,81 +826,6 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
         }
         self.payer = Some(payer);
         Ok(self)
-    }
-
-    /// Enable real Lightning payouts. The node identity is pinned by each
-    /// durable intent so recovery cannot silently switch payment databases.
-    pub fn with_lightning(mut self, lightning: Lnd) -> io::Result<Self> {
-        if self.store.lock().unwrap().file.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Lightning payouts require a persistent bridge data_dir",
-            ));
-        }
-        if self.store.lock().unwrap().records.iter().any(|r| {
-            r.lightning_node
-                .as_deref()
-                .is_some_and(|id| id != lightning.node_id())
-        }) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Lightning node identity changed; retain the original payment database for recovery",
-            ));
-        }
-        self.lightning = Some(lightning);
-        self.lnurl.get_or_insert_with(crate::lnurl::Lnurl::new);
-        Ok(self)
-    }
-
-    /// Resolve Lightning addresses with `lnurl` instead of the public client.
-    #[cfg(test)]
-    pub(crate) fn with_lnurl(mut self, lnurl: crate::lnurl::Lnurl) -> Self {
-        self.lnurl = Some(lnurl);
-        self
-    }
-
-    /// What a Lightning address's LNURL-pay service takes, for a wallet
-    /// that cannot ask it itself ([`crate::lnurl`]). Nothing is reserved or
-    /// recorded, and nothing is logged.
-    pub async fn lightning_address(
-        &self,
-        address: &str,
-    ) -> Result<crate::lnurl::PayRequest, SubmitError> {
-        let lnurl = self
-            .lnurl
-            .as_ref()
-            .filter(|_| self.lightning.is_some())
-            .ok_or_else(|| SubmitError::Lightning("Lightning withdrawals are disabled".into()))?;
-        lnurl
-            .pay_request(address)
-            .await
-            .map_err(SubmitError::Lightning)
-    }
-
-    /// An invoice of exactly `sats` from a Lightning address's service,
-    /// checked as [`crate::lnurl::Lnurl::invoice`] does and then as
-    /// [`Bridge::check_lightning`] does: what a wallet withdraws to next.
-    /// A preflight like that check, it reserves nothing.
-    pub async fn lightning_address_invoice(
-        &self,
-        address: &str,
-        sats: u64,
-    ) -> Result<crate::lnurl::AddressInvoice, SubmitError> {
-        let (Some(lnd), Some(lnurl)) = (&self.lightning, &self.lnurl) else {
-            return Err(SubmitError::Lightning(
-                "Lightning withdrawals are disabled".into(),
-            ));
-        };
-        self.config
-            .policy
-            .check_value(glass_core::resource::value::Value(sats))
-            .map_err(|error| SubmitError::Claim(ClaimError::Policy(error)))?;
-        let invoice = lnurl
-            .invoice(address, sats, lnd.capability().network, now())
-            .await
-            .map_err(SubmitError::Lightning)?;
-        self.check_lightning(&invoice.invoice, sats).await?;
-        Ok(invoice)
     }
 
     /// Admit a coin the bridge holds no claim for only with a withdrawal
@@ -1037,54 +876,6 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
 
     pub fn config(&self) -> &BridgeConfig {
         &self.config
-    }
-
-    /// Check a Lightning destination before a wallet spends its coin.
-    /// This is a preflight, not a reservation; submit checks the hash again.
-    pub async fn check_lightning(&self, invoice: &str, amount: u64) -> Result<(), SubmitError> {
-        let lnd = self
-            .lightning
-            .as_ref()
-            .ok_or_else(|| SubmitError::Lightning("Lightning withdrawals are disabled".into()))?;
-        let invoice = parse_lightning_invoice(invoice, Some(lnd.capability().network), now())
-            .map_err(|error| SubmitError::Lightning(error.to_string()))?;
-        invoice
-            .check_lifetime(now())
-            .map_err(|error| SubmitError::Lightning(error.to_string()))?;
-        invoice
-            .check_amount(glass_core::resource::value::Value(amount))
-            .map_err(|error| SubmitError::Lightning(error.to_string()))?;
-        self.config
-            .policy
-            .check_value(glass_core::resource::value::Value(amount))
-            .map_err(|error| SubmitError::Claim(ClaimError::Policy(error)))?;
-        if self
-            .store
-            .lock()
-            .unwrap()
-            .lightning_hashes
-            .contains_key(&invoice.payment_hash)
-        {
-            return Err(SubmitError::Lightning(
-                "this Lightning payment hash already belongs to a withdrawal".into(),
-            ));
-        }
-        match lnd
-            .lookup(
-                &invoice.payment_hash,
-                amount,
-                lnd.capability().fee_limit_sats,
-            )
-            .await
-        {
-            Ok(Payment::Missing | Payment::Failed(_)) => Ok(()),
-            Ok(Payment::InFlight | Payment::Succeeded { .. }) => Err(SubmitError::Lightning(
-                "this Lightning invoice is already paid or being paid".into(),
-            )),
-            Err(_) => Err(SubmitError::Lightning(
-                "Lightning node lookup unavailable; try again before withdrawing".into(),
-            )),
-        }
     }
 
     /// The claims held, oldest first: a copy of every record with its
@@ -1161,10 +952,8 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
                 // and whether or not this bridge has a payer: a recorded
                 // payout is one a payer could make, and a bridge given a
                 // payer later pays what it recorded before.
-                claim.opening.onchain_script().and_then(|script| {
-                    let min = Payer::minimum_value(script);
-                    (claim.coin().amount.0 < min).then_some(SubmitError::Unpayable { min })
-                })
+                let min = Payer::minimum_value(claim.opening.onchain_script());
+                (claim.coin().amount.0 < min).then_some(SubmitError::Unpayable { min })
             }
             Err(error @ ClaimError::Policy(_)) => Some(SubmitError::Claim(error)),
             Err(error) => return Err(SubmitError::Claim(error)),
@@ -1196,14 +985,6 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
                 }
             }
         }
-        let lightning_error = claim.opening.lightning_invoice().and_then(|invoice| {
-            let Some(lnd) = &self.lightning else {
-                return Some("Lightning withdrawals are disabled".to_string());
-            };
-            parse_lightning_invoice(invoice, Some(lnd.capability().network), now())
-                .err()
-                .map(|e| e.to_string())
-        });
         let key = claim.key();
         let mut store = self.store.lock().unwrap();
         if store.write_failed {
@@ -1213,24 +994,6 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             && store.find(&key).is_none()
         {
             return Err(error);
-        }
-        if store.find(&key).is_none() {
-            if let Some(error) = lightning_error {
-                return Err(SubmitError::Lightning(error));
-            }
-            if let Some(invoice) = claim.opening.lightning_invoice() {
-                let invoice = parse_lightning_invoice(invoice, None, 0)
-                    .map_err(|e| SubmitError::Lightning(e.to_string()))?;
-                if store
-                    .lightning_hashes
-                    .get(&invoice.payment_hash)
-                    .is_some_and(|owner| *owner != key)
-                {
-                    return Err(SubmitError::Lightning(
-                        "this Lightning payment hash belongs to another withdrawal".into(),
-                    ));
-                }
-            }
         }
         let spend = if self.gate.is_some() && store.find(&key).is_none() {
             let nonce = nonce
@@ -1245,7 +1008,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
         };
         if let Some(held) = store.find(&key) {
             match &held.state {
-                ClaimState::Recorded { .. } | ClaimState::LightningPending { .. } => {
+                ClaimState::Recorded { .. } => {
                     return Ok(Acknowledged {
                         key,
                         acknowledgement: held.acknowledgement,
@@ -1309,8 +1072,6 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             received_at,
             state: ClaimState::Acknowledged,
             transaction: None,
-            lightning_node: None,
-            lightning_fee_limit_sats: None,
             completed: None,
             waiting: None,
         });
@@ -1535,27 +1296,19 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
                 }
                 let payout = Payout {
                     key: hex::encode(record.key),
-                    script: hex::encode(record.claim.opening.onchain_script().unwrap_or_default()),
+                    script: hex::encode(record.claim.opening.onchain_script()),
                     value: proof.coin.amount.0,
                     anchor: hex::encode(proof.anchor.digest()),
                     height: landed.expect("counted").height,
                     confirmations,
                     recorded_at: now(),
-                    lightning: None,
                 };
                 // The evidence that authorised this payout, decided again
                 // on every reopen; a completed proof's handoff is its own.
                 if let CoinHandoff::Pending(_) = &record.claim.handoff {
                     completed = Some(*proof);
                 }
-                if record.claim.opening.lightning_invoice().is_some() {
-                    ClaimState::LightningPending {
-                        payout,
-                        reason: None,
-                    }
-                } else {
-                    ClaimState::Recorded { payout }
-                }
+                ClaimState::Recorded { payout }
             }
         };
         let mut store = self.store.lock().unwrap();
@@ -1579,206 +1332,8 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             ClaimState::Recorded { .. } => settled.recorded.push(record.key),
             ClaimState::Expired => settled.expired.push(record.key),
             ClaimState::Rejected { .. } => settled.rejected.push(record.key),
-            ClaimState::LightningPending { .. } => settled.waiting += 1,
             ClaimState::Acknowledged => unreachable!("settled to a settled state"),
         }
-        Ok(())
-    }
-
-    /// Pay finalised Lightning claims, retaining unknown outcomes across
-    /// restarts. A payment hash is reserved by one claim at admission; the
-    /// LND node identity and intent are durable before the first send.
-    pub async fn pay_lightning(&self) -> io::Result<()> {
-        self.pay_lightning_at(now()).await
-    }
-
-    async fn pay_lightning_at(&self, timestamp: u64) -> io::Result<()> {
-        let Some(lnd) = &self.lightning else {
-            return Ok(());
-        };
-        let _one_pass = self.paying.lock().await;
-        // A payout needs no coin handoff or historical paid claims. Copy
-        // only finalised pending destinations and their recovery metadata.
-        let pending: Vec<LightningClaim> = self
-            .store
-            .lock()
-            .unwrap()
-            .records
-            .iter()
-            .filter_map(|record| {
-                let ClaimState::LightningPending { payout, .. } = &record.state else {
-                    return None;
-                };
-                // Never pay a claim this bridge's prover does not decide.
-                if !record.decided(&self.prover, self.uniqueness_window) {
-                    return None;
-                }
-                Some(LightningClaim {
-                    key: record.key,
-                    invoice: record
-                        .claim
-                        .opening
-                        .lightning_invoice()
-                        .expect("Lightning state has invoice")
-                        .to_string(),
-                    value: record.claim.coin().amount.0,
-                    payout: payout.clone(),
-                    lightning_node: record.lightning_node.clone(),
-                    lightning_fee_limit_sats: record.lightning_fee_limit_sats,
-                })
-            })
-            .collect();
-        for record in pending {
-            let payout = &record.payout;
-            let invoice_text = record.invoice.as_str();
-            let invoice = parse_lightning_invoice(invoice_text, Some(lnd.capability().network), 0)
-                .map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "stored Lightning invoice is invalid",
-                    )
-                })?;
-            let fee_limit_sats = record
-                .lightning_fee_limit_sats
-                .unwrap_or(lnd.capability().fee_limit_sats);
-            let lookup = lnd
-                .lookup(&invoice.payment_hash, record.value, fee_limit_sats)
-                .await;
-            let payment = match lookup {
-                Ok(Payment::InFlight) => {
-                    self.lightning_waiting(
-                        &record,
-                        payout,
-                        "Lightning payment is in flight; waiting for settlement",
-                    )?;
-                    continue;
-                }
-                Ok(Payment::Succeeded { .. }) if record.lightning_node.is_none() => {
-                    self.lightning_waiting(&record, payout, "invoice was already paid outside this withdrawal; manual recovery required")?;
-                    continue;
-                }
-                Ok(payment @ Payment::Succeeded { .. }) => payment,
-                Ok(Payment::Missing | Payment::Failed(_)) => {
-                    if invoice.expires_at <= timestamp {
-                        self.lightning_waiting(&record, payout, "Lightning invoice expired unpaid; funds remain in this claim and need operator recovery")?;
-                        continue;
-                    }
-                    if record.lightning_node.is_none() {
-                        let mut store = self.store.lock().unwrap();
-                        store.append(&LogEntry::LightningAttempt {
-                            key: hex::encode(record.key),
-                            node_id: lnd.node_id().to_string(),
-                            fee_limit_sats,
-                        })?;
-                        store
-                            .records
-                            .iter_mut()
-                            .find(|r| r.key == record.key)
-                            .expect("held claim")
-                            .lightning_node = Some(lnd.node_id().to_string());
-                        store
-                            .records
-                            .iter_mut()
-                            .find(|r| r.key == record.key)
-                            .expect("held claim")
-                            .lightning_fee_limit_sats = Some(fee_limit_sats);
-                    }
-                    match lnd
-                        .send(
-                            invoice_text,
-                            &invoice.payment_hash,
-                            record.value,
-                            fee_limit_sats,
-                        )
-                        .await
-                    {
-                        Ok(payment) => payment,
-                        Err(_) => {
-                            self.lightning_waiting(&record, payout, "Lightning payment outcome unknown; checking the node before any retry")?;
-                            continue;
-                        }
-                    }
-                }
-                Err(_) => {
-                    self.lightning_waiting(
-                        &record,
-                        payout,
-                        "Lightning payment lookup unavailable; no new payment submitted",
-                    )?;
-                    continue;
-                }
-            };
-            match payment {
-                Payment::Succeeded { preimage, fee_msat } => {
-                    let mut payout = payout.clone();
-                    payout.recorded_at = timestamp;
-                    payout.lightning = Some(LightningPayout {
-                        invoice: invoice_text.to_string(),
-                        payment_hash: hex::encode(invoice.payment_hash),
-                        preimage,
-                        fee_msat,
-                    });
-                    let state = ClaimState::Recorded { payout };
-                    let mut store = self.store.lock().unwrap();
-                    store.append(&LogEntry::Settled {
-                        key: hex::encode(record.key),
-                        state: state.clone(),
-                        completed: None,
-                    })?;
-                    store
-                        .records
-                        .iter_mut()
-                        .find(|r| r.key == record.key)
-                        .expect("held claim")
-                        .state = state;
-                }
-                Payment::Failed(reason) => {
-                    self.lightning_waiting(
-                        &record,
-                        payout,
-                        &format!("Lightning routing failed ({reason}); retrying this same claim"),
-                    )?;
-                }
-                Payment::InFlight | Payment::Missing => {
-                    self.lightning_waiting(
-                        &record,
-                        payout,
-                        "Lightning payment is pending; checking the node before any retry",
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn lightning_waiting(
-        &self,
-        record: &LightningClaim,
-        payout: &Payout,
-        reason: &str,
-    ) -> io::Result<()> {
-        let state = ClaimState::LightningPending {
-            payout: payout.clone(),
-            reason: Some(reason.to_string()),
-        };
-        let mut store = self.store.lock().unwrap();
-        if store
-            .find(&record.key)
-            .is_some_and(|held| held.state == state)
-        {
-            return Ok(());
-        }
-        store.append(&LogEntry::Settled {
-            key: hex::encode(record.key),
-            state: state.clone(),
-            completed: None,
-        })?;
-        store
-            .records
-            .iter_mut()
-            .find(|r| r.key == record.key)
-            .expect("held claim")
-            .state = state;
         Ok(())
     }
 
@@ -1812,18 +1367,12 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             .iter()
             .filter(|r| {
                 matches!(r.state, ClaimState::Recorded { .. })
-                    && r.claim.opening.onchain_script().is_some()
                     // Never sign a payout this bridge's prover does not decide.
                     && (r.transaction.is_some() || r.decided(&self.prover, self.uniqueness_window))
             })
             .map(|r| RecordedClaim {
                 key: r.key,
-                script: r
-                    .claim
-                    .opening
-                    .onchain_script()
-                    .expect("onchain payout")
-                    .to_vec(),
+                script: r.claim.opening.onchain_script().to_vec(),
                 value: r.claim.coin().amount.0,
                 transaction: r.transaction.clone(),
             })
@@ -2139,16 +1688,6 @@ fn ordinal_of<S: SigilStore>(ledger: &VrpcService<S>, root: &StateRoot) -> Optio
         .checked_sub(1)
 }
 
-/// Only what a Lightning payout pass needs; the handoff remains in Store.
-struct LightningClaim {
-    key: Digest,
-    invoice: String,
-    value: u64,
-    payout: Payout,
-    lightning_node: Option<String>,
-    lightning_fee_limit_sats: Option<u64>,
-}
-
 /// A recorded on-chain payout as the payer reads it.
 struct RecordedClaim {
     key: Digest,
@@ -2183,15 +1722,12 @@ struct StatusResponse {
     gate: Option<GateResponse>,
     claims: usize,
     payouts_recorded: usize,
-    paid: usize,
     /// `recorded`: no L1 transaction is made. `broadcast`: each payout is
     /// a transaction from `address`.
     payouts: &'static str,
     /// The address payouts are made from, when they are broadcast.
     #[serde(skip_serializing_if = "Option::is_none")]
     address: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    lightning: Option<LightningCapability>,
 }
 
 #[derive(Serialize)]
@@ -2237,8 +1773,6 @@ struct AcknowledgedResponse {
 struct RecordResponse {
     key: String,
     script: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    invoice: Option<String>,
     value: u64,
     acknowledgement: String,
     received_at: u64,
@@ -2286,8 +1820,6 @@ struct PublicPayout {
     script: String,
     value: u64,
     recorded_at: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    lightning: Option<LightningPayout>,
 }
 
 impl From<&Payout> for PublicPayout {
@@ -2297,7 +1829,6 @@ impl From<&Payout> for PublicPayout {
             script: payout.script.clone(),
             value: payout.value,
             recorded_at: payout.recorded_at,
-            lightning: payout.lightning.clone(),
         }
     }
 }
@@ -2312,14 +1843,7 @@ enum StateResponse {
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
-    LightningPending {
-        payout: PublicPayout,
-        reason: Option<String>,
-    },
     PayoutRecorded {
-        payout: PublicPayout,
-    },
-    Paid {
         payout: PublicPayout,
     },
     Expired,
@@ -2335,13 +1859,6 @@ impl StateResponse {
         match state {
             ClaimState::Acknowledged => Self::Acknowledged {
                 reason: waiting.map(str::to_string),
-            },
-            ClaimState::LightningPending { payout, reason } => Self::LightningPending {
-                payout: payout.into(),
-                reason: reason.clone(),
-            },
-            ClaimState::Recorded { payout } if payout.lightning.is_some() => Self::Paid {
-                payout: payout.into(),
             },
             ClaimState::Recorded { payout } => Self::PayoutRecorded {
                 payout: payout.into(),
@@ -2366,8 +1883,7 @@ struct PayoutResponse {
 fn record_response<P: AccountProver>(record: &Record<P>) -> RecordResponse {
     RecordResponse {
         key: hex::encode(record.key),
-        script: hex::encode(record.claim.opening.onchain_script().unwrap_or_default()),
-        invoice: record.claim.opening.lightning_invoice().map(str::to_string),
+        script: hex::encode(record.claim.opening.onchain_script()),
         value: record.claim.coin().amount.0,
         acknowledgement: hex::encode(record.acknowledgement.0.serialize()),
         received_at: record.received_at,
@@ -2389,15 +1905,6 @@ where
         .route("/gated-claims", post(submit_gated::<S, P>))
         .route("/tokens", post(tokens::<S, P>))
         .route("/tokens/check", post(check_token::<S, P>))
-        .route("/lightning/check", post(check_lightning::<S, P>))
-        .route(
-            "/lightning/address/{address}",
-            get(lightning_address::<S, P>),
-        )
-        .route(
-            "/lightning/address/{address}/invoice/{sats}",
-            get(lightning_address_invoice::<S, P>),
-        )
         .route("/claims/{key}", get(claim::<S, P>))
         .route("/payouts", get(payouts::<S, P>))
         .with_state(bridge)
@@ -2449,9 +1956,6 @@ where
                 }
                 Err(e) => eprintln!("bridge: settlement failed: {e}"),
             }
-            if let Err(error) = bridge.pay_lightning().await {
-                eprintln!("bridge: Lightning payout pass failed: {error}");
-            }
             match bridge.pay().await {
                 Ok(sent) => {
                     for txid in sent {
@@ -2487,16 +1991,10 @@ where
     let store = bridge.store.lock().unwrap();
     let records = &store.records;
     let config = bridge.config();
-    let (payouts_recorded, paid) =
-        records
-            .iter()
-            .fold((0, 0), |(recorded, paid), record| match &record.state {
-                ClaimState::Recorded { payout } if payout.lightning.is_some() => {
-                    (recorded, paid + 1)
-                }
-                ClaimState::Recorded { .. } => (recorded + 1, paid),
-                _ => (recorded, paid),
-            });
+    let payouts_recorded = records
+        .iter()
+        .filter(|record| matches!(record.state, ClaimState::Recorded { .. }))
+        .count();
     Json(StatusResponse {
         bridge: hex::encode(config.key.public().to_bytes()),
         receipt_key: hex::encode(config.receipt_key.to_bytes()),
@@ -2518,17 +2016,12 @@ where
         }),
         claims: records.len(),
         payouts_recorded,
-        paid,
         payouts: if bridge.payer.is_some() {
             "broadcast"
         } else {
             "recorded"
         },
         address: bridge.payer.as_ref().map(|p| p.address().to_string()),
-        lightning: bridge
-            .lightning
-            .as_ref()
-            .map(|lnd| lnd.capability().clone()),
     })
 }
 
@@ -2569,69 +2062,6 @@ where
     match bridge.check_token(&body).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (StatusCode::FORBIDDEN, e.to_string()).into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-struct LightningCheck {
-    invoice: String,
-    amount: u64,
-}
-
-async fn check_lightning<S, P>(
-    State(bridge): State<SharedBridge<S, P>>,
-    Json(request): Json<LightningCheck>,
-) -> Response
-where
-    S: SigilStore + Send + 'static,
-    P: BridgeProver,
-{
-    match bridge
-        .check_lightning(&request.invoice, request.amount)
-        .await
-    {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()).into_response(),
-    }
-}
-
-/// `GET /lightning/address/{address}`: what the address's service takes.
-async fn lightning_address<S, P>(
-    State(bridge): State<SharedBridge<S, P>>,
-    RoutePath(address): RoutePath<String>,
-) -> Response
-where
-    S: SigilStore + Send + 'static,
-    P: BridgeProver,
-{
-    match bridge.lightning_address(&address).await {
-        Ok(pay) => Json(pay).into_response(),
-        Err(error) => (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()).into_response(),
-    }
-}
-
-/// `GET /lightning/address/{address}/invoice/{sats}`: a checked invoice
-/// of exactly `sats` from the address's service. Marked `no-store`: an
-/// invoice is single-use, and one a shared cache handed two wallets asking
-/// the same amount of the same address would let both spend a coin for a
-/// payout only one claim can have.
-async fn lightning_address_invoice<S, P>(
-    State(bridge): State<SharedBridge<S, P>>,
-    RoutePath((address, sats)): RoutePath<(String, u64)>,
-) -> Response
-where
-    S: SigilStore + Send + 'static,
-    P: BridgeProver,
-{
-    let no_store = [(header::CACHE_CONTROL, "no-store")];
-    match bridge.lightning_address_invoice(&address, sats).await {
-        Ok(invoice) => (no_store, Json(invoice)).into_response(),
-        Err(error) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            no_store,
-            error.to_string(),
-        )
-            .into_response(),
     }
 }
 
@@ -2743,7 +2173,7 @@ where
         .records
         .iter()
         .filter_map(|record| match &record.state {
-            ClaimState::Recorded { payout } if payout.lightning.is_none() => Some(PayoutResponse {
+            ClaimState::Recorded { payout } => Some(PayoutResponse {
                 payout: payout.into(),
                 transaction: TransactionResponse::of(record),
             }),
@@ -2776,409 +2206,6 @@ mod tests {
     const MOCK: Mock = Mock {
         uniqueness_window: B,
     };
-
-    async fn mock_lightning() -> (Lnd, Arc<std::sync::atomic::AtomicUsize>) {
-        mock_lightning_paying(Some("5000")).await
-    }
-
-    /// A node whose payment of the fixture hash succeeds, its HTTP answer
-    /// lost; `amt` is what each send must carry (none for an invoice naming
-    /// its own amount, which LND refuses alongside one).
-    async fn mock_lightning_paying(
-        amt: Option<&'static str>,
-    ) -> (Lnd, Arc<std::sync::atomic::AtomicUsize>) {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        let paid = Arc::new(AtomicBool::new(false));
-        let sends = Arc::new(AtomicUsize::new(0));
-        let preimage = [7u8; 32];
-        use bitcoin::hashes::{Hash, sha256};
-        let hash = sha256::Hash::hash(&preimage).to_byte_array();
-        let lookup_paid = paid.clone();
-        let send_paid = paid.clone();
-        let send_count = sends.clone();
-        let router = Router::new()
-            .route("/v2/router/track/{hash}", get(move || {
-                let paid = lookup_paid.clone();
-                async move {
-                    if !paid.load(Ordering::SeqCst) { return StatusCode::NOT_FOUND.into_response(); }
-                    Json(serde_json::json!({"result":{"payment_hash":hex::encode(hash),"value_msat":"5000000","payment_preimage":hex::encode(preimage),"fee_msat":"1000","status":"SUCCEEDED"}})).into_response()
-                }
-            }))
-            .route("/v2/router/send", post(move |Json(request): Json<serde_json::Value>| {
-                let paid = send_paid.clone();
-                let sends = send_count.clone();
-                async move {
-                    assert_eq!(request.get("amt").and_then(|a| a.as_str()), amt);
-                    assert_eq!(request["fee_limit_sat"], "10");
-                    assert_eq!(request["no_inflight_updates"], true);
-                    sends.fetch_add(1, Ordering::SeqCst);
-                    paid.store(true, Ordering::SeqCst);
-                    // The payment succeeded but its HTTP response was lost.
-                    StatusCode::SERVICE_UNAVAILABLE
-                }
-            }));
-        let url = crate::testing::spawn_router(router).await;
-        (Lnd::test_at(&url, bitcoin::Network::Signet), sends)
-    }
-
-    #[tokio::test]
-    async fn lightning_waits_for_depth_and_recovers_a_lost_success_after_restart() {
-        use std::sync::atomic::Ordering;
-        let (lnd, sends) = mock_lightning().await;
-        let invoice = glass_core::testing::lightning_invoice(
-            bitcoin::Network::Signet,
-            [7u8; 32],
-            now(),
-            3_600,
-            None,
-        );
-        let opening = WithdrawalOpening::Lightning {
-            invoice: invoice.clone(),
-            salt: [1; 32],
-        };
-        let second_opening = WithdrawalOpening::Lightning {
-            invoice: invoice.clone(),
-            salt: [2; 32],
-        };
-        let coin = Coin {
-            identifier: [1; 32],
-            recipient: opening.commitment(),
-            amount: Value(5_000),
-            anchor: StateRoot::empty(),
-        };
-        let second_coin = Coin {
-            identifier: [2; 32],
-            recipient: second_opening.commitment(),
-            amount: Value(5_000),
-            anchor: StateRoot::empty(),
-        };
-        let (ledger, pending, sigil_bundle) = sender(&[coin, second_coin], 0);
-        let (_, other_pending, _) = sender(&[coin, second_coin], 1);
-        let nullifier = pending.nullifier();
-        let ledger = Arc::new(Mutex::new(ledger));
-        let index = PublicationIndex::default();
-        let dir = temp_dir("lightning-recovery");
-        let bridge = Bridge::open(config(2), ledger.clone(), index.clone(), Some(&dir))
-            .await
-            .unwrap()
-            .with_lightning(lnd.clone())
-            .unwrap();
-        bridge.check_lightning(&invoice, 5_000).await.unwrap();
-        let claim = WithdrawalClaim {
-            handoff: CoinHandoff::Pending(Box::new(pending)),
-            opening,
-        };
-        bridge.submit(claim.clone()).await.unwrap();
-        assert!(bridge.check_lightning(&invoice, 5_000).await.is_err());
-        let duplicate = WithdrawalClaim {
-            handoff: CoinHandoff::Pending(Box::new(other_pending)),
-            opening: second_opening,
-        };
-        assert!(matches!(
-            bridge.submit(duplicate).await,
-            Err(SubmitError::Lightning(_))
-        ));
-        bridge.pay_lightning().await.unwrap();
-        assert_eq!(sends.load(Ordering::SeqCst), 0);
-        ledger.lock().await.ingest_block(2, [sigil_bundle]);
-        let root = ledger.lock().await.inclusion(nullifier).unwrap().root;
-        land(&index, 2, root, nullifier);
-        bridge.settle().await.unwrap();
-        bridge.pay_lightning().await.unwrap();
-        assert_eq!(sends.load(Ordering::SeqCst), 0, "below required depth");
-        ledger
-            .lock()
-            .await
-            .ingest_block(3, [bundle(&[sigil(2_000_000)])]);
-        bridge.settle().await.unwrap();
-        assert!(matches!(
-            bridge.record(&claim.key()).unwrap().state,
-            ClaimState::LightningPending { .. }
-        ));
-        bridge.pay_lightning().await.unwrap();
-        assert_eq!(sends.load(Ordering::SeqCst), 1);
-        let waiting = bridge.record(&claim.key()).unwrap();
-        let response = serde_json::to_value(record_response(&waiting)).unwrap();
-        assert_eq!(response["state"], "lightning_pending");
-        assert!(response["payout"].get("lightning").is_none());
-        assert_eq!(waiting.lightning_node.as_deref(), Some(lnd.node_id()));
-        drop(bridge);
-        let bridge = Bridge::open(config(2), ledger, index, Some(&dir))
-            .await
-            .unwrap()
-            .with_lightning(lnd)
-            .unwrap();
-        // Expiry does not hide an earlier successful payment from recovery.
-        bridge.pay_lightning_at(now() + 7_200).await.unwrap();
-        let response =
-            serde_json::to_value(record_response(&bridge.record(&claim.key()).unwrap())).unwrap();
-        assert_eq!(response["state"], "paid");
-        let proof = &response["payout"]["lightning"];
-        assert_eq!(proof["invoice"], invoice);
-        assert_eq!(proof["preimage"], hex::encode([7u8; 32]));
-        assert_eq!(proof["fee_msat"], 1_000);
-        assert_eq!(
-            sends.load(Ordering::SeqCst),
-            1,
-            "no resend after lost success"
-        );
-        assert!(!bridge.submit(claim).await.unwrap().new);
-        bridge.pay_lightning().await.unwrap();
-        assert_eq!(sends.load(Ordering::SeqCst), 1);
-        drop(bridge);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn an_invoice_naming_the_coins_amount_is_paid_without_another() {
-        use std::sync::atomic::Ordering;
-        let (lnd, sends) = mock_lightning_paying(None).await;
-        // What a Lightning address's LNURL-pay service hands out: an invoice
-        // for exactly the amount asked, 5_000 sats.
-        let invoice = glass_core::testing::lightning_invoice(
-            bitcoin::Network::Signet,
-            [7u8; 32],
-            now(),
-            3_600,
-            Some(5_000_000),
-        );
-        let opening = WithdrawalOpening::Lightning {
-            invoice: invoice.clone(),
-            salt: [1; 32],
-        };
-        let wrong_opening = WithdrawalOpening::Lightning {
-            invoice: invoice.clone(),
-            salt: [2; 32],
-        };
-        let coin = Coin {
-            identifier: [1; 32],
-            recipient: opening.commitment(),
-            amount: Value(5_000),
-            anchor: StateRoot::empty(),
-        };
-        let wrong_coin = Coin {
-            identifier: [2; 32],
-            recipient: wrong_opening.commitment(),
-            amount: Value(4_000),
-            anchor: StateRoot::empty(),
-        };
-        let (ledger, pending, sigil_bundle) = sender(&[coin, wrong_coin], 0);
-        let (_, wrong_pending, _) = sender(&[coin, wrong_coin], 1);
-        let nullifier = pending.nullifier();
-        let ledger = Arc::new(Mutex::new(ledger));
-        let index = PublicationIndex::default();
-        let dir = temp_dir("lightning-amounted");
-        let bridge = Bridge::open(config(2), ledger.clone(), index.clone(), Some(&dir))
-            .await
-            .unwrap()
-            .with_lightning(lnd)
-            .unwrap();
-        assert!(matches!(
-            bridge.check_lightning(&invoice, 4_000).await,
-            Err(SubmitError::Lightning(reason)) if reason.contains("different amount")
-        ));
-        bridge.check_lightning(&invoice, 5_000).await.unwrap();
-        let wrong = WithdrawalClaim {
-            handoff: CoinHandoff::Pending(Box::new(wrong_pending)),
-            opening: wrong_opening,
-        };
-        assert!(
-            bridge.submit(wrong).await.is_err(),
-            "a coin of another amount is never admitted for the invoice"
-        );
-        let claim = WithdrawalClaim {
-            handoff: CoinHandoff::Pending(Box::new(pending)),
-            opening,
-        };
-        bridge.submit(claim.clone()).await.unwrap();
-        ledger.lock().await.ingest_block(2, [sigil_bundle]);
-        let root = ledger.lock().await.inclusion(nullifier).unwrap().root;
-        land(&index, 2, root, nullifier);
-        ledger
-            .lock()
-            .await
-            .ingest_block(3, [bundle(&[sigil(2_000_000)])]);
-        bridge.settle().await.unwrap();
-        bridge.pay_lightning().await.unwrap();
-        assert_eq!(
-            sends.load(Ordering::SeqCst),
-            1,
-            "sent with no amount of its own"
-        );
-        bridge.pay_lightning().await.unwrap();
-        let ClaimState::Recorded { payout } = bridge.record(&claim.key()).unwrap().state else {
-            panic!("the lost success is found by lookup")
-        };
-        assert_eq!(payout.value, 5_000);
-        assert_eq!(payout.lightning.unwrap().invoice, invoice);
-        drop(bridge);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn lightning_addresses_resolve_through_the_bridge_only_with_lightning() {
-        const METADATA: &str = r#"[["text/plain","Sats for refund"]]"#;
-        let service = Router::new()
-            .route(
-                "/.well-known/lnurlp/refund",
-                get(|| async {
-                    Json(serde_json::json!({"tag":"payRequest","callback":"http://pay.test/cb","minSendable":1_000,"maxSendable":20_000_000,"metadata":METADATA}))
-                }),
-            )
-            .route(
-                "/cb",
-                get(|axum::extract::RawQuery(query): axum::extract::RawQuery| async move {
-                    let msat: u64 = query.unwrap().strip_prefix("amount=").unwrap().parse().unwrap();
-                    use bitcoin::hashes::{Hash, sha256};
-                    let pr = lightning_invoice::InvoiceBuilder::new(lightning_invoice::Currency::Signet)
-                        .description_hash(sha256::Hash::hash(METADATA.as_bytes()))
-                        .payment_hash(sha256::Hash::hash(&[5u8; 32]))
-                        .payment_secret(lightning_invoice::PaymentSecret([8u8; 32]))
-                        .duration_since_epoch(Duration::from_secs(now()))
-                        .expiry_time(Duration::from_secs(3_600))
-                        .min_final_cltv_expiry_delta(18)
-                        .amount_milli_satoshis(msat)
-                        .build_signed(|m| {
-                            secp256k1::SECP256K1.sign_ecdsa_recoverable(m, &SecretKey::from_slice(&[9u8; 32]).unwrap())
-                        })
-                        .unwrap()
-                        .to_string();
-                    Json(serde_json::json!({ "pr": pr }))
-                }),
-            );
-        let url = crate::testing::spawn_router(service).await;
-        let lnurl =
-            crate::lnurl::Lnurl::test_at(url.trim_start_matches("http://").parse().unwrap());
-        let coin = Coin {
-            identifier: [1; 32],
-            recipient: glass_core::resource::id::Address([1; 32]),
-            amount: Value(5_000),
-            anchor: StateRoot::empty(),
-        };
-        let ledger = Arc::new(Mutex::new(sender(&[coin], 0).0));
-        let dir = temp_dir("lightning-address");
-        let without = Bridge::open(
-            config(2),
-            ledger.clone(),
-            PublicationIndex::default(),
-            Some(&dir),
-        )
-        .await
-        .unwrap()
-        .with_lnurl(lnurl.clone());
-        assert!(matches!(
-            without.lightning_address("refund@pay.test").await,
-            Err(SubmitError::Lightning(reason)) if reason.contains("disabled")
-        ));
-        drop(without);
-        let (lnd, _) = mock_lightning_paying(None).await;
-        let bridge = Arc::new(
-            Bridge::open(config(2), ledger, PublicationIndex::default(), Some(&dir))
-                .await
-                .unwrap()
-                .with_lightning(lnd)
-                .unwrap()
-                .with_lnurl(lnurl),
-        );
-        let base = crate::testing::spawn_router(router(bridge.clone())).await;
-        let get = |uri: &str| {
-            let url = format!("{base}{uri}");
-            async move {
-                let response = reqwest::get(url).await.unwrap();
-                let cache = response
-                    .headers()
-                    .get(reqwest::header::CACHE_CONTROL)
-                    .map(|value| value.to_str().unwrap().to_owned());
-                (response.status(), response.text().await.unwrap(), cache)
-            }
-        };
-        let (status, body, _) = get("/lightning/address/refund%40pay.test").await;
-        assert_eq!(status, StatusCode::OK);
-        let pay: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(pay["address"], "refund@pay.test");
-        assert_eq!(pay["min_msat"], 1_000);
-        assert_eq!(pay["max_msat"], 20_000_000);
-        assert_eq!(pay["metadata"], METADATA);
-        assert!(
-            pay.get("callback").is_none(),
-            "the callback stays with the bridge"
-        );
-        let (status, body, cache) = get("/lightning/address/refund%40pay.test/invoice/2000").await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        assert_eq!(
-            cache.as_deref(),
-            Some("no-store"),
-            "a single-use invoice is never cached"
-        );
-        let got: serde_json::Value = serde_json::from_str(&body).unwrap();
-        let info = parse_lightning_invoice(got["invoice"].as_str().unwrap(), None, 0).unwrap();
-        assert_eq!(info.amount_msat, Some(2_000_000));
-        // The bridge's own policy applies before the service is asked.
-        let (status, body, cache) = get("/lightning/address/refund%40pay.test/invoice/999").await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(cache.as_deref(), Some("no-store"));
-        assert!(body.contains("1000"), "{body}");
-        let (status, _, _) = get("/lightning/address/someone%40127.0.0.1").await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        drop(bridge);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn an_expired_lightning_invoice_stays_unpaid_and_visible() {
-        use std::sync::atomic::Ordering;
-        let (lnd, sends) = mock_lightning().await;
-        let timestamp = now();
-        let invoice = glass_core::testing::lightning_invoice(
-            bitcoin::Network::Signet,
-            [7u8; 32],
-            timestamp,
-            3_600,
-            None,
-        );
-        let opening = WithdrawalOpening::Lightning {
-            invoice,
-            salt: [1; 32],
-        };
-        let coin = Coin {
-            identifier: [1; 32],
-            recipient: opening.commitment(),
-            amount: Value(5_000),
-            anchor: StateRoot::empty(),
-        };
-        let (ledger, pending, sigil_bundle) = sender(&[coin], 0);
-        let nullifier = pending.nullifier();
-        let ledger = Arc::new(Mutex::new(ledger));
-        let index = PublicationIndex::default();
-        let dir = temp_dir("lightning-expiry");
-        let bridge = Bridge::open(config(1), ledger.clone(), index.clone(), Some(&dir))
-            .await
-            .unwrap()
-            .with_lightning(lnd.clone())
-            .unwrap();
-        let claim = WithdrawalClaim {
-            handoff: CoinHandoff::Pending(Box::new(pending)),
-            opening,
-        };
-        bridge.submit(claim.clone()).await.unwrap();
-        ledger.lock().await.ingest_block(2, [sigil_bundle]);
-        let root = ledger.lock().await.inclusion(nullifier).unwrap().root;
-        land(&index, 2, root, nullifier);
-        bridge.settle().await.unwrap();
-        bridge.pay_lightning_at(timestamp + 3_600).await.unwrap();
-        assert_eq!(sends.load(Ordering::SeqCst), 0);
-        drop(bridge);
-        let reopened = Bridge::open(config(1), ledger, index, Some(&dir))
-            .await
-            .unwrap()
-            .with_lightning(lnd)
-            .unwrap();
-        assert!(
-            matches!(reopened.record(&claim.key()).unwrap().state, ClaimState::LightningPending { reason: Some(reason), .. } if reason.contains("expired unpaid"))
-        );
-        drop(reopened);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 
     /// A completed proof whose anchor has no complete publication indexed
     /// says what it waits for, costs one verification however long it
@@ -3315,10 +2342,12 @@ mod tests {
         assert!(
             matches!(Store::<Mock>::open(Some(&dir), &MOCK, B), Err(error) if error.kind() == io::ErrorKind::InvalidData && error.to_string().contains("older bridge store format"))
         );
-        std::fs::write(dir.join(FORMAT_FILE), b"1\n").unwrap();
-        assert!(
-            matches!(Store::<Mock>::open(Some(&dir), &MOCK, B), Err(error) if error.kind() == io::ErrorKind::InvalidData && error.to_string().contains("incompatible bridge store format"))
-        );
+        for older in [b"1\n", b"2\n", b"3\n"] {
+            std::fs::write(dir.join(FORMAT_FILE), older).unwrap();
+            assert!(
+                matches!(Store::<Mock>::open(Some(&dir), &MOCK, B), Err(error) if error.kind() == io::ErrorKind::InvalidData && error.to_string().contains("incompatible bridge store format"))
+            );
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3583,8 +2612,6 @@ mod tests {
             received_at: 0,
             state: ClaimState::Acknowledged,
             transaction: None,
-            lightning_node: None,
-            lightning_fee_limit_sats: None,
             completed: None,
             waiting: None,
         });
@@ -3691,7 +2718,7 @@ mod tests {
         let signed = payer()
             .build(
                 &[(OutPoint::new(Txid::from_byte_array([1; 32]), 0), 5_100)],
-                claim.opening.onchain_script().unwrap(),
+                claim.opening.onchain_script(),
                 5_000,
                 &claim.key(),
             )
@@ -3879,7 +2906,7 @@ mod tests {
         let parent = payer()
             .build(
                 &[(OutPoint::new(Txid::from_byte_array([1; 32]), 0), 20_000)],
-                claims[1].opening.onchain_script().unwrap(),
+                claims[1].opening.onchain_script(),
                 5_000,
                 &claims[1].key(),
             )
@@ -3887,7 +2914,7 @@ mod tests {
         let child = payer()
             .build(
                 &[(OutPoint::new(parent.txid(), 2), 15_000)],
-                claims[0].opening.onchain_script().unwrap(),
+                claims[0].opening.onchain_script(),
                 5_000,
                 &claims[0].key(),
             )
@@ -3895,7 +2922,7 @@ mod tests {
         let conflict = payer()
             .build(
                 &[(OutPoint::new(Txid::from_byte_array([2; 32]), 0), 10_000)],
-                claims[2].opening.onchain_script().unwrap(),
+                claims[2].opening.onchain_script(),
                 5_000,
                 &claims[2].key(),
             )
@@ -5095,10 +4122,8 @@ mod tests {
                 assert_eq!(recovered.state, paid_record.state);
 
                 let mut wrong_opening = retry.clone();
-                match &mut wrong_opening.opening {
-                    WithdrawalOpening::Onchain { salt, .. }
-                    | WithdrawalOpening::Lightning { salt, .. } => salt[0] ^= 1,
-                };
+                let WithdrawalOpening::Onchain { salt, .. } = &mut wrong_opening.opening;
+                salt[0] ^= 1;
                 assert_eq!(
                     bridge.submit(wrong_opening).await,
                     Err(SubmitError::Claim(ClaimError::WrongOpening))
@@ -5265,7 +4290,6 @@ mod tests {
     #[tokio::test]
     async fn a_log_reopens_only_under_a_prover_that_decides_its_claims() {
         use glass_core::testing::Shim;
-        use std::sync::atomic::Ordering;
         let accepting = Shim {
             mock: MOCK,
             rejects: false,
@@ -5277,24 +4301,7 @@ mod tests {
             rejects: true,
             ..accepting
         };
-        let (lnd, sends) = mock_lightning().await;
-        let invoice = glass_core::testing::lightning_invoice(
-            bitcoin::Network::Signet,
-            [8u8; 32],
-            now(),
-            3_600,
-            None,
-        );
-        let opening = WithdrawalOpening::Lightning {
-            invoice,
-            salt: [8; 32],
-        };
-        let coin = Coin {
-            identifier: [8; 32],
-            recipient: opening.commitment(),
-            amount: Value(5_000),
-            anchor: StateRoot::empty(),
-        };
+        let (opening, coin) = withdrawal(p2wpkh(8), 8, 5_000, 8);
         let (ledger, pending, sigil_bundle) = sender(&[coin], 0);
         let nullifier = pending.nullifier();
         let ledger = Arc::new(Mutex::new(ledger));
@@ -5302,8 +4309,6 @@ mod tests {
         let dir = temp_dir("prover-bound-log");
         let mock = Bridge::open(config(1), ledger.clone(), index.clone(), Some(&dir))
             .await
-            .unwrap()
-            .with_lightning(lnd.clone())
             .unwrap();
         let claim = WithdrawalClaim {
             handoff: CoinHandoff::Pending(Box::new(pending)),
@@ -5319,7 +4324,7 @@ mod tests {
         mock.settle().await.unwrap();
         assert!(matches!(
             mock.record(&claim.key()).unwrap().state,
-            ClaimState::LightningPending { .. }
+            ClaimState::Recorded { .. }
         ));
         drop(mock);
 
@@ -5356,19 +4361,17 @@ mod tests {
         .await;
         assert!(matches!(refused, Err(error) if of_another_verifier(&error)));
 
-        // Nor does a bridge pay a claim its prover has since come to reject,
-        // the completed coin proof included.
-        let mut accepted =
-            Bridge::open_with_prover(config(1), accepting, ledger, index, Some(&dir))
-                .await
-                .unwrap()
-                .with_lightning(lnd)
-                .unwrap();
-        assert!(accepted.record(&claim.key()).unwrap().completed.is_some());
+        // Nor does a bridge sign a payout for a claim its prover has since
+        // come to reject, the completed coin proof included ([`Bridge::pay`]
+        // signs only claims that `decided`).
+        let accepted = Bridge::open_with_prover(config(1), accepting, ledger, index, Some(&dir))
+            .await
+            .unwrap();
+        let record = accepted.record(&claim.key()).unwrap();
+        assert!(record.completed.is_some());
+        assert!(record.decided(&accepting, accepted.uniqueness_window));
         for prover in [rejecting, coin_rejecting] {
-            accepted.prover = prover;
-            accepted.pay_lightning().await.unwrap();
-            assert_eq!(sends.load(Ordering::SeqCst), 0);
+            assert!(!record.decided(&prover, accepted.uniqueness_window));
         }
         drop(accepted);
         std::fs::remove_dir_all(dir).unwrap();
@@ -5722,7 +4725,7 @@ mod tests {
         };
         let status = get("status".into()).await;
         assert_eq!(status["payouts_recorded"], 1);
-        assert_eq!(status["paid"], 0);
+        assert!(status.get("paid").is_none(), "no Lightning payment count");
         let payouts = get("payouts".into()).await;
         let listed = payouts[0].as_object().unwrap();
         let mut fields: Vec<_> = listed.keys().map(String::as_str).collect();
@@ -6367,10 +5370,8 @@ mod tests {
                     .unwrap();
                 // Holding the key relaxes nothing but the policy.
                 let mut wrong_opening = replacement.clone();
-                match &mut wrong_opening.opening {
-                    WithdrawalOpening::Onchain { salt, .. }
-                    | WithdrawalOpening::Lightning { salt, .. } => salt[0] ^= 1,
-                };
+                let WithdrawalOpening::Onchain { salt, .. } = &mut wrong_opening.opening;
+                salt[0] ^= 1;
                 assert_eq!(
                     bridge.submit(wrong_opening).await,
                     Err(SubmitError::Claim(ClaimError::WrongOpening))

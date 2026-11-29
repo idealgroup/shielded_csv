@@ -54,7 +54,9 @@ pub const UNIQUENESS_WINDOW: u32 = 10000;
 // blind)`: a coin pays it and the receive relation takes no key. `H_addr(Q,
 // b)` only names the courier mailbox.
 // Version 21 removes the finalised index from account commitments.
-pub const CONSENSUS_VERSION: u32 = 21;
+// Version 22 removes the Lightning withdrawal opening, its claim encoding and
+// hash domain 0x12; on-chain withdrawal hashes are unchanged.
+pub const CONSENSUS_VERSION: u32 = 22;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);

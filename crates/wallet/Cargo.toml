@@ -18,7 +18,7 @@ reqwest.workspace = true
 # ASCII hostnames only, which keeps ~100 KB of Unicode tables out of the
 # browser wallet. Proof-service URLs are configured, and ASCII.
 idna_adapter = "=1.0.0"
-futures-util = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 bip39.workspace = true
 bech32.workspace = true
 privacypass.workspace = true

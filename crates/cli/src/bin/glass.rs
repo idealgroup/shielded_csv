@@ -4,11 +4,13 @@
 //! glass node   --config glass_coins.toml   # run the services
 //! glass wallet --config glass_coins.toml … # drive an account
 //! glass faucet --config glass_coins.toml   # pay new users
+//! glass lightning   --config glass_coins.toml   # pay Lightning for coins
 //! ```
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use glass_cli::faucet::FaucetArgs;
+use glass_cli::lightning::LightningArgs;
 use glass_cli::wallet::WalletArgs;
 use glass_node::cli::NodeArgs;
 
@@ -32,6 +34,9 @@ enum Command {
     /// Pay new users from a wallet of its own: once a day per social login
     /// during a campaign, for which the login signs in once.
     Faucet(FaucetArgs),
+    /// Pay Lightning for Glass coins paid to a wallet of its own, and pay
+    /// the coins back when Lightning fails.
+    Lightning(LightningArgs),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -52,6 +57,10 @@ fn main() -> anyhow::Result<()> {
             .enable_all()
             .build()?
             .block_on(glass_cli::faucet::run(args)),
+        Command::Lightning(args) => tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(glass_cli::lightning::run(args)),
         Command::Wallet(args) => glass_cli::wallet::run(
             args,
             matches

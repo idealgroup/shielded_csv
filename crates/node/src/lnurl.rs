@@ -1,12 +1,11 @@
-//! Lightning addresses (LUD-16) resolved through LNURL-pay (LUD-06) on a
-//! wallet's behalf, for wallets that cannot ask the payee's service
-//! themselves: a browser can read a service only when its CORS headers are
-//! valid, and lnurl.mutinynet.com sends `Access-Control-Allow-Origin` twice,
-//! which every browser rejects.
+//! Lightning addresses (LUD-16) resolved through LNURL-pay (LUD-06) by the
+//! Lightning payout service (`glass lightning`): it fetches a fresh invoice from the
+//! address's service for every payment attempt, so a wallet, a browser one
+//! included, never has to ask the payee's service itself (a browser can read
+//! a service only when its CORS headers are valid, and lnurl.mutinynet.com
+//! sends `Access-Control-Allow-Origin` twice, which every browser rejects).
 //!
-//! The bridge sees the invoice either way (`POST /lightning/check`, then the
-//! claim), so fetching it adds only the address's name and the moment it
-//! was asked for. What the bridge fetches is confined so it cannot be used
+//! What the Lightning payout service fetches is confined so it cannot be used
 //! to reach anything else: HTTPS on the default port only, a domain name
 //! (never an IP literal) that resolves to public addresses only, no
 //! redirects, the pay request at `/.well-known/lnurlp/{name}` and its
@@ -18,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bitcoin::Network;
-use glass_core::claim::withdrawal::parse_lightning_invoice;
+use glass_core::lightning::parse_lightning_invoice;
 use glass_core::resource::value::Value as Sats;
 use serde::Serialize;
 use serde_json::Value;
@@ -30,7 +29,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// JSON array of descriptions and an optional small image.
 const MAX_METADATA: usize = 32 * 1024;
 
-/// What an address's service takes, as the bridge relays it.
+/// What an address's service takes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PayRequest {
     /// The address, lower-cased.
@@ -95,7 +94,7 @@ impl Lnurl {
         ))
         .map_err(|_| "not a Lightning address")?;
         let body = self.get(url, &address).await?;
-        let fail = || format!("{address} is not a Lightning address this bridge can pay");
+        let fail = || format!("{address} is not a Lightning address this service can pay");
         if body.get("tag").and_then(Value::as_str) != Some("payRequest") {
             return Err(fail());
         }
@@ -125,15 +124,16 @@ impl Lnurl {
     }
 
     /// Ask `address`'s service for an invoice of exactly `sats`, and check
-    /// it: signed, of `network`, with ten minutes of lifetime left at `now`,
-    /// naming exactly `sats`, and committing (when it does by hash) to the
-    /// service's metadata.
+    /// it: signed, of `network`, with `min_lifetime` seconds of lifetime left
+    /// at `now`, naming exactly `sats`, and committing (when it does by hash)
+    /// to the service's metadata.
     pub async fn invoice(
         &self,
         address: &str,
         sats: u64,
         network: Network,
         now: u64,
+        min_lifetime: u64,
     ) -> Result<AddressInvoice, String> {
         let pay = self.pay_request(address).await?;
         let msat = sats.checked_mul(1_000).ok_or("the amount overflows")?;
@@ -160,8 +160,13 @@ impl Lnurl {
             .and_then(Value::as_str)
             .ok_or_else(|| format!("{} sent no invoice", pay.address))?;
         let info = parse_lightning_invoice(pr, Some(network), now)
-            .and_then(|info| info.check_lifetime(now).map(|()| info))
             .map_err(|e| format!("{}: {e}", pay.address))?;
+        if info.expires_at.saturating_sub(now) < min_lifetime {
+            return Err(format!(
+                "{}: the Lightning invoice expires too soon",
+                pay.address
+            ));
+        }
         info.check_amount(Sats(sats))
             .map_err(|_| format!("{} sent an invoice for another amount", pay.address))?;
         if info.amount_msat.is_none() {
@@ -318,7 +323,7 @@ pub fn is_public(ip: IpAddr) -> bool {
 }
 
 /// Resolves a name only when every address it has is public, so a name
-/// pointing at the bridge's own network is refused outright.
+/// pointing at the service's own network is refused outright.
 struct PublicResolver;
 
 impl reqwest::dns::Resolve for PublicResolver {
@@ -407,6 +412,8 @@ mod tests {
     }
 
     const NOW: u64 = 1_700_000_100;
+    /// Lifetime the tests ask of a fetched invoice.
+    const LIFETIME: u64 = 600;
 
     #[tokio::test]
     async fn an_address_resolves_and_gives_a_checked_invoice_for_the_amount() {
@@ -423,7 +430,7 @@ mod tests {
         assert_eq!((pay.min_msat, pay.max_msat), (1_000, 50_000));
         assert_eq!(pay.metadata, METADATA);
         let got = lnurl
-            .invoice("refund@pay.test", 21, Network::Signet, NOW)
+            .invoice("refund@pay.test", 21, Network::Signet, NOW, LIFETIME)
             .await
             .unwrap();
         let info = parse_lightning_invoice(&got.invoice, None, 0).unwrap();
@@ -432,21 +439,27 @@ mod tests {
         for (sats, reason) in [(0, "takes at least 1 sats"), (51, "takes at most 50 sats")] {
             assert_eq!(
                 lnurl
-                    .invoice("refund@pay.test", sats, Network::Signet, NOW)
+                    .invoice("refund@pay.test", sats, Network::Signet, NOW, LIFETIME)
                     .await,
                 Err(format!("refund@pay.test {reason}"))
             );
         }
         assert!(
             lnurl
-                .invoice("refund@pay.test", 21, Network::Bitcoin, NOW)
+                .invoice("refund@pay.test", 21, Network::Bitcoin, NOW, LIFETIME)
                 .await
                 .unwrap_err()
                 .contains("another network")
         );
         assert!(
             lnurl
-                .invoice("refund@pay.test", 21, Network::Signet, NOW + 3_000)
+                .invoice(
+                    "refund@pay.test",
+                    21,
+                    Network::Signet,
+                    NOW + 3_000,
+                    LIFETIME
+                )
                 .await
                 .unwrap_err()
                 .contains("expires too soon")
@@ -482,7 +495,7 @@ mod tests {
         ] {
             let lnurl = service("http://pay.test/invoice", answer).await;
             let error = lnurl
-                .invoice("refund@pay.test", 21, Network::Signet, NOW)
+                .invoice("refund@pay.test", 21, Network::Signet, NOW, LIFETIME)
                 .await
                 .unwrap_err();
             assert!(error.contains(reason), "{error}");
@@ -502,7 +515,7 @@ mod tests {
             let lnurl = service(callback, |_| unreachable!()).await;
             assert_eq!(
                 lnurl.pay_request("refund@pay.test").await,
-                Err("refund@pay.test is not a Lightning address this bridge can pay".into()),
+                Err("refund@pay.test is not a Lightning address this service can pay".into()),
                 "{callback}"
             );
         }
@@ -513,7 +526,7 @@ mod tests {
         .await;
         assert!(
             lnurl
-                .invoice("refund@pay.test", 21, Network::Signet, NOW)
+                .invoice("refund@pay.test", 21, Network::Signet, NOW, LIFETIME)
                 .await
                 .is_ok()
         );
@@ -598,7 +611,13 @@ mod tests {
             .unwrap()
             .as_secs();
         let got = Lnurl::new()
-            .invoice("refund@lnurl.mutinynet.com", 21, Network::Signet, now)
+            .invoice(
+                "refund@lnurl.mutinynet.com",
+                21,
+                Network::Signet,
+                now,
+                LIFETIME,
+            )
             .await
             .unwrap();
         let info = parse_lightning_invoice(&got.invoice, Some(Network::Signet), now).unwrap();

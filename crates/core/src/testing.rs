@@ -12,7 +12,7 @@ use crate::resource::id::{ID, IDSeed, PrivateKey, PublicKey};
 use crate::validator::{AttestedRoot, ValidatorKey};
 use crate::vrpc::{FullVrpc, VrpcConfig};
 
-/// A deterministic signed BOLT11 invoice for withdrawal integration tests.
+/// A deterministic signed BOLT11 invoice for Lightning payout tests.
 /// `None` leaves the amount for the payer; the payment hash is SHA256 of
 /// `preimage`. Testnet3 and testnet4 share BOLT11's testnet currency prefix.
 pub fn lightning_invoice(
@@ -21,6 +21,26 @@ pub fn lightning_invoice(
     timestamp: u64,
     expiry: u64,
     amount_msat: Option<u64>,
+) -> String {
+    lightning_invoice_described(
+        network,
+        preimage,
+        timestamp,
+        expiry,
+        amount_msat,
+        "Glass Coins withdrawal fixture",
+    )
+}
+
+/// [`lightning_invoice`] with `description`, which sets how long the
+/// invoice is.
+pub fn lightning_invoice_described(
+    network: crate::claim::withdrawal::L1Network,
+    preimage: crate::hash::Digest,
+    timestamp: u64,
+    expiry: u64,
+    amount_msat: Option<u64>,
+    description: &str,
 ) -> String {
     use bitcoin::hashes::Hash;
     use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
@@ -32,7 +52,7 @@ pub fn lightning_invoice(
         bitcoin::Network::Regtest => Currency::Regtest,
     };
     let mut builder = InvoiceBuilder::new(currency)
-        .description("Glass Coins withdrawal fixture".to_owned())
+        .description(description.to_owned())
         .payment_hash(bitcoin::hashes::sha256::Hash::hash(&preimage))
         .payment_secret(PaymentSecret([8u8; 32]))
         .duration_since_epoch(Duration::from_secs(timestamp))

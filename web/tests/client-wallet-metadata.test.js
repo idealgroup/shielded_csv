@@ -320,6 +320,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       if (name === "./demo.js") return { startingBalance: () => 0 };
       if (name === "./faucet-providers.js") return require("../client/src/faucet-providers.js");
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
+      if (name === "./lightning.js") return require("../client/src/lightning.js");
       if (name === "./metrics.js") return { milestone() {} };
       if (name === "./previous-network.js") return require("../client/src/previous-network.js");
       if (name === "./publication-retry.js") return { createPublicationRetries: () => ({}) };

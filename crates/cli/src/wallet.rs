@@ -150,6 +150,10 @@ pub struct NetworkArgs {
     /// bridge's acknowledgement against it. Defaults to `[bridge] pubkey`.
     #[arg(long)]
     bridge_key: Option<String>,
+    /// Lightning payout REST endpoint: where `withdraw` pays Lightning
+    /// through. Defaults to `[lightning] addr`.
+    #[arg(long)]
+    lightning: Option<String>,
 }
 
 impl NetworkArgs {
@@ -203,6 +207,7 @@ impl NetworkArgs {
                 .or(file.bridge.pubkey.clone())
                 .map(|key| parse_key("--bridge-key", &key))
                 .transpose()?,
+            lightning: self.lightning.or(file.wallet_lightning()),
         })
     }
 }
@@ -315,8 +320,12 @@ enum Commands {
         payment: String,
         destination: Option<String>,
     },
-    /// Withdraw to an L1 address or a BOLT11 Lightning invoice (amountless, or naming exactly `--amount`).
-    /// Pay a coin to a commitment to its destination,
+    /// Withdraw to an L1 address, or pay a Lightning address or BOLT11
+    /// invoice (amountless, or naming exactly `--amount`) through the payout
+    /// service. Lightning is an ordinary payment to the service's standing
+    /// request, with the payout's instructions sealed with the coin, which
+    /// it pays on, or pays back if Lightning fails. Otherwise:
+    /// pay a coin to a commitment to its destination,
     /// script, publish, and hand the bridge the claim — the coin's handoff
     /// and the opening — as soon as the receipt is held. The bridge completes
     /// the proof once the sigil lands and records the payout once the block
@@ -325,7 +334,8 @@ enum Commands {
     /// is made. `withdrawals` shows where each claim stands.
     Withdraw {
         /// A Bitcoin address of the DA chain's network, a `scriptPubKey`
-        /// as hex, or a BOLT11 Lightning invoice, amountless or naming exactly `--amount`.
+        /// as hex, a Lightning address, or a BOLT11 Lightning invoice,
+        /// amountless or naming exactly `--amount`.
         #[arg(long)]
         to: String,
         #[arg(long)]
@@ -342,6 +352,11 @@ enum Commands {
         /// L1, and two to one script are linked there.
         #[arg(long)]
         reuse_script: bool,
+        /// A name for this withdrawal, for a Lightning destination: run again
+        /// with the same name (after a crash, say), it pays nothing more if
+        /// the first run paid.
+        #[arg(long)]
+        intent: Option<String>,
     },
     /// Show what a post on X must say to unlock withdrawals at a bridge with
     /// a post gate: this wallet's code and the text the bridge requires.
@@ -565,6 +580,7 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
             timeout,
             token,
             reuse_script,
+            intent,
         } => {
             let token = token
                 .map(|token| hex::decode(token).context("--token is not hex"))
@@ -576,6 +592,7 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
                 timeout,
                 token,
                 reuse_script,
+                intent.as_deref(),
                 withdrawal_network,
             )
             .await
@@ -1018,6 +1035,7 @@ fn recipients(
                 expect: None,
                 require_unpaid: false,
                 listed: None,
+                note: None,
             })
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -1280,6 +1298,57 @@ fn withdrawal_network(da: Option<&str>, chain: Chain) -> Option<L1Network> {
     }
 }
 
+/// Pay `to`, a Lightning address or invoice, through the Lightning payout service.
+async fn pay_lightning(
+    wallet: &mut WalletService,
+    to: &str,
+    amount: u64,
+    timeout: u64,
+    intent: Option<&str>,
+) -> anyhow::Result<()> {
+    let payment = wallet
+        .pay_lightning(
+            to,
+            Value(amount),
+            None,
+            intent,
+            Duration::from_secs(timeout),
+            tokio::time::sleep,
+        )
+        .await?;
+    // The payment's own terms: a retry under an intent answers with the
+    // payment made then.
+    println!(
+        "Lightning payment of {} sats to {}: paid to the Lightning payout service as payment {}",
+        payment.amount.0,
+        payment.to.text(),
+        payment.payment.map_or("?".into(), |id| id.to_string())
+    );
+    println!("  withdrawal:  {}", payment.payout);
+    let handed_over = payment.payment.is_some_and(|id| {
+        wallet
+            .history()
+            .iter()
+            .any(|t| t.id == id && t.handoff_delivered)
+    });
+    if handed_over {
+        println!(
+            "  it pays Lightning once it holds the coin, or pays the coins back if Lightning \
+             fails; run `wallet withdrawals` to follow it"
+        );
+    } else {
+        // Spent, but the service has not got the coin: it can neither pay
+        // nor pay back until the handoff reaches its courier.
+        eprintln!(
+            "  the coin was not handed to the payout service's courier yet; run \
+             `wallet withdrawals` to hand it over again and follow the payment"
+        );
+    }
+    println!("  balance:   {}", wallet.balance().0);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn withdraw(
     wallet: &mut WalletService,
     to: &str,
@@ -1287,6 +1356,7 @@ async fn withdraw(
     timeout: u64,
     token: Option<Vec<u8>>,
     reuse_script: bool,
+    intent: Option<&str>,
     address_network: Option<L1Network>,
 ) -> anyhow::Result<()> {
     let destination = to.trim();
@@ -1298,17 +1368,12 @@ async fn withdraw(
     } else {
         destination
     };
-    let withdrawn = if invoice.to_ascii_lowercase().starts_with("ln") {
-        wallet
-            .withdraw_lightning_with(
-                invoice.to_string(),
-                Value(amount),
-                token,
-                Duration::from_secs(timeout),
-                tokio::time::sleep,
-            )
-            .await?
-    } else {
+    let lightning = invoice.to_ascii_lowercase().starts_with("ln")
+        || (invoice.contains('@') && !invoice.contains(char::is_whitespace));
+    if lightning {
+        return pay_lightning(wallet, invoice, amount, timeout, intent).await;
+    }
+    let withdrawn = {
         let script = script_of_address(destination, address_network)
             .context("--to must be a Bitcoin address, output script or Lightning invoice")?;
         let timeout = Duration::from_secs(timeout);
@@ -1334,11 +1399,7 @@ async fn withdraw(
     println!(
         "withdrawal {} of {amount} to {}",
         withdrawn.id,
-        if withdrawn.invoice.is_some() {
-            "Lightning".to_string()
-        } else {
-            hex::encode(&withdrawn.script)
-        }
+        hex::encode(&withdrawn.script)
     );
     println!("  key:       {}", hex::encode(withdrawn.key));
     match &withdrawn.acknowledged {
@@ -1383,15 +1444,16 @@ async fn withdraw(
 fn state_name(state: &glass_wallet::bridge::ClaimState) -> &'static str {
     match state {
         glass_wallet::bridge::ClaimState::Acknowledged => "acknowledged",
-        glass_wallet::bridge::ClaimState::LightningPending { .. } => "lightning_pending",
         glass_wallet::bridge::ClaimState::PayoutRecorded { .. } => "payout_recorded",
-        glass_wallet::bridge::ClaimState::Paid { .. } => "paid",
         glass_wallet::bridge::ClaimState::Expired => "expired",
         glass_wallet::bridge::ClaimState::Rejected { .. } => "rejected",
     }
 }
 
-async fn withdrawals(
+/// Refresh the bridge's word on each withdrawal and hand any claim not yet
+/// with it over, `token` replacing the token of `payment` (or the oldest
+/// unacknowledged one).
+async fn claim_withdrawals(
     wallet: &mut WalletService,
     mut token: Option<Vec<u8>>,
     payment: Option<u64>,
@@ -1424,10 +1486,7 @@ async fn withdrawals(
         .filter(|w| {
             !matches!(
                 w.outcome,
-                Some(
-                    glass_wallet::WithdrawalOutcome::Recorded { .. }
-                        | glass_wallet::WithdrawalOutcome::LightningPending { .. }
-                )
+                Some(glass_wallet::WithdrawalOutcome::Recorded { .. })
             )
         })
         .map(|w| w.payment)
@@ -1456,8 +1515,115 @@ async fn withdrawals(
             ),
         }
     }
-    let withdrawals = wallet.refresh_withdrawals().await?;
-    if withdrawals.is_empty() {
+    Ok(())
+}
+
+async fn withdrawals(
+    wallet: &mut WalletService,
+    token: Option<Vec<u8>>,
+    payment: Option<u64>,
+) -> anyhow::Result<()> {
+    // The bridge and the Lightning payout service are asked apart: a
+    // network may have either, and one that cannot be reached does not hide
+    // the other's payments. What the keyfile holds is listed either way.
+    // The bridge's withdrawals are refreshed only with the bridge named; a
+    // Lightning payment is refreshed at the payout service it was made
+    // through, which it names itself, so with or without the flag, and
+    // never at another.
+    let onchain = if wallet.network().bridge.is_none() {
+        anyhow::ensure!(
+            token.is_none(),
+            "--token replaces a withdrawal's token at the bridge, and this network has none"
+        );
+        Ok(wallet.withdrawals().to_vec())
+    } else {
+        match claim_withdrawals(wallet, token, payment).await {
+            Ok(()) => wallet
+                .refresh_withdrawals()
+                .await
+                .map_err(anyhow::Error::from),
+            Err(e) => Err(e),
+        }
+    };
+    let open_lightning = wallet
+        .lightning_payments()
+        .iter()
+        .any(|p| !p.state.is_final());
+    let lightning = if wallet.network().lightning.is_some() || open_lightning {
+        // A sigil signed whose publisher answer never came (the process
+        // stopped, the answer was lost) is sent again first, as `publish`
+        // sends it: without the receipt its coins cannot be handed over
+        // pending, and the service pays a coin only once it holds it.
+        if wallet.ratchet_pending() && !wallet.holds_receipt() {
+            match wallet.publish().await {
+                Ok(published) => print_published(&mut std::io::stderr(), &published)?,
+                Err(e) => {
+                    eprintln!("the pending sigil was not sent again ({e}); retry with `publish`")
+                }
+            }
+        }
+        // A payment to the service whose coin never reached its courier is
+        // handed over again first: the service cannot pay or pay back a
+        // coin it has not got.
+        wallet.deliver_pending().await;
+        for (id, result) in wallet.deliver_completed().await {
+            if let Err(e) = result {
+                eprintln!("payment {id}: not handed over ({e})");
+            }
+        }
+        // Not refreshed (the service out of reach, or the wallet not saved
+        // with what it said): the payments are listed as last known, and
+        // the error returned after them, as the bridge's is, so the command
+        // does not succeed on a listing that is not current.
+        match wallet.refresh_lightning().await {
+            Ok(payments) => (payments, None),
+            Err(e) => (wallet.lightning_payments().to_vec(), Some(e)),
+        }
+    } else {
+        (wallet.lightning_payments().to_vec(), None)
+    };
+    let (lightning, lightning_error) = lightning;
+    for p in &lightning {
+        let standing = match &p.state {
+            glass_wallet::LightningState::Paid {
+                preimage, fee_msat, ..
+            } => format!(
+                "paid over Lightning (preimage {}, routing fee {fee_msat} msat paid by the service)",
+                hex::encode(preimage)
+            ),
+            glass_wallet::LightningState::Refunded => "paid back".to_string(),
+            glass_wallet::LightningState::Refunding => format!(
+                "Lightning failed ({}); being paid back",
+                p.reason.as_deref().unwrap_or("no route")
+            ),
+            glass_wallet::LightningState::Sending => match &p.reason {
+                Some(reason) => format!("sending; last attempt failed: {reason}"),
+                None => "sending".to_string(),
+            },
+            glass_wallet::LightningState::Lost => format!(
+                "not paid: the coin did not reach the service{}",
+                p.reason
+                    .as_deref()
+                    .map_or(String::new(), |reason| format!(" ({reason})"))
+            ),
+            glass_wallet::LightningState::Kept => format!(
+                "kept by the service, which cannot pay it back ({})",
+                p.reason.as_deref().unwrap_or("no usable refund request")
+            ),
+            glass_wallet::LightningState::Recorded => "recorded, not paid".to_string(),
+        };
+        println!(
+            "{:>3}  {:<8} to {}  {standing}",
+            p.payment.map_or("-".into(), |id| id.to_string()),
+            p.amount.0,
+            p.to.text()
+        );
+    }
+    let (withdrawals, bridge_error) = match onchain {
+        Ok(withdrawals) => (withdrawals, None),
+        Err(e) => (wallet.withdrawals().to_vec(), Some(e)),
+    };
+    if withdrawals.is_empty() && lightning.is_empty() {
         println!("no withdrawals yet");
     }
     for w in withdrawals {
@@ -1468,11 +1634,6 @@ async fn withdrawals(
             .cloned()
             .context("a withdrawal's payment is in the history")?;
         let standing = match (&w.outcome, w.claimed()) {
-            (Some(WithdrawalOutcome::Recorded { recorded_at }), _)
-                if w.opening.lightning_invoice().is_some() =>
-            {
-                format!("paid (Lightning settlement recorded at Unix time {recorded_at})")
-            }
             (Some(WithdrawalOutcome::Recorded { recorded_at }), _) => {
                 format!("payout recorded (Unix time {recorded_at})")
             }
@@ -1481,10 +1642,6 @@ async fn withdrawals(
                     .to_string()
             }
             (Some(WithdrawalOutcome::Rejected(reason)), _) => format!("rejected: {reason}"),
-            (Some(WithdrawalOutcome::LightningPending { reason }), _) => format!(
-                "Lightning unpaid: {}",
-                reason.as_deref().unwrap_or("payment pending")
-            ),
             (None, true) => "claimed, awaiting the sigil's depth".to_string(),
             (None, false) => "unclaimed".to_string(),
         };
@@ -1492,16 +1649,26 @@ async fn withdrawals(
             "{:>3}  {:<8} to {}  {standing}",
             w.payment,
             transfer.amount.0,
-            w.opening
-                .onchain_script()
-                .map(hex::encode)
-                .unwrap_or_else(|| "Lightning".to_string())
+            hex::encode(w.opening.onchain_script())
         );
         if let Some(key) = wallet.wallet().withdrawal_key(w.payment) {
             println!("{:>3}  key {}", "", hex::encode(key));
         }
     }
-    Ok(())
+    let lightning_error = lightning_error.map(|e| {
+        anyhow::Error::from(e).context("withdrawals: the Lightning payments were not refreshed")
+    });
+    match (bridge_error, lightning_error) {
+        // Both failed: one is returned, the other said before it.
+        (Some(e), lightning_error) => {
+            if let Some(lightning_error) = lightning_error {
+                eprintln!("{lightning_error:#}");
+            }
+            Err(e.context("withdrawals: the bridge was not asked"))
+        }
+        (None, Some(e)) => Err(e),
+        (None, None) => Ok(()),
+    }
 }
 
 fn print_delivered(id: u64, delivered: &Delivered) {

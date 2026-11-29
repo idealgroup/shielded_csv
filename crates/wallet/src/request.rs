@@ -20,6 +20,9 @@
 //!             or memo; a wallet takes only a request marked so as a card
 //! 10 signature 64 bytes, required: BIP340 by Q over the request hash
 //! 12 network   32 bytes, required: the deployment NetworkId
+//! 15 identity  32 bytes: the payee's account identity; present, a coin paid
+//!             to the request with a note may pay the address that note
+//!             derives under it (Address::of_note) in place of b
 //! ```
 //!
 //! Types appear in strictly increasing order, at most once each. As in
@@ -52,8 +55,9 @@ use bech32::{Bech32m, Hrp};
 
 use glass_core::claim::sigil::Signature;
 use glass_core::courier::{PublicUrl, TAG_REQUEST, push_prefixed, sign, tagged_hash, verify};
+use glass_core::hash::Digest;
 use glass_core::parameters::NetworkId;
-use glass_core::resource::id::{MailboxId, MailboxOpening, PrivateKey};
+use glass_core::resource::id::{Address, MailboxId, MailboxOpening, PrivateKey};
 use glass_core::resource::value::Value;
 
 /// The chain family named by the request's human-readable part.
@@ -101,10 +105,19 @@ pub struct PaymentRequest {
     /// A contact card, not a request to pay: marked under the signature, so
     /// an any-amount request with no memo cannot pass for a card.
     pub card: bool,
+    /// The payee's account identity, which opts the request in to
+    /// note-derived coins: a coin paid to it with a note
+    /// ([`crate::service::Recipient::note`]) pays
+    /// [`Address::of_note`]`(identity, note)` in place of
+    /// `opening.address()`. Signed with the rest; absent, the record is
+    /// not written, so a request without it encodes as one from before it
+    /// existed.
+    pub identity: Option<Digest>,
     /// `opening.key`'s signature over [`Self::request_hash`].
     pub signature: Option<Signature>,
     /// Unrecognized odd record types and their bytes, kept under the signature
-    /// for re-encoding. Courier, amount, memo and card use their dedicated fields.
+    /// for re-encoding. Courier, amount, memo, card and identity use their
+    /// dedicated fields.
     pub unknown: Vec<(u64, Vec<u8>)>,
 }
 
@@ -183,6 +196,7 @@ const TYPE_NONCE: u64 = 8;
 const TYPE_CARD: u64 = 9;
 const TYPE_SIGNATURE: u64 = 10;
 const TYPE_NETWORK: u64 = 12;
+const TYPE_IDENTITY: u64 = 15;
 
 /// Lightning's BigSize: 1 byte below `0xfd`, else a marker and the value
 /// big-endian in 2, 4 or 8 bytes.
@@ -309,8 +323,20 @@ impl PaymentRequest {
             memo: None,
             nonce,
             card: false,
+            identity: None,
             signature: None,
             unknown: Vec::new(),
+        }
+    }
+
+    /// The address a coin paid to this request pays: with a note at a
+    /// request that carries the payee's identity, the one that note derives
+    /// ([`Address::of_note`]); otherwise the request's own,
+    /// `opening.address()`.
+    pub fn address_for(&self, note: Option<&[u8]>) -> Address {
+        match (self.identity, note) {
+            (Some(identity), Some(note)) => Address::of_note(&identity, note),
+            _ => self.opening.address(),
         }
     }
 
@@ -358,9 +384,12 @@ impl PaymentRequest {
             }
             records.push((TYPE_CARD, Vec::new()));
         }
+        if let Some(identity) = &self.identity {
+            records.push((TYPE_IDENTITY, identity.to_vec()));
+        }
         for &(kind, _) in &self.unknown {
             match kind {
-                TYPE_COURIER | TYPE_AMOUNT | TYPE_MEMO | TYPE_CARD => {
+                TYPE_COURIER | TYPE_AMOUNT | TYPE_MEMO | TYPE_CARD | TYPE_IDENTITY => {
                     return Err(RequestError::Malformed("known type in unknown records"));
                 }
                 kind if kind % 2 == 0 => return Err(RequestError::UnknownRequiredType(kind)),
@@ -421,6 +450,7 @@ impl PaymentRequest {
         let mut network = None;
         let (mut courier, mut amount, mut memo) = (None, None, None);
         let mut card = false;
+        let mut identity = None;
         let mut unknown = Vec::new();
         while !rest.is_empty() {
             let start = rest;
@@ -488,6 +518,12 @@ impl PaymentRequest {
                         .map_err(|_| RequestError::Malformed("signature is not 64 bytes"))?;
                     signature = Some(Signature(parsed));
                 }
+                TYPE_IDENTITY => {
+                    identity = Some(
+                        <Digest>::try_from(value)
+                            .map_err(|_| RequestError::Malformed("identity is not 32 bytes"))?,
+                    );
+                }
                 TYPE_NETWORK => {
                     network =
                         Some(NetworkId(value.try_into().map_err(|_| {
@@ -518,6 +554,7 @@ impl PaymentRequest {
             memo,
             nonce,
             card,
+            identity,
             signature: Some(signature),
             unknown,
         })
@@ -743,6 +780,99 @@ mod tests {
             ..request.clone()
         };
         assert_ne!(again.request_hash(), request.request_hash());
+    }
+
+    /// The payee's identity is an optional signed record, type 15: a
+    /// request with it round-trips and is signed over it, so changing or
+    /// dropping it breaks the signature; one without it is written with
+    /// no such record, as it was before the record existed (the pinned
+    /// encodings above); and the payer pays the address a note derives
+    /// only where it is present.
+    #[test]
+    fn the_identity_is_an_optional_signed_record() {
+        let identity = [0x5a; 32];
+        let noted = PaymentRequest {
+            identity: Some(identity),
+            ..full()
+        }
+        .signed(&key(7))
+        .unwrap();
+        let s = noted.encode().unwrap();
+        assert_eq!(PaymentRequest::decode(&s), Ok(noted.clone()));
+        noted.verify_for(Chain::Test, DEPLOYMENT).unwrap();
+
+        // Built from the specification: the record is in the signed bytes.
+        let address = opening_bytes(7);
+        let amount = 21u64.to_be_bytes();
+        let mut unsigned = required(&address, &[0x33; 16]);
+        unsigned.extend([
+            (3, &b"https://89.167.40.38/courier"[..]),
+            (5, &amount),
+            (7, b"coffee"),
+            (15, &identity),
+        ]);
+        assert_eq!(sealed(Chain::Test, &unsigned, &key(7)), s);
+
+        // Another identity under the same signature, or none, is refused.
+        let signature = noted.signature.unwrap().0.serialize();
+        for changed in [Some(&[0x5b; 32][..]), None] {
+            let mut all = required(&address, &[0x33; 16]);
+            all.extend([
+                (3, &b"https://89.167.40.38/courier"[..]),
+                (5, &amount),
+                (7, b"coffee"),
+                (TYPE_SIGNATURE, &signature),
+            ]);
+            all.extend(changed.map(|identity| (15, identity)));
+            all.sort_by_key(|(kind, _)| *kind);
+            assert_eq!(
+                PaymentRequest::decode(&raw("tscsv", &records(&all))),
+                Err(RequestError::BadSignature)
+            );
+        }
+        let tampered = PaymentRequest {
+            identity: Some([0x5b; 32]),
+            ..noted.clone()
+        };
+        assert_eq!(
+            tampered.verify_for(Chain::Test, DEPLOYMENT),
+            Err(RequestError::BadSignature)
+        );
+        assert_ne!(tampered.request_hash(), noted.request_hash());
+
+        // Without it, the bytes of a request from before it: `full()`'s
+        // pinned encoding, and no record 15.
+        assert_eq!(full().identity, None);
+        assert_eq!(
+            PaymentRequest::decode(&full().encode().unwrap())
+                .unwrap()
+                .identity,
+            None
+        );
+
+        // A malformed one, or one hidden among the unknown records, is
+        // refused.
+        let mut short = required(&address, &[0x33; 16]);
+        short.push((15, &[0x5a; 31]));
+        assert_eq!(
+            PaymentRequest::decode(&sealed(Chain::Test, &short, &key(7))),
+            Err(RequestError::Malformed("identity is not 32 bytes"))
+        );
+        let mut hidden = full();
+        hidden.unknown.push((TYPE_IDENTITY, identity.to_vec()));
+        assert_eq!(
+            hidden.encode(),
+            Err(RequestError::Malformed("known type in unknown records"))
+        );
+
+        // The address a noted coin pays.
+        let note = b"what the payee needs".as_slice();
+        assert_eq!(
+            noted.address_for(Some(note)),
+            Address::of_note(&identity, note)
+        );
+        assert_eq!(noted.address_for(None), noted.opening.address());
+        assert_eq!(full().address_for(Some(note)), full().opening.address());
     }
 
     #[test]

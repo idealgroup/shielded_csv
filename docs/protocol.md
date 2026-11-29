@@ -183,7 +183,7 @@ Consensus version 19 introduces deployment-bound requests and sealed detached
 handoffs. The new consensus version derives a new network identity and genesis
 while retaining version 17's DA, Merkle and proof encodings. Use a fresh
 history and wallets, drain pending activity on the earlier demo deployment, and
-reissue requests and contact cards. Version 19 used keyfile format 33. Version 20 uses keyfile format 34. Version 21 removes the finalised count from the account commitment and uses keyfile format 35. Start a fresh network history and wallet for version 21.
+reissue requests and contact cards. Version 19 used keyfile format 33. Version 20 uses keyfile format 34. Version 21 removes the finalised count from the account commitment and uses keyfile format 35 (and 36). Version 22 removes the Lightning withdrawal opening and uses keyfile format 42. Start a fresh network history and wallet for version 22.
 
 The wallet's full **sigil** represents an **account-state transition**
 (`crates/core/src/claim/sigil/mod.rs`).
@@ -504,6 +504,7 @@ record `type ‖ length ‖ value` with type and length in Lightning's BigSize
 | 9 | card | empty: the request is a contact card, which names no amount or memo |
 | 10 | signature | 64 bytes, required: BIP340 by `Q` over the request hash |
 | 12 | deployment | 32 bytes, required: the deployment's full `NetworkId` |
+| 15 | identity | 32 bytes: the payee's account identity, which opts the request in to [note-derived coins](#note-derived-addresses) |
 
 Types appear in strictly increasing order, once each; an unknown even type is
 refused and an unknown odd type skipped, so later versions can add optional
@@ -555,13 +556,40 @@ card only). The record is odd, so a wallet that does not know it still pays a
 card as a request.
 Editing a request's terms signs it again under a fresh nonce
 (`WalletService::resign`), with every other term it carries: courier, amount,
-memo, the card mark and any record the wallet does not know. Every request the
+memo, the card mark, the identity and any record the wallet does not know. Every request the
 wallet signs goes through one helper (`Wallet::sign_request`), so a card whose
 courier is changed stays a card, and a term added later is carried too.
 
 A typed request must use the dedicated fields for the courier, amount,
-memo and card mark. The wallet rejects those types in the extension records before
+memo, card mark and identity. The wallet rejects those types in the extension records before
 debiting so the payment uses the signed terms.
+
+### Note-derived addresses
+
+A payer may send a **note** with a coin, at most 2048 bytes and opaque to the
+wallet, sealed with the coin in every courier handoff of it
+(`Recipient::note`, `CourierMessage::NotedHandoff`). A request carrying the
+type 15 record binds the two: a coin paid to it with a note pays not the
+request's address `b` but the address that exact note derives under the
+identity the record names (`PaymentRequest::address_for`,
+`Address::of_note`; pinned in tests):
+
+```
+note blind = H(0x16 ‖ note)                      // hash_bytes takes the length too
+recipient  = H(0x14 ‖ identity ‖ note blind)     // Address::open(identity, note blind)
+```
+
+The coin, its identifier and the receive relation are unchanged: the relation
+checks `recipient = H(0x14 ‖ identity ‖ blind)` for the blind the payee
+supplies, which here is the note blind instead of a seed-derived
+`H(0x03 ‖ seed ‖ i_le)`. The two tags keep a note blind from ever being an
+address blind, so a note never names an issued address. The handoff still
+goes to the request's mailbox `H(0x04 ‖ Q ‖ b)`. Without the record, or
+without a note, the coin pays `b` as any other. The record is odd, so a
+wallet that does not know it pays the request at `b`; it is signed with the
+rest, so it cannot be added, changed or dropped without the payee's key.
+What a payee accepts, and what publishing its identity reveals, is in
+[wallet](wallet.md#notes-with-coins).
 
 ## Account backups
 
@@ -613,28 +641,18 @@ uses separate destination tags (`glass_core::claim::withdrawal`; pinned in tests
 
 ```
 withdrawal commitment = H(0x0e ‖ len(script)_le16 ‖ script ‖ salt)   // the coin's recipient field
-Lightning commitment  = H(0x12 ‖ len(invoice)_le16 ‖ invoice_utf8 ‖ salt)
 withdrawal key        = H(0x0f ‖ identifier ‖ recipient ‖ amount_le)  // 1 + 32 + 32 + 8 bytes
 acknowledgement       = H(0x10 ‖ bridge ‖ key)                         // 1 + 32 + 32 bytes, signed BIP340
 ```
 
-The onchain commitment is a hiding, binding commitment to a raw `scriptPubKey`
-(at most 10 000 bytes, length-prefixed). The Lightning commitment binds the
-canonical lowercase signed BOLT11 invoice (at most 7 089 bytes,
-UTF-8 with a two-byte little-endian length). Each uses a fresh 32-byte salt
-and a domain apart from addresses and the other withdrawal rail. A Lightning
-invoice specifies no amount, or exactly the coin's: the withdrawal coin's
-positive satoshi value selects it and already binds it in the outgoing leaf
-and withdrawal key. The millisatoshi conversion is checked for overflow
-before spending. An invoice naming another amount, an invalid signature, or
-malformed required fields is refused, and a claim whose coin's value differs
-from its invoice's amount does not verify. Wallet and bridge admission additionally check expiry
-against an explicit Unix timestamp and the configured Bitcoin network.
-BOLT11 cannot distinguish custom signets such as Mutinynet, or testnet3 from
-testnet4; the configured Lightning node and its routing enforce those chain
-boundaries. Its returned payment preimage must hash with BOLT11's SHA256 to
-the signed invoice's payment hash. That external Lightning check does not
-replace any Glass commitment hash.
+The commitment is a hiding, binding commitment to a raw `scriptPubKey`
+(at most 10 000 bytes, length-prefixed) under a fresh 32-byte salt, in a
+domain apart from addresses. Tag `0x12` was the Lightning withdrawal
+commitment until consensus version 22 removed it; it is retired and never
+reused. Lightning is paid through the Lightning payout service instead, as an ordinary
+payment to its wallet ([wallet](wallet.md#lightning-payments)): no Lightning
+invoice is committed to on the ledger, and the BOLT11 parsing both sides use
+(`glass_core::lightning`) is no protocol format.
 
 The key hashes
 the same bytes as the coin's outgoing leaf under its own tag: a function of
@@ -644,22 +662,20 @@ the bridge's BIP340 signature (no auxiliary randomness) over its own x-only
 key and the withdrawal key.
 
 A **claim** is `WithdrawalClaim { handoff: CoinHandoff, opening }`, where
-`opening` is `Onchain { script, salt }` (bincode variant 0) or
-`Lightning { invoice, salt }` (variant 1). Its bincode form is hex on the
+`opening` is `Onchain { script, salt }` (bincode variant 0, the only one; the
+enum keeps the encoding claims have had since version 12). Its bincode form is hex on the
 command line, and the bridge's answers are
 JSON ([API](../API.md#bridge)). The coin identifier binds the sender state,
 append index, recipient and amount, so independent debits to the same
 commitment and amount have distinct withdrawal keys.
 
-Consensus version 12 adds the typed opening and Lightning hash domain. The
-onchain commitment, withdrawal key and acknowledgement preimages are unchanged;
-the opening's wire and persistence encoding changes even for onchain claims.
-All services and wallets must agree on the consensus version (13 since
-[validator batches](#batches) changed), and older node directories are refused
-and re-synced. `Send`, account relations and sigil ingestion rules
-are unchanged: the recipient remains an opaque commitment. Lightning payouts
-still require the bridge's own ledger verification and L1 confirmation depth;
-an invoice does not make a preconfirmation sufficient for an irreversible payout.
+Consensus version 12 added the typed opening and a Lightning hash domain;
+version 22 removed the Lightning variant and its domain. Across both the
+onchain commitment, withdrawal key and acknowledgement preimages and the
+onchain opening's encoding are unchanged. All services and wallets must agree
+on the consensus version, and older node directories are refused and
+re-synced. `Send`, account relations and sigil ingestion rules are unchanged:
+the recipient remains an opaque commitment.
 
 ## Bincode values
 
@@ -727,14 +743,15 @@ the same values.
   in `crates/core/src/resource/id.rs` (`tag`). Two preimages of one length,
   such as a sparse Merkle tree base node and a sigil's signing message at 65
   bytes each, are then different hashes whatever their contents. Values
-  `0x01` to `0x15` are the account-side ones, given where each is described:
+  `0x01` to `0x16` are the account-side ones, given where each is described:
   the identity, address and key derivations, a sigil's signing message,
-  receipts, the backup keys, the MMR root, withdrawals and the faucet token
-  key. That range also holds `0x13`, the message a validator's block
+  receipts, the backup keys, the MMR root, withdrawals, the faucet token
+  key and the note blind (`0x16`, [note-derived
+  addresses](#note-derived-addresses)). That range also holds `0x13`, the message a validator's block
   signature is over (`validator.rs`). `0x0a`, `0x0b` and `0x0c` are retired
   and never reused: the backup upload message, the per-seed contact key and
   the request message they tagged moved to the courier's tagged hashes and
-  per-address keys. `0x16` to `0x1f` are unassigned. The ledger-side tags
+  per-address keys. `0x17` to `0x1f` are unassigned. The ledger-side tags
   start at `0x20`:
 
   | Tag | Preimage after the tag | Function |
