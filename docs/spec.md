@@ -211,7 +211,7 @@ Anyone can check a deposit coin from public data; the recipient needs its outpoi
 
 A withdrawal is an ordinary payment whose recipient is a **withdrawal commitment** $w$ (see [Data structures](#data-structures)) to an L1 output script $s$ under a salt $r$. The bridge pays $s$ once the coin is finalised. Consensus and the account relations are unchanged.
 
-1. The sender constructs the outgoing coin $(\mathsf{tag},w,v)$ with $\mathsf{Send}$. The transition binds $w$ into the outgoing leaf. The bridge checks its opening separately. It proceeds as in [Payment flow](#payment-flow) steps 1 to 3, obtaining $\pi_{\mathsf{prep}}$ and a receipt.
+1. The sender constructs the outgoing coin $(\mathsf{seed},w,v)$ with $\mathsf{Send}$. The transition binds $w$ into the outgoing leaf. The bridge checks its opening separately. It proceeds as in [Payment flow](#payment-flow) steps 1 to 3, obtaining $\pi_{\mathsf{prep}}$ and a receipt.
 2. The sender hands the bridge the **claim**: the contents of the handoff of [Payment flow](#payment-flow) step 4, unencrypted, plus the opening $(s,r)$. It may then go offline.
 3. The bridge checks the claim as a recipient checks a handoff. It also checks that $w$ opens to $(s,r)$, that $(s,v)$ meets its conditions (see [Bridge](#bridge)), and that the coin’s withdrawal key is not in its paid set. It returns a signed acknowledgement, which promises payment only on finalisation.
 4. Once the sigil has $D$ L1 confirmations, the bridge checks the coin with its own publication proof, as a recipient would before $\mathsf{Receive}$ ([Payment flow](#payment-flow), step 7): it decides $\pi_{\mathsf{prep}}$ and checks the paths and the publication. It proves nothing.
@@ -291,10 +291,10 @@ The side-channel byte keeps the families apart, so the same 128 payload bytes ha
 | $0x07$ | $\mathsf{H}_{\mathsf{ACCOUNT\_LEDGER}}$ | $\mathsf{ledgerState}$ root 0–31, $\mathsf{anchor}$ root 32–63, finalisations root 64–95, and their counts 96–103, 104–111, 112–119 |
 | $0x08$ | $\mathsf{H}_{\mathsf{ID}}$, an account ID | ledger root 0–31, $\mathsf{nf}_0$ 32–63, salt 64–95, ledger count 96–103 |
 | $0x09$ | $\mathsf{H}_{\mathsf{ADDRESS}}$, an address | $\mathsf{id}$ 0–31, blind 32–63 |
-| $0x0A$ | $\mathsf{H}_{\mathsf{OUT\_COIN}}$, an outgoing leaf | tag 0–31, recipient 32–63, value 64–71 |
+| $0x0A$ | $\mathsf{H}_{\mathsf{OUT\_COIN}}$, an outgoing leaf | seed 0–31, recipient 32–63, value 64–71 |
 | $0x0E$ | $\mathsf{H}_{\mathsf{COINS}}$ | received root 0–31, pending root 32–63, balance 64–71, received count 72–79, pending count 80–87 |
-| $0x11$ | $\mathsf{H}_{\mathsf{SEND}}$, a coin ID | tag 0–31 |
-| $0x12$ | $\mathsf{H}_{\mathsf{DEP}}$, a deposit coin's ID | tag 0–31 |
+| $0x11$ | $\mathsf{H}_{\mathsf{SEND}}$, a coin ID | seed 0–31 |
+| $0x12$ | $\mathsf{H}_{\mathsf{DEP}}$, a deposit coin's ID | seed 0–31 |
 | $0x13$ | $\mathsf{H}_{\mathsf{XI}}$, a sigil digest $\xi_d$ | $\mathsf{nf}$ 0–31, $\mathsf{cm}$ 32–63, anchor root 64–95, anchor count 96–103 |
 | $0x14$ | $\mathsf{H}_{\mathsf{PREP}}$, a prepared sigil | $\xi_d$ 0–31, $R$ 32–63, $N$ 64–71 |
 | $0x16$ | $\mathsf{H}_{\mathsf{DEP\_NF}}$, a deposit account's nullifier | ledger root 0–31, ledger count 32–39 |
@@ -410,25 +410,23 @@ To receive a coin, the recipient proves that the coin’s address opens to the r
 
 A coin contains:
 
-* **$\mathsf{tag}$**: A 32-byte value the sender chooses. The coin’s **ID**, under which the recipient records it, is $\mathsf{coinID}=\mathsf{H}_{\mathsf{SEND}}(\mathsf{tag})$.
+* **$\mathsf{seed}$**: A 32-byte value the sender chooses, which makes the coin unique.
 * **$\mathsf{recipient}$**: The recipient’s address, or a withdrawal commitment.
 * **$\mathsf{value}$**: An integer amount in satoshis, bounded by $\mathsf{MAX\_MONEY}$. Zero is permitted.
 * **$\mathsf{anchor}$**: The coin’s **time**: the ledger the sigil that finalised it was published in, which the coin’s check establishes.
 
-The immutable outgoing leaf of a coin, in an account’s or a deposit account’s pending tree, is $\mathsf{H}_{\mathsf{OUT\_COIN}}(\mathsf{tag}\,\|\,\mathsf{recipient}\,\|\,\mathsf{value})$. It has no anchor. A **filler** is a coin with value 0 and recipient $0^{32}$, whose tag the sender chooses as for any coin; no address is zero, so no account receives one. The wallet derives a filler's tag as it does a payment's, so a filler's leaf looks like any other.
+The immutable outgoing leaf of a coin, in an account’s or a deposit account’s pending tree, is $\mathsf{H}_{\mathsf{OUT\_COIN}}(\mathsf{seed}\,\|\,\mathsf{recipient}\,\|\,\mathsf{value})$. It has no anchor. A **filler** is a coin with value 0 and recipient $0^{32}$; no address is zero, so no account receives one.
 
-No relation constrains the tag. A wallet derives it from its state, so that it never repeats one:
+The seed is what makes each coin unique: two payments of equal terms differ only in their seeds. The coin’s **ID**, which its receiver records once as replay protection, is a hash of the seed alone: $\mathsf{coinID}=\mathsf{H}_{\mathsf{SEND}}(\mathsf{seed})$ for a sent coin and $\mathsf{H}_{\mathsf{DEP}}(\mathsf{seed})$ for a [deposit coin](#deposit-coin). The two kinds keep the IDs apart: no seed a sender picks gives a sent coin a deposit’s ID. No relation constrains the seed. An honest wallet derives it from its state, a filler’s as a payment’s, so that it never repeats one and a filler’s leaf looks like any other:
 
 $$
 \begin{aligned}
 d &= \mathsf{H}(0x21\,\|\,\sigma.\mathsf{id}\,\|\,\sigma.\mathsf{balance}_{\mathrm{le64}}\,\|\,\sigma.\mathsf{nf}_{\mathsf{cur}}),\\
-\mathsf{tag} &= \mathsf{H}(0x22\,\|\,d\,\|\,i_{\mathrm{be64}}\,\|\,\mathsf{recipient}\,\|\,\mathsf{value}_{\mathrm{le64}}),
+\mathsf{seed} &= \mathsf{H}(0x22\,\|\,d\,\|\,i_{\mathrm{be64}}\,\|\,\mathsf{recipient}\,\|\,\mathsf{value}_{\mathrm{le64}}),
 \end{aligned}
 $$
 
-where $\sigma$ is the state before the $\mathsf{Send}$ and $i$ the coin’s index in the pending tree. $d$ changes with the key at every finalisation, and $i$ tells apart the coins sent under one key, including payments with equal terms. The membership opening shows the leaf without disclosing the state the tag was derived from.
-
-A receiving account records each coin ID once. Whoever knows a coin’s tag before it is received, which is the sender and anyone the coin was handed to, can therefore make it unreceivable by first paying the same recipient another coin with that tag. No relation prevents this: the coin ID is left to wallet policy, for the sender and recipient to agree between them. Nobody else learns a tag: a membership path shows other leaves only as hashes. A deposit coin’s ID is $\mathsf{H}_{\mathsf{DEP}}$ of its tag, a kind of its own, so no deposit coin has a sent coin’s ID, whatever the tags.
+where $\sigma$ is the state before the $\mathsf{Send}$ and $i$ the coin’s index in the pending tree; $d$ changes with the key at every finalisation, and $i$ tells apart the coins sent under one key. Consensus derives a deposit coin’s seed from its outpoint, $\mathsf{depSeed}$. Since the seed is free, whoever knows a coin’s seed before it is received, its sender or anyone the coin was handed to, can make it unreceivable: it first pays the same recipient another coin with that seed, even of value 0, and the receiver then refuses the real coin’s ID as already recorded. This is accepted as wallet policy, for sender and recipient to settle between them. Nobody else can do it, since a membership path shows other leaves only as hashes, never their seeds.
 
 Every coin lies in exactly one pending tree, and one sigil finalises it. Its time is that sigil’s publication ledger, whether the coin is shown through the prepared sigil or, after the sender’s $\mathsf{Ratchet}$, through the finalisation it recorded. The receiver records the time, but replay protection uses only $\mathsf{coinID}$.
 
@@ -436,7 +434,7 @@ Every coin lies in exactly one pending tree, and one sigil finalises it. Its tim
 
 A **withdrawal commitment** $w=\mathsf{H}_{\mathsf{wd}}(\mathsf{len}(s)\,\|\,s\,\|\,r)=\mathsf{H}(0x0e\,\|\,\mathsf{len}(s)_{\mathrm{le16}}\,\|\,s\,\|\,r)$ is a hiding, binding commitment to a raw L1 output script $s$, using a uniformly random 32-byte salt $r$. It replaces an address in the coin’s $\mathsf{recipient}$ field. It is an unproven hash and an address a proven record, so the [families](#hashes) keep a value from opening as both.
 
-The **withdrawal key** is $\mathsf{H}(0x0f\,\|\,\mathsf{tag}\,\|\,\mathsf{recipient}\,\|\,\mathsf{value}_{\mathrm{le64}})$. It hashes the outgoing leaf’s fields under a dedicated tag. The binding commitment $w$ fixes the script. Debits with the same commitment and amount have distinct withdrawal keys whenever their tags differ, as the wallet’s derivation makes them.
+The **withdrawal key** is $\mathsf{H}(0x0f\,\|\,\mathsf{seed}\,\|\,\mathsf{recipient}\,\|\,\mathsf{value}_{\mathrm{le64}})$. It hashes the outgoing leaf’s fields under a dedicated label. The binding commitment $w$ fixes the script. Debits with the same commitment and amount have distinct withdrawal keys whenever their seeds differ, as the wallet’s derivation makes them.
 
 The bridge records paid coins under this key. A replacement handoff or a later proof of the same immutable leaf has the same key, so the bridge pays the debit at most once.
 
@@ -505,18 +503,18 @@ A **deposit output** is an output paying $\mathsf{BRIDGE\_SCRIPT}$ in an L1 tran
 Each deposit output at outpoint $(\mathsf{txid},\mathsf{vout})$, of $\mathsf{value}$ satoshis, becomes the **deposit coin** with leaf
 
 $$
-\mathsf{H}_{\mathsf{OUT\_COIN}}(\mathsf{tag}\,\|\,\mathsf{recipient}\,\|\,\mathsf{value})
+\mathsf{H}_{\mathsf{OUT\_COIN}}(\mathsf{seed}\,\|\,\mathsf{recipient}\,\|\,\mathsf{value})
 \quad\text{with}\quad
-(\mathsf{tag},\mathsf{recipient})=(\mathsf{depTag}(\mathsf{txid},\mathsf{vout}),\ \mathsf{address}),
+(\mathsf{seed},\mathsf{recipient})=(\mathsf{depSeed}(\mathsf{txid},\mathsf{vout}),\ \mathsf{address}),
 $$
 
-and ID $\mathsf{H}_{\mathsf{DEP}}(\mathsf{tag})$. The tag $\mathsf{depTag}$ is the unproven [hash](#hashes) over a 37-byte preimage:
+and ID $\mathsf{H}_{\mathsf{DEP}}(\mathsf{seed})$. The seed $\mathsf{depSeed}$ is the unproven [hash](#hashes) over a 37-byte preimage:
 
 $$
-\mathsf{depTag}(\mathsf{txid},\mathsf{vout})=\mathsf{H}(0x30\,\|\,\mathsf{txid}\,\|\,\mathsf{vout}_{\mathrm{le32}}).
+\mathsf{depSeed}(\mathsf{txid},\mathsf{vout})=\mathsf{H}(0x30\,\|\,\mathsf{txid}\,\|\,\mathsf{vout}_{\mathrm{le32}}).
 $$
 
-$\mathsf{txid}$ is the transaction’s 32-byte hash in Bitcoin’s internal byte order, the order an outpoint serialises it in and the reverse of its usual hex display. $\mathsf{vout}$ is the output index as an unsigned 32-bit little-endian integer, as in an outpoint. For the genesis coinbase transaction, $\mathsf{txid}$ displayed as `4a5e1e4b…7afdeda33b`, $\mathsf{depTag}$ is `1aba085994c9fa314e87312f92b4548901c78965ff9d7bb59c0657fc5d68cd97` for $\mathsf{vout}=0$ and `c01a987e68a278ba8c71a3d3ddd3c47edd2e04c63a94c0dff0c4c4f97e4fb78b` for $\mathsf{vout}=1$; the second fixes the byte order of $\mathsf{vout}$. The label $0x30$ is reserved for deposit tags in the [tag registry](protocol.md#hashing). No relation reads how the tag was derived: the coin’s leaf, which consensus commits, carries it. Distinct outpoints give distinct tags, hence distinct IDs, and the kind of $\mathsf{H}_{\mathsf{DEP}}$ keeps them apart from every sent coin’s $\mathsf{H}_{\mathsf{SEND}}$. The leaf has the same form as an account’s outgoing leaf. The deposit coins of an L1 block are ordered by (transaction index, $\mathsf{vout}$).
+$\mathsf{txid}$ is the transaction’s 32-byte hash in Bitcoin’s internal byte order, the order an outpoint serialises it in and the reverse of its usual hex display. $\mathsf{vout}$ is the output index as an unsigned 32-bit little-endian integer, as in an outpoint. For the genesis coinbase transaction, $\mathsf{txid}$ displayed as `4a5e1e4b…7afdeda33b`, $\mathsf{depSeed}$ is `1aba085994c9fa314e87312f92b4548901c78965ff9d7bb59c0657fc5d68cd97` for $\mathsf{vout}=0$ and `c01a987e68a278ba8c71a3d3ddd3c47edd2e04c63a94c0dff0c4c4f97e4fb78b` for $\mathsf{vout}=1$; the second fixes the byte order of $\mathsf{vout}$. The label $0x30$ is reserved for deposit seeds in the [tag registry](protocol.md#hashing). No relation reads how the seed was derived: the coin’s leaf, which consensus commits, carries it. Distinct outpoints give distinct seeds, hence distinct IDs, and the kind of $\mathsf{H}_{\mathsf{DEP}}$ keeps them apart from every sent coin’s $\mathsf{H}_{\mathsf{SEND}}$. The leaf has the same form as an account’s outgoing leaf. The deposit coins of an L1 block are ordered by (transaction index, $\mathsf{vout}$).
 
 #### Deposit account
 
@@ -882,17 +880,17 @@ The first tile may sit a whole window after the anchor, $h_1\le h(\mathsf{anchor
 | --- | --- |
 | $\sigma$ | Input state and its commitment opening. |
 | Predecessor proof | Account proof certifying the input state. |
-| $c_1,\dots,c_{16}$ | Sixteen outgoing coins: each a tag, a recipient and a value. |
+| $c_1,\dots,c_{16}$ | Sixteen outgoing coins: each a seed, a recipient and a value. |
 | $\sigma\prime$ | Complete output state and its commitment opening. |
 
 **Constraints**
 
 1. Check that $\sigma.N$ is a multiple of 16.
 2. For each slot $k=1,\dots,16$ in order, constrain $0\le c_k.\mathsf{value}\le\mathsf{MAX\_MONEY}$, check $\mathsf{balance}\ge c_k.\mathsf{value}$, and set $\mathsf{balance}:=\mathsf{balance}-c_k.\mathsf{value}$.
-3. Append the outgoing leaves $\mathsf{H}_{\mathsf{OUT\_COIN}}(c_k.\mathsf{tag}\,\|\,c_k.\mathsf{recipient}\,\|\,c_k.\mathsf{value})$ at indices $N$ through $N+15$ of the pending tree, through its frontier, preserving every existing leaf. Set $\sigma'.N:=N+16$, which must stay below $4^{D_P}$.
+3. Append the outgoing leaves $\mathsf{H}_{\mathsf{OUT\_COIN}}(c_k.\mathsf{seed}\,\|\,c_k.\mathsf{recipient}\,\|\,c_k.\mathsf{value})$ at indices $N$ through $N+15$ of the pending tree, through its frontier, preserving every existing leaf. Set $\sigma'.N:=N+16$, which must stay below $4^{D_P}$.
 4. Preserve all other account fields.
 
-An unused slot holds a filler (see [Coin](#coin)). $\mathsf{Send}$ does not check the tags, which are the sender’s to choose. The outgoing leaf has no anchor, so $\mathsf{Send}$ constrains none. A coin’s time is established when it is [checked](#4-coins).
+An unused slot holds a filler (see [Coin](#coin)). $\mathsf{Send}$ does not check the seeds, which are the sender’s to choose. The outgoing leaf has no anchor, so $\mathsf{Send}$ constrains none. A coin’s time is established when it is [checked](#4-coins).
 
 <a id="ratchet"></a>
 
@@ -956,7 +954,7 @@ The input must be the exact state committed by the published sigil. Changes to a
 
 1. Check the coin (see [Coins](#4-coins)), recursively verifying its prepare proof. Its time is $\ell_c$.
 2. Verify that $\mathsf{c.recipient}=\mathsf{H}_{\mathsf{ADDRESS}}(\sigma.\mathsf{id}\,\|\,r)$.
-3. Verify that $\mathsf{coinID}=\mathsf{H}_{\mathsf{SEND}}(c.\mathsf{tag})$ is absent from $\sigma.\mathsf{receivedCoins}$, and insert it at the set’s next index $n$ by the same gap leaf; set $\sigma'.n:=n+1$, refusing a full set. A later delivery of the same coin, under either kind of prepare proof, has the same ID.
+3. Verify that $\mathsf{coinID}=\mathsf{H}_{\mathsf{SEND}}(c.\mathsf{seed})$ is absent from $\sigma.\mathsf{receivedCoins}$, and insert it at the set’s next index $n$ by the same gap leaf; set $\sigma'.n:=n+1$, refusing a full set. A later delivery of the same coin, under either kind of prepare proof, has the same ID.
 4. Set $\sigma'.\mathsf{ledgerState}:=\mathsf{newer}(\sigma.\mathsf{ledgerState},\ell_c,b,\pi_{\mathsf{hist}})$.
 5. Constrain $0\le c.\mathsf{value}\le\mathsf{MAX\_MONEY}$.
 6. Set:
@@ -996,7 +994,7 @@ $\mathsf{ReceiveDeposit}$ credits a [deposit coin](#deposit-coin). It is $\maths
 **Constraints**
 
 1. Check the deposit coin (see [Coins](#deposit-coin-proof)). Its time is $\ell_c:=\ell_{\mathsf{pub}}$.
-2. Steps 2 and 4–7 of [Receive](#5-receive-incoming-coin), with step 3’s $\mathsf{coinID}=\mathsf{H}_{\mathsf{DEP}}(c.\mathsf{tag})$.
+2. Steps 2 and 4–7 of [Receive](#5-receive-incoming-coin), with step 3’s $\mathsf{coinID}=\mathsf{H}_{\mathsf{DEP}}(c.\mathsf{seed})$.
 
 ### Prepare proofs and coins
 
@@ -1042,7 +1040,7 @@ $R$ and $N$ are public to whoever holds $\pi_{\mathsf{prep}}$ so that the sender
 
 Everything else about $\sigma$ stays private, including its anchor before it caught up, its ledger state, its received set, its finalisations and its balance. A recipient holding $\pi_{\mathsf{prep}}$ with $f=\mathsf{false}$ learns $\xi_d$, which names one publication, and its anchor $\ell_t$; with $f=\mathsf{true}$, the finalisation’s publication ledger, which is the coin’s time.
 
-The pending tree holds only the coins sent since the last finalisation, and $\mathsf{Ratchet}$ empties it. So $R$ is fresh at every finalisation, and $N$ is the size of that batch, a multiple of 16, not a lifetime count. Two finalisations of one account share no leaf, so neither their roots nor their paths link them. An empty batch, $(Z_{D_P},0)$, is the same for every account and carries no coin. Within one batch, every recipient sees the same $R$ and $N$ and its own coin’s index, so recipients who compare can tell that they were paid together, in one finalisation, and each learns the batch’s size. A path shows other leaves only as hashes, so it reveals no other coin’s tag, recipient or value. A filler’s tag is chosen like a payment’s, so a path does not show which sibling slots hold fillers. A delivery with $f=\mathsf{true}$ names the same finalisation, so it links to its batch in the same way. A sender that wants groups of recipients unlinked gives each group its own finalisation.
+The pending tree holds only the coins sent since the last finalisation, and $\mathsf{Ratchet}$ empties it. So $R$ is fresh at every finalisation, and $N$ is the size of that batch, a multiple of 16, not a lifetime count. Two finalisations of one account share no leaf, so neither their roots nor their paths link them. An empty batch, $(Z_{D_P},0)$, is the same for every account and carries no coin. Within one batch, every recipient sees the same $R$ and $N$ and its own coin’s index, so recipients who compare can tell that they were paid together, in one finalisation, and each learns the batch’s size. A path shows other leaves only as hashes, so it reveals no other coin’s seed, recipient or value. A filler’s seed is chosen like a payment’s, so a path does not show which sibling slots hold fillers. A delivery with $f=\mathsf{true}$ names the same finalisation, so it links to its batch in the same way. A sender that wants groups of recipients unlinked gives each group its own finalisation.
 
 <a id="publication-proofs"></a>
 
@@ -1104,10 +1102,10 @@ A **coin** is a prepare proof $\pi_{\mathsf{prep}}$, the coin’s outgoing leaf,
 
 <a id="finalised-account-coin-proof"></a>
 
-**Account coin.** Checking the coin $(\mathsf{tag},\mathsf{recipient},\mathsf{value})$:
+**Account coin.** Checking the coin $(\mathsf{seed},\mathsf{recipient},\mathsf{value})$:
 
 1. Verify $\pi_{\mathsf{prep}}$, whose statement gives $R$ and $N$ and either $\xi_d$ with its anchor $\ell_t$ or a finalisation.
-2. Verify that the outgoing leaf $\mathsf{H}_{\mathsf{OUT\_COIN}}(\mathsf{tag}\,\|\,\mathsf{recipient}\,\|\,\mathsf{value})$ opens at index $i<N$ under $R$.
+2. Verify that the outgoing leaf $\mathsf{H}_{\mathsf{OUT\_COIN}}(\mathsf{seed}\,\|\,\mathsf{recipient}\,\|\,\mathsf{value})$ opens at index $i<N$ under $R$.
 3. If $f=\mathsf{false}$, execute $\mathsf{verifySigil}(\xi_d,\ell_t,\Pi_{\mathsf{pub}},\ell_{\mathsf{pub}},\pi_t)$; the coin’s time is $\ell_{\mathsf{pub}}$.
 4. If $f=\mathsf{true}$, the coin’s time is the finalisation’s $\ell_{\mathsf{pub}}$.
 

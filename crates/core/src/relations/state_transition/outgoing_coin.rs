@@ -13,13 +13,13 @@
 //!
 //! then `claimed` must equal `state` with the balance debited and the
 //! slots' outgoing leaves
-//! ([`Coin::outgoing_leaf`](crate::claim::coin::Coin::outgoing_leaf): tag,
+//! ([`Coin::outgoing_leaf`](crate::claim::coin::Coin::outgoing_leaf): seed,
 //! recipient and amount) appended to the pending tree, built by
 //! [`AccountRecord::send`] — and nothing else changed. A Send past the
 //! pending tree's capacity is refused.
 //!
 //! An unused slot holds a filler ([`Coin::filler`](crate::claim::coin::Coin::filler)).
-//! The tag is free: the relation does not check how the wallet picked it.
+//! The seed is free: the relation does not check how the wallet picked it.
 //! The leaf has no time, so `c.anchor` is not read.
 
 use crate::{

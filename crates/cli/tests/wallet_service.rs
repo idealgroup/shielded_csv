@@ -2051,7 +2051,7 @@ async fn pending_coins_from_one_finalisation_are_kept_past_a_validator_without_t
         panic!("second payment is pending");
     };
     assert_eq!(first.coin.prepared, second.coin.prepared);
-    assert_ne!(first.coin.coin.tag, second.coin.coin.tag);
+    assert_ne!(first.coin.coin.seed, second.coin.coin.seed);
     assert_ne!(
         StateRoot(first.sigil.anchor),
         StateRoot::of(&nodes.network.genesis())
@@ -2360,7 +2360,7 @@ async fn a_note_goes_with_its_coin_in_every_handoff() {
 
     // A noted handoff whose coin is refused leaves no note.
     let mut forged = pending.clone();
-    forged.coin.coin.tag = [9; 32];
+    forged.coin.coin.seed = [9; 32];
     courier
         .post(
             &request.mailbox(),
@@ -2572,7 +2572,7 @@ async fn a_note_derived_coin_is_taken_only_under_its_note_at_an_opted_in_mailbox
     let receipts = bob.receive(Origin::Courier).await.unwrap();
     assert_eq!((receipts.pending, receipts.rejected), (0, 0));
     assert_eq!(courier.list(&plain.mailbox(), unix_now()).unwrap().len(), 1);
-    assert_eq!(bob.wallet().note(&pending.coin.coin.tag), None);
+    assert_eq!(bob.wallet().note(&pending.coin.coin.seed), None);
     post(&other, &note);
     let receipts = bob.receive(Origin::Courier).await.unwrap();
     assert_eq!((receipts.pending, receipts.rejected), (1, 0));
@@ -2683,7 +2683,7 @@ async fn a_coin_to_an_issued_address_is_refused_at_another_opted_in_mailbox() {
     post(&standing, CoinHandoff::Pending(pending.clone()));
     refused(bob.receive(Origin::Courier).await.unwrap());
     assert!(bob.wallet().incoming().is_empty());
-    assert_eq!(bob.wallet().note(&pending.coin.coin.tag), None);
+    assert_eq!(bob.wallet().note(&pending.coin.coin.seed), None);
     assert_eq!(bob.request_status(&plain).pending, Value(0));
     nodes.flush_and_scan().await;
     alice.ratchet().await.unwrap();
@@ -3436,7 +3436,7 @@ async fn pending_coins_from_one_finalisation_require_the_verified_exclusion_ordi
         panic!("second payment is pending");
     };
     assert_eq!(first.coin.prepared, second.coin.prepared);
-    assert_ne!(first.coin.coin.tag, second.coin.coin.tag);
+    assert_ne!(first.coin.coin.seed, second.coin.coin.seed);
     assert_ne!(
         StateRoot(first.sigil.anchor),
         StateRoot::of(&nodes.network.genesis())
@@ -3661,7 +3661,7 @@ async fn a_handoff_is_readable_only_by_its_recipient_and_deleted_once_processed(
         .unwrap()
         .unwrap();
     // Nothing of the coin shows in what the courier holds.
-    assert!(!envelope.windows(32).any(|w| w == pending.coin.coin.tag));
+    assert!(!envelope.windows(32).any(|w| w == pending.coin.coin.seed));
     assert!(
         !envelope
             .windows(32)
@@ -4411,7 +4411,7 @@ async fn a_backup_takeover_skips_credited_and_un_noted_pending_coins() {
         .wallet()
         .incoming()
         .iter()
-        .map(|i| (i.pending.coin.coin.tag, i.noted()))
+        .map(|i| (i.pending.coin.coin.seed, i.noted()))
         .collect();
     assert_eq!(
         held,

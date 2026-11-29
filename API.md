@@ -226,7 +226,7 @@ it decides the coin's prepare proof with its prover and checks the paths and
 publication natively (`SentCoin::check`), the check a wallet runs before
 proving Receive. It answers with its
 **acknowledgement**, a BIP340 signature over `H(0x10 ‖ bridge ‖ key)`, where
-`key` is the coin's **withdrawal key**, `H(0x0f ‖ tag ‖ recipient ‖
+`key` is the coin's **withdrawal key**, `H(0x0f ‖ seed ‖ recipient ‖
 amount_le)`: a hash of the whole leaf, so one coin is paid once however it is
 handed over, and no other coin can take its place. A settlement pass every few
 seconds completes each pending claim's coin from the node's own publication
@@ -731,7 +731,7 @@ controls the Lightning payment: binding the coin to its instructions does not
 make the service pay them.
 
 Publishing the identity has a cost to the service's own privacy. The identity
-enters the tags of coins the service's wallet sends, so a recipient of
+enters the seeds of coins the service's wallet sends, so a recipient of
 one of them (a refund) can verify a guess of the service's balance just after
 that refund, if the relevant public key and balance are known or guessable;
 one who can narrow both down can confirm the pair with their refund coin, and
@@ -851,7 +851,7 @@ that a wallet pays nothing new through it. It pauses when:
   account for it, while any attempt of that coin does). Every
   payout carries a tag of the coin that funds it as a first-hop custom
   record (type `0x676c6173`, odd, so a peer that does not know it ignores
-  it; a hash of the coin's tag, so the operator can tell which coin
+  it; a hash of the coin's seed, so the operator can tell which coin
   it paid, with or without the log). The record reaches LND's channel peer
   on the first hop: an intermediary on a routed payment, but the payee
   itself on a direct channel, which then sees the tag, opaque but the same

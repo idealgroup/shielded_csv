@@ -1,7 +1,7 @@
 //! Coins: the value-bearing objects an account sends and receives.
 //!
-//! A coin has a `tag` the sender picks, a `recipient` [`Address`], and an
-//! `amount`; its ID is `H_SEND(tag)`. The account-side balance mechanics
+//! A coin has a `seed` the sender picks, a `recipient` [`Address`], and an
+//! `amount`; its ID is `H_SEND(seed)` (`docs/spec.md`, "Coin"). The account-side balance mechanics
 //! live on [`AccountRecord`](crate::account::AccountRecord).
 //!
 //! The handoffs a sender gives a payee — a [`SentCoin`], or a
@@ -37,26 +37,26 @@ use crate::{
 /// A coin's ID (a 32-byte digest): what a receiver's set holds it under.
 pub type CoinId = Digest;
 
-/// The tag a wallet picks for an account coin, from the sending state's
+/// The seed a wallet picks for an account coin, from the sending state's
 /// hash, the coin's index in its pending tree and the payment terms:
 ///
 /// ```text
 /// H(0x22 ‖ account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le)
 /// ```
 ///
-/// No relation checks it: the tag is the sender's to choose
+/// No relation checks it: the seed is the sender's to choose
 /// (`docs/morps.md` §4). [`AccountRecord::hash`](crate::account::AccountRecord::hash)
 /// binds the sender identity, balance and current nullifier, which changes
 /// at every finalisation, and the index tells apart the coins sent under
-/// one key, so an honest sender never repeats a tag.
-pub fn coin_identifier(
+/// one key, so an honest sender never repeats a seed.
+pub fn coin_seed(
     account_state_hash: Digest,
     index: u64,
     recipient: Address,
     amount: Value,
 ) -> Digest {
     hash(
-        tag::COIN_IDENTIFIER,
+        tag::COIN_SEED,
         &[
             &account_state_hash,
             &index.to_be_bytes(),
@@ -66,8 +66,8 @@ pub fn coin_identifier(
     )
 }
 
-/// Derive a deposit coin's identifier from its L1 outpoint: the spec's
-/// `H_dep(txid, vout)`.
+/// Derive a deposit coin's seed from its L1 outpoint: the spec's
+/// `depSeed`.
 ///
 /// ```text
 /// H(0x30 ‖ txid ‖ vout_le32)   // 1 + 32 + 4 = 37 bytes
@@ -80,16 +80,17 @@ pub fn coin_identifier(
 ///
 /// This preimage is protocol format, reserved for the spec's deposit flow:
 /// the ledger extracts no deposits yet, so nothing calls it outside tests.
-/// Its tag differs from [`coin_identifier`]'s, so no account coin shares a
-/// deposit's identifier without a hash collision.
-pub fn deposit_coin_identifier(txid: [u8; 32], vout: u32) -> CoinId {
-    hash(tag::DEPOSIT_COIN_IDENTIFIER, &[&txid, &vout.to_le_bytes()])
+/// The deposit's ID is `H_DEP` of this seed, a hash kind no sent coin's ID
+/// takes, whatever seed its sender picks.
+pub fn deposit_coin_seed(txid: [u8; 32], vout: u32) -> Digest {
+    hash(tag::DEPOSIT_COIN_SEED, &[&txid, &vout.to_le_bytes()])
 }
 
-/// A coin: `amount` sent to `recipient` under `tag`.
+/// A coin: `amount` sent to `recipient` under `seed`, which makes it
+/// unique (`docs/spec.md`, "Coin").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Coin {
-    pub tag: Digest,
+    pub seed: Digest,
     pub recipient: Address,
     pub amount: Value,
     /// The coin's *time*, as its receiver keeps it: the ledger root the
@@ -137,12 +138,12 @@ impl PendingRoot {
 
 impl Coin {
     /// An unused slot of a Send: amount 0 and recipient zero. No address is
-    /// zero, so no account receives one. The Send gives it a tag like any
+    /// zero, so no account receives one. The Send gives it a seed like any
     /// coin's ([`AccountRecord::coins_for`](crate::account::AccountRecord::coins_for));
     /// this one's is zero.
     pub fn filler() -> Self {
         Self {
-            tag: ZERO_DIGEST,
+            seed: ZERO_DIGEST,
             recipient: Address(ZERO_DIGEST),
             amount: Value(0),
             anchor: StateRoot::empty(),
@@ -150,7 +151,7 @@ impl Coin {
     }
 
     /// Whether this is a Send's unused slot ([`Self::filler`]), whatever
-    /// tag the Send gave it.
+    /// seed the Send gave it.
     pub fn is_filler(&self) -> bool {
         self.recipient == Self::filler().recipient
     }
@@ -164,16 +165,16 @@ impl Coin {
         self.anchor != StateRoot::empty()
     }
 
-    /// The coin's ID, `H_SEND(tag)`: what a receiver's set holds it under.
+    /// The coin's ID, `H_SEND(seed)`: what a receiver's set holds it under.
     /// **Protocol format.**
     pub fn id(&self) -> CoinId {
-        hash(kind::SEND, &[&self.tag])
+        hash(kind::SEND, &[&self.seed])
     }
 
     /// The coin's leaf in its sender's pending tree, the proven record
     ///
     /// ```text
-    /// H_OUT_COIN(tag ‖ recipient ‖ amount)   // bytes 0–31, 32–63, 64–71
+    /// H_OUT_COIN(seed ‖ recipient ‖ amount)   // bytes 0–31, 32–63, 64–71
     /// ```
     ///
     /// with no time. **Protocol format.**
@@ -181,7 +182,7 @@ impl Coin {
         hash(
             kind::OUT_COIN,
             &[
-                &self.tag,
+                &self.seed,
                 &self.recipient.to_bytes(),
                 &self.amount.0.to_le_bytes(),
             ],
@@ -517,19 +518,19 @@ mod tests {
         txid
     }
 
-    /// Pin the deposit identifiers of two outpoints of one real transaction,
+    /// Pin the deposit seeds of two outpoints of one real transaction,
     /// so the preimage, the txid byte order and the vout encoding cannot
     /// drift. Vout 0 encodes the same in either byte order; vout 1 pins the
     /// little-endian encoding.
     #[test]
-    fn deposit_coin_identifier_matches_its_test_vectors() {
+    fn deposit_coin_seed_matches_its_test_vectors() {
         let txid = internal_order(GENESIS_COINBASE_TXID_HEX);
         assert_eq!(
-            hex::encode(deposit_coin_identifier(txid, 0)),
+            hex::encode(deposit_coin_seed(txid, 0)),
             "1aba085994c9fa314e87312f92b4548901c78965ff9d7bb59c0657fc5d68cd97"
         );
         assert_eq!(
-            hex::encode(deposit_coin_identifier(txid, 1)),
+            hex::encode(deposit_coin_seed(txid, 1)),
             "c01a987e68a278ba8c71a3d3ddd3c47edd2e04c63a94c0dff0c4c4f97e4fb78b"
         );
         let mut preimage = vec![0x30];
@@ -537,19 +538,19 @@ mod tests {
         preimage.extend_from_slice(&0u32.to_le_bytes());
         assert_eq!(preimage.len(), 37);
         assert_eq!(
-            deposit_coin_identifier(txid, 0),
+            deposit_coin_seed(txid, 0),
             hash(crate::hash::Untagged, &[&preimage])
         );
     }
 
     #[test]
-    fn deposit_coin_identifiers_bind_the_txid_order_and_the_vout() {
+    fn deposit_coin_seeds_bind_the_txid_order_and_the_vout() {
         let txid = internal_order(GENESIS_COINBASE_TXID_HEX);
-        let id = deposit_coin_identifier(txid, 0);
-        assert_ne!(id, deposit_coin_identifier(txid, 1));
-        assert_ne!(id, deposit_coin_identifier(txid, 1 << 24));
+        let seed = deposit_coin_seed(txid, 0);
+        assert_ne!(seed, deposit_coin_seed(txid, 1));
+        assert_ne!(seed, deposit_coin_seed(txid, 1 << 24));
         let mut displayed = txid;
         displayed.reverse();
-        assert_ne!(id, deposit_coin_identifier(displayed, 0));
+        assert_ne!(seed, deposit_coin_seed(displayed, 0));
     }
 }

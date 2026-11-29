@@ -196,7 +196,7 @@ mod tests {
         let first = alice.send(recipient, Value(4)).unwrap();
         let second = bob.send(recipient, Value(4)).unwrap();
 
-        assert_ne!(first.tag, second.tag);
+        assert_ne!(first.seed, second.seed);
         carol.receive(&first, 1).unwrap();
         carol.receive(&second, 1).unwrap();
         assert_eq!(carol.receive(&first, 1), Err(BalanceError::AlreadyReceived));

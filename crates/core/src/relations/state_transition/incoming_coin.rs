@@ -13,7 +13,7 @@
 //! - `c.recipient == H_ADDRESS(σ.identity ‖ blind)`: `blind` is supplied
 //!   by the caller, `identity` read from `state`, so knowing another
 //!   account's identity and blinds proves nothing here;
-//! - `H_SEND(c.tag)` is absent from the received set: `absence` proves it,
+//! - `H_SEND(c.seed)` is absent from the received set: `absence` proves it,
 //!   appending at the set's next index;
 //! - `ℓ_c` and `σ.ledgerState` are on one chain, in the order `chain`
 //!   gives ([`Chain`]), and `ledgerState :=` the newer;

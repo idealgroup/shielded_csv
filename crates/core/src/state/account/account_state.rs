@@ -23,7 +23,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use crate::claim::coin::{Coin, CoinId, PendingRoot, ReceivedCoinsRoot, coin_identifier};
+use crate::claim::coin::{Coin, CoinId, PendingRoot, ReceivedCoinsRoot, coin_seed};
 use crate::claim::sigil::AccountStateCommitment;
 use crate::hash::{Digest, hash, kind};
 use crate::ledger::LedgerRef;
@@ -234,7 +234,7 @@ impl AccountRecord {
 
     /// A hash of the account state — identity, balance, and current
     /// nullifier digest, under [`tag::ACCOUNT_STATE_HASH`] — the base of the
-    /// tags a wallet picks ([`coin_identifier`]). No proof opens it.
+    /// seeds a wallet picks ([`coin_seed`]). No proof opens it.
     pub fn hash(&self) -> [u8; 32] {
         hash(
             tag::ACCOUNT_STATE_HASH,
@@ -243,8 +243,8 @@ impl AccountRecord {
     }
 
     /// The coins a Send of `payments` appends: one coin a payment and
-    /// fillers in the slots left, each tagged [`coin_identifier`] of this
-    /// state's hash and its index in the pending tree. A filler's tag is
+    /// fillers in the slots left, each seeded with [`coin_seed`] of this
+    /// state's hash and its index in the pending tree. A filler's seed is
     /// derived like a payment's, so a recipient's path cannot tell its leaf
     /// from a payment's.
     ///
@@ -262,7 +262,7 @@ impl AccountRecord {
             (coin.recipient, coin.amount) = (recipient, amount);
         }
         for (slot, coin) in coins.iter_mut().enumerate() {
-            coin.tag = coin_identifier(hash, start + slot as u64, coin.recipient, coin.amount);
+            coin.seed = coin_seed(hash, start + slot as u64, coin.recipient, coin.amount);
         }
         coins
     }
@@ -794,7 +794,7 @@ mod tests {
         assert_eq!(s, minted);
         let first = s.send(&[to(2, 1), to(3, 2)]).unwrap();
         assert_eq!(first[0].amount, Value(1));
-        // Fillers carry derived tags, so no two leaves of the Send are equal.
+        // Fillers carry derived seeds, so no two leaves of the Send are equal.
         for filler in &first[2..] {
             assert_eq!(
                 (filler.recipient, filler.amount),
@@ -807,8 +807,8 @@ mod tests {
         assert_eq!(s.record().pending_root().n, SEND_SLOTS as u64);
         let one = s.clone();
         let second = s.send(&[to(2, 1)]).unwrap();
-        // The same terms in a later send take another tag.
-        assert_ne!(second[0].tag, first[0].tag);
+        // The same terms in a later send take another seed.
+        assert_ne!(second[0].seed, first[0].seed);
         let two = s;
         assert_eq!(two.sent_coins().len(), 2 * SEND_SLOTS);
 
@@ -925,7 +925,7 @@ mod tests {
         let blind = IDSeed([6u8; 32]).address_blind(0);
         let mine = Address::open(&s.record().identity, &blind);
         let coin = |i: u8, amount| Coin {
-            tag: [i; 32],
+            seed: [i; 32],
             recipient: mine,
             amount: Value(amount),
             anchor: crate::ledger::StateRoot::empty(),
@@ -949,7 +949,7 @@ mod tests {
             record.receive(&first, &blind, &absent, ledger(5)),
             Err(BalanceError::NotProvenUnreceived)
         );
-        // The same tag under other terms is the same coin.
+        // The same seed under other terms is the same coin.
         assert_eq!(
             one.receive(&coin(4, 40), &blind, ledger(5)),
             Err(BalanceError::AlreadyReceived)

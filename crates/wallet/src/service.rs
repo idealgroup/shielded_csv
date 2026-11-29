@@ -6921,7 +6921,7 @@ impl<P: AccountProver> WalletService<P> {
                 Ok(Taken::Done(received.map(Box::new)))
             }
             (None, CourierMessage::CardedHandoff { handoff, card, .. }) => {
-                let identifier = handoff.coin().tag;
+                let identifier = handoff.coin().seed;
                 let mut received = self
                     .take_handoff(handoff, at, entry.posted_at, None)
                     .await?;
@@ -7258,7 +7258,7 @@ impl<P: AccountProver> WalletService<P> {
                 .wallet
                 .kept_proofs()
                 .iter()
-                .any(|kept| kept.coin.tag == proof.coin.tag)
+                .any(|kept| kept.coin.seed == proof.coin.seed)
             || proof.prepared.uniqueness_window != self.network.consensus.uniqueness_window
         {
             return Ok(());
@@ -7301,7 +7301,7 @@ impl<P: AccountProver> WalletService<P> {
         note: Option<Vec<u8>>,
     ) -> Option<Received> {
         let proof = self.wallet.kept_proof_for(pending)?;
-        let tag = proof.coin.tag;
+        let seed = proof.coin.seed;
         match self
             .receive_handoff(Handoff::Proof(Box::new(proof)), mailbox, None, note)
             .await
@@ -7330,7 +7330,7 @@ impl<P: AccountProver> WalletService<P> {
                     | BalanceError::Overflow,
                 ),
             ) => {
-                if self.wallet.drop_kept_proof(&tag) {
+                if self.wallet.drop_kept_proof(&seed) {
                     let _ = self.persist_metadata().await;
                 }
                 None
@@ -7539,13 +7539,13 @@ impl<P: AccountProver> WalletService<P> {
                 {
                     return Ok(Some((index, note.to_vec())));
                 }
-                match self.wallet.saved_noted(&coin.tag, recipient, Some(index)) {
+                match self.wallet.saved_noted(&coin.seed, recipient, Some(index)) {
                     Some(saved) => Ok(Some(saved)),
                     None => refused(),
                 }
             }
             None if self.wallet.index_of_address(recipient).is_some() => Ok(None),
-            None => match self.wallet.saved_noted(&coin.tag, recipient, None) {
+            None => match self.wallet.saved_noted(&coin.seed, recipient, None) {
                 Some(saved) => Ok(Some(saved)),
                 None => refused(),
             },
@@ -8093,7 +8093,7 @@ impl<P: AccountProver> WalletService<P> {
         }
         let (ledger_state, tie) = self.attest_anchor(&proof, attested).await?;
         let amount = proof.coin.amount;
-        // Drops any pending coin kept for the same tag.
+        // Drops any pending coin kept for the same seed.
         let time = self
             .wallet
             .receive_proof_with_note(&proof, &tie, note, noted_at)
@@ -9589,7 +9589,7 @@ mod tests {
         let first = service.opening_at(0).unwrap();
         let second = service.opening_at(1).unwrap();
         let to = |recipient| glass_core::claim::coin::Coin {
-            tag: [1; 32],
+            seed: [1; 32],
             recipient,
             amount: Value(1),
             anchor: StateRoot::empty(),
@@ -9644,7 +9644,7 @@ mod tests {
         service.wallet.accept_noted_at(1).unwrap();
         let derived = Address::of_note(&service.wallet.identity(), b"note");
         let coin = glass_core::claim::coin::Coin {
-            tag: [1; 32],
+            seed: [1; 32],
             recipient: derived,
             amount: Value(1),
             anchor: StateRoot::empty(),
@@ -9889,12 +9889,12 @@ mod tests {
     }
 
     /// Two coins with separate openings under the same prepare proof: the
-    /// first Send, of coins tagged `ids` to `service`'s first address, of
+    /// first Send, of coins with seeds `ids` to `service`'s first address, of
     /// the genesis account of seed `seed`, prepared under the service's
     /// window and its sigil signed at the genesis root.
     fn pending(service: &WalletService, seed: u8, ids: [u8; 2]) -> [PendingCoin; 2] {
         let coins = ids.map(|id| Coin {
-            tag: [id; 32],
+            seed: [id; 32],
             recipient: service.wallet.address_at(0),
             amount: Value(1),
             ..Coin::filler()

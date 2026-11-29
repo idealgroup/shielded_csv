@@ -608,11 +608,11 @@ pending coin is kept in the keyfile (`Wallet::receive_pending`,
 `WalletService::incoming`) and shown as preconfirmed until it can be credited.
 An unknown endpoint or unavailable opening is deferred without being persisted
 or marked seen, so the proof services can catch up.
-Pending candidates are identified by coin tag and prepare statement,
-not coin tag alone: a replacement handoff may coexist with the dead
+Pending candidates are identified by coin seed and prepare statement,
+not coin seed alone: a replacement handoff may coexist with the dead
 candidate for that coin. Expiry removes only the exact sigil's candidates;
 a completion refusal removes only that coin's prepared candidate. Successful
-credit still removes all candidates for that tag and prevents replay.
+credit still removes all candidates for that seed and prevents replay.
 
 The persisted incoming queue is bounded to 50 candidates, four per coin, and
 256 KiB of encoded candidate data, including courier timestamps. Keyfiles and
@@ -637,7 +637,7 @@ the ratchet; the signed pending state is never modified by the pull.
 wallet's pending sigil and suggests `glass wallet ratchet`. Its deferred-entry
 summary does not attribute all deferrals to proof services, and it does not
 report an empty courier when entries were deferred. Incoming payment lines are
-deduplicated by coin tag, while the wallet retains every prepared
+deduplicated by coin seed, while the wallet retains every prepared
 candidate for verification.
 
 A pending receipt that fails the pinned key returns `PendingReceiptRejected`,
@@ -1865,7 +1865,7 @@ coin paid to such a request with a note pays the address that exact note
 derives under that identity, `Address::of_note(identity, note)`
 ([derivation](protocol.md#note-derived-addresses)), and its handoff, with the
 note, still goes to the request's mailbox. Only the payee can open the address,
-and only with those bytes. The coin format, its tag and the receive
+and only with those bytes. The coin format, its seed and the receive
 relation are unchanged.
 
 **What a payee accepts.** A coin that arrives in a mailbox is taken if it
@@ -1943,7 +1943,7 @@ the kept proof with the candidate's note, through the credit any proof takes,
 its publication not sought: as the pending handoff is taken while its sigil's
 endpoint cannot be opened, and in every completion pass (`complete_incoming`),
 which a pull ends with. The same coin is the coin as its sender appended it
-(tag, recipient and amount) at the same index of the sender's pending tree,
+(seed, recipient and amount) at the same index of the sender's pending tree,
 not necessarily in the pending tree the candidate's sigil states: a sender
 that signed its payment again with more coins holds the same coin at the same
 index of a longer tree, and hands it over under the finalisation that took it
@@ -2059,7 +2059,7 @@ handoffs that came meanwhile wait on the courier, as above.
 account identity to whoever holds it. Revealing a coin's blind lets a third
 party verify that the coin's recipient opens under that identity. Verifying what the note
 says needs the exact note bytes. Separately, the identity also enters the
-tags of coins the payee later *sends* (`coin_identifier` over
+seeds of coins the payee later *sends* (`coin_seed` over
 `AccountRecord::hash`, which covers the identity, the post-payment balance and
 the current public key): someone who receives a coin from an account whose
 identity is published can verify a guess of that account's balance right

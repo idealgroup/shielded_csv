@@ -148,14 +148,14 @@ pub(crate) mod tag {
     // 0x20 is retired: the account commitment is a proven record
     // ([`kind::ACCOUNT`](crate::hash::kind::ACCOUNT)). Never reuse it.
     /// [`AccountRecord::hash`] — the account-state hash a wallet's coin
-    /// tags are built on.
+    /// seeds are built on.
     ///
     /// [`AccountRecord::hash`]: crate::account::AccountRecord::hash
     pub const ACCOUNT_STATE_HASH: Label = Label(0x21);
-    /// [`coin_identifier`] — the tag a wallet picks for a coin.
+    /// [`coin_seed`] — the seed a wallet picks for a coin.
     ///
-    /// [`coin_identifier`]: crate::claim::coin::coin_identifier
-    pub const COIN_IDENTIFIER: Label = Label(0x22);
+    /// [`coin_seed`]: crate::claim::coin::coin_seed
+    pub const COIN_SEED: Label = Label(0x22);
     // 0x23 and 0x24 are retired: a received set holds coin IDs, and a
     // sent coin's leaf is a proven record
     // ([`kind::OUT_COIN`](crate::hash::kind::OUT_COIN)). Never reuse them.
@@ -190,12 +190,12 @@ pub(crate) mod tag {
     /// [`block_body_digest`]: crate::claim::sigil::block_body_digest
     pub const BLOCK_BODY: Label = Label(0x2e);
     // 0x2f is retired: the binary node merge. Never reuse it.
-    /// [`deposit_coin_identifier`] — a deposit coin's identifier, derived
+    /// [`deposit_coin_seed`] — a deposit coin's seed, derived
     /// from its L1 outpoint. Reserved for the spec's deposit flow, which the
     /// ledger does not implement yet.
     ///
-    /// [`deposit_coin_identifier`]: crate::claim::coin::deposit_coin_identifier
-    pub const DEPOSIT_COIN_IDENTIFIER: Label = Label(0x30);
+    /// [`deposit_coin_seed`]: crate::claim::coin::deposit_coin_seed
+    pub const DEPOSIT_COIN_SEED: Label = Label(0x30);
 }
 
 /// The account's **identity** — its account id: the ledger the account is
@@ -591,7 +591,7 @@ mod tests {
     /// here from its documented layout.
     #[test]
     fn the_ledger_side_preimages_open_with_their_tags() {
-        use crate::claim::coin::{Coin, coin_identifier};
+        use crate::claim::coin::{Coin, coin_seed};
         use crate::claim::sigil::{block_body_digest, bundle_signing_message};
         use crate::ledger::accumulator::{NonInclusionAccumulator, Window};
         use crate::ledger::{StateRoot, history_leaf};
@@ -652,11 +652,11 @@ mod tests {
         );
 
         let recipient = Address([3; 32]);
-        let coin_tag = coin_identifier([1; 32], 2, recipient, Value(5));
+        let seed = coin_seed([1; 32], 2, recipient, Value(5));
         assert_eq!(
-            coin_tag,
+            seed,
             tagged(
-                tag::COIN_IDENTIFIER,
+                tag::COIN_SEED,
                 &[
                     &[1; 32],
                     &2u64.to_be_bytes(),
@@ -666,17 +666,17 @@ mod tests {
             )
         );
         let coin = Coin {
-            tag: coin_tag,
+            seed,
             recipient,
             amount: Value(5),
             anchor: StateRoot([9; 32]),
         };
-        assert_eq!(coin.id(), hash(kind::SEND, &[&coin_tag]));
+        assert_eq!(coin.id(), hash(kind::SEND, &[&seed]));
         assert_eq!(
             coin.outgoing_leaf(),
             hash(
                 kind::OUT_COIN,
-                &[&coin_tag, &recipient.to_bytes(), &5u64.to_le_bytes()]
+                &[&seed, &recipient.to_bytes(), &5u64.to_le_bytes()]
             )
         );
 
@@ -765,13 +765,13 @@ mod tests {
             tag::MAILBOX_KEY,
             tag::NOTE_BLIND,
             tag::ACCOUNT_STATE_HASH,
-            tag::COIN_IDENTIFIER,
+            tag::COIN_SEED,
             tag::BUNDLE_MESSAGE,
             tag::GAP_KEY,
             tag::NETWORK,
             tag::ROOT_MESSAGE,
             tag::BLOCK_BODY,
-            tag::DEPOSIT_COIN_IDENTIFIER,
+            tag::DEPOSIT_COIN_SEED,
         ]
         .map(|label| label.0);
         for (i, a) in tags.iter().enumerate() {

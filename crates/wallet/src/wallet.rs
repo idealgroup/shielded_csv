@@ -1124,7 +1124,7 @@ impl<P: AccountProver> Wallet<P> {
                 wallet
                     .incoming
                     .iter()
-                    .filter(|j| j.pending.coin.coin.tag == i.pending.coin.coin.tag)
+                    .filter(|j| j.pending.coin.coin.seed == i.pending.coin.coin.seed)
                     .count()
                     > INCOMING_PER_COIN
             })
@@ -1158,10 +1158,10 @@ impl<P: AccountProver> Wallet<P> {
                 .sum::<usize>()
                 > KEPT_PROOF_BYTES
             || wallet.kept_proofs.iter().enumerate().any(|(at, proof)| {
-                let tag = proof.coin.tag;
+                let seed = proof.coin.seed;
                 wallet.kept_proofs[..at]
                     .iter()
-                    .any(|earlier| earlier.coin.tag == tag)
+                    .any(|earlier| earlier.coin.seed == seed)
                     || wallet.has_received(&proof.coin.id())
                     || proof.prepared.uniqueness_window != wallet.uniqueness_window()
                     || proof.check(&wallet.prover).is_err()
@@ -1490,18 +1490,18 @@ impl<P: AccountProver> Wallet<P> {
         Address::of_note(&self.identity(), note) == paid
     }
 
-    /// The saved pending candidate of coin `identifier`, paid to `paid`, that
+    /// The saved pending candidate of the coin of seed `seed`, paid to `paid`, that
     /// opens as a note-derived coin ([`Self::opening_blind`]): its mailbox's
     /// index and note. With `at`, only one taken at that mailbox.
     pub(crate) fn saved_noted(
         &self,
-        tag: &Digest,
+        seed: &Digest,
         paid: Address,
         at: Option<u32>,
     ) -> Option<(u32, Vec<u8>)> {
         self.incoming.iter().find_map(|incoming| {
             let (index, note) = incoming.noted()?;
-            (incoming.pending.coin.coin.tag == *tag
+            (incoming.pending.coin.coin.seed == *seed
                 && incoming.pending.coin.coin.recipient == paid
                 && at.is_none_or(|at| at == index)
                 && self.opening_blind(paid, Some((index, note))).is_some())
@@ -1750,7 +1750,7 @@ impl<P: AccountProver> Wallet<P> {
             direction: Direction::Received,
             amount: coin.amount,
             counterparty: coin.recipient,
-            coin: coin.tag,
+            coin: coin.seed,
             nullifier: None,
             anchor: Some(coin.anchor),
             status: Status::Confirmed,
@@ -2049,7 +2049,7 @@ impl<P: AccountProver> Wallet<P> {
     ///
     /// Whether the coin's time is a root the validator signed is the
     /// caller's check, made before this ([`SentCoin::anchor_is_attested`]).
-    /// A pending coin kept for the same tag is dropped: the coin settles it.
+    /// A pending coin kept for the same seed is dropped: the coin settles it.
     /// The coin's time, once credited.
     pub fn receive_proof(
         &mut self,
@@ -2118,7 +2118,7 @@ impl<P: AccountProver> Wallet<P> {
             let given = noted_at
                 .zip(note)
                 .filter(|(index, note)| self.opening_blind(paid, Some((*index, note))).is_some());
-            match given.or_else(|| self.saved_noted(&proof.coin.tag, paid, None)) {
+            match given.or_else(|| self.saved_noted(&proof.coin.seed, paid, None)) {
                 Some((index, note)) => (Some(note), Some(index)),
                 None => return Err(WalletError::Balance(BalanceError::WrongRecipient)),
             }
@@ -2147,11 +2147,11 @@ impl<P: AccountProver> Wallet<P> {
         })?;
         self.record_received();
         if let Some(note) = note {
-            self.keep_note(coin.tag, note);
+            self.keep_note(coin.seed, note);
         }
         self.incoming
-            .retain(|incoming| incoming.pending.coin.coin.tag != coin.tag);
-        self.kept_proofs.retain(|kept| kept.coin.tag != coin.tag);
+            .retain(|incoming| incoming.pending.coin.coin.seed != coin.seed);
+        self.kept_proofs.retain(|kept| kept.coin.seed != coin.seed);
         Ok(time)
     }
 
@@ -2214,7 +2214,7 @@ impl<P: AccountProver> Wallet<P> {
             return Err(WalletError::Balance(BalanceError::AlreadyReceived));
         }
         if self.incoming.iter().any(|i| {
-            i.pending.coin.coin.tag == sent.coin.tag
+            i.pending.coin.coin.seed == sent.coin.seed
                 && i.pending.coin.prepared == sent.prepared
                 && i.pending.sigil == pending.sigil
         }) {
@@ -2233,7 +2233,7 @@ impl<P: AccountProver> Wallet<P> {
             || self
                 .incoming
                 .iter()
-                .filter(|i| i.pending.coin.coin.tag == incoming.pending.coin.coin.tag)
+                .filter(|i| i.pending.coin.coin.seed == incoming.pending.coin.coin.seed)
                 .count()
                 >= INCOMING_PER_COIN
             || self
@@ -2266,7 +2266,7 @@ impl<P: AccountProver> Wallet<P> {
         note: &[u8],
     ) -> Result<bool, WalletError> {
         let Some(at) = self.incoming.iter().position(|i| {
-            i.pending.coin.coin.tag == pending.coin.coin.tag
+            i.pending.coin.coin.seed == pending.coin.coin.seed
                 && i.pending.coin.prepared == pending.coin.prepared
                 && i.pending.sigil == pending.sigil
                 && i.note.is_none()
@@ -2339,7 +2339,7 @@ impl<P: AccountProver> Wallet<P> {
         }
         let before = self.incoming.len();
         self.incoming.retain(|i| {
-            i.pending.coin.coin.tag != pending.coin.coin.tag
+            i.pending.coin.coin.seed != pending.coin.coin.seed
                 || i.pending.coin.prepared != pending.coin.prepared
                 || i.pending.sigil != pending.sigil
         });
@@ -2377,7 +2377,7 @@ impl<P: AccountProver> Wallet<P> {
             || self
                 .kept_proofs
                 .iter()
-                .any(|kept| kept.coin.tag == proof.coin.tag)
+                .any(|kept| kept.coin.seed == proof.coin.seed)
             || proof.prepared.uniqueness_window != self.uniqueness_window()
             || size > KEPT_PROOF_BYTES
         {
@@ -2402,7 +2402,7 @@ impl<P: AccountProver> Wallet<P> {
     }
 
     /// The kept coin of `pending`'s coin, if one is kept ([`Self::keep_proof`]):
-    /// the same coin, as its sender appended it (tag, recipient and amount),
+    /// the same coin, as its sender appended it (seed, recipient and amount),
     /// at the same index of its sender's pending tree. Not necessarily in the
     /// pending tree `pending`'s sigil states: a sender hands a coin over from
     /// whichever finalisation took it in, and a later one holds the same
@@ -2421,10 +2421,10 @@ impl<P: AccountProver> Wallet<P> {
             .cloned()
     }
 
-    /// Forget the kept coin of tag `tag`, if any. True if there was one.
-    pub(crate) fn drop_kept_proof(&mut self, tag: &Digest) -> bool {
+    /// Forget the kept coin of seed `seed`, if any. True if there was one.
+    pub(crate) fn drop_kept_proof(&mut self, seed: &Digest) -> bool {
         let before = self.kept_proofs.len();
-        self.kept_proofs.retain(|proof| proof.coin.tag != *tag);
+        self.kept_proofs.retain(|proof| proof.coin.seed != *seed);
         self.kept_proofs.len() != before
     }
 
@@ -2599,7 +2599,7 @@ impl<P: AccountProver> Wallet<P> {
                     .get(coins..)?
                     .iter()
                     .filter(|coin| !coin.is_filler())
-                    .map(|coin| (Direction::Sent, coin.tag)))
+                    .map(|coin| (Direction::Sent, coin.seed)))
             && AccountState::new(
                 attempt.state.clone(),
                 self.state.received_coins().to_vec(),
@@ -2676,7 +2676,7 @@ impl<P: AccountProver> Wallet<P> {
             direction: Direction::Sent,
             amount,
             counterparty: recipient,
-            coin: coin.tag,
+            coin: coin.seed,
             // The key that will finalise it: stable until the ratchet.
             nullifier: Some(self.next_nullifier()),
             anchor: None,
@@ -2779,7 +2779,7 @@ impl<P: AccountProver> Wallet<P> {
         self.notes.get(coin).map(Vec::as_slice).or_else(|| {
             self.incoming
                 .iter()
-                .find(|item| item.pending.coin.coin.tag == *coin)?
+                .find(|item| item.pending.coin.coin.seed == *coin)?
                 .note
                 .as_deref()
         })
@@ -2817,7 +2817,7 @@ impl<P: AccountProver> Wallet<P> {
         self.state
             .sent_coins()
             .iter()
-            .find(|c| c.tag == transfer.coin)
+            .find(|c| c.seed == transfer.coin)
             .map(withdrawal_key)
     }
 
@@ -3035,7 +3035,7 @@ impl<P: AccountProver> Wallet<P> {
         self.state
             .finalised_sent()
             .iter()
-            .position(|c| c.tag == code.identifier)
+            .position(|c| c.seed == code.identifier)
     }
 
     /// The coins this account has received, in order.
@@ -3141,7 +3141,7 @@ impl<P: AccountProver> Wallet<P> {
             .state
             .pending_sent()
             .iter()
-            .position(|c| c.tag == code.identifier)
+            .position(|c| c.seed == code.identifier)
         else {
             return Ok(None);
         };
@@ -3634,7 +3634,7 @@ impl CoinCode {
     /// The code for `coin`.
     pub fn new(coin: &Coin) -> Self {
         Self {
-            identifier: coin.tag,
+            identifier: coin.seed,
             recipient: coin.recipient.to_bytes(),
             amount: coin.amount.0,
         }
@@ -3643,7 +3643,7 @@ impl CoinCode {
     /// The [`Coin`] this code names, as the sender addressed it, untimed.
     pub fn coin(&self) -> Coin {
         Coin {
-            tag: self.identifier,
+            seed: self.identifier,
             recipient: Address(self.recipient),
             amount: Value(self.amount),
             // A coin code carries no time: the receiver learns it from the
@@ -3939,13 +3939,13 @@ mod tests {
         w.mint(Value(10)).unwrap();
         let before = w.clone();
         let coin = w.send(wallet(2).address(), Value(3)).unwrap();
-        w.keep_note(coin.tag, b"instructions".to_vec());
+        w.keep_note(coin.seed, b"instructions".to_vec());
         w.begin_payment(&before);
         assert_eq!(w.unmake_payment(), Some(vec![0]));
-        assert_eq!(w.note(&coin.tag), None);
+        assert_eq!(w.note(&coin.seed), None);
         let again = w.send(wallet(2).address(), Value(3)).unwrap();
-        assert_eq!(again.tag, coin.tag);
-        assert_eq!(w.note(&again.tag), None);
+        assert_eq!(again.seed, coin.seed);
+        assert_eq!(w.note(&again.seed), None);
     }
 
     /// Paying a contact's request marks its record paid; a payment unmade
@@ -4897,8 +4897,8 @@ mod tests {
         land(&mut w, &mut archive, 2, &tx);
         assert!(
             w.finalised_coins()
-                .map(|coin| coin.tag)
-                .eq(coins.iter().map(|coin| coin.tag))
+                .map(|coin| coin.seed)
+                .eq(coins.iter().map(|coin| coin.seed))
         );
         for coin in &coins {
             let proof = w.coin_proof(&CoinCode::new(coin)).unwrap();
@@ -5508,14 +5508,14 @@ mod tests {
         // Rewriting the payee does not help Mallory either: the identifier
         // commits to the real recipient, so a doctored code no longer opens
         // the coin the sender actually published (what the coin proof will
-        // check once the PCD exists — see `coin_identifier`).
+        // check once the PCD exists — see `coin_seed`).
         let doctored = CoinCode {
             recipient: mallory.address().to_bytes(),
             ..code
         };
         assert_ne!(
             doctored.identifier,
-            glass_core::claim::coin::coin_identifier(
+            glass_core::claim::coin::coin_seed(
                 alice.state.record().hash(),
                 0,
                 mallory.address(),
@@ -5525,7 +5525,7 @@ mod tests {
     }
 
     #[test]
-    fn coin_identifiers_bind_the_recipient_and_amount() {
+    fn coin_seeds_bind_the_recipient_and_amount() {
         // Two sends that differ *only* in payee, from the same account state.
         let mut to_bob = wallet(1);
         let mut to_mallory = wallet(1);
@@ -5533,7 +5533,7 @@ mod tests {
         to_mallory.mint(Value(10)).unwrap();
         let bob = to_bob.send(wallet(2).address(), Value(3)).unwrap();
         let mallory = to_mallory.send(wallet(3).address(), Value(3)).unwrap();
-        assert_ne!(bob.tag, mallory.tag);
+        assert_ne!(bob.seed, mallory.seed);
 
         // ...and two that differ only in amount.
         let mut three = wallet(1);
@@ -5542,7 +5542,7 @@ mod tests {
         four.mint(Value(10)).unwrap();
         let a = three.send(wallet(2).address(), Value(3)).unwrap();
         let b = four.send(wallet(2).address(), Value(4)).unwrap();
-        assert_ne!(a.tag, b.tag);
+        assert_ne!(a.seed, b.seed);
     }
 
     /// The coin proof is the sender's own account validity proof around the
@@ -6566,9 +6566,9 @@ mod tests {
         assert_eq!(bob.incoming().len(), 2);
         // Two candidates, one coin: it would bring its amount once.
         assert_eq!(bob.pending_at(bob.address()), Value(3));
-        assert_eq!(bob.note(&coin.tag), Some(b"first".as_slice()));
+        assert_eq!(bob.note(&coin.seed), Some(b"first".as_slice()));
         bob.drop_incoming_coin(&old);
-        assert_eq!(bob.note(&coin.tag), Some(b"replacement".as_slice()));
+        assert_eq!(bob.note(&coin.seed), Some(b"replacement".as_slice()));
         assert_eq!(bob.incoming()[0].pending, replacement);
         bob.receive_pending(old.clone(), None).unwrap();
         assert_eq!(bob.drop_incoming(&old.sigil).len(), 1);
@@ -6638,7 +6638,7 @@ mod tests {
         // address.
         let mut bob = Wallet::from_keyfile(&bob.to_keyfile()).unwrap();
         assert!(bob.accepts_noted_at(1));
-        assert_eq!(bob.note(&coin.tag), Some(note.as_slice()));
+        assert_eq!(bob.note(&coin.seed), Some(note.as_slice()));
         let persisted =
             || -> Persisted<Mock> { glass_core::wire::decode_exact(&bob.to_keyfile()).unwrap() };
         let mut changed_note = persisted();
@@ -6676,7 +6676,7 @@ mod tests {
         assert_eq!(bob.balance(), Value(3));
         assert_eq!(bob.history()[0].counterparty, derived);
         let bob = Wallet::from_keyfile(&bob.to_keyfile()).unwrap();
-        assert_eq!(bob.note(&coin.tag), Some(note.as_slice()));
+        assert_eq!(bob.note(&coin.seed), Some(note.as_slice()));
         assert!(bob.derived_from_note(bob.history()[0].counterparty, &note));
     }
 
@@ -6715,20 +6715,20 @@ mod tests {
             bob.receive_pending_with_note(pending(&plain), None, Some(note.clone()), None)
                 .unwrap()
         );
-        assert_eq!(bob.note(&plain.tag), Some(note.as_slice()));
+        assert_eq!(bob.note(&plain.seed), Some(note.as_slice()));
         let derived_from_note = |bob: &Wallet| {
             bob.incoming()
                 .iter()
                 .map(|i| {
-                    let note = bob.note(&i.pending.coin.coin.tag).unwrap();
+                    let note = bob.note(&i.pending.coin.coin.seed).unwrap();
                     (
-                        i.pending.coin.coin.tag,
+                        i.pending.coin.coin.seed,
                         bob.derived_from_note(i.pending.coin.coin.recipient, note),
                     )
                 })
                 .collect::<Vec<_>>()
         };
-        let expected = vec![(derived.tag, true), (plain.tag, false)];
+        let expected = vec![(derived.seed, true), (plain.seed, false)];
         assert_eq!(derived_from_note(&bob), expected);
         let bob = Wallet::from_keyfile(&bob.to_keyfile()).unwrap();
         assert_eq!(derived_from_note(&bob), expected);
@@ -6806,7 +6806,7 @@ mod tests {
         bob.receive_proof_with_note(&proof, &tie, Some(note.clone()), Some(0))
             .unwrap();
         assert_eq!(bob.balance(), Value(3));
-        assert_eq!(bob.note(&coin.tag), Some(note.as_slice()));
+        assert_eq!(bob.note(&coin.seed), Some(note.as_slice()));
     }
 
     /// A request opts in to note-derived coins under this account's
@@ -6904,7 +6904,7 @@ mod tests {
         // A takeover never evicts: the set is full.
         let mut taken = bob.clone();
         assert!(!taken.take_over_proof(others[0].clone()));
-        assert!(taken.drop_kept_proof(&others[1].coin.tag));
+        assert!(taken.drop_kept_proof(&others[1].coin.seed));
         assert!(taken.take_over_proof(others[0].clone()));
 
         // Reloaded and restored, the set is the same.
@@ -6917,7 +6917,7 @@ mod tests {
         );
 
         // A proof of a coin then credited is forgotten, and not kept again.
-        bob.drop_kept_proof(&others[1].coin.tag);
+        bob.drop_kept_proof(&others[1].coin.seed);
         assert!(bob.keep_proof(own.clone()));
         assert_eq!(bob.kept_proof_for(&pending).as_ref(), Some(own));
         // A candidate of a coin with a kept proof is held through a drop,
@@ -6926,7 +6926,7 @@ mod tests {
         assert!(bob.drop_incoming(&pending.sigil).is_empty());
         assert!(!bob.drop_incoming_coin(&pending));
         assert_eq!(bob.incoming().len(), 1);
-        assert!(bob.drop_kept_proof(&own.coin.tag));
+        assert!(bob.drop_kept_proof(&own.coin.seed));
         assert_eq!(bob.drop_incoming(&pending.sigil).len(), 1);
         assert!(bob.keep_proof(own.clone()));
         credit(&mut bob, &archive, own).unwrap();
@@ -7046,7 +7046,7 @@ mod tests {
         assert_eq!(bob.incoming()[0].note.as_deref(), Some(&b"first"[..]));
         assert_eq!(bob.incoming()[0].posted_at, Some(7));
         let bob = Wallet::from_keyfile(&bob.to_keyfile()).unwrap();
-        assert_eq!(bob.note(&coin.tag), Some(&b"first"[..]));
+        assert_eq!(bob.note(&coin.seed), Some(&b"first"[..]));
     }
 
     #[test]

@@ -2525,7 +2525,7 @@ mod tests {
             salt: [salt; 32],
         };
         let coin = Coin {
-            tag: [i; 32],
+            seed: [i; 32],
             recipient: opening.commitment(),
             amount: Value(amount),
             anchor: StateRoot::empty(),

@@ -130,7 +130,7 @@ pub mod kind {
     /// An account's coins record: its received set, pending tree and
     /// balance.
     pub const COINS: Kind = Kind(0x0E);
-    /// A sent coin's ID: its tag ([`Coin::id`](crate::claim::coin::Coin::id)).
+    /// A sent coin's ID, over its seed ([`Coin::id`](crate::claim::coin::Coin::id)).
     pub const SEND: Kind = Kind(0x11);
     /// A sigil digest: a nullifier digest, a commitment and an anchor
     /// ([`sigil_digest`](crate::claim::sigil::sigil_digest)).

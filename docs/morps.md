@@ -79,9 +79,12 @@ spec's [account](spec.md#account).
 | --- | --- |
 | account identity and address (`resource::id`) | §3.2 |
 | account commitment over the keys, ledger and coins records | §3.3 |
-| pending tree, coin tags and finalisations | §3.4 |
+| pending tree, coin seeds and finalisations | §3.4 |
 | sigil digest `ξd` and sigil leaf (`claim::sigil`) | §3.5 |
 | window and received set | §3.6 |
+
+MORPS names the coin's seed ([spec](spec.md#coin)) `TAG`: the object field
+at bytes 0–31 of `OUT_COIN`.
 
 ## 5. Relations
 
@@ -170,7 +173,7 @@ received set keyed by the coin ID; three tiles a step with a gap of 0 admitted;
 the `H_FIN` leaf; the nullifier digest `H(0x29 ‖ key)`, so MORPS never sees a
 key or a signature; randomness from each call's 256-bit seed; the deposit
 construction (`nf_dep`, `H_DEP`, zero constants, absent sigil fields as zero
-bytes, the coins' order and the anchor `ℓ`), whose tag the circuit reads as
+bytes, the coins' order and the anchor `ℓ`), whose seed the circuit reads as
 given.
 
 ## 8. The prover

@@ -31,7 +31,7 @@ impl Payouts {
             .map(|t| (t.coin, t.amount.0, t.counterparty, true))
             .chain(wallet.wallet().incoming().iter().map(|i| {
                 (
-                    i.pending.coin.coin.tag,
+                    i.pending.coin.coin.seed,
                     i.pending.coin.coin.amount.0,
                     i.pending.coin.coin.recipient,
                     false,

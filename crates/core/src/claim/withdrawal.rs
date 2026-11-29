@@ -21,7 +21,7 @@
 //! The bridge pays each coin at most once, recorded under its
 //! [`withdrawal_key`]: a hash of the whole outgoing leaf, so the same leaf
 //! proved again (under a later sigil of the same account, say) has the same
-//! key, while another sender's coin, whatever its tag, has a
+//! key, while another sender's coin, whatever its seed, has a
 //! different one. The salt plays no part in that: the commitment is binding,
 //! so a leaf has one opening, and a second leaf to the same script is a
 //! second coin, paid for by a second `Send`.
@@ -170,7 +170,7 @@ impl WithdrawalOpening {
 /// the coin's whole outgoing leaf,
 ///
 /// ```text
-/// H(0x0f ‖ tag ‖ recipient ‖ amount_le)
+/// H(0x0f ‖ seed ‖ recipient ‖ amount_le)
 /// ```
 ///
 /// A function of the leaf alone, so one coin has one key however many
@@ -181,7 +181,7 @@ pub fn withdrawal_key(coin: &Coin) -> Digest {
     hash(
         tag::WITHDRAWAL_KEY,
         &[
-            &coin.tag,
+            &coin.seed,
             &coin.recipient.to_bytes(),
             &coin.amount.0.to_le_bytes(),
         ],
@@ -450,7 +450,7 @@ impl<P: AccountProver> std::str::FromStr for WithdrawalClaim<P> {
 /// H(0x10 ‖ bridge ‖ withdrawal key)
 /// ```
 ///
-/// The withdrawal key binds the whole leaf — tag, commitment and
+/// The withdrawal key binds the whole leaf — seed, commitment and
 /// amount — so the acknowledgement names exactly one coin. **Protocol
 /// format.**
 pub fn acknowledgement_message(bridge: &PublicKey, key: &Digest) -> Message {
@@ -547,7 +547,7 @@ mod tests {
 
     fn coin_to(recipient: Address, amount: u64, i: u8) -> Coin {
         Coin {
-            tag: [i; 32],
+            seed: [i; 32],
             recipient,
             amount: Value(amount),
             anchor: StateRoot::empty(),
@@ -624,7 +624,7 @@ mod tests {
         assert_ne!(withdrawal_key(&coin), withdrawal_key(&coin_to(w, 5_000, 2)));
         assert_ne!(withdrawal_key(&coin), withdrawal_key(&coin_to(w, 5_001, 1)));
         let mut preimage = vec![tag::WITHDRAWAL_KEY.0];
-        preimage.extend_from_slice(&coin.tag);
+        preimage.extend_from_slice(&coin.seed);
         preimage.extend_from_slice(&w.to_bytes());
         preimage.extend_from_slice(&5_000u64.to_le_bytes());
         assert_eq!(
