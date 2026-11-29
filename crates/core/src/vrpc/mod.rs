@@ -1115,10 +1115,13 @@ mod tests {
         vrpc.ingest_block(1, [bundle(&[sigil(1), sigil(2)])]);
         let bytes = vrpc.inclusion(sigil(2).nullifier()).unwrap().to_bytes();
         assert_eq!(
-            (bytes.len(), hex::encode(crate::hash::hash_bytes(&bytes))),
+            (
+                bytes.len(),
+                hex::encode(crate::hash::hash(crate::hash::Untagged, &[&bytes]))
+            ),
             (
                 330,
-                "44dce22973c4b3ce8b7301b3787f1cf17f8cc4a2f365800328498f932df58604".to_string()
+                "a4e87c65716b06e36763865440d22c99299b23508310e606ef1bf4c192a4bf8f".to_string()
             )
         );
     }

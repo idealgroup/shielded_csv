@@ -54,7 +54,7 @@ use crate::da::NullifierDa;
 use glass_core::claim::sigil::{
     Bundle, Nullifier, PublishedSigil, PublisherKey, Sigil, Signature, decode_bundle, encode_bundle,
 };
-use glass_core::hash::{Digest, hash_bytes};
+use glass_core::hash::{Digest, Untagged, hash};
 use glass_core::ledger::batch::{Batch, CarriedBlock, L2Block};
 use glass_core::ledger::{
     BlockOutcome, Cursor, Ledger, LedgerConfig, Pruned, SharedLedger, SigilStore, share,
@@ -173,7 +173,7 @@ impl<H> InFlight<H> {
     /// by: one per bundle, where two bundles in flight can hold the same
     /// nullifier.
     pub fn id(&self) -> Digest {
-        hash_bytes(&self.bytes)
+        hash(Untagged, &[&self.bytes])
     }
 
     /// The nullifiers it carries; none should its bytes not decode.
@@ -616,7 +616,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         if self.sequencing() == Sequencing::L1 {
             self.in_flight.clear();
             for bundle in self.in_flight_bundles() {
-                let bid = hash_bytes(&bundle.bytes);
+                let bid = hash(Untagged, &[&bundle.bytes]);
                 let sigils = decode_bundle(&bundle.bytes)
                     .filter(|bundle| bundle.publisher == self.publisher_pubkey() && bundle.verify())
                     .ok_or_else(|| invalid("the log holds this publisher's bundles"))?
@@ -655,13 +655,13 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                     // Evidence under a root this ledger lacks is another
                     // history's, as after a rebuild, and counts for nothing.
                     let Some(bundle) = decode_bundle(&bytes)
-                        .filter(|_| !self.accepted_known(&ledger, hash_bytes(&bytes)))
+                        .filter(|_| !self.accepted_known(&ledger, hash(Untagged, &[&bytes])))
                     else {
                         continue;
                     };
                     if let Some(accepted) = self.accepted_now(&ledger, &bundle_records(&bundle)) {
                         self.record(Event::Ingested {
-                            bid: hex::encode(hash_bytes(&bytes)),
+                            bid: hex::encode(hash(Untagged, &[&bytes])),
                             refused: None,
                             accepted: Some(accepted),
                         });
@@ -1098,7 +1098,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                 _ => return false,
             }
         }
-        let bid = hash_bytes(payload);
+        let bid = hash(Untagged, &[payload]);
         if self.accepted_known(&validator, bid) {
             return false;
         }
@@ -1462,7 +1462,8 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
                 let sigils: Vec<_> = self.queue.drain(..take).collect();
                 let bundle = self.l1_key().sign(sigils);
                 let bytes = encode_bundle(&bundle);
-                self.in_flight.insert(hash_bytes(&bytes), bundle.sigils);
+                self.in_flight
+                    .insert(hash(Untagged, &[&bytes]), bundle.sigils);
                 (bytes, take)
             }
             Sequencing::Validator => {
@@ -1479,7 +1480,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         if self.sequencing() == Sequencing::L1 {
             self.save_queue();
         }
-        Some((hash_bytes(&bytes), bytes, items))
+        Some((hash(Untagged, &[&bytes]), bytes, items))
     }
 
     /// Feed a scanned DA block to the internal validator, first logging the
@@ -1582,7 +1583,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         let mut seen = HashSet::new();
         let mut earlier = HashSet::new();
         for (handle, payload) in carriers {
-            let bid = hash_bytes(payload);
+            let bid = hash(Untagged, &[payload]);
             let Some(ingested) = self.index.ingested(bid) else {
                 continue;
             };
@@ -1702,7 +1703,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         let mut told = HashSet::new();
         let mut standing: Vec<(u32, String, Vec<u8>)> = (self.da.unrecorded().into_iter())
             .filter_map(|(handle, data)| {
-                let bid = hash_bytes(&data);
+                let bid = hash(Untagged, &[&data]);
                 let height = self.index.carrier_scanned(&handle, bid)?;
                 told.insert(bid);
                 Some((height, handle, data))
@@ -1729,7 +1730,7 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     fn withdraw_unscanned(&self) -> Vec<HeldScan> {
         let mut standing = Vec::new();
         for (handle, data, stored) in self.da.recorded_handles() {
-            let bid = hash_bytes(&data);
+            let bid = hash(Untagged, &[&data]);
             match self.index.carrier_scanned(&handle, bid) {
                 None => self.da.revoked(&handle, &data),
                 Some(logged) => standing.push(HeldScan {
@@ -2490,7 +2491,10 @@ mod tests {
                 assert!(!ledger.accepted_none_between(&[record], 1, 4));
             }
             assert!(publisher.is_dead_payload(&bytes));
-            let refused = publisher.index.refused_under(hash_bytes(&bytes)).unwrap();
+            let refused = publisher
+                .index
+                .refused_under(hash(Untagged, &[&bytes]))
+                .unwrap();
             let ledger = publisher.validator().lock().unwrap();
             assert_eq!(ledger.history_leaf_count_of(&refused), Some(5));
             drop(ledger);
@@ -2545,7 +2549,10 @@ mod tests {
         assert!(!publisher.is_dead_payload(&bytes));
         let again = publisher.commit_block(1, [11; 32], [&bytes]).unwrap();
         assert_eq!(again.accepted, 0);
-        assert_eq!(publisher.index.refused_under(hash_bytes(&bytes)), None);
+        assert_eq!(
+            publisher.index.refused_under(hash(Untagged, &[&bytes])),
+            None
+        );
         assert!(!publisher.is_dead_payload(&bytes));
         drop(publisher);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2594,7 +2601,10 @@ mod tests {
         assert_eq!(publisher.in_flight_bundles().len(), 1, "back in flight");
         assert!(!publisher.is_dead_payload(&bytes));
         publisher.commit_block(13, [13; 32], [&bytes]).unwrap();
-        assert_eq!(publisher.index.refused_under(hash_bytes(&bytes)), None);
+        assert_eq!(
+            publisher.index.refused_under(hash(Untagged, &[&bytes])),
+            None
+        );
         assert!(!publisher.is_dead_payload(&bytes));
         drop(publisher);
         let _ = std::fs::remove_dir_all(&dir);
@@ -2642,7 +2652,12 @@ mod tests {
         };
         let publisher = Publisher::open(da.clone(), config, key(), dir.clone()).unwrap();
         assert!(publisher.in_flight_bundles().is_empty());
-        assert!(publisher.index.accepted_under(hash_bytes(&bytes)).is_some());
+        assert!(
+            publisher
+                .index
+                .accepted_under(hash(Untagged, &[&bytes]))
+                .is_some()
+        );
         drop(publisher);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2672,7 +2687,12 @@ mod tests {
         publisher.record(Event::Published {
             bytes: hex::encode(&bytes),
         });
-        assert!(publisher.index.accepted_under(hash_bytes(&bytes)).is_some());
+        assert!(
+            publisher
+                .index
+                .accepted_under(hash(Untagged, &[&bytes]))
+                .is_some()
+        );
         publisher.reorganised(0);
         publisher
             .validator()
@@ -2724,7 +2744,10 @@ mod tests {
         publisher.commit_block(1, [1; 32], [&earlier]).unwrap();
         let first = publisher.commit_block(2, [2; 32], [&bytes]).unwrap();
         assert_eq!((first.accepted, first.rejected), (0, 1));
-        assert_eq!(publisher.index.refused_under(hash_bytes(&bytes)), None);
+        assert_eq!(
+            publisher.index.refused_under(hash(Untagged, &[&bytes])),
+            None
+        );
 
         publisher.reorganised(1);
         publisher
@@ -2743,7 +2766,12 @@ mod tests {
         );
         // The first copy marked it ingested; this one's acceptance is logged
         // all the same, and outlasts the block's pruning.
-        assert!(publisher.index.accepted_under(hash_bytes(&bytes)).is_some());
+        assert!(
+            publisher
+                .index
+                .accepted_under(hash(Untagged, &[&bytes]))
+                .is_some()
+        );
         publisher.reorganised(2);
         publisher
             .validator()
@@ -2803,7 +2831,10 @@ mod tests {
         let outcome = publisher.ingest_block(1, [bytes.clone()]);
         assert_eq!((outcome.accepted, outcome.rejected), (0, 1));
         assert!(publisher.in_flight_bundles().is_empty());
-        assert_eq!(publisher.index.refused_under(hash_bytes(&bytes)), None);
+        assert_eq!(
+            publisher.index.refused_under(hash(Untagged, &[&bytes])),
+            None
+        );
         assert!(!publisher.is_dead_payload(&bytes));
     }
 
@@ -5105,7 +5136,7 @@ mod tests {
         }
         drop(publisher);
         let bytes = da.payloads(0).unwrap().remove(0);
-        let bid = hash_bytes(&bytes);
+        let bid = hash(Untagged, &[&bytes]);
         let filler = bundle(&[sigil_anchored(100, genesis)]);
         let copy = |to: &Path| {
             std::fs::create_dir_all(to).unwrap();

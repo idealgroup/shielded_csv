@@ -68,7 +68,7 @@ use glass_core::backup::backup_digest;
 use glass_core::claim::coin::{CoinHandoff, PendingCoin};
 use glass_core::claim::sigil::{Nullifier, Sigil, verify_receipt};
 use glass_core::claim::withdrawal::{PolicyError, WithdrawalOpening, verify_acknowledgement};
-use glass_core::hash::{Digest, ZERO_DIGEST, hash_bytes};
+use glass_core::hash::{Digest, Untagged, ZERO_DIGEST, hash};
 use glass_core::ledger::{
     StateRoot,
     accumulator::{AppendOnlyAccumulator, History, HistoryExtension},
@@ -1590,7 +1590,7 @@ impl<P: AccountProver> Default for ProofsSeen<P> {
 
 impl<P: AccountProver> ProofsSeen<P> {
     fn sigil(sigil: &Sigil) -> Digest {
-        hash_bytes(&glass_core::wire::encode(sigil))
+        hash(Untagged, &[&glass_core::wire::encode(sigil)])
     }
 
     fn verified(&self, sigil: &Sigil) -> Option<&PreparedSigil<P>> {
@@ -7120,7 +7120,7 @@ impl<P: AccountProver> WalletService<P> {
         {
             return Ok(());
         }
-        let hash = hash_bytes(&glass_core::wire::encode(&proof));
+        let hash = hash(Untagged, &[&glass_core::wire::encode(&proof)]);
         if self.proofs_seen.failed(&hash) {
             return Ok(());
         }
@@ -7445,7 +7445,7 @@ impl<P: AccountProver> WalletService<P> {
             }
             return Ok(true);
         }
-        let proof = hash_bytes(&glass_core::wire::encode(prepared));
+        let proof = hash(Untagged, &[&glass_core::wire::encode(prepared)]);
         if self.proofs_seen.failed(&proof)
             || !pending.opens_under(&prepared.sent_root, prepared.sent_count)
         {
@@ -7995,7 +7995,7 @@ impl<P: AccountProver> WalletService<P> {
         if proof.uniqueness_window != uniqueness_window {
             return Err(WalletError::CoinProofRejected.into());
         }
-        let hash = hash_bytes(&glass_core::wire::encode(&proof));
+        let hash = hash(Untagged, &[&glass_core::wire::encode(&proof)]);
         if self.proofs_seen.failed(&hash) {
             return Err(WalletError::CoinProofRejected.into());
         }
@@ -9848,13 +9848,13 @@ mod tests {
         for i in 0..=PROOFS_REMEMBERED as u128 {
             prepared.sigil = glass_core::testing::sigil(i);
             seen.verify_succeeded(&prepared);
-            seen.verify_failed(hash_bytes(&i.to_le_bytes()));
+            seen.verify_failed(hash(Untagged, &[&i.to_le_bytes()]));
         }
         assert_eq!(seen.verified(&glass_core::testing::sigil(0)), None);
-        assert!(!seen.failed(&hash_bytes(&0u128.to_le_bytes())));
+        assert!(!seen.failed(&hash(Untagged, &[&0u128.to_le_bytes()])));
         let newest = PROOFS_REMEMBERED as u128;
         assert!(seen.verified(&glass_core::testing::sigil(newest)).is_some());
-        assert!(seen.failed(&hash_bytes(&newest.to_le_bytes())));
+        assert!(seen.failed(&hash(Untagged, &[&newest.to_le_bytes()])));
         assert_eq!(seen.verified.len(), PROOFS_REMEMBERED);
         assert_eq!(seen.failed.len(), PROOFS_REMEMBERED);
     }
@@ -9891,11 +9891,10 @@ mod tests {
         let sigil = glass_core::testing::sigil(2);
         let [junk, _] = pending(&service, sigil, StateRoot([9; 32]), [3, 4]);
         assert!(service.check_prepared(&junk).is_err());
-        assert!(
-            service
-                .proofs_seen
-                .failed(&hash_bytes(&glass_core::wire::encode(&junk.prepared)))
-        );
+        assert!(service.proofs_seen.failed(&hash(
+            Untagged,
+            &[&glass_core::wire::encode(&junk.prepared)]
+        )));
         assert!(service.proofs_seen.verified(&sigil).is_none());
         assert!(service.check_prepared(&junk).is_err());
         let [genuine, _] = pending(&service, sigil, StateRoot::genesis(), [3, 4]);

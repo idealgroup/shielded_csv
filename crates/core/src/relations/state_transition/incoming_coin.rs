@@ -15,7 +15,7 @@
 //!
 //! - `coin_proof` recursively verifies: the stub, plus the hash-only
 //!   opening of the coin below the sent count its statement carries.
-//! - `c.recipient == H_bid(σ.identity, blind)` ([`Address::open`]).
+//! - `c.recipient == H_ADDRESS(σ.identity ‖ blind)` ([`Address::open`]).
 //!   `blind` is supplied by the caller; `identity` is read from `state`, the
 //!   account being credited — so knowing another account's identity and
 //!   blinds proves nothing here.

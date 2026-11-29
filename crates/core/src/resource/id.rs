@@ -1,7 +1,7 @@
 use crate::{
     account::AccountRecord,
     claim::sigil::Sigil,
-    hash::{Digest, hash_bytes},
+    hash::{Digest, hash, kind},
     resource::Resource,
 };
 use bitcoin::Network;
@@ -63,75 +63,74 @@ impl ID {
 /// them hash the seed — the salt, the address blinds and the key-schedule
 /// master — so without distinct tags two different quantities could collide.
 ///
-/// **These tags are protocol format.** Each is the first byte of the string
-/// [`hash_bytes`] absorbs. The hash itself tells no two strings apart: an
-/// accumulator node merge is kept from every other preimage by a tag of this
-/// registry, [`tag::NODE`], which [`hash_pair`] applies (see [`crate::hash`]).
-///
-/// [`hash_pair`]: crate::hash::hash_pair
+/// **These tags are protocol format.** Each is the [`Label`](crate::hash::Label) of an unproven
+/// string: its first byte, which [`hash`] writes. The unproven family tells
+/// no two strings apart; its callers do, by these tags (see [`crate::hash`]).
+/// The proven records carry a [`Kind`](crate::hash::Kind) instead.
 pub(crate) mod tag {
+    use crate::hash::Label;
+
     /// [`identity`] — the account id addresses are built on.
-    pub const IDENTITY: u8 = 0x01;
+    pub const IDENTITY: Label = Label(0x01);
     /// [`IDSeed::salt`] — the secret that hides the identity.
-    pub const SALT: u8 = 0x02;
+    pub const SALT: Label = Label(0x02);
     /// [`IDSeed::address_blind`] — a per-index address blinding factor.
-    pub const ADDRESS_BLIND: u8 = 0x03;
+    pub const ADDRESS_BLIND: Label = Label(0x03);
     /// [`MailboxId::of`] — the courier mailbox of an address.
-    pub const MAILBOX: u8 = 0x04;
+    pub const MAILBOX: Label = Label(0x04);
     /// [`IDSeed::master_xpriv`] — the BIP32 master every ephemeral key
     /// descends from.
-    pub const KEY_SCHEDULE: u8 = 0x05;
+    pub const KEY_SCHEDULE: Label = Label(0x05);
     /// The message a sigil's signature is over: the account commitment and
     /// the sigil anchor (`claim::sigil`).
-    pub const SIGIL_MESSAGE: u8 = 0x06;
+    pub const SIGIL_MESSAGE: Label = Label(0x06);
     /// The message a publisher's receipt is over: its key and the sigil it
     /// accepted (`claim::sigil`).
-    pub const RECEIPT_MESSAGE: u8 = 0x07;
+    pub const RECEIPT_MESSAGE: Label = Label(0x07);
     /// [`IDSeed::backup_key`] — the key that signs the account's backup and
     /// names it at a courier.
-    pub const BACKUP_KEY: u8 = 0x08;
+    pub const BACKUP_KEY: Label = Label(0x08);
     /// [`IDSeed::backup_cipher_key`] — the key the backup is encrypted under.
-    pub const BACKUP_CIPHER: u8 = 0x09;
+    pub const BACKUP_CIPHER: Label = Label(0x09);
     // 0x0a, 0x0b and 0x0c are retired: the backup message, the per-seed
     // contact key and the request message moved to the courier's tagged
     // hashes (`crate::courier`) and per-mailbox keys. Never reuse them.
     /// An MMR root: the bagged peaks bound to the leaf count
     /// (`crate::ledger::mmr`).
-    pub const MMR_ROOT: u8 = 0x0d;
+    pub const MMR_ROOT: Label = Label(0x0d);
     /// [`WithdrawalOpening::commitment`] — a withdrawal commitment, the
     /// recipient field of a coin paid to an L1 script rather than an account
     /// (`claim::withdrawal`).
     ///
     /// [`WithdrawalOpening::commitment`]: crate::claim::withdrawal::WithdrawalOpening::commitment
-    pub const WITHDRAWAL: u8 = 0x0e;
+    pub const WITHDRAWAL: Label = Label(0x0e);
     /// [`withdrawal_key`] — the key the bridge records a paid withdrawal
     /// under: a hash of the coin's whole outgoing leaf.
     ///
     /// [`withdrawal_key`]: crate::claim::withdrawal::withdrawal_key
-    pub const WITHDRAWAL_KEY: u8 = 0x0f;
+    pub const WITHDRAWAL_KEY: Label = Label(0x0f);
     /// The message a bridge's acknowledgement of a withdrawal claim is
     /// signed over: its key and the claim's withdrawal key
     /// (`claim::withdrawal`).
-    pub const ACKNOWLEDGEMENT_MESSAGE: u8 = 0x10;
+    pub const ACKNOWLEDGEMENT_MESSAGE: Label = Label(0x10);
     /// [`IDSeed::faucet_token_key`] — the secret a wallet's faucet claim
     /// tokens derive from.
-    pub const FAUCET_TOKEN_KEY: u8 = 0x11;
+    pub const FAUCET_TOKEN_KEY: Label = Label(0x11);
     // 0x12 is retired: it was the Lightning withdrawal commitment, removed
     // in consensus version 22 (Lightning is paid through the Lightning payout service).
     // Never reuse it.
     /// The message a validator's signature over a block it sequenced is
     /// over: the network's identity, the block's ordinal, its body digest
     /// and its root (`crate::validator`).
-    pub const BLOCK_MESSAGE: u8 = 0x13;
-    /// [`Address::binding`] — the half of an address that binds it to the
-    /// account id: `H_bid(identity, blind)`.
-    pub const ADDRESS_BINDING: u8 = 0x14;
+    pub const BLOCK_MESSAGE: Label = Label(0x13);
+    // 0x14 is retired: the address binding is a proven record
+    // ([`kind::ADDRESS`](crate::hash::kind::ADDRESS)). Never reuse it.
     /// [`IDSeed::mailbox_key`] — the per-index key of an address's mailbox.
-    pub const MAILBOX_KEY: u8 = 0x15;
+    pub const MAILBOX_KEY: Label = Label(0x15);
     /// [`Address::note_blind`] — the blind of an address derived from a
     /// payer's note, `H(0x16 ‖ note)`: kept apart from every seed-derived
     /// blind ([`ADDRESS_BLIND`]), so a note never names an issued address.
-    pub const NOTE_BLIND: u8 = 0x16;
+    pub const NOTE_BLIND: Label = Label(0x16);
 
     // The ledger-side preimages. They start at 0x20, leaving the values
     // below for account-side tags.
@@ -140,77 +139,77 @@ pub(crate) mod tag {
     /// signs.
     ///
     /// [`AccountRecord::commit`]: crate::account::AccountRecord::commit
-    pub const ACCOUNT_COMMITMENT: u8 = 0x20;
+    pub const ACCOUNT_COMMITMENT: Label = Label(0x20);
     /// [`AccountRecord::hash`] — the account-state hash coin identifiers are
     /// built on.
     ///
     /// [`AccountRecord::hash`]: crate::account::AccountRecord::hash
-    pub const ACCOUNT_STATE_HASH: u8 = 0x21;
+    pub const ACCOUNT_STATE_HASH: Label = Label(0x21);
     /// [`coin_identifier`] — a coin's identifier.
     ///
     /// [`coin_identifier`]: crate::claim::coin::coin_identifier
-    pub const COIN_IDENTIFIER: u8 = 0x22;
+    pub const COIN_IDENTIFIER: Label = Label(0x22);
     /// [`Coin::received_leaf`] — a coin's leaf in its receiver's
     /// accumulator.
     ///
     /// [`Coin::received_leaf`]: crate::claim::coin::Coin::received_leaf
-    pub const RECEIVED_LEAF: u8 = 0x23;
+    pub const RECEIVED_LEAF: Label = Label(0x23);
     /// [`Coin::outgoing_leaf`] — a coin's leaf in its sender's accumulator.
     ///
     /// [`Coin::outgoing_leaf`]: crate::claim::coin::Coin::outgoing_leaf
-    pub const OUTGOING_LEAF: u8 = 0x24;
+    pub const OUTGOING_LEAF: Label = Label(0x24);
     /// [`inclusion_leaf`] — an accepted sigil's leaf in its block's sigil
     /// tree.
     ///
     /// [`inclusion_leaf`]: crate::claim::sigil::inclusion_leaf
-    pub const INCLUSION_LEAF: u8 = 0x25;
+    pub const INCLUSION_LEAF: Label = Label(0x25);
     /// [`bundle_signing_message`] — the message a publisher's bundle
     /// signature is over.
     ///
     /// [`bundle_signing_message`]: crate::claim::sigil::bundle_signing_message
-    pub const BUNDLE_MESSAGE: u8 = 0x26;
+    pub const BUNDLE_MESSAGE: Label = Label(0x26);
     /// [`history_leaf`] — a block's leaf in the history MMR.
     ///
     /// [`history_leaf`]: crate::ledger::history_leaf
-    pub const HISTORY_LEAF: u8 = 0x27;
+    pub const HISTORY_LEAF: Label = Label(0x27);
     /// A node of the window sparse Merkle tree: every digest its hasher
     /// produces ([`KeccakSmtHasher`]).
     ///
     /// [`KeccakSmtHasher`]: crate::hash::KeccakSmtHasher
-    pub const SMT_NODE: u8 = 0x28;
+    pub const SMT_NODE: Label = Label(0x28);
     /// [`key_of`] — the sparse Merkle tree key an item is stored under.
     ///
     /// [`key_of`]: crate::ledger::smt::key_of
-    pub const SMT_KEY: u8 = 0x29;
+    pub const SMT_KEY: Label = Label(0x29);
     /// An MMR leaf: the hash of an appended item (`crate::ledger::mmr`).
-    pub const MMR_LEAF: u8 = 0x2a;
+    pub const MMR_LEAF: Label = Label(0x2a);
     /// A block's sigil root: its sigil tree's root bound to the leaf count
     /// (`crate::ledger::block_tree`).
-    pub const SIGIL_ROOT: u8 = 0x2b;
+    pub const SIGIL_ROOT: Label = Label(0x2b);
     /// [`NetworkId::derive`] — a network's identity, which its genesis leaf
     /// and its validator's signatures bind.
     ///
     /// [`NetworkId::derive`]: crate::parameters::NetworkId::derive
-    pub const NETWORK: u8 = 0x2c;
+    pub const NETWORK: Label = Label(0x2c);
     /// The message a validator's root signature is over: the network's
     /// identity and the root (`crate::validator`).
-    pub const ROOT_MESSAGE: u8 = 0x2d;
+    pub const ROOT_MESSAGE: Label = Label(0x2d);
     /// [`block_body_digest`] — a validator-sequenced block's body, its
     /// sigils' anchor groups, as the validator's block signature binds it.
     ///
     /// [`block_body_digest`]: crate::claim::sigil::block_body_digest
-    pub const BLOCK_BODY: u8 = 0x2e;
+    pub const BLOCK_BODY: Label = Label(0x2e);
     /// [`hash_pair`] — an internal node of the history MMR and of a block's
     /// sigil tree.
     ///
     /// [`hash_pair`]: crate::hash::hash_pair
-    pub const NODE: u8 = 0x2f;
+    pub const NODE: Label = Label(0x2f);
     /// [`deposit_coin_identifier`] — a deposit coin's identifier, derived
     /// from its L1 outpoint. Reserved for the spec's deposit flow, which the
     /// ledger does not implement yet.
     ///
     /// [`deposit_coin_identifier`]: crate::claim::coin::deposit_coin_identifier
-    pub const DEPOSIT_COIN_IDENTIFIER: u8 = 0x30;
+    pub const DEPOSIT_COIN_IDENTIFIER: Label = Label(0x30);
 }
 
 /// The account's **identity** — its account id: the ledger accumulator the
@@ -231,12 +230,10 @@ pub(crate) mod tag {
 /// transition-4 circuit ("verify recipient: Address belongs to current
 /// account") opens addresses against it.
 pub fn identity(ledger_accumulator: &Digest, genesis_pubkey: &PublicKey, salt: &Digest) -> Digest {
-    let mut preimage = [0u8; 97];
-    preimage[0] = tag::IDENTITY;
-    preimage[1..33].copy_from_slice(ledger_accumulator);
-    preimage[33..65].copy_from_slice(&genesis_pubkey.to_bytes());
-    preimage[65..].copy_from_slice(salt);
-    hash_bytes(&preimage)
+    hash(
+        tag::IDENTITY,
+        &[ledger_accumulator, &genesis_pubkey.to_bytes(), salt],
+    )
 }
 
 impl Resource for ID {
@@ -276,11 +273,7 @@ impl IDSeed {
     /// key included, so a wallet never reuses a published key as the genesis
     /// key of a later account. **Layout is protocol format.**
     pub fn master_xpriv(&self, ledger_accumulator: &Digest) -> Xpriv {
-        let mut preimage = [0u8; 65];
-        preimage[0] = tag::KEY_SCHEDULE;
-        preimage[1..33].copy_from_slice(&self.0);
-        preimage[33..].copy_from_slice(ledger_accumulator);
-        let entropy = hash_bytes(&preimage);
+        let entropy = hash(tag::KEY_SCHEDULE, &[&self.0, ledger_accumulator]);
         Xpriv::new_master(Network::Bitcoin, &entropy)
             .expect("a 32-byte digest is a valid master key")
     }
@@ -307,10 +300,7 @@ impl IDSeed {
     /// account's identity distinct, so one salt serves every account of a
     /// seed.
     pub fn salt(&self) -> Digest {
-        let mut preimage = [0u8; 33];
-        preimage[0] = tag::SALT;
-        preimage[1..].copy_from_slice(&self.0);
-        hash_bytes(&preimage)
+        hash(tag::SALT, &[&self.0])
     }
 
     /// The blinding factor for the account's address at `index`:
@@ -325,11 +315,7 @@ impl IDSeed {
     ///
     /// **Layout is protocol format** (same circuit as [`Self::identity`]).
     pub fn address_blind(&self, index: u32) -> Digest {
-        let mut preimage = [0u8; 37];
-        preimage[0] = tag::ADDRESS_BLIND;
-        preimage[1..33].copy_from_slice(&self.0);
-        preimage[33..].copy_from_slice(&index.to_le_bytes());
-        hash_bytes(&preimage)
+        hash(tag::ADDRESS_BLIND, &[&self.0, &index.to_le_bytes()])
     }
 
     /// The secret mailbox key of the account's address at `index`, which
@@ -344,12 +330,8 @@ impl IDSeed {
     /// two addresses show no relation between their keys. From the seed, so
     /// seed-only recovery restores every address with its key.
     pub fn mailbox_key(&self, index: u32) -> PrivateKey {
-        let mut preimage = [0u8; 37];
-        preimage[0] = tag::MAILBOX_KEY;
-        preimage[1..33].copy_from_slice(&self.0);
-        preimage[33..].copy_from_slice(&index.to_le_bytes());
         PrivateKey(
-            SecretKey::from_slice(&hash_bytes(&preimage))
+            SecretKey::from_slice(&hash(tag::MAILBOX_KEY, &[&self.0, &index.to_le_bytes()]))
                 .expect("a digest is a valid secret key with overwhelming probability"),
         )
     }
@@ -364,11 +346,8 @@ impl IDSeed {
     /// From the seed alone, not the accumulator, so the words alone find the
     /// backup that holds the accumulator. A seed has one backup.
     pub fn backup_key(&self) -> PrivateKey {
-        let mut preimage = [0u8; 33];
-        preimage[0] = tag::BACKUP_KEY;
-        preimage[1..].copy_from_slice(&self.0);
         PrivateKey(
-            SecretKey::from_slice(&hash_bytes(&preimage))
+            SecretKey::from_slice(&hash(tag::BACKUP_KEY, &[&self.0]))
                 .expect("a digest is a valid secret key with overwhelming probability"),
         )
     }
@@ -384,10 +363,7 @@ impl IDSeed {
     /// tokens again. Whoever holds it can redeem the wallet's unspent tokens
     /// and link them to the sign-in that issued them.
     pub fn faucet_token_key(&self) -> Digest {
-        let mut preimage = [0u8; 33];
-        preimage[0] = tag::FAUCET_TOKEN_KEY;
-        preimage[1..].copy_from_slice(&self.0);
-        hash_bytes(&preimage)
+        hash(tag::FAUCET_TOKEN_KEY, &[&self.0])
     }
 
     /// The symmetric key this seed's account backup is encrypted under:
@@ -396,10 +372,7 @@ impl IDSeed {
     /// backup_cipher_key = H(0x09 ‖ seed)
     /// ```
     pub fn backup_cipher_key(&self) -> Digest {
-        let mut preimage = [0u8; 33];
-        preimage[0] = tag::BACKUP_CIPHER;
-        preimage[1..].copy_from_slice(&self.0);
-        hash_bytes(&preimage)
+        hash(tag::BACKUP_CIPHER, &[&self.0])
     }
 
     /// The account's **genesis** ephemeral (nullifying) private key: the key
@@ -483,8 +456,8 @@ impl PublicKey {
 /// Address), what a coin pays.
 ///
 /// ```text
-/// address_i = b_i = H(0x14 ‖ identity ‖ blind_i)   (Address::open)
-/// mailbox_i = H(0x04 ‖ Q_i ‖ b_i)                  (MailboxId::of)
+/// address_i = b_i = H_ADDRESS(identity ‖ blind_i)   (Address::open)
+/// mailbox_i = H(0x04 ‖ Q_i ‖ b_i)                   (MailboxId::of)
 /// ```
 ///
 /// where `identity` is [`IDSeed::identity`], `blind_i` is
@@ -507,13 +480,11 @@ impl PublicKey {
 pub struct Address(pub Digest);
 
 impl Address {
-    /// The binding `b = H_bid(identity, blind)` of an address to an account.
+    /// The binding `b = H_ADDRESS(identity ‖ blind)` of an address to an
+    /// account: a proven record, `identity` at bytes 0–31 and `blind` at
+    /// 32–63.
     pub fn binding(identity: &Digest, blind: &Digest) -> Digest {
-        let mut preimage = [0u8; 65];
-        preimage[0] = tag::ADDRESS_BINDING;
-        preimage[1..33].copy_from_slice(identity);
-        preimage[33..].copy_from_slice(blind);
-        hash_bytes(&preimage)
+        hash(kind::ADDRESS, &[identity, blind])
     }
 
     /// The address opening to `identity` with `blind`: what a coin pays.
@@ -523,12 +494,9 @@ impl Address {
 
     /// The blind an address derives from the exact bytes of a note,
     /// `H(0x16 ‖ note)`: what opens [`Self::of_note`]. The hash takes the
-    /// note's length too ([`hash_bytes`]), so no two notes share a blind.
+    /// note's length too ([`hash`]), so no two notes share a blind.
     pub fn note_blind(note: &[u8]) -> Digest {
-        let mut preimage = Vec::with_capacity(1 + note.len());
-        preimage.push(tag::NOTE_BLIND);
-        preimage.extend_from_slice(note);
-        hash_bytes(&preimage)
+        hash(tag::NOTE_BLIND, &[note])
     }
 
     /// The address of `identity` derived from `note`,
@@ -552,11 +520,7 @@ pub struct MailboxId(pub Digest);
 impl MailboxId {
     /// The mailbox of the address `binding` under the mailbox key `key`.
     pub fn of(key: &PublicKey, binding: &Digest) -> Self {
-        let mut preimage = [0u8; 65];
-        preimage[0] = tag::MAILBOX;
-        preimage[1..33].copy_from_slice(&key.to_bytes());
-        preimage[33..].copy_from_slice(binding);
-        Self(hash_bytes(&preimage))
+        Self(hash(tag::MAILBOX, &[&key.to_bytes(), binding]))
     }
 }
 
@@ -647,13 +611,7 @@ mod tests {
         use crate::resource::value::Value;
         use crate::testing::{genesis_account_state, sigil, test_publisher};
 
-        let tagged = |tag: u8, parts: &[&[u8]]| {
-            let mut preimage = vec![tag];
-            for part in parts {
-                preimage.extend_from_slice(part);
-            }
-            hash_bytes(&preimage)
-        };
+        let tagged = |tag: crate::hash::Label, parts: &[&[u8]]| hash(tag, parts);
 
         let state = genesis_account_state();
         let blind = 7u128;
@@ -827,7 +785,6 @@ mod tests {
             tag::ACKNOWLEDGEMENT_MESSAGE,
             tag::FAUCET_TOKEN_KEY,
             tag::BLOCK_MESSAGE,
-            tag::ADDRESS_BINDING,
             tag::MAILBOX_KEY,
             tag::NOTE_BLIND,
             tag::ACCOUNT_COMMITMENT,
@@ -847,17 +804,21 @@ mod tests {
             tag::BLOCK_BODY,
             tag::NODE,
             tag::DEPOSIT_COIN_IDENTIFIER,
-        ];
+        ]
+        .map(|label| label.0);
         for (i, a) in tags.iter().enumerate() {
             assert!(!tags[i + 1..].contains(a), "tag {a:#04x} is used twice");
         }
         // Retired values are never reused.
-        assert!(![0x0a, 0x0b, 0x0c, 0x12].contains(&tag::NOTE_BLIND));
+        assert!(![0x0a, 0x0b, 0x0c, 0x12, 0x14].contains(&tag::NOTE_BLIND.0));
 
         // The note blind is `H(0x16 ‖ note)`.
         let mut preimage = vec![0x16];
         preimage.extend_from_slice(b"pay lnbc1...");
-        assert_eq!(Address::note_blind(b"pay lnbc1..."), hash_bytes(&preimage));
+        assert_eq!(
+            Address::note_blind(b"pay lnbc1..."),
+            hash(crate::hash::Untagged, &[&preimage])
+        );
         // A note laid out as the address blind's preimage after its tag,
         // `seed ‖ i_le`, still gives another blind.
         let seed = IDSeed([7u8; 32]);
@@ -899,38 +860,38 @@ mod tests {
 
         assert_eq!(
             hex(&seed.salt()),
-            "753a1ad26e7ccf6b130848d19dc8f511169d19f14880a86e28d45d7b47161caf"
+            "5c775e675f707f014db929f9490113e805bafde4a25ec6272639114480befb66"
         );
         assert_eq!(
             hex(&seed
                 .genesis_privkey(&accumulator)
                 .derive_pubkey()
                 .to_bytes()),
-            "145872a34cd92482831fc1134f0f2a17fca94e8701c9951ccd91cff9ee296016"
+            "ecd70bbeeb911481792e2761a2389ac9bf45ee40bfc9281f66d94b30d2f16146"
         );
         assert_eq!(
             hex(&seed
                 .ephemeral_privkey(&accumulator, 1)
                 .derive_pubkey()
                 .to_bytes()),
-            "c81d7db1aa5bcdae6c970f451fd6194fa3c51596b860fe4c5b513a3e0a4e1197"
+            "a6b79bcba710e20e8228ac3cde64668a545e6d31fe5acaea1ebf311f33881e72"
         );
         let identity = seed.identity(&accumulator);
         assert_eq!(
             hex(&identity),
-            "729649fdd208960b8d5bdd15b56b6026427a827da336bb192a1ab04bac0b0bd3"
+            "8acb50a5a87c997ee9dd087f43ecf7d545eac4d44d42f4b7a7e7a4e95ca46063"
         );
         assert_eq!(
             hex(&seed.address_blind(0)),
-            "bcd1738c521ab59663deba090a70a5e70047727ffb1a5dd7b578a2dc2e97b79d"
+            "6bb687372b9c8e9ff093da7c551d56edd3429ad54b7d6a7dc2bb9145a33b6a20"
         );
         assert_eq!(
             hex(&seed.mailbox_key(0).derive_pubkey().to_bytes()),
-            "18e579fc924ae2decac038f768e22735733a2ecd83bfc28e1e6b69edd436f5d8"
+            "da0b5e992c4bd6cebb98d692b857e2d07fb42d091cef69251270fb113392db84"
         );
         assert_eq!(
             hex(&Address::binding(&identity, &seed.address_blind(0))),
-            "9425cb4816704245ea2ed37b81df6f05ae1a56e4ec7a8daa36123b5e35695994"
+            "c2554c1c2a656b6bb97da83332057f57785d284b0868b8eb4a1cf8499cd1fae2"
         );
         assert_eq!(
             hex(&MailboxId::of(
@@ -938,23 +899,23 @@ mod tests {
                 &Address::binding(&identity, &seed.address_blind(0))
             )
             .0),
-            "cad96cdffd814f1c9832d4e424eeb5ab7259ede9d813852102fc102469e6b93a"
+            "9c4c7c167f9150c296f13264a112479bf85804bcb762a6f347748ef0fd072068"
         );
         assert_eq!(
             hex(&seed.backup_key().derive_pubkey().to_bytes()),
-            "983d75938575bb339e763b36d7a462db0adcaa345888b75db8edbb0feca2d438"
+            "c42ec60e8a78c82e952d195ac55924718fa5a67988f126dc1c15ac909a2c06e7"
         );
         assert_eq!(
             hex(&seed.backup_cipher_key()),
-            "df0528d7c4dbb9567e6e41385664c278c8ebd53fc4394b24df87bb99c3bfce4c"
+            "083ed570fcb55b98669543b5d78448b41f3ddc86c3856ba8c888496146fb1546"
         );
         assert_eq!(
             hex(&Address::of_note(&identity, b"note").0),
-            "1b6e23b52b0e3fe4ae1b50ef8bf008d2bf9a70c8cfed585f5a82b9ee32c8e56b"
+            "ad64501236a91d247bc14abccc915eacf1e16674a49687f89fc2188a240353cb"
         );
         assert_eq!(
             hex(&seed.faucet_token_key()),
-            "b2b1c1023ce7329dacd6742a7f5a30543234590e241ad980bba977bf006c25c6"
+            "7699319650bc128904ec6033bb5d1509887aa8acb75027b82629528834b5055e"
         );
     }
 }

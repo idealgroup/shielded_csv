@@ -8,7 +8,7 @@
 
 use glass_core::claim::coin::CoinHandoff;
 use glass_core::courier::{ENC_BYTES, Purpose, envelope_info, open, seal, tagged_hash};
-use glass_core::hash::{Digest, hash_bytes};
+use glass_core::hash::{Digest, Untagged, hash};
 use glass_core::parameters::NetworkId;
 use glass_core::relations::{AccountProver, Mock};
 use glass_core::resource::id::{MailboxId, MailboxOpening, PrivateKey, PublicKey};
@@ -325,7 +325,7 @@ fn introduction_digest(card: &PaymentRequest, request: Option<&PaymentRequest>) 
         Some(request) => Some(text(request)?),
         None => None,
     };
-    Some(hash_bytes(&wire::encode(&(text(card)?, request))))
+    Some(hash(Untagged, &[&wire::encode(&(text(card)?, request))]))
 }
 
 /// What a carded handoff's attribution commits to: its handoff and card.
@@ -333,10 +333,13 @@ fn carded_handoff_digest<P: AccountProver>(
     handoff: &CoinHandoff<P>,
     card: &PaymentRequest,
 ) -> Option<Digest> {
-    Some(hash_bytes(&wire::encode(&(
-        hash_bytes(&wire::encode(handoff)),
-        card.encode().ok()?,
-    ))))
+    Some(hash(
+        Untagged,
+        &[&wire::encode(&(
+            hash(Untagged, &[&wire::encode(handoff)]),
+            card.encode().ok()?,
+        ))],
+    ))
 }
 
 /// Whether `attribution` shows that the holder of the key of `card` sent
@@ -396,7 +399,7 @@ fn attributed_handoff<P: AccountProver>(
         &to.key,
         Some(sender),
         info,
-        &hash_bytes(&wire::encode(&handoff)),
+        &hash(Untagged, &[&wire::encode(&handoff)]),
         rng,
     );
     CourierMessage::AttributedHandoff {
@@ -413,7 +416,7 @@ fn verifies_handoff_attribution<P: AccountProver>(
     attribution: &[u8],
 ) -> bool {
     open(key, Some(sender), info, attribution)
-        .is_some_and(|digest| digest == hash_bytes(&wire::encode(handoff)))
+        .is_some_and(|digest| digest == hash(Untagged, &[&wire::encode(handoff)]))
 }
 
 /// The message `envelope` holds for the wallet whose mailbox key is `key`,

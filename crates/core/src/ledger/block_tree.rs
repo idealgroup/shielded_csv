@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use super::accumulator::{Accumulator, InclusionAccumulator};
 use super::mmr::KeccakMerge;
-use crate::hash::{Digest, ZERO_DIGEST, hash_bytes, hash_pair};
+use crate::hash::{Digest, Untagged, ZERO_DIGEST, hash, hash_pair};
 use crate::resource::id::tag;
 
 /// Trees merge nodes with the same tagged [`hash_pair`] as the history MMR,
@@ -79,10 +79,10 @@ impl BlockTreeProof {
 /// `leaf_count` sigils whose tree roots to `tree_root`. **Consensus format.**
 fn bound_root(leaf_count: u32, tree_root: &Digest) -> Digest {
     let mut preimage = [0u8; 37];
-    preimage[0] = tag::SIGIL_ROOT;
+    preimage[0] = tag::SIGIL_ROOT.0;
     preimage[1..5].copy_from_slice(&leaf_count.to_le_bytes());
     preimage[5..].copy_from_slice(tree_root);
-    hash_bytes(&preimage)
+    hash(Untagged, &[&preimage])
 }
 
 /// The block's sigil root: the tree over `leaves` bound to their count, the
@@ -171,7 +171,7 @@ mod tests {
     use super::*;
 
     fn leaves(n: usize) -> Vec<Digest> {
-        (0..n).map(|i| hash_bytes(&[i as u8])).collect()
+        (0..n).map(|i| hash(Untagged, &[&[i as u8]])).collect()
     }
 
     // The module's functions under names a test's locals do not shadow.
@@ -269,7 +269,7 @@ mod tests {
     fn a_leaf_from_another_block_cannot_be_proven() {
         let leaves = leaves(6);
         let root = root(&leaves);
-        let foreign = hash_bytes(b"a sigil this block never accepted");
+        let foreign = hash(Untagged, &[b"a sigil this block never accepted"]);
         for index in 0..leaves.len() {
             let proof = prove(&leaves, index).expect("in range");
             assert!(!verify(&root, &foreign, &proof), "at index {index}");
@@ -304,9 +304,9 @@ mod tests {
     #[test]
     fn the_root_is_the_counted_tagged_merge() {
         let leaves = leaves(2);
-        let mut preimage = vec![tag::SIGIL_ROOT];
+        let mut preimage = vec![tag::SIGIL_ROOT.0];
         preimage.extend_from_slice(&2u32.to_le_bytes());
         preimage.extend_from_slice(&hash_pair(&leaves[0], &leaves[1]));
-        assert_eq!(root(&leaves), hash_bytes(&preimage));
+        assert_eq!(root(&leaves), hash(Untagged, &[&preimage]));
     }
 }

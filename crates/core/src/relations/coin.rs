@@ -448,7 +448,12 @@ pub(crate) mod tests {
     /// otherwise pinned, and each is sent or persisted.
     #[test]
     fn handoff_and_statement_encodings_are_pinned() {
-        let pin = |bytes: Vec<u8>| (bytes.len(), hex::encode(crate::hash::hash_bytes(&bytes)));
+        let pin = |bytes: Vec<u8>| {
+            (
+                bytes.len(),
+                hex::encode(crate::hash::hash(crate::hash::Untagged, &[&bytes])),
+            )
+        };
         let landed = landed(&[coin(5), coin(4)]);
         let proof = MOCK.coin_proof(landed.witness(1)).unwrap();
         let pending = landed.pending(1);
@@ -464,7 +469,7 @@ pub(crate) mod tests {
             pin(crate::wire::encode(&handoff)),
             (
                 202,
-                "15d524386e7305c77fb6964bfb7dcb1aa177d043453684d6713defb345133386".to_string()
+                "d13fadf0728fca87543eed829a49b1577da9346d9da76fd21a3640ad0bec26d9".to_string()
             )
         );
         let handoff = CoinHandoff::Pending(Box::new(pending.clone()));
@@ -476,21 +481,21 @@ pub(crate) mod tests {
             pin(crate::wire::encode(&handoff)),
             (
                 429,
-                "c6faff058553cf2b0a1f873fb2d1d5f66cb9ca07edc7b320e880d0644d3ca527".to_string()
+                "a4477f9afb602481afe5a27d4d9992378ae2a4a70871113ea71ffee0521b6848".to_string()
             )
         );
         assert_eq!(
             pin(crate::wire::encode(&landed.prepared)),
             (
                 230,
-                "6e8abe436c8a050b9f48e3c1f969f035849ace182de6655f91018f761685d446".to_string()
+                "8aaf3b10a7a3f82442f68fc7af170d97e9db6e179b8544465880fd668eb86431".to_string()
             )
         );
         assert_eq!(
             pin(crate::wire::encode(&account.proof)),
             (
                 132,
-                "40a18a17873cb3d2bdfb7ce5d015e234c5b52772f58ffd20149a5764adee2d76".to_string()
+                "8b81b634ccfc69dac58aa4f645cde07fc35b984879e854f2867d80a78a8b635a".to_string()
             )
         );
     }

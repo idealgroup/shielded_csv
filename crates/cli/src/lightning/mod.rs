@@ -109,7 +109,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore};
 
 use glass_core::claim::withdrawal::L1Network as LightningNetwork;
-use glass_core::hash::{Digest, hash_bytes};
+use glass_core::hash::{Digest, Untagged, hash};
 use glass_core::lightning::parse_lightning_invoice;
 use glass_core::parameters::NetworkId;
 use glass_core::resource::id::Address;

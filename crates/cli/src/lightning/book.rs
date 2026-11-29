@@ -122,7 +122,7 @@ impl Checkpoint {
     pub(super) fn after(self, line: &[u8]) -> Self {
         Self {
             lines: self.lines + 1,
-            head: hash_bytes(&[&self.head[..], line].concat()),
+            head: hash(Untagged, &[&self.head[..], line]),
         }
     }
 }

@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::rpc::{parse_nullifier, reading};
 use glass_core::claim::sigil::decode_bundle;
-use glass_core::hash::{Digest, hash_bytes};
+use glass_core::hash::{Digest, Untagged, hash};
 use glass_core::ledger::batch::{Batch, CarriedBlock};
 use glass_core::ledger::sigil_log::SigilRecord;
 use glass_core::ledger::{Ledger, SigilStore, StateRoot};
@@ -732,7 +732,10 @@ impl Inner {
 }
 
 fn publication_id(block: &PublishedBlock) -> Digest {
-    hash_bytes(&serde_json::to_vec(block).expect("publication metadata serialises"))
+    hash(
+        Untagged,
+        &[&serde_json::to_vec(block).expect("publication metadata serialises")],
+    )
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {

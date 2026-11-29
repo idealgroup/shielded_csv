@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     claim::sigil::{Nullifier, Signature},
-    hash::{Digest, hash_bytes},
+    hash::{Digest, hash},
     ledger::{
         StateRoot,
         accumulator::{
@@ -41,7 +41,7 @@ pub type CoinId = Digest;
 /// zero-based index at which the coin will be appended, and the payment terms.
 ///
 /// ```text
-/// hash_bytes(0x22 ‖ account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le)
+/// H(0x22 ‖ account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le)
 /// ```
 ///
 /// This preimage is protocol format. The Send relation recomputes it before
@@ -59,20 +59,22 @@ pub fn coin_identifier(
     recipient: Address,
     amount: Value,
 ) -> CoinId {
-    let mut preimage = [0u8; 81];
-    preimage[0] = tag::COIN_IDENTIFIER;
-    preimage[1..33].copy_from_slice(&account_state_hash);
-    preimage[33..41].copy_from_slice(&index.to_be_bytes());
-    preimage[41..73].copy_from_slice(&recipient.to_bytes());
-    preimage[73..].copy_from_slice(&amount.0.to_le_bytes());
-    hash_bytes(&preimage)
+    hash(
+        tag::COIN_IDENTIFIER,
+        &[
+            &account_state_hash,
+            &index.to_be_bytes(),
+            &recipient.to_bytes(),
+            &amount.0.to_le_bytes(),
+        ],
+    )
 }
 
 /// Derive a deposit coin's identifier from its L1 outpoint: the spec's
 /// `H_dep(txid, vout)`.
 ///
 /// ```text
-/// hash_bytes(0x30 ‖ txid ‖ vout_le32)   // 1 + 32 + 4 = 37 bytes
+/// H(0x30 ‖ txid ‖ vout_le32)   // 1 + 32 + 4 = 37 bytes
 /// ```
 ///
 /// `txid` is the transaction's 32-byte double-SHA-256 hash in Bitcoin's
@@ -85,11 +87,7 @@ pub fn coin_identifier(
 /// Its tag differs from [`coin_identifier`]'s, so no account coin shares a
 /// deposit's identifier without a hash collision.
 pub fn deposit_coin_identifier(txid: [u8; 32], vout: u32) -> CoinId {
-    let mut preimage = [0u8; 37];
-    preimage[0] = tag::DEPOSIT_COIN_IDENTIFIER;
-    preimage[1..33].copy_from_slice(&txid);
-    preimage[33..].copy_from_slice(&vout.to_le_bytes());
-    hash_bytes(&preimage)
+    hash(tag::DEPOSIT_COIN_IDENTIFIER, &[&txid, &vout.to_le_bytes()])
 }
 
 /// A coin: `amount` sent to `recipient`, identified by `identifier`.
@@ -184,10 +182,7 @@ impl Coin {
     ///
     /// **Protocol format.**
     pub fn received_leaf(&self) -> Digest {
-        let mut preimage = [0u8; 105];
-        preimage[0] = tag::RECEIVED_LEAF;
-        preimage[1..].copy_from_slice(&self.to_bytes());
-        hash_bytes(&preimage)
+        hash(tag::RECEIVED_LEAF, &[&self.to_bytes()])
     }
 
     /// The coin's immutable leaf in its sender's accumulator: the hash,
@@ -204,12 +199,14 @@ impl Coin {
     /// [`AccountRecord::commit`](crate::account::AccountRecord::commit) does
     /// too, and a coin proof that opens a leaf pins all three.
     pub fn outgoing_leaf(&self) -> Digest {
-        let mut bytes = [0u8; 73];
-        bytes[0] = tag::OUTGOING_LEAF;
-        bytes[1..33].copy_from_slice(&self.identifier);
-        bytes[33..65].copy_from_slice(&self.recipient.to_bytes());
-        bytes[65..].copy_from_slice(&self.amount.0.to_le_bytes());
-        hash_bytes(&bytes)
+        hash(
+            tag::OUTGOING_LEAF,
+            &[
+                &self.identifier,
+                &self.recipient.to_bytes(),
+                &self.amount.0.to_le_bytes(),
+            ],
+        )
     }
 
     /// Whether this coin, untimed, opens at `index` under the sent-coin root
@@ -606,17 +603,20 @@ mod tests {
         let txid = internal_order(GENESIS_COINBASE_TXID_HEX);
         assert_eq!(
             hex::encode(deposit_coin_identifier(txid, 0)),
-            "788d300ad36c2924f7350e88d8336837463b1cf6a8b6d5812f81e3047079b4d1"
+            "0bbe05a4d5b8ba0377b8d61007da00a60dafa6f9d770585fffd1b15b19f6afc1"
         );
         assert_eq!(
             hex::encode(deposit_coin_identifier(txid, 1)),
-            "d9151cc00eb10b18cf2a114f68e9190b4a1032785855e9bf4f79363688d6e2f7"
+            "5c0da028060d096ef31cc8f4294daa2f042d4b012bc8369e0cb1362c8c8cc41f"
         );
         let mut preimage = vec![0x30];
         preimage.extend_from_slice(&txid);
         preimage.extend_from_slice(&0u32.to_le_bytes());
         assert_eq!(preimage.len(), 37);
-        assert_eq!(deposit_coin_identifier(txid, 0), hash_bytes(&preimage));
+        assert_eq!(
+            deposit_coin_identifier(txid, 0),
+            hash(crate::hash::Untagged, &[&preimage])
+        );
     }
 
     #[test]

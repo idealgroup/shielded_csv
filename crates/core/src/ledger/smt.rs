@@ -25,7 +25,7 @@ use sparse_merkle_tree::{
 
 use super::accumulator::{Accumulator, NonInclusionAccumulator, RemovableAccumulator};
 use super::compact_store::CompactStore;
-use crate::hash::{Digest, KeccakSmtHasher, ZERO_DIGEST, hash_bytes};
+use crate::hash::{Digest, KeccakSmtHasher, Untagged, ZERO_DIGEST, hash};
 use crate::resource::id::tag;
 
 type Smt = SparseMerkleTree<KeccakSmtHasher, H256, CompactStore>;
@@ -34,9 +34,9 @@ type Smt = SparseMerkleTree<KeccakSmtHasher, H256, CompactStore>;
 /// the tag [`tag::SMT_KEY`]. **Consensus format.**
 pub fn key_of(item: &Digest) -> Digest {
     let mut preimage = [0u8; 33];
-    preimage[0] = tag::SMT_KEY;
+    preimage[0] = tag::SMT_KEY.0;
     preimage[1..].copy_from_slice(item);
-    hash_bytes(&preimage)
+    hash(Untagged, &[&preimage])
 }
 
 fn to_h256(d: &Digest) -> H256 {
@@ -388,7 +388,7 @@ mod tests {
     use crate::hash::ZERO_DIGEST;
 
     fn item(i: u8) -> Digest {
-        hash_bytes(&[i])
+        hash(Untagged, &[&[i]])
     }
 
     #[test]
@@ -524,7 +524,9 @@ mod tests {
 
     #[test]
     fn root_previews_match_materialized_stores_for_scattered_updates() {
-        let keys: Vec<_> = (0u64..64).map(|i| hash_bytes(&i.to_le_bytes())).collect();
+        let keys: Vec<_> = (0u64..64)
+            .map(|i| hash(Untagged, &[&i.to_le_bytes()]))
+            .collect();
         let seeds: Vec<_> = keys[..32]
             .iter()
             .enumerate()
@@ -756,7 +758,7 @@ mod tests {
         for i in [0, 1, 128, 129] {
             let mut key = [0; 32];
             key[0] = i;
-            acc.insert(&key, &hash_bytes(&[i]));
+            acc.insert(&key, &hash(Untagged, &[&[i]]));
         }
         // Two low forks, in different prefixes, plus their shared ancestor.
         // Moving one preserves the count and the claimed (authenticated) root.

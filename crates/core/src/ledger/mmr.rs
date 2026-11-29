@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 
 use super::accumulator::{Accumulator, AppendOnlyAccumulator, InclusionAccumulator, TruncateError};
 use super::store::FileStore;
-use crate::hash::{Digest, ZERO_DIGEST, hash_bytes, hash_pair};
+use crate::hash::{Digest, Untagged, ZERO_DIGEST, hash, hash_pair};
 use crate::resource::id::tag;
 
 /// Keccak arity-2 node merge for the MMR.
@@ -55,9 +55,9 @@ impl Merge for KeccakMerge {
 /// [`tag::MMR_LEAF`]. **Consensus format.**
 fn leaf_hash(item: &Digest) -> Digest {
     let mut preimage = [0u8; 33];
-    preimage[0] = tag::MMR_LEAF;
+    preimage[0] = tag::MMR_LEAF.0;
     preimage[1..].copy_from_slice(item);
-    hash_bytes(&preimage)
+    hash(Untagged, &[&preimage])
 }
 
 /// The root of a non-empty MMR: its bagged peaks bound to its leaf count,
@@ -73,10 +73,10 @@ fn leaf_hash(item: &Digest) -> Digest {
 /// validator signs and what every account state and coin proof names.
 fn bound_root(leaf_count: u64, bagged: &Digest) -> Digest {
     let mut preimage = [0u8; 41];
-    preimage[0] = tag::MMR_ROOT;
+    preimage[0] = tag::MMR_ROOT.0;
     preimage[1..9].copy_from_slice(&leaf_count.to_le_bytes());
     preimage[9..].copy_from_slice(bagged);
-    hash_bytes(&preimage)
+    hash(Untagged, &[&preimage])
 }
 
 /// The leaf count of the MMR with exactly `mmr_size` nodes, or `None` when no
@@ -841,7 +841,7 @@ mod tests {
     use super::*;
 
     fn item(i: u8) -> Digest {
-        hash_bytes(&[i])
+        hash(Untagged, &[&[i]])
     }
 
     #[test]

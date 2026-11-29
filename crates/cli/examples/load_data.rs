@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use clap::Parser;
 use glass_cli::wallet::NetworkArgs;
 use glass_core::backup::{backup_digest, sign_backup};
-use glass_core::hash::{ZERO_DIGEST, hash_bytes};
+use glass_core::hash::{Untagged, ZERO_DIGEST, hash};
 use glass_core::resource::id::IDSeed;
 use glass_core::testing::sigil_anchored;
 use glass_core::transaction::{Transaction, TxProof};
@@ -101,7 +101,7 @@ fn generate(args: Args) -> anyhow::Result<()> {
 
     // Hash-expanded from the seed, so equal seeds give equal files.
     let content: Vec<u8> = (0u64..)
-        .flat_map(|i| hash_bytes(&[seed.to_le_bytes(), i.to_le_bytes()].concat()))
+        .flat_map(|i| hash(Untagged, &[&[seed.to_le_bytes(), i.to_le_bytes()].concat()]))
         .take(CONTENT_BYTES)
         .collect();
     fs::write(out.join("content.bin"), &content)?;

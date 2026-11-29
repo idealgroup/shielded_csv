@@ -8265,7 +8265,9 @@ async fn an_acceptance_goes_where_the_later_introduction_of_one_second_names() {
     let working_one = introduction(&working);
     let down_one = loop {
         let sealed = introduction(&down);
-        if glass_core::hash::hash_bytes(&sealed) > glass_core::hash::hash_bytes(&working_one) {
+        if glass_core::hash::hash(glass_core::hash::Untagged, &[&sealed])
+            > glass_core::hash::hash(glass_core::hash::Untagged, &[&working_one])
+        {
             break sealed;
         }
     };

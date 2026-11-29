@@ -9,7 +9,7 @@
 use secp256k1::XOnlyPublicKey;
 use serde::{Deserialize, Serialize};
 
-use crate::hash::{Digest, hash_bytes};
+use crate::hash::{Digest, hash};
 use crate::resource::id::{PublicKey, tag};
 
 /// The maximum age, in Shielded CSV blocks, of a sigil's `anchor`: ingest
@@ -274,8 +274,7 @@ impl NetworkId {
             Sequencing::L1 => (publisher.copied(), None),
             Sequencing::Validator => (validator.map(|key| PublicKey(*key)), validator),
         };
-        let mut preimage = Vec::with_capacity(1 + 13 + 4 + marker.len() + 66);
-        preimage.push(tag::NETWORK);
+        let mut preimage = Vec::with_capacity(13 + 4 + marker.len() + 66);
         preimage.extend_from_slice(&consensus.version.to_le_bytes());
         preimage.extend_from_slice(&consensus.max_anchor_age.to_le_bytes());
         preimage.extend_from_slice(&consensus.uniqueness_window.to_le_bytes());
@@ -300,7 +299,7 @@ impl NetworkId {
             }
             None => preimage.push(0),
         }
-        Self(hash_bytes(&preimage))
+        Self(hash(tag::NETWORK, &[&preimage]))
     }
 
     /// The identity of a ledger bound to no network, `H(0x2c)`: what tests
@@ -310,7 +309,7 @@ impl NetworkId {
     /// and a wallet always derive theirs.
     pub fn unbound() -> Self {
         static ID: std::sync::OnceLock<Digest> = std::sync::OnceLock::new();
-        Self(*ID.get_or_init(|| hash_bytes(&[tag::NETWORK])))
+        Self(*ID.get_or_init(|| hash(tag::NETWORK, &[])))
     }
 }
 
@@ -448,9 +447,9 @@ mod tests {
         let id = NetworkId::derive(&consensus, "5c05", Some(&publisher), None);
         assert_eq!(
             id.to_string(),
-            "f52638068f0b6b382ed158700e692f5544827722d1375c4e88c8f53465c47daa"
+            "bf72c774f13dae1b5344a534f77337114194f3b1d89f78352ebd5e5f90ccd6a8"
         );
-        let mut preimage = vec![tag::NETWORK];
+        let mut preimage = vec![tag::NETWORK.0];
         preimage.extend_from_slice(&13u32.to_le_bytes());
         preimage.extend_from_slice(&100u32.to_le_bytes());
         preimage.extend_from_slice(&200u32.to_le_bytes());
@@ -461,7 +460,7 @@ mod tests {
         preimage.extend_from_slice(&publisher.to_bytes());
         // No sequencer under L1 sequencing, whatever validator is named.
         preimage.push(0);
-        assert_eq!(id.0, hash_bytes(&preimage));
+        assert_eq!(id.0, hash(crate::hash::Untagged, &[&preimage]));
         let validator = crate::testing::validator_key(5).public();
         let other_validator = crate::testing::validator_key(6).public();
         assert_eq!(
@@ -479,7 +478,10 @@ mod tests {
         l2_preimage.extend_from_slice(&validator.serialize());
         l2_preimage.push(1);
         l2_preimage.extend_from_slice(&validator.serialize());
-        assert_eq!(l2(Some(&validator)).0, hash_bytes(&l2_preimage));
+        assert_eq!(
+            l2(Some(&validator)).0,
+            hash(crate::hash::Untagged, &[&l2_preimage])
+        );
         assert_eq!(
             NetworkId::derive(&sequenced, "5c05", None, Some(&validator)),
             l2(Some(&validator))
@@ -492,7 +494,7 @@ mod tests {
         let len = preimage.len() - 34;
         preimage.truncate(len);
         preimage.extend_from_slice(&[0, 0]);
-        assert_eq!(unpinned.0, hash_bytes(&preimage));
+        assert_eq!(unpinned.0, hash(crate::hash::Untagged, &[&preimage]));
 
         let others = [
             NetworkId::derive(
@@ -544,7 +546,10 @@ mod tests {
             assert_ne!(*other, id, "variant {i}");
             assert!(!others[..i].contains(other), "variant {i} repeats");
         }
-        assert_eq!(NetworkId::unbound().0, hash_bytes(&[tag::NETWORK]));
+        assert_eq!(
+            NetworkId::unbound().0,
+            hash(crate::hash::Untagged, &[&[tag::NETWORK.0]])
+        );
     }
 
     #[test]

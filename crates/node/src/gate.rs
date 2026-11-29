@@ -63,7 +63,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::rpc::Caller;
-use glass_core::hash::hash_bytes;
+use glass_core::hash::{Untagged, hash};
 
 /// The tokens' cipher suite: RFC 9578's token type `0x0001`.
 type Suite = NistP384;
@@ -110,7 +110,10 @@ const LOOKUPS_PER_CALLER: usize = 6;
 pub fn post_code(secret: &[u8; 32]) -> String {
     let mut preimage = b"glass withdrawal post".to_vec();
     preimage.extend_from_slice(secret);
-    format!("shielded-{}", &hex::encode(hash_bytes(&preimage))[..12])
+    format!(
+        "shielded-{}",
+        &hex::encode(hash(Untagged, &[&preimage]))[..12]
+    )
 }
 
 /// The challenge every withdrawal token of `issuer` answers, under `epoch`:
@@ -121,7 +124,7 @@ pub fn challenge(issuer: &str, epoch: &str) -> TokenChallenge {
     TokenChallenge::new(
         TokenType::PrivateP384,
         issuer,
-        Some(hash_bytes(epoch.as_bytes())),
+        Some(hash(Untagged, &[epoch.as_bytes()])),
         &[issuer.to_owned()],
     )
 }

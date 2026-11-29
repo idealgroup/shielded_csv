@@ -32,7 +32,7 @@ use glass_core::claim::sigil::Signature;
 use glass_core::courier::{
     PublicUrl, Purpose, envelope_info, fresh, mailbox_message, parse_authorization, seal, verify,
 };
-use glass_core::hash::{Digest, ZERO_DIGEST, hash_bytes};
+use glass_core::hash::{Digest, Untagged, ZERO_DIGEST, hash};
 use glass_core::resource::id::{MailboxId, MailboxOpening, PublicKey};
 use serde::Serialize;
 
@@ -410,7 +410,7 @@ impl CourierStore {
         }
         let dir = store.dir.join(hex::encode(mailbox.0));
         let (entries, _) = expire(&mut store, &dir, self.limits.ttl_secs, now)?;
-        let id = hash_bytes(body);
+        let id = hash(Untagged, &[body]);
         if entries.len() >= self.limits.mailbox_cap {
             return Err(PostError::MailboxFull);
         }
@@ -1725,7 +1725,7 @@ mod tests {
         assert_eq!(status, 201);
         // The reply is the same whether or not the envelope was held.
         assert_eq!(server.post(&alice, b"envelope").await, (201, first.clone()));
-        let id = hex::encode(hash_bytes(b"envelope"));
+        let id = hex::encode(hash(Untagged, &[b"envelope"]));
         assert_eq!(first, format!(r#"{{"id":"{id}"}}"#).into_bytes());
 
         let entries = server.list(&alice, &alice.key).await.unwrap();
@@ -1765,7 +1765,7 @@ mod tests {
         let server = serve(CourierLimits::default()).await;
         let (alice, bob) = (owner(1), owner(2));
         server.post(&alice, b"envelope").await;
-        let id = hex::encode(hash_bytes(b"envelope"));
+        let id = hex::encode(hash(Untagged, &[b"envelope"]));
         let t = now();
         for (method, target) in [
             ("GET", format!("/{}", alice.address())),
@@ -1898,8 +1898,8 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(ordered.is_sorted());
         let mut ids = [
-            hex::encode(hash_bytes(b"a1")),
-            hex::encode(hash_bytes(b"a2")),
+            hex::encode(hash(Untagged, &[b"a1"])),
+            hex::encode(hash(Untagged, &[b"a2"])),
         ];
         ids.sort();
         ordered.sort_by_key(|&(_, id)| id);

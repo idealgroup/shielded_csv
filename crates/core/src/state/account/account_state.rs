@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::claim::coin::{Coin, CoinId, ReceivedCoinsRoot, SentCoinsRoot, coin_identifier};
 use crate::claim::sigil::AccountStateCommitment;
-use crate::hash::{Digest, hash_bytes};
+use crate::hash::{Digest, hash};
 use crate::ledger::StateRoot;
 use crate::ledger::accumulator::{
     Accumulator, AppendOnlyAccumulator, NonInclusionAccumulator, ReceivedAbsence, ReceivedCoins,
@@ -211,40 +211,34 @@ impl AccountRecord {
     /// address blinds
     /// ([`IDSeed::address_blind`](crate::resource::id::IDSeed::address_blind)).
     pub fn commit(&self, blind: u128) -> AccountStateCommitment {
-        let mut preimage = Vec::with_capacity(
-            1 // tag
-            + 32 // identity
-            + 8 // balance
-            + 32 // pubkey
-            + 32 // nullifier_pubkey
-            + 32 // ledger_state
-            + 32 // anchor
-            + 2 * 32 // coin accumulator roots
-            + 16, // blind
-        );
-        preimage.push(tag::ACCOUNT_COMMITMENT);
-        preimage.extend_from_slice(&self.identity);
-        preimage.extend_from_slice(&self.balance.0.to_le_bytes());
-        preimage.extend_from_slice(&self.pubkey.to_bytes());
-        preimage.extend_from_slice(&self.nullifier_pubkey.to_bytes());
-        preimage.extend_from_slice(&self.ledger_state.digest());
-        preimage.extend_from_slice(&self.anchor.digest());
-        preimage.extend_from_slice(&self.received_root().digest());
-        preimage.extend_from_slice(&self.sent_root().digest());
-        preimage.extend_from_slice(&blind.to_le_bytes());
-        AccountStateCommitment(hash_bytes(&preimage))
+        AccountStateCommitment(hash(
+            tag::ACCOUNT_COMMITMENT,
+            &[
+                &self.identity,
+                &self.balance.0.to_le_bytes(),
+                &self.pubkey.to_bytes(),
+                &self.nullifier_pubkey.to_bytes(),
+                &self.ledger_state.digest(),
+                &self.anchor.digest(),
+                &self.received_root().digest(),
+                &self.sent_root().digest(),
+                &blind.to_le_bytes(),
+            ],
+        ))
     }
 
     /// A hash of the account state — identity, balance, and current public
     /// key, under [`tag::ACCOUNT_STATE_HASH`] — used as the base preimage for
     /// coin identifiers.
     pub fn hash(&self) -> [u8; 32] {
-        let mut preimage = Vec::with_capacity(73);
-        preimage.push(tag::ACCOUNT_STATE_HASH);
-        preimage.extend_from_slice(&self.identity);
-        preimage.extend_from_slice(&self.balance.0.to_le_bytes());
-        preimage.extend_from_slice(&self.pubkey.to_bytes());
-        hash_bytes(&preimage)
+        hash(
+            tag::ACCOUNT_STATE_HASH,
+            &[
+                &self.identity,
+                &self.balance.0.to_le_bytes(),
+                &self.pubkey.to_bytes(),
+            ],
+        )
     }
 
     /// Move `ledger_state` to `root`, every other field kept: the spec's
@@ -315,7 +309,7 @@ impl AccountRecord {
     ///
     /// The check is the spec's transition-4 condition — *"verify recipient:
     /// Address belongs to current account"* — as an **identity-equality
-    /// opening**: `coin.recipient` must equal `H_bid(identity, blind)` for
+    /// opening**: `coin.recipient` must equal `H_ADDRESS(identity ‖ blind)` for
     /// *this* account's pinned identity, with only the blind supplied by the
     /// caller.
     ///

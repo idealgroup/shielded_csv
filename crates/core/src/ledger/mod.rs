@@ -338,12 +338,10 @@ pub struct BlockOutcome {
 /// `height` is the block's own (nullifier-bearing) height: blocks without
 /// accepted sigils leave no leaf, so it can lag the last ingested DA height.
 pub fn history_leaf(height: u32, smt_root: &Digest, sigil_root: &Digest) -> Digest {
-    let mut preimage = [0u8; 69];
-    preimage[0] = crate::resource::id::tag::HISTORY_LEAF;
-    preimage[1..5].copy_from_slice(&height.to_le_bytes());
-    preimage[5..37].copy_from_slice(smt_root);
-    preimage[37..].copy_from_slice(sigil_root);
-    crate::hash::hash_bytes(&preimage)
+    crate::hash::hash(
+        crate::resource::id::tag::HISTORY_LEAF,
+        &[&height.to_le_bytes(), smt_root, sigil_root],
+    )
 }
 
 /// The history MMR's first leaf, at ordinal 0: a synthetic block at height

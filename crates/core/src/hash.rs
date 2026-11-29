@@ -1,49 +1,59 @@
 //! The one hash function, used by the accumulators and every commitment.
 //!
 //! Everything downstream only ever sees 32-byte digests, so the hash choice is
-//! localised to this module. [`hash_bytes`] is the only hash: FIPS 202
-//! `SHA3-256` (`Keccak-f[1600]`, rate 136 bytes, capacity 512 bits) of a
-//! message in the MORPS proof system's fresh-sponge format, the format its
-//! prover arithmetizes.
+//! localised to this module. [`hash`] is the only hash: FIPS 202 `SHA3-256`
+//! (`Keccak-f[1600]`, rate 136 bytes, capacity 512 bits) of a payload in the
+//! MORPS proof system's fresh-sponge format, the format its prover
+//! arithmetizes, under a [`Tag`] whose type says the family.
 //!
 //! # The format
 //!
-//! The **payload** is `len(data) as u64 LE ‖ data`. A 136-byte rate block
-//! holds 128 payload bytes, lanes 0–15, and an 8-byte side channel, lane 16,
-//! which no payload byte reaches:
+//! A 136-byte rate block holds 128 payload bytes, lanes 0–15, and an 8-byte
+//! side channel, lane 16, which no payload byte reaches:
 //!
 //! - payload byte `i` is byte `i mod 128` of block `⌊i / 128⌋`;
-//! - block 0's side channel is the domain tag `0x14` (morps-hash's
-//!   `APPLICATION`) and seven zero bytes; a payload under 128 bytes is
-//!   zero-filled to 128, so the tag is always rate byte 128;
+//! - block 0's side channel is the family's byte and seven zero bytes; a
+//!   payload under 128 bytes is zero-filled to 128, so that byte is always
+//!   rate byte 128;
 //! - every later block's side channel is zero;
-//! - the last block is closed by FIPS 202's padding: `0x06` after the tag in
-//!   a one-block message, after the payload's last byte otherwise, and `0x80`
-//!   at rate byte 135.
+//! - the last block is closed by FIPS 202's padding: `0x06` after the
+//!   side-channel byte in a one-block message, after the payload's last byte
+//!   otherwise, and `0x80` at rate byte 135.
 //!
-//! So the digest is stock `SHA3-256` of the blocks' bytes before the
-//! padding, and a hash of `n` bytes costs `max(1, ⌈(n + 8) / 128⌉)`
-//! permutations. The length keeps a short payload apart from the same one
-//! with zeros after it, which the zero fill alone would not.
+//! So a digest is stock `SHA3-256` of the blocks' bytes before the padding,
+//! and a payload of `n` bytes costs `max(1, ⌈n / 128⌉)` permutations.
 //!
-//! # Domain separation
+//! # The two families
 //!
-//! [`hash_bytes`] does not tell one string from another; its callers do.
-//! The first byte of every protocol preimage is its own tag from
-//! [`crate::resource::id::tag`]. [`hash_pair`], the node merge of the
-//! accumulators, is the string `0x2f ‖ left ‖ right`: the caller applies the
-//! reserved node tag, so a node is never also another protocol hash. The
-//! tag, the layout and the string tags are consensus format: every node must
-//! compute the same digest for the same input.
+//! - **Proven** ([`Kind`], side channel `0x14`, morps-hash's `APPLICATION`):
+//!   the bare 128-byte payload a MORPS proof opens, one permutation. A
+//!   **record** lays its fields out from byte 0, zeros after them, and the
+//!   kind word `"SCSV" ‖ 0^3 ‖ kind` at bytes 120–127 ([`kind`]); a **tree
+//!   node** ([`node`]) is the payload of its four children, with no kind
+//!   word. Every proven payload is exactly 128 bytes, so no call admits two
+//!   lengths.
+//! - **Unproven** ([`Label`], [`Untagged`], side channel `0x15`): every
+//!   digest no proof opens, of the payload `len(data) as u64 LE ‖ data`. A
+//!   protocol string's `data` opens with its own [`Label`] byte from
+//!   [`crate::resource::id::tag`]; the length keeps a short payload apart
+//!   from the same one with zeros after it, which the zero fill alone would
+//!   not.
 //!
-//! Some callers outside the protocol hash strings with no registry tag:
+//! The side-channel byte keeps the families apart: the same 128 payload
+//! bytes hash differently as a record and as a string. The bytes, the
+//! layouts and the tags are consensus format: every node must compute the
+//! same digest for the same input.
+//!
+//! Some callers outside the protocol hash strings under [`Untagged`]:
 //! identifiers a service keeps for itself (a courier message's id, a
 //! publisher's bundle id) and the wallet's token and post-code secrets. Such
-//! a string of 65 bytes opening with `0x2f` has a node's digest, so none of
-//! these digests may be taken where a proof or a signature expects a
+//! a string opening with a [`Label`] byte has that label's digest, so none
+//! of these digests may be taken where a proof or a signature expects a
 //! protocol hash.
 
 use sparse_merkle_tree::{H256, traits::Hasher};
+
+use crate::resource::id::tag;
 
 /// A 32-byte hash digest.
 pub type Digest = [u8; 32];
@@ -51,32 +61,124 @@ pub type Digest = [u8; 32];
 /// The all-zero digest, used as the root of an empty accumulator.
 pub const ZERO_DIGEST: Digest = [0u8; 32];
 
-/// The domain tag in lane 16 of block 0; morps-hash's `APPLICATION`.
-const TAG: u8 = 0x14;
+/// The proven family's side-channel byte; morps-hash's `APPLICATION`.
+const PROVEN: u8 = 0x14;
+
+/// The unproven family's side-channel byte: MORPS's never-proven
+/// application byte.
+const UNPROVEN: u8 = 0x15;
 
 /// SHA3-256's rate in bytes (1088 bits). The capacity is 512 bits.
 const RATE: usize = 136;
 
 /// Payload bytes of a rate block: lanes 0–15. Lane 16 is the side channel.
-const PAYLOAD: usize = 128;
+pub const PAYLOAD_BYTES: usize = 128;
 
-/// Hash an arbitrary byte string: the one hash, of the payload
-/// `len(data) as u64 LE ‖ data` (see the module docs).
-pub fn hash_bytes(data: &[u8]) -> Digest {
+/// Where a record's kind word starts.
+const KIND_AT: usize = 120;
+
+/// What a hash is taken under: its family and, within it, its domain.
+pub trait Tag: Copy {
+    /// The digest of `parts`, concatenated, under this tag.
+    fn digest(self, parts: &[&[u8]]) -> Digest;
+}
+
+/// A proven record's kind byte: the last byte of its kind word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Kind(pub u8);
+
+/// An unproven protocol string's tag byte: the first byte of its data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Label(pub u8);
+
+/// An unproven string with no tag byte (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Untagged;
+
+/// The kinds of the proven records this crate lays out; the byte values are
+/// `morps_scsv::object`'s `KIND` constants.
+pub mod kind {
+    use super::Kind;
+
+    /// An address: an account ID and a blind
+    /// ([`Address::binding`](crate::resource::id::Address::binding)).
+    pub const ADDRESS: Kind = Kind(0x09);
+}
+
+/// The hash of `parts`, concatenated, under `tag` (see the module docs).
+///
+/// # Panics
+///
+/// Under a [`Kind`], if the parts overrun the kind word: a layout bug, never
+/// input-dependent.
+pub fn hash(tag: impl Tag, parts: &[&[u8]]) -> Digest {
+    tag.digest(parts)
+}
+
+impl Tag for Kind {
+    fn digest(self, parts: &[&[u8]]) -> Digest {
+        let mut payload = [0u8; PAYLOAD_BYTES];
+        let mut at = 0;
+        for part in parts {
+            payload[at..at + part.len()].copy_from_slice(part);
+            at += part.len();
+        }
+        assert!(at <= KIND_AT, "a record's fields overrun its kind word");
+        payload[KIND_AT..KIND_AT + 4].copy_from_slice(b"SCSV");
+        payload[PAYLOAD_BYTES - 1] = self.0;
+        sponge(PROVEN, &payload)
+    }
+}
+
+impl Tag for Label {
+    fn digest(self, parts: &[&[u8]]) -> Digest {
+        unproven(&[&[self.0][..], &parts.concat()].concat())
+    }
+}
+
+impl Tag for Untagged {
+    fn digest(self, parts: &[&[u8]]) -> Digest {
+        unproven(&parts.concat())
+    }
+}
+
+/// A tree node over four children: the proven hash of the payload that is
+/// exactly the children, in lanes 0–3, 4–7, 8–11 and 12–15.
+pub fn node(children: &[Digest; 4]) -> Digest {
+    let mut payload = [0u8; PAYLOAD_BYTES];
+    for (slot, child) in payload.as_chunks_mut::<32>().0.iter_mut().zip(children) {
+        *slot = *child;
+    }
+    sponge(PROVEN, &payload)
+}
+
+/// The unproven payload `len(data) as u64 LE ‖ data`.
+fn unproven(data: &[u8]) -> Digest {
+    sponge(
+        UNPROVEN,
+        &[&(data.len() as u64).to_le_bytes()[..], data].concat(),
+    )
+}
+
+/// The fresh sponge over `payload` with `side` in block 0's side channel.
+fn sponge(side: u8, payload: &[u8]) -> Digest {
     let mut lanes = [0u64; 25];
-    let (mut rest, mut head) = (data, 8);
+    let (mut rest, mut first) = (payload, true);
     loop {
         let mut block = [0u8; RATE];
-        if head == 8 {
-            block[..8].copy_from_slice(&(data.len() as u64).to_le_bytes());
-            block[PAYLOAD] = TAG;
+        if first {
+            block[PAYLOAD_BYTES] = side;
         }
-        let (chunk, tail) = rest.split_at(rest.len().min(PAYLOAD - head));
-        block[head..head + chunk.len()].copy_from_slice(chunk);
+        let (chunk, tail) = rest.split_at(rest.len().min(PAYLOAD_BYTES));
+        block[..chunk.len()].copy_from_slice(chunk);
         if tail.is_empty() {
-            // FIPS 202's close: after the tag in a one-block message,
-            // after the payload's last byte otherwise.
-            let end = if head == 8 { PAYLOAD + 1 } else { chunk.len() };
+            // FIPS 202's close: after the side-channel byte in a one-block
+            // message, after the payload's last byte otherwise.
+            let end = if first {
+                PAYLOAD_BYTES + 1
+            } else {
+                chunk.len()
+            };
             block[end] ^= 0x06;
             block[RATE - 1] ^= 0x80;
         }
@@ -87,7 +189,7 @@ pub fn hash_bytes(data: &[u8]) -> Digest {
         if tail.is_empty() {
             break;
         }
-        (rest, head) = (tail, 0);
+        (rest, first) = (tail, false);
     }
     let mut out = [0u8; 32];
     for (bytes, lane) in out.as_chunks_mut::<8>().0.iter_mut().zip(&lanes) {
@@ -96,35 +198,25 @@ pub fn hash_bytes(data: &[u8]) -> Digest {
     out
 }
 
-/// Hash two digests into one (the arity-2 MMR node merge): [`hash_bytes`]
-/// of `0x2f ‖ left ‖ right`.
+/// Hash two digests into one (the arity-2 MMR node merge): the string
+/// `0x2f ‖ left ‖ right` under [`tag::NODE`].
 pub fn hash_pair(left: &Digest, right: &Digest) -> Digest {
-    let mut node = [crate::resource::id::tag::NODE; 65];
-    node[1..33].copy_from_slice(left);
-    node[33..].copy_from_slice(right);
-    hash_bytes(&node)
+    hash(tag::NODE, &[left, right])
 }
 
 /// Adapter implementing the [`sparse_merkle_tree`] byte-sink [`Hasher`] on
-/// top of [`hash_bytes`]: every digest the tree asks for is
+/// top of [`hash`]: every digest the tree asks for is the string
 ///
 /// ```text
-/// H(0x28 ‖ the bytes the tree wrote)
+/// 0x28 ‖ the bytes the tree wrote
 /// ```
 ///
 /// under the tag [`SMT_NODE`](crate::resource::id::tag::SMT_NODE), so no
 /// node of the tree, whatever the tree writes, is also another protocol
 /// hash. **Consensus format.**
+#[derive(Default)]
 pub struct KeccakSmtHasher {
     buf: Vec<u8>,
-}
-
-impl Default for KeccakSmtHasher {
-    fn default() -> Self {
-        Self {
-            buf: vec![crate::resource::id::tag::SMT_NODE],
-        }
-    }
 }
 
 impl Hasher for KeccakSmtHasher {
@@ -137,7 +229,7 @@ impl Hasher for KeccakSmtHasher {
     }
 
     fn finish(self) -> H256 {
-        hash_bytes(&self.buf).into()
+        hash(tag::SMT_NODE, &[&self.buf]).into()
     }
 }
 
@@ -145,108 +237,101 @@ impl Hasher for KeccakSmtHasher {
 mod tests {
     use super::*;
 
+    fn bytes(data: &[u8]) -> Digest {
+        hash(crate::hash::Untagged, &[data])
+    }
+
     #[test]
-    fn hash_bytes_is_deterministic_and_length_separated() {
-        let a = hash_bytes(b"nullifier");
-        assert_eq!(a, hash_bytes(b"nullifier"));
-        assert_ne!(a, hash_bytes(b"nullifier\0"));
+    fn strings_are_deterministic_and_length_separated() {
+        let a = bytes(b"nullifier");
+        assert_eq!(a, bytes(b"nullifier"));
+        assert_ne!(a, bytes(b"nullifier\0"));
         // Same content, different length prefix.
-        assert_ne!(hash_bytes(&[0u8; 31]), hash_bytes(&[0u8; 62]));
+        assert_ne!(bytes(&[0u8; 31]), bytes(&[0u8; 62]));
         // The empty string is a legal input with a distinct digest.
-        assert_ne!(hash_bytes(b""), hash_bytes(&[0u8; 1]));
+        assert_ne!(bytes(b""), bytes(&[0u8; 1]));
+        // A label is the string's first byte, and parts are concatenated.
+        assert_eq!(hash(Label(7), &[b"a", b"bc"]), bytes(b"\x07abc"));
     }
 
     #[test]
-    fn hash_pair_is_domain_separated_from_hash_bytes() {
-        let l = hash_bytes(b"left");
-        let r = hash_bytes(b"right");
-        let node = hash_pair(&l, &r);
-
-        // A node merge opens with its own tag, so it can never be passed
-        // off as a hash of the concatenated operands.
-        let mut concat = Vec::new();
-        concat.extend_from_slice(&l);
-        concat.extend_from_slice(&r);
-        assert_ne!(node, hash_bytes(&concat));
-        // And ordering matters.
-        assert_ne!(node, hash_pair(&r, &l));
-    }
-
-    #[test]
-    fn hash_bytes_handles_long_inputs() {
+    fn strings_handle_long_inputs() {
         let long = vec![0xabu8; 4096];
-        let a = hash_bytes(&long);
-        assert_eq!(a, hash_bytes(&long));
+        let a = bytes(&long);
+        assert_eq!(a, bytes(&long));
         let mut tweaked = long.clone();
         tweaked[400] ^= 1;
-        assert_ne!(a, hash_bytes(&tweaked));
+        assert_ne!(a, bytes(&tweaked));
     }
 
-    /// Pin the format against digests computed by the MORPS reference
-    /// (`python/morpsa/sponge.py`, `fresh_hash(0x14, len ‖ data)`): these
-    /// are consensus preimages, so an accidental change to the tag, the
-    /// framing or the padding must fail here. The 120-byte input fills one
-    /// block's payload exactly, and the 248-byte one two.
+    /// The families are kept apart by the side-channel byte alone: the same
+    /// 128 payload bytes hash differently as a proven payload and as a
+    /// string.
     #[test]
-    fn matches_morps_hash_vectors() {
+    fn families_are_apart() {
+        let mut payload = [0u8; PAYLOAD_BYTES];
+        payload[..8].copy_from_slice(&120u64.to_le_bytes());
+        payload[8..].copy_from_slice(&[0xab; 120]);
+        assert_eq!(sponge(UNPROVEN, &payload), bytes(&[0xab; 120]));
+        assert_ne!(sponge(PROVEN, &payload), bytes(&[0xab; 120]));
+    }
+
+    /// Pin the format against digests computed by Python's `hashlib`
+    /// (`sha3_256` of the blocks' bytes before the padding, as the module
+    /// docs lay them out): these are consensus preimages, so an accidental
+    /// change to a side-channel byte, the framing, the kind word or the
+    /// padding must fail here. The 120-byte string fills one block's payload
+    /// exactly, and the 248-byte one two. The proven digests are also
+    /// morps-scsv's (`hash::{h, node}` and `object::Payload::digest`), with
+    /// field `i` of each record holding `[i + 1; 32]`.
+    #[test]
+    fn matches_hashlib_vectors() {
         let kat = |digest: Digest, expected_hex: &str| {
             assert_eq!(hex::encode(digest), expected_hex);
         };
         kat(
-            hash_bytes(b""),
+            bytes(b""),
+            "b1a6cb48b8a2a47232ae9e363d049ba0fd7b404c2170ad91b0e9ab5e98806b7b",
+        );
+        kat(
+            bytes(b"abc"),
+            "4b50354e38b2aa2b46adddf8387328f8ae21bc002435f6ed60ec54266f638967",
+        );
+        kat(
+            bytes(&[0xab; 119]),
+            "3b35f9160546ad7c19bbdc523377c3896b5399f9db2c8875b6f0073bfc2c9d54",
+        );
+        kat(
+            bytes(&[0xab; 120]),
+            "d63d9e60957efdb91eebd0f8221044af399978565875705715b3f41d2038e943",
+        );
+        kat(
+            bytes(&[0xab; 121]),
+            "e07406ffcca8dc091d396ee09ad65c5973753f840be9212781ddea2a5159d04a",
+        );
+        kat(
+            bytes(&[0xab; 248]),
+            "3ca959b0f60886fd947414dfb3c21f1030509a38be9a74e8ab75fbc588eeeaf4",
+        );
+        kat(
+            bytes(&[0xab; 4096]),
+            "f2c3c32167fcaa8d07a4cabc1c2c14e228dbbc77b7b986dd5e25d3de936eec99",
+        );
+        kat(
+            hash(Label(0x02), &[&[7; 32]]),
+            "5c775e675f707f014db929f9490113e805bafde4a25ec6272639114480befb66",
+        );
+        kat(
+            sponge(PROVEN, &[0; PAYLOAD_BYTES]),
             "7503f2cfe87870f46d636bdbb72f31590e32aa8ac8d570afc076169b99e92dfa",
         );
         kat(
-            hash_bytes(b"abc"),
-            "b4fe9697495440b1fb987b1f830f97f3d8de83bf192a839c51c119c8e09325ac",
+            node(&[[1; 32], [2; 32], [3; 32], [4; 32]]),
+            "cbcb7d660d748029d2856b4c858893c66da8c05adbe15a7a398c3386d1bd67b2",
         );
         kat(
-            hash_bytes(&[0xab; 119]),
-            "28a24255171e491c30b846725474ece5e5d2a46392e0fd228b482401e78f5b12",
+            hash(kind::ADDRESS, &[&[1; 32], &[2; 32]]),
+            "f89c28f964b4519eb3a1cbb86e5739bb9e000c44b1ef2642be2f08fefe96e303",
         );
-        kat(
-            hash_bytes(&[0xab; 120]),
-            "8d2ad9231bd7f21001ee885e5a544e8369cbffd90f2e8d145328f1b351ebbfdc",
-        );
-        kat(
-            hash_bytes(&[0xab; 121]),
-            "83fc4199dab9ab0c558aa27d6c6612dac5988b27112ef44ea6772f1cc82807a5",
-        );
-        kat(
-            hash_bytes(&[0xab; 248]),
-            "ee9ea8ddddac51df94a48ee8463d65abf4a0307c317d419714ed741220561ad3",
-        );
-        kat(
-            hash_bytes(&[0xab; 4096]),
-            "3d6322729f43c7f9eb63829a3bdbc977341dc5721ef80852210034e896f5d5bb",
-        );
-        kat(
-            hash_pair(&[7u8; 32], &[9u8; 32]),
-            "6f5f4f3acd9c8557ccdb01e5472a786f68402de88d2f19a416ea792b1b6a7d13",
-        );
-    }
-
-    /// The SMT's digests are tagged apart from every other preimage. A base
-    /// node hashes a height byte and two digests, 65 bytes, which is also
-    /// the shape of a sigil's signing message (`0x06 ‖ cm ‖ anchor`): at
-    /// height 6 the two would be one hash without the tag.
-    #[test]
-    fn smt_hasher_tags_its_digests() {
-        use crate::resource::id::tag;
-        let (a, b) = (hash_bytes(b"a"), hash_bytes(b"b"));
-        let mut hasher = KeccakSmtHasher::default();
-        hasher.write_byte(tag::SIGIL_MESSAGE);
-        hasher.write_h256(&a.into());
-        hasher.write_h256(&b.into());
-        let digest: Digest = hasher.finish().into();
-
-        let mut untagged = vec![tag::SIGIL_MESSAGE];
-        untagged.extend_from_slice(&a);
-        untagged.extend_from_slice(&b);
-        assert_ne!(digest, hash_bytes(&untagged));
-
-        let mut expected = vec![tag::SMT_NODE];
-        expected.extend_from_slice(&untagged);
-        assert_eq!(digest, hash_bytes(&expected));
     }
 }

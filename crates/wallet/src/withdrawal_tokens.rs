@@ -25,7 +25,7 @@ use privacypass::private_tokens::{
 use privacypass::{Deserialize as _, Serialize as _, TokenType};
 use serde::{Deserialize, Serialize};
 
-use glass_core::hash::{Digest, hash_bytes};
+use glass_core::hash::{Digest, Untagged, hash};
 
 type Suite = NistP384;
 
@@ -86,7 +86,7 @@ fn challenge(issuer: &str, epoch: &str) -> TokenChallenge {
     TokenChallenge::new(
         TokenType::PrivateP384,
         issuer,
-        Some(hash_bytes(epoch.as_bytes())),
+        Some(hash(Untagged, &[epoch.as_bytes()])),
         &[issuer.to_owned()],
     )
 }
@@ -110,7 +110,7 @@ fn derive(
     }
     preimage.extend_from_slice(&index.to_le_bytes());
     preimage.extend_from_slice(gate_key);
-    hash_bytes(&preimage)
+    hash(Untagged, &[&preimage])
 }
 
 /// The secret this wallet's post for `gate` is claimed with. It is revealed
@@ -124,7 +124,10 @@ pub fn post_secret(key: &Digest, gate: &Gate) -> Digest {
 pub fn post_code(secret: &Digest) -> String {
     let mut preimage = b"glass withdrawal post".to_vec();
     preimage.extend_from_slice(secret);
-    format!("shielded-{}", &hex::encode(hash_bytes(&preimage))[..12])
+    format!(
+        "shielded-{}",
+        &hex::encode(hash(Untagged, &[&preimage]))[..12]
+    )
 }
 
 fn request(

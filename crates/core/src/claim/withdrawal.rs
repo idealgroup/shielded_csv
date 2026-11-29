@@ -41,7 +41,7 @@ use crate::{
         coin::{Coin, CoinHandoff},
         sigil::Signature,
     },
-    hash::{Digest, hash_bytes},
+    hash::{Digest, hash},
     relations::{AccountProver, Mock},
     resource::{
         id::{Address, PublicKey, tag},
@@ -134,18 +134,15 @@ impl WithdrawalOpening {
     /// H(0x0e ‖ len(script)_le16 ‖ script ‖ salt)
     /// ```
     ///
-    /// which occupies the coin's `recipient` field. The length prefix keeps
-    /// the preimage unambiguous for every script length; the tag keeps it
-    /// out of the address domain. **Protocol format.**
+    /// an unproven string under a label of its own, which occupies the
+    /// coin's `recipient` field. The length prefix keeps the preimage
+    /// unambiguous for every script length. An address is a proven record
+    /// ([`Address::binding`]), so no withdrawal commitment is an address
+    /// short of a hash collision. **Protocol format.**
     pub fn commitment(&self) -> Address {
         let Self::Onchain { script, salt } = self;
         let len = u16::try_from(script.len()).expect("withdrawal script within limits");
-        let mut preimage = Vec::with_capacity(1 + 2 + script.len() + 32);
-        preimage.push(tag::WITHDRAWAL);
-        preimage.extend_from_slice(&len.to_le_bytes());
-        preimage.extend_from_slice(script);
-        preimage.extend_from_slice(salt);
-        Address(hash_bytes(&preimage))
+        Address(hash(tag::WITHDRAWAL, &[&len.to_le_bytes(), script, salt]))
     }
 
     /// The output script the withdrawal pays.
@@ -181,12 +178,14 @@ impl WithdrawalOpening {
 /// that carries it to nothing on the ledger: the leaf is private to the
 /// sender and the bridge. **Protocol format.**
 pub fn withdrawal_key(coin: &Coin) -> Digest {
-    let mut preimage = [0u8; 73];
-    preimage[0] = tag::WITHDRAWAL_KEY;
-    preimage[1..33].copy_from_slice(&coin.identifier);
-    preimage[33..65].copy_from_slice(&coin.recipient.to_bytes());
-    preimage[65..].copy_from_slice(&coin.amount.0.to_le_bytes());
-    hash_bytes(&preimage)
+    hash(
+        tag::WITHDRAWAL_KEY,
+        &[
+            &coin.identifier,
+            &coin.recipient.to_bytes(),
+            &coin.amount.0.to_le_bytes(),
+        ],
+    )
 }
 
 /// The output script types a bridge may pay: the standard ones Bitcoin
@@ -454,11 +453,10 @@ impl<P: AccountProver> std::str::FromStr for WithdrawalClaim<P> {
 /// amount — so the acknowledgement names exactly one coin. **Protocol
 /// format.**
 pub fn acknowledgement_message(bridge: &PublicKey, key: &Digest) -> Message {
-    let mut preimage = [0u8; 65];
-    preimage[0] = tag::ACKNOWLEDGEMENT_MESSAGE;
-    preimage[1..33].copy_from_slice(&bridge.to_bytes());
-    preimage[33..].copy_from_slice(key);
-    Message::from_digest(hash_bytes(&preimage))
+    Message::from_digest(hash(
+        tag::ACKNOWLEDGEMENT_MESSAGE,
+        &[&bridge.to_bytes(), key],
+    ))
 }
 
 /// Whether `acknowledgement` is `bridge`'s acknowledgement of the claim
@@ -631,15 +629,15 @@ mod tests {
     #[test]
     fn the_commitment_is_pinned() {
         let w = opening(p2wpkh(0xab), 0x01).commitment();
-        let mut preimage = vec![tag::WITHDRAWAL, 22, 0];
+        let mut preimage = vec![tag::WITHDRAWAL.0, 22, 0];
         preimage.extend_from_slice(&p2wpkh(0xab));
         preimage.extend_from_slice(&[0x01; 32]);
-        assert_eq!(w.0, hash_bytes(&preimage));
-        // Unchanged since version 12, with the claim's bincode variant index.
+        assert_eq!(w.0, hash(crate::hash::Untagged, &[&preimage]));
+        // Pinned, with the claim's bincode variant index.
         let onchain = opening(p2wpkh(0xab), 1);
         assert_eq!(
             hex::encode(onchain.commitment().0),
-            "f819067d642af8c1178c34dfb1ed248bddd382ad2e6c3b8b2c385bb09fae3ff1"
+            "673e0040913f093791f7dab8b9310353cff2638db6c1412475ab369408dc11f4"
         );
         let bytes = crate::wire::encode(&onchain);
         assert_eq!(
@@ -668,11 +666,14 @@ mod tests {
         );
         assert_ne!(withdrawal_key(&coin), withdrawal_key(&coin_to(w, 5_000, 2)));
         assert_ne!(withdrawal_key(&coin), withdrawal_key(&coin_to(w, 5_001, 1)));
-        let mut preimage = vec![tag::WITHDRAWAL_KEY];
+        let mut preimage = vec![tag::WITHDRAWAL_KEY.0];
         preimage.extend_from_slice(&coin.identifier);
         preimage.extend_from_slice(&w.to_bytes());
         preimage.extend_from_slice(&5_000u64.to_le_bytes());
-        assert_eq!(withdrawal_key(&coin), hash_bytes(&preimage));
+        assert_eq!(
+            withdrawal_key(&coin),
+            hash(crate::hash::Untagged, &[&preimage])
+        );
         assert_ne!(withdrawal_key(&coin), coin.outgoing_leaf());
     }
 

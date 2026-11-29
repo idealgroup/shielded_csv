@@ -2731,7 +2731,7 @@ impl<P: AccountProver> Wallet<P> {
     pub fn set_withdrawal_token(&mut self, payment: u64, token: Vec<u8>) -> bool {
         match self.withdrawals.iter_mut().find(|w| w.payment == payment) {
             Some(withdrawal) => {
-                let id = glass_core::hash::hash_bytes(&token);
+                let id = glass_core::hash::hash(glass_core::hash::Untagged, &[&token]);
                 if !withdrawal.token_ids.contains(&id) {
                     withdrawal.token_ids.push(id);
                 }
@@ -2748,7 +2748,7 @@ impl<P: AccountProver> Wallet<P> {
     /// The record is in the keyfile and the backup, so it survives a
     /// restore and is the same for every holder of the keyfile.
     pub fn used_withdrawal_token(&self, token: &[u8]) -> bool {
-        let id = glass_core::hash::hash_bytes(token);
+        let id = glass_core::hash::hash(glass_core::hash::Untagged, &[token]);
         self.withdrawals.iter().any(|w| w.token_ids.contains(&id))
     }
 
@@ -5760,11 +5760,14 @@ mod tests {
         assert_eq!(
             (
                 keyfile.len(),
-                hex::encode(glass_core::hash::hash_bytes(&keyfile))
+                hex::encode(glass_core::hash::hash(
+                    glass_core::hash::Untagged,
+                    &[&keyfile]
+                ))
             ),
             (
-                1817,
-                "a5f765ccfaec0128e4d85fecb325be181a921dc34443aa29e44af21826fbfd07".to_string()
+                1796,
+                "0f7991ef8deb13003ad8784a58ea83a68f8d1fc531f9ca0ef0e506efea240d1a".to_string()
             )
         );
     }

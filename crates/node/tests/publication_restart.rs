@@ -100,7 +100,10 @@ async fn landing_logged_before_checkpoint_is_revalidated_on_restart() {
     p.submit(sigil(1)).unwrap();
     p.sequence().unwrap();
     assert_eq!(p.flush().await.unwrap().len(), 1);
-    let bid = hex::encode(glass_core::hash::hash_bytes(&da.payloads(1).unwrap()[0]));
+    let bid = hex::encode(glass_core::hash::hash(
+        glass_core::hash::Untagged,
+        &[&da.payloads(1).unwrap()[0]],
+    ));
     drop(p);
     // A crash after note_landings syncs its events, before ledger commit.
     let mut log = std::fs::OpenOptions::new()
