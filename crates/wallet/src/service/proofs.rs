@@ -680,7 +680,7 @@ impl Proofs {
         uniqueness_window: u32,
     ) -> Result<(RangeNonInclusionResponse, Extension), Error> {
         let reach = |extension: &Extension| {
-            MmrAccumulator::verified_extension(
+            History::verified_extension(
                 &extension.tip.root().digest(),
                 &held.digest(),
                 &extension.consistency,

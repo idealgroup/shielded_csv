@@ -50,7 +50,7 @@ The publisher, vRPC and archive report their node's consensus in `/status` as
 empty when unset), and `scan_start_height`, the inclusive historical replay
 origin or `null` when fresh ledgers start at the live tip. An explicit `0`
 replays from DA genesis. Existing ledgers always resume their saved cursor.
-This layer reports consensus version 22: origin-bound replay from version 9,
+This layer reports consensus version 23: origin-bound replay from version 9,
 prepared sigils from version 10, withdrawal commitments, claims and bridge
 acknowledgements from version 11, typed on-chain/Lightning withdrawal openings
 from version 12, validator batches that carry each block as a signed bundle
@@ -731,7 +731,7 @@ controls the Lightning payment: binding the coin to its instructions does not
 make the service pay them.
 
 Publishing the identity has a cost to the service's own privacy. The identity
-enters the identifiers of coins the service's wallet sends, so a recipient of
+enters the tags of coins the service's wallet sends, so a recipient of
 one of them (a refund) can verify a guess of the service's balance just after
 that refund, if the relevant public key and balance are known or guessable;
 one who can narrow both down can confirm the pair with their refund coin, and
@@ -851,7 +851,7 @@ that a wallet pays nothing new through it. It pauses when:
   account for it, while any attempt of that coin does). Every
   payout carries a tag of the coin that funds it as a first-hop custom
   record (type `0x676c6173`, odd, so a peer that does not know it ignores
-  it; a hash of the coin's identifier, so the operator can tell which coin
+  it; a hash of the coin's tag, so the operator can tell which coin
   it paid, with or without the log). The record reaches LND's channel peer
   on the first hop: an intermediary on a routed payment, but the payee
   itself on a direct channel, which then sees the tag, opaque but the same

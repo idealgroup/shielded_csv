@@ -59,8 +59,8 @@ mod proofs;
 pub use crate::contacts::{ReceivedRequest, SentRequest};
 use crate::withdrawal_tokens::{self, Gate};
 use crate::{
-    CoinCode, Direction, LightningDestination, LightningPayment, LightningState, SentCoin,
-    Status, Transfer, Wallet, WalletError, Withdrawal, WithdrawalOutcome,
+    CoinCode, Direction, LightningDestination, LightningPayment, LightningState, SentCoin, Status,
+    Transfer, Wallet, WalletError, Withdrawal, WithdrawalOutcome,
 };
 pub use contacts::{IntroducedRequest, Introduction};
 use glass_core::account::BalanceError;
@@ -3339,7 +3339,14 @@ impl<P: AccountProver> WalletService<P> {
         let coin = self.wallet.send(request.address_for(note), amount)?;
         let id = self.wallet.last_transfer().expect("just recorded").id;
         let requested = request.courier.clone();
-        self.route_coin(id, request.opening, courier, requested, tell_sender, shared_card);
+        self.route_coin(
+            id,
+            request.opening,
+            courier,
+            requested,
+            tell_sender,
+            shared_card,
+        );
         Ok(CoinCode::new(&coin))
     }
 
@@ -6874,7 +6881,7 @@ impl<P: AccountProver> WalletService<P> {
             (_, CourierMessage::NotedHandoff { handoff, .. })
                 if handoff.coin().recipient != at.opening.address()
                     && !self.wallet.accepts_noted_at(index)
-                    && !self.wallet.has_received(&handoff.coin().identifier) =>
+                    && !self.wallet.has_received(&handoff.coin().id()) =>
             {
                 Ok(Taken::Kept)
             }
@@ -7228,15 +7235,14 @@ impl<P: AccountProver> WalletService<P> {
     /// refused, and a later pull keeps it: that depends only on the proof
     /// and on storage, never on whose address the coin pays.
     async fn keep_refused(&mut self, proof: SentCoin<P>) -> Result<(), Error> {
-        let identifier = proof.coin.identifier;
         if self.network.validator.is_none()
-            || self.wallet.has_received(&identifier)
+            || self.wallet.has_received(&proof.coin.id())
             || self
                 .wallet
                 .kept_proofs()
                 .iter()
-                .any(|kept| kept.coin.identifier == identifier)
-            || proof.uniqueness_window != self.network.consensus.uniqueness_window
+                .any(|kept| kept.coin.tag == proof.coin.tag)
+            || proof.prepared.uniqueness_window != self.network.consensus.uniqueness_window
         {
             return Ok(());
         }
@@ -7250,7 +7256,7 @@ impl<P: AccountProver> WalletService<P> {
         if placed.is_err() {
             return Ok(());
         }
-        if !self.wallet.prover().verify_coin(&proof) {
+        if proof.check(self.wallet.prover()).is_err() {
             self.proofs_seen.verify_failed(hash);
             return Ok(());
         }
@@ -7278,7 +7284,7 @@ impl<P: AccountProver> WalletService<P> {
         note: Option<Vec<u8>>,
     ) -> Option<Received> {
         let proof = self.wallet.kept_proof_for(pending)?;
-        let identifier = proof.coin.identifier;
+        let tag = proof.coin.tag;
         match self
             .receive_handoff(Handoff::Proof(Box::new(proof)), mailbox, None, note)
             .await
@@ -7295,7 +7301,6 @@ impl<P: AccountProver> WalletService<P> {
                 Error::Wallet(
                     WalletError::BadCoinProof
                     | WalletError::CoinProofRejected
-                    | WalletError::Unfinalised
                     | WalletError::Balance(
                         BalanceError::WrongRecipient
                         | BalanceError::AlreadyReceived
@@ -7308,7 +7313,7 @@ impl<P: AccountProver> WalletService<P> {
                     | BalanceError::Overflow,
                 ),
             ) => {
-                if self.wallet.drop_kept_proof(&identifier) {
+                if self.wallet.drop_kept_proof(&tag) {
                     let _ = self.persist_metadata().await;
                 }
                 None
@@ -7346,7 +7351,7 @@ impl<P: AccountProver> WalletService<P> {
         if !verify_receipt(&PublicKey(key), &pending.sigil, &pending.receipt) {
             return Err(Error::PendingReceiptRejected);
         }
-        let noted = self.check_payee(pending.coin(), mailbox, note.as_deref())?;
+        let noted = self.check_payee(&pending.coin.coin, mailbox, note.as_deref())?;
         // The note that opens a note-derived coin is its own, whatever note
         // this handoff came with.
         let (note, noted_at) = match noted {
@@ -7517,16 +7522,13 @@ impl<P: AccountProver> WalletService<P> {
                 {
                     return Ok(Some((index, note.to_vec())));
                 }
-                match self
-                    .wallet
-                    .saved_noted(&coin.identifier, recipient, Some(index))
-                {
+                match self.wallet.saved_noted(&coin.tag, recipient, Some(index)) {
                     Some(saved) => Ok(Some(saved)),
                     None => refused(),
                 }
             }
             None if self.wallet.index_of_address(recipient).is_some() => Ok(None),
-            None => match self.wallet.saved_noted(&coin.identifier, recipient, None) {
+            None => match self.wallet.saved_noted(&coin.tag, recipient, None) {
                 Some(saved) => Ok(Some(saved)),
                 None => refused(),
             },
@@ -7625,7 +7627,7 @@ impl<P: AccountProver> WalletService<P> {
             .map(|i| (i.pending.clone(), i.note.clone()))
             .collect();
         for (pending, note) in kept {
-            if self.wallet.has_received(&pending.coin.identifier) {
+            if self.wallet.has_received(&pending.coin.coin.id()) {
                 continue;
             }
             if let Some(received) = Box::pin(self.credit_kept(&pending, None, note)).await {
@@ -9563,7 +9565,7 @@ mod tests {
         let first = service.opening_at(0).unwrap();
         let second = service.opening_at(1).unwrap();
         let to = |recipient| glass_core::claim::coin::Coin {
-            identifier: [1; 32],
+            tag: [1; 32],
             recipient,
             amount: Value(1),
             anchor: StateRoot::empty(),
@@ -9618,7 +9620,7 @@ mod tests {
         service.wallet.accept_noted_at(1).unwrap();
         let derived = Address::of_note(&service.wallet.identity(), b"note");
         let coin = glass_core::claim::coin::Coin {
-            identifier: [1; 32],
+            tag: [1; 32],
             recipient: derived,
             amount: Value(1),
             anchor: StateRoot::empty(),

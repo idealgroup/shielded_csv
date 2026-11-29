@@ -2360,7 +2360,7 @@ async fn a_note_goes_with_its_coin_in_every_handoff() {
 
     // A noted handoff whose coin is refused leaves no note.
     let mut forged = pending.clone();
-    forged.coin.identifier = [9; 32];
+    forged.coin.coin.tag = [9; 32];
     courier
         .post(
             &request.mailbox(),
@@ -2572,7 +2572,7 @@ async fn a_note_derived_coin_is_taken_only_under_its_note_at_an_opted_in_mailbox
     let receipts = bob.receive(Origin::Courier).await.unwrap();
     assert_eq!((receipts.pending, receipts.rejected), (0, 0));
     assert_eq!(courier.list(&plain.mailbox(), unix_now()).unwrap().len(), 1);
-    assert_eq!(bob.wallet().note(&pending.coin.identifier), None);
+    assert_eq!(bob.wallet().note(&pending.coin.coin.tag), None);
     post(&other, &note);
     let receipts = bob.receive(Origin::Courier).await.unwrap();
     assert_eq!((receipts.pending, receipts.rejected), (1, 0));
@@ -2683,19 +2683,19 @@ async fn a_coin_to_an_issued_address_is_refused_at_another_opted_in_mailbox() {
     post(&standing, CoinHandoff::Pending(pending.clone()));
     refused(bob.receive(Origin::Courier).await.unwrap());
     assert!(bob.wallet().incoming().is_empty());
-    assert_eq!(bob.wallet().note(&pending.coin.identifier), None);
+    assert_eq!(bob.wallet().note(&pending.coin.coin.tag), None);
     assert_eq!(bob.request_status(&plain).pending, Value(0));
     nodes.flush_and_scan().await;
     alice.ratchet().await.unwrap();
-    let CoinHandoff::Proof(proof) = alice.handoff_for(0).await.unwrap() else {
+    let CoinHandoff::Coin(proof) = alice.handoff_for(0).await.unwrap() else {
         panic!("proven once ratcheted on");
     };
-    post(&standing, CoinHandoff::Proof(proof.clone()));
+    post(&standing, CoinHandoff::Coin(proof.clone()));
     refused(bob.receive(Origin::Courier).await.unwrap());
     assert_eq!(bob.balance(), Value(0));
     assert_eq!(bob.request_status(&plain).received, Value(0));
     // At its own mailbox it is taken.
-    post(&plain, CoinHandoff::Proof(proof));
+    post(&plain, CoinHandoff::Coin(proof));
     bob.receive(Origin::Courier).await.unwrap();
     assert_eq!(bob.balance(), Value(3));
     assert_eq!(bob.request_status(&plain).received, Value(3));
@@ -2737,14 +2737,14 @@ async fn a_bare_proof_and_its_noted_handoff(noted_first: bool) {
         .unwrap();
     nodes.flush_and_scan().await;
     alice.ratchet().await.unwrap();
-    let CoinHandoff::Proof(proof) = alice.handoff_for(0).await.unwrap() else {
+    let CoinHandoff::Coin(proof) = alice.handoff_for(0).await.unwrap() else {
         panic!("proven once ratcheted on");
     };
     let mailbox = request.mailbox();
     let bare = CourierMessage::Handoff {
-        handoff: CoinHandoff::Proof(proof.clone()),
+        handoff: CoinHandoff::Coin(proof.clone()),
     };
-    let noted = noted_handoff(CoinHandoff::Proof(proof), &note);
+    let noted = noted_handoff(CoinHandoff::Coin(proof), &note);
     if noted_first {
         post_to(&courier, &request, &noted);
         let receipts = bob.receive(Origin::Courier).await.unwrap();
@@ -2816,7 +2816,7 @@ async fn a_bare_proof_of_a_coin_whose_noted_handoff_was_kept_is_credited() {
     nodes.flush_and_scan().await;
     alice.ratchet().await.unwrap();
     let proof = alice.handoff_for(0).await.unwrap();
-    assert!(matches!(proof, CoinHandoff::Proof(_)));
+    assert!(matches!(proof, CoinHandoff::Coin(_)));
     // A pull takes the mailboxes' entries before it completes the kept
     // candidates: the bare proof is credited by the kept note, not refused.
     post_to(
@@ -2868,7 +2868,7 @@ async fn every_coin_not_an_opted_in_mailboxs_is_refused_and_deleted_alike() {
     let mut proofs = Vec::new();
     for id in 0..3 {
         let proof = alice.handoff_for(id).await.unwrap();
-        assert!(matches!(proof, CoinHandoff::Proof(_)));
+        assert!(matches!(proof, CoinHandoff::Coin(_)));
         proofs.push(proof);
     }
     let mut changed = note.clone();
@@ -2972,7 +2972,7 @@ async fn a_bare_proof_before_its_noted_pending_handoff_is_credited_from_the_kept
     nodes.flush_and_scan().await;
     alice.ratchet().await.unwrap();
     let proof = alice.handoff_for(0).await.unwrap();
-    let CoinHandoff::Proof(completed) = &proof else {
+    let CoinHandoff::Coin(completed) = &proof else {
         panic!("proven once ratcheted on");
     };
     let mailbox = request.mailbox();
@@ -3042,13 +3042,12 @@ async fn a_bare_proof_before_its_noted_pending_handoff_is_credited_from_the_kept
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A bare proof made from a later finalisation of its sender than the one
-/// its noted pending handoff came under (the sender paid again since)
-/// holds the same coin at the same index under a longer root: it is kept,
-/// and credits the coin when the pending handoff brings its note, with no
-/// publication to be found.
+/// A bare coin handed over after its sender paid again is still under the
+/// finalisation that took it in, the pending tree its noted pending handoff
+/// came under: it is kept, and credits the coin when the pending handoff
+/// brings its note, with no publication to be found.
 #[tokio::test]
-async fn a_kept_proof_from_a_later_finalisation_credits_its_noted_pending_coin() {
+async fn a_kept_coin_handed_over_after_a_later_payment_credits_its_noted_pending_coin() {
     let mut nodes = Nodes::start().await;
     let (mut alice, mut bob, network, courier, dir) = noted_pair(&nodes).await;
     let request = bob.new_noted_request(None, None).await.unwrap();
@@ -3071,24 +3070,30 @@ async fn a_kept_proof_from_a_later_finalisation_credits_its_noted_pending_coin()
     };
     nodes.flush_and_scan().await;
     alice.ratchet().await.unwrap();
-    // Another payment, finalised: the first coin is now proven from it.
+    // Another payment, finalised: the first coin stays under its own.
     alice
         .pay_deferred(vec![recipient(&plain, Some(1), None)])
         .await
         .unwrap();
     nodes.flush_and_scan().await;
     alice.ratchet().await.unwrap();
-    let CoinHandoff::Proof(later) = alice.handoff_for(0).await.unwrap() else {
+    let CoinHandoff::Coin(later) = alice.handoff_for(0).await.unwrap() else {
         panic!("proven once ratcheted on");
     };
-    assert_eq!((later.coin, later.index), (first.coin, first.index));
-    assert_ne!(later.sent_count, first.prepared.sent_count);
+    assert_eq!(
+        (later.coin, later.opening.path.index),
+        (first.coin.coin, first.coin.opening.path.index)
+    );
+    assert_eq!(
+        later.prepared.statement.pending(),
+        first.coin.prepared.statement.pending()
+    );
 
     post_to(
         &courier,
         &request,
         &CourierMessage::Handoff {
-            handoff: CoinHandoff::Proof(later.clone()),
+            handoff: CoinHandoff::Coin(later.clone()),
         },
     );
     assert_eq!(bob.receive(Origin::Courier).await.unwrap().rejected, 1);
@@ -3259,7 +3264,7 @@ async fn a_candidate_is_held_while_a_kept_proof_of_its_coin_may_still_credit_it(
     nodes.flush_and_scan().await;
     alice.ratchet().await.unwrap();
     let proof = alice.handoff_for(0).await.unwrap();
-    assert!(matches!(proof, CoinHandoff::Proof(_)));
+    assert!(matches!(proof, CoinHandoff::Coin(_)));
     // The replacement's proof comes first, bare, and is kept.
     post_to(
         &courier,
@@ -3277,7 +3282,7 @@ async fn a_candidate_is_held_while_a_kept_proof_of_its_coin_may_still_credit_it(
     assert_eq!(bob.balance(), Value(0));
     assert_eq!(bob.wallet().kept_proofs().len(), 1);
     assert_eq!(bob.wallet().incoming().len(), 1);
-    assert_eq!(bob.wallet().incoming()[0].pending.prepared.sigil, old);
+    assert_eq!(bob.wallet().incoming()[0].pending.sigil, old);
     assert_eq!(bob.wallet().incoming()[0].note.as_deref(), Some(&note[..]));
 
     let receipts = bob.complete_incoming().await.unwrap();
@@ -3336,7 +3341,7 @@ async fn a_refused_proof_is_kept_only_if_it_would_credit_but_for_its_note() {
     alice.ratchet().await.unwrap();
     let mut proofs = Vec::new();
     for id in 0..=kept as u64 + 1 {
-        let CoinHandoff::Proof(proof) = alice.handoff_for(id).await.unwrap() else {
+        let CoinHandoff::Coin(proof) = alice.handoff_for(id).await.unwrap() else {
             panic!("proven once ratcheted on");
         };
         proofs.push(*proof);
@@ -3358,8 +3363,8 @@ async fn a_refused_proof_is_kept_only_if_it_would_credit_but_for_its_note() {
             "{case}: deleted"
         );
     };
-    let bare = |proof: &glass_wallet::CoinProof| CourierMessage::Handoff {
-        handoff: CoinHandoff::Proof(Box::new(proof.clone())),
+    let bare = |proof: &glass_wallet::SentCoin| CourierMessage::Handoff {
+        handoff: CoinHandoff::Coin(Box::new(proof.clone())),
     };
 
     // Its anchor cannot be placed now: refused and deleted, not kept.
@@ -4307,11 +4312,11 @@ async fn a_noted_duplicate_handoff_gives_its_note_to_the_candidate_taken_bare() 
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A bare proof of a coin to an issued address, made from a later
-/// finalisation of its sender than its noted pending handoff, is credited
-/// with the candidate's note.
+/// A bare coin to an issued address, handed over under its finalisation
+/// after its sender paid again, is credited with the note of its noted
+/// pending handoff.
 #[tokio::test]
-async fn a_bare_proof_from_a_later_finalisation_keeps_its_candidates_note() {
+async fn a_bare_coin_handed_over_after_a_later_payment_keeps_its_candidates_note() {
     let mut nodes = Nodes::start().await;
     let (mut alice, mut bob, _network, courier, dir) = noted_pair(&nodes).await;
     let plain = bob.new_request(None, None).await.unwrap();
@@ -4333,15 +4338,15 @@ async fn a_bare_proof_from_a_later_finalisation_keeps_its_candidates_note() {
         .unwrap();
     nodes.flush_and_scan().await;
     alice.ratchet().await.unwrap();
-    let CoinHandoff::Proof(later) = alice.handoff_for(0).await.unwrap() else {
+    let CoinHandoff::Coin(later) = alice.handoff_for(0).await.unwrap() else {
         panic!("proven once ratcheted on");
     };
-    assert_eq!(later.sent_count, 2);
+    assert!(later.publication.is_none(), "under its finalisation");
     post_to(
         &courier,
         &plain,
         &CourierMessage::Handoff {
-            handoff: CoinHandoff::Proof(later),
+            handoff: CoinHandoff::Coin(later),
         },
     );
     let receipts = bob.receive(Origin::Courier).await.unwrap();
@@ -4406,7 +4411,7 @@ async fn a_backup_takeover_skips_credited_and_un_noted_pending_coins() {
         .wallet()
         .incoming()
         .iter()
-        .map(|i| (i.pending.coin.identifier, i.noted()))
+        .map(|i| (i.pending.coin.coin.tag, i.noted()))
         .collect();
     assert_eq!(
         held,

@@ -838,7 +838,7 @@ A mistaken first origin or public key can be corrected through setup and the
 workflow without deleting files by hand. This requires a pending first install
 with no earlier config in its snapshot. The shared read-only
 `deploy/check-l2-uncommitted.py` check permits only known genesis ledger files,
-scan checkpoints (of sidecar format 23, or of format 21 or 22 from a first install
+scan checkpoints (of sidecar format 24, or of format 21, 22 or 23 from a first install
 interrupted before it), an empty initialized publisher SQLite cache and a publisher
 log that is exactly its first line, the consensus version the node writes when
 it first opens the directory. SQLite reads

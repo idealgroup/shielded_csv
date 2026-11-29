@@ -1863,7 +1863,7 @@ coin paid to such a request with a note pays the address that exact note
 derives under that identity, `Address::of_note(identity, note)`
 ([derivation](protocol.md#note-derived-addresses)), and its handoff, with the
 note, still goes to the request's mailbox. Only the payee can open the address,
-and only with those bytes. The coin format, its identifier and the receive
+and only with those bytes. The coin format, its tag and the receive
 relation are unchanged.
 
 **What a payee accepts.** A coin that arrives in a mailbox is taken if it
@@ -1929,8 +1929,8 @@ an opted-in mailbox refuses is refused and its entry deleted all the same, but
 the wallet may keep the proof itself (`Wallet::kept_proofs`, in the keyfile and
 the backup): if it passes every check a credit makes but the opening (the coin
 is neither credited nor kept already, the proof is of the network's window and
-not one that failed before, its anchor is a root the validator attests or one
-such a root extends, and it verifies). A proof whose anchor cannot be placed
+not one that failed before, its time is a root the validator attests or one
+such a root extends, and it checks). A proof whose time cannot be placed
 now (the proof services out, the anchor not attested yet) is not kept: leaving
 its entry on the courier to be tried again would make what becomes of the
 entry depend on the ledger services. At most `KEPT_PROOFS` (8) are kept, one
@@ -1941,10 +1941,11 @@ the kept proof with the candidate's note, through the credit any proof takes,
 its publication not sought: as the pending handoff is taken while its sigil's
 endpoint cannot be opened, and in every completion pass (`complete_incoming`),
 which a pull ends with. The same coin is the coin as its sender appended it
-(identifier, recipient and amount) at the same index of the sender's sent
-coins, not necessarily under the sent coins the candidate's sigil exposes: a
-sender proves a coin from the finalisation it last ratcheted on, which, once
-it has paid again, holds the same coin at the same index under a longer root.
+(tag, recipient and amount) at the same index of the sender's pending tree,
+not necessarily in the pending tree the candidate's sigil states: a sender
+that signed its payment again with more coins holds the same coin at the same
+index of a longer tree, and hands it over under the finalisation that took it
+in.
 A proof settles every candidate of its coin, as one handed over by courier
 does; the credit needs of the candidate only its note, and verifies the proof
 again. A kept proof is dropped when the credit refuses it for what it is (it
@@ -2056,8 +2057,8 @@ handoffs that came meanwhile wait on the courier, as above.
 account identity to whoever holds it. Revealing a coin's blind lets a third
 party verify that the coin's recipient opens under that identity. Verifying what the note
 says needs the exact note bytes. Separately, the identity also enters the
-identifiers of coins the payee later *sends* (`coin_identifier` over
-`AccountState::hash`, which covers the identity, the post-payment balance and
+tags of coins the payee later *sends* (`coin_identifier` over
+`AccountRecord::hash`, which covers the identity, the post-payment balance and
 the current public key): someone who receives a coin from an account whose
 identity is published can verify a guess of that account's balance right
 after that payment if the relevant public key and balance are known or

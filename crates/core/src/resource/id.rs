@@ -749,7 +749,6 @@ mod tests {
     #[test]
     fn the_tags_are_distinct_and_a_note_blind_is_no_address_blind() {
         let tags = [
-            tag::IDENTITY,
             tag::SALT,
             tag::ADDRESS_BLIND,
             tag::MAILBOX,
@@ -758,7 +757,6 @@ mod tests {
             tag::RECEIPT_MESSAGE,
             tag::BACKUP_KEY,
             tag::BACKUP_CIPHER,
-            tag::MMR_ROOT,
             tag::WITHDRAWAL,
             tag::WITHDRAWAL_KEY,
             tag::ACKNOWLEDGEMENT_MESSAGE,
@@ -766,22 +764,13 @@ mod tests {
             tag::BLOCK_MESSAGE,
             tag::MAILBOX_KEY,
             tag::NOTE_BLIND,
-            tag::ACCOUNT_COMMITMENT,
             tag::ACCOUNT_STATE_HASH,
             tag::COIN_IDENTIFIER,
-            tag::RECEIVED_LEAF,
-            tag::OUTGOING_LEAF,
-            tag::INCLUSION_LEAF,
             tag::BUNDLE_MESSAGE,
-            tag::HISTORY_LEAF,
-            tag::SMT_NODE,
-            tag::SMT_KEY,
-            tag::MMR_LEAF,
-            tag::SIGIL_ROOT,
+            tag::GAP_KEY,
             tag::NETWORK,
             tag::ROOT_MESSAGE,
             tag::BLOCK_BODY,
-            tag::NODE,
             tag::DEPOSIT_COIN_IDENTIFIER,
         ]
         .map(|label| label.0);
@@ -789,7 +778,7 @@ mod tests {
             assert!(!tags[i + 1..].contains(a), "tag {a:#04x} is used twice");
         }
         // Retired values are never reused.
-        assert!(![0x0a, 0x0b, 0x0c, 0x12, 0x14].contains(&tag::NOTE_BLIND.0));
+        assert!(![0x01, 0x0a, 0x0b, 0x0c, 0x0d, 0x12, 0x14].contains(&tag::NOTE_BLIND.0));
 
         // The note blind is `H(0x16 ‖ note)`.
         let mut preimage = vec![0x16];
@@ -808,7 +797,10 @@ mod tests {
             seed.address_blind(0)
         );
         // So the note-derived address is not the issued one.
-        let identity = seed.identity(&[1u8; 32]);
+        let identity = seed.identity(&LedgerRef {
+            root: [1u8; 32],
+            n: 1,
+        });
         assert_ne!(
             Address::of_note(&identity, &as_address_preimage),
             Address::open(&identity, &seed.address_blind(0))

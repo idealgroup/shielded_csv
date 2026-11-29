@@ -230,11 +230,11 @@ pub struct Wallet<P: AccountProver = Mock> {
     /// The issued address indices whose mailboxes also take coins whose
     /// recipient the note they come with derives ([`Self::accept_noted_at`]).
     noted_addresses: BTreeSet<u32>,
-    /// Completed coin proofs a mailbox that takes note-derived coins refused
+    /// Completed coins a mailbox that takes note-derived coins refused
     /// for want of the note that opens them, verified and kept, oldest
     /// first, until a pending handoff of the same coin brings that note
     /// ([`Self::keep_proof`]). At most [`KEPT_PROOFS`] of them, one per coin.
-    kept_proofs: Vec<CoinProof<P>>,
+    kept_proofs: Vec<SentCoin<P>>,
     /// How many times the wallet has been saved, which orders its backups
     /// ([`Self::count_revision`]).
     revision: u64,
@@ -781,9 +781,9 @@ struct SavedAccount<P: AccountProver> {
     notes: BTreeMap<[u8; 32], Vec<u8>>,
     /// The issued indices whose mailboxes take note-derived coins.
     noted_addresses: BTreeSet<u32>,
-    /// Completed coin proofs refused for want of their note, kept until it
-    /// comes ([`Wallet::keep_proof`]).
-    kept_proofs: Vec<CoinProof<P>>,
+    /// Completed coins refused for want of their note, kept until it comes
+    /// ([`Wallet::keep_proof`]).
+    kept_proofs: Vec<SentCoin<P>>,
 }
 
 impl Wallet {
@@ -1158,13 +1158,13 @@ impl<P: AccountProver> Wallet<P> {
                 .sum::<usize>()
                 > KEPT_PROOF_BYTES
             || wallet.kept_proofs.iter().enumerate().any(|(at, proof)| {
-                let identifier = proof.coin.identifier;
+                let tag = proof.coin.tag;
                 wallet.kept_proofs[..at]
                     .iter()
-                    .any(|earlier| earlier.coin.identifier == identifier)
-                    || wallet.has_received(&identifier)
-                    || proof.uniqueness_window != wallet.uniqueness_window()
-                    || !wallet.prover.verify_coin(proof)
+                    .any(|earlier| earlier.coin.tag == tag)
+                    || wallet.has_received(&proof.coin.id())
+                    || proof.prepared.uniqueness_window != wallet.uniqueness_window()
+                    || proof.check(&wallet.prover).is_err()
             })
         {
             return Err(WalletError::BadKeyfile);
@@ -1495,14 +1495,14 @@ impl<P: AccountProver> Wallet<P> {
     /// index and note. With `at`, only one taken at that mailbox.
     pub(crate) fn saved_noted(
         &self,
-        identifier: &CoinId,
+        tag: &Digest,
         paid: Address,
         at: Option<u32>,
     ) -> Option<(u32, Vec<u8>)> {
         self.incoming.iter().find_map(|incoming| {
             let (index, note) = incoming.noted()?;
-            (incoming.pending.coin.identifier == *identifier
-                && incoming.pending.coin.recipient == paid
+            (incoming.pending.coin.coin.tag == *tag
+                && incoming.pending.coin.coin.recipient == paid
                 && at.is_none_or(|at| at == index)
                 && self.opening_blind(paid, Some((index, note))).is_some())
             .then(|| (index, note.to_vec()))
@@ -2061,22 +2061,23 @@ impl<P: AccountProver> Wallet<P> {
 
     /// The note the pending candidates of `proof`'s coin agree on, if any:
     /// what a proof that comes with none of its own keeps.
-    fn candidate_note(&self, proof: &CoinProof<P>) -> Option<Vec<u8>> {
+    fn candidate_note(&self, proof: &SentCoin<P>) -> Option<Vec<u8>> {
         let of_coin = |candidate: &&IncomingCoin<P>| {
-            candidate.pending.coin == proof.coin && candidate.pending.index == proof.index
+            candidate.pending.coin.coin == proof.coin
+                && candidate.pending.coin.opening.path.index == proof.opening.path.index
         };
         // The candidates at the proof's own finalisation decide: they are
         // of the very sigil it proves. With none there, every candidate of
-        // the coin does, at whichever finalisation of its sender: a proof
-        // from a later one holds the same coin at the same index under a
-        // longer root ([`Self::kept_proof_for`]).
+        // the coin does, at whichever finalisation of its sender: a coin
+        // from a later one holds the same leaf at the same index of a longer
+        // pending tree ([`Self::kept_proof_for`]).
         let own: Vec<_> = self
             .incoming
             .iter()
             .filter(of_coin)
             .filter(|candidate| {
-                candidate.pending.prepared.sent_root == proof.sent_root
-                    && candidate.pending.prepared.sent_count == proof.sent_count
+                candidate.pending.coin.prepared.statement.pending()
+                    == proof.prepared.statement.pending()
             })
             .collect();
         let candidates = if own.is_empty() {
@@ -2117,7 +2118,7 @@ impl<P: AccountProver> Wallet<P> {
             let given = noted_at
                 .zip(note)
                 .filter(|(index, note)| self.opening_blind(paid, Some((*index, note))).is_some());
-            match given.or_else(|| self.saved_noted(&proof.coin.identifier, paid, None)) {
+            match given.or_else(|| self.saved_noted(&proof.coin.tag, paid, None)) {
                 Some((index, note)) => (Some(note), Some(index)),
                 None => return Err(WalletError::Balance(BalanceError::WrongRecipient)),
             }
@@ -2265,8 +2266,9 @@ impl<P: AccountProver> Wallet<P> {
         note: &[u8],
     ) -> Result<bool, WalletError> {
         let Some(at) = self.incoming.iter().position(|i| {
-            i.pending.coin.identifier == pending.coin.identifier
-                && i.pending.prepared == pending.prepared
+            i.pending.coin.coin.tag == pending.coin.coin.tag
+                && i.pending.coin.prepared == pending.coin.prepared
+                && i.pending.sigil == pending.sigil
                 && i.note.is_none()
         }) else {
             return Ok(false);
@@ -2344,51 +2346,49 @@ impl<P: AccountProver> Wallet<P> {
         self.incoming.len() != before
     }
 
-    /// The completed coin proofs kept for a note to come, oldest first
+    /// The completed coins kept for a note to come, oldest first
     /// ([`Self::keep_proof`]).
-    pub fn kept_proofs(&self) -> &[CoinProof<P>] {
+    pub fn kept_proofs(&self) -> &[SentCoin<P>] {
         &self.kept_proofs
     }
 
-    /// Keep `proof`, a completed coin proof that a mailbox taking
-    /// note-derived coins refused, the caller having checked everything a
-    /// credit would check but its opening (its window, its anchor, its
-    /// proof), so that a pending handoff of the same coin that brings the
+    /// Keep `proof`, a completed coin that a mailbox taking note-derived
+    /// coins refused, the caller having checked everything a credit would
+    /// check but its opening (its window, its time, its check), so that a pending handoff of the same coin that brings the
     /// note opening it is credited from it ([`Self::kept_proof_for`]). Not
     /// kept: a coin already credited or kept, a proof of another window,
     /// and one larger than [`KEPT_PROOF_BYTES`]. The oldest kept give way
     /// to it, past [`KEPT_PROOFS`] or the bytes they may take. True when
     /// kept.
-    pub(crate) fn keep_proof(&mut self, proof: CoinProof<P>) -> bool {
+    pub(crate) fn keep_proof(&mut self, proof: SentCoin<P>) -> bool {
         self.add_kept_proof(proof, true)
     }
 
     /// [`Self::keep_proof`] for a proof another copy of this wallet kept,
     /// taken over from its backup: kept only while there is room, never in
     /// place of one this wallet kept.
-    pub(crate) fn take_over_proof(&mut self, proof: CoinProof<P>) -> bool {
+    pub(crate) fn take_over_proof(&mut self, proof: SentCoin<P>) -> bool {
         self.add_kept_proof(proof, false)
     }
 
-    fn add_kept_proof(&mut self, proof: CoinProof<P>, evict: bool) -> bool {
-        let identifier = proof.coin.identifier;
+    fn add_kept_proof(&mut self, proof: SentCoin<P>, evict: bool) -> bool {
         let size = glass_core::wire::encode(&proof).len();
-        if self.has_received(&identifier)
+        if self.has_received(&proof.coin.id())
             || self
                 .kept_proofs
                 .iter()
-                .any(|kept| kept.coin.identifier == identifier)
-            || proof.uniqueness_window != self.uniqueness_window()
+                .any(|kept| kept.coin.tag == proof.coin.tag)
+            || proof.prepared.uniqueness_window != self.uniqueness_window()
             || size > KEPT_PROOF_BYTES
         {
             return false;
         }
-        let bytes = |kept: &[CoinProof<P>]| {
+        let bytes = |kept: &[SentCoin<P>]| {
             kept.iter()
                 .map(|proof| glass_core::wire::encode(proof).len())
                 .sum::<usize>()
         };
-        let full = |kept: &[CoinProof<P>]| {
+        let full = |kept: &[SentCoin<P>]| {
             kept.len() >= KEPT_PROOFS || bytes(kept) + size > KEPT_PROOF_BYTES
         };
         if !evict && full(&self.kept_proofs) {
@@ -2401,29 +2401,30 @@ impl<P: AccountProver> Wallet<P> {
         true
     }
 
-    /// The kept proof of `pending`'s coin, if one is kept ([`Self::keep_proof`]):
-    /// the same coin, as its sender appended it (identifier, recipient and
-    /// amount), at the same index of its sender's sent coins. Not
-    /// necessarily under the sent coins `pending`'s sigil exposes: a sender
-    /// proves a coin from whichever finalisation it last ratcheted on, and a
-    /// later one holds the same coin at the same index under a longer root.
+    /// The kept coin of `pending`'s coin, if one is kept ([`Self::keep_proof`]):
+    /// the same coin, as its sender appended it (tag, recipient and amount),
+    /// at the same index of its sender's pending tree. Not necessarily in the
+    /// pending tree `pending`'s sigil states: a sender hands a coin over from
+    /// whichever finalisation took it in, and a later one holds the same
+    /// leaf at the same index of a longer tree.
     /// So a proof settles every candidate of its coin, as a proof that
     /// arrives by courier does ([`Self::receive_proof_with_note`]); what the
     /// credit needs of the candidate is only its note, and the proof is
     /// verified again when it credits.
-    pub(crate) fn kept_proof_for(&self, pending: &PendingCoin<P>) -> Option<CoinProof<P>> {
+    pub(crate) fn kept_proof_for(&self, pending: &PendingCoin<P>) -> Option<SentCoin<P>> {
         self.kept_proofs
             .iter()
-            .find(|proof| proof.coin == pending.coin && proof.index == pending.index)
+            .find(|proof| {
+                proof.coin == pending.coin.coin
+                    && proof.opening.path.index == pending.coin.opening.path.index
+            })
             .cloned()
     }
 
-    /// Forget the kept proof of coin `identifier`, if any. True if there was
-    /// one.
-    pub(crate) fn drop_kept_proof(&mut self, identifier: &CoinId) -> bool {
+    /// Forget the kept coin of tag `tag`, if any. True if there was one.
+    pub(crate) fn drop_kept_proof(&mut self, tag: &Digest) -> bool {
         let before = self.kept_proofs.len();
-        self.kept_proofs
-            .retain(|proof| proof.coin.identifier != *identifier);
+        self.kept_proofs.retain(|proof| proof.coin.tag != *tag);
         self.kept_proofs.len() != before
     }
 
@@ -2778,7 +2779,7 @@ impl<P: AccountProver> Wallet<P> {
         self.notes.get(coin).map(Vec::as_slice).or_else(|| {
             self.incoming
                 .iter()
-                .find(|item| item.pending.coin.identifier == *coin)?
+                .find(|item| item.pending.coin.coin.tag == *coin)?
                 .note
                 .as_deref()
         })
@@ -3938,13 +3939,13 @@ mod tests {
         w.mint(Value(10)).unwrap();
         let before = w.clone();
         let coin = w.send(wallet(2).address(), Value(3)).unwrap();
-        w.keep_note(coin.identifier, b"instructions".to_vec());
+        w.keep_note(coin.tag, b"instructions".to_vec());
         w.begin_payment(&before);
         assert_eq!(w.unmake_payment(), Some(vec![0]));
-        assert_eq!(w.note(&coin.identifier), None);
+        assert_eq!(w.note(&coin.tag), None);
         let again = w.send(wallet(2).address(), Value(3)).unwrap();
-        assert_eq!(again.identifier, coin.identifier);
-        assert_eq!(w.note(&again.identifier), None);
+        assert_eq!(again.tag, coin.tag);
+        assert_eq!(w.note(&again.tag), None);
     }
 
     /// Paying a contact's request marks its record paid; a payment unmade
@@ -5420,8 +5421,8 @@ mod tests {
                 ))
             ),
             (
-                5897,
-                "926a817bd29a8250df71e97b86ba93a743b7aa2247d8e427649934409a7df86f".to_string()
+                5901,
+                "f51577b6474555a40e922f8748a56922ef60dedc832b0cb2f5f6d37c98562c3b".to_string()
             )
         );
     }
@@ -6581,9 +6582,9 @@ mod tests {
         assert_eq!(bob.incoming().len(), 2);
         // Two candidates, one coin: it would bring its amount once.
         assert_eq!(bob.pending_at(bob.address()), Value(3));
-        assert_eq!(bob.note(&coin.identifier), Some(b"first".as_slice()));
+        assert_eq!(bob.note(&coin.tag), Some(b"first".as_slice()));
         bob.drop_incoming_coin(&old);
-        assert_eq!(bob.note(&coin.identifier), Some(b"replacement".as_slice()));
+        assert_eq!(bob.note(&coin.tag), Some(b"replacement".as_slice()));
         assert_eq!(bob.incoming()[0].pending, replacement);
         bob.receive_pending(old.clone(), None).unwrap();
         assert_eq!(bob.drop_incoming(&old.sigil).len(), 1);
@@ -6653,7 +6654,7 @@ mod tests {
         // address.
         let mut bob = Wallet::from_keyfile(&bob.to_keyfile()).unwrap();
         assert!(bob.accepts_noted_at(1));
-        assert_eq!(bob.note(&coin.identifier), Some(note.as_slice()));
+        assert_eq!(bob.note(&coin.tag), Some(note.as_slice()));
         let persisted =
             || -> Persisted<Mock> { glass_core::wire::decode_exact(&bob.to_keyfile()).unwrap() };
         let mut changed_note = persisted();
@@ -6676,28 +6677,22 @@ mod tests {
         archive.ingest_block(1, [glass_core::testing::bundle(&[tx.sigil])]);
         let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
         let chain = archive
-            .root_consistency_between(&pending.prepared.end, &publication.root)
+            .root_consistency_between(&StateRoot(pending.sigil.anchor), &publication.root)
             .unwrap()
             .proof;
-        let proof = pending
-            .complete(publication.clone(), publication.root, chain, &MOCK)
-            .unwrap();
-        bob.set_ledger_state(publication.root);
+        let proof = pending.complete(publication.clone(), chain, &MOCK).unwrap();
+        let chain =
+            glass_core::testing::chain_between(&archive, &bob.ledger(), &proof.time().unwrap());
         // A note that does not open it is not its note: the kept one is.
         let mut wrong = note.clone();
         wrong[1] ^= 1;
-        bob.receive_proof_with_note(
-            &proof,
-            &MmrConsistencyProof::identity(),
-            Some(wrong),
-            Some(1),
-        )
-        .unwrap();
+        bob.receive_proof_with_note(&proof, &chain, Some(wrong), Some(1))
+            .unwrap();
         assert!(bob.incoming().is_empty());
         assert_eq!(bob.balance(), Value(3));
         assert_eq!(bob.history()[0].counterparty, derived);
         let bob = Wallet::from_keyfile(&bob.to_keyfile()).unwrap();
-        assert_eq!(bob.note(&coin.identifier), Some(note.as_slice()));
+        assert_eq!(bob.note(&coin.tag), Some(note.as_slice()));
         assert!(bob.derived_from_note(bob.history()[0].counterparty, &note));
     }
 
@@ -6736,20 +6731,20 @@ mod tests {
             bob.receive_pending_with_note(pending(&plain), None, Some(note.clone()), None)
                 .unwrap()
         );
-        assert_eq!(bob.note(&plain.identifier), Some(note.as_slice()));
+        assert_eq!(bob.note(&plain.tag), Some(note.as_slice()));
         let derived_from_note = |bob: &Wallet| {
             bob.incoming()
                 .iter()
                 .map(|i| {
-                    let note = bob.note(&i.pending.coin.identifier).unwrap();
+                    let note = bob.note(&i.pending.coin.coin.tag).unwrap();
                     (
-                        i.pending.coin.identifier,
-                        bob.derived_from_note(i.pending.coin.recipient, note),
+                        i.pending.coin.coin.tag,
+                        bob.derived_from_note(i.pending.coin.coin.recipient, note),
                     )
                 })
                 .collect::<Vec<_>>()
         };
-        let expected = vec![(derived.identifier, true), (plain.identifier, false)];
+        let expected = vec![(derived.tag, true), (plain.tag, false)];
         assert_eq!(derived_from_note(&bob), expected);
         let bob = Wallet::from_keyfile(&bob.to_keyfile()).unwrap();
         assert_eq!(derived_from_note(&bob), expected);
@@ -6808,14 +6803,12 @@ mod tests {
         archive.ingest_block(1, [glass_core::testing::bundle(&[tx.sigil])]);
         let publication = archive.inclusion(tx.sigil.nullifier()).unwrap();
         let chain = archive
-            .root_consistency_between(&pending.prepared.end, &publication.root)
+            .root_consistency_between(&StateRoot(pending.sigil.anchor), &publication.root)
             .unwrap()
             .proof;
-        let proof = pending
-            .complete(publication.clone(), publication.root, chain, &MOCK)
-            .unwrap();
-        bob.set_ledger_state(publication.root);
-        let tie = MmrConsistencyProof::identity();
+        let proof = pending.complete(publication.clone(), chain, &MOCK).unwrap();
+        let tie =
+            glass_core::testing::chain_between(&archive, &bob.ledger(), &proof.time().unwrap());
         let refused = Err(WalletError::Balance(BalanceError::WrongRecipient));
         assert_eq!(bob.receive_proof(&proof, &tie), refused);
         assert_eq!(
@@ -6829,7 +6822,7 @@ mod tests {
         bob.receive_proof_with_note(&proof, &tie, Some(note.clone()), Some(0))
             .unwrap();
         assert_eq!(bob.balance(), Value(3));
-        assert_eq!(bob.note(&coin.identifier), Some(note.as_slice()));
+        assert_eq!(bob.note(&coin.tag), Some(note.as_slice()));
     }
 
     /// A request opts in to note-derived coins under this account's
@@ -6908,8 +6901,8 @@ mod tests {
             .pending_coin(&CoinCode::new(coins.last().unwrap()))
             .unwrap()
             .unwrap();
-        let publication = land(&mut alice, &mut archive, 1, &tx);
-        let proofs: Vec<CoinProof> = coins
+        land(&mut alice, &mut archive, 1, &tx);
+        let proofs: Vec<SentCoin> = coins
             .iter()
             .map(|coin| alice.coin_proof(&CoinCode::new(coin)).unwrap())
             .collect();
@@ -6922,12 +6915,12 @@ mod tests {
         assert_eq!(bob.kept_proofs(), &others[1..]);
         assert!(!bob.keep_proof(others[KEPT_PROOFS].clone()));
         let mut other_window = own.clone();
-        other_window.uniqueness_window += 1;
+        other_window.prepared.uniqueness_window += 1;
         assert!(!bob.keep_proof(other_window));
         // A takeover never evicts: the set is full.
         let mut taken = bob.clone();
         assert!(!taken.take_over_proof(others[0].clone()));
-        assert!(taken.drop_kept_proof(&others[1].coin.identifier));
+        assert!(taken.drop_kept_proof(&others[1].coin.tag));
         assert!(taken.take_over_proof(others[0].clone()));
 
         // Reloaded and restored, the set is the same.
@@ -6940,21 +6933,19 @@ mod tests {
         );
 
         // A proof of a coin then credited is forgotten, and not kept again.
-        bob.drop_kept_proof(&others[1].coin.identifier);
+        bob.drop_kept_proof(&others[1].coin.tag);
         assert!(bob.keep_proof(own.clone()));
         assert_eq!(bob.kept_proof_for(&pending).as_ref(), Some(own));
         // A candidate of a coin with a kept proof is held through a drop,
         // and goes with the next one once the proof is gone.
         assert!(bob.receive_pending(pending.clone(), None).unwrap());
-        assert!(bob.drop_incoming(&pending.prepared.sigil).is_empty());
+        assert!(bob.drop_incoming(&pending.sigil).is_empty());
         assert!(!bob.drop_incoming_coin(&pending));
         assert_eq!(bob.incoming().len(), 1);
-        assert!(bob.drop_kept_proof(&own.coin.identifier));
-        assert_eq!(bob.drop_incoming(&pending.prepared.sigil).len(), 1);
+        assert!(bob.drop_kept_proof(&own.coin.tag));
+        assert_eq!(bob.drop_incoming(&pending.sigil).len(), 1);
         assert!(bob.keep_proof(own.clone()));
-        bob.set_ledger_state(publication.root);
-        bob.receive_proof(own, &MmrConsistencyProof::identity())
-            .unwrap();
+        credit(&mut bob, &archive, own).unwrap();
         assert_eq!(bob.balance(), Value(5));
         assert!(bob.kept_proof_for(&pending).is_none());
         assert_eq!(bob.kept_proofs().len(), KEPT_PROOFS - 1);
@@ -6971,7 +6962,7 @@ mod tests {
         let mut credited = persisted();
         credited.account.kept_proofs.push(own.clone());
         let mut unverified = persisted();
-        unverified.account.kept_proofs[0].uniqueness_window += 1;
+        unverified.account.kept_proofs[0].prepared.uniqueness_window += 1;
         // The bound itself is within reach: one more than it is not.
         let mut at_bound = persisted();
         at_bound.account.kept_proofs.push(others[0].clone());
@@ -6990,13 +6981,13 @@ mod tests {
         }
     }
 
-    /// A proof that comes with no note takes the note every pending
-    /// candidate of its coin agrees on, whichever finalisation of the sender
-    /// it is from: one from a later finalisation, under a longer root, takes
-    /// it too. Candidates that disagree (another note, or none) give it no
-    /// note.
+    /// A coin that comes with no note takes the note every pending
+    /// candidate of it agrees on, whichever prepared sigil of the sender
+    /// each is of: one of another sigil, under a longer pending tree (a
+    /// replacement with more coins), counts too. Candidates that disagree
+    /// (another note, or none) give it no note.
     #[test]
-    fn a_proof_takes_the_note_its_candidates_agree_on_across_finalisations() {
+    fn a_proof_takes_the_note_its_candidates_agree_on_across_sigils() {
         let mut archive = test_archive();
         let (mut alice, mut bob) = (wallet(1), wallet(2));
         alice.mint(Value(10)).unwrap();
@@ -7004,41 +6995,47 @@ mod tests {
         alice.set_receipt(glass_core::testing::test_publisher().receipt(&tx.sigil));
         let pending = alice.pending_coin(&CoinCode::new(&coin)).unwrap().unwrap();
         land(&mut alice, &mut archive, 1, &tx);
-        let (_, tx) = pay_on(&mut alice, &archive, wallet(3).address(), Value(1));
-        land(&mut alice, &mut archive, 2, &tx);
-        let later = alice.coin_proof(&CoinCode::new(&coin)).unwrap();
-        assert_ne!(later.sent_count, pending.prepared.sent_count);
+        // The coin's finalisation holds the pending tree its sigil states.
+        let proof = alice.coin_proof(&CoinCode::new(&coin)).unwrap();
+        assert_eq!(
+            proof.prepared.statement.pending(),
+            pending.coin.prepared.statement.pending()
+        );
         let note = b"the refund request".to_vec();
-        let candidate = |note: Option<&[u8]>| IncomingCoin {
+        let own = |note: Option<&[u8]>| IncomingCoin {
             pending: pending.clone(),
             note: note.map(<[u8]>::to_vec),
             noted_at: None,
             posted_at: None,
         };
-        bob.incoming = vec![candidate(Some(&note))];
-        assert_eq!(bob.candidate_note(&later), Some(note.clone()));
-        bob.incoming = vec![candidate(Some(&note)), candidate(Some(&note))];
-        assert_eq!(bob.candidate_note(&later), Some(note.clone()));
-        bob.incoming = vec![candidate(Some(&note)), candidate(Some(b"another"))];
-        assert_eq!(bob.candidate_note(&later), None);
-        bob.incoming = vec![candidate(Some(&note)), candidate(None)];
-        assert_eq!(bob.candidate_note(&later), None);
-        // A candidate at the proof's own finalisation decides before any at
-        // another: its note, or its lack of one, is the proof's.
-        let own = |note: Option<&[u8]>| {
-            let mut own = candidate(note);
-            own.pending.prepared.sent_root = later.sent_root;
-            own.pending.prepared.sent_count = later.sent_count;
-            own
+        let other = |note: Option<&[u8]>| {
+            let mut other = own(note);
+            let PrepareStatement::Sigil { pending, .. } =
+                &mut other.pending.coin.prepared.statement
+            else {
+                unreachable!("a pending coin is of a prepared sigil")
+            };
+            pending.n += SEND_SLOTS as u64;
+            other
         };
-        bob.incoming = vec![candidate(None), own(Some(&note))];
-        assert_eq!(bob.candidate_note(&later), Some(note.clone()));
-        bob.incoming = vec![candidate(Some(&note)), own(None)];
-        assert_eq!(bob.candidate_note(&later), None);
-        // The same coin elsewhere in the sender's coins is another coin.
-        let mut elsewhere = later.clone();
-        elsewhere.index += 1;
-        bob.incoming = vec![candidate(Some(&note))];
+        bob.incoming = vec![other(Some(&note))];
+        assert_eq!(bob.candidate_note(&proof), Some(note.clone()));
+        bob.incoming = vec![other(Some(&note)), other(Some(&note))];
+        assert_eq!(bob.candidate_note(&proof), Some(note.clone()));
+        bob.incoming = vec![other(Some(&note)), other(Some(b"another"))];
+        assert_eq!(bob.candidate_note(&proof), None);
+        bob.incoming = vec![other(Some(&note)), other(None)];
+        assert_eq!(bob.candidate_note(&proof), None);
+        // A candidate at the coin's own pending tree decides before any at
+        // another: its note, or its lack of one, is the coin's.
+        bob.incoming = vec![other(None), own(Some(&note))];
+        assert_eq!(bob.candidate_note(&proof), Some(note.clone()));
+        bob.incoming = vec![other(Some(&note)), own(None)];
+        assert_eq!(bob.candidate_note(&proof), None);
+        // The same coin elsewhere in the sender's pending tree is another coin.
+        let mut elsewhere = proof.clone();
+        elsewhere.opening.path.index += 1;
+        bob.incoming = vec![own(Some(&note))];
         assert_eq!(bob.candidate_note(&elsewhere), None);
     }
 
@@ -7065,7 +7062,7 @@ mod tests {
         assert_eq!(bob.incoming()[0].note.as_deref(), Some(&b"first"[..]));
         assert_eq!(bob.incoming()[0].posted_at, Some(7));
         let bob = Wallet::from_keyfile(&bob.to_keyfile()).unwrap();
-        assert_eq!(bob.note(&coin.identifier), Some(&b"first"[..]));
+        assert_eq!(bob.note(&coin.tag), Some(&b"first"[..]));
     }
 
     #[test]
