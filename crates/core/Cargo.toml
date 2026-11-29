@@ -19,6 +19,9 @@ keccak.workspace = true
 serde.workspace = true
 bincode.workspace = true
 bitcoin-hpke.workspace = true
+# The host check of `service_url::is_service_url`: the WHATWG URL parser, as
+# a browser's. Already in the graph under reqwest; parsing only, no network.
+url = "2.5.8"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.4", features = ["wasm_js"] }

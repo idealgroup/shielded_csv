@@ -1061,6 +1061,7 @@ mod tests {
                 receipt_key: PublisherKey::new(key(9)).public(),
                 depth: 1,
                 policy: WithdrawalPolicy::default(),
+                lightning: "http://127.0.0.1:8160".into(),
             },
             Arc::new(tokio::sync::Mutex::new(glass_core::testing::range_vrpc())),
             Default::default(),

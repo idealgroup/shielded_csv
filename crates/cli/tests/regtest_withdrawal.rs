@@ -247,6 +247,7 @@ pubkey = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa"
 enable = true
 addr = "127.0.0.1:{bridge}"
 pubkey = "3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1"
+lightning = "http://127.0.0.1:1"
 depth = {DEPTH}
 data_dir = "bridge"
 payout_secret = "{payout_secret}"

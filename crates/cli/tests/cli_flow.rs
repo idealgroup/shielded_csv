@@ -629,6 +629,7 @@ async fn a_withdrawal_goes_through_the_binary() {
     let bridge = Arc::new(
         Bridge::open(
             BridgeConfig {
+                lightning: "http://127.0.0.1:8160".into(),
                 key: bridge_key.clone(),
                 receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
                 depth: 1,

@@ -204,9 +204,16 @@ pub struct BridgeSection {
     pub enable: Option<bool>,
     /// Address the bridge binds its REST API on.
     pub addr: Option<String>,
-    /// The bridge's x-only *public* key (hex) — what the wallet pins
-    /// acknowledgements to.
+    /// The bridge's x-only *public* key (hex): `GET /status` reports it, and
+    /// a wallet checks acknowledgements against the one it was told. Checked
+    /// against `secret` at startup when both are set.
     pub pubkey: Option<String>,
+    /// The Lightning payout service's public URL (`glass lightning`), which
+    /// `GET /status` names so that a wallet given the bridge's address finds
+    /// both ways to withdraw. Defaults to `http://<[lightning] addr>`, which
+    /// suits a local network; a deployment sets the URL wallets reach. The
+    /// bridge refuses to start with neither set.
+    pub lightning: Option<String>,
     /// The bridge's *signing* key (hex) — what it acknowledges claims with.
     /// Unset means the fixed demo key.
     pub secret: Option<String>,

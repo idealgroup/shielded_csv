@@ -43,6 +43,8 @@ use glass_wallet::{Direction, Network, Status, WalletError, WalletService};
 
 /// The consensus window every node runs: the smallest window a
 /// network may configure, the maximum anchor age `A`.
+/// The Lightning payout service the test bridges name; nothing listens.
+const LIGHTNING_URL: &str = "http://127.0.0.1:8160";
 const B: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
 const MOCK: Mock = Mock {
     uniqueness_window: B,
@@ -14570,6 +14572,7 @@ async fn a_withdrawal_is_claimed_and_the_bridge_records_its_payout() {
     let bridge = Arc::new(
         Bridge::open(
             BridgeConfig {
+                lightning: LIGHTNING_URL.into(),
                 key: bridge_key.clone(),
                 // L1 sequencing: the publisher signs receipts.
                 receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
@@ -14746,6 +14749,7 @@ async fn a_withdrawal_script_is_not_reused_without_the_explicit_override() {
     let bridge = Arc::new(
         Bridge::open(
             BridgeConfig {
+                lightning: LIGHTNING_URL.into(),
                 key: bridge_key.clone(),
                 receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
                 depth: 1,
@@ -15948,6 +15952,7 @@ async fn an_expired_withdrawal_reclaims_after_failure_and_reload_without_another
     let bridge = Arc::new(
         Bridge::open(
             BridgeConfig {
+                lightning: LIGHTNING_URL.into(),
                 key: key.clone(),
                 receipt_key: PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap()).public(),
                 depth: 1,
@@ -16088,6 +16093,7 @@ async fn withdrawal_claim_failures_preserve_the_result_and_ratchet() {
         let bridge = Arc::new(
             Bridge::open(
                 BridgeConfig {
+                    lightning: LIGHTNING_URL.into(),
                     key: bridge_key.clone(),
                     receipt_key: PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap())
                         .public(),
@@ -17022,6 +17028,7 @@ async fn withdrawal_publication_errors_keep_the_existing_payment_recoverable() {
         let bridge = Arc::new(
             Bridge::open(
                 BridgeConfig {
+                    lightning: LIGHTNING_URL.into(),
                     key: key.clone(),
                     receipt_key: PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap())
                         .public(),
@@ -17164,6 +17171,7 @@ async fn a_recorded_withdrawal_recovers_after_a_lost_acknowledgement_and_reload(
         let bridge = Arc::new(
             Bridge::open(
                 BridgeConfig {
+                    lightning: LIGHTNING_URL.into(),
                     key: key.clone(),
                     receipt_key: PublisherKey::new(SecretKey::from_slice(&[9; 32]).unwrap())
                         .public(),
@@ -17542,6 +17550,7 @@ async fn a_gated_bridge_admits_one_withdrawal_per_token_from_a_post() {
         Arc::new(
             Bridge::open(
                 BridgeConfig {
+                    lightning: LIGHTNING_URL.into(),
                     key: bridge_key.clone(),
                     receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap())
                         .public(),
@@ -18501,6 +18510,7 @@ async fn a_withdrawal_that_cannot_be_saved_makes_no_coin_and_keeps_its_token() {
     let bridge = Arc::new(
         Bridge::open(
             BridgeConfig {
+                lightning: LIGHTNING_URL.into(),
                 key: bridge_key.clone(),
                 receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
                 depth: 1,
@@ -19671,6 +19681,7 @@ async fn add_bridge(nodes: &mut Nodes) {
     let bridge = Arc::new(
         Bridge::open(
             BridgeConfig {
+                lightning: LIGHTNING_URL.into(),
                 key: bridge_key.clone(),
                 receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
                 depth: 1,

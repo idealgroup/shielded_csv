@@ -298,8 +298,11 @@ jobs:
           curl -fsS -o /dev/null "https://$FAUCET_HOST/faucet/status"
           curl -fsS "https://$DEPLOY_HOST/bridge/status" | python3 -c '
           import json, sys
-          if not json.load(sys.stdin).get("gate"):
+          status = json.load(sys.stdin)
+          if not status.get("gate"):
               sys.exit("staging bridge must advertise the post gate")
+          if not status.get("lightning"):
+              sys.exit("staging bridge must name the Lightning payout service")
           '
           curl -fsS "https://$DEPLOY_HOST/lightning/status" | python3 -c '
           import json, sys

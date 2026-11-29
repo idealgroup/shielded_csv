@@ -1053,6 +1053,7 @@ dependencies = [
  "rand 0.10.3",
  "secp256k1",
  "serde",
+ "url",
 ]
 
 [[package]]
