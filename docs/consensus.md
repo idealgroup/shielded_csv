@@ -554,10 +554,14 @@ One history under those rules is named by its `NetworkId`
 ```
 network = H(0x2c ‖ version_le32 ‖ A_le32 ‖ B_le32 ‖ sequencing
                  ‖ len(marker)_le32 ‖ marker
-                 ‖ publisher ‖ sequencer)
+                 ‖ publisher ‖ sequencer ‖ nonce)
 ```
 
-`sequencing` is one byte, `0` for L1 and `1` for validator. `marker` is the DA
+`sequencing` is one byte, `0` for L1 and `1` for validator. `nonce` is the
+network's 32-byte nonce (`Consensus::nonce`, the config's `nonce`, hex; the
+zero nonce when unset), which a new chain draws at random when its config is
+written (`openssl rand -hex 32`), so that two chains of the same rules,
+marker and keys are distinct networks with distinct genesis ledgers. `marker` is the DA
 marker as configured, length-prefixed UTF-8. `publisher` is
 the pinned publisher: `0x01` and its 32-byte key, or the single byte `0x00`
 for a ledger that pins none, which only tests run. Under validator sequencing
@@ -1566,7 +1570,8 @@ retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
 Consensus version 24 keys the window, the sigil log and every lookup by
-nullifier digest and adds the genesis deposit in block 1. Ledger sidecar
+nullifier digest, adds the genesis deposit in block 1 and hashes the network
+nonce into the identity. Ledger sidecar
 format 25 holds the digests and the genesis deposit, publisher index format
 11 the digests, bridge store format 6 (staging data directory `bridge-v6`)
 records with an optional publisher, and wallet keyfile and backup format 44

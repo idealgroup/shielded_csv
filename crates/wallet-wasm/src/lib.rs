@@ -599,6 +599,9 @@ struct NetworkConfig {
     sequencing: Option<String>,
     /// The DA txid marker configured on the network's nodes, empty when unset.
     marker: Option<String>,
+    /// The network nonce (hex, 32 bytes), part of the network identity; the
+    /// zero nonce when unset.
+    nonce: Option<String>,
     /// The DA chain's block explorer, e.g. `https://mutinynet.com`.
     explorer: Option<String>,
     /// The bridge withdrawal claims go to, and its x-only key.
@@ -658,7 +661,15 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
             config.max_anchor_age,
             config.uniqueness_window,
         )
-        .with_sequencing(sequencing),
+        .with_sequencing(sequencing)
+        .with_nonce(
+            config
+                .nonce
+                .as_deref()
+                .map(parse_hash32)
+                .transpose()?
+                .unwrap_or_default(),
+        ),
         marker: config.marker.unwrap_or_default(),
         unbound_for_testing: false,
         explorer: config.explorer,

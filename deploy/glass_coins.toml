@@ -9,6 +9,11 @@ da = "mutinynet"
 uniqueness_window = 200
 max_anchor_age = 100
 marker = "5c07"
+# The network's nonce (32 bytes of hex), part of its identity: a new chain
+# draws one at random (`openssl rand -hex 32`) when its config is written, so
+# two chains of the same rules, marker and keys are two networks. Changing it
+# makes a new network.
+nonce = "20d539653a0f450e8ffd456abf9af68c1acc3b9b50b1adbfc7888f008ec25611"
 # Bundles ride in a commit-reveal script-path witness, which Bitcoin Core relays
 # under default policy; the annex does not.
 da_publish = "witness"

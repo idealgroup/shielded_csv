@@ -31,6 +31,11 @@ max_anchor_age = 100
 # stop the node and move the old archive directory (including the signed
 # block log and queue) aside. The app build reads the marker from this file.
 marker = "d3b6"
+# The network's nonce (32 bytes of hex), part of its identity: a new chain
+# draws one at random (`openssl rand -hex 32`) when its config is written, so
+# two chains of the same rules, marker and keys are two networks. Changing it
+# makes a new network.
+nonce = "9384b8016e2e3668a4c05934bd0975be59576402b68c3222727cb39fe7634b2b"
 # The validator orders sigils into ledger blocks every [validator]
 # block_time_ms, signs each root and receipts, and posts the blocks to
 # Mutinynet afterwards in batches (docs/consensus.md, Sequencing modes).

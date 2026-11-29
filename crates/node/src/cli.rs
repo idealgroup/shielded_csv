@@ -381,6 +381,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     // Precedence: CLI flag > config file > built-in default.
     let file = Config::load(opts.config.as_deref())?;
     let genesis_deposit = file.genesis_deposit()?;
+    let nonce = file.nonce()?;
     let sequencing: Sequencing = opts
         .sequencing
         .clone()
@@ -540,7 +541,9 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         .max_anchor_age
         .or(file.max_anchor_age)
         .unwrap_or(glass_core::parameters::MAX_ANCHOR_AGE);
-    let consensus = Consensus::new(max_anchor_age, uniqueness_window).with_sequencing(sequencing);
+    let consensus = Consensus::new(max_anchor_age, uniqueness_window)
+        .with_sequencing(sequencing)
+        .with_nonce(nonce);
     consensus.check_bounds()?;
     // Checked here for every DA backend, the in-memory one too: the marker
     // is in the network identity whichever carries the data, and a wallet

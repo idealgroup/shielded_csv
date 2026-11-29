@@ -37,6 +37,12 @@ max_anchor_age = 100
 # must use the same marker to derive the network identity.
 marker = "5c07"
 
+# The network's nonce (32 bytes of hex), part of its identity: a new chain
+# draws one at random (`openssl rand -hex 32`) when its config is written, so
+# two chains of the same rules, marker and keys are two networks. Changing it
+# makes a new network. Unset is the zero nonce.
+#nonce = "0000000000000000000000000000000000000000000000000000000000000000"
+
 # Optional historical replay origin, inclusive; 0 scans from DA genesis.
 # Unset starts a fresh ledger at the live tip and skips older publications.
 # To reconstruct a network, set its verified origin on every node, no later

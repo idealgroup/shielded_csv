@@ -4,8 +4,9 @@
 
 Writes into <file> (web/client/network.json) what <config> (a node's
 glass_coins.toml) decides, as node_config.app_settings reads it: the
-`marker` ("" when unset), `uniqueness_window` and
-`max_anchor_age` (the node's defaults, 10000 and 100, when unset),
+`marker` ("" when unset), `nonce` (absent when unset: the zero nonce),
+`uniqueness_window` and `max_anchor_age` (the node's defaults, 10000 and
+100, when unset),
 `sequencing` ("validator", or absent under L1 sequencing), `validator` from
 `[validator] pubkey` and, under L1 sequencing, `publisher_key` from
 `[publisher] pubkey` (under validator sequencing the validator is the

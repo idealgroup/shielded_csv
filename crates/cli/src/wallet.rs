@@ -197,7 +197,8 @@ impl NetworkArgs {
             .with_sequencing(match self.sequencing.or(file.sequencing.clone()) {
                 Some(name) => name.parse().map_err(|e: String| anyhow::anyhow!(e))?,
                 None => glass_core::parameters::Sequencing::L1,
-            }),
+            })
+            .with_nonce(file.nonce()?),
             marker: self.marker.or(file.marker.clone()).unwrap_or_default(),
             unbound_for_testing: false,
             explorer: self.explorer.or(file.wallet.explorer.clone()),

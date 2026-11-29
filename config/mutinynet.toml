@@ -13,6 +13,11 @@ secret = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
 # per group of sigils sharing it). Publications are mined to this txid prefix,
 # so a v4 scanner never sees them and this scanner never sees v4's.
 marker = "5c07"
+# The network's nonce (32 bytes of hex), part of its identity: a new chain
+# draws one at random (`openssl rand -hex 32`) when its config is written, so
+# two chains of the same rules, marker and keys are two networks. Changing it
+# makes a new network.
+nonce = "5e421c72e168ca421096e5e4401a663723becb6fcea9ddaa1f7ad9d650f79d8c"
 
 [publisher]
 enable = true

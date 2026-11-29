@@ -52,6 +52,10 @@ pub struct Config {
     /// txid marker prefix (hex); empty disables it. Nodes record it with
     /// their ledger and refuse a data directory written under another.
     pub marker: Option<String>,
+    /// The network's nonce (hex, 32 bytes), part of its identity
+    /// ([`Config::nonce`]): drawn at random when a chain is made. Unset is
+    /// the zero nonce.
+    pub nonce: Option<String>,
     /// Opt-in replay origin for a fresh ledger, inclusive; 0 means genesis.
     /// Unset starts at the live tip. Persisted ledgers resume their saved
     /// cursor and refuse a changed replay policy or origin.
@@ -466,6 +470,16 @@ pub struct ProviderSection {
 }
 
 impl Config {
+    /// The network nonce `nonce` names, the zero nonce when unset.
+    pub fn nonce(&self) -> anyhow::Result<glass_core::hash::Digest> {
+        self.nonce.as_ref().map_or(Ok([0; 32]), |hex| {
+            hex::decode(hex)
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .context("nonce must be 32 bytes of hex")
+        })
+    }
+
     /// The genesis deposit `[genesis_deposit]` names, if any.
     pub fn genesis_deposit(
         &self,
@@ -921,6 +935,7 @@ mod tests {
         assert!(full.faucet.app.is_some());
         assert!(full.faucet.data_dir.is_some());
         assert!(full.genesis_deposit.is_some());
+        assert!(full.nonce.is_some());
         assert!(full.faucet.amount.is_some());
         assert!(full.faucet.courier.is_some());
         assert!(full.faucet.campaign_start.is_some());

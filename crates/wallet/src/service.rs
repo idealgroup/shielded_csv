@@ -5269,6 +5269,9 @@ impl<P: AccountProver> WalletService<P> {
                     max_anchor_age: status.max_anchor_age,
                     uniqueness_window: status.uniqueness_window,
                     sequencing: status.sequencing,
+                    // Not in the status: the receipt, signed under the
+                    // network identity, which hashes it, checks it.
+                    nonce: self.network.consensus.nonce,
                 })
                 .map_err(Error::OtherConsensus)?;
             self.consensus_checked = true;

@@ -2924,7 +2924,8 @@ The deposit names the faucet's address, and the faucet's account is bound to
 the genesis ledger, which the network identity fixes, so a network with a
 faucet is set up in this order:
 
-1. Write the network's config (its consensus, marker and keys), and,
+1. Write the network's config (its consensus, marker, keys and a random
+   `nonce`), and,
    under L1 sequencing, its `scan_start_height`, where block 1 is.
 2. Make the faucet's wallet: `glass faucet --config glass_coins.toml address`
    makes `<data_dir>/wallet/wallet.bin` if there is none, offline and bound to

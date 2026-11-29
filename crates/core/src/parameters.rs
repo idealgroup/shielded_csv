@@ -1,7 +1,7 @@
 //! Protocol-wide constants (`protocol.md`, "System parameters").
 //!
 //! A network's rules are its [`Consensus`]: the [`CONSENSUS_VERSION`]
-//! plus its `A`, `B` and [`Sequencing`] mode. Any change to a hash preimage, wire or persistence
+//! plus its `A`, `B`, [`Sequencing`] mode and network nonce. Any change to a hash preimage, wire or persistence
 //! format, ingest rule or relation bumps [`CONSENSUS_VERSION`]. One history
 //! under those rules is named by its [`NetworkId`], which adds the DA marker
 //! and the pinned publishing and sequencing keys.
@@ -88,7 +88,8 @@ pub const EXCLUSION_TILES: usize = 3;
 // Version 24 keys the window, the sigil log and every lookup by nullifier
 // digest, and adds the genesis deposit: a configured coin in a deposit sigil
 // that leads block 1, credited by ReceiveDeposit. A ledger with one has
-// another block 1; one without keeps its roots.
+// another block 1; one without keeps its roots. The network identity hashes
+// the network's nonce.
 pub const CONSENSUS_VERSION: u32 = 24;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
@@ -141,7 +142,7 @@ impl std::fmt::Display for Sequencing {
 }
 
 /// The consensus a node or wallet runs: the rules' version and the network's
-/// `A`, `B` and sequencing mode. Two parties agree on which sigils the
+/// `A`, `B`, sequencing mode and nonce. Two parties agree on which sigils the
 /// ledger accepts, and so on every root, only if they run the same one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Consensus {
@@ -149,6 +150,10 @@ pub struct Consensus {
     pub max_anchor_age: u32,
     pub uniqueness_window: u32,
     pub sequencing: Sequencing,
+    /// The network's nonce, drawn at random for a new chain: two chains
+    /// under the same rules, marker and keys still have distinct identities
+    /// ([`NetworkId::derive`]), and so distinct genesis ledgers.
+    pub nonce: Digest,
 }
 
 impl Consensus {
@@ -156,19 +161,25 @@ impl Consensus {
     pub const DEFAULT: Self = Self::new(MAX_ANCHOR_AGE, UNIQUENESS_WINDOW);
 
     /// This build's version with a network's `A` and `B`, under L1
-    /// sequencing.
+    /// sequencing and the zero nonce.
     pub const fn new(max_anchor_age: u32, uniqueness_window: u32) -> Self {
         Self {
             version: CONSENSUS_VERSION,
             max_anchor_age,
             uniqueness_window,
             sequencing: Sequencing::L1,
+            nonce: [0; 32],
         }
     }
 
     /// This consensus under `sequencing`.
     pub const fn with_sequencing(self, sequencing: Sequencing) -> Self {
         Self { sequencing, ..self }
+    }
+
+    /// This consensus under the network nonce `nonce`.
+    pub const fn with_nonce(self, nonce: Digest) -> Self {
+        Self { nonce, ..self }
     }
 
     /// Require `1 <= A <= B`.
@@ -211,7 +222,7 @@ impl std::fmt::Display for Consensus {
 /// ```text
 /// network = H(0x2c ‖ version_le32 ‖ A_le32 ‖ B_le32 ‖ sequencing
 ///                  ‖ len(marker)_le32 ‖ marker
-///                  ‖ publisher ‖ sequencer)
+///                  ‖ publisher ‖ sequencer ‖ nonce)
 /// ```
 ///
 /// with `sequencing` one byte, `0` for L1 and `1` for validator, the DA
@@ -222,7 +233,8 @@ impl std::fmt::Display for Consensus {
 /// the publisher *is* the validator, so the slot holds the pinned
 /// validator's key. `sequencer` is encoded the same way: under validator
 /// sequencing the pinned validator, which orders the blocks, and under L1
-/// sequencing always `0x00`. **Protocol format.**
+/// sequencing always `0x00`. `nonce` is the consensus's 32-byte network
+/// nonce ([`Consensus::nonce`]). **Protocol format.**
 ///
 /// A ledger's genesis deposit
 /// ([`LedgerConfig::genesis_deposit`](crate::ledger::LedgerConfig::genesis_deposit))
@@ -313,7 +325,7 @@ impl NetworkId {
             Sequencing::L1 => (publisher.copied(), None),
             Sequencing::Validator => (validator.map(|key| PublicKey(*key)), validator),
         };
-        let mut preimage = Vec::with_capacity(13 + 4 + marker.len() + 66);
+        let mut preimage = Vec::with_capacity(13 + 4 + marker.len() + 66 + 32);
         preimage.extend_from_slice(&consensus.version.to_le_bytes());
         preimage.extend_from_slice(&consensus.max_anchor_age.to_le_bytes());
         preimage.extend_from_slice(&consensus.uniqueness_window.to_le_bytes());
@@ -338,6 +350,7 @@ impl NetworkId {
             }
             None => preimage.push(0),
         }
+        preimage.extend_from_slice(&consensus.nonce);
         Self(hash(tag::NETWORK, &[&preimage]))
     }
 
@@ -473,7 +486,7 @@ mod tests {
 
     /// The network identity is protocol format, so it is pinned, and it
     /// moves with every parameter it names: the version, `A`, `B`, the
-    /// sequencing mode, the DA marker and the pinned publisher.
+    /// sequencing mode, the DA marker, the pinned publisher and the nonce.
     #[test]
     fn the_network_identity_binds_every_parameter_and_is_pinned() {
         let consensus = Consensus {
@@ -481,12 +494,13 @@ mod tests {
             max_anchor_age: 100,
             uniqueness_window: 200,
             sequencing: Sequencing::L1,
+            nonce: [3; 32],
         };
         let publisher = crate::testing::publisher_key(7).public();
         let id = NetworkId::derive(&consensus, "5c05", Some(&publisher), None);
         assert_eq!(
             id.to_string(),
-            "219edbeaf2c6c2a60c1c6d5d3768daddd4051cfe0cb545729692e41bffd9ddc8"
+            "f4f67f3978d257729e6003822d7e2064dd0f9fc3cb053319b458f1d5e8ff6c35"
         );
         let mut preimage = vec![tag::NETWORK.0];
         preimage.extend_from_slice(&13u32.to_le_bytes());
@@ -499,7 +513,8 @@ mod tests {
         preimage.extend_from_slice(&publisher.to_bytes());
         // No sequencer under L1 sequencing, whatever validator is named.
         preimage.push(0);
-        assert_eq!(id.0, hash(crate::hash::Untagged, &[&preimage]));
+        let with_nonce = |preimage: &[u8]| [preimage, &[3; 32]].concat();
+        assert_eq!(id.0, hash(crate::hash::Untagged, &[&with_nonce(&preimage)]));
         let validator = crate::testing::validator_key(5).public();
         let other_validator = crate::testing::validator_key(6).public();
         assert_eq!(
@@ -519,7 +534,7 @@ mod tests {
         l2_preimage.extend_from_slice(&validator.serialize());
         assert_eq!(
             l2(Some(&validator)).0,
-            hash(crate::hash::Untagged, &[&l2_preimage])
+            hash(crate::hash::Untagged, &[&with_nonce(&l2_preimage)])
         );
         assert_eq!(
             NetworkId::derive(&sequenced, "5c05", None, Some(&validator)),
@@ -533,7 +548,10 @@ mod tests {
         let len = preimage.len() - 34;
         preimage.truncate(len);
         preimage.extend_from_slice(&[0, 0]);
-        assert_eq!(unpinned.0, hash(crate::hash::Untagged, &[&preimage]));
+        assert_eq!(
+            unpinned.0,
+            hash(crate::hash::Untagged, &[&with_nonce(&preimage)])
+        );
 
         let others = [
             NetworkId::derive(
@@ -576,6 +594,12 @@ mod tests {
                 &consensus,
                 "5c05",
                 Some(&crate::testing::publisher_key(8).public()),
+                None,
+            ),
+            NetworkId::derive(
+                &consensus.with_nonce([4; 32]),
+                "5c05",
+                Some(&publisher),
                 None,
             ),
             unpinned,
