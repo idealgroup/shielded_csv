@@ -204,10 +204,6 @@ pub struct BridgeSection {
     pub enable: Option<bool>,
     /// Address the bridge binds its REST API on.
     pub addr: Option<String>,
-    /// The bridge's x-only *public* key (hex): `GET /status` reports it, and
-    /// a wallet checks acknowledgements against the one it was told. Checked
-    /// against `secret` at startup when both are set.
-    pub pubkey: Option<String>,
     /// The Lightning payout service's public URL (`glass lightning`), which
     /// `GET /status` names so that a wallet given the bridge's address finds
     /// both ways to withdraw. Defaults to `http://<[lightning] addr>`, which
@@ -334,10 +330,10 @@ pub struct WalletSection {
     pub courier: Option<String>,
     /// Validator endpoint override; defaults to `[validator] addr`.
     pub validator: Option<String>,
-    /// Bridge endpoint override; defaults to `[bridge] addr`.
-    pub bridge: Option<String>,
-    /// Lightning payout endpoint override; defaults to `[lightning] addr`.
-    pub lightning: Option<String>,
+    /// Where the wallet withdraws: the bridge's endpoint, whose `GET
+    /// /status` names its key and the Lightning payout service. Defaults to
+    /// `[bridge] addr`.
+    pub withdraw: Option<String>,
     /// Names service base URL override (`.../names`); defaults to
     /// `[faucet] addr` + `/names` when `[names]` is enabled.
     pub names: Option<String>,
@@ -578,23 +574,14 @@ impl Config {
         )
     }
 
-    /// The bridge a wallet sends withdrawal claims to.
-    pub fn wallet_bridge(&self) -> Option<String> {
+    /// Where a wallet withdraws: the bridge, which takes withdrawal claims
+    /// and names the Lightning payout service.
+    pub fn wallet_withdraw(&self) -> Option<String> {
         endpoint(
-            &self.wallet.bridge,
+            &self.wallet.withdraw,
             &self.bridge.addr,
             self.bridge.enable.unwrap_or(false),
             "127.0.0.1:8150",
-        )
-    }
-
-    /// The Lightning payout service a wallet pays Lightning through.
-    pub fn wallet_lightning(&self) -> Option<String> {
-        endpoint(
-            &self.wallet.lightning,
-            &self.lightning.addr,
-            false,
-            LIGHTNING_ADDR,
         )
     }
 

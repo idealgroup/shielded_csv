@@ -179,9 +179,7 @@ impl ValidatorNode {
             marker: String::new(),
             unbound_for_testing: true,
             explorer: Some("https://explorer.test/".into()),
-            bridge: None,
-            bridge_key: None,
-            lightning: None,
+            withdraw: None,
             names: None,
         };
         Self {

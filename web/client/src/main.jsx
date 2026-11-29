@@ -2433,7 +2433,9 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     setReading(true);
     setRecipientError("");
     try {
-      const status = await wallet.withdrawals.status(sendView);
+      // Asked of the bridge the waiting withdrawal was made for: its tokens
+      // are of that bridge's gate, which need not be the network's now.
+      const status = await wallet.withdrawals.status(sendView, start.unlock?.payment);
       if (read !== reads.current) return;
       if (!status.gate) return onDone();
       await settleWithdrawalTokens(status.view, status.gate).catch(() => {});
@@ -4108,7 +4110,7 @@ function TipRow({ fieldRef, typed, onType, tipped, profiles, reading, error, to,
 // reads the post through X and answers with tokens only this wallet can
 // finish; it is told the post, not where a withdrawal will go.
 function UnlockWithdrawals({ bridge, onUnlocked }) {
-  const { gate, post_code: code, owner, view } = bridge;
+  const { gate, post_code: code, owner, view, payment } = bridge;
   const [link, setLink] = useState(() => withdrawalTokens.post(owner, gate) ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -4120,8 +4122,11 @@ function UnlockWithdrawals({ bridge, onUnlocked }) {
     setBusy(true);
     setError("");
     try {
-      const tokens = await wallet.withdrawals.tokens(view, gate, post.trim());
-      withdrawalTokens.save(owner, gate, post.trim(), tokens);
+      // Claimed where the status was asked: for a waiting withdrawal
+      // (`payment`), at the bridge it was made for.
+      const tokens = await wallet.withdrawals.tokens(view, gate, post.trim(), payment);
+      // Under the tabs' lock, as every write to a gate's record is.
+      await tokenLock(() => withdrawalTokens.save(owner, gate, post.trim(), tokens));
       // A restored wallet knows which of them its withdrawals used.
       await settleWithdrawalTokens(view, gate);
       // One account earns one batch: with all of it used here, the post
@@ -6392,7 +6397,7 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
                   // carries: it is handed over through the courier alone.
                   !tx.withdrawal && !tx.lightning && <ProofAction key={`proof-${tx.coin}`} id={tx.id} ready={tx.status === "COMPLETED"} handOver={tx.courier === null} />,
                   nameable && <BarAction key="name" icon={EDIT_ICON} label={labelOf(tx) ? "Rename" : "Name"} onClick={() => openName(tx.id)} />,
-                  tx.withdrawal?.needsToken && <BarAction key="unlock" icon={UNLOCK_ICON} label="Unlock" onClick={onUnlockWithdrawals} />,
+                  tx.withdrawal?.needsToken && <BarAction key="unlock" icon={UNLOCK_ICON} label="Unlock" onClick={() => onUnlockWithdrawals(tx)} />,
                   // An escrowed tip can be taken back, that tip alone; while
                   // its own payment is landing there is nothing to take back
                   // yet, which its note says.
@@ -6479,6 +6484,11 @@ export function App() {
     media.addEventListener?.("change", update);
     return () => media.removeEventListener?.("change", update);
   }, []);
+  // Whether Withdraw is offered can change once, when the bridge answers
+  // without one of the two ways to withdraw (withdraw.js,
+  // `createWithdrawRails`): drawn again then.
+  const [, setWithdrawRails] = useState(0);
+  useEffect(() => wallet.withdrawRails?.subscribe(() => setWithdrawRails((n) => n + 1)), []);
   const [metadataIdentity, setMetadataIdentity] = useState(() => metadata.identity);
   const [metadataRevision, setMetadataRevision] = useState(() => metadata.revision);
   const lastMetadataIdentity = useRef(metadata.identity);
@@ -7690,24 +7700,29 @@ export function App() {
   };
   // For the wallet the history was read under (`view`), throughout: if
   // another is installed meanwhile, the rest of this check is refused and
-  // left for the next one.
+  // left for the next one. It runs wherever the network names a bridge, even while Withdraw is not
+  // offered (`configured`, withdraw.js), so a withdrawal already spent is
+  // still claimed.
   const checkWithdrawals = async (view) => {
-    if (!wallet.withdrawals.available) return;
+    if (!wallet.withdrawals.configured) return;
     try {
       const before = await wallet.withdrawals.states(view);
       const now = Date.now();
       if (!withdrawalCheckDue(before, now, withdrawalsChecked.current)) return;
       withdrawalsChecked.current = { checked: now, retried: now };
       const list = await claimWithdrawals({
-        list: (token) => wallet.withdrawals.list(view, token),
-        gate: async () => {
-          const status = await wallet.withdrawals.status(view);
+        list: (token, payment) => wallet.withdrawals.list(view, token, payment),
+        // The gate of the bridge `withdrawal` was made for, which its
+        // tokens must be of.
+        gate: async (withdrawal) => {
+          const status = await wallet.withdrawals.status(view, withdrawal.id);
           if (!status.gate) return null;
           await settleWithdrawalTokens(view, status.gate);
           return { gate: status.gate, owner: ownerOf(view) };
         },
         tokens: withdrawalTokens,
         lock: tokenLock,
+        hold: tokenHold,
       });
       const stuck = list.filter((w) => w.needs_token).map((w) => String(w.id));
       setNeedingToken((prev) => (prev.join() === stuck.join() ? prev : stuck));
@@ -7802,6 +7817,8 @@ export function App() {
     // linked, its tips' sync (`checkTips`) on the same timer whenever it
     // is due, so a tip waiting for it is claimed within half a minute.
     const poll = setInterval(() => {
+      // Bridge availability can recover independently of wallet history.
+      wallet.withdrawRails?.recheck();
       const now = Date.now();
       if (now - refreshedAt.current >= WALLET_FALLBACK_POLL_MS) refresh();
       else if (NAMES && refreshedAt.current && now - tipsChecked.current.checked >= TIP_CHECK_MS && savedTipHandles().links.length) checkTipsRef.current?.();
@@ -8844,7 +8861,9 @@ export function App() {
   // installed starts at its history.
   const [activityShown, setActivityShown] = useState(() => ({ panel: "history", wallet: walletView }));
   const activityView = sameShown(activityShown.wallet, walletView) ? activityShown.panel : "history";
-  const setActivityView = (panel) => setActivityShown({ panel, wallet: walletView });
+  // `payment`: for the "unlock" panel, the waiting withdrawal it unlocks,
+  // whose bridge's gate the post's tokens are claimed under.
+  const setActivityView = (panel, payment = null) => setActivityShown({ panel, wallet: walletView, payment });
   // The backup words, in Activity's card, as Hold for backup shows them:
   // what a claim's tips ask for once they are in.
   const showBackup = () => {
@@ -9020,7 +9039,7 @@ export function App() {
       acceptCards={acceptCards}
       onCourierChanged={courierChanged}
       inActivity={inActivity}
-      start={inActivity ? { withdraw: true, unlock: activityView === "unlock" } : sendStart}
+      start={inActivity ? { withdraw: true, unlock: activityView === "unlock" && { payment: activityShown.payment } } : sendStart}
       draft={inActivity ? null : sendDraft.current}
       header={sendTop}
       onTop={inActivity ? undefined : setSendHasTop}
@@ -9195,7 +9214,7 @@ export function App() {
                               {transfers.length || shownQueued.length || gifts.length || requests.length || contactRequests.rows.length || introduced.length ? (
                                 <History
                                   transfers={shownTransfers}
-                                  onUnlockWithdrawals={() => setActivityView("unlock")}
+                                  onUnlockWithdrawals={(tx) => setActivityView("unlock", tx.id)}
                                   queued={shownQueued}
                                   gifts={gifts}
                                   giftFunding={giftFunding}

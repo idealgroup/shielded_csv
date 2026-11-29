@@ -1466,6 +1466,32 @@ test("real App: a withdrawal to a used address asks the wallet to reuse it only 
   } finally { await app.close(); }
 });
 
+// A bridge whose status lacks the Lightning payout service offers no new
+// withdrawal, but Activity still claims the ones already made.
+test("real App: withdrawals already made are claimed while Withdraw is not offered", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  const listed = [];
+  let withdrawn = 0;
+  app.wallet.getBalance = async () => ({ available: 20 });
+  Object.assign(app.wallet.withdrawals, {
+    available: false, configured: true, isAddress: async value => value === "bitcoin-destination", addressUsed: async () => false,
+    states: async () => [{ id: 0, state: "unclaimed" }],
+    list: async (...args) => { listed.push(args); return [{ id: 0, state: "acknowledged" }]; },
+    status: async () => ({ owner: "wallet-a", min_value: 1, max_value: 20, gate: null }),
+    withdraw: async () => { withdrawn += 1; },
+  });
+  try {
+    await app.activate("wallet-a");
+    await app.emit();
+    assert.ok(listed.length >= 1, "Activity asked the bridge about the withdrawal and claimed it");
+    assert.equal(app.button("Withdraw"), undefined, "no Withdraw in Activity");
+    await app.click("Send");
+    await app.payTo("bitcoin-destination");
+    assert.equal(Boolean(app.button("Slide to withdraw")), false, "a Bitcoin address does not start a withdrawal");
+    assert.equal(withdrawn, 0);
+  } finally { await app.close(); }
+});
+
 test("real App: a late refusal of a used address returns Send to the address choices", async () => {
   const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true });
   // Unused when Send reads it; another tab withdraws to it before the slide.

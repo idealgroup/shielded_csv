@@ -30,7 +30,7 @@ import { isFaucetProvider } from "./faucet-providers.js";
 import { milestone } from "./metrics.js";
 import { createPublicationRetries } from "./publication-retry.js";
 import { createWalletDriver } from "./wallet-driver.js";
-import { createWithdrawals } from "./withdraw.js";
+import { createWithdrawRails, createWithdrawals } from "./withdraw.js";
 import { createLightning } from "./lightning.js";
 import { lookupProfile, namesOrigin, pictureUrl, RESTORE_KEY, restoreAsked, restoreSaved } from "./tips.js";
 import { createGiftClaims, isGiftSecret } from "./gift-claims.js";
@@ -1935,17 +1935,40 @@ const faucetTokens = {
   finish: (view, issuer, provider, keys, responses) => bound(view, (w) => w.faucet_tokens(issuer, provider, keys, responses)),
 };
 
-// Withdrawals to Bitcoin through the network's bridge (withdraw.js; docs/
-// wallet.md, Withdrawals). `available` is whether this network names a
-// bridge and the key its acknowledgements are checked under. Every
-// operation is bound to the wallet it was begun for (`createWithdrawals`).
-const withdrawals = createWithdrawals({ serialized, bound, attempt, requireWallet, viewOf, available: !!(network.bridge && network.bridge_key), chain: network.chain });
+// Where this network withdraws: `withdraw` in network.json, the bridge's
+// address, whose status names the bridge's key and the Lightning payout
+// service. Withdraw is offered while the bridge names both; it is asked
+// once here, and a bridge that cannot be reached hides nothing. Withdrawals
+// already made are followed whenever `withdraw` is set (`createWithdrawRails`).
+// The status is judged by the wallet's own reading of it, once the wasm has
+// loaded: a check that answers first waits for it, and one whose wasm does
+// not load counts as unanswered.
+const withdrawRails = createWithdrawRails({
+  url: network.withdraw,
+  usable: async (body) => {
+    await ensureReady();
+    return GlassWallet.usable_bridge_status(body);
+  },
+});
+withdrawRails.check();
+// An answer the wallet refused is asked for again when the page is shown
+// again (and with Activity's checks, main.jsx), so Withdraw comes back
+// without a reload once the bridge is put right.
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") withdrawRails.recheck();
+  });
+}
 
-// Lightning payments through the network's payout service (lightning.js;
-// docs/wallet.md, Lightning payments): available wherever network.json
-// names one (`lightning`), with or without a bridge. Each payment is bound to
-// the wallet view it was begun for, as withdrawals are.
-const lightning = createLightning({ endpoint: network.lightning, serialized, bound, attempt, requireWallet, viewOf, available: !!network.lightning, journal: (change) => metadata.bind().held(change) });
+// Withdrawals to Bitcoin through the network's bridge (withdraw.js; docs/
+// wallet.md, Withdrawals). Every operation is bound to the wallet it was
+// begun for (`createWithdrawals`).
+const withdrawals = createWithdrawals({ serialized, bound, attempt, requireWallet, viewOf, rails: withdrawRails, chain: network.chain });
+
+// Lightning payments through the payout service the network's bridge names
+// (lightning.js; docs/wallet.md, Lightning payments). Each payment is bound
+// to the wallet view it was begun for, as withdrawals are.
+const lightning = createLightning({ serialized, bound, attempt, requireWallet, viewOf, rails: withdrawRails, journal: (change) => metadata.bind().held(change) });
 
 // Tips to X handles through the network's names service (tips.js; docs/
 // wallet.md, Names and tips), where `network.json` names one (`names`):
@@ -2409,4 +2432,5 @@ export {
   unlockStored,
   withdrawals,
   lightning,
+  withdrawRails,
 };

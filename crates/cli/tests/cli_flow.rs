@@ -644,12 +644,7 @@ async fn a_withdrawal_goes_through_the_binary() {
     );
     let bridge_url = serve(bridge::router(bridge.clone())).await;
     let mut flags = nodes.flags();
-    flags.extend([
-        "--bridge".to_string(),
-        bridge_url.clone(),
-        "--bridge-key".to_string(),
-        hex::encode(bridge_key.public().to_bytes()),
-    ]);
+    flags.extend(["--withdraw".to_string(), bridge_url.clone()]);
     let dir = scratch("withdraw");
     let alice_key = dir.join("alice.bin");
     let mut rng: rand::rngs::StdRng = rand::make_rng();

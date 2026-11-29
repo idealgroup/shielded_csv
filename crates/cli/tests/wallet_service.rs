@@ -152,9 +152,7 @@ impl Nodes {
             marker: String::new(),
             unbound_for_testing: true,
             explorer: Some("https://explorer.test/".into()),
-            bridge: None,
-            bridge_key: None,
-            lightning: None,
+            withdraw: None,
             names: None,
         };
         Self {
@@ -14299,9 +14297,7 @@ async fn pays_under_validator_sequencing_before_anything_is_posted() {
         marker: String::new(),
         unbound_for_testing: true,
         explorer: None,
-        bridge: None,
-        bridge_key: None,
-        lightning: None,
+        withdraw: None,
         names: None,
     };
     let wallet = || async {
@@ -14586,8 +14582,7 @@ async fn a_withdrawal_is_claimed_and_the_bridge_records_its_payout() {
         .await
         .unwrap(),
     );
-    nodes.network.bridge = Some(spawn_router(glass_node::bridge::router(bridge.clone())).await);
-    nodes.network.bridge_key = Some(bridge_key.public().0);
+    nodes.network.withdraw = Some(spawn_router(glass_node::bridge::router(bridge.clone())).await);
 
     let (mut alice, _) = nodes.wallet().await;
     alice.mint(Value(10_000)).await.unwrap();
@@ -14688,39 +14683,81 @@ async fn a_withdrawal_is_claimed_and_the_bridge_records_its_payout() {
     .unwrap();
     assert_eq!(reopened.withdrawals(), alice.withdrawals());
 
-    // A wallet pinning another bridge key refuses the advertised status key, and
-    // one with no bridge configured cannot withdraw at all.
-    let (mut carol, _) = nodes.wallet().await;
-    carol.mint(Value(10_000)).await.unwrap();
-    let other = Network {
-        bridge_key: Some(
-            BridgeKey::new(SecretKey::from_slice(&[4u8; 32]).unwrap())
-                .public()
-                .0,
-        ),
-        ..nodes.network.clone()
-    };
-    let storage = MemoryStorage::new();
-    storage.save(&carol.wallet().to_keyfile()).await.unwrap();
-    let mut carol = WalletService::open(other, ReqwestTransport::shared(), Box::new(storage))
+    // A withdrawal belongs to the bridge its coin was made for: that
+    // bridge's address and the key its status gave are kept with it. A wallet
+    // pointed at another bridge later hands that bridge neither the claim,
+    // nor its opening or token, and asks the first bridge after it.
+    let second = alice
+        .withdraw(p2wpkh(2), Value(2_000), Duration::ZERO, |_| async {})
         .await
         .unwrap();
-    assert!(matches!(
-        carol
-            .withdraw(p2wpkh(2), Value(5_000), Duration::ZERO, |_| async {})
-            .await,
-        Err(Error::BridgeKeyMismatch)
-    ));
-    assert!(
-        carol.history().is_empty(),
-        "refused before any coin is made"
+    assert!(second.acknowledged.is_some());
+    assert_eq!(alice.withdrawals()[1].bridge_key, bridge_key.public());
+    assert_eq!(
+        Some(&alice.withdrawals()[1].bridge),
+        nodes.network.withdraw.as_ref()
     );
+    let other_key = BridgeKey::new(SecretKey::from_slice(&[4u8; 32]).unwrap());
+    let other_bridge = Arc::new(
+        Bridge::open(
+            BridgeConfig {
+                lightning: LIGHTNING_URL.into(),
+                key: other_key.clone(),
+                receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                depth: 1,
+                policy: WithdrawalPolicy::default(),
+            },
+            nodes.vrpc.clone(),
+            nodes.index.clone(),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let storage = MemoryStorage::new();
+    storage.save(&alice.wallet().to_keyfile()).await.unwrap();
+    let mut moved = WalletService::open(
+        Network {
+            withdraw: Some(spawn_router(glass_node::bridge::router(other_bridge.clone())).await),
+            ..nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        moved.bridge_status().await.unwrap().bridge,
+        other_key.public()
+    );
+    let again = moved.claim_withdrawal(second.id).await.unwrap();
+    assert!(!again.new, "the first bridge already held the claim");
+    assert!(
+        other_bridge.record(&second.key).is_none(),
+        "the other bridge was handed nothing of it"
+    );
+    moved.refresh_withdrawals().await.unwrap();
+    assert_eq!(moved.withdrawals(), alice.withdrawals());
+    // A withdrawal made at that bridge is checked against its key.
+    nodes.flush_and_scan().await;
+    let third = moved
+        .withdraw(p2wpkh(4), Value(1_000), Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    assert!(third.acknowledged.is_some());
+    assert_eq!(moved.withdrawals()[2].bridge_key, other_key.public());
+    assert_eq!(
+        Some(&moved.withdrawals()[2].bridge),
+        moved.network().withdraw.as_ref()
+    );
+
+    // A wallet with nowhere to withdraw configured cannot withdraw at all.
     let (dave, _) = nodes.wallet().await;
     let storage = MemoryStorage::new();
     storage.save(&dave.wallet().to_keyfile()).await.unwrap();
     let mut dave = WalletService::open(
         Network {
-            bridge: None,
+            withdraw: None,
             ..nodes.network.clone()
         },
         ReqwestTransport::shared(),
@@ -14733,6 +14770,946 @@ async fn a_withdrawal_is_claimed_and_the_bridge_records_its_payout() {
             .await,
         Err(Error::MissingConfig(_))
     ));
+}
+
+/// `wallet withdrawals` with withdrawals at two bridges, the first out of
+/// reach: its claimed withdrawal cannot be asked after, nor is it claimed
+/// again, and the second bridge's unclaimed one is still handed over there.
+/// The first bridge's polling error is returned after, and its withdrawal
+/// is left as it was.
+#[tokio::test]
+async fn an_offline_bridge_does_not_hold_up_claims_at_another() {
+    use axum::response::IntoResponse;
+    use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy};
+    use glass_node::bridge::{Bridge, BridgeConfig, ClaimState};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut nodes = Nodes::start().await;
+    // A bridge behind a switch: `down` refuses every request with 503,
+    // `refuse_claims` only the claims handed to it.
+    async fn switched(router: axum::Router) -> (String, Arc<AtomicBool>, Arc<AtomicBool>) {
+        let down = Arc::new(AtomicBool::new(false));
+        let refuse_claims = Arc::new(AtomicBool::new(false));
+        let (d, r) = (down.clone(), refuse_claims.clone());
+        let url = spawn_router(router.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let refused = d.load(Ordering::SeqCst)
+                    || (r.load(Ordering::SeqCst) && request.method() == axum::http::Method::POST);
+                async move {
+                    if refused {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    } else {
+                        next.run(request).await
+                    }
+                }
+            },
+        )))
+        .await;
+        (url, down, refuse_claims)
+    }
+    let open = |seed: u8| {
+        let (vrpc, index) = (nodes.vrpc.clone(), nodes.index.clone());
+        async move {
+            Arc::new(
+                Bridge::open(
+                    BridgeConfig {
+                        lightning: LIGHTNING_URL.into(),
+                        key: BridgeKey::new(SecretKey::from_slice(&[seed; 32]).unwrap()),
+                        receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap())
+                            .public(),
+                        depth: 1,
+                        policy: WithdrawalPolicy::default(),
+                    },
+                    vrpc,
+                    index,
+                    None,
+                )
+                .await
+                .unwrap(),
+            )
+        }
+    };
+    let (first_bridge, second_bridge) = (open(3).await, open(4).await);
+    let (first_url, first_down, _) =
+        switched(glass_node::bridge::router(first_bridge.clone())).await;
+    let (second_url, _, second_refuses_claims) =
+        switched(glass_node::bridge::router(second_bridge.clone())).await;
+
+    // Withdrawn and acknowledged at the first bridge, and landed.
+    nodes.network.withdraw = Some(first_url);
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(10_000)).await.unwrap();
+    let first = alice
+        .withdraw(p2wpkh(1), Value(3_000), Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    assert!(first.acknowledged.is_some());
+    nodes.flush_and_scan().await;
+    let RatchetOutcome::Landed(_) = alice.ratchet().await.unwrap() else {
+        panic!("the sigil landed");
+    };
+
+    // Moved to the second bridge, a withdrawal there whose claim it did not
+    // take: spent and published, unclaimed.
+    let storage = SavedPendingStorage(Arc::new(MemoryStorage::new()));
+    storage.save(&alice.wallet().to_keyfile()).await.unwrap();
+    let mut moved = WalletService::open(
+        Network {
+            withdraw: Some(second_url),
+            ..nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(storage.clone()),
+    )
+    .await
+    .unwrap();
+    second_refuses_claims.store(true, Ordering::SeqCst);
+    let second = moved
+        .withdraw(p2wpkh(2), Value(2_000), Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    assert!(second.acknowledged.is_none() && second.claim_error.is_some());
+    assert!(!moved.withdrawals()[1].claimed());
+    assert!(second_bridge.record(&second.key).is_none());
+
+    // The first bridge goes down and the second takes claims again: the
+    // second's withdrawal is claimed there, and the first's polling error
+    // is still the result.
+    first_down.store(true, Ordering::SeqCst);
+    second_refuses_claims.store(false, Ordering::SeqCst);
+    let before = moved.withdrawals()[0].clone();
+    let error = glass_cli::wallet::claim_withdrawals(&mut moved, None, Some(second.id))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<Error>(),
+        Some(Error::Bridge(_))
+    ));
+    assert_eq!(
+        second_bridge.record(&second.key).unwrap().state,
+        ClaimState::Acknowledged
+    );
+    assert!(moved.withdrawals()[1].claimed());
+    assert_eq!(moved.withdrawals()[0], before);
+    assert!(second_bridge.record(&first.key).is_none());
+    assert_eq!(first_bridge.records().len(), 1);
+    // The second's acknowledgement is saved.
+    drop(moved);
+    let reopened = WalletService::open(
+        nodes.network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    assert!(reopened.withdrawals()[1].claimed());
+    assert_eq!(reopened.balance(), Value(5_000));
+}
+
+/// A bridge at depth 1 with the default policy, its key from `seed`, and
+/// the post `gate` when given (its claim log kept in `dir`), served behind
+/// a switch that, while set, answers `503` to every claim handed to it
+/// (`POST /claims` and `/gated-claims`) and passes all else through.
+async fn bridge_refusing_claims(
+    nodes: &Nodes,
+    seed: u8,
+    gate: Option<(glass_node::gate::Gate, &std::path::Path)>,
+) -> (
+    Arc<glass_node::bridge::Bridge<glass_core::ledger::Pruned>>,
+    String,
+    Arc<std::sync::atomic::AtomicBool>,
+) {
+    use axum::response::IntoResponse;
+    use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy};
+    use glass_node::bridge::{Bridge, BridgeConfig};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let config = BridgeConfig {
+        lightning: LIGHTNING_URL.into(),
+        key: BridgeKey::new(SecretKey::from_slice(&[seed; 32]).unwrap()),
+        receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+        depth: 1,
+        policy: WithdrawalPolicy::default(),
+    };
+    let (vrpc, index) = (nodes.vrpc.clone(), nodes.index.clone());
+    let bridge = Arc::new(match gate {
+        Some((gate, dir)) => Bridge::open(config, vrpc, index, Some(dir))
+            .await
+            .unwrap()
+            .with_gate(gate)
+            .unwrap(),
+        None => Bridge::open(config, vrpc, index, None).await.unwrap(),
+    });
+    let refuse = Arc::new(AtomicBool::new(false));
+    let switch = refuse.clone();
+    let url = spawn_router(glass_node::bridge::router(bridge.clone()).layer(
+        axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let refused = switch.load(Ordering::SeqCst)
+                    && request.method() == axum::http::Method::POST
+                    && matches!(request.uri().path(), "/claims" | "/gated-claims");
+                async move {
+                    if refused {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    } else {
+                        next.run(request).await
+                    }
+                }
+            },
+        ),
+    ))
+    .await;
+    (bridge, url, refuse)
+}
+
+/// `wallet withdrawals` with one withdrawal, unacknowledged, whose bridge
+/// answers `503` to its claim: polling has nothing to ask after, and the
+/// claim's failure is the result, not a success; once the bridge takes
+/// claims again the same command claims it.
+#[tokio::test]
+async fn a_claim_the_bridge_does_not_take_fails_the_command() {
+    use std::sync::atomic::Ordering;
+
+    let mut nodes = Nodes::start().await;
+    let (bridge, url, refuse) = bridge_refusing_claims(&nodes, 3, None).await;
+    nodes.network.withdraw = Some(url);
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(10_000)).await.unwrap();
+    refuse.store(true, Ordering::SeqCst);
+    let withdrawn = alice
+        .withdraw(p2wpkh(1), Value(3_000), Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    assert!(withdrawn.acknowledged.is_none() && withdrawn.claim_error.is_some());
+
+    let error = glass_cli::wallet::claim_withdrawals(&mut alice, None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error.downcast_ref::<Error>(), Some(Error::Bridge(_))),
+        "{error:#}"
+    );
+    assert!(
+        format!("{error:#}").contains(&format!(
+            "withdrawal {}: claim not handed over",
+            withdrawn.id
+        )),
+        "{error:#}"
+    );
+    assert!(!alice.withdrawals()[0].claimed());
+    assert!(bridge.records().is_empty());
+
+    refuse.store(false, Ordering::SeqCst);
+    glass_cli::wallet::claim_withdrawals(&mut alice, None, None)
+        .await
+        .unwrap();
+    assert!(alice.withdrawals()[0].claimed());
+    assert!(bridge.record(&withdrawn.key).is_some());
+}
+
+/// The recovery the browser makes (`GlassWallet.withdrawals`), as the CLI's
+/// `wallet withdrawals` does: poll, then claim what
+/// `withdrawals_to_claim` names. A bridge that answers for an acknowledged
+/// claim as for one it never held has its claim handed over again, and the
+/// acknowledgement is kept meanwhile; a claim the poll found held stands,
+/// and one whose poll failed is not sent again.
+#[tokio::test]
+async fn a_claim_the_bridge_no_longer_holds_is_handed_over_again() {
+    use axum::response::IntoResponse;
+    use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy};
+    use glass_node::bridge::{Bridge, BridgeConfig};
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    // How the bridge answers a claim's status: as it is (0), as for a
+    // claim it holds none of (1), or out of service (2).
+    const HELD: u8 = 0;
+    const UNHELD: u8 = 1;
+    const DOWN: u8 = 2;
+    let mut nodes = Nodes::start().await;
+    let config = BridgeConfig {
+        lightning: LIGHTNING_URL.into(),
+        key: BridgeKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap()),
+        receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+        depth: 1,
+        policy: WithdrawalPolicy::default(),
+    };
+    let bridge = Arc::new(
+        Bridge::open(config, nodes.vrpc.clone(), nodes.index.clone(), None)
+            .await
+            .unwrap(),
+    );
+    let mode = Arc::new(AtomicU8::new(HELD));
+    let claims = Arc::new(AtomicUsize::new(0));
+    let (status, sent) = (mode.clone(), claims.clone());
+    let url = spawn_router(glass_node::bridge::router(bridge.clone()).layer(
+        axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let asked = request.method() == axum::http::Method::GET
+                    && request.uri().path().starts_with("/claims/");
+                if request.method() == axum::http::Method::POST
+                    && matches!(request.uri().path(), "/claims" | "/gated-claims")
+                {
+                    sent.fetch_add(1, Ordering::SeqCst);
+                }
+                let mode = status.load(Ordering::SeqCst);
+                async move {
+                    match mode {
+                        UNHELD if asked => axum::http::StatusCode::NOT_FOUND.into_response(),
+                        DOWN if asked => {
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+                        }
+                        _ => next.run(request).await,
+                    }
+                }
+            },
+        ),
+    ))
+    .await;
+    nodes.network.withdraw = Some(url);
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(10_000)).await.unwrap();
+    let withdrawn = alice
+        .withdraw(p2wpkh(1), Value(3_000), Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    assert!(withdrawn.acknowledged.is_some());
+    assert_eq!(claims.load(Ordering::SeqCst), 1);
+
+    // Held: the claim stands.
+    let (unheld, polled) = alice.poll_withdrawals().await.unwrap();
+    polled.unwrap();
+    assert!(unheld.is_empty());
+    assert!(alice.withdrawals_to_claim(&unheld).is_empty());
+
+    // The bridge's answer fails: nothing is learnt, and nothing sent again.
+    mode.store(DOWN, Ordering::SeqCst);
+    let (unheld, polled) = alice.poll_withdrawals().await.unwrap();
+    assert!(polled.is_err());
+    assert!(unheld.is_empty());
+    assert!(alice.withdrawals_to_claim(&unheld).is_empty());
+
+    // Lost: the acknowledgement is kept, and the claim handed over again.
+    mode.store(UNHELD, Ordering::SeqCst);
+    let (unheld, polled) = alice.poll_withdrawals().await.unwrap();
+    polled.unwrap();
+    assert_eq!(unheld, vec![withdrawn.id]);
+    assert_eq!(alice.withdrawals()[0].state_name(), "acknowledged");
+    let open = alice.withdrawals_to_claim(&unheld);
+    assert_eq!(open, vec![withdrawn.id]);
+    for payment in open {
+        alice.claim_withdrawal(payment).await.unwrap();
+    }
+    assert_eq!(claims.load(Ordering::SeqCst), 2);
+
+    // Held again: nothing more to send.
+    mode.store(HELD, Ordering::SeqCst);
+    let (unheld, polled) = alice.poll_withdrawals().await.unwrap();
+    polled.unwrap();
+    assert!(unheld.is_empty());
+    assert!(alice.withdrawals_to_claim(&unheld).is_empty());
+    assert!(bridge.record(&withdrawn.key).is_some());
+    assert!(alice.withdrawals()[0].claimed());
+}
+
+/// X's oEmbed endpoint, standing in, at the returned URL (`{url}/oembed`):
+/// posts by number, each by Alice with the text it was given by the
+/// returned function.
+async fn x_stand_in() -> (String, impl Fn(&str, String)) {
+    use axum::extract::{Query, State};
+    use axum::response::IntoResponse;
+    use std::collections::HashMap;
+
+    type Posts = Arc<std::sync::Mutex<HashMap<String, (String, String)>>>;
+    async fn oembed(
+        State(posts): State<Posts>,
+        Query(query): Query<HashMap<String, String>>,
+    ) -> axum::response::Response {
+        let id = query["url"].rsplit('/').next().unwrap().to_owned();
+        match posts.lock().unwrap().get(&id) {
+            Some((author, text)) => axum::Json(serde_json::json!({
+                "author_url": format!("https://x.com/{author}"),
+                "html": format!(
+                    "<blockquote class=\"twitter-tweet\"><p lang=\"en\">{text}</p>&mdash; {author}</blockquote>"
+                ),
+            }))
+            .into_response(),
+            None => axum::http::StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+    let posts = Posts::default();
+    let x = spawn_router(
+        axum::Router::new()
+            .route("/oembed", axum::routing::get(oembed))
+            .with_state(posts.clone()),
+    )
+    .await;
+    let post = move |id: &str, text: String| {
+        posts
+            .lock()
+            .unwrap()
+            .insert(id.into(), ("Alice".into(), text));
+    };
+    (x, post)
+}
+
+/// Replacement tokens and the withdrawals they are for, at two gated
+/// bridges. Tokens asked for with a withdrawal named come from the gate of
+/// the bridge it was made at, not the one `withdraw` names now. A `--token`
+/// with no withdrawal named is refused before any claim and saved with
+/// none, both while the only unacknowledged withdrawal is at a bridge
+/// `withdraw` no longer names and while unacknowledged ones are at both
+/// bridges; with one named it goes to that one alone, the other claimed
+/// with its own token.
+#[tokio::test]
+async fn a_replacement_token_is_bound_to_its_withdrawals_bridge() {
+    use glass_node::gate::{Gate, GateConfig};
+    use std::sync::atomic::Ordering;
+
+    let (x, post) = x_stand_in().await;
+
+    let mut nodes = Nodes::start().await;
+    let root = std::env::temp_dir().join(format!("glass-token-bridges-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let gated = |name: &str| {
+        let dir = root.join(name);
+        let gate = Gate::open(
+            GateConfig {
+                issuer: format!("https://{name}.example"),
+                epoch: format!("{name}-epoch"),
+                tokens: 2,
+                require: Vec::new(),
+                oembed: format!("{x}/oembed"),
+            },
+            &dir,
+        )
+        .unwrap();
+        (gate, dir)
+    };
+    let (gate_a, dir_a) = gated("a");
+    let (gate_b, dir_b) = gated("b");
+    let (bridge_a, url_a, refuse_a) =
+        bridge_refusing_claims(&nodes, 3, Some((gate_a, &dir_a))).await;
+    let (bridge_b, url_b, refuse_b) =
+        bridge_refusing_claims(&nodes, 4, Some((gate_b, &dir_b))).await;
+
+    // A withdrawal at the first bridge, with one of its tokens, whose claim
+    // it did not take; landed.
+    nodes.network.withdraw = Some(url_a.clone());
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(10_000)).await.unwrap();
+    let gate = alice.withdrawal_gate().await.unwrap().expect("gated");
+    post("1", alice.withdrawal_post_code(&gate));
+    let post_a = "https://x.com/alice/status/1";
+    let tokens_a = glass_cli::wallet::withdrawal_tokens(&alice, post_a, None)
+        .await
+        .unwrap();
+    assert_eq!(tokens_a.len(), 2);
+    refuse_a.store(true, Ordering::SeqCst);
+    let first = alice
+        .withdraw_with(
+            p2wpkh(1),
+            Value(3_000),
+            Some(tokens_a[0].clone()),
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert!(first.acknowledged.is_none());
+    nodes.flush_and_scan().await;
+    let RatchetOutcome::Landed(_) = alice.ratchet().await.unwrap() else {
+        panic!("the sigil landed");
+    };
+
+    // Moved to the second bridge.
+    let storage = SavedPendingStorage(Arc::new(MemoryStorage::new()));
+    storage.save(&alice.wallet().to_keyfile()).await.unwrap();
+    let mut moved = WalletService::open(
+        Network {
+            withdraw: Some(url_b.clone()),
+            ..nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    // Named, the first withdrawal's tokens come from its own bridge's gate:
+    // the post carrying that gate's code earns the same tokens there. Not
+    // named, the post is claimed at the second bridge, whose code it lacks.
+    assert_eq!(
+        glass_cli::wallet::withdrawal_tokens(&moved, post_a, Some(first.id))
+            .await
+            .unwrap(),
+        tokens_a
+    );
+    assert!(
+        glass_cli::wallet::withdrawal_tokens(&moved, post_a, None)
+            .await
+            .is_err()
+    );
+    let gate = moved.withdrawal_gate().await.unwrap().expect("gated");
+    post("2", moved.withdrawal_post_code(&gate));
+    let tokens_b =
+        glass_cli::wallet::withdrawal_tokens(&moved, "https://x.com/alice/status/2", None)
+            .await
+            .unwrap();
+    assert!(tokens_b.iter().all(|token| !tokens_a.contains(token)));
+
+    // The only unacknowledged withdrawal is at the first bridge, and the
+    // wallet names the second: a token with no withdrawal named, as one
+    // got there with none named is, is refused before any claim, naming
+    // the withdrawal, its bridge and both commands, and saved with none.
+    // The first bridge takes claims, so one sent would be recorded.
+    refuse_a.store(false, Ordering::SeqCst);
+    let before = moved.withdrawals().to_vec();
+    let error = glass_cli::wallet::claim_withdrawals(&mut moved, Some(tokens_b[1].clone()), None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!("withdrawal {}", first.id)),
+        "{error}"
+    );
+    assert!(error.contains(&url_a) && error.contains(&url_b), "{error}");
+    assert!(
+        error.contains(&format!(
+            "wallet withdrawal-tokens <post address> --payment {}",
+            first.id
+        )) && error.contains(&format!(
+            "wallet withdrawals --token <hex> --payment {}",
+            first.id
+        )),
+        "{error}"
+    );
+    assert_eq!(moved.withdrawals(), &before[..]);
+    assert!(!moved.wallet().used_withdrawal_token(&tokens_b[1]));
+    assert!(bridge_a.records().is_empty() && bridge_b.records().is_empty());
+    refuse_a.store(true, Ordering::SeqCst);
+
+    // A withdrawal at the second bridge, unclaimed there too.
+    refuse_b.store(true, Ordering::SeqCst);
+    let second = moved
+        .withdraw_with(
+            p2wpkh(2),
+            Value(2_000),
+            Some(tokens_b[0].clone()),
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert!(second.acknowledged.is_none());
+    assert!(moved.withdrawals().iter().all(|w| !w.claimed()));
+
+    // Both bridges take claims, but a token with no withdrawal named is
+    // refused before any is made, naming both, and saved with neither.
+    refuse_a.store(false, Ordering::SeqCst);
+    refuse_b.store(false, Ordering::SeqCst);
+    let before = moved.withdrawals().to_vec();
+    let error = glass_cli::wallet::claim_withdrawals(&mut moved, Some(tokens_a[1].clone()), None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!("withdrawal {} at {url_a}", first.id)),
+        "{error}"
+    );
+    assert!(
+        error.contains(&format!("withdrawal {} at {url_b}", second.id)),
+        "{error}"
+    );
+    assert!(error.contains("--payment"), "{error}");
+    assert_eq!(moved.withdrawals(), &before[..]);
+    assert!(!moved.wallet().used_withdrawal_token(&tokens_a[1]));
+    assert!(bridge_a.records().is_empty() && bridge_b.records().is_empty());
+
+    // Named: the token goes to the first withdrawal alone, which its bridge
+    // takes; the second is claimed with the token it was made with.
+    glass_cli::wallet::claim_withdrawals(&mut moved, Some(tokens_a[1].clone()), Some(first.id))
+        .await
+        .unwrap();
+    assert!(moved.withdrawals().iter().all(|w| w.claimed()));
+    assert!(moved.wallet().used_withdrawal_token(&tokens_a[1]));
+    assert_eq!(moved.withdrawals()[0].token_ids.len(), 2);
+    assert_eq!(moved.withdrawals()[1].token_ids.len(), 1);
+    assert!(bridge_a.record(&first.key).is_some());
+    assert!(bridge_a.record(&second.key).is_none());
+    assert!(bridge_b.record(&second.key).is_some());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A wallet that no longer names a bridge still recovers a withdrawal it
+/// made at a gated one: with the withdrawal named, the replacement token
+/// comes from that bridge's gate and the claim goes there, under the saved
+/// address and key, and is acknowledged. Tokens for a new withdrawal, and a
+/// token with no withdrawal named, are refused for the want of a bridge.
+#[tokio::test]
+async fn a_withdrawal_is_recovered_with_no_bridge_named() {
+    use glass_node::gate::{Gate, GateConfig};
+    use std::sync::atomic::Ordering;
+
+    let (x, post) = x_stand_in().await;
+    let mut nodes = Nodes::start().await;
+    let dir = std::env::temp_dir().join(format!("glass-token-unset-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let gate = Gate::open(
+        GateConfig {
+            issuer: "https://a.example".into(),
+            epoch: "a-epoch".into(),
+            tokens: 2,
+            require: Vec::new(),
+            oembed: format!("{x}/oembed"),
+        },
+        &dir,
+    )
+    .unwrap();
+    let (bridge, url, refuse) = bridge_refusing_claims(&nodes, 3, Some((gate, &dir))).await;
+
+    // A withdrawal made with one of the bridge's tokens, whose claim it did
+    // not take; landed.
+    nodes.network.withdraw = Some(url.clone());
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(10_000)).await.unwrap();
+    let gate = alice.withdrawal_gate().await.unwrap().expect("gated");
+    post("1", alice.withdrawal_post_code(&gate));
+    let post_1 = "https://x.com/alice/status/1";
+    let tokens = glass_cli::wallet::withdrawal_tokens(&alice, post_1, None)
+        .await
+        .unwrap();
+    refuse.store(true, Ordering::SeqCst);
+    let withdrawn = alice
+        .withdraw_with(
+            p2wpkh(1),
+            Value(3_000),
+            Some(tokens[0].clone()),
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert!(withdrawn.acknowledged.is_none());
+    nodes.flush_and_scan().await;
+    let RatchetOutcome::Landed(_) = alice.ratchet().await.unwrap() else {
+        panic!("the sigil landed");
+    };
+
+    // Reopened with no bridge named.
+    let storage = SavedPendingStorage(Arc::new(MemoryStorage::new()));
+    storage.save(&alice.wallet().to_keyfile()).await.unwrap();
+    let mut unset = WalletService::open(
+        Network {
+            withdraw: None,
+            ..nodes.network.clone()
+        },
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap();
+    refuse.store(false, Ordering::SeqCst);
+    assert!(
+        glass_cli::wallet::withdrawal_tokens(&unset, post_1, None)
+            .await
+            .is_err()
+    );
+    let error = glass_cli::wallet::claim_withdrawals(&mut unset, Some(tokens[1].clone()), None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(&format!("withdrawal {} ", withdrawn.id)) && error.contains("none is set"),
+        "{error}"
+    );
+    assert!(!unset.wallet().used_withdrawal_token(&tokens[1]));
+    assert!(bridge.records().is_empty());
+
+    // Named: the tokens come from the saved bridge, and the claim with the
+    // replacement reaches it and is acknowledged.
+    assert_eq!(
+        glass_cli::wallet::withdrawal_tokens(&unset, post_1, Some(withdrawn.id))
+            .await
+            .unwrap(),
+        tokens
+    );
+    glass_cli::wallet::claim_withdrawals(&mut unset, Some(tokens[1].clone()), Some(withdrawn.id))
+        .await
+        .unwrap();
+    assert!(unset.withdrawals()[0].claimed());
+    assert!(unset.wallet().used_withdrawal_token(&tokens[1]));
+    assert!(bridge.record(&withdrawn.key).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A gated bridge whose address comes to report another key: a
+/// replacement token for a withdrawal made under the old key, named or not,
+/// is refused before any claim, unused and saved with none, and no claim
+/// is handed to the bridge; once the address reports the kept key again,
+/// the same token claims it.
+#[tokio::test]
+async fn a_replacement_token_is_refused_after_the_bridge_key_changes() {
+    use axum::response::IntoResponse;
+    use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy};
+    use glass_node::bridge::{Bridge, BridgeConfig};
+    use glass_node::gate::{Gate, GateConfig};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let (x, post) = x_stand_in().await;
+    let mut nodes = Nodes::start().await;
+    let dir = std::env::temp_dir().join(format!("glass-token-rotated-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let gate = Gate::open(
+        GateConfig {
+            issuer: "https://a.example".into(),
+            epoch: "a-epoch".into(),
+            tokens: 2,
+            require: Vec::new(),
+            oembed: format!("{x}/oembed"),
+        },
+        &dir,
+    )
+    .unwrap();
+    let config = |seed: u8| BridgeConfig {
+        lightning: LIGHTNING_URL.into(),
+        key: BridgeKey::new(SecretKey::from_slice(&[seed; 32]).unwrap()),
+        receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+        depth: 1,
+        policy: WithdrawalPolicy::default(),
+    };
+    let bridge = Arc::new(
+        Bridge::open(
+            config(3),
+            nodes.vrpc.clone(),
+            nodes.index.clone(),
+            Some(&dir),
+        )
+        .await
+        .unwrap()
+        .with_gate(gate)
+        .unwrap(),
+    );
+    // Another bridge, under another key: its status stands in for the
+    // first's while `rotated` is set.
+    let rotated_bridge = Arc::new(
+        Bridge::open(config(5), nodes.vrpc.clone(), nodes.index.clone(), None)
+            .await
+            .unwrap(),
+    );
+    let rotated_url = spawn_router(glass_node::bridge::router(rotated_bridge)).await;
+    let (refuse, rotated, claims) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let (r, k, c) = (refuse.clone(), rotated.clone(), claims.clone());
+    let url = spawn_router(glass_node::bridge::router(bridge.clone()).layer(
+        axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let claim = request.method() == axum::http::Method::POST
+                    && matches!(request.uri().path(), "/claims" | "/gated-claims");
+                if claim {
+                    c.fetch_add(1, Ordering::SeqCst);
+                }
+                let refused = claim && r.load(Ordering::SeqCst);
+                let status = (k.load(Ordering::SeqCst) && request.uri().path() == "/status")
+                    .then(|| format!("{rotated_url}/status"));
+                async move {
+                    if let Some(status) = status {
+                        let body = reqwest::get(status).await.unwrap().text().await.unwrap();
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            body,
+                        )
+                            .into_response()
+                    } else if refused {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    } else {
+                        next.run(request).await
+                    }
+                }
+            },
+        ),
+    ))
+    .await;
+
+    // A withdrawal made with one of the bridge's tokens, whose claim it did
+    // not take; landed.
+    nodes.network.withdraw = Some(url.clone());
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(10_000)).await.unwrap();
+    let gate = alice.withdrawal_gate().await.unwrap().expect("gated");
+    post("1", alice.withdrawal_post_code(&gate));
+    let tokens = glass_cli::wallet::withdrawal_tokens(&alice, "https://x.com/alice/status/1", None)
+        .await
+        .unwrap();
+    refuse.store(true, Ordering::SeqCst);
+    let withdrawn = alice
+        .withdraw_with(
+            p2wpkh(1),
+            Value(3_000),
+            Some(tokens[0].clone()),
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert!(withdrawn.acknowledged.is_none());
+    nodes.flush_and_scan().await;
+    let RatchetOutcome::Landed(_) = alice.ratchet().await.unwrap() else {
+        panic!("the sigil landed");
+    };
+
+    // The address now reports another key, and would take claims.
+    refuse.store(false, Ordering::SeqCst);
+    rotated.store(true, Ordering::SeqCst);
+    claims.store(0, Ordering::SeqCst);
+    let before = alice.withdrawals().to_vec();
+    for payment in [None, Some(withdrawn.id)] {
+        let error =
+            glass_cli::wallet::claim_withdrawals(&mut alice, Some(tokens[1].clone()), payment)
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<Error>(),
+                Some(Error::Bridge(glass_wallet::bridge::ClientError::KeyChanged))
+            ),
+            "{error:#}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains(&url)
+                && message.contains(&format!("withdrawal {}", withdrawn.id))
+                && message.contains("kept unspent"),
+            "{message}"
+        );
+        assert_eq!(alice.withdrawals(), &before[..]);
+        assert!(!alice.wallet().used_withdrawal_token(&tokens[1]));
+        assert_eq!(claims.load(Ordering::SeqCst), 0, "no claim was handed over");
+        assert!(bridge.records().is_empty());
+    }
+
+    // The kept key again: the same token claims it.
+    rotated.store(false, Ordering::SeqCst);
+    glass_cli::wallet::claim_withdrawals(&mut alice, Some(tokens[1].clone()), Some(withdrawn.id))
+        .await
+        .unwrap();
+    assert!(alice.withdrawals()[0].claimed());
+    assert!(alice.wallet().used_withdrawal_token(&tokens[1]));
+    assert!(bridge.record(&withdrawn.key).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `wallet withdrawals` with one withdrawal acknowledged, its payout
+/// pending, at a bridge that then answers `503` to every claim but still
+/// answers where a claim stands: the poll finds the claim held, so it is
+/// not handed over again, and the command succeeds.
+#[tokio::test]
+async fn an_acknowledged_claim_is_not_sent_again() {
+    use glass_node::bridge::ClaimState;
+    use std::sync::atomic::Ordering;
+
+    let mut nodes = Nodes::start().await;
+    let (bridge, url, refuse) = bridge_refusing_claims(&nodes, 3, None).await;
+    nodes.network.withdraw = Some(url);
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(10_000)).await.unwrap();
+    let withdrawn = alice
+        .withdraw(p2wpkh(1), Value(3_000), Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    assert!(withdrawn.acknowledged.is_some());
+
+    refuse.store(true, Ordering::SeqCst);
+    glass_cli::wallet::claim_withdrawals(&mut alice, None, None)
+        .await
+        .unwrap();
+    let withdrawal = &alice.withdrawals()[0];
+    assert!(withdrawal.claimed() && withdrawal.outcome.is_none());
+    assert_eq!(
+        bridge.record(&withdrawn.key).unwrap().state,
+        ClaimState::Acknowledged
+    );
+}
+
+/// Withdrawing offers Bitcoin and Lightning or neither: the wallet learns
+/// the bridge's key and the Lightning payout service from one answer of the
+/// bridge at `withdraw`, and an answer without either is refused for both,
+/// before anything is spent or recorded.
+#[tokio::test]
+async fn a_bridge_status_missing_a_rail_is_refused_for_both() {
+    use glass_core::claim::withdrawal::BridgeKey;
+    use glass_wallet::bridge::ClientError;
+
+    let nodes = Nodes::start().await;
+    let key = hex::encode(
+        BridgeKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap())
+            .public()
+            .to_bytes(),
+    );
+    let full = serde_json::json!({
+        "bridge": key,
+        "lightning": LIGHTNING_URL,
+        "depth": 1,
+        "scripts": ["p2wpkh", "p2wsh", "p2tr"],
+        "min_value": 1000,
+    });
+    for (missing, named) in [
+        ("lightning", "Lightning payout service"),
+        ("bridge", "bridge key"),
+    ] {
+        let mut status = full.clone();
+        status.as_object_mut().unwrap().remove(missing);
+        let url = spawn_router(axum::Router::new().route(
+            "/status",
+            axum::routing::get(move || {
+                let status = status.clone();
+                async move { axum::Json(status) }
+            }),
+        ))
+        .await;
+        let mut alice = WalletService::create(
+            Network {
+                withdraw: Some(url),
+                ..nodes.network.clone()
+            },
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+        )
+        .await
+        .unwrap()
+        .0;
+        alice.mint(Value(10_000)).await.unwrap();
+        let incomplete = |error: Error| match error {
+            Error::Bridge(ClientError::Incomplete(what)) => assert_eq!(what, named),
+            other => panic!("{missing}: {other}"),
+        };
+        incomplete(
+            alice
+                .withdraw(p2wpkh(1), Value(5_000), Duration::ZERO, |_| async {})
+                .await
+                .unwrap_err(),
+        );
+        incomplete(
+            alice
+                .pay_lightning(
+                    "bob@pay.test",
+                    Value(1_000),
+                    None,
+                    None,
+                    Duration::ZERO,
+                    |_| async {},
+                )
+                .await
+                .unwrap_err(),
+        );
+        incomplete(alice.lightning_terms().await.unwrap_err());
+        incomplete(alice.bridge_status().await.unwrap_err());
+        assert!(alice.history().is_empty(), "{missing}");
+        assert!(alice.withdrawals().is_empty(), "{missing}");
+        assert!(alice.lightning_payments().is_empty(), "{missing}");
+        assert_eq!(alice.balance(), Value(10_000), "{missing}");
+    }
 }
 
 /// A script the wallet has withdrawn to is refused for a second withdrawal
@@ -14762,8 +15739,7 @@ async fn a_withdrawal_script_is_not_reused_without_the_explicit_override() {
         .await
         .unwrap(),
     );
-    nodes.network.bridge = Some(spawn_router(glass_node::bridge::router(bridge.clone())).await);
-    nodes.network.bridge_key = Some(bridge_key.public().0);
+    nodes.network.withdraw = Some(spawn_router(glass_node::bridge::router(bridge.clone())).await);
 
     let (mut alice, _) = nodes.wallet().await;
     alice.mint(Value(10_000)).await.unwrap();
@@ -15965,8 +16941,24 @@ async fn an_expired_withdrawal_reclaims_after_failure_and_reload_without_another
         .await
         .unwrap(),
     );
-    nodes.network.bridge = Some(spawn_router(glass_node::bridge::router(bridge.clone())).await);
-    nodes.network.bridge_key = Some(key.public().0);
+    // The bridge, behind a switch that makes it answer nothing useful.
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let router = glass_node::bridge::router(bridge.clone()).layer(axum::middleware::from_fn({
+        let down = down.clone();
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let down = down.load(std::sync::atomic::Ordering::SeqCst);
+            async move {
+                if down {
+                    axum::response::IntoResponse::into_response(
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    )
+                } else {
+                    next.run(request).await
+                }
+            }
+        }
+    }));
+    nodes.network.withdraw = Some(spawn_router(router).await);
     let (mut alice, _) = nodes.wallet().await;
     alice.mint(Value(10_000)).await.unwrap();
     let withdrawn = alice
@@ -16013,12 +17005,11 @@ async fn an_expired_withdrawal_reclaims_after_failure_and_reload_without_another
     ));
     let storage = SavedPendingStorage(Arc::new(MemoryStorage::new()));
     storage.save(&alice.wallet().to_keyfile()).await.unwrap();
-    let offline = Network {
-        bridge: Some("http://127.0.0.1:1".into()),
-        ..nodes.network.clone()
-    };
+    // The claim goes to the bridge the withdrawal was made for, which is
+    // out for now.
+    down.store(true, std::sync::atomic::Ordering::SeqCst);
     let mut retry = WalletService::open(
-        offline,
+        nodes.network.clone(),
         ReqwestTransport::shared(),
         Box::new(storage.clone()),
     )
@@ -16037,6 +17028,7 @@ async fn an_expired_withdrawal_reclaims_after_failure_and_reload_without_another
     ));
     assert_eq!(retry.balance(), Value(5_000));
     drop(retry);
+    down.store(false, std::sync::atomic::Ordering::SeqCst);
     let mut retry = WalletService::open(
         nodes.network.clone(),
         ReqwestTransport::shared(),
@@ -16145,8 +17137,7 @@ async fn withdrawal_claim_failures_preserve_the_result_and_ratchet() {
                 }
             },
         ));
-        nodes.network.bridge = Some(spawn_router(router).await);
-        nodes.network.bridge_key = Some(bridge_key.public().0);
+        nodes.network.withdraw = Some(spawn_router(router).await);
         let storage = SavedPendingStorage(Arc::new(MemoryStorage::new()));
         let (mut alice, _) = WalletService::create(
             nodes.network.clone(),
@@ -17042,8 +18033,8 @@ async fn withdrawal_publication_errors_keep_the_existing_payment_recoverable() {
             .await
             .unwrap(),
         );
-        nodes.network.bridge = Some(spawn_router(glass_node::bridge::router(bridge.clone())).await);
-        nodes.network.bridge_key = Some(key.public().0);
+        nodes.network.withdraw =
+            Some(spawn_router(glass_node::bridge::router(bridge.clone())).await);
         let storage = SavedPendingStorage(Arc::new(MemoryStorage::new()));
         let (mut alice, _) = WalletService::create(
             nodes.network.clone(),
@@ -17091,6 +18082,13 @@ async fn withdrawal_publication_errors_keep_the_existing_payment_recoverable() {
         assert_eq!(retry.history().len(), 1);
         assert_eq!(retry.wallet().withdrawal_key(id), Some(key));
         assert_eq!(retry.wallet().pending_sigil(), Some(&pending));
+        // No receipt, not ratcheted on: the claim has no handoff yet, which
+        // `wallet withdrawals` waits out rather than failing on.
+        glass_cli::wallet::claim_withdrawals(&mut retry, None, None)
+            .await
+            .unwrap();
+        assert!(!retry.withdrawals()[0].claimed());
+        assert!(bridge.records().is_empty());
         assert!(retry.publish().await.unwrap().resubmitted);
         assert_eq!(retry.wallet().pending_sigil(), Some(&pending));
         nodes.flush_and_scan().await;
@@ -17226,8 +18224,7 @@ async fn a_recorded_withdrawal_recovers_after_a_lost_acknowledgement_and_reload(
                 }
             },
         ));
-        nodes.network.bridge = Some(spawn_router(router).await);
-        nodes.network.bridge_key = Some(key.public().0);
+        nodes.network.withdraw = Some(spawn_router(router).await);
         let storage = FailNextSave {
             inner: SavedPendingStorage(Arc::new(MemoryStorage::new())),
             fail: Arc::new(AtomicBool::new(false)),
@@ -17346,6 +18343,29 @@ async fn withdrawal_polling_isolates_invalid_replies_and_checks_payouts() {
         B,
     );
     alice.mint(Value(30_000)).unwrap();
+    // The bridge the withdrawals are made for, and so the one asked after
+    // them.
+    let responses = Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+        String,
+        serde_json::Value,
+    >::new()));
+    let served = responses.clone();
+    nodes.network.withdraw = Some(
+        spawn_router(axum::Router::new().route(
+            "/claims/{key}",
+            axum::routing::get(move |Path(key): Path<String>| {
+                let response = served.lock().unwrap()[&key].clone();
+                async move {
+                    if response.is_null() {
+                        StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    } else {
+                        axum::Json(response).into_response()
+                    }
+                }
+            }),
+        ))
+        .await,
+    );
     let mut valid = std::collections::HashMap::new();
     for payment in 0..3 {
         let script = p2wpkh(payment + 1);
@@ -17357,6 +18377,8 @@ async fn withdrawal_polling_isolates_invalid_replies_and_checks_payouts() {
                     salt: [payment; 32],
                 },
                 Value(amount),
+                nodes.network.withdraw.clone().unwrap(),
+                bridge_key.public(),
             )
             .unwrap();
         let key = alice.withdrawal_key(u64::from(payment)).unwrap();
@@ -17373,25 +18395,7 @@ async fn withdrawal_polling_isolates_invalid_replies_and_checks_payouts() {
             }),
         );
     }
-    let responses = Arc::new(std::sync::Mutex::new(valid.clone()));
-    let served = responses.clone();
-    nodes.network.bridge = Some(
-        spawn_router(axum::Router::new().route(
-            "/claims/{key}",
-            axum::routing::get(move |Path(key): Path<String>| {
-                let response = served.lock().unwrap()[&key].clone();
-                async move {
-                    if response.is_null() {
-                        StatusCode::SERVICE_UNAVAILABLE.into_response()
-                    } else {
-                        axum::Json(response).into_response()
-                    }
-                }
-            }),
-        ))
-        .await,
-    );
-    nodes.network.bridge_key = Some(bridge_key.public().0);
+    *responses.lock().unwrap() = valid.clone();
     let original = alice.to_keyfile();
     for mode in [
         "wrong-key",
@@ -17570,8 +18574,7 @@ async fn a_gated_bridge_admits_one_withdrawal_per_token_from_a_post() {
             .unwrap(),
         )
     };
-    nodes.network.bridge = Some(spawn_router(glass_node::bridge::router(bridge.clone())).await);
-    nodes.network.bridge_key = Some(bridge_key.public().0);
+    nodes.network.withdraw = Some(spawn_router(glass_node::bridge::router(bridge.clone())).await);
 
     let (mut alice, _) = nodes.wallet().await;
     alice.mint(Value(20_000)).await.unwrap();
@@ -18523,8 +19526,7 @@ async fn a_withdrawal_that_cannot_be_saved_makes_no_coin_and_keeps_its_token() {
         .await
         .unwrap(),
     );
-    nodes.network.bridge = Some(spawn_router(glass_node::bridge::router(bridge.clone())).await);
-    nodes.network.bridge_key = Some(bridge_key.public().0);
+    nodes.network.withdraw = Some(spawn_router(glass_node::bridge::router(bridge.clone())).await);
 
     let fail = Arc::new(AtomicBool::new(false));
     let written = Arc::new(AtomicBool::new(false));
@@ -18640,9 +19642,7 @@ async fn a_wallet_made_on_another_network_is_not_opened() {
         marker: marker.into(),
         unbound_for_testing: false,
         explorer: None,
-        bridge: None,
-        bridge_key: None,
-        lightning: None,
+        withdraw: None,
         names: None,
     };
     let first = offline("5c05", 9);
@@ -18743,9 +19743,7 @@ async fn a_wallet_is_not_made_without_the_keys_its_network_identity_covers() {
         marker: "5c05".into(),
         unbound_for_testing: false,
         explorer: None,
-        bridge: None,
-        bridge_key: None,
-        lightning: None,
+        withdraw: None,
         names: None,
     };
     for incomplete in [
@@ -19694,8 +20692,7 @@ async fn add_bridge(nodes: &mut Nodes) {
         .await
         .unwrap(),
     );
-    nodes.network.bridge = Some(spawn_router(glass_node::bridge::router(bridge)).await);
-    nodes.network.bridge_key = Some(bridge_key.public().0);
+    nodes.network.withdraw = Some(spawn_router(glass_node::bridge::router(bridge)).await);
 }
 
 /// Alice, holding 10 000 and kept in the returned storage, after a

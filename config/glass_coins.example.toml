@@ -199,14 +199,12 @@ addr = "127.0.0.1:8130"
 enable = true
 # REST API bind address
 addr = "127.0.0.1:8150"
-# Bridge pubkey (x-only, hex): GET /status reports it, and a wallet checks
-# acknowledgements against the one it was told and keeps it with each
-# withdrawal. Checked against `secret` at startup when both are set.
-pubkey = "3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1"
 # The Lightning payout service's public URL (`glass lightning`, [lightning]
 # below), which GET /status names: a wallet is given the bridge's address
 # alone (`withdraw`) and finds both ways to withdraw from it. Unset, it is
-# http://<[lightning] addr>; the bridge refuses to start with neither.
+# http://<[lightning] addr>; the bridge refuses to start with neither, or
+# with a URL that is not an http or https base URL with a host, no query or
+# fragment, and at most 2048 bytes, which wallets would not use.
 lightning = "http://127.0.0.1:8160"
 # Acknowledgement-signing key (hex, 32 bytes); unset uses the demo key
 #secret = "3333333333333333333333333333333333333333333333333333333333333333"
@@ -292,7 +290,9 @@ keyfile = ".data/wallet.bin"
 #archive = "http://127.0.0.1:8100"
 #courier = "http://127.0.0.1:8110"
 #validator = "http://127.0.0.1:8120"
-#bridge = "http://127.0.0.1:8150"
+# Where the wallet withdraws: the bridge, whose status names its key and the
+# Lightning payout service; unset: [bridge] addr
+#withdraw = "http://127.0.0.1:8150"
 # The names service X handles are tipped through; unset: <faucet addr>/names
 # when [names] is enabled
 #names = "http://127.0.0.1:8140/names"

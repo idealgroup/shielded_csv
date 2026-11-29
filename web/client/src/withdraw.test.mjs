@@ -3,13 +3,19 @@ import { makeView, requireView, sameView, walletChanged } from "./wallet-view.js
 import test from "node:test";
 
 import {
-  RESERVED_MS, WITHDRAWAL_CHECK_MS, WITHDRAWAL_RETRY_MS, claimWithdrawals, createWithdrawalTokens, createWithdrawals, isPostAddress, l1Name, postIntent, postText,
+  MAX_BRIDGE_STATUS_BYTES, MAX_KEPT_GATES, RESERVED_MS, WITHDRAWAL_CHECK_MS, WITHDRAWAL_RETRY_MS, WITHDRAW_RECHECK_MS, claimWithdrawals, createWithdrawRails, createWithdrawalTokens, createWithdrawals, isPostAddress, l1Name, postIntent, postText,
   retryableWithdrawal, settleTokens, tokenLocks, unsettledWithdrawal, withdrawWithTokens, withdrawPrompt, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal,
 } from "./withdraw.js";
 
 function memory() {
   const map = new Map();
-  return { getItem: (k) => map.get(k) ?? null, setItem: (k, v) => map.set(k, v) };
+  return {
+    getItem: (k) => map.get(k) ?? null,
+    setItem: (k, v) => map.set(k, String(v)),
+    removeItem: (k) => map.delete(k),
+    key: (i) => [...map.keys()][i] ?? null,
+    get length() { return map.size; },
+  };
 }
 
 test("a recorded Bitcoin payout ends withdrawal polling", () => {
@@ -38,6 +44,18 @@ test("tokens are handed out once each, and stay used across a second claim of th
   assert.equal(store.take("me", gate), "t2");
   assert.equal(store.take("me", gate), null);
   assert.equal(store.post("me", gate), POST);
+});
+
+test("updating a gate's batch preserves used and in-flight tokens", () => {
+  const store = createWithdrawalTokens({ storage: memory() });
+  store.save("me", gate, POST, ["used", "in-flight"]);
+  store.take("me", gate);
+  store.take("me", gate, { reserve: true });
+  const before = store.reserved("me", gate);
+  store.save("me", gate, POST, ["used", "in-flight", "new"]);
+  assert.deepEqual(store.reserved("me", gate), before);
+  assert.equal(store.take("me", gate), "new");
+  assert.equal(store.take("me", gate), null);
 });
 
 test("another wallet or another epoch holds none of them", () => {
@@ -331,6 +349,431 @@ test("recovery stops when the tokens run out, and gives back one nothing took", 
   assert.equal(kept.left("me", gate), 1);
 });
 
+// After the network's bridge moves from A to B, a withdrawal made at A is
+// claimed at A, and B's tokens are no good there: they are never taken for
+// it, nor offered to it, and it waits for a token of A's own.
+test("a withdrawal at another bridge is offered none of the current bridge's tokens", async () => {
+  const atA = { ...gate, issuer: "https://a.example", key: "aa" };
+  const atB = { ...gate, issuer: "https://b.example", key: "bb" };
+  const store = createWithdrawalTokens({ storage: memory() });
+  store.save("me", atB, POST, ["b0", "b1", "b2"]);
+  const offered = [];
+  const asked = [];
+  const list = await claimWithdrawals({
+    list: async (token, id) => {
+      offered.push([token ?? null, id ?? null]);
+      return [{ id: 4, bridge: "https://a.example", state: "unclaimed", needs_token: true, token_tried: false }];
+    },
+    gate: async (withdrawal) => (asked.push(withdrawal.bridge), { gate: withdrawal.bridge === "https://a.example" ? atA : atB, owner: "me" }),
+    tokens: store,
+  });
+  assert.deepEqual(asked, ["https://a.example"], "the gate is asked of the withdrawal's own bridge");
+  assert.deepEqual(offered, [[null, null]], "nothing is offered");
+  assert.equal(list[0].needs_token, true, "it waits");
+  assert.equal(store.left("me", atB), 3, "and none of B's tokens is taken");
+  // Even one gate apart in its key alone: another bridge's tokens.
+  assert.equal(store.left("me", { ...atB, key: "cc" }), 0);
+});
+
+test("saving one gate's tokens leaves another gate's count, spent and reserved marks as they were", () => {
+  const atA = { ...gate, issuer: "https://a.example", key: "aa" };
+  const atB = { ...gate, issuer: "https://b.example", key: "bb" };
+  const storage = memory();
+  const store = createWithdrawalTokens({ storage });
+  store.save("me", atA, POST, ["a0", "a1", "a2", "a3"]);
+  assert.equal(store.take("me", atA), "a0");
+  assert.equal(store.take("me", atA, { reserve: true, now: 1000 }), "a1");
+  store.save("me", atB, "https://x.com/b/status/2", ["b0", "b1"]);
+  assert.equal(store.left("me", atA), 2);
+  assert.deepEqual(store.reserved("me", atA).map(({ token, at }) => ({ token, at })), [{ token: "a1", at: 1000 }]);
+  assert.equal(store.post("me", atA), POST);
+  assert.equal(store.left("me", atB), 2);
+  // A store loading afresh, a page reloaded, finds both.
+  const reloaded = createWithdrawalTokens({ storage });
+  assert.equal(reloaded.take("me", atA), "a2");
+  assert.equal(reloaded.take("me", atB), "b0");
+  // Another wallet restored in this browser keeps its own, and leaves these.
+  reloaded.save("you", atA, "https://x.com/c/status/3", ["c0"]);
+  assert.equal(reloaded.left("me", atA), 1);
+  assert.equal(reloaded.left("you", atA), 1);
+});
+
+test("two gates differing in their key alone are kept apart", () => {
+  const one = { ...gate, key: "02aa" };
+  const two = { ...gate, key: "02bb" };
+  const store = createWithdrawalTokens({ storage: memory() });
+  store.save("me", one, POST, ["a0", "a1"]);
+  store.save("me", two, POST, ["b0"]);
+  assert.equal(store.left("me", one), 2);
+  assert.equal(store.left("me", two), 1);
+  assert.equal(store.take("me", two), "b0");
+  assert.equal(store.take("me", two), null);
+  assert.equal(store.take("me", one), "a0");
+});
+
+test("the one record browsers once kept is still read, and survives a save for another gate", () => {
+  const atA = { ...gate, key: "02aa" };
+  const atB = { ...gate, issuer: "https://b.example", key: "02bb" };
+  const storage = memory();
+  // Kept before the gate's key was recorded: it matches on issuer and epoch.
+  storage.setItem("glass_withdrawal_tokens", JSON.stringify({ owner: "me", issuer: gate.issuer, epoch: gate.epoch, post: POST, tokens: ["t0", "t1", "t2"], spent: { t0: true, t1: true }, reserved: { t1: { at: 7 } } }));
+  const store = createWithdrawalTokens({ storage });
+  assert.equal(store.left("me", atA), 1);
+  assert.equal(store.left("you", atA), 0, "only for its own wallet");
+  assert.equal(store.left("me", { ...atA, epoch: "two" }), 0, "and its own epoch");
+  store.save("me", atB, POST, ["b0"]);
+  assert.equal(store.left("me", atA), 1, "another gate's save leaves it");
+  assert.deepEqual(store.reserved("me", atA), [{ token: "t1", at: 7 }]);
+  // Written for its gate, it moves to that gate's own record, marks and all,
+  // and no longer stands for a gate under another key.
+  assert.equal(store.take("me", atA), "t2");
+  assert.equal(storage.getItem("glass_withdrawal_tokens"), null);
+  assert.equal(store.left("me", atA), 0);
+  assert.deepEqual(store.reserved("me", atA), [{ token: "t1", at: 7 }]);
+  assert.equal(store.left("me", { ...atA, key: "02cc" }), 0);
+  assert.equal(store.left("me", atB), 1);
+});
+
+test("a wallet keeps a bounded number of used-up gates, dropping the one saved longest ago", () => {
+  const storage = memory();
+  const store = createWithdrawalTokens({ storage });
+  const gateN = (n) => ({ ...gate, epoch: `e${n}`, key: "02aa" });
+  const post = (n) => `https://x.com/me/status/${n}`;
+  store.save("you", gateN(0), post(0), ["y0"], { now: 0 });
+  store.take("you", gateN(0));
+  // Every gate's one token is used, with no reservation left.
+  for (let n = 0; n <= MAX_KEPT_GATES; n++) {
+    store.save("me", gateN(n), post(n), [`t${n}`], { now: 10 + n });
+    store.take("me", gateN(n));
+  }
+  assert.equal(store.post("me", gateN(0)), null, "the oldest is dropped");
+  for (let n = 1; n <= MAX_KEPT_GATES; n++) assert.equal(store.post("me", gateN(n)), post(n));
+  assert.equal(store.post("you", gateN(0)), post(0), "another wallet's are not counted against it");
+  // Saving a gate's tokens again keeps it among the newest.
+  store.save("me", gateN(1), post(1), ["t1"], { now: 100 });
+  store.save("me", gateN(99), post(99), ["t99"], { now: 101 });
+  assert.equal(store.post("me", gateN(1)), post(1));
+  assert.equal(store.post("me", gateN(2)), null);
+});
+
+// A gate with an unused token, or a token reserved for a withdrawal being
+// made, still has something a waiting withdrawal needs: it outlasts any
+// number of gates saved since, with its post, and used-up ones go instead.
+test("a gate with an unused or reserved token is never dropped for newer gates", () => {
+  const store = createWithdrawalTokens({ storage: memory() });
+  const gateN = (n) => ({ ...gate, epoch: `e${n}`, key: "02aa" });
+  const post = (n) => `https://x.com/me/status/${n}`;
+  // The oldest keeps a spare token; the next has its only token reserved.
+  store.save("me", gateN(0), post(0), ["s0", "s1"], { now: 1 });
+  assert.equal(store.take("me", gateN(0)), "s0");
+  store.save("me", gateN(1), post(1), ["r0"], { now: 2 });
+  assert.equal(store.take("me", gateN(1), { reserve: true, now: 7 }), "r0");
+  for (let n = 2; n < 2 * MAX_KEPT_GATES; n++) {
+    store.save("me", gateN(n), post(n), [`t${n}`], { now: 10 + n });
+    store.take("me", gateN(n));
+  }
+  assert.equal(store.left("me", gateN(0)), 1, "the spare token is kept");
+  assert.equal(store.post("me", gateN(0)), post(0));
+  assert.deepEqual(store.reserved("me", gateN(1)).map(({ token, at }) => ({ token, at })), [{ token: "r0", at: 7 }], "the reservation is kept");
+  assert.equal(store.post("me", gateN(1)), post(1));
+  assert.equal(store.post("me", gateN(2)), null, "a used-up gate went instead");
+  assert.equal(store.post("me", gateN(2 * MAX_KEPT_GATES - 1)), post(2 * MAX_KEPT_GATES - 1));
+  // Gates that all still hold a token are all kept, past the bound.
+  const spare = createWithdrawalTokens({ storage: memory() });
+  for (let n = 0; n < 2 * MAX_KEPT_GATES; n++) spare.save("me", gateN(n), post(n), [`t${n}`], { now: n });
+  for (let n = 0; n < 2 * MAX_KEPT_GATES; n++) assert.equal(spare.left("me", gateN(n)), 1);
+});
+
+// Recovery offers a gate's last token and, while the wallet is still
+// answering, tokens are saved for enough other gates to drop used-up
+// records. The token in flight is reserved and held, so its gate's record
+// stays, and an answer that it was not given finds the record to give it
+// back to, post and all.
+test("a token offered in recovery keeps its gate's record until the wallet answers", async () => {
+  const store = createWithdrawalTokens({ storage: memory() });
+  const gateN = (n) => ({ ...gate, epoch: `e${n}`, key: "02aa" });
+  const post = (n) => `https://x.com/me/status/${n}`;
+  store.save("me", gateN(0), post(0), ["last"], { now: 1 });
+  const waiting = { id: 1, bridge: "https://bridge.test", state: "unclaimed", needs_token: true, token_tried: false };
+  const held = [];
+  let answers = 0;
+  const run = (answer) => claimWithdrawals({
+    list: async (token) => {
+      if (!token) return [waiting];
+      answers++;
+      assert.deepEqual(store.reserved("me", gateN(0)).map((r) => r.token), ["last"], "reserved while offered");
+      assert.deepEqual(held, ["last"], "and held");
+      for (let n = 1; n <= 2 * MAX_KEPT_GATES; n++) {
+        store.save("me", gateN(n), post(n), [`t${n}`], { now: 10 + n });
+        store.take("me", gateN(n));
+      }
+      return answer();
+    },
+    gate: async () => ({ gate: gateN(0), owner: "me" }),
+    tokens: store,
+    hold: async (token, fn) => {
+      held.push(token);
+      try { return await fn(); } finally { held.pop(); }
+    },
+  });
+  // The wallet did not give the token to the withdrawal: it is unused again.
+  await run(() => [waiting]);
+  assert.equal(answers, 1);
+  assert.deepEqual(held, []);
+  assert.equal(store.left("me", gateN(0)), 1);
+  assert.deepEqual(store.reserved("me", gateN(0)), []);
+  assert.equal(store.post("me", gateN(0)), post(0));
+  // The wallet does not answer: the token stays reserved, for the wallet's
+  // record to settle, and the record with it.
+  await assert.rejects(run(() => { throw new Error("no answer"); }), /no answer/);
+  assert.deepEqual(held, []);
+  assert.equal(store.left("me", gateN(0)), 0);
+  assert.deepEqual(store.reserved("me", gateN(0)).map((r) => r.token), ["last"]);
+  assert.equal(store.post("me", gateN(0)), post(0));
+  await settleTokens({ tokens: store, owner: "me", gate: gateN(0), used: async () => false, held: async () => false });
+  assert.equal(store.left("me", gateN(0)), 1);
+  // The wallet gave it to the withdrawal: used, with no reservation left.
+  await run(() => [{ ...waiting, state: "acknowledged", needs_token: false, token_tried: true }]);
+  assert.equal(store.left("me", gateN(0)), 0);
+  assert.deepEqual(store.reserved("me", gateN(0)), []);
+});
+
+// Two tabs share one gate's record. A write reads the record and writes it
+// back whole, so each is made under the tabs' lock: another tab that takes
+// a token while a claim is being settled, or a withdrawal finished, waits
+// for that write, and its reservation is not written over.
+test("settling a token does not write over a token another tab takes meanwhile", async () => {
+  // The tabs' lock: one holder at a time, the rest in turn. A free lock
+  // runs its holder at once, as a write outside any lock would run.
+  const mutex = () => {
+    let held = false;
+    const queue = [];
+    const next = () => {
+      const job = queue.shift();
+      if (job) job();
+      else held = false;
+    };
+    return (fn) => new Promise((resolve, reject) => {
+      const run = () => Promise.resolve().then(fn).then(resolve, reject).finally(next);
+      const now = () => {
+        let result;
+        try { result = fn(); } catch (e) { reject(e); next(); return; }
+        Promise.resolve(result).then(resolve, reject).finally(next);
+      };
+      if (held) queue.push(run);
+      else { held = true; now(); }
+    });
+  };
+  // The other tab takes a token just after this tab next reads the record,
+  // before it can write back what it read.
+  const shared = (onRead) => {
+    const storage = memory();
+    const getItem = (k) => {
+      const value = storage.getItem(k);
+      onRead.fire();
+      return value;
+    };
+    return { ...storage, get length() { return storage.length; }, getItem };
+  };
+  const scenario = async (settle) => {
+    const onRead = { armed: false, taken: null, fire() { if (this.armed) { this.armed = false; this.taken = this.take(); } } };
+    const storage = shared(onRead);
+    const lock = mutex();
+    const mine = createWithdrawalTokens({ storage });
+    const theirs = createWithdrawalTokens({ storage });
+    mine.save("me", gate, POST, ["t0", "t1"]);
+    onRead.take = () => lock(() => theirs.take("me", gate, { reserve: true, now: 5 }));
+    await settle({ mine, lock, arm: () => { onRead.armed = true; } });
+    assert.equal(await onRead.taken, "t1", "the other tab is given the next token");
+    assert.deepEqual(mine.reserved("me", gate).map(({ token, at }) => ({ token, at })), [{ token: "t1", at: 5 }], "and keeps its reservation");
+    assert.equal(mine.left("me", gate), 0);
+    assert.equal(await lock(() => mine.take("me", gate)), null, "which is not handed out again");
+  };
+  const waiting = { id: 1, bridge: "https://bridge.test", state: "unclaimed", needs_token: true, token_tried: false };
+  // A recovery claim the wallet gave the token to.
+  await scenario(({ mine, lock, arm }) => claimWithdrawals({
+    list: async (token) => {
+      if (!token) return [waiting];
+      arm();
+      return [{ ...waiting, state: "acknowledged", needs_token: false, token_tried: true }];
+    },
+    gate: async () => ({ gate, owner: "me" }),
+    tokens: mine,
+    lock,
+  }));
+  // A withdrawal made with the token.
+  await scenario(({ mine, lock, arm }) => withdrawWithTokens({
+    withdraw: async () => (arm(), { id: 9 }),
+    used: async () => true,
+    tokens: mine,
+    owner: "me",
+    gate,
+    lock,
+  }));
+  // The wallet's record settling a token it used.
+  await scenario(async ({ mine, lock, arm }) => {
+    assert.equal(await lock(() => mine.take("me", gate)), "t0");
+    await settleTokens({ tokens: mine, owner: "me", gate, used: async (token) => token === "t0" && (arm(), true), lock, held: async () => true });
+  });
+});
+
+// Another tab gives its reserved token to a withdrawal and closes before
+// saying so, after this tab's first look at the wallet's record. The
+// reservation is then idle, but the wallet is asked again before anything
+// is given back, and the token it has recorded stays used.
+test("a reservation is settled by what the wallet says after it is seen idle", async () => {
+  const store = createWithdrawalTokens({ storage: memory() });
+  store.save("me", gate, POST, ["t0", "t1"]);
+  assert.equal(store.take("me", gate, { reserve: true, now: 5 }), "t0");
+  // The other tab: holding the token while the wallet is first asked, then
+  // the wallet records it and the page is gone.
+  let recorded = false;
+  let asked = 0;
+  const used = async (token) => {
+    const answer = token === "t0" && recorded;
+    if (token === "t1" && ++asked === 1) recorded = true;
+    return answer;
+  };
+  await settleTokens({ tokens: store, owner: "me", gate, used, held: async () => !recorded });
+  assert.deepEqual(store.reserved("me", gate), []);
+  assert.equal(store.left("me", gate), 1, "the recorded token is not given back");
+  assert.equal(store.take("me", gate), "t1");
+
+  // A reservation made afresh while the wallet was being asked is another
+  // reservation: an answer about the old one does not give it back.
+  const again = createWithdrawalTokens({ storage: memory() });
+  again.save("me", gate, POST, ["t0"]);
+  assert.equal(again.take("me", gate, { reserve: true, now: 5 }), "t0");
+  let calls = 0;
+  let recordedAgain = false;
+  await settleTokens({
+    tokens: again, owner: "me", gate,
+    used: async () => {
+      const answer = recordedAgain;
+      if (++calls === 2) {
+        // The old read finishes after another tab reserves the token in
+        // the same clock tick, persists its claim and closes.
+        again.release("me", gate, "t0");
+        again.take("me", gate, { reserve: true, now: 5 });
+        recordedAgain = true;
+      }
+      return answer;
+    },
+    held: async () => false,
+  });
+  assert.equal(again.reserved("me", gate).length, 1);
+  assert.equal(again.left("me", gate), 0);
+});
+
+// Two withdrawals wait at different bridges, each with tokens kept for its
+// own gate: each is offered its own gate's token, not the other's.
+test("recovery gives each waiting withdrawal a token of its own gate", async () => {
+  const atA = { ...gate, issuer: "https://a.example", key: "aa" };
+  const atB = { ...gate, issuer: "https://b.example", key: "bb" };
+  const store = createWithdrawalTokens({ storage: memory() });
+  store.save("me", atA, POST, ["a0", "a1"]);
+  store.save("me", atB, "https://x.com/b/status/2", ["b0", "b1"]);
+  const bridges = { 4: "https://a.example", 5: "https://b.example" };
+  const state = { 4: "unclaimed", 5: "unclaimed" };
+  const offered = [];
+  const list = await claimWithdrawals({
+    list: async (token, id) => {
+      if (token) {
+        offered.push([token, id]);
+        state[id] = "acknowledged";
+      }
+      return [4, 5].map((n) => ({ id: n, bridge: bridges[n], state: state[n], needs_token: state[n] === "unclaimed", token_tried: token != null && n === id }));
+    },
+    gate: async (withdrawal) => ({ gate: withdrawal.bridge === "https://a.example" ? atA : atB, owner: "me" }),
+    tokens: store,
+  });
+  assert.deepEqual(offered, [["a0", 4], ["b0", 5]]);
+  assert.ok(list.every((w) => w.state === "acknowledged"));
+  assert.equal(store.left("me", atA), 1);
+  assert.equal(store.left("me", atB), 1);
+});
+
+// Two withdrawals wait at different bridges: each is given tokens of its
+// own bridge's gate, named, and the one whose bridge has none kept here
+// costs nothing.
+test("a kept token is offered to one named withdrawal, of its own bridge's gate", async () => {
+  const atA = { ...gate, issuer: "https://a.example", key: "aa" };
+  const atB = { ...gate, issuer: "https://b.example", key: "bb" };
+  const store = createWithdrawalTokens({ storage: memory() });
+  store.save("me", atB, POST, ["b0", "b1"]);
+  const offered = [];
+  const state = { 4: "unclaimed", 5: "unclaimed" };
+  const bridges = { 4: "https://a.example", 5: "https://b.example" };
+  const list = await claimWithdrawals({
+    list: async (token, id) => {
+      offered.push([token ?? null, id ?? null]);
+      // The wallet gives the token to the named withdrawal alone; B takes it.
+      if (token) {
+        assert.equal(bridges[id], "https://b.example", "only a withdrawal at B is offered B's token");
+        state[id] = "acknowledged";
+      }
+      return [4, 5].map((id2) => ({ id: id2, bridge: bridges[id2], state: state[id2], needs_token: state[id2] === "unclaimed", token_tried: token != null && id2 === id }));
+    },
+    gate: async (withdrawal) => ({ gate: withdrawal.bridge === "https://a.example" ? atA : atB, owner: "me" }),
+    tokens: store,
+  });
+  assert.deepEqual(offered, [[null, null], ["b0", 5]]);
+  assert.equal(list.find((w) => w.id === 5).state, "acknowledged");
+  assert.equal(list.find((w) => w.id === 4).needs_token, true);
+  assert.equal(store.left("me", atB), 1);
+});
+
+test("the wallet is asked with the withdrawal named, as the wasm takes it", async () => {
+  const installed = { wallet: { ...sdkWallet("wallet-a"), bridge_status: async (...args) => (installed.wallet.calls.push(["status", ...args]), { gate: null }) } };
+  const withdrawals = createWithdrawals({ ...turns(installed), rails: { available: true } });
+  const view = viewAt("wallet-a");
+  await withdrawals.list(view, "t0", "4");
+  await withdrawals.list(view, undefined, "4");
+  await withdrawals.list(view);
+  assert.equal((await withdrawals.status(view, "4")).payment, "4");
+  assert.equal((await withdrawals.status(view)).payment, undefined);
+  await withdrawals.tokens(view, gate, POST, "4");
+  await withdrawals.tokens(view, gate, POST);
+  assert.deepEqual(installed.wallet.calls, [
+    ["withdrawals", "t0", 4n],
+    ["withdrawals", undefined, undefined],
+    ["withdrawals", undefined, undefined],
+    ["status", 4n],
+    ["status", undefined],
+    ["tokens", gate, POST, 4n],
+    ["tokens", gate, POST, undefined],
+  ]);
+});
+
+// The gate's answer is also the wallet's check of the key kept with a
+// withdrawal, so one withdrawal refused at an address (made under a key the
+// bridge no longer reports) does not stand for another made there since.
+test("a withdrawal refused its gate leaves another at the same address its token", async () => {
+  const gate = { issuer: "bridge.test", epoch: "1", key: "02aa", tokens: 2 };
+  const store = createWithdrawalTokens({ storage: memory() });
+  store.save("me", gate, POST, ["t0", "t1"]);
+  const waiting = (id, more = {}) => ({ id, bridge: "https://bridge.test", state: "unclaimed", needs_token: true, token_tried: false, ...more });
+  const offered = [];
+  const asked = [];
+  const list = await claimWithdrawals({
+    list: async (token, id) => {
+      if (token) offered.push([token, id]);
+      return [waiting(1), token && id === 2 ? waiting(2, { state: "acknowledged", needs_token: false, token_tried: true }) : waiting(2)];
+    },
+    gate: async (withdrawal) => {
+      asked.push(withdrawal.id);
+      if (withdrawal.id === 1) throw new Error("the bridge no longer reports the key");
+      return { gate, owner: "me" };
+    },
+    tokens: store,
+  });
+  assert.deepEqual(asked, [1, 2], "each waiting withdrawal is asked for");
+  assert.deepEqual(offered, [["t0", 2]]);
+  assert.equal(list.find((w) => w.id === 1).needs_token, true);
+  assert.equal(list.find((w) => w.id === 2).state, "acknowledged");
+  assert.equal(store.left("me", gate), 1);
+});
+
 test("nothing is asked of the gate when no claim needs a token", async () => {
   let gated = 0;
   const list = await claimWithdrawals({
@@ -379,7 +822,7 @@ test("the default post says what is done and where to, the code, the required wo
   assert.equal(intent.origin + intent.pathname, "https://x.com/intent/post");
   assert.equal(intent.searchParams.get("text"), text);
   assert.equal(intent.searchParams.get("url"), "https://wallet.example/");
-  assert.equal(createWithdrawals({ serialized: (fn) => fn(), requireWallet: () => null, available: true, chain: "main" }).l1, "mainnet");
+  assert.equal(createWithdrawals({ serialized: (fn) => fn(), requireWallet: () => null, rails: { available: true }, chain: "main" }).l1, "mainnet");
 });
 
 test("a post address is recognised as the bridge reads one", () => {
@@ -478,14 +921,14 @@ function sdkWallet(identity, instance = "copy-1") {
 
 test("a withdrawal passes its amount as a bigint, asking the ledger for no wait", async () => {
   const installed = { wallet: sdkWallet("wallet-a") };
-  const withdrawals = createWithdrawals({ ...turns(installed), available: true });
+  const withdrawals = createWithdrawals({ ...turns(installed), rails: { available: true } });
   await withdrawals.withdraw(viewAt("wallet-a"), "bc1qexample", 12345, null);
   assert.deepEqual(installed.wallet.calls, [["withdraw", "bc1qexample", 12345n, undefined, 0, false]]);
 });
 
 test("an address's script type is the wallet's, and the bridge's fees come with its status", async () => {
   const installed = { wallet: sdkWallet("wallet-a") };
-  const withdrawals = createWithdrawals({ ...turns(installed), available: true });
+  const withdrawals = createWithdrawals({ ...turns(installed), rails: { available: true } });
   assert.equal(await withdrawals.addressType("bc1pexample"), "p2tr");
   assert.equal(await withdrawals.addressType("not-an-address"), undefined);
   assert.deepEqual((await withdrawals.status(viewAt("wallet-a"))).fees, { p2tr: 154 });
@@ -497,12 +940,248 @@ test("Withdraw asks for the destinations the network pays out to", () => {
   assert.equal(withdrawPrompt({ onchain: false, lightning: true }), "Enter a Lightning invoice or Lightning address");
 });
 
+// Withdraw is offered where the network names a bridge, and goes only when
+// the bridge answers without one of the two ways to withdraw; a bridge that
+// cannot be reached, or answers an error, hides nothing.
+// A stand-in for the wallet's reading of a status (`usable_bridge_status`):
+// both named, and nothing more.
+const named = (value) => typeof value === "string" && value.length > 0;
+const usable = (body) => {
+  const status = JSON.parse(body);
+  return named(status?.bridge) && named(status?.lightning);
+};
+
+test("Withdraw is offered unless the bridge's status lacks a way to withdraw", async () => {
+  const full = { bridge: "ab".repeat(32), lightning: "https://pay.test/lightning", depth: 1 };
+  const answering = (answer) => async (url, options) => {
+    assert.equal(url, "https://bridge.test/status");
+    assert.ok(options.signal instanceof AbortSignal);
+    return answer();
+  };
+  const json = (body, status = 200) => () => new Response(JSON.stringify(body), { status });
+  for (const [name, answer, available] of [
+    ["both named", json(full), true],
+    ["no Lightning payout service", json({ ...full, lightning: undefined }), false],
+    ["an empty Lightning payout service", json({ ...full, lightning: "" }), false],
+    ["no bridge key", json({ ...full, bridge: undefined }), false],
+    ["an error", json({ depth: 1 }, 503), true],
+    ["not JSON", () => new Response("down"), true],
+    ["unreachable", () => { throw new TypeError("fetch failed"); }, true],
+  ]) {
+    const rails = createWithdrawRails({ url: "https://bridge.test/", fetch: answering(answer), usable });
+    let heard = 0;
+    rails.subscribe(() => heard++);
+    assert.equal(rails.available, true, `${name}: offered before the bridge answers`);
+    await rails.check();
+    assert.equal(rails.available, available, name);
+    assert.equal(heard, available ? 0 : 1, name);
+    // Both rails follow it, together.
+    const turn = { serialized: (fn) => fn(), requireWallet: () => null };
+    assert.equal(createWithdrawals({ ...turn, rails, chain: "test" }).available, available, name);
+  }
+  // No bridge named: nothing is offered and nothing is asked.
+  const none = createWithdrawRails({ url: undefined, fetch: () => assert.fail("nothing to ask") });
+  await none.check();
+  assert.equal(none.available, false);
+  // A bridge that names both again is offered again.
+  let answer = json({ ...full, lightning: undefined });
+  const rails = createWithdrawRails({ url: "https://bridge.test", fetch: (url, options) => answering(answer)(url, options), usable });
+  await rails.check();
+  assert.equal(rails.available, false);
+  answer = json(full);
+  await rails.check();
+  assert.equal(rails.available, true);
+});
+
+// The browser offers Withdraw by the wallet's own reading of the status
+// (`usable`, the wasm's `usable_bridge_status`), not by whether the
+// Lightning URL is a non-empty string: a URL the wallet refuses for both
+// routes stops Withdraw, and withdrawals already made are still followed.
+test("a status the wallet refuses stops Withdraw, while withdrawals made are still followed", async () => {
+  const status = { bridge: "ab".repeat(32), lightning: "https://#payout", depth: 1 };
+  const read = [];
+  const rails = createWithdrawRails({
+    url: "https://bridge.test",
+    fetch: async () => new Response(JSON.stringify(status)),
+    usable: async (body) => (read.push(JSON.parse(body)), JSON.parse(body).lightning !== "https://#payout"),
+  });
+  await rails.check();
+  assert.deepEqual(read, [status], "the wallet is given the status as the bridge sent it");
+  assert.equal(rails.available, false);
+  assert.equal(rails.configured, true);
+  // The wallet's reader not to be had (its wasm did not load): as a bridge
+  // not reached, nothing is hidden, and each way says so when used.
+  const unloaded = createWithdrawRails({ url: "https://bridge.test", fetch: async () => new Response(JSON.stringify(status)), usable: async () => { throw new Error("no wasm"); } });
+  await unloaded.check();
+  assert.equal(unloaded.available, true);
+  // With no reader given, no status counts as usable.
+  const unread = createWithdrawRails({ url: "https://bridge.test", fetch: async () => new Response(JSON.stringify({ ...status, lightning: "https://pay.test" })) });
+  await unread.check();
+  assert.equal(unread.available, false);
+});
+
+// A bridge that answered with a status the wallet refuses is asked again
+// while Withdraw is hidden, not more often than the recheck interval, and
+// Withdraw comes back once its answer is usable; a bridge whose answer was
+// usable is not asked again.
+test("a bridge put right after a refused status brings Withdraw back without a reload", async () => {
+  const good = { bridge: "ab".repeat(32), lightning: "https://pay.test/lightning", depth: 1 };
+  let status = { bridge: "ab".repeat(32), depth: 1 };
+  let asked = 0;
+  let at = 1_000_000;
+  const rails = createWithdrawRails({
+    url: "https://bridge.test",
+    fetch: async () => (asked++, new Response(JSON.stringify(status))),
+    usable: async (body) => typeof JSON.parse(body).lightning === "string",
+    clock: () => at,
+  });
+  let heard = 0;
+  rails.subscribe(() => heard++);
+  await rails.check();
+  assert.equal(rails.available, false);
+  assert.equal(heard, 1);
+  // Still refused: asked once, then not again until the interval is over.
+  await rails.recheck();
+  await rails.recheck();
+  assert.equal(asked, 2);
+  assert.equal(rails.available, false);
+  status = good;
+  at += WITHDRAW_RECHECK_MS - 1;
+  await rails.recheck();
+  assert.equal(asked, 2, "not before the interval is over");
+  at += 1;
+  // Two at once ask once.
+  await Promise.all([rails.recheck(), rails.recheck()]);
+  assert.equal(asked, 3);
+  assert.equal(rails.available, true);
+  assert.equal(heard, 2, "the page is told Withdraw is back");
+  // Offered again: nothing more is asked.
+  at += 10 * WITHDRAW_RECHECK_MS;
+  await rails.recheck();
+  assert.equal(asked, 3);
+  // A bridge that answered well from the start is never asked again, and
+  // nor is anything asked where no bridge is named.
+  const fine = createWithdrawRails({ url: "https://bridge.test", fetch: async () => (asked++, new Response(JSON.stringify(good))), usable: async () => true });
+  await fine.check();
+  await fine.recheck();
+  assert.equal(asked, 4);
+  await createWithdrawRails({ url: undefined, fetch: async () => assert.fail("nothing to ask") }).recheck();
+});
+
+test("a backwards wall-clock correction does not postpone bridge recovery", async (t) => {
+  let wall = 100_000;
+  let elapsed = 0;
+  let usable = false;
+  t.mock.method(Date, "now", () => wall);
+  t.mock.method(performance, "now", () => elapsed);
+  const rails = createWithdrawRails({
+    url: "https://bridge.test",
+    fetch: async () => new Response("{}"),
+    usable: () => usable,
+  });
+  await rails.check();
+  await rails.recheck();
+  assert.equal(rails.available, false);
+  wall -= 3_600_000;
+  elapsed += WITHDRAW_RECHECK_MS;
+  usable = true;
+  await rails.recheck();
+  assert.equal(rails.available, true);
+});
+
+// A status longer than the wallet reads is one every withdrawal refuses, so
+// it stops Withdraw however well it parses, and it is read only as far as
+// the limit; a status of exactly the limit is read and judged as any other.
+test("a status longer than the wallet reads stops Withdraw without being read whole", async () => {
+  const full = JSON.stringify({ bridge: "ab".repeat(32), lightning: "https://pay.test/lightning", depth: 1 });
+  const encoder = new TextEncoder();
+  // `full` with spaces before its closing brace, to `length` bytes, served
+  // in 4 KiB chunks; `pulled` counts the bytes the reader asked for.
+  const streamed = (length) => {
+    const bytes = encoder.encode(`${full.slice(0, -1)}${" ".repeat(length - full.length)}}`);
+    assert.equal(bytes.byteLength, length);
+    const served = { pulled: 0, cancelled: false };
+    let at = 0;
+    const body = new ReadableStream({
+      pull(controller) {
+        if (at >= bytes.byteLength) return controller.close();
+        const chunk = bytes.slice(at, at + 4096);
+        at += chunk.byteLength;
+        served.pulled += chunk.byteLength;
+        controller.enqueue(chunk);
+      },
+      cancel() { served.cancelled = true; },
+    }, { highWaterMark: 0 });
+    return { response: new Response(body), served };
+  };
+  const judged = [];
+  const railsFor = (response) => createWithdrawRails({
+    url: "https://bridge.test",
+    fetch: async () => response,
+    usable: (body) => (judged.push(body.length), usable(body)),
+  });
+  const over = streamed(16 * MAX_BRIDGE_STATUS_BYTES);
+  const refused = railsFor(over.response);
+  await refused.check();
+  assert.equal(refused.available, false);
+  assert.equal(refused.configured, true);
+  assert.deepEqual(judged, [], "the wallet is not asked about a status it would not read");
+  assert.ok(over.served.pulled <= MAX_BRIDGE_STATUS_BYTES + 4096, `read ${over.served.pulled} bytes`);
+  assert.ok(over.served.cancelled, "the rest of the body is let go");
+  // One byte over the limit is over it.
+  const just = railsFor(streamed(MAX_BRIDGE_STATUS_BYTES + 1).response);
+  await just.check();
+  assert.equal(just.available, false);
+  // At the limit, the status is read and judged.
+  const at = railsFor(streamed(MAX_BRIDGE_STATUS_BYTES).response);
+  await at.check();
+  assert.equal(at.available, true);
+  assert.deepEqual(judged, [MAX_BRIDGE_STATUS_BYTES]);
+  // A response without a body stream is not read at all, whatever length
+  // it declares: nothing would bound the read. The bridge counts as not
+  // having answered, so Withdraw stays and each way says so when used.
+  for (const declared of [8, undefined]) {
+    const rails = railsFor({
+      ok: true,
+      headers: new Headers(declared ? { "content-length": String(declared) } : {}),
+      arrayBuffer: async () => assert.fail("a body with no stream is not read"),
+      text: async () => assert.fail("a body with no stream is not read"),
+      json: async () => assert.fail("a body with no stream is not read"),
+    });
+    await rails.check();
+    assert.equal(rails.available, true, `declared: ${declared}`);
+  }
+  assert.deepEqual(judged, [MAX_BRIDGE_STATUS_BYTES], "the wallet is asked about none of them");
+});
+
+// Withdrawals already made are followed wherever the network names a
+// bridge: a status without the Lightning payout service, or none at all,
+// stops new withdrawals but not the claims of coins already spent.
+test("withdrawals already made are followed while new ones are not offered", async () => {
+  const lacking = async () => new Response(JSON.stringify({ bridge: "ab".repeat(32), depth: 1 }));
+  const rails = createWithdrawRails({ url: "https://bridge.test", fetch: lacking, usable });
+  assert.equal(rails.configured, true, "before the bridge answers");
+  await rails.check();
+  assert.equal(rails.available, false);
+  assert.equal(rails.configured, true, "after an answer without Lightning");
+  const turn = { serialized: (fn) => fn(), requireWallet: () => null };
+  const withdrawals = createWithdrawals({ ...turn, rails, chain: "test" });
+  assert.equal(withdrawals.available, false);
+  assert.equal(withdrawals.configured, true);
+  const silent = createWithdrawRails({ url: "https://bridge.test", fetch: () => { throw new TypeError("fetch failed"); } });
+  await silent.check();
+  assert.equal(silent.configured, true, "a bridge that cannot be reached");
+  const none = createWithdrawRails({ url: undefined });
+  assert.equal(none.configured, false, "no bridge named");
+  assert.equal(createWithdrawals({ ...turn, rails: none, chain: "test" }).configured, false);
+});
+
 test("a withdrawal queued behind a restore does not spend from the replacement wallet", async () => {
   const a = sdkWallet("wallet-a");
   const b = sdkWallet("wallet-b");
   const installed = { wallet: a };
   const turn = turns(installed);
-  const withdrawals = createWithdrawals({ ...turn, available: true });
+  const withdrawals = createWithdrawals({ ...turn, rails: { available: true } });
   const { serialized } = turn;
 
   // The user sees wallet A and slides. Another tab's restore is already
@@ -551,7 +1230,7 @@ test("a withdrawal refused for a replaced wallet makes nothing and keeps its tok
   const b = sdkWallet("wallet-b");
   const installed = { wallet: a };
   const turn = turns(installed);
-  const withdrawals = createWithdrawals({ ...turn, available: true });
+  const withdrawals = createWithdrawals({ ...turn, rails: { available: true } });
   const store = createWithdrawalTokens({ storage: memory() });
   store.save("wallet-a", gate, POST, ["t0"]);
   const restore = turn.serialized(async () => { installed.wallet = b; });
@@ -692,7 +1371,7 @@ test("a withdrawal whose outcome the wallet could not read keeps its token reser
 
 test("a bridge status is asked only of the wallet a screen is pinned to", async () => {
   const installed = { wallet: sdkWallet("wallet-a") };
-  const withdrawals = createWithdrawals({ ...turns(installed), available: true });
+  const withdrawals = createWithdrawals({ ...turns(installed), rails: { available: true } });
   const pinned = viewAt("wallet-a");
   assert.equal((await withdrawals.status(pinned)).view, pinned);
   // Another copy of the seed is open now: its view is not taken up.
@@ -737,4 +1416,25 @@ test("a withdrawal the wallet made stays made when the token store cannot be wri
   const made = await withdrawWithTokens({ withdraw: async (token) => ({ token }), used: async () => true, tokens: broken, owner: "me", gate });
   assert.equal(made.token, "t1");
   assert.deepEqual(store.reserved("me", gate).map((r) => r.token), ["t0", "t1"]);
+});
+
+// A routing fee quote asks the bridge afresh for the Lightning payout
+// service it names, and takes it only from a status the wallet accepts.
+test("the rails give the Lightning payout service the bridge's status names now", async () => {
+  const full = { bridge: "ab".repeat(32), lightning: "https://pay.test/lightning", depth: 1 };
+  let answer = () => new Response(JSON.stringify(full));
+  const asked = [];
+  const rails = createWithdrawRails({
+    url: "https://bridge.test/",
+    fetch: async (url, options) => { asked.push(url); assert.ok(options.signal instanceof AbortSignal); return answer(); },
+    usable,
+  });
+  assert.equal(await rails.lightning(new AbortController().signal), "https://pay.test/lightning");
+  assert.equal(await rails.lightning(), "https://pay.test/lightning");
+  assert.deepEqual(asked, ["https://bridge.test/status", "https://bridge.test/status"], "asked each time");
+  answer = () => new Response(JSON.stringify({ ...full, lightning: "" }));
+  await assert.rejects(rails.lightning(), /names no usable Lightning payout service/);
+  answer = () => new Response("down", { status: 503 });
+  await assert.rejects(rails.lightning(), /did not answer/);
+  await assert.rejects(createWithdrawRails({ url: undefined }).lightning(), /names no bridge/);
 });

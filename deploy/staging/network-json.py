@@ -5,8 +5,10 @@
 Rewrites <file> (web/client/network.json) to name the node services under
 https://<host> and the faucet URLs `url` and `app` of <config>'s [faucet],
 with <faucet-host> in place of FAUCET_HOST, and, where <config> enables
-[names] (`enable = true`), the names service at `<faucet url>/names`. The
-bridge key and every network setting also come from <config>
+[names] (`enable = true`), the names service at `<faucet url>/names`.
+`withdraw` is the bridge's address: its status names the bridge's key and
+the Lightning payout service ([bridge] lightning in <config>), so neither is
+written here. Every network setting also comes from <config>
 (deploy/staging/glass_coins.toml), so the app pins the node it deploys
 with: the DA marker, consensus windows, sequencing mode and validator key
 (and under L1 sequencing the publisher key; under validator sequencing the
@@ -60,8 +62,7 @@ def main(host, faucet_host, config_path, network_path):
         ("explorer_api", "explorer-api"),
         ("metrics", "metrics"),
         ("captcha", "create"),
-        ("bridge", "bridge"),
-        ("lightning", "lightning"),
+        ("withdraw", "bridge"),
     ]:
         network[key] = f"{origin}/{path}"
     # Faucet UI and OAuth have their own origin; keep this tied to the
@@ -76,9 +77,6 @@ def main(host, faucet_host, config_path, network_path):
         network.pop("names", None)
     network["chain"] = "test"
     node_config.apply(network, node_config.app_settings(config))
-    network["bridge_key"] = setting(config, "bridge", "pubkey")
-    if not re.fullmatch(r"[0-9a-f]{64}", network["bridge_key"]):
-        raise SystemExit("bridge_key is not a public key")
     with open(network_path, "w", encoding="utf-8") as file:
         json.dump(network, file, indent=2)
         file.write("\n")

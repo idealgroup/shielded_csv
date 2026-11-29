@@ -576,14 +576,6 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             }
         };
         let key = BridgeKey::new(secret);
-        if let Some(hex) = file.bridge.pubkey.as_deref() {
-            let pinned = secp256k1::XOnlyPublicKey::from_str(hex)
-                .map(PublicKey)
-                .context("parsing [bridge] pubkey as an x-only key")?;
-            if pinned != key.public() {
-                anyhow::bail!("[bridge] pubkey does not match [bridge] secret");
-            }
-        }
         let defaults = WithdrawalPolicy::default();
         let scripts = match &file.bridge.scripts {
             Some(names) => names
