@@ -1293,8 +1293,8 @@ async fn late_da_link_is_retried_after_cooldown_at_an_unchanged_ledger_root() {
         "cooldown rewrote the keyfile"
     );
     now.store(1_005, Ordering::SeqCst);
-    alice.update_ledger_state().await.unwrap();
-    bob.update_ledger_state().await.unwrap();
+    alice.refresh_publications().await.unwrap();
+    bob.refresh_publications().await.unwrap();
     assert_eq!(node.link_queries.load(Ordering::SeqCst) - before, 2);
     assert!(alice.history()[0].txid.is_some());
     assert!(bob.history()[0].txid.is_some());

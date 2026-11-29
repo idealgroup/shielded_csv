@@ -26,7 +26,7 @@ function storage(map = new Map(), broken = false) {
 
 function wasmWallet({ pending = true, identity = "wallet-a", instance = "copy-1", reject = persistenceError, historyRows } = {}) {
   const state = { pending, receipt: false, nullifier: NULLIFIER, identity, instance, bytes: pending ? SECRET_BYTES : null, reject, landed: false };
-  const calls = { publish: 0, pay: 0, give: 0, ratchet: 0, update: 0, deliver: 0, receive: 0, pendingDeliveries: 0, collected: [] };
+  const calls = { publish: 0, pay: 0, give: 0, ratchet: 0, refresh: 0, deliver: 0, receive: 0, pendingDeliveries: 0, collected: [] };
   const rows = historyRows ?? [{ id: 0, direction: "sent", status: "confirmed", confirmation: "confirmed", proof_delivered: false, courier: NETWORK.courier, amount: 2, coin: "old-coin" }];
   const addPending = () => {
     state.pending = true;
@@ -60,7 +60,7 @@ function wasmWallet({ pending = true, identity = "wallet-a", instance = "copy-1"
       for (const row of rows) if (row.status === "pending") { row.status = "confirmed"; row.confirmation = "confirmed"; }
       return { landed: true };
     },
-    async update_ledger_state() { calls.update++; if (state.pending) throw new Error("PublicationPending"); },
+    async refresh_publications() { calls.refresh++; if (state.pending) throw new Error("PublicationPending"); },
     async deliver(id) { calls.deliver++; const row = rows.find((row) => row.id === Number(id)); row.status = "delivered"; row.proof_delivered = true; },
     async receive() { calls.receive++; if (state.pending) throw new Error("PublicationPending"); },
     async deliver_pending() { calls.pendingDeliveries++; },
@@ -111,7 +111,7 @@ for (const method of ["pay", "payMany", "giveGift"]) {
     assert.equal((await reopened.context.getHistory()).publicationFailure, failed);
     assert.equal(b.w.state.bytes, SECRET_BYTES);
     assert.equal(b.w.calls.deliver, 1, "an older confirmed payment is still delivered");
-    assert.equal(b.w.calls.update, 4, "ledger maintenance is reached despite ratchet failure");
+    assert.equal(b.w.calls.refresh, 4, "publication refresh is reached despite ratchet failure");
     assert.equal(b.w.calls.receive, 4, "courier work is reached; pending account credits remain deferred");
     assert.equal(b.w.state.pending, true);
     const saved = JSON.stringify([...b.map]);
@@ -205,7 +205,7 @@ test("a background 507 is submitted once, then remains visible while maintenance
   assert.equal(b.w.calls.publish, 1);
   assert.equal(typeof (await b.context.getHistory()).publicationFailure, "string");
   assert.equal(b.w.calls.deliver, 1);
-  assert.equal(b.w.calls.update, 3);
+  assert.equal(b.w.calls.refresh, 3);
   assert.equal(b.w.calls.receive, 3);
   assert.equal(b.w.state.bytes, SECRET_BYTES);
 });
@@ -218,7 +218,7 @@ test("a ratchet save failure after account mutation stops the unsafe cycle", asy
   };
   await assert.rejects(b.context.cycle(), /durably save/);
   assert.equal(b.w.calls.deliver, 0, "never hand off proofs from an unsaved account");
-  assert.equal(b.w.calls.update, 0);
+  assert.equal(b.w.calls.refresh, 0);
   assert.equal(b.w.calls.receive, 0);
 });
 

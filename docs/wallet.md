@@ -11,9 +11,12 @@ prepare, sign and submit the sigil), `ratchet` (Ratchet), `deliver` (the coin �
 pending its sigil, or with a prepare proof of its finalisation once ratcheted
 on — to a courier, a file or the platform's download), `receive` (Receive, from
 a handoff or this wallet's courier; `complete_incoming` finishes the pending
-coins whose sigil has landed) and `update_ledger_state` (catching up: Exclude
-to the attested tip); `pay` runs the sender side for
-many recipients on one sigil: it hands each its coin pending as soon as the
+coins whose sigil has landed), `refresh_publications` (the browser's periodic
+DA link lookup and incoming-coin completion), and `update_ledger_state`
+(an explicit catch-up using Exclude to the attested tip). The background
+refresh queries published and handed-over sigils and their history, keeping
+the account's next nullifier private during routine polling. `pay` runs the
+sender side for many recipients on one sigil: it hands each its coin pending as soon as the
 receipt is held, then waits for the account's own ratchet up to a caller-given
 timeout with a caller-supplied `sleep`. Service endpoints are
 deployment configuration: each frontend builds the `Network` from its own
@@ -521,7 +524,8 @@ for the block-explorer link. Under validator sequencing the sigil's block
 reaches the DA layer only after the ratchet, in a batch, so the lookup finds
 nothing then, and a coin's proof usually arrives before its sender's block
 is posted, so the lookup at receipt (by the coin's time, kept on the row as
-`Transfer::anchor`) finds nothing either: each `update_ledger_state` asks
+`Transfer::anchor`) finds nothing either: `refresh_publications` and
+`update_ledger_state` ask
 again for up to four eligible unlinked publication keys per update, rotating
 through settled sent payments (including failed courier handoffs) by nullifier
 and received coins by time. Retry delays grow from 5, 10, 20, … seconds;
@@ -656,8 +660,9 @@ and mark it seen, while node-supplied proof failures remain retryable.
 
 These are local resource limits, not proof of a pending payment's validity. Authenticated but unavailable history still
 leaves retained candidates pending; an archive is needed beyond retention.
-`WalletService::complete_incoming`, run at the end of every courier pull and
-every `update_ledger_state`, looks each pending sigil up; once it has landed
+`WalletService::complete_incoming`, run at the end of every courier pull,
+publication refresh and ledger-state update, looks each pending sigil up;
+once it has landed
 the wallet fetches the publication proof under a root the validator attests
 and the prefix proof from the sigil's anchor to it, completes each coin
 (`PendingCoin::complete`, then `SentCoin::check`, the spec's account coin) and

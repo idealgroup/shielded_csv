@@ -407,9 +407,12 @@ async fn pays_and_receives_through_the_service() {
         )
     );
 
-    // The sigil lands; Bob's next ledger-state update completes the coin.
+    // The sigil lands; Bob's next publication refresh completes the coin
+    // without running Exclude over his own next nullifier.
     nodes.flush_and_scan().await;
-    bob.update_ledger_state().await.unwrap();
+    let anchor = bob.wallet().anchor();
+    bob.refresh_publications().await.unwrap();
+    assert_eq!(bob.wallet().anchor(), anchor);
     assert_eq!(bob.balance(), Value(5));
     assert_eq!(bob.incoming().count(), 0);
     assert_eq!(

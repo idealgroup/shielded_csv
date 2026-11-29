@@ -153,10 +153,9 @@ export function createWalletDriver({
       await step(() => w.deliver_pending()).catch(() => {});
     }
     // These service calls still enforce the pending-publication guard. A refused
-    // ledger update or receive must not prevent delivering older settled coins.
-    // Confirmed payments' proofs come from the saved wallet alone, so they are
-    // delivered even when the ledger state cannot move up.
-    await step(() => w.update_ledger_state()).catch(() => {});
+    // refresh or receive must not prevent delivering older settled coins.
+    // Refresh publications without asking for the wallet's next nullifier.
+    await step(() => w.refresh_publications()).catch(() => {});
     const history = await step(() => w.history());
     for (const t of history.filter((t) => t.direction === "sent" && t.confirmation === "confirmed" && !t.proof_delivered && t.courier)) {
       try {

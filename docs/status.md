@@ -207,8 +207,8 @@ The list below is an implementation guide, not an exhaustive conformance or secu
     penalises withholding or equivocation;
   - a sent payment is ratcheted on, and its coin usually received, before
     its block reaches the DA layer, so history rows get the DA transaction
-    only later: each ledger-state update looks the newest few unlinked rows
-    up again (sent payments by nullifier, received coins by their time) and
+    only later: publication refreshes and ledger-state updates look the newest
+    few unlinked rows up again (sent payments by nullifier, received coins by their time) and
     links them once the batch has landed and the node indexed it; a wallet
     that never updates again keeps them unlinked;
   - the only shipped config using the mode is the second demo node,

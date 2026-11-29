@@ -6092,33 +6092,48 @@ impl<P: AccountProver> WalletService<P> {
         if self.wallet.ratchet_pending() {
             return Err(WalletError::PublicationPending.into());
         }
-        let advance = self.update_ledger_state_with(&proofs).await?;
+        let anchor = self.wallet.anchor();
+        let advance = self.check_lifetime_uniqueness(&proofs).await?.ledger_state;
+        self.refresh_publications_with(&proofs, anchor != self.wallet.anchor())
+            .await?;
         self.emit_ledger_state(advance);
         Ok(advance)
     }
 
-    async fn update_ledger_state_with(
+    /// Refresh DA links and complete incoming coins without asking the
+    /// proof services for the account's unpublished nullifier.
+    pub async fn refresh_publications(&mut self) -> Result<(), Error> {
+        self.settle().await?;
+        if self.wallet.ratchet_pending() {
+            return Err(WalletError::PublicationPending.into());
+        }
+        let proofs = self.proofs()?.ok_or(Error::MissingConfig(
+            "vrpc, validator and validator_url are required to refresh publications",
+        ))?;
+        self.refresh_publications_with(&proofs, false).await
+    }
+
+    async fn refresh_publications_with(
         &mut self,
         proofs: &Proofs,
-    ) -> Result<LedgerStateAdvance, Error> {
-        let anchor = self.wallet.anchor();
-        let advance = self.check_lifetime_uniqueness(proofs).await?.ledger_state;
+        anchor_changed: bool,
+    ) -> Result<(), Error> {
         let refreshed = self.link_landed_publications(proofs).await;
-        if anchor != self.wallet.anchor() || refreshed == PublicationRefresh::Linked {
+        if anchor_changed || refreshed == PublicationRefresh::Linked {
             self.persist().await?;
         } else if refreshed == PublicationRefresh::Attempted {
             self.persist_metadata().await?;
         }
         // Pending incoming coins whose sigil has landed since.
         self.complete_incoming().await?;
-        Ok(advance)
+        Ok(())
     }
 
     /// Under validator sequencing a payment is ratcheted on before its
     /// block reaches the DA layer, so the ratchet finds no transaction to
     /// link it to ([`Transfer::txid`]), and a coin is usually received
     /// before its sender's block does, so the receipt finds none either.
-    /// Each ledger-state update refreshes a bounded rotating set of settled
+    /// Each publication refresh checks a bounded rotating set of settled
     /// transfers, sent payments by their sigil's nullifier and received coins by
     /// their time ([`Transfer::anchor`]), and links them once the batch
     /// carrying the block has landed and the node indexed it. Best effort,
