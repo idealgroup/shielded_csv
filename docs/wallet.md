@@ -2388,7 +2388,14 @@ like a deposit with a malformed `OP_RETURN`. The policy's minimum already
 covers the payout's fee: a bridge refuses to start with a `min_value` below the
 1 sat/vB fee plus the dust limit of any script type it pays, and refuses a
 claim for a smaller coin whatever its policy says, since it would otherwise
-record as paid a coin no transaction could pay.
+record as paid a coin no transaction could pay. The status also carries
+`fees`, each paid script type's size fee for a payout with one input and no
+change (`BridgeStatus::fees`, wasm `bridge_status().fees`, with
+`l1_address_type` naming an address's type), so the app can show about what
+the payout will take before the coin is spent; a payout needing more inputs
+pays more, and the real fee is known from the claim record. A bridge that
+does not send `fees` gives none, and a type name the wallet does not know
+makes the status malformed, as in `scripts`.
 
 A payout is public on L1, so the wallet does not reuse a withdrawal script
 ([spec](spec.md#withdrawals)): `WalletService::withdraw` and `withdraw_with`

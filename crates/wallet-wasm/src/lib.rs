@@ -2954,15 +2954,21 @@ impl GlassWallet {
     }
 
     /// What the network's bridge pays: `{ min_value, max_value?, scripts,
-    /// depth, gate?, post_code? }`. `gate` is its post gate, `{ issuer,
-    /// epoch, key, tokens, require }`, when a new withdrawal needs a token;
-    /// `post_code` is then the word this wallet's post on X must carry.
+    /// fees, depth, gate?, post_code? }`. `fees` maps a script type name in
+    /// `scripts` to the sats a payout to that type pays when one input
+    /// covers it and it has no change (a payout needing more inputs pays
+    /// more): an empty object when the bridge does not say.
+    /// [`Self::l1_address_type`] names an address's type. `gate` is its post
+    /// gate, `{ issuer, epoch, key, tokens, require }`, when a new
+    /// withdrawal needs a token; `post_code` is then the word this wallet's
+    /// post on X must carry.
     pub async fn bridge_status(&self) -> Result<JsValue, JsValue> {
         #[derive(Serialize)]
         struct View {
             min_value: u64,
             max_value: Option<u64>,
             scripts: Vec<&'static str>,
+            fees: std::collections::BTreeMap<&'static str, u64>,
             depth: u32,
             gate: Option<withdrawal_tokens::Gate>,
             post_code: Option<String>,
@@ -2980,6 +2986,11 @@ impl GlassWallet {
                 .scripts
                 .iter()
                 .map(|s| ScriptType::name(*s))
+                .collect(),
+            fees: status
+                .fees
+                .iter()
+                .map(|(kind, fee)| (kind.name(), *fee))
                 .collect(),
             depth: status.depth,
             post_code: status
@@ -3013,6 +3024,18 @@ impl GlassWallet {
     pub fn is_l1_address(&self, to: String) -> Result<bool, JsValue> {
         let network = l1_network(self.service()?.network().chain);
         Ok(script_of_address(to.trim(), network).is_ok())
+    }
+
+    /// The script type name of the Bitcoin address `to` (`p2wpkh`, `p2tr`,
+    /// ...), as `bridge_status` spells it in `scripts` and `fees`; undefined
+    /// for anything [`Self::is_l1_address`] refuses or that is not a
+    /// standard type.
+    pub fn l1_address_type(&self, to: String) -> Result<Option<String>, JsValue> {
+        let network = l1_network(self.service()?.network().chain);
+        Ok(script_of_address(to.trim(), network)
+            .ok()
+            .and_then(|script| ScriptType::of(&script))
+            .map(|kind| kind.name().to_owned()))
     }
 
     /// Whether this wallet has already withdrawn to the Bitcoin address

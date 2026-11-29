@@ -2,6 +2,8 @@
 //! (`glass_node::bridge`); building the claim and checking the
 //! acknowledgement belong to the wallet.
 
+use std::collections::HashMap;
+
 use serde::Deserialize;
 
 use crate::rpc::HttpClient;
@@ -33,6 +35,10 @@ pub struct BridgeStatus {
     pub bridge: PublicKey,
     pub depth: u32,
     pub policy: WithdrawalPolicy,
+    /// The fee in sats a payout to each script type pays when one input
+    /// covers it and it has no change; a payout needing more inputs pays
+    /// more. Empty when the bridge does not say.
+    pub fees: HashMap<ScriptType, u64>,
     /// The bridge's post gate, when a coin it holds no claim for needs a
     /// withdrawal token ([`crate::withdrawal_tokens`]).
     pub gate: Option<Gate>,
@@ -202,7 +208,37 @@ struct WireStatus {
     #[serde(default)]
     max_value: Option<u64>,
     #[serde(default)]
+    fees: HashMap<String, u64>,
+    #[serde(default)]
     gate: Option<Gate>,
+}
+
+/// Read a `GET /status` body. A script type name the wallet does not know,
+/// in `scripts` or `fees`, makes the status malformed.
+fn parse_status(body: &[u8]) -> Result<BridgeStatus, ClientError> {
+    let status: WireStatus = serde_json::from_slice(body).map_err(|_| ClientError::Malformed)?;
+    Ok(BridgeStatus {
+        bridge: PublicKey::from_bytes(digest(&status.bridge)?)
+            .map_err(|_| ClientError::Malformed)?,
+        depth: status.depth,
+        policy: WithdrawalPolicy {
+            scripts: status
+                .scripts
+                .iter()
+                .map(|name| name.parse::<ScriptType>())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| ClientError::Malformed)?,
+            min_value: Value(status.min_value),
+            max_value: status.max_value.map(Value),
+        },
+        fees: status
+            .fees
+            .iter()
+            .map(|(name, fee)| name.parse::<ScriptType>().map(|kind| (kind, *fee)))
+            .collect::<Result<_, _>>()
+            .map_err(|_| ClientError::Malformed)?,
+        gate: status.gate,
+    })
 }
 
 #[derive(Deserialize)]
@@ -230,24 +266,7 @@ impl BridgeClient {
             .transport()
             .get(&self.http.url("status"), MAX_RESPONSE_BYTES)
             .await?;
-        let status: WireStatus =
-            serde_json::from_slice(&body(response)?).map_err(|_| ClientError::Malformed)?;
-        Ok(BridgeStatus {
-            bridge: PublicKey::from_bytes(digest(&status.bridge)?)
-                .map_err(|_| ClientError::Malformed)?,
-            depth: status.depth,
-            policy: WithdrawalPolicy {
-                scripts: status
-                    .scripts
-                    .iter()
-                    .map(|name| name.parse::<ScriptType>())
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| ClientError::Malformed)?,
-                min_value: Value(status.min_value),
-                max_value: status.max_value.map(Value),
-            },
-            gate: status.gate,
-        })
+        parse_status(&body(response)?)
     }
 
     /// Claim the post at `post` with its `secret`: the bridge's responses to
@@ -388,5 +407,43 @@ mod tests {
         };
         assert!(reason.starts_with("no[2Jxxx"));
         assert_eq!(reason.chars().count(), crate::rpc::SERVICE_TEXT_CHARS);
+    }
+
+    /// The per-type fees are optional; a type name the wallet does not know
+    /// is as malformed there as in `scripts`.
+    #[test]
+    fn a_status_reads_fees_when_the_bridge_sends_them() {
+        // The secp256k1 generator's x coordinate: a valid x-only key.
+        let key = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+        let status = |extra: serde_json::Value| {
+            let mut body = serde_json::json!({
+                "bridge": key,
+                "depth": 1,
+                "scripts": ["p2wpkh", "p2tr"],
+                "min_value": 1000,
+            });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            parse_status(&serde_json::to_vec(&body).unwrap())
+        };
+
+        let without = status(serde_json::json!({})).unwrap();
+        assert!(without.fees.is_empty());
+        assert_eq!(
+            without.policy.scripts,
+            [ScriptType::P2wpkh, ScriptType::P2tr]
+        );
+
+        let with = status(serde_json::json!({"fees": {"p2wpkh": 110, "p2tr": 122}})).unwrap();
+        assert_eq!(
+            with.fees,
+            HashMap::from([(ScriptType::P2wpkh, 110), (ScriptType::P2tr, 122)])
+        );
+
+        assert!(matches!(
+            status(serde_json::json!({"fees": {"p2wpkh": 110, "p2xyz": 1}})),
+            Err(ClientError::Malformed)
+        ));
     }
 }
