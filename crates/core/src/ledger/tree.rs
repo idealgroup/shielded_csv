@@ -509,49 +509,56 @@ impl PrefixProof {
 }
 
 /// A [`CountedTree`] reduced to the path of its first free position: what
-/// appending needs beside the root. The default is the empty tree's.
+/// appending needs beside the root, and a prover's append witness. The
+/// default is the empty tree's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Frontier<const D: usize>(Path);
+#[serde(transparent)]
+pub struct Frontier<const D: usize> {
+    /// The first free position's path: its index is the tree's count.
+    pub path: Path,
+}
 
 impl<const D: usize> Default for Frontier<D> {
     fn default() -> Self {
-        Self(Path {
-            index: 0,
-            siblings: (0..D).map(|k| [empty_root(k); 3]).collect(),
-        })
+        Self {
+            path: Path {
+                index: 0,
+                siblings: (0..D).map(|k| [empty_root(k); 3]).collect(),
+            },
+        }
     }
 }
 
 impl<const D: usize> Frontier<D> {
     /// The tree's raw root.
     fn raw_root(&self) -> Digest {
-        self.0.root(&ZERO_DIGEST)
+        self.path.root(&ZERO_DIGEST)
     }
 
     /// The tree's raw root and leaf count: the pair its bound root is the
     /// hash of, as [`CountedTree::reference_at`] gives it.
     pub fn reference(&self) -> (Digest, u64) {
-        (self.raw_root(), self.0.index)
+        (self.raw_root(), self.path.index)
     }
 
     /// The tree's root, bound to its count ([`bound_root`]).
     pub fn root(&self) -> Digest {
-        bound_root(&self.raw_root(), self.0.index)
+        bound_root(&self.raw_root(), self.path.index)
     }
 
     /// The tree's leaf count.
     pub fn leaf_count(&self) -> u64 {
-        self.0.index
+        self.path.index
     }
 
     /// The frontier once `leaf` is appended; `None` when the tree would then
     /// hold `4^D` leaves.
     pub fn append(&self, leaf: &Digest) -> Option<Self> {
-        let n = self.0.index;
-        if !in_range::<D>(n + 1) || self.0.siblings.len() != D {
+        let n = self.path.index;
+        if !in_range::<D>(n + 1) || self.path.siblings.len() != D {
             return None;
         }
-        let mut siblings = self.0.siblings.clone();
+        let mut siblings = self.path.siblings.clone();
         let mut current = *leaf;
         for (level, slot) in siblings.iter_mut().enumerate() {
             let d = digit(n, level);
@@ -565,10 +572,12 @@ impl<const D: usize> Frontier<D> {
             *slot = [empty_root(level); 3];
             current = node(&c);
         }
-        Some(Self(Path {
-            index: n + 1,
-            siblings,
-        }))
+        Some(Self {
+            path: Path {
+                index: n + 1,
+                siblings,
+            },
+        })
     }
 }
 
@@ -685,11 +694,12 @@ impl<const D: usize> AppendOnlyAccumulator for CountedTree<D> {
 
     fn frontier(&self) -> Frontier<D> {
         let n = self.0.leaf_count();
-        Frontier(
-            self.0
+        Frontier {
+            path: self
+                .0
                 .path_at(n, n)
                 .expect("a counted tree has a free position"),
-        )
+        }
     }
 
     fn get_inclusion_proof_as_of(&self, index: u64, count: u64) -> Option<CountedPath> {
