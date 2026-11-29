@@ -33,7 +33,7 @@
 //!   children, with no kind word: no position is opened both as a node and
 //!   as a record (`docs/morps.md` §2). Every proven payload is exactly 128
 //!   bytes, so no call admits two lengths.
-//! - **Unproven** ([`Label`], [`Untagged`], side channel `0x15`): every
+//! - **Unproven** ([`Label`], [`Untagged`], side channel `0x17`): every
 //!   digest no proof opens, of the payload `len(data) as u64 LE ‖ data`. A
 //!   protocol string's `data` opens with its own [`Label`] byte from
 //!   [`crate::resource::id::tag`]; the length keeps a short payload apart
@@ -64,7 +64,7 @@ const PROVEN: u8 = 0x14;
 
 /// The unproven family's side-channel byte: the never-proven application
 /// domain (`docs/morps.md` §7).
-const UNPROVEN: u8 = 0x15;
+const UNPROVEN: u8 = 0x17;
 
 /// SHA3-256's rate in bytes (1088 bits). The capacity is 512 bits.
 const RATE: usize = 136;
@@ -305,35 +305,35 @@ mod tests {
         };
         kat(
             bytes(b""),
-            "b1a6cb48b8a2a47232ae9e363d049ba0fd7b404c2170ad91b0e9ab5e98806b7b",
+            "fb63fcbd2ff9f219fa894695c48c720fc2a15cbe7e2aed330b035e79eb6e739e",
         );
         kat(
             bytes(b"abc"),
-            "4b50354e38b2aa2b46adddf8387328f8ae21bc002435f6ed60ec54266f638967",
+            "e7846e5e863a6a824ba0600a792b4b0be057c4793b6519bd10c56fce9d6b1ddf",
         );
         kat(
             bytes(&[0xab; 119]),
-            "3b35f9160546ad7c19bbdc523377c3896b5399f9db2c8875b6f0073bfc2c9d54",
+            "dab40e0c2e6b8ed34a69abd30845a3bc289c4e522d99c5ed8af51fcf5ad98c6f",
         );
         kat(
             bytes(&[0xab; 120]),
-            "d63d9e60957efdb91eebd0f8221044af399978565875705715b3f41d2038e943",
+            "1b5099a8806b4dd9fecbfb2da44014241a7ef70d1a989206e3e87e54aee72e63",
         );
         kat(
             bytes(&[0xab; 121]),
-            "e07406ffcca8dc091d396ee09ad65c5973753f840be9212781ddea2a5159d04a",
+            "af87af4071cdc05ec985ceaa7b853e84ae387d92123ab7d8f66cd8ffbe1420d6",
         );
         kat(
             bytes(&[0xab; 248]),
-            "3ca959b0f60886fd947414dfb3c21f1030509a38be9a74e8ab75fbc588eeeaf4",
+            "cd4bfbd82c02c9aa8aed65a2aab5d1cbf75dea26f8e5fc04266ef326d814d617",
         );
         kat(
             bytes(&[0xab; 4096]),
-            "f2c3c32167fcaa8d07a4cabc1c2c14e228dbbc77b7b986dd5e25d3de936eec99",
+            "799e9ba6b819e7c3f622de3ee0147886d945e98edbdcf689947149416246b75e",
         );
         kat(
             hash(Label(0x02), &[&[7; 32]]),
-            "5c775e675f707f014db929f9490113e805bafde4a25ec6272639114480befb66",
+            "1e3cead3ebf6305907e51a0bd53df011ce9af757839e544ea1048bfb8706c077",
         );
         kat(
             sponge(PROVEN, &[0; PAYLOAD_BYTES]),

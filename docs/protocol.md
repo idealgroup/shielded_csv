@@ -738,7 +738,7 @@ the same values.
     ([MORPS](morps.md#2-hash)). The record layouts and kinds are the spec's
     [table](spec.md#hashes) and `crate::hash::kind`, whose byte values are the
     proof system's.
-  - **Unproven** (`Label` and `Untagged`, side channel `0x15`, the
+  - **Unproven** (`Label` and `Untagged`, side channel `0x17`, the
     never-proven application domain): every digest no proof opens, of the payload
     `len(data) as u64 LE ‖ data`. The length keeps a short payload apart from
     the same one followed by zeros. A protocol string's `data` opens with its

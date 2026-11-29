@@ -839,21 +839,21 @@ mod tests {
 
         assert_eq!(
             hex(&seed.salt()),
-            "5c775e675f707f014db929f9490113e805bafde4a25ec6272639114480befb66"
+            "1e3cead3ebf6305907e51a0bd53df011ce9af757839e544ea1048bfb8706c077"
         );
         assert_eq!(
             hex(&seed
                 .genesis_privkey(&accumulator)
                 .derive_pubkey()
                 .to_bytes()),
-            "ecd70bbeeb911481792e2761a2389ac9bf45ee40bfc9281f66d94b30d2f16146"
+            "9fd942e8b29d0db0b97ed278e3c17eb793a1c381d065b33d9174ae646791a054"
         );
         assert_eq!(
             hex(&seed
                 .ephemeral_privkey(&accumulator, 1)
                 .derive_pubkey()
                 .to_bytes()),
-            "a6b79bcba710e20e8228ac3cde64668a545e6d31fe5acaea1ebf311f33881e72"
+            "2f434f20c558527aab5226f638aca11a74a4eb2ec559ed9bcc72c2bfca311908"
         );
         let identity = seed.identity(&LedgerRef {
             root: accumulator,
@@ -861,19 +861,19 @@ mod tests {
         });
         assert_eq!(
             hex(&identity),
-            "cab2a8c4eaf9ab38db1a0f234ebd5067c3a2fe557809c21627392b5e0f41da51"
+            "4742ea0823d69cce02bca5d8ec31afe6382c682c04497cc0f822520fa4614ca8"
         );
         assert_eq!(
             hex(&seed.address_blind(0)),
-            "6bb687372b9c8e9ff093da7c551d56edd3429ad54b7d6a7dc2bb9145a33b6a20"
+            "8fb426b2b1f66755ba70637414714d2514fccdd01723dbeb8d36e86f55bfe5e0"
         );
         assert_eq!(
             hex(&seed.mailbox_key(0).derive_pubkey().to_bytes()),
-            "da0b5e992c4bd6cebb98d692b857e2d07fb42d091cef69251270fb113392db84"
+            "38af16e5efb8e57eda9d64458002bef6c8408ad1a4a6e677518c1baa346a022d"
         );
         assert_eq!(
             hex(&Address::binding(&identity, &seed.address_blind(0))),
-            "90826b8508e878e5085fb5311f57619a7d640c627da10f15281c3d9dcd9efbe1"
+            "0b8b98ded440d283f50e69793fe8fe451c7351153dc7d9d866c10391bbb980e0"
         );
         assert_eq!(
             hex(&MailboxId::of(
@@ -881,23 +881,23 @@ mod tests {
                 &Address::binding(&identity, &seed.address_blind(0))
             )
             .0),
-            "ed1581ecbd61bf5507d99a2467dc87a503ca4f4fa110a967cccbec13539065b4"
+            "95d3b1379cea3087dcf459f6a6bd559766efd8a713f4f910bd82c7e5ebc75018"
         );
         assert_eq!(
             hex(&seed.backup_key().derive_pubkey().to_bytes()),
-            "c42ec60e8a78c82e952d195ac55924718fa5a67988f126dc1c15ac909a2c06e7"
+            "39b6326f073048d032f87f92b17472ab65cc6532e6edb250babdd260e99b30c6"
         );
         assert_eq!(
             hex(&seed.backup_cipher_key()),
-            "083ed570fcb55b98669543b5d78448b41f3ddc86c3856ba8c888496146fb1546"
+            "dccabb37360ce5a0f301ccc42cc14b2672e40641ee07911618873807424e7812"
         );
         assert_eq!(
             hex(&Address::of_note(&identity, b"note").0),
-            "b03ce708b90379a3af058d230dc65dbc10b999984eaf4b5519e25d2cd61cb4e3"
+            "7ee74f424fb0be26743cb0029d68822f2253ea27a2913c1a6fbe33b8f4f1ee34"
         );
         assert_eq!(
             hex(&seed.faucet_token_key()),
-            "7699319650bc128904ec6033bb5d1509887aa8acb75027b82629528834b5055e"
+            "bc6a86052bed11e2a2abead14dde95530defc1f0d77ae093fe601011734cddf5"
         );
     }
 }

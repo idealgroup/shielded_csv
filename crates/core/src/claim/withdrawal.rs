@@ -594,7 +594,7 @@ mod tests {
         let onchain = opening(p2wpkh(0xab), 1);
         assert_eq!(
             hex::encode(onchain.commitment().0),
-            "673e0040913f093791f7dab8b9310353cff2638db6c1412475ab369408dc11f4"
+            "b3e7aae20a214d52a8a0e6d0658194a18fc8a70e8bdacca61dd61c919f9eaef5"
         );
         let bytes = crate::wire::encode(&onchain);
         assert_eq!(

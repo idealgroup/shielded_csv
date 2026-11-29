@@ -421,7 +421,7 @@ mod tests {
         assert_eq!(message.as_ref(), &hash(crate::hash::Untagged, &[&preimage]));
         assert_eq!(
             hex::encode(message.as_ref()),
-            "1b60c8430ae8a994ced610d75367266406fca71c3b2b05c1cc3b655c7b7a343e"
+            "d6c526951d2470e98c59843a919e1367a1f4349d105577326a85c1071949f19e"
         );
     }
 
@@ -471,7 +471,7 @@ mod tests {
         assert_ne!(message.as_ref(), &root.digest());
         assert_eq!(
             hex::encode(message.as_ref()),
-            "58697e384cd3287e1036973e8d54a5cc95f3af31b879f641f4e2b1202ce35ebc"
+            "cc02a34e93458b8ae7d50d4a9087e15648e39deb061a269e4096126fbb8bfeec"
         );
     }
 

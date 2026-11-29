@@ -79,7 +79,7 @@ pub const EXCLUSION_TILES: usize = 3;
 // Version 22 removes the Lightning withdrawal opening, its claim encoding and
 // hash domain 0x12; on-chain withdrawal hashes are unchanged.
 // Version 23 lays proven objects out as MORPS records (`docs/morps.md`)
-// under side channel 0x14 and every other hash under 0x15, makes every tree
+// under side channel 0x14 and every other hash under 0x17, makes every tree
 // 4-ary of fixed depth, names ledgers by `(root, count)` pairs, and proves an account by
 // the two-proof design: Exclude moves the anchor, Prepare replaces the
 // prepared sigil and coin proof, a Send appends 16 coins to a pending tree,
@@ -476,7 +476,7 @@ mod tests {
         let id = NetworkId::derive(&consensus, "5c05", Some(&publisher), None);
         assert_eq!(
             id.to_string(),
-            "bf72c774f13dae1b5344a534f77337114194f3b1d89f78352ebd5e5f90ccd6a8"
+            "219edbeaf2c6c2a60c1c6d5d3768daddd4051cfe0cb545729692e41bffd9ddc8"
         );
         let mut preimage = vec![tag::NETWORK.0];
         preimage.extend_from_slice(&13u32.to_le_bytes());

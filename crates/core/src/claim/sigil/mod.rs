@@ -664,7 +664,7 @@ mod tests {
         let commitment = AccountStateCommitment([1u8; 32]);
         assert_eq!(
             hex::encode(signing_message(&commitment, [2u8; 32]).as_ref()),
-            "b735604f6989bb48bf1d3d0d0a8b5e458ee80d5df60a94a714ec526167ed42a5"
+            "19a2942546710d5ae03cb7e590ec752a050c3f12755e6832a42ad5f8bb5ca95b"
         );
         let publisher = PrivateKey(SecretKey::from_slice(&[4u8; 32]).unwrap()).derive_pubkey();
         let anchor = LedgerRef {
@@ -691,7 +691,7 @@ mod tests {
         let key = test_publisher();
         assert_eq!(
             hex::encode(receipt_message(&key.public(), &sigil(1)).as_ref()),
-            "8e546a20b19e0c325817feea36172942f2b3e15a779ee6e9153ef34f0717887a"
+            "d007bfe9293124a252dcc11d88b0c5befb9cb77794c69a74daabc215393cc8ea"
         );
         let receipt = key.receipt(&sigil(1));
         assert!(verify_receipt(&key.public(), &sigil(1), &receipt));

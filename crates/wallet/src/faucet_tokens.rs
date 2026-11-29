@@ -276,7 +276,7 @@ mod tests {
         // tokens they were issued.
         assert_eq!(
             hex::encode(&asked[..REQUEST_LEN]),
-            "0001f3029b6e4f38c0d526e61cfc69a0948a498e99ce1300ac28fc7b8f0e32f0808893b9a4f7f459d0fc3b61fad1814689bfae13"
+            "0001f302de24e253a5d8663e42503c89653037a369a22124b64239deb73dd0ec01af298608164c90bf76007667c0311dd2fe1707"
         );
         // Another wallet, issuer, slot, day or key each makes other requests.
         let other = |wallet: &[u8; 32], issuer, slot, days: &[DayKey]| {

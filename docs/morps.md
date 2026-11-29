@@ -34,8 +34,11 @@ its main branch.
   (`morps_hash::domain::APPLICATION`; design doc §1.2). A record's kind word
   `"SCSV" ‖ 0^3 ‖ kind` sits at bytes 120–127 (design doc §1.3); the kind bytes
   are `morps-scsv`'s `object` `KIND` constants.
-- **Unproven family**, side byte `0x15`, for every digest no proof opens. MORPS
-  has yet to register it (§7).
+- **Unproven family**, side byte `0x17`, for every digest no proof opens: the
+  first byte `morps_hash::domain` leaves free, since `0x15` is its family key
+  (`FAMILY`) and `0x16` its transcript chain. MORPS has yet to register it (§7).
+  A side byte is not a kind byte: FIN's kind is also `0x17`, in the kind word
+  of a `0x14` record.
 - **Tree nodes carry no tag.** A node's payload is its four children, which
   fill all 128 bytes, under the same `0x14`. The design doc §1.3 argues why
   this is sound: every position a digest can occupy is opened under one
@@ -119,14 +122,14 @@ one.
 
 **Hash**
 
-- Register side byte `0x15` as the never-proven application family in the
+- Register side byte `0x17` as the never-proven application family in the
   hash doc §5 and in `morps_hash::domain`. shielded_csv hashes every unproven
   string with it, payload `len_le64 ‖ data`.
 - Rewrite the withdrawal commitment in the compat doc §3.9 to that format:
   shielded_csv computes `H(0x0e ‖ len(script)_le16 ‖ script ‖ salt)` as an
   unproven hash, its payload prefixed by `len_le64` like every unproven
   string, where §3.9 writes the preimage with no length prefix, followed by
-  `0x15`.
+  `0x17`.
 - Confirm the proven record format in the hash doc §5 (`0x14`): the bare
   128-byte payload, the kind word at bytes 120–127, a tree node as four
   children with no kind word.

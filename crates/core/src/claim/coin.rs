@@ -522,11 +522,11 @@ mod tests {
         let txid = internal_order(GENESIS_COINBASE_TXID_HEX);
         assert_eq!(
             hex::encode(deposit_coin_identifier(txid, 0)),
-            "0bbe05a4d5b8ba0377b8d61007da00a60dafa6f9d770585fffd1b15b19f6afc1"
+            "1aba085994c9fa314e87312f92b4548901c78965ff9d7bb59c0657fc5d68cd97"
         );
         assert_eq!(
             hex::encode(deposit_coin_identifier(txid, 1)),
-            "5c0da028060d096ef31cc8f4294daa2f042d4b012bc8369e0cb1362c8c8cc41f"
+            "c01a987e68a278ba8c71a3d3ddd3c47edd2e04c63a94c0dff0c4c4f97e4fb78b"
         );
         let mut preimage = vec![0x30];
         preimage.extend_from_slice(&txid);

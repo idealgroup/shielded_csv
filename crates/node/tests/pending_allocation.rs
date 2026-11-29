@@ -183,13 +183,13 @@ async fn pending_is_queue_only_after_a_real_signed_history_is_orphaned_and_reope
         pending["in_flight"]["txids"],
         serde_json::json!([handles[0]])
     );
-    assert_eq!(
-        pending["in_flight"]["nullifiers"],
-        serde_json::json!([
-            sigil(1).nullifier().to_string(),
-            sigil(2).nullifier().to_string()
-        ])
-    );
+    // A bundle lists its nullifiers in its own order, not submission order.
+    let mut nullifiers: Vec<String> =
+        serde_json::from_value(pending["in_flight"]["nullifiers"].clone()).unwrap();
+    nullifiers.sort();
+    let mut expected = [1, 2].map(|i| sigil(i).nullifier().to_string());
+    expected.sort();
+    assert_eq!(nullifiers, expected);
     let handle = &handles[0];
     l1.lock()
         .await
