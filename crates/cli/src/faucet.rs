@@ -2661,6 +2661,7 @@ mod tests {
         // Funds for the one welcome: the test's own unbacked issuance, not
         // the faucet's, which a genesis deposit funds.
         faucet.wallet.lock().await.mint(Value(5)).await.unwrap();
+        faucet.balance.store(5, Ordering::SeqCst);
         let (mut recipient, _) = WalletService::create(
             network,
             ReqwestTransport::shared(),

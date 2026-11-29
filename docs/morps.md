@@ -148,8 +148,10 @@ who moves.
   ([spec](spec.md#deposit-account)), which shielded_csv implements for the
   [genesis deposit](spec.md#genesis-deposit) (`claim::deposit`,
   `relations::state_transition::deposit`). Its `ξ_dep` known answer is
-  recomputed from MORPS's reference hash and `deposit_xi`'s layouts; running
-  MORPS's own `deposit_xi` on those inputs is owed.
+  recomputed from MORPS's reference hash at the layouts of
+  `morps_scsv::transition::deposit_xi` (MORPS commit `e7b48219a`,
+  `docs/wallet-integration.md` §5.2); running MORPS's own `deposit_xi` on
+  those inputs is owed.
 - Optional tightenings, where MORPS's circuit admits more than this code:
   ledger `N ≤ 4^16`, pending `N′ ≤ 4^6` and finalisations `F′ ≤ 4^12`, against
   `4^D − 1` here (a deposit tree, never appended to, may fill all `4^6`). The

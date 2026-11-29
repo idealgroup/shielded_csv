@@ -144,13 +144,15 @@ mod tests {
     }
 
     /// `ξ_dep` for a fixed ledger (the unbound genesis) and deposit tree
-    /// (two coins), pinned with its preimage's layout. MORPS's `deposit_xi`
-    /// gives the same bytes (`docs/morps.md` §6): its construction, `id`
-    /// with a zero salt, the ledger record over an empty finalisations
-    /// tree, the coins record with the empty received set at count 1 and a
-    /// zero blinder, recomputed from these inputs with MORPS's reference
-    /// hash (`python/morpsa/sponge.py`) and its `object` layouts, the
-    /// deposit tree's root included.
+    /// (two coins), pinned with its preimage's layout. MORPS's
+    /// `morps_scsv::transition::deposit_xi` gives the same bytes
+    /// (`docs/morps.md` §6), checked against MORPS commit `e7b48219a`: its
+    /// construction (`id` with a zero salt, the ledger record over an empty
+    /// finalisations tree, the coins record with the empty received set at
+    /// count 1, a zero blinder), at the record layouts of that commit's
+    /// `docs/wallet-integration.md` §5.2, recomputed field by field from
+    /// these inputs with MORPS's reference hash (`python/morpsa/sponge.py`),
+    /// the deposit tree's root included. MORPS itself was not run.
     #[test]
     fn the_deposit_sigil_digest_is_pinned() {
         let (ledger, deposits) = two_coins();
