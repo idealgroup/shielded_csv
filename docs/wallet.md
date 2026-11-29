@@ -2442,6 +2442,8 @@ Claims with completed coins wait for complete publication evidence; if that
 evidence is absent or rewound, the claim stays unpaid and may be replaced by
 a verified coin whose time has complete publication evidence. No timeout
 can establish that the coin never landed.
+Settlement caches a verified coin's time while that exact claim remains
+acknowledged. A replacement supplies its own time for the depth check.
 The claim log syncs every record before applying it, recovers an unterminated
 last line on startup, and refuses malformed complete lines. A log write failure
 blocks further appends until restart and makes `/health` return HTTP 503.

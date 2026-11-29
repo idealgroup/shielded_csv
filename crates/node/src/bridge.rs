@@ -223,6 +223,12 @@ pub struct Record<P: AccountProver = Mock> {
 }
 
 impl<P: AccountProver> Record<P> {
+    fn acknowledged_as(&self, snapshot: &Self) -> bool {
+        self.key == snapshot.key
+            && self.claim == snapshot.claim
+            && self.state == ClaimState::Acknowledged
+    }
+
     /// Whether `prover` decides this record under the ledger's consensus
     /// window `uniqueness_window`: its claim's handoff and, once a pending
     /// coin's settlement authorised a payout, the coin proof it completed.
@@ -1123,13 +1129,13 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
                 let prover = &self.prover;
                 let outcomes: Vec<Outcome<P>> = batch
                     .iter()
-                    .map(|(_, record)| match &record.claim.handoff {
+                    .map(|(slot, record)| match &record.claim.handoff {
                         handoff if handoff_window(handoff) != self.uniqueness_window => {
                             Outcome::Rejected(
                                 "the handoff is not under this ledger's consensus window".into(),
                             )
                         }
-                        CoinHandoff::Coin(coin) => self.proof_outcome(&record.key, coin),
+                        CoinHandoff::Coin(coin) => self.proof_outcome(*slot, record, coin),
                         CoinHandoff::Pending(pending) => {
                             pending_outcome(ledger.ledger(), pending, prover)
                         }
@@ -1198,16 +1204,34 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
 
     /// Whether a held completed proof verifies: checked once for each claim
     /// held, since nothing it rests on changes while the bridge runs.
-    fn proof_outcome(&self, key: &Digest, proof: &SentCoin<P>) -> Outcome<P> {
-        let verified = self.verified_proofs.lock().unwrap().get(key).copied();
+    fn proof_outcome(&self, slot: usize, record: &Record<P>, proof: &SentCoin<P>) -> Outcome<P> {
+        let verified = self
+            .verified_proofs
+            .lock()
+            .unwrap()
+            .get(&record.key)
+            .copied();
         let time = match verified {
-            Some(time) => time,
-            None => {
+            Some(time) if proof.time().is_some_and(|at| StateRoot::of(&at) == time) => time,
+            _ => {
                 let Ok(time) = proof.check(&self.prover) else {
                     return Outcome::Rejected("completed proof does not verify".into());
                 };
                 let time = StateRoot::of(&time);
-                self.verified_proofs.lock().unwrap().insert(*key, time);
+                // A replacement may have cleared the cache after this pass
+                // took its snapshot. Check the held claim under the store lock
+                // so inserting here cannot restore a superseded proof's time.
+                let store = self.store.lock().unwrap();
+                if store
+                    .records
+                    .get(slot)
+                    .is_some_and(|held| held.acknowledged_as(record))
+                {
+                    self.verified_proofs
+                        .lock()
+                        .unwrap()
+                        .insert(record.key, time);
+                }
                 time
             }
         };
@@ -1232,11 +1256,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
     ) -> io::Result<()> {
         // A submit may have replaced this snapshot while settlement awaited
         // the ledger: then this outcome is not the held claim's.
-        let still_held = |held: &Record<P>| {
-            held.key == record.key
-                && held.claim == record.claim
-                && held.state == ClaimState::Acknowledged
-        };
+        let still_held = |held: &Record<P>| held.acknowledged_as(record);
         let mut completed = None;
         let state = match outcome {
             Outcome::Waiting => {
@@ -2254,6 +2274,67 @@ mod tests {
                 .is_none()
         );
         assert!(bridge.verified_proofs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn settlement_of_a_replaced_claim_keeps_the_replacement_time() {
+        let (opening, coin) = withdrawal(p2wpkh(2), 2, 5_000, 2);
+        let (mut vrpc, first, first_bundle) = sender(&[coin], 0);
+        let first_key = first.nullifier();
+        assert_eq!(vrpc.ingest_block(2, [first_bundle]).accepted, 1);
+
+        let replacement = pending_at(&vrpc, IDSeed([6; 32]), &[coin], 0, B);
+        let replacement_key = replacement.nullifier();
+        assert_eq!(
+            vrpc.ingest_block(3, [bundle(&[replacement.sigil])])
+                .accepted,
+            1
+        );
+        let complete = |pending: PendingCoin| {
+            let publication = vrpc.inclusion(pending.nullifier()).unwrap();
+            let prefix = vrpc.chain(&StateRoot(pending.sigil.anchor), &publication.root);
+            let root = publication.root;
+            let proof = pending.complete(publication, prefix, &MOCK).unwrap();
+            (
+                root,
+                WithdrawalClaim {
+                    handoff: CoinHandoff::Coin(Box::new(proof)),
+                    opening: opening.clone(),
+                },
+            )
+        };
+        let (first_root, first) = complete(first);
+        let (replacement_root, replacement) = complete(replacement);
+        assert_ne!(first_root, replacement_root);
+        let key = first.key();
+        assert_eq!(key, replacement.key());
+        let index = PublicationIndex::default();
+        land(&index, 3, replacement_root, replacement_key);
+        let bridge = Bridge::open(config(1), Arc::new(Mutex::new(vrpc)), index.clone(), None)
+            .await
+            .unwrap();
+        assert!(bridge.submit(first).await.unwrap().new);
+        let snapshot = bridge.record(&key).unwrap();
+        assert!(bridge.submit(replacement).await.unwrap().new);
+
+        // A pass took this snapshot before replacement and checked it after.
+        let CoinHandoff::Coin(proof) = &snapshot.claim.handoff else {
+            unreachable!("the snapshotted claim was completed");
+        };
+        assert!(matches!(
+            bridge.proof_outcome(0, &snapshot, proof),
+            Outcome::Proven(_, root) if root == first_root
+        ));
+        assert!(bridge.verified_proofs.lock().unwrap().is_empty());
+
+        // Even if the first block is indexed again, use the held claim's time.
+        land(&index, 2, first_root, first_key);
+        assert_eq!(bridge.settle().await.unwrap().recorded, vec![key]);
+        let ClaimState::Recorded { payout } = bridge.record(&key).unwrap().state else {
+            panic!("the replacement reached payout depth");
+        };
+        assert_eq!(payout.anchor, hex::encode(replacement_root.digest()));
+        assert_eq!(payout.height, 3);
     }
 
     /// A settlement pass over many claims gives the ledger up between
