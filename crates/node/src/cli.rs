@@ -134,6 +134,9 @@ struct Settings {
     unbound_for_testing: bool,
     /// Inclusive network replay boundary, persisted with the ledger.
     scan_start_height: Option<u32>,
+    /// The genesis deposit every ledger's block 1 carries, persisted with
+    /// the ledger.
+    genesis_deposit: Option<glass_core::claim::deposit::GenesisDeposit>,
     /// Where the publisher puts its bundles on a Bitcoin DA.
     carrier: Carrier,
     publisher: Option<PublisherSettings>,
@@ -377,6 +380,7 @@ fn ignored_settings(file: &Config, sequencing: Sequencing) -> Vec<String> {
 pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     // Precedence: CLI flag > config file > built-in default.
     let file = Config::load(opts.config.as_deref())?;
+    let genesis_deposit = file.genesis_deposit()?;
     let sequencing: Sequencing = opts
         .sequencing
         .clone()
@@ -707,6 +711,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         marker: marker.leak(),
         unbound_for_testing: false,
         scan_start_height: opts.scan_start_height.or(file.scan_start_height),
+        genesis_deposit,
         carrier,
         publisher: file
             .publisher
@@ -1153,6 +1158,7 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             scan_start_height: settings.scan_start_height,
             publisher: Some(settings.publisher_key),
             validator: settings.validator_pubkey,
+            genesis_deposit: settings.genesis_deposit,
             ..Vrpc::ledger_config(vrpc_config)
         },
     };
@@ -1285,6 +1291,7 @@ fn archive_config(settings: &Settings, archive: &ArchiveSettings) -> LedgerConfi
         scan_start_height: settings.scan_start_height,
         publisher: Some(settings.publisher_key),
         validator: settings.validator_pubkey,
+        genesis_deposit: settings.genesis_deposit,
         ..LedgerConfig::unbounded_retention(settings.consensus.uniqueness_window)
     }
 }
@@ -3350,6 +3357,7 @@ payout_secret = "{}"
             unbound_for_testing: true,
             marker: "",
             scan_start_height: Some(0),
+            genesis_deposit: None,
             carrier: Carrier::Annex,
             publisher: Some(PublisherSettings {
                 addr: String::new(),
@@ -3406,6 +3414,7 @@ payout_secret = "{}"
             unbound_for_testing: true,
             marker: "",
             scan_start_height: Some(0),
+            genesis_deposit: None,
             carrier: Carrier::Annex,
             publisher: None,
             vrpc: Some(VrpcSettings {

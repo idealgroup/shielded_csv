@@ -18,9 +18,12 @@
 # on between the two that could fail the job and leave them apart. The
 # Lightning payout service keeps its wallet
 # and payout log under /var/lib, since refunds are owed from them. The
-# faucet keeps its wallet and its enrolment records
-# under /run, so each deploy starts it with no sign-ins: an account that
-# enrolled before a deploy can enrol again after it, with a new wallet.
+# faucet keeps its wallet and its enrolment records under /var/lib too: the
+# network's genesis deposit pays that wallet's address, which the job reads
+# with `glass faucet address` before the node starts (making the wallet if
+# it has none) and writes into the config. A new faucet wallet is a new
+# network: its block 1 differs, so it needs new ledger directories, as a new
+# marker does (deploy/staging/glass_coins.toml).
 #
 # The host holds the keys, and the job never reads or writes them:
 # /etc/glass-faucet-test/node.env (GLASS_DA_SECRET, GLASS_VALIDATOR_SECRET,
@@ -37,8 +40,10 @@
 # 66 (the signed-block log is of another consensus version, so main changed
 # the consensus rules and no replay of that log can succeed), the log and
 # the queue go to the dated backup too and the node starts a new network
-# from the same first height: every coin of the old one is gone, and the
-# faucet, which starts over on each deploy anyway, pays from the new one.
+# from the same first height: every coin of the old one is gone. The
+# faucet's wallet, made on the old network, was set aside and made afresh
+# when the job read its address, so the new network's genesis deposit pays
+# the new one.
 # The courier's data and the bridge's claim log stay in both cases. A
 # consensus change shows as 65 and then 66, so each is handled at most once.
 # Any other failure, a damaged log among them, fails the job and leaves the
@@ -189,6 +194,16 @@ jobs:
             # The node unit sets its state directory itself; a drop-in that
             # did so before the unit was tracked is no longer needed.
             rm -rf /etc/systemd/system/glass-faucet-test-node.service.d
+            # The genesis deposit pays the faucet's wallet, which must exist
+            # before the network first starts: made once under the faucet's
+            # state directory (bound to the genesis ledger) and kept, and its
+            # address put in place of FAUCET_ADDRESS. The faucet is stopped
+            # first, as it holds the wallet's lock.
+            systemctl stop glass-faucet-test-faucet 2>/dev/null || true
+            install -d -o glass-faucet-test -g glass-faucet-test -m 700 /var/lib/glass-faucet-test-faucet
+            address=$(runuser -u glass-faucet-test -- /opt/glass-faucet-test/glass faucet --config /opt/glass-faucet-test/glass_coins.toml address)
+            [[ "$address" =~ ^[0-9a-f]{64}$ ]] || { echo "glass faucet address printed no address"; exit 1; }
+            sed -i "s#FAUCET_ADDRESS#$address#" /opt/glass-faucet-test/glass_coins.toml
             systemctl daemon-reload
             systemctl reset-failed "$unit" 2>/dev/null || true
             systemctl enable "$unit"
@@ -252,11 +267,10 @@ jobs:
             exit 1
           REMOTE
 
-      # Restarting the faucet is what frees the accounts that signed in
-      # before this deploy: its records are under /run. The stand-in for X
-      # keeps its posts in memory, and they go with its restart too. The
-      # payout service restarts with them onto the new binary; its wallet and
-      # payout log are kept.
+      # The faucet restarts onto the new binary with its wallet and records,
+      # which are under /var/lib. The stand-in for X keeps its posts in
+      # memory, and they go with its restart. The payout service restarts
+      # with them onto the new binary; its wallet and payout log are kept.
       - name: Restart the faucet, the stand-in for X and the Lightning payout service
         run: |
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'

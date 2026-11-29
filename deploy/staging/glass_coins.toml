@@ -36,23 +36,33 @@ marker = "d3b6"
 # Mutinynet afterwards in batches (docs/consensus.md, Sequencing modes).
 sequencing = "validator"
 
+# The genesis deposit, which funds the faucet: block 1 pays it to the
+# faucet's address (docs/wallet.md, Faucet). The deploy puts the address in
+# place of FAUCET_ADDRESS, from `glass faucet address` over the faucet's
+# wallet under /var/lib/glass-faucet-test-faucet, which it keeps. Block 1 is
+# part of the ledger: a new faucet wallet is a new network, so it needs new
+# ledger directories (node-v13 here) as a new marker does.
+[genesis_deposit]
+recipient = "FAUCET_ADDRESS"
+amount = 4000000
+
 [publisher]
 enable = true
 # No pubkey: under validator sequencing the validator is the publisher.
 addr = "127.0.0.1:9480"
 interval = 5
-data_dir = "/var/lib/glass-faucet-test/node-v12/publisher"
+data_dir = "/var/lib/glass-faucet-test/node-v13/publisher"
 
 [vrpc]
 enable = true
 addr = "127.0.0.1:9490"
 retention = 400
-data_dir = "/var/lib/glass-faucet-test/node-v12/vrpc"
+data_dir = "/var/lib/glass-faucet-test/node-v13/vrpc"
 
 [archive]
 enable = true
 addr = "127.0.0.1:9500"
-data_dir = "/var/lib/glass-faucet-test/node-v12/archive"
+data_dir = "/var/lib/glass-faucet-test/node-v13/archive"
 persist_snapshots = true
 
 [validator]
@@ -71,7 +81,7 @@ addr = "127.0.0.1:9510"
 # What wallets sign requests for: the courier's public URL, which Caddy
 # serves under /courier with the prefix stripped.
 url = "https://DEPLOY_HOST/courier"
-data_dir = "/var/lib/glass-faucet-test/node-v12/courier"
+data_dir = "/var/lib/glass-faucet-test/node-v13/courier"
 mailbox_cap = 64
 store_cap_mb = 1024
 ttl_hours = 168
@@ -95,9 +105,9 @@ min_value = 800
 max_value = 20000
 scripts = ["p2wpkh", "p2wsh", "p2tr"]
 # One directory per bridge store format: the bridge refuses a store of
-# another format, even an empty one. Format 5 starts in bridge-v5; the
-# stores of formats 1 to 4 stay in bridge-v1 to bridge-v4, untouched.
-data_dir = "/var/lib/glass-faucet-test/bridge-v5"
+# another format, even an empty one. Format 6 starts in bridge-v6; the
+# stores of formats 1 to 5 stay in bridge-v1 to bridge-v5, untouched.
+data_dir = "/var/lib/glass-faucet-test/bridge-v6"
 
 # A withdrawal takes a token, and a public post earns a batch of them. Posts
 # are looked up at the stand-in for X the host runs
@@ -134,9 +144,10 @@ macaroon_file = "/etc/glass-faucet-test/lightning/bridge.macaroon"
 tls_cert = "/etc/glass-faucet-test/lightning/ca.cert"
 fee_limit_sats = 10
 
-# The faucet's own wallet. It lives under /run with the faucet's records, so
-# every restart of the faucet starts it with a new wallet and no sign-ins:
-# each deploy frees the accounts that enrolled before it.
+# The wallet settings the faucet's wallet runs with. The faucet's own
+# keyfile and records are in [faucet] data_dir under /var/lib, kept across
+# restarts with the sign-ins they record; this keyfile, unused by the faucet,
+# is under /run.
 [wallet]
 keyfile = "/run/glass-faucet-test-faucet/cli-wallet.bin"
 courier = "https://DEPLOY_HOST/courier"
@@ -151,13 +162,12 @@ app = "https://FAUCET_HOST/"
 # Preserve the token identity when moving its HTTP/OAuth origin. Existing
 # seed-derived requests and token challenges continue to use the same name.
 issuer = "https://DEPLOY_HOST/faucet"
-data_dir = "/run/glass-faucet-test-faucet"
+data_dir = "/var/lib/glass-faucet-test-faucet"
 courier = "https://DEPLOY_HOST/courier"
 # Welcomes for the wallets the app's server lets be made (FAUCET_WELCOME_URL
 # in glass-faucet-test-app.service); loopback only, not proxied.
 welcome_addr = "127.0.0.1:9541"
 welcome_amount = 5
-total = 4000000
 amount = 230
 first_amount = 800
 campaign_start = "2026-11-15"

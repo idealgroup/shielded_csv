@@ -11,6 +11,7 @@ fn settings(dir: PathBuf) -> Settings {
         unbound_for_testing: true,
         marker: "",
         scan_start_height: Some(0),
+        genesis_deposit: None,
         carrier: Carrier::Annex,
         publisher: None,
         vrpc: Some(VrpcSettings {

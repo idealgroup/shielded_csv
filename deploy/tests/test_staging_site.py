@@ -220,7 +220,7 @@ class StagingSite(unittest.TestCase):
         stage.mkdir()
         shutil.copy2(ROOT / 'deploy/rebuild-l2-ledger.sh', stage)
         data = base / 'data'
-        archive = data / 'node-v12/archive'
+        archive = data / 'node-v13/archive'
         archive.mkdir(parents=True)
         (archive / 'state.bin').write_text('old ledger')
         (archive / 'bundles.jsonl').write_text('signed blocks')
@@ -243,7 +243,7 @@ class StagingSite(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             host, data, result = self.restart(Path(temporary), '65')
             self.assertEqual(result.returncode, 0, result.stderr)
-            archive = data / 'node-v12/archive'
+            archive = data / 'node-v13/archive'
             self.assertEqual(sorted(p.name for p in archive.iterdir()), ['bundles.jsonl', 'queue.bin'])
             self.assertEqual((data / 'node-ledger.bak-20261112T000000Z-65/state.bin').read_text(), 'old ledger')
             self.assertNotIn('::warning', result.stdout)
@@ -254,7 +254,7 @@ class StagingSite(unittest.TestCase):
             with self.subTest(statuses=statuses), tempfile.TemporaryDirectory() as temporary:
                 host, data, result = self.restart(Path(temporary), statuses)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(list((data / 'node-v12/archive').iterdir()), [])
+                self.assertEqual(list((data / 'node-v13/archive').iterdir()), [])
                 old = data / 'node-ledger.bak-20261112T000000Z-66'
                 self.assertEqual((old / 'bundles.jsonl').read_text(), 'signed blocks')
                 self.assertEqual((old / 'queue.bin').read_text(), 'pending sigil')
@@ -271,8 +271,8 @@ class StagingSite(unittest.TestCase):
             with self.subTest(statuses=statuses), tempfile.TemporaryDirectory() as temporary:
                 host, data, result = self.restart(Path(temporary), statuses)
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertEqual((data / 'node-v12/archive/bundles.jsonl').exists(), log_kept)
-                self.assertEqual((data / 'node-v12/archive/queue.bin').exists(), log_kept)
+                self.assertEqual((data / 'node-v13/archive/bundles.jsonl').exists(), log_kept)
+                self.assertEqual((data / 'node-v13/archive/queue.bin').exists(), log_kept)
                 self.assertEqual((data / 'bridge/withdrawals.jsonl').read_text(), 'kept')
 
     def test_every_node_unit_leaves_statuses_65_and_66_to_its_deploy(self):

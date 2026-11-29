@@ -45,6 +45,16 @@ marker = "5c07"
 # (exit 65), like changing the marker.
 #scan_start_height = 0
 
+# The genesis deposit: the coin block 1 pays, which funds the faucet. A
+# consensus setting every node and the faucet read, like A and B; nodes
+# configured with another compute another block 1, and refuse a data
+# directory written under another (exit 65). Not part of the network
+# identity: the recipient is an account bound to the genesis ledger, which
+# the identity fixes. Make the faucet's wallet first and take its address
+# from `glass faucet address`, then start the network. Under l1 sequencing
+# block 1 is at scan_start_height, which must then be set.
+#genesis_deposit = { recipient = "<64 hex digits from glass faucet address>", amount = 2100000000000000 }
+
 # Where the publisher puts its bundles on a Bitcoin DA (da = "mutinynet" or
 # "regtest"):
 # annex | witness. "annex" writes each bundle into the Taproot annex of one
@@ -311,10 +321,8 @@ app = "http://127.0.0.1:3000/faucet-page"
 # spent claim tokens in wallet/, older
 # wallets set aside as wallet.bak-<unix seconds>, and its start-up lock
 data_dir = ".data/faucet"
-# Minted once into a new faucet wallet, and never again: all it can ever pay.
-# Unbacked demo issuance, like `wallet mint` (default 2100000000000000,
-# 21 million BTC)
-#total = 2100000000000000
+# What the faucet can pay is the genesis deposit (genesis_deposit above),
+# credited once when its wallet first starts.
 # Paid for a day's claim token, in the wallet's unit (default 100: ₿ 100)
 #amount = 100
 # The courier a claim's payment request must name, where the faucet delivers;

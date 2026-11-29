@@ -64,7 +64,7 @@ until ready; do
     # A line of its own on the job page: every coin of the old network is gone.
     echo "::warning title=Staging started a new network::The signed-block log was of another consensus version, so the old network could not continue. Its ledger, log and queue are in $backup."
   fi
-  bash "$stage/rebuild-l2-ledger.sh" "$data_dir/node-v12/archive" "$backup" $mode
+  bash "$stage/rebuild-l2-ledger.sh" "$data_dir/node-v13/archive" "$backup" $mode
   systemctl reset-failed "$unit" 2>/dev/null || true
   systemctl start "$unit"
 done

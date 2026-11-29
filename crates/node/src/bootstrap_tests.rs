@@ -16,6 +16,7 @@ fn settings(scan_start_height: u32, data_dir: Option<PathBuf>) -> Settings {
         marker: "",
         carrier: Carrier::Annex,
         scan_start_height: Some(scan_start_height),
+        genesis_deposit: None,
         publisher: None,
         vrpc: Some(VrpcSettings {
             addr: String::new(),
