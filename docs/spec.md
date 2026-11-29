@@ -203,7 +203,7 @@ BTC enters Shielded CSV through an L1 transaction paying $\mathsf{BRIDGE\_SCRIPT
 2. The depositor broadcasts a transaction with an output paying $\mathsf{BRIDGE\_SCRIPT}$ and an $\mathsf{OP\_RETURN}$ output carrying that address.
 3. The transaction confirms in L1 block $n$, whose deposits enter the ledger in the L2 block at height $h$. From the ledger root $\ell$ at height $h-1$ and the block’s deposit outputs, consensus builds the deposit account state $\Sigma_{\mathsf{dep}}$. It places the deposit sigil first in the leaf for $h$, and the validator signs a root covering that leaf.
 4. Someone rebuilds $\Sigma_{\mathsf{dep}}$ from $\ell$ and the block’s deposit outputs and obtains the deposit sigil’s publication proof from any full node or vRPC.
-5. The recipient checks the deposit coin from them and credits it using $\mathsf{Receive}$.
+5. The recipient checks the deposit coin from them and credits it using $\mathsf{ReceiveDeposit}$.
 
 Anyone can check a deposit coin from public data; the recipient needs its outpoint and address opening to recover and credit it. Full nodes recompute each deposit sigil from L1, detecting fabricated, inflated or omitted deposits. Anyone can also check that total credited deposits do not exceed payments to $\mathsf{BRIDGE\_SCRIPT}$.
 
@@ -294,8 +294,10 @@ The side-channel byte keeps the families apart, so the same 128 payload bytes ha
 | $0x0A$ | $\mathsf{H}_{\mathsf{OUT\_COIN}}$, an outgoing leaf | tag 0–31, recipient 32–63, value 64–71 |
 | $0x0E$ | $\mathsf{H}_{\mathsf{COINS}}$ | received root 0–31, pending root 32–63, balance 64–71, received count 72–79, pending count 80–87 |
 | $0x11$ | $\mathsf{H}_{\mathsf{SEND}}$, a coin ID | tag 0–31 |
+| $0x12$ | $\mathsf{H}_{\mathsf{DEP}}$, a deposit coin's ID | tag 0–31 |
 | $0x13$ | $\mathsf{H}_{\mathsf{XI}}$, a sigil digest $\xi_d$ | $\mathsf{nf}$ 0–31, $\mathsf{cm}$ 32–63, anchor root 64–95, anchor count 96–103 |
 | $0x14$ | $\mathsf{H}_{\mathsf{PREP}}$, a prepared sigil | $\xi_d$ 0–31, $R$ 32–63, $N$ 64–71 |
+| $0x16$ | $\mathsf{H}_{\mathsf{DEP\_NF}}$, a deposit account's nullifier | ledger root 0–31, ledger count 32–39 |
 | $0x17$ | $\mathsf{H}_{\mathsf{FIN}}$, a finalisation | $R$ 0–31, $\ell_{\mathsf{pub}}$ root 32–63, $N$ 64–71, $\ell_{\mathsf{pub}}$ count 72–79 |
 
 These byte values and layouts are consensus format.
@@ -426,7 +428,7 @@ $$
 
 where $\sigma$ is the state before the $\mathsf{Send}$ and $i$ the coin’s index in the pending tree. $d$ changes with the key at every finalisation, and $i$ tells apart the coins sent under one key, including payments with equal terms. The membership opening shows the leaf without disclosing the state the tag was derived from.
 
-A receiving account records each coin ID once. Whoever knows a coin’s tag before it is received, which is the sender and anyone the coin was handed to, can therefore make it unreceivable by first paying the same recipient another coin with that tag. No relation prevents this: the coin ID is left to wallet policy, for the sender and recipient to agree between them. Nobody else learns a tag: a membership path shows other leaves only as hashes. A deposit coin’s ID is $\mathsf{H}_{\mathsf{SEND}}$ of a tag consensus derives from its outpoint under a tag byte of its own, so it is no account coin’s unless a sender chooses that tag.
+A receiving account records each coin ID once. Whoever knows a coin’s tag before it is received, which is the sender and anyone the coin was handed to, can therefore make it unreceivable by first paying the same recipient another coin with that tag. No relation prevents this: the coin ID is left to wallet policy, for the sender and recipient to agree between them. Nobody else learns a tag: a membership path shows other leaves only as hashes. A deposit coin’s ID is $\mathsf{H}_{\mathsf{DEP}}$ of its tag, a kind of its own, so no deposit coin has a sent coin’s ID, whatever the tags.
 
 Every coin lies in exactly one pending tree, and one sigil finalises it. Its time is that sigil’s publication ledger, whether the coin is shown through the prepared sigil or, after the sender’s $\mathsf{Ratchet}$, through the finalisation it recorded. The receiver records the time, but replay protection uses only $\mathsf{coinID}$.
 
@@ -472,7 +474,7 @@ $$
 
 Here, $R$ denotes the BIP340 nonce-point encoding. The signed message canonically encodes the account commitment and sigil anchor, with a protocol-specific domain separator.
 
-Consensus verifies the signature of every published sigil other than the deposit sigil. The $\mathsf{sigilRoot}$ leaf of an accepted sigil is
+Consensus verifies the signature of every published sigil other than the deposit sigil, whose leaf has zeros in place of $R$ and $\mathsf{publisher}$ (see [Deposit sigil](#deposit-sigil)). The $\mathsf{sigilRoot}$ leaf of an accepted sigil is
 
 $$
 \mathsf{H}_{\mathsf{SIGIL}}(\xi_d\,\|\,R\,\|\,\mathsf{publisher}),
@@ -505,38 +507,39 @@ Each deposit output at outpoint $(\mathsf{txid},\mathsf{vout})$, of $\mathsf{val
 $$
 \mathsf{H}_{\mathsf{OUT\_COIN}}(\mathsf{tag}\,\|\,\mathsf{recipient}\,\|\,\mathsf{value})
 \quad\text{with}\quad
-(\mathsf{tag},\mathsf{recipient})=(\mathsf{H}_{\mathsf{dep}}(\mathsf{txid},\mathsf{vout}),\ \mathsf{address}),
+(\mathsf{tag},\mathsf{recipient})=(\mathsf{depTag}(\mathsf{txid},\mathsf{vout}),\ \mathsf{address}),
 $$
 
-and ID $\mathsf{H}_{\mathsf{SEND}}(\mathsf{H}_{\mathsf{dep}}(\mathsf{txid},\mathsf{vout}))$. $\mathsf{H}_{\mathsf{dep}}$ is the unproven [hash](#hashes) over a 37-byte preimage:
+and ID $\mathsf{H}_{\mathsf{DEP}}(\mathsf{tag})$. The tag $\mathsf{depTag}$ is the unproven [hash](#hashes) over a 37-byte preimage:
 
 $$
-\mathsf{H}_{\mathsf{dep}}(\mathsf{txid},\mathsf{vout})=\mathsf{H}(0x30\,\|\,\mathsf{txid}\,\|\,\mathsf{vout}_{\mathrm{le32}}).
+\mathsf{depTag}(\mathsf{txid},\mathsf{vout})=\mathsf{H}(0x30\,\|\,\mathsf{txid}\,\|\,\mathsf{vout}_{\mathrm{le32}}).
 $$
 
-$\mathsf{txid}$ is the transaction’s 32-byte hash in Bitcoin’s internal byte order, the order an outpoint serialises it in and the reverse of its usual hex display. $\mathsf{vout}$ is the output index as an unsigned 32-bit little-endian integer, as in an outpoint. For the genesis coinbase transaction, $\mathsf{txid}$ displayed as `4a5e1e4b…7afdeda33b`, $\mathsf{H}_{\mathsf{dep}}$ is `1aba085994c9fa314e87312f92b4548901c78965ff9d7bb59c0657fc5d68cd97` for $\mathsf{vout}=0$ and `c01a987e68a278ba8c71a3d3ddd3c47edd2e04c63a94c0dff0c4c4f97e4fb78b` for $\mathsf{vout}=1$; the second fixes the byte order of $\mathsf{vout}$. The tag $0x30$ is reserved for deposit identifiers in the [tag registry](protocol.md#hashing). It differs from every other tag of the protocol, in particular from the $0x22$ of the wallet’s tag derivation, so no honestly derived account coin has a deposit’s ID. Distinct outpoints give distinct IDs. The leaf has the same form as an account’s outgoing leaf. The deposit coins of an L1 block are ordered by (transaction index, $\mathsf{vout}$).
+$\mathsf{txid}$ is the transaction’s 32-byte hash in Bitcoin’s internal byte order, the order an outpoint serialises it in and the reverse of its usual hex display. $\mathsf{vout}$ is the output index as an unsigned 32-bit little-endian integer, as in an outpoint. For the genesis coinbase transaction, $\mathsf{txid}$ displayed as `4a5e1e4b…7afdeda33b`, $\mathsf{depTag}$ is `1aba085994c9fa314e87312f92b4548901c78965ff9d7bb59c0657fc5d68cd97` for $\mathsf{vout}=0$ and `c01a987e68a278ba8c71a3d3ddd3c47edd2e04c63a94c0dff0c4c4f97e4fb78b` for $\mathsf{vout}=1$; the second fixes the byte order of $\mathsf{vout}$. The label $0x30$ is reserved for deposit tags in the [tag registry](protocol.md#hashing). No relation reads how the tag was derived: the coin’s leaf, which consensus commits, carries it. Distinct outpoints give distinct tags, hence distinct IDs, and the kind of $\mathsf{H}_{\mathsf{DEP}}$ keeps them apart from every sent coin’s $\mathsf{H}_{\mathsf{SEND}}$. The leaf has the same form as an account’s outgoing leaf. The deposit coins of an L1 block are ordered by (transaction index, $\mathsf{vout}$).
 
 #### Deposit account
 
 Consider an L1 block with at least one deposit output, whose deposits enter the ledger in the L2 block at height $h$. Let $\ell$ be the ledger root at height $h-1$. That L2 block is the one derived from the L1 block; deposits are defined under L1 sequencing only (see [Future work](#future-work)). The block’s **deposit account state** $\Sigma_{\mathsf{dep}}$ is a function of $\ell$ and the block’s deposit outputs alone:
 
-* $\mathsf{nf}_{\mathsf{cur}}:=\mathsf{nf}_{\mathsf{next}}:=\mathsf{H}_{\mathsf{nf}}(P_{\mathsf{dep}}(\ell))$, where $P_{\mathsf{dep}}(\ell)$ is a nothing-up-my-sleeve point, the hash-to-curve of $\ell$ under a protocol domain separator, so that nobody can sign for the deposit account. Consensus and the receiver both compute it from $\ell$; it is never a free witness. The account is never ratcheted, so its $\mathsf{nf}_{\mathsf{next}}$ is unused.
-* $\mathsf{id}:=\mathsf{H}_{\mathsf{ID}}(\ell.\mathsf{root}\,\|\,\mathsf{nf}_{\mathsf{cur}}\,\|\,\mathsf{salt}_{\mathsf{dep}}\,\|\,\ell.N)$, where $\mathsf{salt}_{\mathsf{dep}}$ is a protocol constant.
+* $\mathsf{nf}_{\mathsf{cur}}:=\mathsf{nf}_{\mathsf{dep}}(\ell)=\mathsf{H}_{\mathsf{DEP\_NF}}(\ell.\mathsf{root}\,\|\,\ell.N)$, a proven record. An account’s nullifier digest is an unproven hash of a key, so no account has a deposit nullifier and nobody can sign for one. Consensus and the receiver both compute it from $\ell$; it is never a free witness.
+* $\mathsf{nf}_{\mathsf{next}}:=0^{32}$. The account is never ratcheted, so it is unused.
+* $\mathsf{id}:=\mathsf{H}_{\mathsf{ID}}(\ell.\mathsf{root}\,\|\,\mathsf{nf}_{\mathsf{cur}}\,\|\,0^{32}\,\|\,\ell.N)$: the salt is zero.
 * $\mathsf{anchor}:=\mathsf{ledgerState}:=\ell$.
 * $\mathsf{balance}:=0$, $\mathsf{receivedCoins}$ and $\mathsf{finalisations}$ empty.
-* $\mathsf{pending}$ contains the block’s deposit coins in order, with $N$ their number, at most $4^{D_P}-1$.
+* $\mathsf{pending}$ contains the block’s deposit coins in order, with $N$ their number, at most $4^{D_P}$. A deposit account is never appended to, so its tree may fill every position.
 
-Its commitment $\mathsf{cm}(\Sigma_{\mathsf{dep}})$ uses a protocol-constant blinding, so every party computes the same value. The account hides nothing, and anyone can check its coins. It has no account proof and needs none, since it is never the input of a transition. A receiver establishes it through the deposit sigil instead (see [Deposit coins](#deposit-coin-proof)).
+Its commitment $\mathsf{cm}(\Sigma_{\mathsf{dep}})$ uses a zero blinding, so every party computes the same value. The account hides nothing, and anyone can check its coins. It has no account proof and needs none, since it is never the input of a transition. A receiver establishes it through the deposit sigil instead (see [Deposit coins](#deposit-coin-proof)).
 
 #### Deposit sigil
 
 Consensus finalises the deposit account by inserting the **deposit sigil**
 
 $$
-\xi_{\mathsf{dep}}=(P_{\mathsf{dep}}(\ell),\ \mathsf{cm}(\Sigma_{\mathsf{dep}}),\ \ell,\ \bot)
+\xi_{\mathsf{dep}}=\mathsf{H}_{\mathsf{XI}}(\mathsf{nf}_{\mathsf{dep}}(\ell)\,\|\,\mathsf{cm}(\Sigma_{\mathsf{dep}})\,\|\,\ell.\mathsf{root}\,\|\,\ell.N)
 $$
 
-as the first accepted sigil of block $h$. It carries no signature: consensus produces it from the L1 block, and every full node recomputes it. Its anchor is the root at height $h-1$, so it satisfies the anchor-age rule. Its nullifier is specific to $\ell$, so it never collides within the uniqueness window. No other sigil can carry a deposit key. None can be signed for it, and consensus accepts no unsigned sigil from a publisher.
+as the first accepted sigil of block $h$, with leaf $\mathsf{H}_{\mathsf{SIGIL}}(\xi_{\mathsf{dep}}\,\|\,0^{32}\,\|\,0^{32})$: it has no signature and no publisher, and each absent field is 32 zero bytes. Consensus produces it from the L1 block, and every full node recomputes it. Its anchor is the root at height $h-1$, so it satisfies the anchor-age rule. Its nullifier is specific to $\ell$, so it never collides within the uniqueness window. No other sigil carries a deposit nullifier: consensus refuses a published sigil whose nullifier is one, and no account has one to sign with.
 
 #### Invoices and payment requests
 
@@ -714,7 +717,7 @@ Every non-genesis transition:
 3. enforces the transition’s constraints; and
 4. produces an account proof of the complete output state.
 
-$\mathsf{Genesis}$ is the only account-proof base case. $\mathsf{Prepare}$ verifies an account proof and produces no account state. $\mathsf{Receive}$ additionally verifies the prepare proof of the incoming coin. The deposit account has no account proof: a deposit coin is received through the deposit sigil (see [Coins](#4-coins)).
+$\mathsf{Genesis}$ is the only account-proof base case. $\mathsf{Prepare}$ verifies an account proof and produces no account state. $\mathsf{Receive}$ additionally verifies the prepare proof of the incoming coin. The deposit account has no account proof: a deposit coin is credited by $\mathsf{ReceiveDeposit}$, which verifies only the receiver’s account proof and checks the deposit through its sigil (see [Coins](#4-coins)).
 
 The predecessor proofs and commitment-opening witnesses are implicit in the relation inputs below.
 
@@ -774,7 +777,7 @@ $\mathsf{verifySigil}$ reads no account state: its inputs are a sigil digest, tw
 
 ### Account transitions
 
-[Genesis](#1-genesis) creates the initial state. An account can then [exclude its key from new blocks](#2-exclude), [send coins](#3-send-outgoing-coins), [ratchet after publication](#4-ratchet), or [receive coins](#5-receive-incoming-coin). Each entry presents its public statement, private witness and constraints in that order.
+[Genesis](#1-genesis) creates the initial state. An account can then [exclude its key from new blocks](#2-exclude), [send coins](#3-send-outgoing-coins), [ratchet after publication](#4-ratchet), [receive coins](#5-receive-incoming-coin), or [receive deposits](#6-receive-deposit). Each entry presents its public statement, private witness and constraints in that order.
 
 Each account transition exposes one digest, the commitment to its complete output state. Every account field is private.
 
@@ -968,6 +971,33 @@ The history check always places the coin’s time in the history of the output a
 
 There is no standalone ledger update: an account moves its ledger state forward by $\mathsf{Exclude}$, which moves its anchor with it.
 
+#### 6. Receive deposit
+
+$\mathsf{ReceiveDeposit}$ credits a [deposit coin](#deposit-coin). It is $\mathsf{Receive}$ with the coin checked from public data instead of a prepare proof: the deposit account has no proof, so this transition verifies one predecessor proof, the receiving account’s.
+
+**Public statement**
+
+| Field | Meaning |
+| --- | --- |
+| $C_{\sigma\prime}=\mathsf{cm}(\sigma\prime)$ | Commitment to the complete output state. |
+
+**Private witness**
+
+| Field | Meaning |
+| --- | --- |
+| $\sigma$ | Input state and its commitment opening. |
+| Predecessor proof | Account proof certifying the input state. |
+| Deposit coin | $\ell$, the deposit tree $(R,N)$, the coin’s outgoing leaf, path and index, and the deposit sigil’s publication witness $\Pi_{\mathsf{pub}}$, $\ell_{\mathsf{pub}}$ (see [Coins](#deposit-coin-proof)). |
+| Address opening | Blinding randomness $r$ of the recipient address. |
+| $b$, $\pi_{\mathsf{hist}}$ | The order of $\ell_{\mathsf{pub}}$ against $\sigma.\mathsf{ledgerState}$, and the prefix proof. |
+| $\pi_{\mathsf{ins}}$ | Insertion proof for $\mathsf{coinID}$ into $\sigma.\mathsf{receivedCoins}$. |
+| $\sigma\prime$ | Complete output state and its commitment opening. |
+
+**Constraints**
+
+1. Check the deposit coin (see [Coins](#deposit-coin-proof)). Its time is $\ell_c:=\ell_{\mathsf{pub}}$.
+2. Steps 2 and 4–7 of [Receive](#5-receive-incoming-coin), with step 3’s $\mathsf{coinID}=\mathsf{H}_{\mathsf{DEP}}(c.\mathsf{tag})$.
+
 ### Prepare proofs and coins
 
 [Prepare](#1-prepare) certifies a state for others to read. [Publication proofs](#2-publication-proofs) and [exclusion evidence](#3-exclusion-evidence) are the ledger evidence the relations open, and [coins](#4-coins) let recipients credit the finalised coins.
@@ -1087,24 +1117,24 @@ $R$, $N$ and the time are the same for every coin one sigil finalises. One $\pi_
 
 <a id="deposit-coin-proof"></a>
 
-**Deposit coin.** The deposit account has no account proof and so no prepare proof. A $\mathsf{Receive}$ of a deposit coin checks it from public data instead, with the deposit sigil’s publication:
+**Deposit coin.** The deposit account has no account proof and so no prepare proof. $\mathsf{ReceiveDeposit}$ checks a deposit coin from public data instead, with the deposit sigil’s publication:
 
 | Field | Meaning |
 | --- | --- |
 | $\ell$ | Ledger preceding the deposit block. |
-| Deposit outputs | Outputs of one L1 block, in consensus order. |
+| $(R,N)$ | The deposit tree: the block’s deposit coins in consensus order. |
 | $i$ | Zero-based index of the deposit coin. |
 | $\ell_{\mathsf{pub}}$, $\Pi_{\mathsf{pub}}$ | Publication ledger and the deposit sigil’s publication proof. |
 
-1. Compute $P_{\mathsf{dep}}(\ell)$ and $\Sigma_{\mathsf{dep}}$ from $\ell$ and the deposit outputs, as given under the [deposit account](#deposit-account).
-2. Verify that $\Pi_{\mathsf{pub}}$ places the deposit sigil $(P_{\mathsf{dep}}(\ell),\mathsf{cm}(\Sigma_{\mathsf{dep}}),\ell,\bot)$, by its digest, in the $\mathsf{sigilRoot}$ at height $h(\ell_{\mathsf{pub}})$.
-3. Check that the coin is the $i$-th deposit coin of $\Sigma_{\mathsf{dep}}$, with $0\le i<N$. Step 1 derived its tag as $\mathsf{H}_{\mathsf{dep}}(\mathsf{txid},\mathsf{vout})$ from that deposit’s outpoint.
+1. Compute $\mathsf{nf}_{\mathsf{dep}}(\ell)$, $\Sigma_{\mathsf{dep}}$ and $\xi_{\mathsf{dep}}$ from $\ell$ and $(R,N)$, as given under the [deposit account](#deposit-account) and [deposit sigil](#deposit-sigil).
+2. Verify that $\Pi_{\mathsf{pub}}$ places the leaf $\mathsf{H}_{\mathsf{SIGIL}}(\xi_{\mathsf{dep}}\,\|\,0^{32}\,\|\,0^{32})$ in the $\mathsf{sigilRoot}$ at height $h(\ell_{\mathsf{pub}})$, the newest block of $\ell_{\mathsf{pub}}$.
+3. Verify that the coin’s outgoing leaf opens at index $i<N$ under $R$.
 4. Constrain $0\le\mathsf{value}\le\mathsf{MAX\_MONEY}$. A Bitcoin output cannot exceed $\mathsf{MAX\_MONEY}$, which is no lower than Bitcoin’s own limit on an output’s value, so this always holds for a real deposit and no deposit is made unreceivable by it.
 5. The coin’s time is $\ell_{\mathsf{pub}}$.
 
-No prepare proof and no exclusion evidence are involved. Nobody can sign for the deposit key, so the sigil enters a $\mathsf{sigilRoot}$ only by consensus inserting it from the L1 block. Consensus inserts one per block, under a key specific to that block’s $\ell$, so no earlier publication of the key can exist.
+No prepare proof and no exclusion evidence are involved. No account has a deposit nullifier, and consensus refuses a published sigil carrying one, so the sigil enters a $\mathsf{sigilRoot}$ only by consensus inserting it from the L1 block. Consensus inserts one per block, under a nullifier specific to that block’s $\ell$, so no earlier publication of it can exist. The relation does not tie $\ell$ to the deposit block or check the coins’ order: a wrong $\ell$ or $(R,N)$ gives a $\xi_{\mathsf{dep}}$ consensus never inserted.
 
-> **Soundness note.** The commitment is binding and the blinding is fixed. A list of deposit outputs other than the one consensus extracted from L1 therefore yields a different $\mathsf{cm}(\Sigma_{\mathsf{dep}})$, hence a sigil in no $\mathsf{sigilRoot}$. The check shows that the coin is one of the deposits consensus recorded for that block, and nothing more. Whether consensus extracted L1 faithfully is the audit described under the [deposit flow](#deposit-flow).
+> **Soundness note.** The commitment is binding and the blinding is fixed. A deposit tree other than the one consensus extracted from L1 therefore yields a different $\mathsf{cm}(\Sigma_{\mathsf{dep}})$, hence a sigil in no $\mathsf{sigilRoot}$. The check shows that the coin is one of the deposits consensus recorded for that block, and nothing more. Whether consensus extracted L1 faithfully is the audit described under the [deposit flow](#deposit-flow).
 
 ## Operation
 

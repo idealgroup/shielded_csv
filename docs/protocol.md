@@ -769,7 +769,7 @@ the same values.
   | `0x2c` | version_le32 ‖ A_le32 ‖ B_le32 ‖ sequencing ‖ len_le32 ‖ marker ‖ publisher ‖ sequencer (each `0x01 ‖ key`, or `0x00`; the sequencer is the pinned validator under validator sequencing only) | `NetworkId::derive`, the [network identity](consensus.md#network-identity) |
   | `0x2d` | network ‖ root | the message a validator's root signature is over (`validator.rs`) |
   | `0x2e` | (anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖ nonce){count})+ | `block_body_digest`, a validator-sequenced block's body: the `0x26` preimage without the publisher and the response |
-  | `0x30` | txid ‖ vout_le32 | `deposit_coin_identifier`, a deposit coin's tag `H_dep` ([spec](spec.md#deposit-coin)); `txid` in Bitcoin's internal byte order. Reserved: the ledger extracts no deposits yet |
+  | `0x30` | txid ‖ vout_le32 | `deposit_coin_identifier`, a deposit coin's tag `depTag`, whose ID is `H_DEP(tag)` ([spec](spec.md#deposit-coin)); `txid` in Bitcoin's internal byte order. Reserved: the ledger extracts no deposits yet |
 
   Retired ledger-side labels, never reused: `0x20` (the account commitment,
   now `H_ACCOUNT`), `0x23` and `0x24` (the received and outgoing leaves; a
