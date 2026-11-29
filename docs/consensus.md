@@ -599,7 +599,7 @@ network identity also covers the consensus version, so each later version
 change gives a new genesis leaf and history. Nodes
 require sidecar format 24 and refuse incompatible data directories (exit 65),
 which are then re-synced.
-Wallets require keyfile format 43 and refuse older keyfiles without migration.
+Wallets write keyfile format 44 and refuse older keyfiles, formats 42 and 43 included, without migration.
 In both sequencing modes a wallet needs the network's `marker`, windows and
 sequencing mode, and its publisher key: under
 L1 sequencing the configured publisher key, and under validator sequencing

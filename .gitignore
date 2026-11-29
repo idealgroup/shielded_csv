@@ -9,6 +9,7 @@ node.env
 .env
 *.bin
 !/crates/wallet/tests/fixtures/pending-format35-no-sent.bin
+!/crates/wallet/tests/fixtures/pending-format43-no-sent.bin
 docs/demo-raw.gif
 .data/
 

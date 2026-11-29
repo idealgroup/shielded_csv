@@ -13,8 +13,9 @@
 //! wallet's identity, so the coin pays the address those exact instructions
 //! derive under it, which only they open: only such a coin is a payout
 //! (checked against the wallet at startup, [`check_standing_request`]).
-//! Nothing is asked of the service, and nothing is kept by it, before a
-//! coin arrives. The wallet need not stay online after paying.
+//! Before a coin arrives a wallet only reads the service's terms, an
+//! address's terms and a routing fee quote, and nothing is kept by the
+//! service. The wallet need not stay online after paying.
 //!
 //! Every coin is a record of its own, decided once on receipt:
 //!
@@ -51,7 +52,13 @@
 //! is looked up by its hash, on that node and under that limit, rather than
 //! sent again, and a new invoice is fetched only once LND has said the last
 //! one failed. An invoice LND already holds a payment of is never taken for
-//! a new attempt. Routing fees are the service's, up to its fee limit. A
+//! a new attempt. The payer's coin funds the recipient amount plus the
+//! routing fee cap it approved ([`Instructions::fee_cap_sats`], quoted by
+//! `POST /fee-quote`), and each attempt is sent under a fee limit of that
+//! cap, at most the service's own: the service pays no routing fee of its
+//! own, and unused whole sats of the cap go back after settlement. A coin
+//! whose instructions carry no cap is sent with no routing fee allowance,
+//! so it is paid only over a route that charges none. A
 //! payment that keeps failing is tried again with growing gaps for the
 //! policy's retry window, counted from when the coin was received, or until
 //! a pasted invoice expires if that is sooner; then, once nothing is under
@@ -83,6 +90,7 @@
 //! GET /health                200, or 503 with the reason while payouts and refunds are held
 //! GET /status                { network, min_sats, max_sats, fee_limit_sats, retry_secs, courier, request }
 //! GET /address/{address}     { address, min_msat, max_msat, metadata }: a Lightning address's terms
+//! POST /fee-quote            { to, sats } → { fee_cap_sats }: the routing fee cap to fund
 //! GET /payouts/{withdrawal}  { id, state, amount, destination, invoice?, preimage?, fee_msat?, reason? }
 //! ```
 //!
@@ -127,6 +135,7 @@ use crate::wallet::NetworkArgs;
 mod book;
 mod http;
 mod pay;
+mod quote;
 mod receive;
 mod refund;
 #[cfg(test)]
@@ -215,6 +224,13 @@ pub trait Payments: Send + Sync {
     fn network(&self) -> LightningNetwork;
     /// The fee limit a new attempt is sent under.
     fn fee_limit_sats(&self) -> u64;
+    /// The node's read-only graph estimate of the routing fee, in
+    /// millisatoshis, for `amount` sats to arrive at the node `dest`; an
+    /// error if it knows no route. Never sends a payment or a probe: the
+    /// public `POST /fee-quote` asks it.
+    async fn estimate_fee_msat(&self, _dest: &[u8; 33], _amount: u64) -> anyhow::Result<u64> {
+        anyhow::bail!("Lightning route estimation unavailable")
+    }
     /// The node's identity: an attempt is looked up only on the node it was
     /// sent from.
     fn node_id(&self) -> &str;
@@ -258,6 +274,9 @@ impl Payments for Lnd {
     }
     fn fee_limit_sats(&self) -> u64 {
         self.capability().fee_limit_sats
+    }
+    async fn estimate_fee_msat(&self, dest: &[u8; 33], amount: u64) -> anyhow::Result<u64> {
+        Lnd::estimate_fee_msat(self, dest, amount).await
     }
     fn node_id(&self) -> &str {
         Lnd::node_id(self)
@@ -418,7 +437,11 @@ enum Entry {
     /// could not be read). With `returned`, it is paid back, for that
     /// reason, without any Lightning payment (kept, with no refund request).
     /// One per coin: a coin is decided once, when first seen.
+    // Old binaries must refuse the new gross-amount records on replay.
+    #[serde(rename = "received_with_fee_cap", alias = "received")]
     Received {
+        #[serde(default)]
+        fee_cap_sats: u64,
         coin: String,
         at: u64,
         amount: u64,
@@ -528,6 +551,7 @@ impl Refusal {
 
 #[derive(Debug, Clone)]
 struct Settled {
+    hash: Digest,
     invoice: String,
     preimage: String,
     fee_msat: u64,
@@ -536,6 +560,7 @@ struct Settled {
 /// A coin received, and what became of it.
 #[derive(Debug, Clone)]
 struct Coin {
+    fee_cap_sats: u64,
     coin: Digest,
     at: u64,
     amount: u64,
@@ -1297,7 +1322,7 @@ impl Payouts {
             // asked in.
             id: id.to_ascii_lowercase(),
             state: coin.state(now, retry, held, landed),
-            amount: coin.amount,
+            amount: coin.recipient_amount(),
             destination: coin.destination.clone(),
             invoice: paid.map(|p| p.invoice.clone()),
             preimage: paid.map(|p| p.preimage.clone()),

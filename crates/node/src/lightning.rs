@@ -479,6 +479,36 @@ impl Lnd {
         Ok(listing)
     }
 
+    /// Read-only graph estimate of the routing fee, in millisatoshis, for
+    /// `amount` sats to arrive at the node `dest`: LND's pathfinding over its
+    /// channel graph, which knows public channels and this node's own, but
+    /// no private channel elsewhere. No payment or probe is sent.
+    pub async fn estimate_fee_msat(&self, dest: &[u8; 33], amount: u64) -> anyhow::Result<u64> {
+        let body = serde_json::json!({"dest": base64_std(dest), "amt_sat": amount.to_string()});
+        let response = self
+            .client
+            .post(self.endpoint.join("v2/router/route/estimatefee")?)
+            .header("Grpc-Metadata-macaroon", self.macaroon.clone())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&body)?)
+            .send()
+            .await?;
+        anyhow::ensure!(
+            response.status().is_success(),
+            "No Lightning route estimate available"
+        );
+        let answer: Value = serde_json::from_slice(&bounded_body(response).await?)?;
+        anyhow::ensure!(
+            answer
+                .get("failure_reason")
+                .and_then(Value::as_str)
+                .is_none_or(|r| r == "FAILURE_REASON_NONE"),
+            "No Lightning route available"
+        );
+        number(&answer, "routing_fee_msat")
+            .ok_or_else(|| anyhow::anyhow!("Missing Lightning routing fee estimate"))
+    }
+
     /// A lost response is unknown, never a definitive payment failure.
     /// The Lightning payout service records intent before this method and looks up by hash
     /// on the next pass, including after restart.
@@ -1242,6 +1272,24 @@ mod tests {
         );
         assert!(!reached.load(Ordering::SeqCst));
         std::fs::remove_file(macaroon_file).unwrap();
+    }
+
+    #[tokio::test]
+    async fn route_estimates_ask_for_the_destination_in_millisatoshis() {
+        let url = crate::testing::spawn_router(Router::new().route(
+            "/v2/router/route/estimatefee",
+            axum::routing::post(|Json(body): Json<Value>| async move {
+                assert_eq!(body["dest"], base64_std(&[2; 33]));
+                if body["amt_sat"] == "21" {
+                    Json(serde_json::json!({"routing_fee_msat":"2001","failure_reason":"FAILURE_REASON_NONE"}))
+                } else {
+                    Json(serde_json::json!({"routing_fee_msat":"0","failure_reason":"FAILURE_REASON_NO_ROUTE"}))
+                }
+            }),
+        )).await;
+        let lnd = Lnd::test_at(&url, Network::Signet);
+        assert_eq!(lnd.estimate_fee_msat(&[2; 33], 21).await.unwrap(), 2001);
+        assert!(lnd.estimate_fee_msat(&[2; 33], 22).await.is_err());
     }
 
     #[test]

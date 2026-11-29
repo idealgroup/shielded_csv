@@ -4117,6 +4117,17 @@ impl<P: AccountProver> WalletService<P> {
         Ok(self.payout_client()?.address(address).await?)
     }
 
+    /// The routing fee cap the payout service quotes for paying `sats` to
+    /// `to`, checked against its terms' limit
+    /// ([`lightning::PayoutClient::fee_quote`]): what
+    /// [`Self::pay_lightning_with_cap`] then funds on top of a fixed
+    /// invoice's amount, or takes out of an open amount's budget.
+    pub async fn lightning_fee_quote(&self, to: &str, sats: u64) -> Result<u64, Error> {
+        let client = self.payout_client()?;
+        let terms = client.status().await?;
+        Ok(client.fee_quote(to, sats, terms.fee_limit_sats).await?)
+    }
+
     /// Pay `amount` sats over Lightning to `to`, a Lightning address or a
     /// BOLT11 invoice (amountless, or naming exactly `amount`), through the
     /// payout service: this wallet pays the service's standing request
@@ -4142,11 +4153,42 @@ impl<P: AccountProver> WalletService<P> {
     /// withdrawal, so it is found again from the history: a payment made
     /// whose record could not be saved fails as [`Error::PaymentAfterSpend`],
     /// naming it, and must not be made again.
+    ///
+    /// The coin funds no routing fee: the service sends a coin with no cap
+    /// under no routing fee allowance, so it is paid only over a route that
+    /// charges none. [`Self::pay_lightning_with_cap`] funds an approved cap
+    /// ([`Self::lightning_fee_quote`]).
     #[allow(clippy::too_many_arguments)]
     pub async fn pay_lightning<S, F>(
         &mut self,
         to: &str,
         amount: Value,
+        metadata: Option<&str>,
+        intent: Option<&str>,
+        timeout: Duration,
+        sleep: S,
+    ) -> Result<LightningPayment, Error>
+    where
+        S: FnMut(Duration) -> F,
+        F: Future<Output = ()>,
+    {
+        self.pay_lightning_with_cap(to, amount, 0, metadata, intent, timeout, sleep)
+            .await
+    }
+
+    /// [`Self::pay_lightning`] with a routing fee cap of `fee_cap_sats`: the
+    /// coin funds `amount`, what the payee receives, plus the cap, which
+    /// the service sends the payment under (at most its own limit) and
+    /// whose unused whole sats it returns once the payment settles. A retry
+    /// under an intent must give the cap recorded for it
+    /// ([`LightningPayment::fee_cap_sats`]), or fails as
+    /// [`Error::IntentConflict`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn pay_lightning_with_cap<S, F>(
+        &mut self,
+        to: &str,
+        amount: Value,
+        fee_cap_sats: u64,
         metadata: Option<&str>,
         intent: Option<&str>,
         timeout: Duration,
@@ -4156,6 +4198,12 @@ impl<P: AccountProver> WalletService<P> {
         S: FnMut(Duration) -> F,
         F: Future<Output = ()>,
     {
+        let debit = Value(
+            amount
+                .0
+                .checked_add(fee_cap_sats)
+                .ok_or_else(|| Error::Lightning("Lightning debit overflows".into()))?,
+        );
         if intent.is_some_and(|id| id.is_empty() || id.len() > crate::wallet::INTENT_ID_BYTES) {
             return Err(Error::InvalidIntent);
         }
@@ -4180,7 +4228,7 @@ impl<P: AccountProver> WalletService<P> {
                 .cloned()
         });
         if let Some(record) = &earlier {
-            if !record.asks(to, amount, metadata) {
+            if record.fee_cap_sats != fee_cap_sats || !record.asks(to, amount, metadata) {
                 return Err(Error::IntentConflict {
                     intent: record.intent.clone().expect("matched intent"),
                 });
@@ -4240,6 +4288,11 @@ impl<P: AccountProver> WalletService<P> {
         if request.identity.is_none() {
             return Err(Error::Lightning(
                 "the Lightning payout service's request does not bind a coin to its payout instructions".into(),
+            ));
+        }
+        if fee_cap_sats > terms.fee_limit_sats {
+            return Err(Error::Lightning(
+                "Routing fee policy changed. Review the payment again.".into(),
             ));
         }
         if amount.0 < terms.min_sats || amount.0 > terms.max_sats {
@@ -4307,7 +4360,7 @@ impl<P: AccountProver> WalletService<P> {
                         invoice: parsed.invoice,
                     }
                 };
-                if amount > self.wallet.balance() {
+                if debit > self.wallet.balance() {
                     return Err(Error::Balance(BalanceError::InsufficientBalance));
                 }
                 // The refund address is issued on the running wallet only,
@@ -4334,6 +4387,7 @@ impl<P: AccountProver> WalletService<P> {
                 let record = LightningPayment {
                     payout: hex::encode(rand::random::<[u8; 16]>()),
                     to: destination,
+                    fee_cap_sats,
                     amount,
                     network: terms.network.clone(),
                     service,
@@ -4373,7 +4427,7 @@ impl<P: AccountProver> WalletService<P> {
             .pay_recording(
                 vec![Recipient {
                     to: request,
-                    amount: Some(record.amount),
+                    amount: Some(debit),
                     destination: None,
                     tell_sender: false,
                     intent: Some(glass_intent.clone()),
@@ -9235,6 +9289,7 @@ mod tests {
             glass_core::testing::lightning_invoice(network, [7; 32], 1_700_000_000, 3_600, amount)
         };
         let payment = |to| LightningPayment {
+            fee_cap_sats: 0,
             payout: "p".into(),
             to,
             amount: Value(5),
@@ -9341,6 +9396,7 @@ mod tests {
             Some(5_000),
         );
         let ours = |state| LightningPayment {
+            fee_cap_sats: 0,
             payout: "p".into(),
             to: LightningDestination::Address {
                 address: "a@b.c".into(),
@@ -9441,6 +9497,7 @@ mod tests {
     async fn a_stale_payout_status_never_moves_a_payment_back() {
         let mut service = service();
         service.wallet.add_lightning_payment(LightningPayment {
+            fee_cap_sats: 0,
             payout: "p".into(),
             to: LightningDestination::Address {
                 address: "a@b.c".into(),
@@ -9498,6 +9555,7 @@ mod tests {
         async fn after(from: LightningState, said: &str) -> (LightningState, Option<String>) {
             let mut service = service();
             service.wallet.add_lightning_payment(LightningPayment {
+                fee_cap_sats: 0,
                 payout: "p".into(),
                 to: LightningDestination::Invoice {
                     invoice: "lntbs1".into(),
@@ -9587,6 +9645,7 @@ mod tests {
             ("r", "https://a.test"),
         ] {
             service.wallet.add_lightning_payment(LightningPayment {
+                fee_cap_sats: 0,
                 payout: payout.into(),
                 to: LightningDestination::Address {
                     address: "a@b.c".into(),
@@ -9662,6 +9721,7 @@ mod tests {
         let mut service = service();
         for payout in ["p", "q"] {
             service.wallet.add_lightning_payment(LightningPayment {
+                fee_cap_sats: 0,
                 payout: payout.into(),
                 to: LightningDestination::Address {
                     address: "a@b.c".into(),

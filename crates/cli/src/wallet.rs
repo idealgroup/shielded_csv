@@ -338,6 +338,12 @@ enum Commands {
         /// amountless or naming exactly `--amount`.
         #[arg(long)]
         to: String,
+        /// Sats. For Lightning, the payout service quotes a routing fee
+        /// cap the coin funds besides: an invoice naming an amount receives
+        /// it and the cap is added to the debit; for a Lightning address or
+        /// an amountless invoice this is the whole budget, the cap taken
+        /// out of it. The cap's unused whole sats come back once the
+        /// payment settles.
         #[arg(long)]
         amount: u64,
         /// Seconds to wait for the sigil's block.
@@ -1298,18 +1304,113 @@ fn withdrawal_network(da: Option<&str>, chain: Chain) -> Option<L1Network> {
     }
 }
 
-/// Pay `to`, a Lightning address or invoice, through the Lightning payout service.
-async fn pay_lightning(
+/// What a Lightning payment through the payout service is made with: the
+/// sats the payee receives and the routing fee cap the coin funds besides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LightningCost {
+    pub recipient: u64,
+    pub fee_cap_sats: u64,
+}
+
+impl LightningCost {
+    /// The most the payment debits: the recipient amount and the cap.
+    pub fn debit(&self) -> u64 {
+        self.recipient.saturating_add(self.fee_cap_sats)
+    }
+}
+
+/// What paying `amount` to `to`, a Lightning address or BOLT11 invoice,
+/// is made with. An invoice naming an amount must name `amount`, which the
+/// payee receives, and the cap is added to the debit; for an address or an
+/// amountless invoice `amount` is the whole budget, and the cap comes out
+/// of it. The cap is the payout service's quote for that amount, or, when
+/// `intent` already names a payment of this wallet's, the cap recorded for
+/// it: a retry under an intent pays under the terms it was recorded with,
+/// and one that asks other terms is refused as it would be with any cap.
+/// Nothing is spent here; a quote that cannot be had fails.
+pub async fn lightning_cost(
+    wallet: &WalletService,
+    to: &str,
+    amount: u64,
+    intent: Option<&str>,
+) -> anyhow::Result<LightningCost> {
+    let to = glass_wallet::lightning::destination(to);
+    // An address's invoices are made for the amount asked: only a pasted
+    // invoice can fix what the payee receives.
+    let fixed = !to.contains('@') && {
+        let info = glass_core::lightning::parse_lightning_invoice(to, None, 0)?;
+        if info.amount_msat.is_some() {
+            info.check_amount(Value(amount))?;
+        }
+        info.amount_msat.is_some()
+    };
+    let earlier = intent.and_then(|intent| {
+        wallet
+            .lightning_payments()
+            .iter()
+            .find(|p| p.intent.as_deref() == Some(intent))
+    });
+    let fee_cap_sats = match earlier {
+        Some(payment) => payment.fee_cap_sats,
+        None => wallet
+            .lightning_fee_quote(to, amount)
+            .await
+            .context("no routing fee quote from the Lightning payout service; nothing was paid")?,
+    };
+    let recipient = if fixed {
+        amount
+    } else {
+        amount
+            .checked_sub(fee_cap_sats)
+            .filter(|recipient| *recipient > 0)
+            .with_context(|| {
+                format!(
+                    "a routing fee cap of {fee_cap_sats} sats leaves nothing of {amount} sats \
+                     for the payee; nothing was paid"
+                )
+            })?
+    };
+    Ok(LightningCost {
+        recipient,
+        fee_cap_sats,
+    })
+}
+
+/// Pay `to`, a Lightning address or invoice, through the Lightning payout
+/// service, with the routing fee cap [`lightning_cost`] finds.
+pub async fn pay_lightning(
     wallet: &mut WalletService,
     to: &str,
     amount: u64,
     timeout: u64,
     intent: Option<&str>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<glass_wallet::LightningPayment> {
+    let cost = lightning_cost(wallet, to, amount, intent).await?;
+    // A retry answered with a payment already made shows that payment's
+    // terms below, not what it is about to pay.
+    let made = intent.is_some_and(|intent| {
+        wallet.lightning_payments().iter().any(|p| {
+            p.intent.as_deref() == Some(intent) && p.state != glass_wallet::LightningState::Recorded
+        })
+    });
+    if !made {
+        println!(
+            "Paying Lightning to {}: {} sats to the payee, with a routing fee cap of {} sats",
+            glass_wallet::lightning::destination(to),
+            cost.recipient,
+            cost.fee_cap_sats
+        );
+        println!(
+            "  most debited: {} sats; whatever routing does not use of the cap comes back \
+             once the payment settles",
+            cost.debit()
+        );
+    }
     let payment = wallet
-        .pay_lightning(
+        .pay_lightning_with_cap(
             to,
-            Value(amount),
+            Value(cost.recipient),
+            cost.fee_cap_sats,
             None,
             intent,
             Duration::from_secs(timeout),
@@ -1325,6 +1426,7 @@ async fn pay_lightning(
         payment.payment.map_or("?".into(), |id| id.to_string())
     );
     println!("  withdrawal:  {}", payment.payout);
+    println!("  fee cap:     {} sats", payment.fee_cap_sats);
     let handed_over = payment.payment.is_some_and(|id| {
         wallet
             .history()
@@ -1345,7 +1447,7 @@ async fn pay_lightning(
         );
     }
     println!("  balance:   {}", wallet.balance().0);
-    Ok(())
+    Ok(payment)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1371,7 +1473,9 @@ async fn withdraw(
     let lightning = invoice.to_ascii_lowercase().starts_with("ln")
         || (invoice.contains('@') && !invoice.contains(char::is_whitespace));
     if lightning {
-        return pay_lightning(wallet, invoice, amount, timeout, intent).await;
+        return pay_lightning(wallet, invoice, amount, timeout, intent)
+            .await
+            .map(|_| ());
     }
     let withdrawn = {
         let script = script_of_address(destination, address_network)
@@ -1588,8 +1692,9 @@ async fn withdrawals(
             glass_wallet::LightningState::Paid {
                 preimage, fee_msat, ..
             } => format!(
-                "paid over Lightning (preimage {}, routing fee {fee_msat} msat paid by the service)",
-                hex::encode(preimage)
+                "paid over Lightning (preimage {}, routing fee {fee_msat} msat of a {}-sat cap)",
+                hex::encode(preimage),
+                p.fee_cap_sats
             ),
             glass_wallet::LightningState::Refunded => "paid back".to_string(),
             glass_wallet::LightningState::Refunding => format!(

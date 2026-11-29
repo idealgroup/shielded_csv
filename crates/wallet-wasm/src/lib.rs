@@ -3207,15 +3207,17 @@ impl GlassWallet {
         metadata: Option<String>,
         intent: Option<String>,
         timeout_ms: u32,
+        fee_cap_sats: Option<u64>,
     ) -> Result<JsValue, JsValue> {
         let turn = self.turn.clone();
         let _turn = turn.lock().await;
         let service = self.service.clone();
         let payment = service
             .borrow_mut()
-            .pay_lightning(
+            .pay_lightning_with_cap(
                 &to,
                 Value(amount),
+                fee_cap_sats.unwrap_or(0),
                 metadata.as_deref(),
                 intent.as_deref(),
                 std::time::Duration::from_millis(timeout_ms.into()),

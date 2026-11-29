@@ -50,6 +50,7 @@ fn a_coin_is_received_once() {
     .unwrap();
     let coin = [2; 32];
     let received = |withdrawal: &str| Entry::Received {
+        fee_cap_sats: 0,
         coin: hex::encode(coin),
         at: 20,
         amount: 100,
@@ -121,6 +122,7 @@ fn a_payout_is_accounted_for_by_an_attempt_of_the_coin_its_tag_names() {
     .unwrap();
     let hash = [3; 32];
     let received = |coin: Digest| Entry::Received {
+        fee_cap_sats: 0,
         coin: hex::encode(coin),
         at: 20,
         amount: 100,
@@ -182,6 +184,7 @@ fn a_payment_hash_is_spoken_for_until_its_attempt_fails() {
     let coins = [[2; 32], [4; 32]];
     for coin in coins {
         book.apply(Entry::Received {
+            fee_cap_sats: 0,
             coin: hex::encode(coin),
             at: 20,
             amount: 100,

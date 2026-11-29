@@ -2586,7 +2586,8 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
-format 43, which holds consensus version 23's account records, sent coins and
+format 44, which adds the approved routing fee cap of each Lightning payment to
+format 43. Format 43 holds consensus version 23's account records, sent coins and
 finalisations, and keeps what format 42 added: the notes sent and received
 with coins (`Recipient::note`), a pending coin's with each of its candidates,
 so the coin credited keeps the note its accepted handoff came with, the
@@ -2668,8 +2669,9 @@ Glass payment to it, so there is no Lightning-specific opening, claim or
 bridge state.
 
 `WalletService::pay_lightning` takes a Lightning address (`name@domain`) or
-a BOLT11 invoice, amountless or naming exactly the amount, the amount in
-whole sats, for an address optionally its payment details (LNURL-pay
+a BOLT11 invoice, amountless or naming exactly the amount, the amount the
+payee receives in whole sats, the routing fee cap the coin funds besides
+(`pay_lightning_with_cap`; `pay_lightning` funds none), for an address optionally its payment details (LNURL-pay
 metadata) as the user saw and approved them (`WalletService::lightning_address`),
 and optionally an intent, the caller's name for the payment:
 
@@ -2678,7 +2680,7 @@ and optionally an intent, the caller's name for the payment:
    (`PaymentInterrupted`), so a retry after a lost answer is not paid again.
    Asked again under an intent it already holds a payment of, it returns that
    payment even if no payout service is configured. Reusing an intent with
-   different terms (destination, amount, an address's details) pays nothing and
+   different terms (destination, amount, fee cap, an address's details) pays nothing and
    fails as `IntentConflict`. It lands the wallet's last payment first, as
    `pay` does, up to the given wait: a sigil the publisher never confirmed
    taking is sent again, one that can no longer land is replaced, the ratchet
@@ -2711,10 +2713,12 @@ and optionally an intent, the caller's name for the payment:
    sends the same instructions and its coin pays the same address. Instructions too long for a note are refused here,
    before anything is recorded: the refund address is saved with the record,
    in one save, so a payment refused leaves no unused address to pull.
-3. It pays the standing request the amount as it pays anyone
+3. It pays the standing request the amount plus the approved routing fee
+   cap (below) as it pays anyone
    (`WalletService::pay`), with the given wait, under the intent
    `lightning:<withdrawal>`, with the withdrawal's instructions
-   (`lightning::Instructions`: the withdrawal, the destination, the amount,
+   (`lightning::Instructions`: the withdrawal, the destination, the amount
+   the payee receives, the fee cap,
    the Lightning network the terms named, the refund request, for an
    address its metadata's SHA-256, so the note stays small whatever the
    metadata holds, and the salt) as the coin's note
@@ -2852,8 +2856,7 @@ stays open and that call fails. The
 revision is counted on the running wallet before the write, so whatever
 is saved next is a later revision than a keyfile the save left behind.
 The
-routing fee is the service's, up to its fee limit, and never taken from the
-amount: the amount is exactly what the Lightning payee receives. Mutinynet
+payer approves a routing fee cap in whole sats. For an open amount the cap comes out of the entered budget. A fixed invoice receives its signed amount and the cap is added to the debit. The cap is the service's quote (`POST /fee-quote`, `WalletService::lightning_fee_quote`), given the signed amount of an invoice that names one and the whole budget otherwise, and at most the terms' `fee_limit_sats`. The service makes it from its LND's read-only graph estimates, sending no payment or probe: the cheapest of the estimate to the payee and, for each of the invoice's first few route hints, the estimate to the hint's entry node plus the fees the hint's hops charge, worked backwards from the payee. Mobile and LSP-backed wallets are often reached only by a private channel, which the public graph does not know, so without the hints their payees could not be quoted. The service sends the payment under a fee limit of that cap, so the routing fee is the payer's, not the service's. The service returns unused fee reserve after settlement, rounding the actual fee up to a whole sat, and returns the entire debit on definitive failure. A coin that carries no cap (`WalletService::pay_lightning`, or a payer that sends none) is sent with no routing fee allowance: it is paid only over a route that charges none, and otherwise retried and returned. A retry under an intent must give the cap recorded with it, or fails as `IntentConflict`. Mutinynet
 is a custom Signet whose BOLT11 prefix does not tell it from another
 Signet, so the service's Lightning node and the receiving wallet must both
 be configured for Mutinynet.
@@ -2903,7 +2906,16 @@ it.
 
 The CLI pays Lightning with `wallet withdraw --to <address or invoice>
 --amount <sats> [--intent <name>]`, taking whatever details the address
-gives, and `wallet
+gives. It asks the service for a fee quote first, with the signed amount of
+an invoice that names one, which must be `--amount`, and `--amount` itself
+otherwise: a fixed invoice's payee receives its amount and the cap is added
+to the debit; for a Lightning address or an amountless invoice `--amount` is
+the whole budget, the payee receiving it less the cap. It prints the
+recipient amount, the cap and the most debited, and that the cap's unused
+sats come back, before paying. A quote it cannot get fails before anything
+is spent. A retry under an `--intent` the wallet already holds a payment of
+takes that payment's recorded cap instead of a new quote, so it pays under
+the same terms (or is refused as other terms would be). `wallet
 withdrawals` lists the Lightning payments with the withdrawals, refreshed.
 The bridge and the payout service are asked apart: a network with no bridge
 still lists its Lightning payments, and a bridge that cannot be reached is
@@ -3571,6 +3583,8 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
+Format 44 records the approved routing fee cap with each Lightning payment; a format 43 keyfile or backup is refused as older, like every earlier one.
+
 Wallet keyfile and backup format 43 holds consensus version 23's state: the
 account record's keys, ledger and coins fields (ledgers as `(root, n)` pairs,
 the pending and finalisations frontiers, the received set's root and next
@@ -3635,7 +3649,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 43.
+record and require format 44.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.
