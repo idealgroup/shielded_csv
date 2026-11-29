@@ -132,12 +132,18 @@ pub mod kind {
     pub const COINS: Kind = Kind(0x0E);
     /// A sent coin's ID, over its seed ([`Coin::id`](crate::claim::coin::Coin::id)).
     pub const SEND: Kind = Kind(0x11);
+    /// A deposit coin's ID, over its seed
+    /// ([`Received::id`](crate::claim::coin::Received::id)).
+    pub const DEP: Kind = Kind(0x12);
     /// A sigil digest: a nullifier digest, a commitment and an anchor
     /// ([`sigil_digest`](crate::claim::sigil::sigil_digest)).
     pub const XI: Kind = Kind(0x13);
     /// A prepared sigil: a sigil digest and the pending tree it finalises
     /// ([`PrepareStatement`](crate::relations::prepare::PrepareStatement)).
     pub const PREP: Kind = Kind(0x14);
+    /// A deposit account's nullifier, over the ledger it is anchored at
+    /// ([`deposit::nullifier`](crate::claim::deposit::nullifier)).
+    pub const DEP_NF: Kind = Kind(0x16);
     /// A finalisation: a pending tree and the ledger its sigil was
     /// published in
     /// ([`Finalisation::leaf`](crate::account::Finalisation::leaf)).

@@ -6,10 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     claim::Claim,
     hash::{Digest, hash, kind},
-    ledger::{
-        HistoricalNonInclusion, LedgerRef,
-        accumulator::{NonInclusionAccumulator, Window},
-    },
+    ledger::{HistoricalNonInclusion, LedgerRef},
     resource::id::{ID, PrivateKey, PublicKey, tag},
     state::ledger::Validator,
 };
@@ -51,35 +48,41 @@ fn signing_message(commitment: &AccountStateCommitment, anchor: Digest) -> Messa
     Message::from_digest(hash(tag::SIGIL_MESSAGE, &[&commitment.0, &anchor]))
 }
 
-/// A nullifier: the x-only bytes of the ephemeral key a sigil exposes, which
-/// consensus tracks for uniqueness. Every nullifier a sigil carries is a
-/// [`PublicKey`]; the one value that is not is [`Nullifier::RESERVED`], all
-/// zero bytes — not a point on the curve, so no sigil can name it — which
-/// consensus refuses at ingest and clients use to query a node's root.
+/// A nullifier digest `nf`: what consensus tracks for uniqueness, the
+/// window, the sigil log and every lookup are keyed by, and proven objects
+/// name a key by. A published sigil's is the unproven `H(0x29 ‖ vk)` of the
+/// ephemeral key it exposes, computed where the sigil enters
+/// ([`From<PublicKey>`](#impl-From<PublicKey>-for-Nullifier)); a deposit
+/// sigil's is the proven `nf_dep` ([`crate::claim::deposit`]). The two
+/// families never meet, so no published sigil carries a deposit nullifier
+/// (`docs/spec.md`, "Deposit sigil"). [`Nullifier::RESERVED`] is no
+/// hash's output; consensus refuses it at ingest and clients use it to
+/// query a node's root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Nullifier(pub Digest);
 
 impl Nullifier {
-    /// The reserved all-zero nullifier: never a key, never accepted, and so
-    /// safe to ask a node about when only its signed root is wanted.
-    pub const RESERVED: Self = Self([0u8; 32]);
+    /// The reserved nullifier `0^31 ‖ 1`: never a digest, never accepted,
+    /// and so safe to ask a node about when only its signed root is wanted.
+    /// Its absence opens in every window: it is the least key above the
+    /// gap tree's zero sentinel, which no absence proof can show absent.
+    pub const RESERVED: Self = {
+        let mut bytes = [0u8; 32];
+        bytes[31] = 1;
+        Self(bytes)
+    };
 
     pub fn to_bytes(self) -> Digest {
         self.0
     }
-
-    /// The nullifier's digest `nf = H_nf(vk)`: what proven objects and the
-    /// window hold in place of the key, the window's key for it
-    /// ([`Window`]'s `key_of`).
-    pub fn digest(&self) -> Digest {
-        Window::key_of(&self.0)
-    }
 }
 
+/// The nullifier digest of a published key, `H_nf(vk) = H(0x29 ‖ vk)`
+/// ([`tag::GAP_KEY`]). **Protocol format.**
 impl From<PublicKey> for Nullifier {
     fn from(key: PublicKey) -> Self {
-        Self(key.to_bytes())
+        Self(hash(tag::GAP_KEY, &[&key.to_bytes()]))
     }
 }
 
@@ -142,12 +145,12 @@ impl Sigil {
     /// The full submission committed to by an individual receipt:
     ///
     /// ```text
-    /// nullifier ‖ cm(σ) ‖ anchor ‖ sig   // 32 + 32 + 32 + 64 = 160 bytes
+    /// pubkey ‖ cm(σ) ‖ anchor ‖ sig   // 32 + 32 + 32 + 64 = 160 bytes
     /// ```
     ///
     pub fn canonical_bytes(&self) -> [u8; SIGIL_BYTES] {
         let mut bytes = [0u8; SIGIL_BYTES];
-        bytes[..32].copy_from_slice(&self.nullifier().0);
+        bytes[..32].copy_from_slice(&self.pubkey.to_bytes());
         bytes[32..64].copy_from_slice(&self.msg.0);
         bytes[64..96].copy_from_slice(&self.anchor);
         bytes[96..].copy_from_slice(&self.sig.0.serialize());
@@ -228,9 +231,11 @@ pub fn sigil_digest(
 /// Binding the `publisher` (the x-only key that signed the [`Bundle`]
 /// carrying it, verified at ingest) is what makes every accepted sigil
 /// cryptographically attributable — the basis for fee attribution and for
-/// preconfirmation accountability.
-pub fn inclusion_leaf(xi: &Digest, nonce: &Digest, publisher: &PublicKey) -> Digest {
-    hash(kind::SIGIL, &[xi, nonce, &publisher.to_bytes()])
+/// preconfirmation accountability. The deposit sigil has no publisher, and
+/// its slot holds 32 zero bytes.
+pub fn inclusion_leaf(xi: &Digest, nonce: &Digest, publisher: Option<&PublicKey>) -> Digest {
+    let publisher = publisher.map_or([0; 32], |key| key.to_bytes());
+    hash(kind::SIGIL, &[xi, nonce, &publisher])
 }
 
 /// A **sigil bundle**: the unit a publisher writes to the DA layer — the sigils
@@ -314,11 +319,12 @@ impl Bundle {
 }
 
 /// Whether `sigils` is non-empty and strictly increasing by (anchor,
-/// nullifier): the publication order, with no sigil repeated.
+/// key): the publication order, with no sigil repeated.
 pub(crate) fn strictly_ordered(sigils: &[PublishedSigil]) -> bool {
     !sigils.is_empty()
         && sigils.windows(2).all(|pair| {
-            (pair[0].anchor, pair[0].nullifier()) < (pair[1].anchor, pair[1].nullifier())
+            (pair[0].anchor, pair[0].pubkey.to_bytes())
+                < (pair[1].anchor, pair[1].pubkey.to_bytes())
         })
 }
 
@@ -372,8 +378,8 @@ where
 }
 
 /// The order a bundle's sigils are signed and published in.
-pub(crate) fn publication_order(sigil: &Sigil) -> (Digest, Nullifier) {
-    (sigil.anchor, sigil.nullifier())
+pub(crate) fn publication_order(sigil: &Sigil) -> (Digest, Digest) {
+    (sigil.anchor, sigil.pubkey.to_bytes())
 }
 
 /// Most sigils one anchor group holds: its count is a single byte.
@@ -441,7 +447,7 @@ fn encode_groups(bytes: &mut Vec<u8>, sigils: &[PublishedSigil]) {
         bytes.extend_from_slice(&group[0].anchor);
         bytes.push(group.len() as u8);
         for sigil in group {
-            bytes.extend_from_slice(&sigil.nullifier().0);
+            bytes.extend_from_slice(&sigil.pubkey.to_bytes());
             bytes.extend_from_slice(&sigil.msg.0);
             bytes.extend_from_slice(&sigil.nonce);
         }
@@ -473,7 +479,7 @@ fn decode_groups(mut rest: &[u8]) -> Option<Vec<PublishedSigil>> {
                 nonce: nonce.try_into().ok()?,
             };
             if sigils.last().is_some_and(|last: &PublishedSigil| {
-                (last.anchor, last.nullifier()) >= (sigil.anchor, sigil.nullifier())
+                (last.anchor, last.pubkey.to_bytes()) >= (sigil.anchor, sigil.pubkey.to_bytes())
             }) {
                 return None;
             }
@@ -677,7 +683,7 @@ mod tests {
             "76f4caf4dc93b99564671229ff03cb5d8a5f94c46b2ad39b7cf41fe3303fb00e"
         );
         assert_eq!(
-            hex::encode(inclusion_leaf(&xi, &[3; 32], &publisher)),
+            hex::encode(inclusion_leaf(&xi, &[3; 32], Some(&publisher))),
             "2520a1609db35bd126922ecdc6fb14c12f43d73c36111fc21dc9eb154743e996"
         );
     }
@@ -823,7 +829,7 @@ mod tests {
     }
 
     fn entry(sigil: &PublishedSigil) -> Vec<u8> {
-        [&sigil.nullifier().0[..], &sigil.msg.0, &sigil.nonce].concat()
+        [&sigil.pubkey.to_bytes()[..], &sigil.msg.0, &sigil.nonce].concat()
     }
 
     #[test]
@@ -833,7 +839,7 @@ mod tests {
             panic!("three sigils")
         };
         assert_eq!((a.anchor, b.anchor, c.anchor), ([1; 32], [2; 32], [2; 32]));
-        assert!(b.nullifier() < c.nullifier());
+        assert!(b.pubkey.to_bytes() < c.pubkey.to_bytes());
 
         let expected = [
             &bundle.publisher.to_bytes()[..],

@@ -36,8 +36,8 @@ use crate::hash::Digest;
 use crate::ledger::{LedgerRef, StateRoot};
 use crate::resource::id::PublicKey;
 
-/// nullifier ‖ commitment ‖ anchor root ‖ anchor count ‖ public nonce ‖
-/// publisher.
+/// nullifier digest ‖ commitment ‖ anchor root ‖ anchor count ‖ public
+/// nonce ‖ publisher, the publisher's bytes zero for the deposit sigil.
 const RECORD_LEN: usize = 5 * 32 + 8;
 
 /// Bytes per block-meta record: height ‖ post-block window root ‖ cumulative
@@ -50,6 +50,9 @@ const BLOCKS_FILE: &str = "sigil_blocks";
 
 /// One accepted sigil, as recorded behind a block's sigil tree: everything the
 /// tree leaf's preimage binds ([`inclusion_leaf`] over [`sigil_digest`]).
+/// The deposit sigil, which consensus inserts itself, is a record too
+/// ([`crate::claim::deposit::deposit_record`]): its nonce is zero and it has
+/// no publisher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SigilRecord {
     pub nullifier: Nullifier,
@@ -59,8 +62,9 @@ pub struct SigilRecord {
     pub anchor: LedgerRef,
     pub nonce: Digest,
     /// The publisher whose signed bundle carried this sigil onto the DA layer
-    /// — verified at ingest, so this attribution is cryptographic.
-    pub publisher: PublicKey,
+    /// — verified at ingest, so this attribution is cryptographic. `None`
+    /// for the deposit sigil, whose leaf holds 32 zero bytes here.
+    pub publisher: Option<PublicKey>,
 }
 
 impl SigilRecord {
@@ -81,18 +85,18 @@ impl SigilRecord {
             commitment: sigil.msg,
             anchor,
             nonce: sigil.nonce,
-            publisher,
+            publisher: Some(publisher),
         }
     }
 
     /// The sigil digest `ξd` this record names ([`sigil_digest`]).
     pub fn digest(&self) -> Digest {
-        sigil_digest(&self.nullifier.digest(), &self.commitment, &self.anchor)
+        sigil_digest(&self.nullifier.0, &self.commitment, &self.anchor)
     }
 
     /// The block-tree leaf this record hashes to.
     pub fn inclusion_leaf(&self) -> Digest {
-        inclusion_leaf(&self.digest(), &self.nonce, &self.publisher)
+        inclusion_leaf(&self.digest(), &self.nonce, self.publisher.as_ref())
     }
 
     /// Fixed-width serialisation (the on-disk record layout).
@@ -103,13 +107,14 @@ impl SigilRecord {
         bytes[64..96].copy_from_slice(&self.anchor.root);
         bytes[96..104].copy_from_slice(&self.anchor.n.to_le_bytes());
         bytes[104..136].copy_from_slice(&self.nonce);
-        bytes[136..].copy_from_slice(&self.publisher.to_bytes());
+        if let Some(publisher) = self.publisher {
+            bytes[136..].copy_from_slice(&publisher.to_bytes());
+        }
         bytes
     }
 
-    /// Parse a record; `None` if the publisher bytes are not a valid x-only
-    /// key (a corrupt or foreign file).
-    ///
+    /// Parse a record; `None` if the publisher bytes are neither zero nor a
+    /// valid x-only key (a corrupt or foreign file).
     fn from_bytes(bytes: &[u8; RECORD_LEN]) -> Option<Self> {
         let mut nullifier = [0u8; 32];
         nullifier.copy_from_slice(&bytes[..32]);
@@ -125,7 +130,11 @@ impl SigilRecord {
                 n: u64::from_le_bytes(bytes[96..104].try_into().expect("8-byte count")),
             },
             nonce: bytes[104..136].try_into().expect("32-byte nonce"),
-            publisher: PublicKey::from_bytes(publisher).ok()?,
+            publisher: if publisher == [0; 32] {
+                None
+            } else {
+                Some(PublicKey::from_bytes(publisher).ok()?)
+            },
         })
     }
 }
@@ -542,7 +551,7 @@ mod tests {
                 ..a
             },
             SigilRecord {
-                publisher: publisher_key(9).public(),
+                publisher: Some(publisher_key(9).public()),
                 ..a
             },
             anchor_n,

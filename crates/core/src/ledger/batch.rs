@@ -468,7 +468,7 @@ mod tests {
         ];
         let entry = |sigil: &Sigil| {
             let sigil = sigil.published();
-            [&sigil.nullifier().0[..], &sigil.msg.0, &sigil.nonce].concat()
+            [&sigil.pubkey.to_bytes()[..], &sigil.msg.0, &sigil.nonce].concat()
         };
         let carried = |block: &L2Block, body: Vec<u8>| {
             [

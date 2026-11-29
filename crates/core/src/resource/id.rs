@@ -66,7 +66,7 @@ impl ID {
     /// The digest of the key at rotation `index`, 0 the genesis key: what a
     /// record names the key by ([`Nullifier::digest`]).
     pub fn nullifier_digest(&self, index: u32) -> Digest {
-        Nullifier::from(self.ephemeral_privkey(index).derive_pubkey()).digest()
+        Nullifier::from(self.ephemeral_privkey(index).derive_pubkey()).0
     }
 }
 
@@ -171,10 +171,8 @@ pub(crate) mod tag {
     // 0x28, 0x2a and 0x2b are retired: the sparse Merkle tree's nodes, the
     // MMR's leaves and the bound sigil root. Tree nodes are proven
     // ([`node`](crate::hash::node)). Never reuse them.
-    /// The key a gap tree holds an item under, `H_nf`: a nullifier's digest
-    /// in the window
-    /// ([`IndexedTree`](crate::ledger::tree::IndexedTree)'s `key_of`,
-    /// [`Nullifier::digest`](crate::claim::sigil::Nullifier::digest)).
+    /// `H_nf`, a published key's nullifier digest, which the window holds
+    /// ([`Nullifier`](crate::claim::sigil::Nullifier)'s `From<PublicKey>`).
     pub const GAP_KEY: Label = Label(0x29);
     /// [`NetworkId::derive`] — a network's identity, which its genesis leaf
     /// and its validator's signatures bind.
@@ -271,7 +269,7 @@ impl IDSeed {
         let genesis = self.genesis_privkey(&StateRoot::of(ledger).digest());
         identity(
             ledger,
-            &Nullifier::from(genesis.derive_pubkey()).digest(),
+            &Nullifier::from(genesis.derive_pubkey()).0,
             &self.salt(),
         )
     }
@@ -593,7 +591,6 @@ mod tests {
     fn the_ledger_side_preimages_open_with_their_tags() {
         use crate::claim::coin::{Coin, coin_seed};
         use crate::claim::sigil::{block_body_digest, bundle_signing_message};
-        use crate::ledger::accumulator::{NonInclusionAccumulator, Window};
         use crate::ledger::{StateRoot, history_leaf};
         use crate::resource::value::Value;
         use crate::testing::{genesis_account_state, sigil, test_publisher};
@@ -694,7 +691,7 @@ mod tests {
                     &response,
                     &sigil.anchor,
                     &[1],
-                    &sigil.nullifier().0,
+                    &sigil.pubkey.to_bytes(),
                     &sigil.msg.0,
                     &sigil.nonce,
                 ]
@@ -709,7 +706,7 @@ mod tests {
                 &[
                     &sigil.anchor,
                     &[1],
-                    &sigil.nullifier().0,
+                    &sigil.pubkey.to_bytes(),
                     &sigil.msg.0,
                     &sigil.nonce,
                 ]
@@ -724,12 +721,12 @@ mod tests {
                 &[
                     &sigil.anchor,
                     &[1],
-                    &sigil.nullifier().0,
+                    &sigil.pubkey.to_bytes(),
                     &sigil.msg.0,
                     &sigil.nonce,
                     &[0xff; 32],
                     &[1],
-                    &other.nullifier().0,
+                    &other.pubkey.to_bytes(),
                     &other.msg.0,
                     &other.nonce,
                 ]
@@ -740,7 +737,11 @@ mod tests {
             history_leaf(4, &[5; 32], &[6; 32]),
             hash(kind::BLOCK, &[&[5; 32], &[6; 32], &4u64.to_le_bytes()])
         );
-        assert_eq!(Window::key_of(&[8; 32]), tagged(tag::GAP_KEY, &[&[8; 32]]));
+        let key = test_publisher().public();
+        assert_eq!(
+            crate::claim::sigil::Nullifier::from(key).0,
+            tagged(tag::GAP_KEY, &[&key.to_bytes()])
+        );
     }
 
     /// Every tag of the registry is a value of its own, so no two

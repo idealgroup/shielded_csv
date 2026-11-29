@@ -85,7 +85,11 @@ pub const EXCLUSION_TILES: usize = 3;
 // prepared sigil and coin proof, a Send appends 16 coins to a pending tree,
 // and each ratchet appends one finalisation to the history tree. It
 // changes every hash, root, proof and signature.
-pub const CONSENSUS_VERSION: u32 = 23;
+// Version 24 keys the window, the sigil log and every lookup by nullifier
+// digest, and adds the genesis deposit: a configured coin in a deposit sigil
+// that leads block 1, credited by ReceiveDeposit. A ledger with one has
+// another block 1; one without keeps its roots.
+pub const CONSENSUS_VERSION: u32 = 24;
 
 // The defaults are one network's parameters, so they pass `Consensus::check_bounds`.
 const _: () = assert!(MAX_ANCHOR_AGE <= UNIQUENESS_WINDOW);

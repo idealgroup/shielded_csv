@@ -1157,8 +1157,8 @@ mod tests {
                 hex::encode(crate::hash::hash(crate::hash::Untagged, &[&bytes]))
             ),
             (
-                2570,
-                "5a94a4ccfea3cca93a7568cf02ef9348f25ac34f725a52cd670e7587e1005089".to_string()
+                2571,
+                "9a1dcec72fc4501e63229b93527146069c0e07cf07b63fd1ffd9d156dde5c74f".to_string()
             )
         );
     }

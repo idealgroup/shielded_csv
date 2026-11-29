@@ -78,10 +78,11 @@ pub fn coin_seed(
 /// reverse of the hex a block explorer displays. `vout` is the output index
 /// as an unsigned 32-bit little-endian integer, as in an outpoint.
 ///
-/// This preimage is protocol format, reserved for the spec's deposit flow:
-/// the ledger extracts no deposits yet, so nothing calls it outside tests.
+/// This preimage is protocol format. The ledger extracts no L1 deposits
+/// yet; the genesis deposit takes the network identity as its `txid` and
+/// output 0 ([`GenesisDeposit::coin`](crate::claim::deposit::GenesisDeposit::coin)).
 /// The deposit's ID is `H_DEP` of this seed, a hash kind no sent coin's ID
-/// takes, whatever seed its sender picks.
+/// takes, whatever seed its sender picks ([`Received::id`]).
 pub fn deposit_coin_seed(txid: [u8; 32], vout: u32) -> Digest {
     hash(tag::DEPOSIT_COIN_SEED, &[&txid, &vout.to_le_bytes()])
 }
@@ -99,6 +100,34 @@ pub struct Coin {
     /// ([`StateRoot::empty`]), and the receiver sets it from the coin's
     /// check ([`SentCoin::check`]).
     pub anchor: StateRoot,
+}
+
+/// A coin as its receiver holds it: which kind of coin it is fixes its ID,
+/// and so where its received set records it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Received {
+    /// A coin another account sent ([`SentCoin`]).
+    Sent(Coin),
+    /// A deposit coin ([`crate::claim::deposit`]).
+    Deposit(Coin),
+}
+
+impl Received {
+    /// The coin.
+    pub fn coin(&self) -> &Coin {
+        match self {
+            Self::Sent(coin) | Self::Deposit(coin) => coin,
+        }
+    }
+
+    /// The coin's ID: `H_SEND(seed)` ([`Coin::id`]) for a sent coin and
+    /// `H_DEP(seed)` for a deposit. **Protocol format.**
+    pub fn id(&self) -> CoinId {
+        match self {
+            Self::Sent(coin) => coin.id(),
+            Self::Deposit(coin) => hash(kind::DEP, &[&coin.seed]),
+        }
+    }
 }
 
 /// An account's received set as its coins record holds it: the gap tree's
@@ -254,7 +283,7 @@ impl<P: AccountProver> PendingCoin<P> {
                 anchor,
                 ..
             } => {
-                *nf == self.sigil.nullifier().digest()
+                *nf == self.sigil.nullifier().0
                     && *commitment == self.sigil.msg
                     && StateRoot::of(anchor).digest() == self.sigil.anchor
             }

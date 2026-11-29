@@ -403,7 +403,7 @@ mod tests {
         body_preimage.extend_from_slice(&a.anchor);
         body_preimage.push(2);
         for sigil in [a, b] {
-            body_preimage.extend_from_slice(&sigil.nullifier().0);
+            body_preimage.extend_from_slice(&sigil.pubkey.to_bytes());
             body_preimage.extend_from_slice(&sigil.msg.0);
             body_preimage.extend_from_slice(&sigil.nonce);
         }

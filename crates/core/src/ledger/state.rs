@@ -22,9 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::claim::sigil::Nullifier;
 use crate::hash::Digest;
-use crate::ledger::accumulator::{
-    Accumulator, AppendOnlyAccumulator, History, NonInclusionAccumulator, Window,
-};
+use crate::ledger::accumulator::{Accumulator, AppendOnlyAccumulator, History, Window};
 use crate::ledger::history_leaf;
 use crate::ledger::sigil_log::{SigilLog, SigilRecord};
 
@@ -89,7 +87,7 @@ impl WindowState {
 
     /// Whether `nullifier` is in the current consensus window.
     pub fn is_spent(&self, nullifier: &Nullifier) -> bool {
-        self.smt.retrieve(&Window::key_of(&nullifier.0)).is_some()
+        self.smt.retrieve(&nullifier.0).is_some()
     }
 
     /// Record the block's history leaf — its height, `smt_root`, the

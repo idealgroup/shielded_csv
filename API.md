@@ -79,7 +79,7 @@ every hash, root, proof and handoff encoding.
 Versions 7 and 8 already identified
 earlier prepared-payment and withdrawal networks and are refused, as is version 6
 replay history that may contain publications before its configured scan origin.
-The sidecar is format 24; older data directories must be re-synced.
+The sidecar is format 25; older data directories must be re-synced.
 See [Consensus version](docs/consensus.md#consensus-version).
 
 ## Publisher

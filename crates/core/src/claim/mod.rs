@@ -13,6 +13,7 @@
 //!
 
 pub mod coin;
+pub mod deposit;
 pub mod sigil;
 pub mod withdrawal;
 

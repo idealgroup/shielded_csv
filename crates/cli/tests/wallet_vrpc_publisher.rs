@@ -508,10 +508,10 @@ async fn publish_scan_ingest_attributes_the_configured_publisher() {
     // into the history leaf: re-labelling it breaks verification.
     let response = archive.inclusion(nullifier).unwrap();
     assert!(response.verify(&nullifier));
-    assert_eq!(response.inclusion.record.publisher, identity);
+    assert_eq!(response.inclusion.record.publisher, Some(identity));
     let mut relabelled = response.clone();
     relabelled.inclusion.record.publisher =
-        PublisherKey::new(SecretKey::from_slice(&[0x44; 32]).unwrap()).public();
+        Some(PublisherKey::new(SecretKey::from_slice(&[0x44; 32]).unwrap()).public());
     assert!(!relabelled.verify(&nullifier));
 
     // A bundle nobody signed for is dropped whole — its sigils never land.

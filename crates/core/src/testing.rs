@@ -664,6 +664,28 @@ mod shim {
             Ok(self.output(account))
         }
 
+        fn receive_deposit(
+            &self,
+            state: Account<Self>,
+            claimed: AccountRecord,
+            deposit: &crate::relations::state_transition::deposit::DepositCoin,
+            blind: Digest,
+            absence: &ReceivedAbsence,
+            chain: &Chain,
+            seed: [u8; 32],
+        ) -> Result<Account<Self>, RelationError> {
+            let account = self.mock.receive_deposit(
+                to_mock(&state),
+                claimed,
+                deposit,
+                blind,
+                absence,
+                chain,
+                seed,
+            )?;
+            Ok(self.output(account))
+        }
+
         fn prepare(
             &self,
             account: &Account<Self>,

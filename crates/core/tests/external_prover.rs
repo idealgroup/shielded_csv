@@ -17,7 +17,9 @@ use glass_core::{
         coin::SentCoin,
         prepare::{PrepareWitness, Prepared},
         publication::Publication,
-        state_transition::{Account, AccountValidityProof, exclude::Exclusion},
+        state_transition::{
+            Account, AccountValidityProof, deposit::DepositCoin, exclude::Exclusion,
+        },
     },
     resource::id::{ID, IDSeed},
 };
@@ -144,6 +146,29 @@ impl AccountProver for Wrapped {
         };
         self.0
             .receive(to_mock(&state), claimed, &coin, blind, absence, chain, seed)
+            .map(from_mock)
+    }
+
+    fn receive_deposit(
+        &self,
+        state: Account<Self>,
+        claimed: AccountRecord,
+        deposit: &DepositCoin,
+        blind: Digest,
+        absence: &ReceivedAbsence,
+        chain: &Chain,
+        seed: [u8; 32],
+    ) -> Result<Account<Self>, RelationError> {
+        self.0
+            .receive_deposit(
+                to_mock(&state),
+                claimed,
+                deposit,
+                blind,
+                absence,
+                chain,
+                seed,
+            )
             .map(from_mock)
     }
 

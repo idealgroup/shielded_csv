@@ -14,8 +14,8 @@ use crate::{
         prepare::{self, PrepareProof, PrepareWitness, Prepared},
         publication::Publication,
         state_transition::{
-            self, Account, AccountValidityProof, RelationProof, exclude, exclude::Exclusion,
-            genesis, incoming_coin, outgoing_coin, ratchet,
+            self, Account, AccountValidityProof, RelationProof, deposit, deposit::DepositCoin,
+            exclude, exclude::Exclusion, genesis, incoming_coin, outgoing_coin, ratchet,
         },
     },
 };
@@ -109,6 +109,20 @@ impl AccountProver for Mock {
     ) -> Result<Account, RelationError> {
         incoming_coin::check(&state, &claimed, coin, &blind, absence, chain, self)?;
         Ok(self.output(claimed, state.blind, RelationProof::Receive))
+    }
+
+    fn receive_deposit(
+        &self,
+        state: Account,
+        claimed: AccountRecord,
+        deposit: &DepositCoin,
+        blind: Digest,
+        absence: &ReceivedAbsence,
+        chain: &Chain,
+        _seed: [u8; 32],
+    ) -> Result<Account, RelationError> {
+        deposit::check(&state, &claimed, deposit, &blind, absence, chain, self)?;
+        Ok(self.output(claimed, state.blind, RelationProof::ReceiveDeposit))
     }
 
     fn prepare(

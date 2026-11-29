@@ -228,7 +228,7 @@ pub(super) struct Held {
 impl Held {
     /// The tile: `nullifier` absent from the snapshot's window.
     pub(super) fn tile(self, nullifier: &Nullifier) -> HistoricalNonInclusion {
-        let key = Window::key_of(&nullifier.0);
+        let key = nullifier.0;
         HistoricalNonInclusion {
             block: BlockCommitment {
                 height: self.height,
@@ -361,7 +361,7 @@ pub(super) fn tile_source(
     // directly. This matters: the tip moves every block, so it can never be
     // pre-persisted, and rebuilding it would put an O(B) cost on every range.
     if ordinal == tip_ordinal {
-        let key = Window::key_of(&nullifier.0);
+        let key = nullifier.0;
         let entry = ctx.blocks.back()?;
         let smt_root = ctx.live_smt.get_root();
         debug_assert_eq!(

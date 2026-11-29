@@ -67,6 +67,7 @@ pub use contacts::{IntroducedRequest, Introduction};
 use glass_core::account::BalanceError;
 use glass_core::backup::backup_digest;
 use glass_core::claim::coin::{CoinHandoff, PendingCoin};
+use glass_core::claim::deposit::GenesisDeposit;
 use glass_core::claim::sigil::{Nullifier, Sigil, verify_receipt};
 use glass_core::claim::withdrawal::{PolicyError, WithdrawalOpening, verify_acknowledgement};
 use glass_core::hash::{Digest, Untagged, ZERO_DIGEST, hash};
@@ -80,6 +81,7 @@ use glass_core::parameters::{
     check_da_marker,
 };
 use glass_core::relations::prepare::Prepared;
+use glass_core::relations::state_transition::deposit::DepositCoin;
 use glass_core::relations::{self, AccountProver, Mock};
 use glass_core::resource::{
     id::{Address, MailboxId, MailboxOpening, PrivateKey, PublicKey},
@@ -3290,6 +3292,61 @@ impl<P: AccountProver> WalletService<P> {
                     .filter(|t| t.direction == Direction::Sent)
                     .all(|t| t.proof_delivered),
         })
+    }
+
+    /// Credit the network's genesis deposit to this wallet, which it must
+    /// pay (`docs/wallet.md`): the deposit sigil's inclusion, found by its
+    /// nullifier `nf_dep(ℓ₀)` at a root the validator attests, and the
+    /// one-coin deposit tree rebuilt from `deposit` prove ReceiveDeposit
+    /// ([`Wallet::receive_deposit`]). [`Error::NotOnLedger`] while no proof
+    /// service holds block 1 yet. Returns the new balance.
+    pub async fn receive_genesis_deposit(
+        &mut self,
+        deposit: &GenesisDeposit,
+    ) -> Result<Value, Error> {
+        let proofs = self.proofs()?.ok_or(Error::MissingConfig(
+            "vrpc and validator_url are required: the genesis deposit is credited against its \
+             sigil's publication",
+        ))?;
+        let network = self.network.id();
+        let genesis = LedgerRef::genesis_of(&network);
+        if self
+            .wallet
+            .has_received(&glass_core::claim::coin::Received::Deposit(deposit.coin(&network)).id())
+        {
+            return Err(WalletError::Balance(BalanceError::AlreadyReceived).into());
+        }
+        let nullifier = glass_core::claim::deposit::nullifier(&genesis);
+        let located = match proofs
+            .publication(
+                &nullifier,
+                InclusionStart::After(StateRoot::of(&genesis)),
+                None,
+            )
+            .await?
+        {
+            proofs::Sought::Found(located) => located,
+            proofs::Sought::None => return Err(Error::NotOnLedger),
+            proofs::Sought::Unknown(error) => return Err(error),
+        };
+        let (deposits, opening) = deposit.tree(&network);
+        let coin = DepositCoin {
+            ledger: genesis,
+            deposits,
+            coin: deposit.coin(&network),
+            opening,
+            inclusion: located.proof.inclusion,
+        };
+        let time = coin.inclusion.block.ledger();
+        let (chain, _) = self.chain_to(&proofs, &time).await?;
+        let before = self.wallet.clone();
+        self.wallet.receive_deposit(&coin, &chain)?;
+        let now = self.now();
+        let id = self.wallet.last_transfer().expect("just received").id;
+        self.wallet.stamp_transfer(id, now);
+        self.persist_or_restore(before).await?;
+        self.emit(Event::BalanceUpdate(self.wallet.balance()));
+        Ok(self.wallet.balance())
     }
 
     /// Credit the balance out of thin air (bootstrap — no bridge yet).

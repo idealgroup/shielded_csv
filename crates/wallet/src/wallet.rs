@@ -125,7 +125,7 @@ use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use serde::{Deserialize, Serialize};
 
 use glass_core::account::{AccountRecord, AccountState, BalanceError, Finalisation};
-use glass_core::claim::coin::Coin;
+use glass_core::claim::coin::{Coin, Received};
 use glass_core::claim::coin::{CoinHandoff, CoinId, PendingCoin};
 use glass_core::claim::sigil::{AccountStateCommitment, Nullifier, Sigil, Signature};
 use glass_core::claim::withdrawal::{WithdrawalClaim, WithdrawalOpening, withdrawal_key};
@@ -135,7 +135,9 @@ use glass_core::ledger::{HistoricalNonInclusion, LedgerRef, StateRoot};
 use glass_core::parameters::{NetworkId, SEND_SLOTS, UNIQUENESS_WINDOW};
 use glass_core::relations::prepare::{PrepareStatement, PrepareWitness, Prepared};
 use glass_core::relations::publication::Publication;
-use glass_core::relations::state_transition::{Account, AccountValidityProof, exclude::Exclusion};
+use glass_core::relations::state_transition::{
+    Account, AccountValidityProof, deposit::DepositCoin, exclude::Exclusion,
+};
 use glass_core::relations::{self, AccountProver, Mock, RelationError};
 use glass_core::resource::id::{
     Address, ID, IDSeed, MailboxId, MailboxOpening, PrivateKey, PublicKey,
@@ -280,6 +282,9 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // format 42's notes, note-taking mailboxes and Lightning payments; the
 // coins a mailbox refused for want of their note are kept as sent coins,
 // not coin proofs.
+// Format 44 holds state under consensus version 24: each received coin
+// records its kind (sent or deposit), which fixes the ID its received set
+// holds; publications name nullifiers by digest and a publisher as optional.
 // Format 40 records the courier each card given with a payment names, and
 // keeps one record of each request a contact sent, with where its messages
 // were found, in place of the bounded received history, its decline queue
@@ -329,7 +334,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 /// The most opaque application data a wallet carries ([`Wallet::set_app_data`]).
 pub const MAX_APP_DATA_BYTES: usize = 64 * 1024;
 
-const KEYFILE_FORMAT: u32 = 43;
+const KEYFILE_FORMAT: u32 = 44;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Mailbox keys).
@@ -767,7 +772,7 @@ struct SavedAccount<P: AccountProver> {
     history: Vec<Transfer>,
     /// The plaintext coins and finalisations behind the record's trees: the
     /// [`AccountState`]'s, its trees rebuilt on load ([`Wallet::build`]).
-    received_coins: Vec<Coin>,
+    received_coins: Vec<Received>,
     /// A Send's unused slots are saved as their seeds alone
     /// ([`saved_sent`]).
     #[serde(with = "saved_sent")]
@@ -1792,7 +1797,12 @@ impl<P: AccountProver> Wallet<P> {
 
     /// Record the coin just credited, the last received, in the history.
     fn record_received(&mut self) {
-        let coin = *self.state.received_coins().last().expect("just received");
+        let coin = *self
+            .state
+            .received_coins()
+            .last()
+            .expect("just received")
+            .coin();
         self.record(Transfer {
             id: self.history.len() as u64,
             direction: Direction::Received,
@@ -2200,6 +2210,43 @@ impl<P: AccountProver> Wallet<P> {
         self.incoming
             .retain(|incoming| incoming.pending.coin.coin.seed != coin.seed);
         self.kept_proofs.retain(|kept| kept.coin.seed != coin.seed);
+        Ok(time)
+    }
+
+    /// Credit a deposit coin, as the ReceiveDeposit relation would: the
+    /// deposit checks from public data ([`DepositCoin::check`]), it pays one
+    /// of this wallet's issued addresses, and its time is placed against the
+    /// ledger state by `chain` ([`relations::Chain::newer`]). Its received
+    /// ID is the deposit's ([`Received::id`]). Whether the time is a root
+    /// the validator signed is the caller's check. The coin's time, once
+    /// credited.
+    pub fn receive_deposit(
+        &mut self,
+        deposit: &DepositCoin,
+        chain: &relations::Chain,
+    ) -> Result<LedgerRef, WalletError> {
+        if self.ratchet_pending() {
+            return Err(WalletError::PublicationPending);
+        }
+        let time = deposit
+            .check()
+            .map_err(|_| WalletError::CoinProofRejected)?;
+        if chain.newer(&self.ledger(), &time).is_none() {
+            return Err(WalletError::UnchainableRoot);
+        }
+        let coin = deposit.coin;
+        let blind = self
+            .opening_blind(coin.recipient, None)
+            .ok_or(WalletError::Balance(BalanceError::WrongRecipient))?;
+        let prior = self.state.record().clone();
+        let absence = self
+            .state
+            .receive_deposit(&coin, &blind, time)
+            .map_err(WalletError::Balance)?;
+        self.advance(prior, |prover, state, claimed, seed| {
+            prover.receive_deposit(state, claimed, deposit, blind, &absence, chain, seed)
+        })?;
+        self.record_received();
         Ok(time)
     }
 
@@ -3086,8 +3133,8 @@ impl<P: AccountProver> Wallet<P> {
             .position(|c| c.seed == code.identifier)
     }
 
-    /// The coins this account has received, in order.
-    pub fn received_coins(&self) -> &[Coin] {
+    /// The coins this account has received, in order, each with its kind.
+    pub fn received_coins(&self) -> &[Received] {
         self.state.received_coins()
     }
 
@@ -4982,7 +5029,7 @@ mod tests {
         assert_eq!(tx.sigil.msg, finalised.commit(w.state_blind));
         // The sigil nullifies Σ's own key, the one it commits to — and the
         // wallet still holds Σ until the ratchet.
-        assert_eq!(tx.sigil.nullifier().digest(), finalised.nf_cur);
+        assert_eq!(tx.sigil.nullifier().0, finalised.nf_cur);
         assert!(w.ratchet_pending());
         assert_eq!(*w.state.record(), finalised);
         // Not the successor state, which the *next* sigil will commit to.
@@ -5009,7 +5056,7 @@ mod tests {
         let (_, tx) = pay(&mut w, wallet(2).address(), Value(3));
         // The key the sigil exposed is the one the state named `nf_cur`; it
         // stays the state's key until the ratchet.
-        assert_eq!(tx.sigil.nullifier().digest(), spending);
+        assert_eq!(tx.sigil.nullifier().0, spending);
         assert_eq!(w.last_nullifier(), Some(tx.sigil.nullifier()));
         assert_eq!(w.state.record().nf_cur, spending);
         // The ratchet shifts the schedule: the upcoming key moves to the
@@ -5024,7 +5071,7 @@ mod tests {
         // named a full transition before the sigil that reveals it.
         let next = w.state.record().nf_next;
         let (_, tx) = pay_on(&mut w, &archive, wallet(2).address(), Value(3));
-        assert_eq!(tx.sigil.nullifier().digest(), upcoming);
+        assert_eq!(tx.sigil.nullifier().0, upcoming);
         land(&mut w, &mut archive, 2, &tx);
         assert_eq!(w.state.record().nf_cur, next);
     }
@@ -5478,7 +5525,7 @@ mod tests {
             ),
             (
                 3983,
-                "d4ed8bb8e7ebe6bfda8d9fdd5500c613196b16702f257b023bf3d3669384b027".to_string()
+                "e68ccf8a96b4778aea1635ab9431c2572f54593c755a0e7bf3a67875e411d867".to_string()
             )
         );
     }
@@ -5573,7 +5620,7 @@ mod tests {
             doctored.identifier,
             glass_core::claim::coin::coin_seed(
                 alice.state.record().hash(),
-                0,
+                3983,
                 mallory.address(),
                 Value(3)
             )
@@ -5668,7 +5715,7 @@ mod tests {
         assert!(!wire.anchor_is_attested(&attest(StateRoot::genesis()), &itself));
         credit(&mut bob, &archive, &wire).unwrap();
         assert_eq!(bob.balance(), Value(3));
-        assert_eq!(bob.received_coins(), &[finalised[0]]);
+        assert_eq!(bob.received_coins(), &[Received::Sent(finalised[0])]);
 
         // The proof carries the coin as this account recorded it: a code
         // restating the amount is answered with the real terms...
@@ -5804,7 +5851,10 @@ mod tests {
         );
         credit(&mut bob, &archive, &proof).unwrap();
         assert_eq!(bob.balance(), Value(3));
-        assert_eq!(bob.received_coins(), &[old_coin.anchored(root1)]);
+        assert_eq!(
+            bob.received_coins(),
+            &[Received::Sent(old_coin.anchored(root1))]
+        );
     }
 
     /// A ratchet takes up the pending sigil itself: a publication of another
@@ -7002,7 +7052,7 @@ mod tests {
         assert_eq!(again.identity, Some(w.identity()));
         assert!(
             w.sign_request(
-                0,
+                3983,
                 PaymentRequest {
                     opening: w.opening_at(0),
                     ..request.clone()

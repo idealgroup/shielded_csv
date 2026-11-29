@@ -57,6 +57,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::claim::deposit::GenesisDeposit;
 use crate::claim::sigil::Nullifier;
 use crate::claim::sigil::Sigil;
 use crate::claim::sigil::{
@@ -132,6 +133,13 @@ pub struct LedgerConfig {
     /// itself signs with this key, and the ledger leaves attribute every
     /// sigil to it. Unused under L1 sequencing.
     pub validator: Option<XOnlyPublicKey>,
+    /// The network's genesis deposit, if it has one: the deposit sigil that
+    /// leads block 1, built when the history is seeded
+    /// ([`Ledger::seed_genesis`]). Consensus configuration outside the
+    /// network identity ([`GenesisDeposit`]); every node of a network
+    /// configures the same one. Under L1 sequencing block 1 is at DA height
+    /// [`Self::scan_start_height`], which must then be set.
+    pub genesis_deposit: Option<GenesisDeposit>,
 }
 
 impl LedgerConfig {
@@ -153,6 +161,7 @@ impl LedgerConfig {
             persist_snapshots: false,
             publisher: None,
             validator: None,
+            genesis_deposit: None,
         }
     }
 
@@ -172,6 +181,7 @@ impl LedgerConfig {
             persist_snapshots: false,
             publisher: None,
             validator: None,
+            genesis_deposit: None,
         }
     }
 
@@ -197,6 +207,17 @@ impl LedgerConfig {
         }
     }
 
+    /// The height block 1 has in the history: its ordinal under validator
+    /// sequencing, and the scan start height under L1 sequencing, where a
+    /// ledger with a genesis deposit builds block 1 at the DA block it scans
+    /// first. `None` under L1 sequencing without a scan start height.
+    fn block_one_height(&self) -> Option<u32> {
+        match self.consensus.sequencing {
+            Sequencing::L1 => self.scan_start_height,
+            Sequencing::Validator => Some(1),
+        }
+    }
+
     /// Derive the network identity from the consensus, DA marker and pinned
     /// keys. In-process fixtures can use the unbound identity.
     pub fn network(&self) -> NetworkId {
@@ -215,8 +236,13 @@ impl LedgerConfig {
     /// Require `1 <= A <= B <= retention`: the consensus pair's bounds
     /// ([`Consensus::check_bounds`]) and a retention covering the window,
     /// since expiry reads each block leaving the window back from the
-    /// retained blocks. Retention is local to a node, not consensus.
+    /// retained blocks. Retention is local to a node, not consensus. Under
+    /// L1 sequencing a genesis deposit also needs a scan start height, the
+    /// DA height of block 1.
     pub fn check_bounds(&self) -> Result<(), InvalidLedgerBounds> {
+        if self.genesis_deposit.is_some() && self.block_one_height().is_none() {
+            return Err(InvalidLedgerBounds::GenesisDepositUnplaced);
+        }
         self.consensus
             .check_bounds()
             .map_err(InvalidLedgerBounds::Window)?;
@@ -240,6 +266,9 @@ pub enum InvalidLedgerBounds {
         retention: u32,
         uniqueness_window: u32,
     },
+    /// A genesis deposit under L1 sequencing without a scan start height,
+    /// so block 1 has no DA height every node agrees on.
+    GenesisDepositUnplaced,
 }
 
 impl std::fmt::Display for InvalidLedgerBounds {
@@ -253,6 +282,10 @@ impl std::fmt::Display for InvalidLedgerBounds {
                 f,
                 "retention {retention} is below the uniqueness window {uniqueness_window}: a \
                  ledger reads each block leaving the window back from the retained blocks"
+            ),
+            Self::GenesisDepositUnplaced => f.write_str(
+                "a genesis deposit under L1 sequencing needs scan_start_height: block 1, which \
+                 carries it, is built at that DA height",
             ),
         }
     }
@@ -539,8 +572,10 @@ const SIDECAR_FILE: &str = "state.bin";
 
 /// The sidecar's on-disk format version. [`Sidecar::load`] refuses any other
 /// value, so a data directory written by an incompatible version fails with a
-/// clear error instead of a decode artifact.
-const SIDECAR_FORMAT: u32 = 24;
+/// clear error instead of a decode artifact. Format 25 keys the window, the
+/// sigil log and the grid snapshots by nullifier digest, and records the
+/// genesis deposit.
+const SIDECAR_FORMAT: u32 = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct ReplayPoint {
@@ -716,6 +751,10 @@ struct Sidecar {
     /// The pinned validator this checkpoint was written under
     /// ([`LedgerConfig::validator`]); [`Ledger::open`] rejects a mismatch.
     validator: Option<XOnlyPublicKey>,
+    /// The genesis deposit this checkpoint was written under
+    /// ([`LedgerConfig::genesis_deposit`]); [`Ledger::open`] rejects a
+    /// mismatch.
+    genesis_deposit: Option<GenesisDeposit>,
     deferred_from: Option<ReplayPoint>,
     replay_start: Option<ReplayPoint>,
     replay_until: Option<u32>,
@@ -737,6 +776,7 @@ impl Default for Sidecar {
             scan_start_height: None,
             publisher: None,
             validator: None,
+            genesis_deposit: None,
             deferred_from: None,
             replay_start: None,
             replay_until: None,
@@ -929,6 +969,11 @@ impl<I: SigilStore> Ledger<I> {
     /// ([`genesis_leaf`]). Retained like any block, so the tile and block
     /// commitment under the genesis root can be served, and logged like any
     /// block, so an archival log stays one block per history leaf.
+    ///
+    /// With a genesis deposit, block 1 follows at once: the deposit sigil
+    /// alone, anchored at the genesis ledger ([`GenesisDeposit::record`]),
+    /// at [`LedgerConfig::block_one_height`]. Every node builds it from its
+    /// configuration, so no block carries it (`docs/consensus.md`).
     fn seed_genesis(&mut self) {
         if self.window.history().leaf_count() > 0 {
             return;
@@ -945,6 +990,15 @@ impl<I: SigilStore> Ledger<I> {
         self.window.record_history(0, &smt_root, &sigil_root);
         self.sigils.append_block(0, &smt_root, &[]);
         debug_assert_eq!(self.root(), StateRoot::genesis_of(&self.network));
+        if let Some(deposit) = self.config.genesis_deposit {
+            let height = self
+                .config
+                .block_one_height()
+                .expect("a genesis deposit's ledger has passed its bounds check");
+            let records = vec![deposit.record(&self.network)];
+            let built = self.build_block(&records);
+            self.append_block(height, built, records);
+        }
     }
 
     /// Open a disk-backed node under `dir`, reloading persisted state (the
@@ -1040,6 +1094,16 @@ impl<I: SigilStore> Ledger<I> {
                     "ledger at {} was checkpointed under another pinned validator than the one \
                      configured; the history would keep blocks the configured validator never \
                      signed — re-sync into a fresh directory",
+                    dir.display(),
+                ),
+            ));
+        }
+        if sidecar.consensus.is_some() && sidecar.genesis_deposit != config.genesis_deposit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "ledger at {} was checkpointed under another genesis deposit than the one \
+                     configured; its block 1 pays the old one — re-sync into a fresh directory",
                     dir.display(),
                 ),
             ));
@@ -1489,6 +1553,7 @@ impl<I: SigilStore> Ledger<I> {
             scan_start_height: self.config.scan_start_height,
             publisher: self.config.pinned_publisher(),
             validator: self.config.validator,
+            genesis_deposit: self.config.genesis_deposit,
             deferred_from: self.deferred_from,
             replay_start: self.replay_start,
             replay_until: self.replay_until,
@@ -1606,7 +1671,7 @@ impl<I: SigilStore> Ledger<I> {
         if self
             .config
             .pinned_publisher()
-            .is_some_and(|key| key != record.publisher)
+            .is_some_and(|key| Some(key) != record.publisher)
         {
             return None;
         }
@@ -1628,7 +1693,7 @@ impl<I: SigilStore> Ledger<I> {
         if self
             .config
             .pinned_publisher()
-            .is_some_and(|key| key != record.publisher)
+            .is_some_and(|key| Some(key) != record.publisher)
         {
             return false;
         }
@@ -1789,8 +1854,8 @@ impl<I: SigilStore> Ledger<I> {
         for (original, publisher) in candidates {
             let sigil = published(original);
             let nullifier = sigil.nullifier();
-            // The all-zero nullifier is reserved for absent accumulator
-            // leaves and can never be spent.
+            // The reserved nullifier, which clients query roots with, can
+            // never be spent.
             let anchor = fresh_anchors
                 .iter()
                 .find(|(fresh, _)| *fresh == sigil.anchor)
@@ -2265,11 +2330,7 @@ impl HistoricalNonInclusion {
     }
 
     fn verify_smt(&self, nullifier: &Nullifier) -> bool {
-        Window::verify_non_inclusion(
-            &self.block.smt_root,
-            &Window::key_of(&nullifier.0),
-            &self.smt_proof,
-        )
+        Window::verify_non_inclusion(&self.block.smt_root, &nullifier.0, &self.smt_proof)
     }
 }
 
@@ -2488,7 +2549,7 @@ impl<I: SigilStore> Ledger<I> {
     /// [`HistoricalNonInclusion::verify_tip`]). There is always a tip leaf,
     /// the genesis leaf at the least.
     pub fn tip_non_inclusion(&self, nullifier: &Nullifier) -> HistoricalNonInclusion {
-        let key = Window::key_of(&nullifier.0);
+        let key = nullifier.0;
         HistoricalNonInclusion {
             block: self
                 .tip_block_commitment()
@@ -2920,7 +2981,7 @@ mod tests {
         } = node
             .prove_nullifier_inclusion(&sigil(2).nullifier())
             .unwrap();
-        assert_eq!(record.publisher, bob.public());
+        assert_eq!(record.publisher, Some(bob.public()));
         assert!(block_commitment.verify(&node.root().digest()));
         assert!(BlockSigils::verify_inclusion(
             &block_commitment.sigil_root,
@@ -2929,7 +2990,7 @@ mod tests {
         ));
         // ...and re-attributing it breaks the leaf.
         let mut relabelled = record;
-        relabelled.publisher = alice.public();
+        relabelled.publisher = Some(alice.public());
         assert!(!BlockSigils::verify_inclusion(
             &block_commitment.sigil_root,
             &relabelled.inclusion_leaf(),
@@ -4550,7 +4611,7 @@ mod tests {
             ..good.clone()
         })));
         let mut pair = vec![sigil(1).published(), sigil(2).published()];
-        pair.sort_by_key(|sigil| (sigil.anchor, sigil.nullifier()));
+        pair.sort_by_key(|sigil| (sigil.anchor, sigil.pubkey.to_bytes()));
         pair.reverse();
         assert!(refused(&resigned(CarriedBlock {
             sigils: pair,
@@ -5886,6 +5947,122 @@ mod tests {
                 .as_ref()
         );
         assert!(range.verify(&node.root().digest(), &fresh, &StateRoot::genesis(), 2));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn genesis_deposit(amount: u64) -> GenesisDeposit {
+        GenesisDeposit {
+            recipient: crate::resource::id::Address([7; 32]),
+            amount: crate::resource::value::Value(amount),
+        }
+    }
+
+    /// A configured genesis deposit is block 1, its sigil alone, anchored
+    /// at the genesis ledger, at the scan start height under L1
+    /// sequencing; inclusion lookups serve it by its nullifier. Without
+    /// one, the history is the genesis block alone.
+    #[test]
+    fn a_genesis_deposit_is_block_one() {
+        let plain = archival_test_node(4);
+        assert_eq!(plain.history_leaf_count(), 1);
+        let config = LedgerConfig {
+            genesis_deposit: Some(genesis_deposit(70)),
+            scan_start_height: Some(9),
+            ..LedgerConfig::new(4)
+        };
+        let node = Ledger::<Archival>::new_for_testing(config);
+        assert_eq!(node.history_leaf_count(), 2);
+        let genesis = LedgerRef::genesis_of(&node.network());
+        let nullifier = crate::claim::deposit::nullifier(&genesis);
+        let inclusion = node.prove_nullifier_inclusion(&nullifier).unwrap();
+        assert!(inclusion.verify(&node.root(), &nullifier));
+        assert_eq!(
+            inclusion.record,
+            genesis_deposit(70).record(&node.network())
+        );
+        assert_eq!(inclusion.record.publisher, None);
+        assert_eq!((inclusion.block.ordinal, inclusion.block.height), (1, 9));
+        assert!(node.nullifier_is_spent(&nullifier));
+        // The genesis root stays an anchor block 2 takes.
+        let mut node = node;
+        assert_eq!(node.ingest_block(10, [block(&[1])]).accepted, 1);
+        // Another deposit, or none, is another block 1.
+        let other = Ledger::<Archival>::new_for_testing(LedgerConfig {
+            genesis_deposit: Some(genesis_deposit(71)),
+            ..config
+        });
+        assert_ne!(
+            other.root(),
+            Ledger::<Archival>::new_for_testing(config).root()
+        );
+        assert_eq!(other.network(), plain.network());
+    }
+
+    /// Under L1 sequencing block 1 is at the scan start height, so a
+    /// genesis deposit without one is refused.
+    #[test]
+    fn a_genesis_deposit_under_l1_needs_a_scan_start_height() {
+        let config = LedgerConfig {
+            genesis_deposit: Some(genesis_deposit(70)),
+            ..LedgerConfig::new(4)
+        };
+        assert_eq!(
+            config.check_bounds(),
+            Err(InvalidLedgerBounds::GenesisDepositUnplaced)
+        );
+        let sequenced = LedgerConfig {
+            genesis_deposit: Some(genesis_deposit(70)),
+            ..sequenced_config(4)
+        };
+        assert_eq!(sequenced.check_bounds(), Ok(()));
+    }
+
+    /// Under validator sequencing every node builds block 1 from its own
+    /// configuration. A follower configured with another genesis deposit
+    /// computes another block 1, so the validator's next block does not
+    /// produce the root it signed there; one configured alike follows.
+    #[test]
+    fn a_follower_with_another_genesis_deposit_refuses_the_validator_s_blocks() {
+        let deposited = |amount| LedgerConfig {
+            genesis_deposit: Some(genesis_deposit(amount)),
+            ..sequenced_config(8)
+        };
+        let mut validator = Ledger::<Archival>::new_for_testing(deposited(70));
+        let block = sequence(&mut validator, &[sigil(1)]);
+        assert_eq!(block.ordinal, 2, "block 1 is the deposit");
+        let mut alike = Ledger::<Archival>::new_for_testing(deposited(70));
+        assert_eq!(alike.apply_block(&block), Ok(()));
+        assert_eq!(alike.root(), validator.root());
+        for other in [deposited(71), sequenced_config(8)] {
+            let mut follower = Ledger::<Archival>::new_for_testing(other);
+            assert!(follower.apply_block(&block).is_err());
+        }
+    }
+
+    /// A data directory remembers its genesis deposit: reopening it under
+    /// another is refused, as its block 1 pays the old one.
+    #[test]
+    fn reopening_under_another_genesis_deposit_is_refused() {
+        let dir = std::env::temp_dir().join(format!("scsv_genesis_deposit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = LedgerConfig {
+            genesis_deposit: Some(genesis_deposit(70)),
+            ..sequenced_config(4)
+        };
+        Ledger::<Archival>::open_for_testing(config, dir.clone())
+            .unwrap()
+            .checkpoint()
+            .unwrap();
+        let other = LedgerConfig {
+            genesis_deposit: Some(genesis_deposit(71)),
+            ..config
+        };
+        let Err(err) = Ledger::<Archival>::open_for_testing(other, dir.clone()) else {
+            panic!("reopening under another genesis deposit must fail");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let reopened = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
+        assert_eq!(reopened.history_leaf_count(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

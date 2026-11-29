@@ -442,7 +442,7 @@ async fn pays_and_receives_through_the_service() {
     let time = StateRoot::of(&completed.time().unwrap());
     assert_eq!(
         completed.coin.anchored(time),
-        bob.wallet().received_coins()[1]
+        *bob.wallet().received_coins()[1].coin()
     );
     assert!(matches!(
         bob.receive(Origin::Direct(proof)).await,
@@ -2284,7 +2284,10 @@ async fn a_pending_coin_is_handed_over_and_completed_by_the_payee() {
     assert_eq!(alice.history()[0].status, Status::Delivered);
     let proven = alice.coin_proof_for(0).await.unwrap().proof;
     let time = StateRoot::of(&proven.time().unwrap());
-    assert_eq!(proven.coin.anchored(time), bob.wallet().received_coins()[0]);
+    assert_eq!(
+        proven.coin.anchored(time),
+        *bob.wallet().received_coins()[0].coin()
+    );
     assert!(matches!(
         bob.receive(Origin::Handoff(Handoff::Proof(Box::new(proven))))
             .await,
@@ -6552,7 +6555,9 @@ mod tagged {
         coin::SentCoin,
         prepare::{PrepareWitness, Prepared},
         publication::Publication,
-        state_transition::{Account, AccountValidityProof, exclude::Exclusion},
+        state_transition::{
+            Account, AccountValidityProof, deposit::DepositCoin, exclude::Exclusion,
+        },
     };
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6629,6 +6634,19 @@ mod tagged {
             _: Account<Self>,
             _: AccountRecord,
             _: &SentCoin<Self>,
+            _: Digest,
+            _: &ReceivedAbsence,
+            _: &Chain,
+            _: [u8; 32],
+        ) -> Result<Account<Self>, RelationError> {
+            unimplemented!("{UNUSED}")
+        }
+
+        fn receive_deposit(
+            &self,
+            _: Account<Self>,
+            _: AccountRecord,
+            _: &DepositCoin,
             _: Digest,
             _: &ReceivedAbsence,
             _: &Chain,

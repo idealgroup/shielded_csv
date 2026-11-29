@@ -27,7 +27,8 @@ const CARRIED_QUERY: &str =
 const RECONCILE_ABOVE_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM batches WHERE max_landing>?1) OR EXISTS(SELECT 1 FROM carriers WHERE scanned>?1)";
 const RECONCILE_ANY_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM batches WHERE max_landing IS NOT NULL) OR EXISTS(SELECT 1 FROM carriers WHERE scanned IS NOT NULL)";
 
-const INDEX_FORMAT: u32 = 10;
+/// Format 11 keys a sigil's rows by its nullifier digest.
+const INDEX_FORMAT: u32 = 11;
 
 /// The connection, the sequencing mode, and the id [`Index::watched`] last
 /// paged to.

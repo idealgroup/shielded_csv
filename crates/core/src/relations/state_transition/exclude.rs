@@ -194,7 +194,7 @@ mod tests {
     /// stub proof under the test window.
     fn account_at(ledger: LedgerRef, key: Nullifier) -> Account {
         let (_, mut account) = genesis_account_at(crate::resource::id::IDSeed([8; 32]), ledger);
-        account.state.nf_cur = key.digest();
+        account.state.nf_cur = key.0;
         Account::from_transition(
             account.state,
             account.blind,
