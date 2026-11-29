@@ -246,8 +246,8 @@ export function SlideToConfirm({
       ref={trackRef}
       onFocusCapture={(event) => setRinged(event.timeStamp - tabbedAt < 100)}
       onBlurCapture={() => setRinged(false)}
-      className={`relative h-[52px] w-full select-none overflow-hidden rounded-[14px] border border-black bg-white p-1 shadow-[inset_0_1px_2px_rgba(28,25,23,0.07)] transition-[border-color,box-shadow] duration-150 dark:border-white dark:bg-black dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.4)] ${
-        ringed ? "ring-2 ring-black dark:ring-white" : ""
+      className={`relative h-[52px] w-full select-none overflow-hidden rounded-[26px] bg-surface p-1 transition-[box-shadow] duration-150 ${
+        ringed ? "ring-2 ring-accent" : ""
       } ${
         disabled ? "opacity-50" : ""
       } ${className}`}
@@ -255,12 +255,12 @@ export function SlideToConfirm({
       <motion.div
         aria-hidden
         style={{ x: fill, opacity: fillShown }}
-        className="absolute inset-0 rounded-[13px] bg-black dark:bg-white"
+        className="absolute inset-0 rounded-[26px] bg-accent"
       />
 
       <span
         aria-hidden
-        className="pointer-events-none absolute inset-0 grid place-items-center whitespace-nowrap text-[13px] font-medium"
+        className="pointer-events-none absolute inset-0 grid place-items-center whitespace-nowrap text-[14px] font-semibold"
       >
         <motion.span
           initial={false}
@@ -270,7 +270,7 @@ export function SlideToConfirm({
         >
           <motion.span
             style={{ opacity: hint }}
-            className="block text-black dark:text-white"
+            className="block text-ink"
           >
             {label}
           </motion.span>
@@ -279,7 +279,7 @@ export function SlideToConfirm({
           initial={false}
           animate={{ opacity: confirmed ? 1 : 0 }}
           transition={fade}
-          className="col-start-1 row-start-1 text-white dark:text-black"
+          className="col-start-1 row-start-1 text-[#0c0c0e]"
         >
           {confirmedLabel}
         </motion.span>
@@ -288,7 +288,7 @@ export function SlideToConfirm({
       <motion.button
         {...knobProps}
         aria-describedby={hintId}
-        className={`relative z-10 grid h-full place-items-center rounded-[10px] border-2 border-white bg-black text-white outline-none dark:border-black dark:bg-white dark:text-black ${
+        className={`relative z-10 grid h-full place-items-center rounded-full bg-accent text-[#0c0c0e] shadow-[0_2px_8px_rgba(0,0,0,0.25)] outline-none ${
           disabled || confirmed
             ? "cursor-default"
             : "cursor-grab active:cursor-grabbing"

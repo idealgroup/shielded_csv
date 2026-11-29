@@ -311,7 +311,7 @@ export function HoldToConfirm({
       aria-describedby={hintId}
       {...bind}
       style={{ touchAction: "manipulation", WebkitTouchCallout: "none" }}
-      className={`relative isolate inline-grid h-10 select-none place-items-center overflow-hidden rounded-[9px] border border-black bg-white px-4 text-[13px] font-medium text-black outline-none focus-visible:ring-2 focus-visible:ring-black dark:border-white dark:bg-black dark:text-white dark:focus-visible:ring-white ${
+      className={`relative isolate inline-grid h-10 select-none place-items-center overflow-hidden rounded-[12px] bg-surface px-4 text-[13px] font-semibold text-ink outline-none focus-visible:ring-2 focus-visible:ring-accent ${
         disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer"
       } ${className}`}
     >
@@ -322,7 +322,7 @@ export function HoldToConfirm({
       <motion.span
         aria-hidden
         style={{ clipPath }}
-        className="absolute inset-0 grid place-items-center bg-black px-4 text-white dark:bg-white dark:text-black"
+        className="absolute inset-0 grid place-items-center bg-accent px-4 text-[#0c0c0e]"
       >
         <Faces committed={committed} confirmLabel={confirmLabel}>
           {children}

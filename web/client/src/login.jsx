@@ -63,7 +63,7 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
 
   return (
     <main className="mx-auto flex min-h-dvh max-w-[400px] flex-col justify-center gap-3 px-6">
-      <h1 className="mb-3 text-center text-[22px] font-semibold tracking-tight">Shielded CSV wallet</h1>
+      <h1 className="mb-6 text-center text-[28px] font-bold tracking-tight">Shielded CSV wallet</h1>
       {/* I already have a wallet puts the 12 words in place of the two buttons. */}
       {restoring ? (
         <section aria-label="Enter your 12 words" className="flex flex-col gap-2">
@@ -81,19 +81,19 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
           <div className="flex justify-end gap-2 pt-2">
             <PressDepth onClick={restoreFile}>From file</PressDepth>
             <PressDepth onClick={() => setRestoring(false)}>Cancel</PressDepth>
-            <PressDepth onClick={restore} disabled={!isMnemonicComplete(words)}>
+            <PressDepth onClick={restore} disabled={!isMnemonicComplete(words)} className="bg-ink! text-canvas!">
               Restore
             </PressDepth>
           </div>
         </section>
       ) : (
         <>
-          <PressDepth onClick={create} className="h-11! w-full text-[15px]!">
+          <PressDepth onClick={create} className="h-[52px]! w-full rounded-full! bg-ink! text-[16px]! text-canvas!">
             <Swap id={busy && challenge ? "verifying" : challenge ? "verify" : "create"}>
               {busy && challenge ? "Verifying…" : challenge ? "Verify you're human" : "Create new wallet"}
             </Swap>
           </PressDepth>
-          <PressDepth onClick={openRestore} className="h-11! w-full text-[15px]!">
+          <PressDepth onClick={openRestore} className="h-[52px]! w-full rounded-full! text-[16px]!">
             I already have a wallet
           </PressDepth>
           {error && <p className="text-center text-[12.5px] text-red-600 dark:text-red-400">{error}</p>}

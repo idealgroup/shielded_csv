@@ -185,37 +185,24 @@ export function PressDepth({
         touchAction: "manipulation",
         WebkitTapHighlightColor: "transparent",
       }}
-      className={`group relative inline-flex select-none rounded-[9px] align-middle outline-none disabled:opacity-50 ${wrapperClassName}`}
+      className={`group relative inline-flex select-none rounded-[12px] align-middle outline-none disabled:opacity-50 ${wrapperClassName}`}
       {...bind}
     >
-      {/* Without depth, nothing under the face: an edge would show at its corners. */}
-      {depth > 0 && (
-        <span
-          aria-hidden
-          style={{ top: depth }}
-          className="absolute inset-x-0 bottom-0 rounded-[9px] bg-black dark:bg-white"
-        />
-      )}
+      {/* The face is flat: `depth` keeps its room under the face, which the
+          face sinks into as it is pressed, so a button takes the space it
+          always took. A button without depth reads as text: no fill. */}
       <motion.span
         initial={false}
         animate={{
-          y: pressed ? depth : 0,
+          y: pressed ? Math.min(depth, 2) : 0,
+          scale: pressed ? 0.97 : 1,
           rotateX: lean ? -lean.y * tilt : 0,
           rotateY: lean ? lean.x * tilt : 0,
         }}
         transition={reduced ? { duration: 0 } : PRESS}
         style={{ transformPerspective: 340 }}
-        className={`relative inline-flex h-9 items-center justify-center gap-2 rounded-[9px] border border-black bg-white px-3.5 text-[13px] font-medium text-black group-focus-visible:ring-2 group-focus-visible:ring-black dark:border-white dark:bg-black dark:text-white dark:group-focus-visible:ring-white ${className}`}
+        className={`relative inline-flex h-9 items-center justify-center gap-2 rounded-[12px] ${depth > 0 ? "bg-surface" : "bg-transparent"} px-3.5 text-[13px] font-semibold text-ink group-focus-visible:ring-2 group-focus-visible:ring-accent ${className}`}
       >
-        {depth > 0 && (
-          <motion.span
-            aria-hidden
-            initial={false}
-            animate={{ opacity: pressed ? 0 : 1 }}
-            transition={reduced ? { duration: 0 } : PRESS}
-            className="pointer-events-none absolute inset-0 rounded-[9px] shadow-[inset_0_1.5px_0_rgba(255,255,255,0.95),inset_0_-1px_0_rgba(28,25,23,0.06)] dark:shadow-[inset_0_1.5px_0_rgba(255,255,255,0.09)]"
-          />
-        )}
         {children}
       </motion.span>
     </button>

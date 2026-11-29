@@ -118,7 +118,7 @@ export function SegmentedControl({
     <div
       role="radiogroup"
       aria-label={label}
-      className={`relative inline-block select-none rounded-[9px] border border-black bg-white p-[3px] shadow-[inset_0_1px_2px_rgba(28,25,23,0.07)] dark:border-white dark:bg-black dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.45)] ${className}`}
+      className={`relative inline-block select-none rounded-[12px] bg-surface p-[3px] ${className}`}
     >
       <div
         className="relative grid"
@@ -130,10 +130,10 @@ export function SegmentedControl({
             aria-hidden
             className={`${SEG} pointer-events-none ${
               option.disabled
-                ? "text-black dark:text-white"
+                ? "text-muted opacity-50"
                 : hovered === i && i !== index
-                  ? "text-black dark:text-white"
-                  : "text-black dark:text-white"
+                  ? "text-ink"
+                  : "text-muted"
             }`}
           >
             {option.label}
@@ -142,7 +142,7 @@ export function SegmentedControl({
 
         <motion.div
           aria-hidden
-          className="pointer-events-none absolute inset-y-0 left-0 overflow-hidden rounded-[6px] bg-black shadow-[0_1px_2px_rgba(28,25,23,0.28)] dark:bg-white dark:shadow-[0_1px_2px_rgba(0,0,0,0.5)]"
+          className="pointer-events-none absolute inset-y-0 left-0 overflow-hidden rounded-[9px] bg-raised shadow-[0_1px_3px_rgba(0,0,0,0.14),0_0_0_0.5px_rgba(0,0,0,0.04)]"
           style={{ width: `${100 / count}%`, x: thumbX }}
           initial={false}
         >
@@ -158,7 +158,7 @@ export function SegmentedControl({
               {options.map((option) => (
                 <span
                   key={option.value}
-                  className={`${SEG} text-white dark:text-black`}
+                  className={`${SEG} text-ink`}
                 >
                   {option.label}
                 </span>
@@ -185,7 +185,7 @@ export function SegmentedControl({
               onClick={() => !option.disabled && select(option.value)}
               onKeyDown={(e) => onKeyDown(e, i)}
               onPointerEnter={() => !option.disabled && setHovered(i)}
-              className="cursor-default rounded-[6px] outline-none focus-visible:bg-transparent focus-visible:shadow-[inset_0_0_0_1px_#000000] dark:focus-visible:bg-transparent dark:focus-visible:shadow-[inset_0_0_0_1px_#ffffff]"
+              className="cursor-default rounded-[9px] outline-none focus-visible:bg-transparent focus-visible:shadow-[inset_0_0_0_2px_var(--color-accent)]"
             >
               <span className="sr-only">{option.label}</span>
             </button>

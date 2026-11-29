@@ -252,7 +252,7 @@ function YoursMark({ nullifiers, mine }) {
 
 // A framed list that scrolls inside, like the wallet's history.
 function Frame({ children }) {
-  return <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black dark:border-white">{children}</div>;
+  return <div className="card no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[18px] bg-surface">{children}</div>;
 }
 
 function Empty({ children }) {
@@ -261,7 +261,7 @@ function Empty({ children }) {
 
 function Row({ id, children }) {
   return (
-    <motion.li id={id} layout="position" {...FADE} transition={SPRING} className="border-b border-black px-3.5 py-3 dark:border-white">
+    <motion.li id={id} layout="position" {...FADE} transition={SPRING} className="border-b border-hair px-3.5 py-3">
       {children}
     </motion.li>
   );
@@ -315,15 +315,15 @@ const OPS = {
 // script holds it in pushes (the commit before it carries no data, and is
 // not shown).
 function Publication({ bundle, mine }) {
-  if (bundle === null) return <p className="mt-2.5 text-[12px]">Publication not held by this node</p>;
+  if (bundle === null) return <p className="mt-2.5 text-[12px] text-muted">Publication not held by this node</p>;
   const framing = framingParts(bundle);
   const parts = bundleParts(bundle, mine, formatDigits);
   if (bundle.carrier === "witness") {
     return (
       <>
-        <p className="mt-2.5 text-[12px]">Commit-reveal: the reveal's witness holds the bundle in its script</p>
+        <p className="mt-2.5 text-[12px] text-muted">Commit-reveal: the reveal's witness holds the bundle in its script</p>
         <Parts parts={framing} trailing={`${bundle.bytes} byte script`} />
-        <p className="mt-2.5 text-[12px]">The bundle in those pushes</p>
+        <p className="mt-2.5 text-[12px] text-muted">The bundle in those pushes</p>
         <Parts parts={parts} />
       </>
     );
@@ -400,7 +400,7 @@ function Tx({ txid, path = `/bundle/${txid}`, fallback, nullifiers, mine, open, 
       <AnimatePresence initial={false}>
         {open && bundle !== undefined && (
           <Collapse key="publication">
-            {publicationNotice(bundle) && <p className="mt-2 text-[12px]">{publicationNotice(bundle)}</p>}
+            {publicationNotice(bundle) && <p className="mt-2 text-[12px] text-muted">{publicationNotice(bundle)}</p>}
             <Publication bundle={bundle} mine={mine} />
           </Collapse>
         )}
@@ -439,8 +439,8 @@ function Landed({ blocks, mine, more, onMore, validator, catchingUp, target, mis
   if (!blocks.length) return <Frame><Empty>{validator ? "No blocks yet" : "No sigils have landed yet"}</Empty></Frame>;
   return (
     <Frame>
-      {catchingUp && <p className="py-2 text-[12px]" role="status">Loading newer blocks…</p>}
-      {missing && <p className="px-3.5 py-3 text-[12px]" role="status">The sender's sigil's block is not among the blocks the explorer lists</p>}
+      {catchingUp && <p className="py-2 text-[12px] text-muted" role="status">Loading newer blocks…</p>}
+      {missing && <p className="px-3.5 py-3 text-[12px] text-muted" role="status">The sender's sigil's block is not among the blocks the explorer lists</p>}
       <ul className="relative">
         <AnimatePresence initial={false} mode="popLayout">
           {blocks.map((block) => (
@@ -450,7 +450,7 @@ function Landed({ blocks, mine, more, onMore, validator, catchingUp, target, mis
                   <span className="text-[15px] font-semibold tabular-nums">Block {formatDigits(block.number)}</span>
                   <span className="text-[12px] font-medium">{sigils(block.state ? block.nullifiers.length : block.txs.reduce((n, tx) => n + tx.nullifiers.length, 0))}</span>
                 </span>
-                <span className="block text-[11.5px] tabular-nums">
+                <span className="block text-[11.5px] text-muted tabular-nums">
                   <Swap id={`${block.state ?? ""}:${block.height ?? ""}:${block.confirmations ?? ""}`}>
                     {[stateLabel(block), block.height != null && `DA block ${formatDigits(block.height)}`].filter(Boolean).join(" · ")}
                   </Swap>
@@ -493,13 +493,13 @@ function Pending({ pending, mine }) {
                 <Opener open={open === pendingBundleKey(bundle)} onToggle={() => setOpen(open === pendingBundleKey(bundle) ? null : pendingBundleKey(bundle))}>
                   <span className="flex items-baseline justify-between gap-2">
                     <span className="text-[14px] font-medium">In the mempool</span>
-                    <span className="text-[12px]">{sigils(bundle.nullifiers.length)}</span>
+                    <span className="text-[12px] text-muted">{sigils(bundle.nullifiers.length)}</span>
                   </span>
                 </Opener>
               ) : (
                 <div className="flex items-baseline justify-between">
                   <span className="text-[14px] font-medium">Being sent</span>
-                  <span className="text-[12px]">{sigils(bundle.nullifiers.length)}</span>
+                  <span className="text-[12px] text-muted">{sigils(bundle.nullifiers.length)}</span>
                 </div>
               )}
               <div className="mt-1.5 flex flex-col gap-0.5">
@@ -517,7 +517,7 @@ function Pending({ pending, mine }) {
             <Row key="queued">
               <div className="flex items-baseline justify-between">
                 <span className="text-[14px] font-medium">Preconfirmed</span>
-                <span className="text-[12px]">{sigils(queued.length)}</span>
+                <span className="text-[12px] text-muted">{sigils(queued.length)}</span>
               </div>
               <YoursMark nullifiers={queued} mine={mine} />
             </Row>
@@ -634,7 +634,7 @@ function Yours({ mine, blocks, pending, focus, sequencing }) {
               <AnimatePresence initial={false}>
                 {shown(n) && ready(n) && (
                   <Collapse key="sigil">
-                    {publicationNotice(bundles[pathOf(n)]) && <p className="mt-2 text-[12px]">{publicationNotice(bundles[pathOf(n)])}</p>}
+                    {publicationNotice(bundles[pathOf(n)]) && <p className="mt-2 text-[12px] text-muted">{publicationNotice(bundles[pathOf(n)])}</p>}
                     <Parts parts={sigilParts(n, bundles[pathOf(n)])} />
                   </Collapse>
                 )}

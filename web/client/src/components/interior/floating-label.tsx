@@ -196,12 +196,12 @@ export function FloatingLabelInput({
     <div className={`w-full ${className}`}>
       <div className="relative pt-[20px]">
         <div
-          className={`relative h-10 rounded-[10px] border-2 transition-[background-color,border-color,box-shadow] duration-150 ${
+          className={`relative h-10 rounded-[12px] border-2 transition-[background-color,border-color,box-shadow] duration-150 ${
             invalid
-              ? "border-red-500 bg-white dark:border-red-400 dark:bg-black"
+              ? "border-red-500 bg-surface dark:border-red-400"
               : focused
-                ? "border-black bg-white dark:border-white dark:bg-black"
-                : "border-black bg-white shadow-[inset_0_1px_2px_rgba(28,25,23,0.07)] dark:border-white dark:bg-black dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.45)]"
+                ? "border-accent bg-surface"
+                : "border-transparent bg-surface"
           } ${disabled ? "opacity-55" : ""}`}
         >
           <input
@@ -237,7 +237,7 @@ export function FloatingLabelInput({
             fieldProps.onChange(event);
             onChange?.(event.currentTarget.value, event);
           }}
-            className={`absolute inset-0 h-full w-full rounded-[9px] bg-transparent px-3 py-0 text-[13px] leading-[20px] text-black outline-none focus-visible:outline-none disabled:cursor-not-allowed dark:text-white ${trailing ? "pr-20" : ""}`}
+            className={`absolute inset-0 h-full w-full rounded-[9px] bg-transparent px-3 py-0 text-[13px] leading-[20px] text-ink outline-none focus-visible:outline-none disabled:cursor-not-allowed ${trailing ? "pr-20" : ""}`}
           />
           {trailing && <div className="absolute inset-y-0 right-1.5 flex items-center">{trailing}</div>}
         </div>
@@ -256,13 +256,13 @@ export function FloatingLabelInput({
             invalid
               ? "text-red-600 dark:text-red-400"
               : raised
-                ? "text-black dark:text-white"
-                : "text-black dark:text-white"
+                ? "text-ink"
+                : "text-muted"
           }`}
         >
           {label}
           {required ? (
-            <span aria-hidden className="ml-0.5 text-black dark:text-white">
+            <span aria-hidden className="ml-0.5 text-ink">
               *
             </span>
           ) : null}
@@ -276,7 +276,7 @@ export function FloatingLabelInput({
           className={`min-w-0 flex-1 truncate text-[11.5px] leading-[16px] ${
             invalid
               ? "text-red-600 dark:text-red-400"
-              : "text-black dark:text-white"
+              : "text-muted"
           }`}
         >
           {hint}
@@ -285,7 +285,7 @@ export function FloatingLabelInput({
         {maxLength !== undefined ? (
           <span
             aria-hidden
-            className="grid shrink-0 justify-items-end font-mono text-[10.5px] leading-[16px] tabular-nums text-black dark:text-white"
+            className="grid shrink-0 justify-items-end font-mono text-[10.5px] leading-[16px] tabular-nums text-muted"
           >
             <span className="invisible col-start-1 row-start-1">
               {maxLength} / {maxLength}

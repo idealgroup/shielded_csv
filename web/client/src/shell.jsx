@@ -169,14 +169,14 @@ export function Balance({ balance, usd, text, label = "Balance in ₿" }) {
           <span className="font-semibold tracking-tight">{text}</span>
         ) : (
           <>
-            <span aria-hidden className="pr-[0.2em] font-semibold tracking-tight">
+            <span aria-hidden className="pr-[0.18em] text-[0.62em] font-medium text-muted">
               ₿
             </span>
             <ValueFlash value={balance ?? 0} format={formatDigits} label={label} className="-mr-[calc(1em+0.375rem)] px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
           </>
         )}
       </motion.div>
-      <div className="h-5 text-[14px] text-black dark:text-white">{usd}</div>
+      <div className="h-5 text-[14px] text-muted">{usd}</div>
     </section>
   );
 }
@@ -184,7 +184,7 @@ export function Balance({ balance, usd, text, label = "Balance in ₿" }) {
 // A card's frame. Inside a `BoxFrame` the card leaves it to the frame, which
 // stays put while what it holds changes (`view`): the history, the contacts,
 // the settings pages.
-const BOX = "rounded-[12px] border border-black dark:border-white";
+const BOX = "card rounded-[18px] bg-surface";
 const Framed = createContext(false);
 export const useBox = () => (useContext(Framed) ? "" : BOX);
 export function BoxFrame({ view, children }) {
@@ -211,7 +211,7 @@ export function ActivityLayout({ message, history, foot }) {
       <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${box}`}>
         {message}
         <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">{history}</div>
-        {foot && <div className="flex shrink-0 items-center justify-end border-t border-black px-1.5 py-1 dark:border-white">{foot}</div>}
+        {foot && <div className="flex shrink-0 items-center justify-end border-t border-hair px-1.5 py-1">{foot}</div>}
       </div>
     </div>
   );
@@ -220,7 +220,7 @@ export function ActivityLayout({ message, history, foot }) {
 // An empty list: an icon, one line and, if there is something to do, an action.
 export function EmptyState({ icon, children, action }) {
   return (
-    <div className="flex flex-col items-center gap-3 px-6 py-10 text-center text-[14px] text-black dark:text-white">
+    <div className="flex flex-col items-center gap-3 px-6 py-10 text-center text-[14px] text-ink">
       <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-7">
         <path d={icon} />
       </svg>

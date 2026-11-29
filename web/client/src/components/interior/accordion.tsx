@@ -264,7 +264,7 @@ export function Accordion({
 
   return (
     <div
-      className={`divide-y divide-black overflow-hidden rounded-[11px] border border-black bg-white shadow-[0_1px_2px_rgba(28,25,23,0.06),0_4px_10px_-8px_rgba(28,25,23,0.45)] dark:divide-white dark:border-white dark:bg-black dark:shadow-[0_1px_6px_rgba(0,0,0,0.45)] ${className}`}
+      className={`card divide-y divide-hair overflow-hidden rounded-[16px] bg-surface ${className}`}
     >
       {items.map((item) => (
         <AccordionRow
@@ -315,20 +315,20 @@ function AccordionRow({
       <div role="heading" aria-level={headingLevel}>
         <button
           {...header}
-          className="flex w-full items-center gap-3 px-3.5 py-3 text-left outline-none transition-colors duration-150 hover:bg-white focus-visible:bg-[#000000]/[0.06] focus-visible:shadow-[inset_0_0_0_1px_#000000] dark:hover:bg-white/10 dark:focus-visible:bg-[#ffffff]/[0.1] dark:focus-visible:shadow-[inset_0_0_0_1px_#ffffff]"
+          className="flex w-full items-center gap-3 px-3.5 py-3 text-left outline-none transition-colors duration-150 hover:bg-ink/5 focus-visible:bg-ink/5 focus-visible:shadow-[inset_0_0_0_2px_var(--color-accent)]"
         >
           <span
             className={`min-w-0 flex-1 truncate text-[13px] font-medium transition-colors duration-150 ${
               open
-                ? "text-black dark:text-white"
-                : "text-black dark:text-white"
+                ? "text-ink"
+                : "text-ink"
             }`}
           >
             {item.title}
           </span>
 
           {item.meta ? (
-            <span className="shrink-0 text-[11.5px] tabular-nums text-black dark:text-white">
+            <span className="shrink-0 text-[11.5px] tabular-nums text-ink">
               {item.meta}
             </span>
           ) : null}
@@ -339,7 +339,7 @@ function AccordionRow({
             viewBox="0 0 256 256"
             fill="none"
             aria-hidden="true"
-            className="shrink-0 text-black dark:text-white"
+            className="shrink-0 text-ink"
             initial={false}
             animate={{ rotate: open ? 180 : 0 }}
             transition={reduced ? { duration: 0 } : CHEVRON}
@@ -366,7 +366,7 @@ function AccordionRow({
         <div
           {...panel}
           ref={ref}
-          className="border-t border-black bg-white shadow-[inset_0_1px_2px_rgba(28,25,23,0.05)] dark:border-white dark:bg-white/[0.05] dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.3)]"
+          className="border-t border-hair"
           style={{
             maxHeight: maxPanelHeight,
             overflowY: "auto",
@@ -385,7 +385,7 @@ function AccordionRow({
                   ? { duration: 0.18, ease: EASE }
                   : { duration: 0.14, ease: EXIT_EASE }
             }
-            className="px-3.5 pb-3.5 pt-3 text-[12.5px] leading-relaxed text-black dark:text-white"
+            className="px-3.5 pb-3.5 pt-3 text-[12.5px] leading-relaxed text-ink"
           >
             {item.content}
           </motion.div>

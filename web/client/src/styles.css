@@ -31,9 +31,54 @@
     src: url("/fonts/glass-sans-700.woff2") format("woff2");
 }
 
-/* Tailwind's font-sans is the app's face too. */
+/* Tailwind's font-sans is the app's face too. The colours are the app's few
+   tokens, light here and dark below, so one class (`bg-surface`) serves both:
+   the page (canvas), the fill of cards, fields and buttons on it (surface),
+   a control raised on a surface (raised) or a second fill inside it
+   (surface-2), the text (ink), secondary text (muted), lines (hair), and
+   one accent, bitcoin orange, kept for what is being acted on: the slide's
+   knob, a held control's fill, a switch that is on, focus. `accent-ink` is
+   the accent as text, dark enough to read on the light canvas. */
 @theme {
     --font-sans: "Glass Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+    --color-canvas: #ffffff;
+    --color-surface: #f2f2f7;
+    --color-surface-2: #e5e5ea;
+    --color-raised: #ffffff;
+    --color-ink: #0a0a0b;
+    --color-muted: #6e6e73;
+    --color-hair: rgb(60 60 67 / 0.18);
+    --color-accent: #f7931a;
+    --color-accent-ink: #b45f00;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        --color-canvas: #0c0c0e;
+        --color-surface: #1c1c1f;
+        --color-surface-2: #2c2c30;
+        --color-raised: #3a3a3e;
+        --color-ink: #f5f5f7;
+        --color-muted: #98989f;
+        --color-hair: rgb(255 255 255 / 0.1);
+        --color-accent-ink: #f7931a;
+    }
+}
+
+/* A card's contents sit one step up: a field or a button on a card (`card`)
+   takes the next fill, so it still reads as one, without its own classes
+   knowing where it is. On the light canvas that step is white, as fields on
+   a grouped list are. */
+.card > * {
+    --color-surface: #ffffff;
+    --color-surface-2: #e5e5ea;
+}
+@media (prefers-color-scheme: dark) {
+    .card > * {
+        --color-surface: #2c2c30;
+        --color-surface-2: #3a3a3e;
+        --color-raised: #48484d;
+    }
 }
 
 html {
@@ -64,14 +109,8 @@ body {
         place-items: center;
         font-size: 15px;
         font-weight: 500;
-        background: #fff;
-        color: #000;
-    }
-}
-@media (orientation: landscape) and (pointer: coarse) and (max-height: 520px) and (prefers-color-scheme: dark) {
-    body::before {
-        background: #000;
-        color: #fff;
+        background: var(--color-canvas);
+        color: var(--color-ink);
     }
 }
 

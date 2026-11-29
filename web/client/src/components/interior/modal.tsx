@@ -404,20 +404,20 @@ export function Modal({
             aria-describedby={description ? descriptionId : undefined}
             variants={variants.panel}
             style={{ maxWidth, maxHeight }}
-            className={`relative flex w-full flex-col overflow-hidden rounded-[14px] border border-black bg-white text-black shadow-[0_28px_56px_-24px_rgba(24,22,20,0.45)] outline-none dark:border-white dark:bg-black dark:text-white ${className}`}
+            className={`card relative flex w-full flex-col overflow-hidden rounded-[20px] bg-surface text-ink shadow-[0_28px_56px_-24px_rgba(0,0,0,0.55)] outline-none ${className}`}
           >
             <div className="flex shrink-0 items-start gap-3 px-4 pb-3 pt-4">
               <div className="min-w-0 flex-1">
                 <h2
                   id={titleId}
-                  className="text-[16px] font-semibold leading-7 tracking-[-0.01em] text-black dark:text-white"
+                  className="text-[16px] font-semibold leading-7 tracking-[-0.01em] text-ink"
                 >
                   {title}
                 </h2>
                 {description ? (
                   <p
                     id={descriptionId}
-                    className="mt-1 text-[12px] leading-relaxed text-black dark:text-white"
+                    className="mt-1 text-[12px] leading-relaxed text-ink"
                   >
                     {description}
                   </p>
@@ -429,7 +429,7 @@ export function Modal({
                   type="button"
                   onClick={onClose}
                   aria-label={closeLabel}
-                  className="-mr-1 grid size-7 shrink-0 place-items-center rounded-[7px] text-black outline-none transition-colors duration-150 hover:bg-transparent hover:text-black focus-visible:bg-transparent focus-visible:text-black focus-visible:shadow-[inset_0_0_0_1px_#000000] dark:text-white dark:hover:bg-transparent dark:hover:text-white dark:focus-visible:bg-transparent dark:focus-visible:text-white dark:focus-visible:shadow-[inset_0_0_0_1px_#ffffff]"
+                  className="-mr-1 grid size-7 shrink-0 place-items-center rounded-[7px] text-ink outline-none transition-colors duration-150 hover:bg-transparent hover:text-ink focus-visible:bg-transparent focus-visible:text-ink focus-visible:shadow-[inset_0_0_0_1px_#000000] dark:hover:bg-transparent dark:focus-visible:bg-transparent dark:focus-visible:shadow-[inset_0_0_0_1px_#ffffff]"
                 >
                   {CLOSE_ICON}
                 </button>
@@ -443,7 +443,7 @@ export function Modal({
             ) : null}
 
             {footer ? (
-              <div className="flex shrink-0 items-center justify-end gap-2 border-t border-black px-4 py-3 dark:border-white">
+              <div className="flex shrink-0 items-center justify-end gap-2 border-t border-hair px-4 py-3">
                 {footer}
               </div>
             ) : null}

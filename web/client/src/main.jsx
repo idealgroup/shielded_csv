@@ -475,7 +475,7 @@ function ReceivedNotice({ text, onOpen, onDismiss }) {
       exit={{ opacity: 0, y: reduced ? 0 : 12 }}
       transition={SPRING}
       role="status"
-      className={`absolute inset-x-0 bottom-4 z-30 flex items-center rounded-[11px] border border-black bg-white shadow-[0_4px_10px_-8px_rgba(28,25,23,0.45)] dark:border-white dark:bg-black`}
+      className={`absolute inset-x-0 bottom-4 z-30 flex items-center rounded-[16px] bg-surface-2 shadow-[0_12px_32px_-12px_rgba(0,0,0,0.45)]`}
     >
       {onOpen ? (
         <button type="button" onClick={onOpen} aria-label={`${text}. Open Activity`} className="flex min-w-0 flex-1 items-center gap-2.5 p-2.5 text-left text-[14px] font-medium">
@@ -988,7 +988,7 @@ function QrTile({ text, label, disabled, onClick }) {
   return (
     <div ref={box} className="flex min-h-0 w-full min-w-0 flex-1 items-center justify-center">
       {size >= 64 && (
-        <PressDepth depth={0} tilt={4} onClick={onClick} disabled={disabled} aria-label={label} className="h-auto! rounded-[10px]! border-0! bg-white! p-3! ring-1 ring-black/15 dark:bg-white! dark:ring-0">
+        <PressDepth depth={0} tilt={4} onClick={onClick} disabled={disabled} aria-label={label} className="h-auto! rounded-[10px]! border-0! bg-white! p-3! ring-0 dark:bg-white!">
           <QrImage text={text} size={size} />
         </PressDepth>
       )}
@@ -1116,7 +1116,7 @@ function ImportProof() {
         </span>
         <Swap id={status}>{status && <span className="text-[12px] font-normal">{status}</span>}</Swap>
       </span>
-      <span className="w-full truncate text-[12px]">A payer can share a sealed handoff directly</span>
+      <span className="w-full truncate text-[12px] text-muted">A payer can share a sealed handoff directly</span>
     </PressDepth>
   );
 }
@@ -1278,7 +1278,7 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
       }}
       className="flex flex-col gap-1"
     >
-      {introduction && <p className="pb-1 text-[12px] leading-snug"><span className="tabular-nums">{shortAddress(introduction.mailbox)}</span> · Name them to accept.</p>}
+      {introduction && <p className="pb-1 text-[12px] text-muted leading-snug"><span className="tabular-nums">{shortAddress(introduction.mailbox)}</span> · Name them to accept.</p>}
       <FloatingLabelInput
         label="Name"
         value={name}
@@ -1373,11 +1373,11 @@ function ContactDetail({ contact, contacts, sent, courier, nameField, actions, o
         className="flex flex-col gap-1"
       >
         <FloatingLabelInput label="Name" value={name} inputRef={nameField} onChange={(value) => { setName(value); setError(""); }} maxLength={40} autoComplete="off" />
-        <p className="text-[12px] leading-snug">
+        <p className="text-[12px] text-muted leading-snug">
           {contact.pending ? "Added. They hear of you when you ask them for a payment, and can accept then." : contact.applied_at ? `Last heard from them ${timeAgoAt(contact.applied_at) ?? "at an unknown time"}.` : "Added."}
         </p>
         {!contact.pending && !contact.card_courier && (
-          <p className="text-[12px] leading-snug">They take payments directly only: you hand them each proof as a file, and requests cannot be sent to them.</p>
+          <p className="text-[12px] text-muted leading-snug">They take payments directly only: you hand them each proof as a file, and requests cannot be sent to them.</p>
         )}
       </form>
       <div className="flex flex-col gap-1.5">
@@ -1390,7 +1390,7 @@ function ContactDetail({ contact, contacts, sent, courier, nameField, actions, o
       {sent.length > 0 && (
         <div className="flex flex-col gap-1.5">
           <span className="text-[12px] font-semibold">Requests sent</span>
-          {contact.pending && <p className="text-[12px] leading-snug">They can be cancelled once they have accepted.</p>}
+          {contact.pending && <p className="text-[12px] text-muted leading-snug">They can be cancelled once they have accepted.</p>}
           {[...sent].reverse().map((r) => {
             const amount = r.amount ? formatBtc(r.amount) : "Any amount";
             const ended = r.state === "declined" || r.state === "cancelled";
@@ -1496,7 +1496,7 @@ function Steps({ items }) {
     <ol className="flex flex-col gap-2">
       {items.map((item, i) => (
         <li key={item} className="flex items-center gap-3 text-[14px]">
-          <span className="grid size-6 shrink-0 place-items-center rounded-[7px] border border-black text-[12px] font-semibold tabular-nums dark:border-white">{i + 1}</span>
+          <span className="grid size-6 shrink-0 place-items-center rounded-full bg-surface-2 text-[12px] font-semibold tabular-nums">{i + 1}</span>
           <span>{item}</span>
         </li>
       ))}
@@ -2706,7 +2706,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
               {entered.map((value, i) => (
                 <li
                   key={`${i}:${value}`}
-                  className={`flex max-w-full items-center gap-1 rounded-full border py-0.5 pl-2.5 pr-1 text-[12px] ${listErrors?.some((error) => error.entry === i + 1) ? "border-red-600 text-red-600 dark:border-red-400 dark:text-red-400" : "border-black dark:border-white"}`}
+                  className={`flex max-w-full items-center gap-1 rounded-full border py-0.5 pl-2.5 pr-1 text-[12px] ${listErrors?.some((error) => error.entry === i + 1) ? "border-red-600 text-red-600 dark:border-red-400 dark:text-red-400" : "border-hair"}`}
                 >
                   <span className="max-w-[14rem] truncate">{value}</span>
                   <button
@@ -2737,9 +2737,9 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
               editEntries(entered.slice(0, -1), entered.at(-1));
             }}
             onChange={(event) => editEntries(entered, event.target.value)}
-            className="w-full resize-none rounded-[10px] border-2 border-black bg-white px-3 py-2 text-[13px] outline-none dark:border-white dark:bg-black"
+            className="w-full resize-none rounded-[12px] border-2 border-transparent bg-surface px-3 py-2 text-[13px] outline-none focus:border-accent"
           />
-          <p id="send-list-help" className="text-[12px]">For multiple recipients, type a comma or a new line after each payment request.</p>
+          <p id="send-list-help" className="text-[12px] text-muted">For multiple recipients, type a comma or a new line after each payment request.</p>
         </>
       )}
       <PressDepth type="submit" disabled={!start.withdraw && reading} wrapperClassName="self-end">
@@ -2750,7 +2750,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
 
   // The payments listed, in Activity's frame.
   const paymentList = (
-    <div inert={submitting || undefined} className="flex h-full flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
+    <div inert={submitting || undefined} className="card flex h-full flex-col overflow-hidden rounded-[18px] bg-surface">
       <CardMessage
         message={
           mode === "pad" && sendError
@@ -2767,7 +2767,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
       <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
       {/* Each payee kept is a row as Activity's: a tap opens Edit, which
           puts it on the pad, and Remove. + under them adds another. */}
-      <ul className={`relative ${listed.length ? "border-b border-black dark:border-white" : ""}`}>
+      <ul className={`relative ${listed.length ? "border-b border-hair" : ""}`}>
         <AnimatePresence initial={false}>
           {listed.map((p) => (
             <HistoryRow
@@ -2779,10 +2779,10 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
               open={openPayee === p.id}
               onToggle={() => setOpenPayee((now) => (now === p.id ? null : p.id))}
               right={
-                p.pasted && !p.amount ? <div className="text-[12px]">Enter amount</div> : (
+                p.pasted && !p.amount ? <div className="text-[13px] text-muted">Enter amount</div> : (
                   <>
-                    <div className="text-[14px] font-medium text-red-600 dark:text-[#f44336]">-{formatBtc(p.amount)}</div>
-                    <div className="text-[12px] text-black dark:text-white">{formatUsd(p.amount, price)}</div>
+                    <div className="text-[15px] font-semibold">-{formatBtc(p.amount)}</div>
+                    <div className="text-[13px] text-muted">{formatUsd(p.amount, price)}</div>
                   </>
                 )
               }
@@ -2952,7 +2952,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
             {/* A withdrawal has no list: its refusal floats over the foot, as does the warning of a Bitcoin address withdrawn to before, with its two choices. */}
             <AnimatePresence initial={false}>
               {(start.withdraw || (reuseChoice && !typing)) && (recipientError || sendError) && (
-                <motion.div key={recipientError || sendError} {...FADE} className="absolute inset-x-0 bottom-0 z-20 flex items-center gap-2 rounded-[12px] border border-red-600 bg-white py-2 pl-3.5 pr-2 dark:border-red-400 dark:bg-black">
+                <motion.div key={recipientError || sendError} {...FADE} className="absolute inset-x-0 bottom-0 z-20 flex items-center gap-2 rounded-[12px] border border-red-600 bg-canvas py-2 pl-3.5 pr-2 dark:border-red-400">
                   <p role="alert" className="min-w-0 flex-1 text-[12px] text-red-600 dark:text-red-400">{sentence(recipientError || sendError)}</p>
                   {reuseChoice}
                   <PressDepth depth={0} aria-label="Dismiss" onClick={() => { setRecipientError(""); setSendError(""); }} className="h-8! w-8! shrink-0 border-0! px-0!">
@@ -2964,7 +2964,7 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
             {/* Opened for a withdrawal: an address is pasted or scanned. */}
             {/* The address or invoice typed, in a box under the tiles. */}
             {typing && start.withdraw ? (
-              <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black p-3 dark:border-white">
+              <div className="card no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[18px] bg-surface p-3">
                 {typedForm}
               </div>
             ) : !start.withdraw && (
@@ -3062,8 +3062,8 @@ function SendFlow({ start, draft, balance, price, header, foot, onFoot, book, na
                   “{recipient.lightning.description}”
                 </p>
               )}
-              {mode === "pad" && recipient?.withdraw && <p className="pb-2 text-[12px]">From a demo pool, while it lasts</p>}
-              {mode === "pad" && recipient?.lightning && <p className="pb-2 text-[12px] leading-snug">Paid within seconds. If Lightning fails, your coins come back automatically.</p>}
+              {mode === "pad" && recipient?.withdraw && <p className="pb-2 text-[12px] text-muted">From a demo pool, while it lasts</p>}
+              {mode === "pad" && recipient?.lightning && <p className="pb-2 text-[12px] text-muted leading-snug">Paid within seconds. If Lightning fails, your coins come back automatically.</p>}
               <AmountLine
                 amount={amount}
                 price={price}
@@ -3265,7 +3265,7 @@ function AmountLine({ amount, price, side, sub }) {
             <Typed text={amount.inUsd ? formatCurrencyCentsInput(amount.amountStr) : formatBtc(amount.sats)} />
           </Swap>
         </div>
-        <div className="flex items-center gap-1 text-[12px] text-black dark:text-white">{sub}</div>
+        <div className="flex items-center gap-1 text-[12px] text-muted">{sub}</div>
       </div>
       {side}
       {price ? (
@@ -3290,12 +3290,12 @@ function Keypad({ onPress, onAdd }) {
             key={key}
             aria-label={key === "del" ? "Delete" : key}
             onClick={() => onPress(key)}
-            className="h-9! w-full text-[20px]! font-normal"
+            className="h-9! w-full bg-transparent! text-[22px]! font-normal"
           >
             {key === "del" ? <Icon path={BACKSPACE_ICON} className="size-6" /> : key}
           </PressDepth>
         ) : onAdd ? (
-          <PressDepth key="add" aria-label="Add another payment" onClick={onAdd} className="h-9! w-full">
+          <PressDepth key="add" aria-label="Add another payment" onClick={onAdd} className="h-9! w-full bg-transparent! text-accent-ink">
             <Icon path={ADD_ICON} className="size-6" />
           </PressDepth>
         ) : (
@@ -3320,6 +3320,8 @@ function Typed({ text }) {
             initial={{ opacity: 0, y: "0.3em" }}
             animate={{ opacity: 1, y: 0, transition: SPRING }}
             exit={{ opacity: 0, transition: OUT }}
+            // The ₿ is a unit, not a figure: it steps back, as on the balance.
+            className={char === "₿" ? "font-medium text-muted" : undefined}
           >
             {char}
           </motion.span>
@@ -3716,14 +3718,14 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
                     <Keypad onPress={amount.press} />
                     <div className="mt-2">
                       {picked ? (
-                        <PressDepth onClick={askContact} disabled={busy || asked} wrapperClassName="w-full" className="h-10! w-full">
+                        <PressDepth onClick={askContact} disabled={busy || asked} wrapperClassName="w-full" className="h-11! w-full rounded-full! bg-ink! text-[15px]! text-canvas!">
                           <Swap id={asked ? "asked" : "ask"} className="gap-2">
                             <Icon path={asked ? CHECK_ICON : PERSON_ICON} className="size-[20px]" />
                             {asked ? "Asked" : `Ask ${picked.name}`}
                           </Swap>
                         </PressDepth>
                       ) : (
-                        <PressDepth onClick={showCode} wrapperClassName="w-full" className="h-10! w-full">
+                        <PressDepth onClick={showCode} wrapperClassName="w-full" className="h-11! w-full rounded-full! bg-ink! text-[15px]! text-canvas!">
                           <Icon path={QR_ICON} className="size-[20px]" />
                           Show QR
                         </PressDepth>
@@ -3846,7 +3848,7 @@ function QrCard({ uri: current, amount, memo, message, canShare, copied, onHandO
           {canShare ? "Share" : copied ? "Copied" : "Copy"}
         </TextAction>
       </QrPanel>
-      <div className="flex shrink-0 items-center border-t border-black px-1.5 py-1 dark:border-white">
+      <div className="flex shrink-0 items-center border-t border-hair px-1.5 py-1">
         <PressDepth
           depth={0}
           onClick={onEdit}
@@ -3867,12 +3869,12 @@ function QrCard({ uri: current, amount, memo, message, canShare, copied, onHandO
 function Switch({ on, onClick, label, fit, children }) {
   return (
     <PressDepth depth={0} onClick={onClick} aria-label={label} aria-pressed={on} wrapperClassName={fit ? "min-w-0" : "shrink-0"} className={`${TEXT_ACTION} gap-2.5! ${fit ? "max-w-full min-w-0" : ""}`}>
-      <span aria-hidden className={`relative h-5 w-9 shrink-0 rounded-full border border-black transition-colors duration-150 dark:border-white ${on ? "bg-black dark:bg-white" : ""}`}>
+      <span aria-hidden className={`relative h-5 w-9 shrink-0 rounded-full transition-colors duration-150 ${on ? "bg-accent" : "bg-surface-2"}`}>
         <motion.span
           initial={false}
           animate={{ x: on ? 16 : 0 }}
           transition={SPRING}
-          className={`absolute left-[2px] top-[2px] size-3 rounded-full transition-colors duration-150 ${on ? "bg-white dark:bg-black" : "bg-black dark:bg-white"}`}
+          className={`absolute left-[2px] top-[2px] size-4 rounded-full bg-white shadow-[0_1px_3px_rgba(0,0,0,0.3)] transition-colors duration-150`}
         />
       </span>
       {children}
@@ -3887,11 +3889,11 @@ function SendSettings({ shareCard, onShareCard }) {
     <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${box}`}>
       <CardNotice />
       <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
-        <div className="flex flex-col items-start gap-1 border-b border-black pb-3 pl-2 pr-3.5 pt-1 dark:border-white">
+        <div className="flex flex-col items-start gap-1 border-b border-hair pb-3 pl-2 pr-3.5 pt-1">
           <Switch on={shareCard} onClick={onShareCard} label="Attach my card by default">
             Attach my card by default
           </Switch>
-          <p className="pl-[calc(0.5rem+1px)] text-[12px] leading-snug">How “Attach my contact card” starts on a payment to someone who is not a contact. With your card, they can add you. Off by default.</p>
+          <p className="pl-[calc(0.5rem+1px)] text-[12px] text-muted leading-snug">How “Attach my contact card” starts on a payment to someone who is not a contact. With your card, they can add you. Off by default.</p>
         </div>
       </div>
     </div>
@@ -3907,7 +3909,7 @@ function MessageBox({ value, onChange }) {
   return (
     <div className="flex w-full flex-1 flex-col">
       <div className="relative flex min-h-0 flex-1 flex-col pt-[20px]">
-        <div className="relative min-h-[60px] flex-1 rounded-[10px] border-2 border-black bg-white dark:border-white dark:bg-black">
+        <div className="relative min-h-[60px] flex-1 rounded-[12px] border-2 border-transparent bg-surface focus-within:border-accent">
           <textarea
             value={value}
             onChange={(event) => onChange(event.target.value.replace(/\n/g, " ").slice(0, 60))}
@@ -3924,7 +3926,7 @@ function MessageBox({ value, onChange }) {
                 event.currentTarget.blur();
               }
             }}
-            className="absolute inset-0 h-full w-full resize-none rounded-[9px] bg-transparent px-3 py-[9px] pr-20 text-[13px] leading-[20px] text-black outline-none dark:text-white"
+            className="absolute inset-0 h-full w-full resize-none rounded-[9px] bg-transparent px-3 py-[9px] pr-20 text-[13px] leading-[20px] text-ink outline-none"
           />
           <div className="absolute right-1.5 top-2.5 flex items-center" onMouseDown={(event) => event.preventDefault()}>
             <Swap id={value ? "clear" : "paste"}>
@@ -3942,7 +3944,7 @@ function MessageBox({ value, onChange }) {
           </span>
         </div>
         <label
-          className={`pointer-events-none absolute left-3 block select-none text-[13px] leading-[16px] text-black transition-[top,font-size] duration-150 motion-reduce:transition-none dark:text-white ${
+          className={`pointer-events-none absolute left-3 block select-none text-[13px] leading-[16px] text-muted transition-[top,font-size] duration-150 motion-reduce:transition-none ${
             raised ? "top-0" : "top-[32px]"
           }`}
         >
@@ -3963,7 +3965,7 @@ function CardMessage({ message }) {
       <AnimatePresence initial={false}>
         {message && (
           <Collapse key={message.key}>
-            <div className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
+            <div className="flex items-center gap-2 border-b border-hair py-3 pl-3.5 pr-3">
               {message.onOpen ? (
                 <PressDepth depth={0} onClick={message.onOpen} aria-label={`${message.text}. Open Activity`} wrapperClassName="min-w-0 flex-1" className="h-auto! w-full justify-between! gap-2! border-0! px-0! text-left text-[14px]! font-medium!">
                   <span role="status" className="min-w-0 flex-1 truncate">{message.text}</span>
@@ -4029,17 +4031,17 @@ function ContactRows({ contacts, allContacts, introductions: all = [], sent = []
   // Requests sent to a contact stay listed once settled; only open ones are counted.
   const openTo = (c) => sent.filter((r) => r.contact === c.id && r.state === "open").length;
   const picked = (key, title, meta, onClick) => (
-    <li key={key} className="border-b border-black last:border-b-0 dark:border-white">
+    <li key={key} className="border-b border-hair last:border-b-0">
       <button
         type="button"
         onClick={onClick}
         disabled={!onClick}
         aria-label={`Pay ${title}`}
-        className="flex w-full select-none flex-col items-start px-3.5 py-3 text-left outline-none focus-visible:bg-black/5 active:bg-black/5 disabled:opacity-50 dark:focus-visible:bg-white/10 dark:active:bg-white/10"
+        className="flex w-full select-none flex-col items-start px-3.5 py-3 text-left outline-none focus-visible:bg-ink/5 active:bg-ink/5 disabled:opacity-50"
         style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}
       >
         <span className="w-full truncate text-[14px] font-medium">{title}</span>
-        <span className="w-full truncate text-[12px]">{meta}</span>
+        <span className="w-full truncate text-[12px] text-muted">{meta}</span>
       </button>
     </li>
   );
@@ -4051,7 +4053,7 @@ function ContactRows({ contacts, allContacts, introductions: all = [], sent = []
       label="Faucet"
       open={openId === "faucet"}
       onToggle={toggle("faucet")}
-      notes={<span className="text-[12px] leading-snug">Request opens the faucet&apos;s page in a new tab.</span>}
+      notes={<span className="text-[12px] text-muted leading-snug">Request opens the faucet&apos;s page in a new tab.</span>}
       actions={
         <>
           <BarAction icon={SEND_ICON} label="Send" name="Send to Faucet" onClick={faucet.onSend} disabled={!faucet.onSend} />
@@ -4119,7 +4121,7 @@ function ContactRows({ contacts, allContacts, introductions: all = [], sent = []
             ) : (
               <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
       {introductions.map((intro) => (
-        <div key={intro.mailbox} className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
+        <div key={intro.mailbox} className="flex items-center gap-2 border-b border-hair py-3 pl-3.5 pr-3">
           <PressDepth
             depth={0}
             onClick={() => onPanel({ view: "intro", introduction: intro })}
@@ -4128,7 +4130,7 @@ function ContactRows({ contacts, allContacts, introductions: all = [], sent = []
             className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
           >
             <span className="w-full truncate text-[14px] font-medium">Someone wants to be your contact</span>
-            <span className="w-full truncate text-[12px] tabular-nums">{[shortAddress(intro.mailbox), timeAgoAt(intro.timestamp)].filter(Boolean).join(" · ")}</span>
+            <span className="w-full truncate text-[12px] text-muted tabular-nums">{[shortAddress(intro.mailbox), timeAgoAt(intro.timestamp)].filter(Boolean).join(" · ")}</span>
           </PressDepth>
         </div>
       ))}
@@ -4165,7 +4167,7 @@ function ContactRows({ contacts, allContacts, introductions: all = [], sent = []
           </Fade>
         </AnimatePresence>
       </div>
-      <div className="flex shrink-0 items-center justify-between border-t border-black px-1.5 py-1 dark:border-white">
+      <div className="flex shrink-0 items-center justify-between border-t border-hair px-1.5 py-1">
         <TextAction icon={view === "card" && !cover ? LIST_ICON : SHARE_ICON} onClick={() => onPanel({ view: view === "card" && !cover ? "list" : "card" })}>
           {view === "card" && !cover ? "Contact list" : "My card"}
         </TextAction>
@@ -4183,7 +4185,7 @@ function SettingsList({ courier, onCourier, acceptCards }) {
   const box = useBox();
   return (
     <div className={`no-scrollbar min-h-0 flex-1 overflow-y-auto ${box}`}>
-      <div className="border-b border-black dark:border-white">
+      <div className="border-b border-hair">
         <PressDepth depth={0} onClick={onCourier} wrapperClassName="w-full" className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-3.5! py-3! text-left font-normal!">
           <span className="flex w-full items-center justify-between gap-2 text-[14px] font-medium">
             <span className="flex items-center gap-2">
@@ -4195,17 +4197,17 @@ function SettingsList({ courier, onCourier, acceptCards }) {
               <Icon path={CHEVRON_RIGHT_ICON} className="size-[20px]" />
             </span>
           </span>
-          <span className="w-full truncate text-[12px]">Where your requests say the proof should go</span>
+          <span className="w-full truncate text-[12px] text-muted">Where your requests say the proof should go</span>
         </PressDepth>
       </div>
-      <div className="border-b border-black dark:border-white">
+      <div className="border-b border-hair">
         <ImportProof />
       </div>
-      <div className="flex flex-col items-start gap-1 border-b border-black pb-3 pl-2 pr-3.5 pt-1 dark:border-white">
+      <div className="flex flex-col items-start gap-1 border-b border-hair pb-3 pl-2 pr-3.5 pt-1">
         <Switch on={acceptCards.on} onClick={acceptCards.toggle} label="Accept contact cards with payments">
           Accept contact cards with payments
         </Switch>
-        <p className="pl-[calc(0.5rem+1px)] text-[12px] leading-snug">A received payment that carries its payer’s contact card offers Add as contact. On by default.</p>
+        <p className="pl-[calc(0.5rem+1px)] text-[12px] text-muted leading-snug">A received payment that carries its payer’s contact card offers Add as contact. On by default.</p>
       </div>
     </div>
   );
@@ -4240,20 +4242,20 @@ function CourierList({ courier, onPick, onAdd, onBack }) {
   const Row = ({ value, title, hint }) => {
     const on = courier.current === value;
     return (
-      <div className={`border-b border-black dark:border-white ${on ? "bg-black text-white dark:bg-white dark:text-black" : ""}`}>
+      <div className={`border-b border-hair ${on ? "bg-ink text-canvas" : ""}`}>
         <PressDepth
           depth={0}
           onClick={() => pick(value)}
           disabled={busy}
           aria-pressed={on}
           wrapperClassName="w-full"
-          className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-3.5! py-3! text-left font-normal! ${on ? "bg-black! text-white! dark:bg-white! dark:text-black!" : ""}`}
+          className={`h-auto! w-full flex-col! items-start! gap-0! border-0! px-3.5! py-3! text-left font-normal! ${on ? "bg-ink! text-canvas!" : ""}`}
         >
           <span className="flex w-full items-center justify-between gap-2 text-[14px] font-medium">
             <span className="truncate">{title}</span>
             {on && <Icon path={CHECK_ICON} className="size-[20px] shrink-0" />}
           </span>
-          {hint && <span className="w-full truncate text-[12px]">{hint}</span>}
+          {hint && <span className="w-full truncate text-[12px] text-muted">{hint}</span>}
         </PressDepth>
       </div>
     );
@@ -4261,7 +4263,7 @@ function CourierList({ courier, onPick, onAdd, onBack }) {
   return (
     <div className={`no-scrollbar min-h-0 flex-1 overflow-y-auto ${box}`}>
       {onBack && (
-        <div className="border-b border-black dark:border-white">
+        <div className="border-b border-hair">
           <PressDepth depth={0} onClick={onBack} aria-label="Back to settings" wrapperClassName="w-full" className="h-12! w-full justify-start! gap-2! border-0! px-3.5! font-normal!">
             <Icon path={CHEVRON_LEFT_ICON} className="size-[20px]" />
             Settings
@@ -4269,7 +4271,7 @@ function CourierList({ courier, onPick, onAdd, onBack }) {
         </div>
       )}
       {adding ? (
-        <div className="border-b border-black p-3 dark:border-white">
+        <div className="border-b border-hair p-3">
           <AddCourier
             inputRef={field}
             onAdd={async (url) => {
@@ -4289,7 +4291,7 @@ function CourierList({ courier, onPick, onAdd, onBack }) {
         </>
       )}
       {/* + opens the form in the list's place, and closes it as ×. */}
-      <div className="border-b border-black last:border-b-0 dark:border-white">
+      <div className="border-b border-hair last:border-b-0">
         <PressDepth depth={0} onClick={adding ? () => setAdding(false) : openAdd} disabled={busy} aria-label={adding ? "Close the courier form" : "Add a courier"} wrapperClassName="w-full" className="h-12! w-full border-0! font-normal!">
           <Icon path={adding ? CLOSE_ICON : ADD_ICON} className={adding ? "size-[20px]" : "size-6"} />
         </PressDepth>
@@ -4367,7 +4369,7 @@ function GiftQr({ gift, amount, onBack }) {
       <h2 className="text-[16px] font-semibold tabular-nums">Gift of {formatBtc(amount)}</h2>
       <Steps items={["Send the link or show the QR", "Their wallet opens and takes the coins"]} />
       <QrTile text={link} onClick={() => link && copier.copy(link)} label="Copy gift link" />
-      <p className="text-center text-[12px] text-black dark:text-white">
+      <p className="text-center text-[12px] text-ink">
         {status || "Treat this link like cash: anyone who sees it can take the coins."}
       </p>
       <div className="flex gap-2">
@@ -4437,6 +4439,11 @@ function useGift() {
 // A gift link opened where this browser holds no wallet. In a messenger's own
 // browser that is probably not where the user's wallet is, and a wallet made
 // there can be lost along with the gift, so nothing is made until they choose.
+// A screen's own full-width buttons, and the one it leads with: filled in
+// ink, as the welcome's Create is.
+const BIG = "h-[52px]! w-full rounded-full! text-[16px]!";
+const PRIMARY = "bg-ink! text-canvas!";
+
 function GiftLanding({ secret, onCreate }) {
   const [have, setHave] = useState(false);
   // Where the gift stands (`giftStatus`), null while it is asked. A gift
@@ -4482,24 +4489,24 @@ function GiftLanding({ secret, onCreate }) {
   }, [status]);
   return (
     <main className="mx-auto flex min-h-dvh max-w-[400px] flex-col justify-center gap-3 px-6">
-      <h1 className="mb-3 text-center text-[22px] font-semibold tracking-tight">
+      <h1 className="mb-6 text-center text-[28px] font-bold leading-tight tracking-tight">
         {status === "claimed" ? "This gift was already received" : status === "ready" ? `You've been sent ${formatBtc(gift.amount)}` : "You've been sent a gift"}
       </h1>
       {status === "claimed" && (
-        <PressDepth onClick={() => { keepLandingGift(null); location.assign(`${location.origin}${location.pathname}`); }} className="h-11! w-full text-[15px]!">
+        <PressDepth onClick={() => { keepLandingGift(null); location.assign(`${location.origin}${location.pathname}`); }} className={`${BIG} ${PRIMARY}`}>
           Open the app
         </PressDepth>
       )}
       {status === "not_ready" && (
         <>
-          <p className="text-center text-[12px] leading-snug">This gift isn't ready yet, try again in a minute.</p>
-          <PressDepth onClick={() => setAsks((n) => n + 1)} className="h-11! w-full text-[15px]!">
+          <p className="text-center text-[14px] text-muted leading-snug">This gift isn't ready yet, try again in a minute.</p>
+          <PressDepth onClick={() => setAsks((n) => n + 1)} className={`${BIG} ${PRIMARY}`}>
             Retry
           </PressDepth>
         </>
       )}
       {status === "ready" && inApp && (
-        <p className="text-center text-[12px] leading-snug">
+        <p className="text-center text-[14px] text-muted leading-snug">
           This page opened inside the messenger. A wallet created here can be lost, along with the gift.
           {!android && " Tap Open in browser, then choose Safari in the sheet."}
         </p>
@@ -4509,24 +4516,24 @@ function GiftLanding({ secret, onCreate }) {
           <motion.div key={have ? "have" : "choose"} {...FADE} className="flex flex-col gap-3">
             {have ? (
               <>
-                <p className="text-center text-[12px] leading-snug">Copy the link, then open your wallet in your browser, go to Send and paste it there.</p>
-                <CopyPress value={giftUrl(secret)} label="Copy link" wrapperClassName="w-full" className="h-11! w-full text-[15px]!" />
-                <PressDepth onClick={() => setHave(false)} className="h-11! w-full text-[15px]!">Back</PressDepth>
+                <p className="text-center text-[14px] text-muted leading-snug">Copy the link, then open your wallet in your browser, go to Send and paste it there.</p>
+                <CopyPress value={giftUrl(secret)} label="Copy link" wrapperClassName="w-full" className={`${BIG} ${PRIMARY}`} />
+                <PressDepth onClick={() => setHave(false)} className={BIG}>Back</PressDepth>
               </>
             ) : (
               <>
                 {inApp && (
-                  <PressDepth onClick={openInBrowser} className="h-11! w-full text-[15px]!">
+                  <PressDepth onClick={openInBrowser} className={`${BIG} ${PRIMARY}`}>
                     Open in browser
                   </PressDepth>
                 )}
-                <PressDepth onClick={() => setHave(true)} className="h-11! w-full text-[15px]!">
+                <PressDepth onClick={() => setHave(true)} className={BIG}>
                   I have a wallet on this device
                 </PressDepth>
-                <PressDepth onClick={onCreate} className="h-11! w-full text-[15px]!">
+                <PressDepth onClick={onCreate} className={inApp ? BIG : `${BIG} ${PRIMARY}`}>
                   Create a new wallet here
                 </PressDepth>
-                {copied && <p className="text-center text-[12px] leading-snug">Link copied. Open your browser and paste it there.</p>}
+                {copied && <p className="text-center text-[14px] text-muted leading-snug">Link copied. Open your browser and paste it there.</p>}
               </>
             )}
           </motion.div>
@@ -4575,7 +4582,7 @@ function PreviousNetworkWallet({ onRemoved }) {
   // The warning takes the explanation's place, so the banner stays short.
   return (
     <div className="flex flex-col gap-2">
-      <p className="text-[12px] leading-relaxed text-black dark:text-white">
+      <p className="text-[12px] leading-relaxed text-ink">
         {confirming
           ? "This removes the previous wallet from this browser. Without its saved file or its 12 words, it can't be recovered."
           : "The network was restarted, so this wallet's coins can't be used here. Save its file to keep it, then start a new wallet."}
@@ -4632,7 +4639,7 @@ function BackupWords() {
   }, []);
   return (
     <section ref={shown} tabIndex={-1} aria-label="Your 12 backup words" className="flex flex-col gap-3 p-3 outline-none">
-      <p className="text-[12px] leading-snug">These words restore this wallet from its encrypted backup. Anyone with them can spend it.</p>
+      <p className="text-[12px] text-muted leading-snug">These words restore this wallet from its encrypted backup. Anyone with them can spend it.</p>
       {error && <p role="alert" className="text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
       {words && <MnemonicInput words={words} onChange={() => {}} readOnly />}
       {fileNote && <p role="alert" className="text-[12px] leading-snug text-red-600 dark:text-red-400">{fileNote}</p>}
@@ -4654,7 +4661,7 @@ function BarAction({ icon, label, name, onClick, disabled, primary }) {
       disabled={disabled}
       aria-label={name}
       wrapperClassName="min-w-0 flex-1"
-      className={`h-auto! w-full flex-col! gap-1! px-1! py-2! text-[12px]! font-normal! ${primary ? "bg-black! text-white! dark:bg-white! dark:text-black!" : ""}`}
+      className={`h-auto! w-full flex-col! gap-1! px-1! py-2! text-[12px]! font-normal! ${primary ? "bg-ink! text-canvas!" : ""}`}
     >
       <Icon path={icon} className="size-[20px]" />
       <span className="w-full truncate text-center">{label}</span>
@@ -4730,8 +4737,8 @@ function HistoryRow({ ref, title, meta, right, label, current, muted, open, onTo
   const content = (
     <>
       <div className="min-w-0 flex-1">
-        <div className={`truncate text-[14px] font-medium transition-opacity ${muted ? "opacity-60" : ""}`}>{title}</div>
-        <div className={`truncate text-[12px] transition-opacity ${muted ? "opacity-80" : ""}`}>{meta || " "}</div>
+        <div className={`truncate text-[15px] font-semibold transition-opacity ${muted ? "opacity-60" : ""}`}>{title}</div>
+        <div className={`truncate text-[13px] text-muted transition-opacity ${muted ? "opacity-80" : ""}`}>{meta || " "}</div>
       </div>
       <div className={`shrink-0 text-right tabular-nums transition-opacity ${muted ? "opacity-60" : ""}`}>{right}</div>
     </>
@@ -4762,7 +4769,7 @@ function HistoryRow({ ref, title, meta, right, label, current, muted, open, onTo
       initial={{ opacity: 0, height: 0, overflow: "hidden" }}
       animate={{ opacity: 1, height: "auto", transition: { height: SPRING, opacity: IN }, transitionEnd: { overflow: "visible" } }}
       exit={{ opacity: 0, height: 0, overflow: "hidden", transition: { height: SPRING, opacity: OUT } }}
-      className="border-b border-black last:border-b-0 dark:border-white"
+      className="border-b border-hair last:border-b-0"
     >
       {expandable ? (
         <button
@@ -4771,7 +4778,7 @@ function HistoryRow({ ref, title, meta, right, label, current, muted, open, onTo
           aria-expanded={open}
           aria-label={label}
           aria-current={current ? "true" : undefined}
-          className="flex w-full select-none items-start justify-between gap-3 px-3.5 py-3 text-left outline-none focus-visible:bg-black/5 active:bg-black/5 dark:focus-visible:bg-white/10 dark:active:bg-white/10"
+          className="flex w-full select-none items-start justify-between gap-3 px-3.5 py-3 text-left outline-none focus-visible:bg-ink/5 active:bg-ink/5"
           style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}
         >
           {content}
@@ -4789,7 +4796,7 @@ function HistoryRow({ ref, title, meta, right, label, current, muted, open, onTo
             onAnimationComplete={(state) => state.height === "auto" && reveal()}
             style={{ overflow: "hidden" }}
           >
-            <div className="flex flex-col gap-2 border-t border-dotted border-black p-3 dark:border-white">
+            <div className="flex flex-col gap-2 border-t border-dotted border-hair p-3">
               {notes}
               <AnimatePresence initial={false}>
                 {form && (
@@ -4819,8 +4826,8 @@ function HistoryRow({ ref, title, meta, right, label, current, muted, open, onTo
 const SEND_ICON = "M120-160v-640l760 320-760 320Zm80-120 474-200-474-200v140l240 60-240 60v140Zm0 0v-400 400Z";
 const UNLOCK_ICON = "M240-640h360v-80q0-50-35-85t-85-35q-50 0-85 35t-35 85h-80q0-83 58.5-141.5T480-920q83 0 141.5 58.5T680-720v80h40q33 0 56.5 23.5T800-560v400q0 33-23.5 56.5T720-80H240q-33 0-56.5-23.5T160-160v-400q0-33 23.5-56.5T240-640Zm0 480h480v-400H240v400Zm240-120q33 0 56.5-23.5T560-360q0-33-23.5-56.5T480-440q-33 0-56.5 23.5T400-360q0 33 23.5 56.5T480-280ZM240-160v-400 400Z";
 
-const amountOf = (text, tone = "") => <div className={`text-[14px] font-medium ${tone}`}>{text}</div>;
-const subOf = (text, tone = "") => <div className={`text-[12px] ${tone}`}>{text}</div>;
+const amountOf = (text, tone = "") => <div className={`text-[15px] font-semibold ${tone}`}>{text}</div>;
+const subOf = (text, tone = "") => <div className={`text-[13px] ${tone || "text-muted"}`}>{text}</div>;
 
 // A request asked: Show QR opens it on Request, and Remove takes it off the
 // list (a payment to it still arrives).
@@ -4862,7 +4869,7 @@ function useFaucetRow(entry, { busy, welcomeAvailable, coordinationAvailable, on
   const interrupted = entry.state === "interrupted" || (uncertain && !entry.provider);
   const restart = uncertain && entry.provider;
   const state = !coordinationAvailable && entry.state === "asked" ? "Submission unavailable" : restart ? (entry.claim ? "Claim not finished" : "Sign-in not finished") : interrupted ? "Check request" : failed ? "Not queued" : recovering ? "Recovery requested" : stalled ? "No payment yet" : entry.state === "queued" ? "Queued" : "Asking…";
-  const note = "text-[12px] leading-snug";
+  const note = "text-[12px] text-muted leading-snug";
   return {
     title: "Asked Faucet",
     meta: timeAgo(entry.created),
@@ -4875,7 +4882,7 @@ function useFaucetRow(entry, { busy, welcomeAvailable, coordinationAvailable, on
     notes: (
       <>
         {!coordinationAvailable && <span className={note}>Use HTTPS and an up-to-date browser to submit faucet requests.</span>}
-        {failed && entry.note && <span className={`${note} text-red-600 dark:text-red-400`}>{entry.note}</span>}
+        {failed && entry.note && <span className="text-[12px] leading-snug text-red-600 dark:text-red-400">{entry.note}</span>}
         {interrupted && <span className={note}>Retry checks the same request; its payment may still arrive.</span>}
         {restart && <span className={note}>Ask again to continue.</span>}
         {queued && <span className={note}>{stalled ? "The payment hasn't arrived yet. Retry to ask the faucet again." : "Retry if the payment does not arrive; an earlier payment may still arrive."}</span>}
@@ -5277,7 +5284,8 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
                     {tx.gift ? "" : incoming ? "+" : "-"}
                     {formatBtc(tx.amount)}
                   </>,
-                  tx.queued || tx.gift ? "" : incoming ? "text-green-700 dark:text-[#4caf50]" : "text-red-600 dark:text-[#f44336]",
+                  // Money in is green, as in Wallet; money out stays in ink, since red means something went wrong.
+                  tx.queued || tx.gift || !incoming ? "" : "text-[#248a3d] dark:text-[#30d158]",
                 )}
                 {subOf(formatUsd(tx.amount, price))}
               </>
@@ -5293,7 +5301,7 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
                 meta={[tx.created && timeAgo(tx.created), desc].filter(Boolean).join(" · ")}
                 right={right}
                 notes={
-                  tx.queued && landing ? <p className="text-[12px] leading-snug">The last payment is still landing</p>
+                  tx.queued && landing ? <p className="text-[12px] text-muted leading-snug">The last payment is still landing</p>
                     : confirming === tx.id ? <p role="alert" className="text-[12px] leading-snug">Removing hides this gift here and in future restores, and this browser stops showing its link. A link already shared still works until the gift is claimed or its coins are taken back.</p>
                     : null
                 }

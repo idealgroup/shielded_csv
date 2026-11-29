@@ -509,13 +509,13 @@ export function Tooltip({
                   : { ...(skipped ? WARM : RISE), layout: GLIDE }
               }
               style={{ transformOrigin: side === "top" ? "50% 100%" : "50% 0%" }}
-              className={`relative w-max max-w-[220px] shrink-0 overflow-hidden rounded-[8px] px-2 py-1 text-[11.5px] font-medium leading-snug text-black dark:text-white ${contentClassName}`}
+              className={`relative w-max max-w-[220px] shrink-0 overflow-hidden rounded-[8px] px-2 py-1 text-[11.5px] font-medium leading-snug text-ink ${contentClassName}`}
             >
               <motion.span
                 aria-hidden
                 layout={!reduced}
                 transition={reduced ? { duration: 0 } : GLIDE}
-                className="absolute inset-0 rounded-[8px] border border-black bg-white shadow-[0_1px_2px_rgba(28,25,23,0.06),0_6px_16px_-12px_rgba(28,25,23,0.35)] dark:border-white dark:bg-black dark:shadow-[0_2px_8px_rgba(0,0,0,0.45)]"
+                className="absolute inset-0 rounded-[10px] bg-surface-2 shadow-[0_6px_16px_-8px_rgba(0,0,0,0.4)]"
               />
               <motion.span
                 layout={reduced ? false : "position"}

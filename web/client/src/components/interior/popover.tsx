@@ -413,12 +413,12 @@ export function Popover({
                   ? { duration: 0 }
                   : { ...CROSSFADE, opacity: { duration: 0.14, ease: EASE } }
               }
-              className={`relative rounded-[11px] p-3 text-black shadow-[0_18px_40px_-24px_rgba(28,25,23,0.5)] focus-visible:outline-none dark:text-white ${className}`}
+              className={`relative rounded-[11px] p-3 text-ink shadow-[0_18px_40px_-24px_rgba(28,25,23,0.5)] focus-visible:outline-none ${className}`}
             >
               <svg
                 ref={arrowRef}
                 aria-hidden
-                className="absolute left-0 top-0 overflow-visible fill-white stroke-black dark:fill-black dark:stroke-white"
+                className="absolute left-0 top-0 overflow-visible fill-surface-2 stroke-transparent"
               >
                 <path strokeWidth={1} strokeLinejoin="round" />
               </svg>

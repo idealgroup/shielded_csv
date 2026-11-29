@@ -194,12 +194,12 @@ export function CollapsibleBanner({
         <div
           role="region"
           aria-labelledby={titleId}
-          className={`rounded-[11px] border border-black bg-white shadow-[0_1px_2px_rgba(28,25,23,0.06),0_4px_10px_-8px_rgba(28,25,23,0.45)] dark:border-white dark:bg-black dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_1px_6px_rgba(0,0,0,0.45)] ${className}`}
+          className={`card rounded-[16px] bg-surface ${className}`}
         >
           <div className="flex items-center gap-2.5 p-2.5">
             <span
               aria-hidden="true"
-              className="grid size-[26px] shrink-0 place-items-center rounded-[7px] text-black dark:text-white"
+              className="grid size-[26px] shrink-0 place-items-center rounded-[7px] text-ink"
             >
               {icon ?? NOTICE_GLYPH}
             </span>
@@ -219,13 +219,13 @@ export function CollapsibleBanner({
               >
                 <span
                   id={titleId}
-                  className="min-w-0 flex-1 truncate text-[13px] font-medium leading-5 text-black dark:text-white"
+                  className="min-w-0 flex-1 truncate text-[13px] font-medium leading-5 text-ink"
                 >
                   {title}
                 </span>
                 <motion.span
                   aria-hidden="true"
-                  className="flex shrink-0 text-black group-hover:text-black dark:text-white dark:group-hover:text-white"
+                  className="flex shrink-0 text-ink group-hover:text-ink"
                   initial={false}
                   animate={{ rotate: open ? 180 : 0 }}
                   transition={reduced ? INSTANT : NUDGE}
@@ -236,7 +236,7 @@ export function CollapsibleBanner({
             ) : (
               <span
                 id={titleId}
-                className="min-w-0 flex-1 truncate text-[13px] font-medium leading-5 text-black dark:text-white"
+                className="min-w-0 flex-1 truncate text-[13px] font-medium leading-5 text-ink"
               >
                 {title}
               </span>
@@ -247,7 +247,7 @@ export function CollapsibleBanner({
                 type="button"
                 onClick={dismiss}
                 aria-label={dismissLabel}
-                className="grid size-[26px] shrink-0 place-items-center rounded-[7px] text-black transition-colors duration-150 hover:bg-transparent hover:text-black focus-visible:outline-none focus-visible:bg-transparent focus-visible:shadow-[inset_0_0_0_1px_#000000] dark:text-white dark:hover:bg-transparent dark:hover:text-white dark:focus-visible:bg-transparent dark:focus-visible:shadow-[inset_0_0_0_1px_#ffffff]"
+                className="grid size-[26px] shrink-0 place-items-center rounded-[7px] text-ink transition-colors duration-150 hover:bg-transparent hover:text-ink focus-visible:outline-none focus-visible:bg-transparent focus-visible:shadow-[inset_0_0_0_1px_#000000] dark:hover:bg-transparent dark:focus-visible:bg-transparent dark:focus-visible:shadow-[inset_0_0_0_1px_#ffffff]"
               >
                 {CLOSE}
               </button>
@@ -275,7 +275,7 @@ export function CollapsibleBanner({
                 className="pb-2.5 pl-[46px] pr-2.5"
               >
                 {description ? (
-                  <p className="text-[12.5px] leading-relaxed text-black dark:text-white">
+                  <p className="text-[12.5px] leading-relaxed text-ink">
                     {description}
                   </p>
                 ) : null}

@@ -130,9 +130,9 @@ export function ValueFlash({
 
   const tone = flashing
     ? direction === "up"
-      ? "text-black dark:text-white"
-      : "text-black dark:text-white"
-    : "text-black dark:text-white";
+      ? "text-ink"
+      : "text-ink"
+    : "text-ink";
 
   const tint =
     direction === "up"
