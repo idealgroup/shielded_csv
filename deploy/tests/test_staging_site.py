@@ -1,4 +1,5 @@
 """The staging deploy's inputs: the network.json it builds and the files it copies."""
+import getpass
 import json
 from pathlib import Path
 import re
@@ -323,93 +324,458 @@ class StagingSite(unittest.TestCase):
             self.assertIn(f'glass {name} --config /opt/glass-faucet-test/glass_coins.toml', unit)
         self.assertIn('RestartPreventExitStatus=65 66 78\n', (STAGING / 'glass-faucet-test-node.service').read_text())
 
-    def restart(self, base, statuses):
-        """Run the node restart against the stand-in host, the node exiting
-        with each of `statuses` in turn before it serves."""
+    # What a network leaves on the host, by the section of the config whose
+    # data_dir holds it.
+    OLD = {
+        'node-v12/archive/state.bin': 'old ledger',
+        'node-v12/archive/bundles.jsonl': 'signed blocks',
+        'node-v12/archive/queue.bin': 'pending sigil',
+        'node-v12/archive/.hidden': 'old ledger',
+        'node-v12/courier/mailbox/1': 'old proof',
+        'node-v12/courier/backup/2': 'old backup',
+        'bridge-v5/withdrawals.jsonl': 'old claims',
+        'bridge-v5/gate.key': 'old gate',
+        f'names/{"ab" * 32}/names.json': 'old names',
+        f'names/{"ab" * 32}/escrow/0f.bin': 'old tip',
+    }
+    # What the reset leaves where it is.
+    KEPT = {
+        'lightning/lightning.lock': '',
+        'bridge-v4/withdrawals.jsonl': 'an earlier store',
+    }
+    # The payout service's wallet and log, and one it set aside before.
+    PAYOUT = {
+        'lightning/wallet/wallet.bin': 'payout wallet',
+        'lightning/wallet/payouts.jsonl': 'payout log',
+        'lightning/wallet.bak-7/wallet.bin': 'an earlier payout wallet',
+    }
+
+    def host_config(self, base, data, change=lambda config: config):
+        """The staging config as installed on a host whose data is in `data`."""
+        config = (STAGING / 'glass_coins.toml').read_text().replace('/var/lib/glass-faucet-test', str(data))
+        path = base / 'glass_coins.toml'
+        path.write_text(change(config))
+        return path
+
+    def restart(self, base, statuses='0', change=lambda config: config, files=None):
+        """Run the node restart against the stand-in host, holding `files`
+        of the network before; the node exits with each of `statuses` in
+        turn, the first before the restart starts it."""
+        base.mkdir(exist_ok=True)
         host = Host(base)
         stage = base / 'stage'
         stage.mkdir()
-        shutil.copy2(ROOT / 'deploy/rebuild-l2-ledger.sh', stage)
-        data = base / 'data'
-        archive = data / 'node-v12/archive'
-        archive.mkdir(parents=True)
-        (archive / 'state.bin').write_text('old ledger')
-        (archive / 'bundles.jsonl').write_text('signed blocks')
-        (archive / 'queue.bin').write_text('pending sigil')
-        for kept in ['node/courier/mailbox', 'bridge/withdrawals.jsonl'] + NAMES_KEPT:
-            (data / kept).parent.mkdir(parents=True, exist_ok=True)
-            (data / kept).write_text('kept')
+        data = base.parent / 'data'
+        held = {**self.OLD, **self.PAYOUT} if files is None else files
+        for path, text in {**held, **self.KEPT}.items():
+            (data / path).parent.mkdir(parents=True, exist_ok=True)
+            (data / path).write_text(text)
         # The clock jumps so that a node that never serves reaches the
         # deadline in a few rounds.
-        result = host.run(STAGING / 'restart-node.sh', stage, data, EXIT_STATUS=statuses, CLOCK_STEP='600')
+        # The stand-in for the services' user is whoever runs the tests.
+        result = host.run(STAGING / 'restart-node.sh', stage, data, self.host_config(base, data, change),
+                          getpass.getuser(), EXIT_STATUS=statuses, CLOCK_STEP='100')
         return host, data, result
 
-    def test_the_restart_step_runs_the_script_and_nothing_else_rebuilds(self):
+    # What previous-network holds after a reset of OLD and PAYOUT:
+    # everything but the payout wallet just set aside.
+    PREVIOUS = {**OLD, 'lightning/wallet.bak-7/wallet.bin': 'an earlier payout wallet'}
+
+    def files(self, root):
+        return {str(p.relative_to(root)): p.read_text() for p in root.rglob('*') if p.is_file()}
+
+    def test_the_restart_step_runs_the_script_and_nothing_else_resets(self):
         step = workflow_step('Install and restart the node', WORKFLOW)
         self.assertIn('bash "$stage/restart-node.sh" "$stage"\n', step)
         self.assertNotIn('rebuild-l2-ledger.sh', step)
         self.assertNotIn('ExecMainStatus', step)
+        self.assertNotIn('rm -rf /var/lib', step)
 
-    def test_status_65_rebuilds_the_ledger_and_keeps_the_signed_log(self):
+    def test_every_deploy_sets_the_network_before_aside_and_starts_empty(self):
         with tempfile.TemporaryDirectory() as temporary:
-            host, data, result = self.restart(Path(temporary), '65')
+            host, data, result = self.restart(Path(temporary) / 'first')
             self.assertEqual(result.returncode, 0, result.stderr)
-            archive = data / 'node-v12/archive'
-            self.assertEqual(sorted(p.name for p in archive.iterdir()), ['bundles.jsonl', 'queue.bin'])
-            self.assertEqual((data / 'node-ledger.bak-20261112T000000Z-65/state.bin').read_text(), 'old ledger')
-            self.assertNotIn('::warning', result.stdout)
+            # Nothing of the old network is where a service would read it,
+            # and each directory is still there for its service.
+            self.assertEqual(self.files(data / 'previous-network'), self.PREVIOUS)
+            for directory in ['node-v12/archive', 'node-v12/courier', 'bridge-v5', 'names']:
+                self.assertEqual(list((data / directory).iterdir()), [], directory)
+            for path, text in self.KEPT.items():
+                self.assertEqual((data / path).read_text(), text)
+            # The node is stopped before anything moves and started once.
+            actions = [call[1] for call in host.read()['calls'] if call[0] == 'systemctl']
+            self.assertLess(actions.index('stop'), actions.index('start'))
+            self.assertEqual((actions.count('stop'), actions.count('start'), actions.count('restart')), (1, 1, 0))
 
-    def test_only_status_66_starts_a_new_network(self):
-        # A consensus version change: the ledger is refused, then the log.
-        for statuses in ['66', '65,66']:
-            with self.subTest(statuses=statuses), tempfile.TemporaryDirectory() as temporary:
-                host, data, result = self.restart(Path(temporary), statuses)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(list((data / 'node-v12/archive').iterdir()), [])
-                old = data / 'node-ledger.bak-20261112T000000Z-66'
-                self.assertEqual((old / 'bundles.jsonl').read_text(), 'signed blocks')
-                self.assertEqual((old / 'queue.bin').read_text(), 'pending sigil')
-                self.assertIn('::warning title=Staging started a new network::', result.stdout)
-                for kept in ['node/courier/mailbox', 'bridge/withdrawals.jsonl']:
-                    self.assertEqual((data / kept).read_text(), 'kept')
-                actions = [call[1] for call in host.read()['calls'] if call[0] == 'systemctl']
-                self.assertEqual(actions.count('stop'), actions.count('start'))
-                self.assertEqual(actions.count('start'), len(statuses.split(',')))
+    def test_a_clean_host_has_nothing_to_set_aside(self):
+        # Before the node has ever started there, systemd has not made the
+        # state directory.
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary) / 'first'
+            base.mkdir()
+            host = Host(base)
+            data = Path(temporary) / 'data'
+            result = host.run(STAGING / 'restart-node.sh', base, data, self.host_config(base, data),
+                              getpass.getuser(), CLOCK_STEP='100')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(data.exists())
+            self.assertIn(['systemctl', 'start', 'glass-faucet-test-node'], host.read()['calls'])
 
-    def test_a_new_network_leaves_the_names_registries_to_the_faucet(self):
-        # The faucet keeps each network's names registry in a directory of
-        # its own under [names] data_dir, named by the network's id, and
-        # starts the new network's there by itself: the reset, and a deploy
-        # retried after it (the node now serving at once), move nothing of
-        # the names directory, and the faucet's data_dir stays its root.
+    def reserve(self, base, marker='c924', record=None, change=None):
+        """Run the marker reservation against the stand-in host for a staged
+        config that sets `marker`; `record` is what the host holds already,
+        or None on a host that has never had the directory."""
+        host = Host(base)
         config = (STAGING / 'glass_coins.toml').read_text()
-        names = config.split('\n[names]\n', 1)[1].split('\n[', 1)[0]
-        self.assertIn('data_dir = "/var/lib/glass-faucet-test/names"\n', names)
-        self.assertIn('StateDirectory=glass-faucet-test/names\n', (STAGING / 'glass-faucet-test-faucet.service').read_text())
-        for statuses in ['66', '65,66']:
-            with self.subTest(statuses=statuses), tempfile.TemporaryDirectory() as temporary:
-                base = Path(temporary)
-                host, data, result = self.restart(base, statuses)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                (base / 'retry').mkdir()
-                retried = Host(base / 'retry').run(STAGING / 'restart-node.sh', base / 'stage', data, EXIT_STATUS='0', CLOCK_STEP='600')
-                self.assertEqual(retried.returncode, 0, retried.stderr)
-                self.assertNotIn('::warning', retried.stdout)
-                kept = sorted(str(p.relative_to(data)) for p in (data / 'names').rglob('*') if p.is_file())
-                self.assertEqual(kept, sorted(NAMES_KEPT))
-                for path in NAMES_KEPT:
-                    self.assertEqual((data / path).read_text(), 'kept')
-                self.assertEqual([p.name for p in data.iterdir() if p.name.startswith('names')], ['names'])
+        config = change(config) if change else config.replace('marker = "d3b6"', f'marker = "{marker}"')
+        staged = base / 'glass_coins.toml'
+        staged.write_text(config)
+        directory = base / 'deploy-state'
+        if record is not None:
+            directory.mkdir()
+            (directory / 'network-markers').write_text(record)
+        result = host.run(STAGING / 'reserve-marker.sh', staged, directory)
+        kept = directory / 'network-markers'
+        return host, result, kept.read_text() if kept.exists() else None
 
-    def test_no_status_is_handled_twice_and_any_other_failure_keeps_the_log(self):
-        for statuses, log_kept in [('1', True), ('78', True), ('65,78', True), ('65,65', True), ('65,1', True),
-                                   ('66,66', False), ('66,65', False), ('65,66,65', False)]:
+    def test_the_host_keeps_every_marker_and_refuses_one_again(self):
+        # Two bytes are few enough for two deploys to share, and a wallet
+        # of the earlier one would open on the later one's ledger.
+        with tempfile.TemporaryDirectory() as temporary:
+            host, result, record = self.reserve(Path(temporary), record='1029\n0a0b\n')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(record, '1029\n0a0b\nc924\n')
+            # The record, its directory and the directory above, which
+            # holds a newly made directory's entry, are synced before the
+            # deploy goes on.
+            calls = host.read()['calls']
+            self.assertEqual([call[0] for call in calls], ['sync'])
+            synced = [Path(argument) for argument in calls[0][1:]]
+            self.assertEqual([path.name for path in synced[:2]], ['network-markers', 'deploy-state'])
+            self.assertEqual(synced[2], synced[1].parent)
+        refused = [
+            dict(record='1029\nc924\n'),
+            # Staging's markers from before the record was kept.
+            dict(marker='d3b6'), dict(marker='d3a7'), dict(marker='d3b6', record='1029\n'),
+            # Not a marker fresh-network.py writes.
+            dict(marker='C924'), dict(marker='c924aa'), dict(marker=''),
+            dict(change=lambda config: config.replace('marker = "d3b6"\n', '')),
+            dict(change=lambda config: config.replace('marker = "d3b6"\n', '') + 'marker = "c924"\n'),
+        ]
+        for case, arguments in enumerate(refused):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                host, result, record = self.reserve(Path(temporary), **arguments)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn('marker', result.stderr)
+                self.assertEqual(record, arguments.get('record'))
+                self.assertEqual(host.read()['calls'], [])
+
+    def test_a_clean_host_gets_a_record_of_roots_own(self):
+        # The services' state directory is not there before the node first
+        # starts, and no service may write the record.
+        with tempfile.TemporaryDirectory() as temporary:
+            host, result, record = self.reserve(Path(temporary))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(record, 'c924\n')
+            self.assertEqual((Path(temporary) / 'deploy-state').stat().st_mode & 0o777, 0o700)
+            # The new directory's entry is synced with the record.
+            self.assertEqual(host.read()['calls'][0][-1], temporary)
+        script = (STAGING / 'reserve-marker.sh').read_text()
+        self.assertIn('dir=${2:-/var/lib/glass-faucet-test-deploy}\n', script)
+        for unit in STAGING.glob('*.service'):
+            self.assertNotIn('glass-faucet-test-deploy', unit.read_text(), unit.name)
+
+    def test_the_marker_is_on_the_record_before_its_config_is_installed(self):
+        # The node unit is enabled: once the config is on the host, a reboot
+        # starts the network it names.
+        step = workflow_step('Install and restart the node', WORKFLOW)
+        order = [step.index(line) for line in [
+            'bash "$stage/reserve-marker.sh" "$stage/glass_coins.toml"\n',
+            'install -d /opt/glass-faucet-test\n',
+            'install -m 644 "$stage/glass_coins.toml" /opt/glass-faucet-test/glass_coins.toml\n',
+            'bash "$stage/restart-node.sh" "$stage"\n']]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(step.count('glass_coins.toml'), 3)
+        self.assertNotIn('marker', (STAGING / 'restart-node.sh').read_text().split('set -euo pipefail', 1)[1])
+
+    def test_the_faucet_starts_on_an_empty_directory_every_time(self):
+        # Its wallet and records are worth nothing across a start, and a
+        # keyfile another build wrote is one it may refuse to start over.
+        unit = (STAGING / 'glass-faucet-test-faucet.service').read_text()
+        config = (STAGING / 'glass_coins.toml').read_text()
+        directory = re.search(r'(?ms)^\[faucet\]\n.*?^data_dir = "([^"]+)"', config).group(1)
+        self.assertEqual(directory, '/run/glass-faucet-test-faucet')
+        self.assertIn(f'RuntimeDirectory={Path(directory).name}\n', unit)
+        self.assertIn(f'ExecStartPre=/usr/bin/find {directory} -mindepth 1 -delete\n', unit)
+        self.assertIn('User=glass-faucet-test\n', unit)
+        # The names registries are the unit's other directory, kept.
+        self.assertNotIn('names', unit.split('ExecStartPre=')[1].split('\n')[0])
+        # What the command does, on a directory like the host's.
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary) / 'glass-faucet-test-faucet'
+            for path in ['faucet.lock', 'wallet/wallet.bin', 'wallet/tokens.key', 'wallet.bak-3/wallet.bin', '.hidden']:
+                (base / path).parent.mkdir(parents=True, exist_ok=True)
+                (base / path).write_text('old')
+            subprocess.run(['find', str(base), '-mindepth', '1', '-delete'], check=True)
+            self.assertEqual(list(base.iterdir()), [])
+
+    def test_the_payout_wallet_is_set_aside_as_the_service_sets_one_aside(self):
+        # A keyfile another build wrote may be one this build cannot read,
+        # and the service refuses that rather than set it aside; an empty
+        # directory would hold payouts back over LND's history. So the
+        # deploy leaves what the service leaves when a stop cuts its own
+        # setting aside short.
+        with tempfile.TemporaryDirectory() as temporary:
+            host, data, result = self.restart(Path(temporary) / 'first')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lightning = data / 'lightning'
+            name = (lightning / 'lightning.set-aside').read_text()
+            self.assertRegex(name, r'^wallet\.bak-[0-9]+$')
+            self.assertEqual(sorted(p.name for p in lightning.iterdir()), ['lightning.lock', 'lightning.set-aside', name])
+            self.assertEqual(self.files(lightning / name), {'wallet.bin': 'payout wallet', 'payouts.jsonl': 'payout log'})
+            # The names the service itself gives and reads.
+            source = (ROOT / 'crates/cli/src/own_wallet.rs').read_text()
+            self.assertIn('let dir = data_dir.join("wallet");', source)
+            self.assertIn('data_dir.join(format!("{service}.set-aside"))', source)
+            self.assertIn('let name = format!("wallet.bak-{secs}");', source)
+            self.assertIn('name.starts_with("wallet.bak-")', source)
+            self.assertIn('crate::own_wallet::open_recording_set_aside(network, data_dir, "lightning")',
+                          (ROOT / 'crates/cli/src/lightning/mod.rs').read_text())
+            # The record is in place and durable before the wallet moves: a
+            # crash never leaves a wallet moved with no record naming it.
+            script = (STAGING / 'restart-node.sh').read_text()
+            steps = ['partial=$(mktemp "$lightning/lightning.set-aside.XXXXXX")\n', 'sync "$partial"\n',
+                     'mv "$partial" "$record"\n      sync "$lightning"\n', 'mv "$lightning/wallet" "$lightning/$aside"\n      sync "$lightning"\n']
+            order = [script.index(step) for step in steps]
+            self.assertEqual(order, sorted(order))
+            synced = [call[1:] for call in host.read()['calls'] if call[0] == 'sync']
+            self.assertEqual([Path(arguments[0]).name for arguments in synced[1:]], ['lightning', 'lightning'])
+            self.assertRegex(Path(synced[0][0]).name, r'^lightning\.set-aside\.\w{6}$')
+            self.assertEqual([p.name for p in lightning.glob('lightning.set-aside.*')], [])
+            # The payout service can write that directory, so root writes
+            # nothing in it: the setting aside runs as the service's user.
+            self.assertIn('user=${4:-glass-faucet-test}\n', script)
+            self.assertIn('runuser -u "$user" -- "$@"', script)
+            self.assertIn('aside=$(as_service bash -s -- "$lightning" <<\'ROTATE\'\n', script)
+            rotation = script.split("<<'ROTATE'\n", 1)[1].split('\nROTATE\n', 1)
+            for written in ['mktemp', 'printf %s "$aside" >', 'mv "$partial" "$record"', 'mv "$lightning/wallet"']:
+                self.assertIn(written, rotation[0])
+                self.assertNotIn(written, rotation[1])
+            self.assertNotIn('.partial', script)
+
+    def test_a_setting_aside_not_yet_taken_up_keeps_its_directory(self):
+        # With no wallet to set aside, a record the service has not settled
+        # still names the directory it starts the new log from.
+        with tempfile.TemporaryDirectory() as temporary:
+            pending = {'lightning/lightning.set-aside': 'wallet.bak-9', 'lightning/wallet.bak-9/wallet.bin': 'pending',
+                       'lightning/wallet.bak-7/wallet.bin': 'an earlier payout wallet'}
+            host, data, result = self.restart(Path(temporary) / 'first', files=pending)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.files(data / 'lightning'),
+                             {'lightning.lock': '', 'lightning.set-aside': 'wallet.bak-9', 'wallet.bak-9/wallet.bin': 'pending'})
+            self.assertEqual(self.files(data / 'previous-network'), {'lightning/wallet.bak-7/wallet.bin': 'an earlier payout wallet'})
+
+    def test_only_the_last_network_is_kept(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            self.restart(Path(temporary) / 'first')
+            later = {'node-v12/archive/state.bin': 'later ledger', 'bridge-v5/gate.key': 'later gate'}
+            host, data, result = self.restart(Path(temporary) / 'second', files=later)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.files(data / 'previous-network'), later)
+
+    def test_a_first_install_has_nothing_to_set_aside(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            host, data, result = self.restart(Path(temporary) / 'first', files={})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.files(data / 'previous-network'), {})
+
+    def test_a_node_that_does_not_serve_fails_the_deploy_without_another_reset(self):
+        # On empty directories no status is one the deploy can repair.
+        for statuses in ['0,65', '0,66', '0,78', '0,1']:
             with self.subTest(statuses=statuses), tempfile.TemporaryDirectory() as temporary:
-                host, data, result = self.restart(Path(temporary), statuses)
+                host, data, result = self.restart(Path(temporary) / 'first', statuses)
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertEqual((data / 'node-v12/archive/bundles.jsonl').exists(), log_kept)
-                self.assertEqual((data / 'node-v12/archive/queue.bin').exists(), log_kept)
-                self.assertEqual((data / 'bridge/withdrawals.jsonl').read_text(), 'kept')
+                self.assertEqual(self.files(data / 'previous-network'), self.PREVIOUS)
+                actions = [call[1] for call in host.read()['calls'] if call[0] == 'systemctl']
+                self.assertEqual((actions.count('stop'), actions.count('start')), (1, 1))
+
+    def test_a_data_directory_outside_the_staging_one_stops_the_reset_before_it_starts(self):
+        outside = [
+            lambda config, data: config.replace(f'{data}/bridge-v5', '/var/lib/another-site/bridge'),
+            lambda config, data: config.replace(f'{data}/bridge-v5', f'{data}/../another-site'),
+            lambda config, data: config.replace(f'data_dir = "{data}/names"', f'data_dir = "{data}"'),
+            lambda config, data: config.replace(f'data_dir = "{data}/names"\n', ''),
+            lambda config, data: config.replace(f'{data}/lightning"', '/var/lib/another-site/lightning"'),
+        ]
+        for case, change in enumerate(outside):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                data = Path(temporary) / 'data'
+                host, data, result = self.restart(Path(temporary) / 'first', change=lambda config: change(config, data))
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn('data_dir', result.stderr)
+                self.assertEqual(self.files(data), {**self.OLD, **self.PAYOUT, **self.KEPT})
+                self.assertEqual([call for call in host.read()['calls'] if call[0] == 'systemctl'], [])
+
+    def fresh(self, base, deploy='46369852291-1', tip='3633613', others=('deploy/glass_coins.toml', 'deploy/glass_coins_l2.toml'),
+              change=lambda config: config, markers=''):
+        config = base / 'glass_coins.toml'
+        config.write_text(change((STAGING / 'glass_coins.toml').read_text()))
+        record = base / 'staging-markers'
+        if markers is not None:
+            record.write_text(markers)
+        result = subprocess.run(
+            [sys.executable, str(STAGING / 'fresh-network.py'), str(config), deploy, tip, str(record),
+             *(str(ROOT / other) for other in others)],
+            capture_output=True, text=True)
+        return result, config
+
+    def network_of(self, config):
+        top = config.read_text().split('\n[', 1)[0]
+        return (re.search(r'(?m)^marker = "([0-9a-f]{4})"$', top).group(1),
+                int(re.search(r'(?m)^scan_start_height = ([0-9]+)$', top).group(1)))
+
+    def test_each_deploy_takes_a_marker_and_a_scan_start_of_its_own(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            before = (STAGING / 'glass_coins.toml').read_text()
+            result, config = self.fresh(base)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            marker, height = self.network_of(config)
+            # Just below the tip, so the node has nothing to replay.
+            self.assertEqual(height, 3633613 - 6)
+            self.assertEqual(result.stdout, f'marker {marker}, scan_start_height {height}\n')
+            # Nothing else in the config changes.
+            changed = [(old, new) for old, new in zip(before.splitlines(), config.read_text().splitlines()) if old != new]
+            self.assertEqual([old.split(' = ')[0] for old, new in changed], ['scan_start_height', 'marker'])
+            self.assertEqual(len(before.splitlines()), len(config.read_text().splitlines()))
+            # The same run chooses the same network; another run or attempt
+            # another one.
+            self.assertEqual(self.network_of(self.fresh(base)[1])[0], marker)
+            others = {self.network_of(self.fresh(base, deploy)[1])[0] for deploy in ['46369852291-2', '46369852292-1']}
+            self.assertEqual(len(others | {marker}), 3)
+            # The app is built for the network chosen.
+            result, config = self.fresh(base)
+            network = base / 'network.json'
+            shutil.copy2(ROOT / 'web/client/network.json', network)
+            built = subprocess.run(
+                [sys.executable, str(STAGING / 'network-json.py'), 'staging.example.org', 'faucet.staging.example.org',
+                 str(config), str(network)], capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            self.assertEqual(json.loads(network.read_text())['marker'], marker)
+
+    def test_no_staging_network_takes_a_marker_another_had(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            # Two runs whose hashes begin with the same two bytes.
+            first, second = '20000000056-1', '20000000572-1'
+            marker = self.network_of(self.fresh(base, first)[1])[0]
+            self.assertEqual(marker, '1029')
+            self.assertEqual(self.network_of(self.fresh(base, second)[1])[0], marker)
+            # With the first on the host's record, the second takes the
+            # next two bytes of its hash, and so on down the record.
+            digest = hashlib.sha256(second.encode()).hexdigest()
+            result, config = self.fresh(base, second, markers='0a0b\n1029\n')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.network_of(config)[0], digest[4:8])
+            result, config = self.fresh(base, second, markers=f'1029\n{digest[4:8]}\n')
+            self.assertEqual(self.network_of(config)[0], digest[8:12])
+            # Past the first hash, the hash of the hash.
+            windows = [digest[start:start + 4] for start in range(0, 64, 4)]
+            result, config = self.fresh(base, second, markers=''.join(f'{window}\n' for window in windows))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.network_of(config)[0], hashlib.sha256(digest.encode()).hexdigest()[:4])
+            # Staging's markers from before the record was kept are taken.
+            source = (STAGING / 'fresh-network.py').read_text()
+            self.assertIn('LEGACY = {"d3a7", "d3b6"}\n', source)
+            # With every marker taken there is none to give.
+            result, config = self.fresh(base, second, markers=''.join(f'{n:04x}\n' for n in range(16**4)))
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_a_marker_of_a_demo_network_is_passed_over(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            digest = hashlib.sha256(b'46369852291-1').hexdigest()
+            taken = base / 'taken.toml'
+            taken.write_text(f'marker = "{digest[:4].upper()}"\n')
+            result, config = self.fresh(base, others=(taken,))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.network_of(config)[0], digest[4:8])
+            demo = {re.search(r'(?m)^marker = "([0-9a-f]+)"$', (ROOT / path).read_text()).group(1)
+                    for path in ['deploy/glass_coins.toml', 'deploy/glass_coins_l2.toml']}
+            self.assertEqual(demo, {'5c07', '5c06'})
+
+    def test_a_network_is_not_started_on_a_value_nobody_chose(self):
+        cases = [
+            dict(tip=''), dict(tip='0'), dict(tip='6'), dict(tip='<html>'), dict(tip='3633613\n1'), dict(deploy=''),
+            dict(change=lambda config: config.replace('marker = "d3b6"\n', '')),
+            dict(change=lambda config: config.replace('marker = "d3b6"\n', 'marker = "d3b6"\nmarker = "d3b7"\n')),
+            dict(change=lambda config: config.replace('marker = "d3b6"', "marker = 'd3b6'")),
+            dict(change=lambda config: config.replace('scan_start_height = 3599933\n', '')),
+            dict(change=lambda config: config.replace('scan_start_height = 3599933', 'scan_start_height = 3_599_933')),
+            dict(others=('deploy/staging/site.caddy',)),
+            # A record that cannot be read is no record of what is free.
+            dict(markers=None), dict(markers='1029\nC924\n'), dict(markers='1029\n\n'), dict(markers='10290a0b\n'),
+            dict(markers='<html>'),
+        ]
+        for case, arguments in enumerate(cases):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                result, config = self.fresh(Path(temporary), **arguments)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(config.read_text(), arguments.get('change', lambda c: c)((STAGING / 'glass_coins.toml').read_text()))
+
+    def test_services_that_do_not_start_say_why_whichever_way_they_fail(self):
+        step = workflow_step('Restart the faucet, the stand-in for X and the Lightning payout service', WORKFLOW)
+        # Under `set -e` a failed restart would end the script before the
+        # journal is read.
+        self.assertIn('systemctl restart glass-faucet-test-faucet glass-faucet-test-xstandin glass-faucet-test-lightning '
+                      '|| { said; exit 1; }\n', step)
+        self.assertEqual(step.count('systemctl restart'), 1)
+        self.assertTrue(step.rstrip().endswith('  done\n  said\n  exit 1\nREMOTE'), step[-80:])
+        # From this restart on, and what was said first.
+        self.assertLess(step.index('since=$(date'), step.index('systemctl restart'))
+        self.assertIn('--since "$since"', step)
+        self.assertIn('| awk "!seen[\\$0]++" | head -n 20\n', step)
+        # Run on what a unit whose process never launched leaves in the
+        # journal, the filter keeps what systemd says of the failure.
+        said = step.split('--no-pager -o cat | ', 1)[1].split('\n', 1)[0]
+        journal = '\n'.join([
+            'Started glass-faucet-test-faucet.service - Glass Coins staging faucet.',
+            'glass-faucet-test-faucet.service: Failed to locate executable /opt/glass-faucet-test/glass: No such file or directory',
+            'glass-faucet-test-faucet.service: Main process exited, code=exited, status=203/EXEC',
+            "glass-faucet-test-faucet.service: Failed with result 'exit-code'.",
+            'glass-faucet-test-faucet.service: Scheduled restart job, restart counter is at 1.',
+            'Stopped glass-faucet-test-faucet.service - Glass Coins staging faucet.',
+            'Started glass-faucet-test-faucet.service - Glass Coins staging faucet.',
+            'Error: keyfile is not a valid wallet',
+            'glass-faucet-test-faucet.service: Main process exited, code=exited, status=203/EXEC',
+            'glass-faucet-test-faucet.service: Scheduled restart job, restart counter is at 2.',
+            'Error: keyfile is not a valid wallet',
+        ]) + '\n'
+        shown = subprocess.run(['bash', '-c', said], input=journal, capture_output=True, text=True)
+        self.assertEqual(shown.stdout.splitlines(), [
+            'glass-faucet-test-faucet.service: Failed to locate executable /opt/glass-faucet-test/glass: No such file or directory',
+            'glass-faucet-test-faucet.service: Main process exited, code=exited, status=203/EXEC',
+            "glass-faucet-test-faucet.service: Failed with result 'exit-code'.",
+            'Error: keyfile is not a valid wallet',
+        ])
+
+    def test_the_network_is_chosen_before_the_app_is_built_and_the_config_copied(self):
+        source = (ROOT / '.github/workflows' / WORKFLOW).read_text()
+        choose = workflow_step("Choose this deploy's network", WORKFLOW)
+        self.assertIn('https://mutinynet.com/api/blocks/tip/height', choose)
+        # The record is read from the host, where reserve-marker.sh keeps it.
+        record = '/var/lib/glass-faucet-test-deploy/network-markers'
+        self.assertIn(f"deploy \\\n  '[ ! -e {record} ] || cat {record}' \\\n  > \"$RUNNER_TEMP/staging-markers\"\n", choose)
+        self.assertIn('markers=$dir/network-markers\n', (STAGING / 'reserve-marker.sh').read_text())
+        self.assertIn('python3 deploy/staging/fresh-network.py deploy/staging/glass_coins.toml \\\n'
+                      '  "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$tip" "$RUNNER_TEMP/staging-markers" \\\n'
+                      '  deploy/glass_coins.toml deploy/glass_coins_l2.toml\n', choose)
+        order = [source.index(f'      - name: {name}\n') for name in
+                 ['Set up ssh', "Choose this deploy's network", 'Build the web app',
+                  'Copy the binary, config, units, app and Caddy site']]
+        self.assertEqual(order, sorted(order))
 
     def test_every_node_unit_leaves_statuses_65_and_66_to_its_deploy(self):
         for unit in [STAGING / 'glass-faucet-test-node.service', ROOT / 'deploy/glasscoins-node-l2.service',

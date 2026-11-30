@@ -10,7 +10,8 @@ User=glass-faucet-test
 EnvironmentFile=/etc/glass-faucet-test/node.env
 ExecStart=/opt/glass-faucet-test/glass node --config /opt/glass-faucet-test/glass_coins.toml
 # /var/lib/glass-faucet-test: the ledger, the courier's mailboxes and the
-# bridge's claim log outlive a restart.
+# bridge's claim log outlive a restart, though not a deploy, which starts a
+# new network (restart-node.sh).
 StateDirectory=glass-faucet-test
 StateDirectoryMode=0700
 RuntimeDirectory=glass-faucet-test-node
@@ -19,14 +20,11 @@ RuntimeDirectoryMode=0700
 LimitNOFILE=65536
 Restart=always
 RestartSec=2
-# 65: the data directory cannot be resumed; restarting will not fix it, so
-# stop and leave it to the deploy job, which rebuilds the ledger while
-# keeping the signed-block log, the pending queue and the courier's data.
-# 66: the signed-block log is of another consensus version; the deploy job
-# sets it aside with the ledger and starts a new network.
-# 78: the bridge claim log holds a record the node's verifier cannot decode
-# or decide, written under another verifier or corrupted; it records payouts
-# and no rebuild repairs it, so it is left to an operator.
+# 65: the data directory cannot be resumed. 66: the signed-block log is of
+# another consensus version. 78: the bridge claim log holds a record the
+# node's verifier cannot decode or decide. Restarting repairs none of them,
+# so the unit stops. A deploy starts the node on empty directories, where
+# none can arise; between deploys, the next deploy clears them.
 RestartPreventExitStatus=65 66 78
 NoNewPrivileges=true
 ProtectSystem=strict

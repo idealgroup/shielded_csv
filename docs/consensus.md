@@ -1422,10 +1422,12 @@ remain if an earlier carrier settles the bundle after the current generation
 has saved a signed attempt that never relayed. This includes an outstanding
 legacy carrier landing after an undrained upgrade.
 
-The L2 and staging deploys keep `da-publications.json` with the log and queue
+The L2 deploy keeps `da-publications.json` with the log and queue
 during a status-65 ledger rebuild (`deploy/rebuild-l2-ledger.sh`). A new
 network (status 66) sets those files aside. The main L1 deploy moves the
-entire node directory aside on either status. Pending attempts are then
+entire node directory aside on either status, and the staging deploy sets
+its node's whole state aside every time, since each staging deploy starts a
+new network (`deploy/staging/restart-node.sh`). Pending attempts are then
 absent from the active directory, so a resubmission can fund a new anchor.
 
 A validator setup requires its pinned signing key before it can admit
@@ -1438,8 +1440,10 @@ A rollback that keeps the signed publisher state works only between
 builds that are otherwise compatible: the same consensus version, and the
 same publisher log apart from `carried`. Across a consensus-version change
 the older binary refuses the log (status 66), and its deploy sets the
-signed state aside. Between compatible builds, to roll back an L2 or
-staging VPS deploy while retaining its signed publisher state, pause
+signed state aside. A staging deploy retains none: deploying an older
+build there starts a new network like any other deploy. Between compatible
+builds, to roll back an L2 VPS deploy while retaining its signed publisher
+state, pause
 submissions, drain pending publications, and wait until the newest landing
 has six confirmations. Stop the node and back up
 its data directory. Remove only the `carried` lines from `bundles.jsonl` and
@@ -1511,11 +1515,14 @@ have signed history skipped, and changes nothing. That log should replay, so
 it is damaged and is restored from a backup; a refusal by the ledger has one
 more cause, which the error names first: a pinned validator key other than
 the one the log was signed with, corrected in the configuration.
-The validator-sequenced deploys
-keep `bundles.jsonl` and `queue.bin` in place through every status-65 ledger
-rebuild; on status 66, and only then, they move both to the dated backup
-with the ledger and start the node again. That is a new network under the
+The L2 deploy
+keeps `bundles.jsonl` and `queue.bin` in place through every status-65 ledger
+rebuild; on status 66, and only then, it moves both to the dated backup
+with the ledger and starts the node again. That is a new network under the
 same keys, marker and scan start height: every coin of the old one is gone.
+(Staging does not wait for either status: every deploy there starts a new
+network under a marker and a scan start height of its own, so its node
+replays nothing and scans none of the old network's batches.)
 The old network's batches are still on the DA layer in the new one's scan
 range. The validator signs each block, and each root, together with the
 [network identity](#network-identity) ([protocol](protocol.md#batches)),

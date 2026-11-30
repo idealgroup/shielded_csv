@@ -92,8 +92,10 @@ refuses a marker change as a change of network identity
 (`deploy/verify-l2-network.py`). Its scanner therefore does read earlier
 versions' batches when it replays, and ingest rejects them: a validator's
 block signature is over the network identity, which includes the consensus
-version. Staging, also validator-sequenced, keeps its marker `d3b6` the same
-way.
+version. Staging, also validator-sequenced, does the opposite: every deploy
+there starts a new network under a marker no staging network has had
+(`deploy/staging/fresh-network.py`) and a scan start height just below the
+chain's tip, so it reads none of the batches of the networks before it.
 
 On Bitcoin a bundle travels in one of two **carriers**
 (`crates/node/src/da/{annex,envelope}.rs`), chosen per node by `da_publish`:
