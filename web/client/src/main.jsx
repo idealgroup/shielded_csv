@@ -3584,7 +3584,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         price={price}
         sub={
           <span className="truncate">
-            {status ? <Notice>{status}</Notice> : amount.hit ? <Notice>Not enough balance</Notice> : sats ? (amount.inUsd ? formatBtc(sats) : formatUsd(sats, price) || "") : ""}
+            {status ? <Notice>{status}</Notice> : amount.hit ? <Notice>Not enough balance</Notice> : amount.inUsd ? formatBtc(sats) : formatUsd(sats, price) || ""}
           </span>
         }
       />
@@ -3622,7 +3622,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const hasTop = mode === "unlock" || (mode === "to" && start.withdraw);
   useLayoutEffect(() => { onTop?.(hasTop); }, [onTop, hasTop]);
   const top =
-    mode === "amount" || mode === "pad" ? (
+    // The payees kept stay in view while the picker chooses the next.
+    mode === "amount" || mode === "pad" || (mode === "to" && !start.withdraw && listed.length > 0) ? (
       <Slide key="payees" dir={side} className="absolute inset-0 flex flex-col justify-end pb-2 pr-[var(--action-room,0px)]">
         {payees}
       </Slide>
@@ -3941,7 +3942,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
             {paymentError}
             {status && <Notice>{status}</Notice>}
             <div inert={submitting || undefined} className="flex min-h-0 flex-1 flex-col">
-              <AmountLine amount={amount} price={price} sub={amount.hit ? <Notice>Not enough balance</Notice> : sats ? (amount.inUsd ? formatBtc(sats) : formatUsd(sats, price) || "") : ""} />
+              <AmountLine amount={amount} price={price} sub={amount.hit ? <Notice>Not enough balance</Notice> : amount.inUsd ? formatBtc(sats) : formatUsd(sats, price) || ""} />
               {padKeys && <Keypad fit onPress={pressAmount} />}
             </div>
             <div className="shrink-0" inert={submitting || undefined}>
@@ -4313,7 +4314,8 @@ function AmountLine({ amount, price, side, sub }) {
             <Typed text={amount.inUsd ? formatCurrencyCentsInput(amount.amountStr) : formatBtc(amount.sats)} />
           </Swap>
         </div>
-        <div className="flex items-center gap-1 text-[12px] text-black dark:text-white">{sub}</div>
+        {/* One line tall whether or not it has anything to say, so the figure never moves. */}
+        <div className="flex h-4 items-center gap-1 text-[12px] leading-4 text-black dark:text-white">{sub}</div>
       </div>
       {side}
       {price ? (
