@@ -80,6 +80,23 @@ pub trait Transport: MaybeSendSync {
         body: Vec<u8>,
         max_body: usize,
     ) -> BoxFuture<'a, Result<Response, TransportError>>;
+
+    /// `POST` a body that must reach only the origin of `url`: a redirect
+    /// that would resend it to another origin fails the request instead.
+    /// The names client sends every call through this (escrow secrets,
+    /// sign-in codes, signed calls). The default is [`post`](Self::post),
+    /// right for a transport that follows no redirects (a test double); a
+    /// transport that follows redirects must override it, and a wrapper
+    /// around one must delegate it to the inner transport's.
+    fn post_unforwarded<'a>(
+        &'a self,
+        url: &'a str,
+        content_type: &'static str,
+        body: Vec<u8>,
+        max_body: usize,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        self.post(url, content_type, body, max_body)
+    }
 }
 
 /// A shared transport handle, as the wallet's clients hold it.
@@ -94,9 +111,20 @@ const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// [`Transport`] over [`reqwest`]: native sockets, or the browser's `fetch`
 /// on wasm.
+///
+/// `get`, `post` and `put` follow redirects by reqwest's (in the browser,
+/// `fetch`'s) defaults, so a courier, bridge or publisher may redirect an
+/// upload or a read. [`Transport::post_unforwarded`], which only the names
+/// client uses, never forwards its body to another origin: natively a 307
+/// or 308 to another origin fails it ([`same_origin_bodies`]); in the
+/// browser it is sent through `fetch` directly with `redirect: "error"`, so
+/// any redirect fails it, one within the origin included.
 #[derive(Debug, Clone)]
 pub struct ReqwestTransport {
     http: reqwest::Client,
+    /// [`Transport::post_unforwarded`]'s client, with [`same_origin_bodies`].
+    #[cfg(not(target_arch = "wasm32"))]
+    unforwarded: reqwest::Client,
 }
 
 impl Default for ReqwestTransport {
@@ -110,6 +138,13 @@ impl Default for ReqwestTransport {
             .connect_timeout(CONNECT_TIMEOUT);
         Self {
             http: builder
+                .build()
+                .expect("reqwest client builds with valid timeouts"),
+            #[cfg(not(target_arch = "wasm32"))]
+            unforwarded: reqwest::Client::builder()
+                .timeout(REQUEST_TIMEOUT)
+                .connect_timeout(CONNECT_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::custom(same_origin_bodies))
                 .build()
                 .expect("reqwest client builds with valid timeouts"),
         }
@@ -254,6 +289,156 @@ impl Transport for ReqwestTransport {
             max_body,
         ))
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn post_unforwarded<'a>(
+        &'a self,
+        url: &'a str,
+        content_type: &'static str,
+        body: Vec<u8>,
+        max_body: usize,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        Box::pin(Self::complete(
+            self.unforwarded
+                .post(url)
+                .header("content-type", content_type)
+                .body(body),
+            max_body,
+        ))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn post_unforwarded<'a>(
+        &'a self,
+        url: &'a str,
+        content_type: &'static str,
+        body: Vec<u8>,
+        max_body: usize,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        Box::pin(browser::post(url, content_type, body, max_body))
+    }
+}
+
+/// The native redirect rule for [`Transport::post_unforwarded`]: a 307 or
+/// 308, which resends the method and body, fails the request when it points
+/// at another origin (scheme, host, port) than the request it answers, so
+/// the body (a secret, a signed call) only ever reaches the origin it was
+/// addressed to. Other redirects are reqwest's default: followed, up to its
+/// hop limit.
+#[cfg(not(target_arch = "wasm32"))]
+fn same_origin_bodies(attempt: reqwest::redirect::Attempt) -> reqwest::redirect::Action {
+    use reqwest::StatusCode;
+    let keeps_body = matches!(
+        attempt.status(),
+        StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
+    );
+    let from = attempt.previous().last().map(|url| url.origin());
+    if keeps_body && from != Some(attempt.url().origin()) {
+        return attempt.error("refused a redirect that would resend the body to another origin");
+    }
+    reqwest::redirect::Policy::default().redirect(attempt)
+}
+
+/// [`Transport::post_unforwarded`] in the browser: a `POST` through `fetch`
+/// as reqwest's wasm client calls it (method, a `content-type` header, the body as a
+/// `Uint8Array` unless empty, the default `cors` mode and `same-origin`
+/// credentials, the global `fetch` or a service worker's), but with
+/// `redirect: "error"`, which reqwest does not expose: a redirect fails the
+/// request before the body is sent anywhere else.
+#[cfg(target_arch = "wasm32")]
+mod browser {
+    use super::{Response, TransportError};
+    use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
+    use wasm_bindgen_futures::JsFuture;
+
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_name = fetch)]
+        fn fetch_with_request(input: &web_sys::Request) -> js_sys::Promise;
+    }
+
+    /// The global `fetch`, or the service worker's, as reqwest picks it.
+    fn fetch(request: &web_sys::Request) -> js_sys::Promise {
+        let global = js_sys::global();
+        if let Ok(true) = js_sys::Reflect::has(&global, &"ServiceWorkerGlobalScope".into()) {
+            global
+                .unchecked_into::<web_sys::ServiceWorkerGlobalScope>()
+                .fetch_with_request(request)
+        } else {
+            fetch_with_request(request)
+        }
+    }
+
+    fn error(value: JsValue) -> TransportError {
+        format!("{value:?}").into()
+    }
+
+    pub(super) async fn post(
+        url: &str,
+        content_type: &str,
+        body: Vec<u8>,
+        max_body: usize,
+    ) -> Result<Response, TransportError> {
+        let init = web_sys::RequestInit::new();
+        init.set_method("POST");
+        let headers = web_sys::Headers::new().map_err(error)?;
+        headers
+            .append("content-type", content_type)
+            .map_err(error)?;
+        init.set_headers(&headers);
+        if !body.is_empty() {
+            init.set_body(&js_sys::Uint8Array::from(&body[..]));
+        }
+        init.set_redirect(web_sys::RequestRedirect::Error);
+        let request = web_sys::Request::new_with_str_and_init(url, &init).map_err(error)?;
+        let response: web_sys::Response = JsFuture::from(fetch(&request))
+            .await
+            .map_err(error)?
+            .unchecked_into();
+        let status = response.status();
+        // `Date`, as the native transport reads it: absent where the
+        // browser does not expose it to the page.
+        let date = response
+            .headers()
+            .get("date")
+            .ok()
+            .flatten()
+            .as_deref()
+            .and_then(super::parse_http_date);
+        let mut out = Vec::new();
+        let Some(stream) = response.body() else {
+            return Ok(Response {
+                status,
+                body: out,
+                date,
+            });
+        };
+        let reader: web_sys::ReadableStreamDefaultReader = stream.get_reader().unchecked_into();
+        loop {
+            let read = JsFuture::from(reader.read()).await.map_err(error)?;
+            if js_sys::Reflect::get(&read, &"done".into())
+                .map_err(error)?
+                .is_truthy()
+            {
+                return Ok(Response {
+                    status,
+                    body: out,
+                    date,
+                });
+            }
+            let chunk = js_sys::Uint8Array::new(
+                &js_sys::Reflect::get(&read, &"value".into()).map_err(error)?,
+            );
+            let len = chunk.length() as usize;
+            if len > max_body - out.len() {
+                let _ = reader.cancel();
+                return Err("response body too large".into());
+            }
+            let start = out.len();
+            out.resize(start + len, 0);
+            chunk.copy_to(&mut out[start..]);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -298,6 +483,223 @@ mod tests {
             "Sun, 32 Nov 1994 08:49:37 GMT",
         ] {
             assert_eq!(parse_http_date(bad), None, "{bad}");
+        }
+    }
+
+    /// A request as a test server saw it: method, path and body.
+    type Seen = (String, String, Vec<u8>);
+
+    /// Serve every connection with `answer(path)`, a whole HTTP response,
+    /// reporting each request seen; the URL is the server's origin.
+    fn listen(
+        answer: impl Fn(&str) -> String + Send + 'static,
+    ) -> (String, std::sync::mpsc::Receiver<Seen>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut seen = Vec::new();
+                let mut buf = [0; 4096];
+                let head_end = loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break None;
+                    }
+                    seen.extend_from_slice(&buf[..n]);
+                    if let Some(at) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(at + 4);
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&seen[..head_end]).to_lowercase();
+                let length: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .map_or(0, |v| v.trim().parse().unwrap());
+                while seen.len() < head_end + length {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    seen.extend_from_slice(&buf[..n]);
+                }
+                let mut words = head.split_whitespace();
+                let method = words.next().unwrap_or_default().to_uppercase();
+                let path = words.next().unwrap_or_default().to_owned();
+                let _ = stream.write_all(answer(&path).as_bytes());
+                let _ = tx.send((method, path, seen[head_end..].to_vec()));
+            }
+        });
+        (url, rx)
+    }
+
+    fn redirect(status: &str, location: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nlocation: {location}\r\ncontent-length: 0\r\n\
+             connection: close\r\n\r\n"
+        )
+    }
+
+    const OK: &str = "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+
+    /// For `post_unforwarded`, a 307 or 308 to another origin would resend
+    /// the body there: the request fails instead, and the other origin sees
+    /// nothing at all.
+    #[tokio::test]
+    async fn bodies_are_not_resent_to_another_origin() {
+        let transport = ReqwestTransport::new();
+        for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+            let (b, b_seen) = listen(|_| OK.to_owned());
+            let target = format!("{b}/escrow");
+            let (a, a_seen) = listen(move |_| redirect(status, &target));
+            let result = transport
+                .post_unforwarded(
+                    &format!("{a}/escrow"),
+                    "application/json",
+                    b"secret".to_vec(),
+                    1024,
+                )
+                .await;
+            assert!(result.is_err(), "{status} to another origin was followed");
+            assert_eq!(a_seen.recv().unwrap().2, b"secret");
+            assert!(
+                b_seen
+                    .recv_timeout(std::time::Duration::from_millis(200))
+                    .is_err(),
+                "{status}: the other origin was sent a request"
+            );
+        }
+    }
+
+    /// For `post_unforwarded`, redirects within the origin are followed,
+    /// body and all; a 302 to another origin is followed as a `GET` without
+    /// the body.
+    #[tokio::test]
+    async fn other_redirects_are_followed() {
+        let transport = ReqwestTransport::new();
+        let (a, a_seen) = listen(|path| match path {
+            "/moved" => OK.to_owned(),
+            _ => redirect("307 Temporary Redirect", "/moved"),
+        });
+        let ok = transport
+            .post_unforwarded(
+                &format!("{a}/escrow"),
+                "application/json",
+                b"body".to_vec(),
+                1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!((ok.status, ok.body.as_slice()), (200, &b"ok"[..]));
+        assert_eq!(a_seen.recv().unwrap().1, "/escrow");
+        assert_eq!(
+            a_seen.recv().unwrap(),
+            ("POST".into(), "/moved".into(), b"body".to_vec())
+        );
+
+        let (b, b_seen) = listen(|_| OK.to_owned());
+        let target = format!("{b}/found");
+        let (a, _) = listen(move |_| redirect("302 Found", &target));
+        let ok = transport
+            .post_unforwarded(
+                &format!("{a}/escrow"),
+                "application/json",
+                b"body".to_vec(),
+                1024,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status, 200);
+        assert_eq!(
+            b_seen.recv().unwrap(),
+            ("GET".into(), "/found".into(), Vec::new())
+        );
+    }
+
+    /// A bodyless read keeps reqwest's default redirects: a 307 or 308 to
+    /// another origin (a courier handing a backup to object storage) is
+    /// followed, and the call returns the target's body.
+    #[tokio::test]
+    async fn reads_follow_redirects_to_another_origin() {
+        let transport = ReqwestTransport::new();
+        for status in ["307 Temporary Redirect", "308 Permanent Redirect"] {
+            let (b, b_seen) = listen(|_| OK.to_owned());
+            let target = format!("{b}/stored");
+            let (a, _) = listen(move |_| redirect(status, &target));
+            let ok = transport.get(&format!("{a}/backup"), 1024).await;
+            let ok = ok.unwrap_or_else(|e| panic!("{status} on a GET: {e}"));
+            assert_eq!((ok.status, ok.body.as_slice()), (200, &b"ok"[..]));
+            assert_eq!(
+                b_seen.recv().unwrap(),
+                ("GET".into(), "/stored".into(), Vec::new())
+            );
+        }
+    }
+
+    /// Restoring from recovery words reads the backup through such a
+    /// redirect.
+    #[tokio::test]
+    async fn courier_backup_follows_a_redirect_to_another_origin() {
+        let (b, _) = listen(|_| OK.to_owned());
+        let target = format!("{b}/stored");
+        let (a, _) = listen(move |_| redirect("307 Temporary Redirect", &target));
+        let mnemonic = bip39::Mnemonic::parse_in(
+            bip39::Language::English,
+            "abandon abandon abandon abandon abandon abandon \
+             abandon abandon abandon abandon abandon about",
+        )
+        .unwrap();
+        let key = crate::wallet::Wallet::backup_key_for(&mnemonic).unwrap();
+        let backup =
+            crate::courier::CourierClient::with_transport(&a, ReqwestTransport::shared(), "rscsv")
+                .unwrap()
+                .backup(&key)
+                .await
+                .unwrap();
+        assert_eq!(backup.as_deref(), Some(&b"ok"[..]));
+    }
+
+    /// Plain `post` and `put` follow redirects by reqwest's defaults: a 307
+    /// to another origin (a courier handing an upload to object storage)
+    /// resends the method and body there, as does one within the origin.
+    #[tokio::test]
+    async fn plain_uploads_follow_redirects() {
+        let transport = ReqwestTransport::new();
+        for method in ["POST", "PUT"] {
+            let (b, b_seen) = listen(|_| OK.to_owned());
+            let target = format!("{b}/stored");
+            let (a, _) = listen(move |_| redirect("307 Temporary Redirect", &target));
+            let url = format!("{a}/backup");
+            let body = b"backup".to_vec();
+            let ok = match method {
+                "POST" => transport.post(&url, "application/octet-stream", body, 1024),
+                _ => transport.put(&url, "application/octet-stream", body, 1024),
+            };
+            let ok = ok.await.unwrap_or_else(|e| panic!("{method}: {e}"));
+            assert_eq!((ok.status, ok.body.as_slice()), (200, &b"ok"[..]));
+            assert_eq!(
+                b_seen.recv().unwrap(),
+                (method.into(), "/stored".into(), b"backup".to_vec())
+            );
+
+            let (a, a_seen) = listen(|path| match path {
+                "/moved" => OK.to_owned(),
+                _ => redirect("307 Temporary Redirect", "/moved"),
+            });
+            let url = format!("{a}/backup");
+            let body = b"backup".to_vec();
+            let ok = match method {
+                "POST" => transport.post(&url, "application/octet-stream", body, 1024),
+                _ => transport.put(&url, "application/octet-stream", body, 1024),
+            };
+            assert_eq!(ok.await.unwrap().status, 200);
+            assert_eq!(a_seen.recv().unwrap().1, "/backup");
+            assert_eq!(
+                a_seen.recv().unwrap(),
+                (method.into(), "/moved".into(), b"backup".to_vec())
+            );
         }
     }
 

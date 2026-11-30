@@ -212,6 +212,7 @@ async fn local_fee_preview() {
         bridge: None,
         bridge_key: None,
         lightning: None,
+        names: None,
     };
     let (app, service, _) = app(network, Path::new("/var/lib/glass-pr269-ln")).await;
     let listen = tokio::net::TcpListener::bind("127.0.0.1:17687")

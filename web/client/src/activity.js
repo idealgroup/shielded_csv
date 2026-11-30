@@ -62,6 +62,11 @@ export function activityHistory({ history, receipt, incoming, requests, contacts
       // A payment to the Lightning payout service: the Lightning payment it
       // is and where it stands.
       lightning: t.lightning ?? null,
+      // A tip: the X handle the payment tipped, recorded when it was paid.
+      tipHandle: t.tip ?? null,
+      // A received tip: the X account (its id) the address it paid was
+      // handed the names service for, and whether as a claim's payout.
+      tipVia: t.tip_via && typeof t.tip_via.account === "string" ? { account: t.tip_via.account, claimed: t.tip_via.claimed === true } : null,
     };
   });
   // Requests contacts sent this wallet, not yet paid or dismissed, as the

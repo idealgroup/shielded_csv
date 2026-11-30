@@ -543,6 +543,28 @@ test("provider sign-in sends the wallet's token requests, and no payment request
   assert.ok(calls.every(call => call.url === "/faucet/status"));
 });
 
+// An X sign-in a wallet launched asks the faucet for a names sign-in with
+// its return (`names=1`); a GitHub one, or a visit no wallet launched,
+// never does. The flag is read as each sign-in starts.
+test("only an X sign-in a wallet launched asks for a names sign-in", async () => {
+  faucetApi();
+  let launched = false;
+  const app = claims({ namesOptIn: () => launched });
+  await app.actions.signIn("x");
+  launched = true;
+  await app.actions.signIn("x");
+  await app.actions.signIn("github");
+  assert.deepEqual(app.destinations, [
+    "/faucet/login/x?tokens=ask:x:2&first=20771",
+    "/faucet/login/x?tokens=ask:x:2&first=20771&names=1",
+    "/faucet/login/github?tokens=ask:github:2&first=20771",
+  ]);
+  faucetApi();
+  const wallet = claims({ namesOptIn: true });
+  await wallet.actions.signIn("x");
+  assert.deepEqual(wallet.destinations, ["/faucet/login/x?tokens=ask:x:2&first=20771&names=1"]);
+});
+
 test("a token request failure can retry sign-in and cannot leave the controls busy", async () => {
   faucetApi();
   let calls = 0;

@@ -5,6 +5,8 @@ import { FaucetPane, readFaucetOutcome } from "./faucet.jsx";
 import { DirectFaucet } from "./faucet-direct.jsx";
 import { FAUCET_PROVIDERS, faucetHasOwnOrigin, isFaucetProvider } from "./faucet-providers.js";
 import { connectFaucetPage, relayFaucetCallback } from "./faucet-tab.js";
+import { FaucetTipOffer } from "./faucet-tip-offer.jsx";
+import { faucetNamesReturn, faucetOffer } from "./tips.js";
 import { timeAgo } from "./time-ago.js";
 
 // Keep the standalone flow on a faucet origin of its own, where configured.
@@ -19,7 +21,7 @@ const directAvailable = window.top === window && faucetHasOwnOrigin(network)
 // wallet itself still has to ask for stays its own to do, as further
 // buttons: its welcome, and the claims of tokens it holds from sign-ins made
 // through it. Those wait while the wallet is busy (`locked`).
-function WalletDirectForm({ actions, bridge, claims, locked, amount }) {
+function WalletDirectForm({ actions, bridge, claims, locked, amount, state }) {
   const [address, setAddress] = useState("");
   useEffect(() => {
     let active = true;
@@ -29,7 +31,7 @@ function WalletDirectForm({ actions, bridge, claims, locked, amount }) {
   const own = actions.filter(item => !item.off && (item.id === "welcome" || item.id === "claim" || claims?.tokens?.[item.id]))
     .map(item => ({ id: `wallet-${item.id}`, own: true, off: locked, onClick: () => item.onClick(),
       label: item.id === "welcome" ? item.label : `${item.label} from your wallet` }));
-  return <DirectFaucet network={network} address={address} extra={own} walletAmount={amount} />;
+  return <DirectFaucet network={network} address={address} extra={own} walletAmount={amount} launched={{ tipsFull: !!state?.tipsFull }} />;
 }
 
 function FaucetPage() {
@@ -39,6 +41,11 @@ function FaucetPage() {
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("Connecting to your wallet…");
   const bridge = useRef(null);
+  // A names sign-in the wallet's own X sign-in returned with (its tab
+  // relays it here, `onNames`), offered unless the wallet has no room.
+  const [offer, setOffer] = useState(null);
+  const shown = useRef(null);
+  shown.current = state;
   useEffect(() => {
     // Read before the relay clears the address. A sign-in the faucet turned
     // away says so here and stays open: a tab that closed by itself would
@@ -64,6 +71,13 @@ function FaucetPage() {
       walletOrigin: network.faucet_wallet_origin,
       onState: (value) => { setState(value); setStatus(null); },
       onError: setError, onBusy: setBusy,
+      onNames: (hash) => {
+        // Offered only for a code the faucet's own names service issued,
+        // the one this page is configured with: the wallet sends the code
+        // to that one alone.
+        const names = faucetOffer(faucetNamesReturn(hash), network.names);
+        if (names && !shown.current?.tipsFull) setOffer((prev) => (prev?.code === names.code ? prev : names));
+      },
       onDisconnected: () => {
         setBusy(false);
         setState(null);
@@ -88,12 +102,13 @@ function FaucetPage() {
         onSignIn={(provider, address) => ask("signin", provider, address)}
         onClaim={(provider, address) => ask("claim", provider, address)}
         renderActions={directAvailable ? (actions, locked, amount) => (
-          <WalletDirectForm actions={actions} bridge={bridge} claims={state.claims} locked={locked} amount={amount} />
+          <WalletDirectForm actions={actions} bridge={bridge} claims={state.claims} locked={locked} amount={amount} state={state} />
         ) : undefined} />}
       {!direct && (!directAvailable || !state) &&
         <p className="text-center text-[13px]">Coins arrive in your wallet. Keep its tab open.</p>}
       {error && <p role="alert" className="text-center text-[13px] text-red-600 dark:text-red-400">{error}</p>}
       {status && <p role="status" className="text-center text-[13px]">{status}</p>}
+      {offer && <FaucetTipOffer signIn={offer} walletApp={network.faucet_wallet_origin ?? location.origin} onDismiss={() => setOffer(null)} />}
       <p className="text-center text-[11px]">Experimental, unaudited software. Demo coins have no BTC backing. Use test funds only.</p>
     </main>
   );

@@ -141,6 +141,18 @@ pub(crate) mod tag {
     /// payer's note, `H(0x16 ‖ note)`: kept apart from every seed-derived
     /// blind ([`ADDRESS_BLIND`]), so a note never names an issued address.
     pub const NOTE_BLIND: Label = Label(0x16);
+    /// [`IDSeed::escrow_secret`] — the secret of the escrow account a wallet
+    /// tips an unregistered handle through.
+    pub const ESCROW_SECRET: Label = Label(0x17);
+    /// The message a wallet signs with its name key to authenticate to a
+    /// names service (`crate::names`).
+    pub const NAMES_MESSAGE: Label = Label(0x18);
+    /// [`IDSeed::name_key`] — the key a names service binds one X account
+    /// of a wallet's to.
+    pub const NAME_KEY: Label = Label(0x19);
+    /// [`IDSeed::payout_hint_mask`] — what masks the address index a
+    /// wallet's claim at a names service carries.
+    pub const PAYOUT_HINT: Label = Label(0x1a);
 
     // The ledger-side preimages. They start at 0x20, leaving the values
     // below for account-side tags.
@@ -351,6 +363,73 @@ impl IDSeed {
     /// and link them to the sign-in that issued them.
     pub fn faucet_token_key(&self) -> Digest {
         hash(tag::FAUCET_TOKEN_KEY, &[&self.0])
+    }
+
+    /// The key a names service binds the X account `account` (its numeric
+    /// id, as the service names it) to, for this seed's wallet: it signs the
+    /// calls the wallet makes as that name and, beside each request's own
+    /// address key, the payment requests (bundles) it uploads for that
+    /// account (`crate::names`):
+    ///
+    /// ```text
+    /// name_key = H(0x19 ‖ seed ‖ account_utf8)
+    /// ```
+    ///
+    /// One key per account, so that two X accounts linked to one wallet
+    /// share no key the service or a sender sees. The account id is the
+    /// preimage's last field, after the fixed-length seed, so no two ids
+    /// share a preimage. Apart from every [`Self::address_key`], so that a
+    /// lookup of the handle, which returns this key, does not name the
+    /// wallet to whoever holds one of its contact cards. From the seed and the id
+    /// alone, so a restored wallet speaks for its names again once it is
+    /// told their ids.
+    pub fn name_key(&self, account: &str) -> PrivateKey {
+        PrivateKey(
+            SecretKey::from_slice(&hash(tag::NAME_KEY, &[&self.0, account.as_bytes()]))
+                .expect("a digest is a valid secret key with overwhelming probability"),
+        )
+    }
+
+    /// The mask over the index of the address `address` (one of this
+    /// seed's, at that index) that a claim at a names service carries, so
+    /// that a wallet restored from an earlier keyfile finds the address of
+    /// a payout it has not issued yet without telling the service its
+    /// index:
+    ///
+    /// ```text
+    /// payout_hint_mask = H(0x1a ‖ seed ‖ address)[..4]
+    /// ```
+    ///
+    /// The claim carries `index_le ⊕ mask`; the wallet recovers the index
+    /// from the payout's address and checks the address is the one at it.
+    pub fn payout_hint_mask(&self, address: &Address) -> [u8; 4] {
+        let digest = hash(tag::PAYOUT_HINT, &[&self.0, &address.to_bytes()]);
+        let mut mask = [0u8; 4];
+        mask.copy_from_slice(&digest[..4]);
+        mask
+    }
+
+    /// The 16-byte secret of the escrow account this seed's wallet tips the
+    /// handle `handle` through, in the `epoch`-th escrow account it opened
+    /// (counted across all handles):
+    ///
+    /// ```text
+    /// escrow_secret = H(0x17 ‖ seed ‖ epoch_le ‖ handle)[..16]
+    /// ```
+    ///
+    /// `handle` is the handle as the wallet normalises it (lowercase, no
+    /// `@`). The secret is a gift secret: its BIP39 words derive the escrow
+    /// account (the wallet crate's `Gift`), so the wallet re-derives the
+    /// account from its own seed to take a tip back, and whoever is handed
+    /// the secret can spend from it too.
+    pub fn escrow_secret(&self, handle: &str, epoch: u32) -> [u8; 16] {
+        let digest = hash(
+            tag::ESCROW_SECRET,
+            &[&self.0, &epoch.to_le_bytes(), handle.as_bytes()],
+        );
+        let mut secret = [0u8; 16];
+        secret.copy_from_slice(&digest[..16]);
+        secret
     }
 
     /// The symmetric key this seed's account backup is encrypted under:
@@ -764,6 +843,10 @@ mod tests {
             tag::BLOCK_MESSAGE,
             tag::MAILBOX_KEY,
             tag::NOTE_BLIND,
+            tag::ESCROW_SECRET,
+            tag::NAMES_MESSAGE,
+            tag::NAME_KEY,
+            tag::PAYOUT_HINT,
             tag::ACCOUNT_STATE_HASH,
             tag::COIN_SEED,
             tag::BUNDLE_MESSAGE,
@@ -890,6 +973,36 @@ mod tests {
         assert_eq!(
             hex(&seed.faucet_token_key()),
             "bc6a86052bed11e2a2abead14dde95530defc1f0d77ae093fe601011734cddf5"
+        );
+        assert_eq!(
+            hex(&seed.escrow_secret("alice", 0)),
+            "fe8560e4aa75b2d2b5d7b9de7c93ab64"
+        );
+        assert_ne!(
+            seed.escrow_secret("alice", 1),
+            seed.escrow_secret("alice", 0)
+        );
+        assert_ne!(seed.escrow_secret("bob", 0), seed.escrow_secret("alice", 0));
+        assert_eq!(
+            hex(&seed.name_key("12").derive_pubkey().to_bytes()),
+            "a82903134959606b3e3c3265f2fc2977c73fbb1ed75151161a4cddb07df6fafc"
+        );
+        assert_ne!(
+            seed.name_key("1").derive_pubkey(),
+            seed.name_key("12").derive_pubkey()
+        );
+        assert_ne!(
+            IDSeed([0x44; 32]).name_key("12").derive_pubkey(),
+            seed.name_key("12").derive_pubkey()
+        );
+        assert_eq!(hex(&seed.payout_hint_mask(&Address([7; 32]))), "3b9055a2");
+        assert_ne!(
+            seed.payout_hint_mask(&Address([8; 32])),
+            seed.payout_hint_mask(&Address([7; 32]))
+        );
+        assert_ne!(
+            IDSeed([0x44; 32]).payout_hint_mask(&Address([7; 32])),
+            seed.payout_hint_mask(&Address([7; 32]))
         );
     }
 }

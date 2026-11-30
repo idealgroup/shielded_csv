@@ -56,7 +56,7 @@
 //!
 //! `network` is
 //! `{ publisher, vrpc, archive?, courier?, backup?, chain, validator, validator_url,
-//! uniqueness_window, max_anchor_age, sequencing?, marker? }`,
+//! uniqueness_window, max_anchor_age, sequencing?, marker?, names? }`,
 //! `chain` one of `"main"`, `"test"`, `"local"`: the network payment requests
 //! are written for (`scsv1…`, `tscsv1…`, `rscsv1…`) and checked against.
 
@@ -84,9 +84,10 @@ use glass_core::resource::value::Value;
 use glass_wallet::faucet_tokens;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
-    Binding, Checks, Delivered, Destination, Disclosure, Event, Gift, GiftStatus,
-    LedgerStateAdvance, Listed, Origin, PaymentOutcome, PreparedGiftSweep, Publication,
-    RatchetOutcome, Ratcheted, Recipient, RequestPaid,
+    Binding, Checks, ConfirmedRoute, Delivered, Destination, Disclosure, Event, Gift, GiftStatus,
+    LedgerStateAdvance, Listed, Origin, PaymentOutcome, PayoutState, PreparedGiftSweep,
+    Publication, RatchetOutcome, Ratcheted, Recipient, RequestPaid, Resolved, TakenBack, TipChange,
+    TipRoute, TipStatus,
 };
 use glass_wallet::storage::{MemoryStorage, Storage, StorageError};
 use glass_wallet::transport::{
@@ -345,6 +346,16 @@ fn service_error(e: glass_wallet::service::Error) -> JsValue {
     ) {
         let _ = js_sys::Reflect::set(&value, &"scriptReused".into(), &true.into());
     }
+    // A names-service failure carries a fixed code, so the browser never
+    // reads the service's words to tell them apart.
+    if let Some(code) = errors::names_code(&e) {
+        let _ = js_sys::Reflect::set(&value, &"namesCode".into(), &code.into());
+    }
+    if let glass_wallet::service::Error::TipRouteChanged { handle }
+    | glass_wallet::service::Error::NameKeyChanged { handle } = &e
+    {
+        let _ = js_sys::Reflect::set(&value, &"tipHandle".into(), &handle.as_str().into());
+    }
     value.into()
 }
 
@@ -391,6 +402,26 @@ impl GlassGiftSweep {
             .ok_or_else(|| error("this gift sweep has already been used"))?;
         prepared.sign(&to).await.map_err(gift_error)
     }
+}
+
+fn confirmed_tip_route(route: &str, address: Option<String>) -> Result<ConfirmedRoute, JsValue> {
+    Ok(match (route, address) {
+        ("escrow", None) => ConfirmedRoute::Escrow,
+        ("registered", Some(address)) => ConfirmedRoute::Registered {
+            address: glass_core::resource::id::Address(parse_hash32(&address)?),
+        },
+        _ => {
+            return Err(error(
+                "route is \"escrow\", or \"registered\" with the address shown",
+            ));
+        }
+    })
+}
+
+fn parse_tip_batch(id: &str) -> Result<[u8; 16], JsValue> {
+    let mut batch = [0; 16];
+    hex::decode_to_slice(id, &mut batch).map_err(error)?;
+    Ok(batch)
 }
 
 fn parse_hash32(s: &str) -> Result<[u8; 32], JsValue> {
@@ -555,6 +586,21 @@ impl Transport for TimeoutTransport {
             max_body,
         )))
     }
+
+    fn post_unforwarded<'a>(
+        &'a self,
+        url: &'a str,
+        content_type: &'static str,
+        body: Vec<u8>,
+        max_body: usize,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        Box::pin(within_deadline(self.0.post_unforwarded(
+            url,
+            content_type,
+            body,
+            max_body,
+        )))
+    }
 }
 
 fn to_js<T: Serialize>(value: &T) -> Result<JsValue, JsValue> {
@@ -606,6 +652,9 @@ struct NetworkConfig {
     bridge_key: Option<String>,
     /// The Lightning payout service Lightning is paid through.
     lightning: Option<String>,
+    /// The names service X handles are tipped through (`<faucet>/names`).
+    #[serde(default)]
+    names: Option<String>,
 }
 
 fn parse_network(config: JsValue) -> Result<Network, JsValue> {
@@ -665,6 +714,7 @@ fn parse_network(config: JsValue) -> Result<Network, JsValue> {
         bridge: config.bridge,
         bridge_key,
         lightning: config.lightning,
+        names: config.names,
     })
 }
 
@@ -790,6 +840,22 @@ struct TransferView {
     /// For a payment to the Lightning payout service: the Lightning payment
     /// it is, as `lightning_payments` lists it.
     lightning: Option<LightningView>,
+    /// For a sent payment that tipped an X handle (`tip`), the handle,
+    /// recorded as it was paid.
+    tip: Option<String>,
+    /// For a received payment at an address this wallet handed a names
+    /// service, `{ account, claimed }`: the X account (its id) it was
+    /// handed out for, and whether it was a claim's (the payout of a
+    /// claimed tip) rather than a bundle's (a tip paid directly). Kept in
+    /// the keyfile and the backup, so it labels the payment after a reload
+    /// or a restore from a backup.
+    tip_via: Option<TipViaView>,
+}
+
+#[derive(Serialize)]
+struct TipViaView {
+    account: String,
+    claimed: bool,
 }
 
 #[derive(Serialize)]
@@ -858,6 +924,8 @@ impl From<&Transfer> for TransferView {
             pay_again_to: None,
             withdrawal: None,
             lightning: None,
+            tip: t.tip.clone(),
+            tip_via: None,
         }
     }
 }
@@ -968,6 +1036,37 @@ impl DeliveredView {
             delivered,
             proof,
             error,
+        }
+    }
+}
+
+fn tip_status(status: TipStatus) -> &'static str {
+    match status {
+        TipStatus::Landing => "landing",
+        TipStatus::Waiting => "waiting",
+        TipStatus::Spent => "spent",
+        TipStatus::TakenBack => "taken_back",
+        TipStatus::Refunded => "refunded",
+    }
+}
+
+#[derive(Serialize)]
+struct TakenBackView {
+    handle: String,
+    escrow: String,
+    amount: u64,
+    credited: bool,
+    expired: bool,
+}
+
+impl From<TakenBack> for TakenBackView {
+    fn from(t: TakenBack) -> Self {
+        Self {
+            handle: t.handle,
+            escrow: hex::encode(t.escrow.to_bytes()),
+            amount: t.amount.0,
+            credited: t.credited,
+            expired: t.expired,
         }
     }
 }
@@ -1566,11 +1665,35 @@ impl GlassWallet {
     pub fn history(&self) -> Result<JsValue, JsValue> {
         let service = self.service()?;
         let l1 = l1_network(service.network().chain).unwrap_or(L1Network::Signet);
-        let views: Vec<TransferView> = service
-            .history()
+        let history = service.history();
+        // One derivation per address handed a names service, at most
+        // `NAMED_KEPT`, and only once a payment was received.
+        let received: Vec<_> = history
             .iter()
+            .filter(|t| t.direction == Direction::Received)
+            .map(|t| t.counterparty)
+            .collect();
+        let named = service.wallet().named_use(&received);
+        let mut named = received.iter().zip(named).collect::<Vec<_>>().into_iter();
+        let mut via = Vec::with_capacity(history.len());
+        for t in history {
+            via.push(if t.direction == Direction::Received {
+                named
+                    .next()
+                    .and_then(|(_, used)| used)
+                    .map(|(account, used)| TipViaView {
+                        account: account.to_owned(),
+                        claimed: used == glass_wallet::NamedUse::Claim,
+                    })
+            } else {
+                None
+            });
+        }
+        let views: Vec<TransferView> = history
+            .iter()
+            .zip(via)
             .rev()
-            .map(|t| TransferView {
+            .map(|(t, tip_via)| TransferView {
                 payer_card: t
                     .payer_card
                     .as_ref()
@@ -1593,6 +1716,7 @@ impl GlassWallet {
                     .iter()
                     .find(|p| p.payment == Some(t.id))
                     .map(LightningView::new),
+                tip_via,
                 ..t.into()
             })
             .collect();
@@ -3266,6 +3390,24 @@ impl GlassWallet {
             .await
     }
 
+    /// Which of `coins` (coin identifiers, hex) this wallet has credited,
+    /// from its own record of received coins: the payouts of its claims it
+    /// holds, whichever copy or tab collected them. One that does not read
+    /// as a coin is left out.
+    pub fn received_coins(&self, coins: Vec<String>) -> Result<Vec<String>, JsValue> {
+        let service = self.service()?;
+        let wallet = service.wallet();
+        Ok(coins
+            .into_iter()
+            .filter(|coin| {
+                hex::decode(coin)
+                    .ok()
+                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                    .is_some_and(|id| wallet.has_received(&id))
+            })
+            .collect())
+    }
+
     /// Whether `token` (hex) was ever given to one of this wallet's
     /// withdrawals: a coin made with it, or a claim retried with it. From
     /// the wallet's own record, which a restore brings back.
@@ -3506,6 +3648,698 @@ impl GlassWallet {
         })
     }
 
+    /// The names service's `{ network, courier, escrow_days, max_bundles,
+    /// login }` (`network.names`; refused without one, and refused with
+    /// `namesCode` `network` when the service serves another network than
+    /// this wallet's). Names-service failures here and below carry
+    /// `namesCode` (`unreachable`, `exhausted`, `bound`, `not_registered`,
+    /// `code`, `expired`, `taken_back`, `claimed`, `key_changed`,
+    /// `route_changed`, `landing`, `escrows_full`, `handle`, `network`, …),
+    /// never the service's words. `network` is the service's refusal of a
+    /// wallet of another network than its own, for every call: nothing was
+    /// bound, uploaded, claimed or paid.
+    pub async fn names_status(&self) -> Result<JsValue, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let status = service
+            .borrow()
+            .names_status()
+            .await
+            .map_err(service_error)?;
+        to_js(&status)
+    }
+
+    /// Who `handle` names, to show before paying: `{ registered: true,
+    /// handle, user_id, name, key, address, last_resort, kept }` or `{
+    /// registered: false, handle }`. `name` is the display name the service
+    /// keeps with the binding (X's word at the account's sign-in), bound to
+    /// `user_id` rather than the handle: whom the address pays. A registered handle's bundle is kept in the wallet
+    /// as this sender's standing address for it (looked up only the first
+    /// time, `kept` false then), so the `tip` that follows pays the same
+    /// one. A kept bundle whose account or key the service no longer names
+    /// is refused with `namesCode` `key_changed` until `forget_handle`.
+    /// A legacy shared bundle is replaced before use. A registered handle
+    /// without an available unique address for this wallet is `exhausted`.
+    pub async fn resolve_handle(&self, handle: String) -> Result<JsValue, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let resolved = service
+            .borrow_mut()
+            .resolve_handle(&handle)
+            .await
+            .map_err(service_error)?;
+        #[derive(Serialize)]
+        struct View {
+            registered: bool,
+            handle: String,
+            user_id: Option<String>,
+            name: Option<String>,
+            key: Option<String>,
+            address: Option<String>,
+            last_resort: bool,
+            kept: bool,
+        }
+        to_js(&match resolved {
+            Resolved::Registered {
+                payee,
+                request,
+                kept,
+                name,
+                ..
+            } => View {
+                registered: true,
+                handle: payee.handle,
+                user_id: Some(payee.user_id),
+                name: Some(name),
+                key: Some(payee.key),
+                address: Some(hex::encode(request.opening.address().to_bytes())),
+                last_resort: payee.last_resort,
+                kept,
+            },
+            Resolved::NotRegistered { handle } => View {
+                registered: false,
+                handle,
+                user_id: None,
+                name: None,
+                key: None,
+                address: None,
+                last_resort: false,
+                kept: false,
+            },
+        })
+    }
+
+    /// Drop the bundle kept for `handle`, so the next `resolve_handle` or
+    /// `tip` looks it up afresh (after `key_changed`, once the user trusts
+    /// the new key). Whether one was kept.
+    pub async fn forget_handle(&self, handle: String) -> Result<bool, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let forgot = service
+            .borrow_mut()
+            .forget_handle(&handle)
+            .await
+            .map_err(service_error)?;
+        Ok(forgot)
+    }
+
+    /// Tip `amount` to the X account `handle`: its wallet's kept bundle when
+    /// the handle is registered, else an escrow account of this wallet's
+    /// opened for this tip. `route` is where the
+    /// user confirmed the tip goes, as `resolve_handle` showed it:
+    /// `"escrow"`, or `"registered"` with that `address` (hex). If the handle
+    /// resolves anywhere else now, nothing is paid and the call fails with
+    /// `namesCode` `route_changed`: resolve and confirm again. Paid as `pay`
+    /// for `timeout_ms`, and failing as `pay` does (`paymentOutcome`, and
+    /// `paymentIds` when coins were made). Returns `{ handle, route, address, ids, balance, landed,
+    /// deliveries }`, `route` `"registered"` or `"escrow"`. The call
+    /// returns as soon as the payment does and hands the names service
+    /// nothing: an escrowed tip goes to the service, with its coin proof,
+    /// when `refresh_tips` hands it over once the tip is final, and is
+    /// listed `"landing"` until then.
+    pub async fn tip(
+        &self,
+        handle: String,
+        amount: u64,
+        timeout_ms: u32,
+        route: String,
+        address: Option<String>,
+    ) -> Result<JsValue, JsValue> {
+        // Refused before the service is asked: nothing was made.
+        let confirmed = confirmed_tip_route(&route, address)
+            .map_err(|e| with_outcome(e, PaymentOutcome::NotMade))?;
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let tipped = service
+            .borrow_mut()
+            .tip(
+                &handle,
+                Value(amount),
+                Some(confirmed),
+                std::time::Duration::from_millis(timeout_ms.into()),
+                |d| sleep(d.as_millis().try_into().unwrap_or(u32::MAX)),
+            )
+            .await
+            .map_err(payment_error)?;
+        #[derive(Serialize)]
+        struct View {
+            handle: String,
+            route: &'static str,
+            address: String,
+            ids: Vec<u64>,
+            balance: u64,
+            landed: bool,
+            deliveries: Vec<DeliveredView>,
+        }
+        let (route, address) = match tipped.route {
+            TipRoute::Registered { address, .. } => ("registered", address),
+            TipRoute::Escrow { address, .. } => ("escrow", address),
+        };
+        to_js(&View {
+            handle: tipped.handle,
+            route,
+            address: hex::encode(address.to_bytes()),
+            ids: tipped.paid.ids,
+            balance: service.borrow().balance().0,
+            landed: tipped.paid.ratcheted.is_some(),
+            deliveries: tipped
+                .paid
+                .deliveries
+                .into_iter()
+                .map(|(id, delivered)| DeliveredView::new(id, delivered))
+                .collect(),
+        })
+    }
+
+    /// Number of new claimable tips this wallet can hold.
+    pub fn escrow_capacity(&self) -> Result<usize, JsValue> {
+        Ok(self.service()?.escrow_capacity())
+    }
+
+    /// Payment IDs created by this tip batch, in recipient order.
+    pub fn tip_batch_ids(&self, id: String) -> Result<JsValue, JsValue> {
+        to_js(&self.service()?.tip_batch_ids(parse_tip_batch(&id)?))
+    }
+
+    /// Pay confirmed { handle, route, address? } entries on a single sigil.
+    /// Repeating a saved batch returns the original payment IDs. Fails as
+    /// `pay` does (`paymentOutcome`, and `paymentIds` when coins were made).
+    pub async fn tip_many(
+        &self,
+        id: String,
+        recipients: JsValue,
+        amount: u64,
+    ) -> Result<JsValue, JsValue> {
+        #[derive(serde::Deserialize)]
+        struct TipInput {
+            handle: String,
+            route: String,
+            address: Option<String>,
+        }
+        let not_made = |e| with_outcome(e, PaymentOutcome::NotMade);
+        let batch = parse_tip_batch(&id).map_err(not_made)?;
+        let inputs: Vec<TipInput> = serde_wasm_bindgen::from_value(recipients).map_err(refused)?;
+        let recipients = inputs
+            .into_iter()
+            .map(|input| {
+                Ok((
+                    input.handle,
+                    confirmed_tip_route(&input.route, input.address)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, JsValue>>()
+            .map_err(not_made)?;
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let ids = service
+            .borrow_mut()
+            .tip_many(batch, recipients, Value(amount))
+            .await
+            .map_err(payment_error)?;
+        to_js(&ids)
+    }
+
+    /// Every escrowed tip, oldest first: `[{ payment, handle, escrow,
+    /// amount, timestamp, expires_at, status }]`, `status` `"landing"` (paid,
+    /// not yet held by the names service: not final, or not handed over),
+    /// `"waiting"` (held by the service for the handle to claim),
+    /// `"spent"` (its escrow account's key spent by a sweep this wallet did
+    /// not sign, or one that beat its own take-back: claimed, or taken back
+    /// by another copy of this wallet, which it cannot tell apart),
+    /// `"taken_back"` or `"refunded"` (taken back past its
+    /// expiry), `expires_at` set while landing or waiting, and
+    /// `other_service`, while landing or waiting, the origin of the names
+    /// service the tip was escrowed with when another is configured now
+    /// (a landing one is not handed over until that one is again, and can
+    /// be taken back); as last seen (`refresh_tips` looks again).
+    pub fn tips(&self) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct View {
+            payment: u64,
+            handle: String,
+            escrow: String,
+            amount: u64,
+            timestamp: Option<u64>,
+            expires_at: Option<u64>,
+            status: &'static str,
+            /// The origin of the names service a landing or waiting tip
+            /// was escrowed with, when not the one configured now.
+            other_service: Option<String>,
+        }
+        let views: Vec<View> = self
+            .service()?
+            .tips()
+            .into_iter()
+            .map(|t| View {
+                payment: t.payment,
+                handle: t.handle,
+                escrow: hex::encode(t.escrow.to_bytes()),
+                amount: t.amount.0,
+                timestamp: t.timestamp,
+                expires_at: t.expires_at,
+                status: tip_status(t.status),
+                other_service: t.other_service,
+            })
+            .collect();
+        to_js(&views)
+    }
+
+    /// Take back the tip to `handle` in escrow `escrow` (hex, as `tips`
+    /// lists it: one tip), or with `escrow` null every tip to `handle` still
+    /// in escrow (landing or waiting), as `pay` for `timeout_ms`, crediting
+    /// each refund from the escrow account's own proof of it. Returns
+    /// `[{ handle, escrow, amount, credited, expired }]`, `credited` false
+    /// while the sweep has not landed (`refresh_tips` credits it then). One
+    /// the handle's wallet claimed first fails with `giftCode`
+    /// `AlreadySwept`; with none (or `escrow` not an open tip to `handle`),
+    /// `namesCode` `no_tip`; with a tip not final yet, `namesCode` `landing`
+    /// (nothing taken back: try again once it is). Where the network has a
+    /// backup courier, the wallet's backup holding the signed sweep and its
+    /// refund address is uploaded before the sweep is sent: an upload that
+    /// fails sends nothing and is the error, and the next call sends that
+    /// same sweep (a backup refused as too large does not stop it).
+    pub async fn take_back(
+        &self,
+        handle: String,
+        escrow: Option<String>,
+        timeout_ms: u32,
+    ) -> Result<JsValue, JsValue> {
+        let escrow = escrow
+            .map(|hex| parse_hash32(&hex).map(glass_core::resource::id::Address))
+            .transpose()?;
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let taken = service
+            .borrow_mut()
+            .take_back(
+                &handle,
+                escrow,
+                std::time::Duration::from_millis(timeout_ms.into()),
+                |d| sleep(d.as_millis().try_into().unwrap_or(u32::MAX)),
+            )
+            .await
+            .map_err(gift_error)?;
+        let views: Vec<TakenBackView> = taken.into_iter().map(Into::into).collect();
+        to_js(&views)
+    }
+
+    /// Bring the escrowed tips up to date, as the background cycle does
+    /// (hand the service each final tip with its coin proof, see escrows
+    /// spent,
+    /// finish take-backs cut short, take back expired tips), each as `pay`
+    /// for `timeout_ms`.
+    /// Returns what changed: `[{ type, handle, escrow, ...}]`, `type`
+    /// `"uploaded"`, `"spent"`, `"taken_back"` (with `amount`,
+    /// `credited`, `expired`), `"other_service"` (with `escrowed`, the
+    /// origin of the names service the final tip was escrowed with, when
+    /// another is configured: nothing was sent) or `"failed"` (with
+    /// `error`, tried again next time).
+    pub async fn refresh_tips(&self, timeout_ms: u32) -> Result<JsValue, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let changes = service
+            .borrow_mut()
+            .refresh_tips(std::time::Duration::from_millis(timeout_ms.into()), |d| {
+                sleep(d.as_millis().try_into().unwrap_or(u32::MAX))
+            })
+            .await;
+        #[derive(Serialize)]
+        struct View {
+            r#type: &'static str,
+            handle: String,
+            escrow: String,
+            amount: Option<u64>,
+            credited: Option<bool>,
+            expired: Option<bool>,
+            error: Option<String>,
+            /// For `other_service`: the origin of the names service the tip
+            /// was escrowed with, to which alone its secret goes.
+            escrowed: Option<String>,
+        }
+        let view = |r#type, handle, escrow: glass_core::resource::id::Address| View {
+            r#type,
+            handle,
+            escrow: hex::encode(escrow.to_bytes()),
+            amount: None,
+            credited: None,
+            expired: None,
+            error: None,
+            escrowed: None,
+        };
+        let views: Vec<View> = changes
+            .into_iter()
+            .map(|change| match change {
+                TipChange::Uploaded { handle, escrow } => view("uploaded", handle, escrow),
+                TipChange::Spent { handle, escrow } => view("spent", handle, escrow),
+                TipChange::TakenBack(taken) => View {
+                    amount: Some(taken.amount.0),
+                    credited: Some(taken.credited),
+                    expired: Some(taken.expired),
+                    ..view("taken_back", taken.handle, taken.escrow)
+                },
+                TipChange::OtherService {
+                    handle,
+                    escrow,
+                    escrowed,
+                } => View {
+                    escrowed: Some(escrowed),
+                    ..view("other_service", handle, escrow)
+                },
+                TipChange::Failed {
+                    handle,
+                    escrow,
+                    error,
+                } => View {
+                    error: Some(error.to_string()),
+                    ..view("failed", handle, escrow)
+                },
+            })
+            .collect();
+        to_js(&views)
+    }
+
+    /// Where an X sign-in starts at the names service. It names no key: it
+    /// returns to the service's app with
+    /// `#names=signed_in&code=…&handle=…&id=…` (or
+    /// `#names=denied|expired|failed`), and `register_name(code, id)` binds
+    /// the account to this wallet's key for it.
+    pub async fn name_login_url(&self) -> Result<String, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let url = service
+            .borrow()
+            .name_login_url()
+            .await
+            .map_err(service_error)?;
+        Ok(url)
+    }
+
+    /// The X account (its numeric id) `handle` names at the names service
+    /// when this wallet holds it: the service's word on the handle's
+    /// account and key, taking no bundle, and the key this wallet derives
+    /// for that account being that very key. `null` for a handle no wallet
+    /// has registered or one another wallet holds. What a restore's typed
+    /// handles are resolved with.
+    pub async fn own_account(&self, handle: String) -> Result<Option<String>, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let account = service
+            .borrow()
+            .own_account(&handle)
+            .await
+            .map_err(service_error)?;
+        Ok(account)
+    }
+
+    /// The X accounts (numeric ids) this wallet's keyfile records handing
+    /// the names service addresses for, each once: what a restored wallet
+    /// recovers prior payments by (`recover_issued`, `collect_owed`),
+    /// whichever handle each account holds now and whichever wallet it is
+    /// bound to.
+    pub fn named_accounts(&self) -> Result<Vec<String>, JsValue> {
+        Ok(self.service()?.wallet().named_accounts())
+    }
+
+    /// Bind the X account a sign-in's one-time `code` names, whose numeric
+    /// id the sign-in's return gave as `account`, to this wallet's name key
+    /// for that account, in a call signed by it (the clock `set_clock`
+    /// gives dates it). An id that is not the code's account is refused
+    /// with `namesCode` `account`, one that is no X id with `account` too;
+    /// an account bound to another wallet with `bound` unless `replace`.
+    /// Returns `{ outcome, account: { handle, user_id, unused, last_resort,
+    /// max_bundles } }`, `outcome` `"registered"` or `"rekeyed"`; follow it
+    /// with `top_up_bundles`.
+    pub async fn register_name(
+        &self,
+        code: String,
+        account: String,
+        replace: bool,
+    ) -> Result<JsValue, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let registration = service
+            .borrow()
+            .register_name(&code, &account, replace)
+            .await
+            .map_err(service_error)?;
+        to_js(&registration)
+    }
+
+    /// The name `handle` as the service holds it for this wallet's key for
+    /// the X account `account` (its id): `{ handle, user_id, unused,
+    /// last_resort, max_bundles, issued }`; `namesCode` `key` when another
+    /// wallet holds it now, `not_registered` for none.
+    pub async fn name_account(&self, handle: String, account: String) -> Result<JsValue, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let account = service
+            .borrow()
+            .name_account(&handle, &account)
+            .await
+            .map_err(service_error)?;
+        to_js(&account)
+    }
+
+    /// Keep the service holding bundles for `handle`, the X account
+    /// `account`'s: below `low` unused upload requests signed by that
+    /// account's key on fresh addresses up to its maximum, first
+    /// taking up the addresses earlier
+    /// uploads named. Returns the account as `name_account`. Refused with
+    /// `namesCode` `key` when another wallet holds the handle now, or
+    /// `not_registered` when none does, only once this wallet has taken up
+    /// the addresses its own uploads named (`recover_issued`): until then
+    /// it fails with whatever stopped that, never with those codes.
+    pub async fn top_up_bundles(
+        &self,
+        handle: String,
+        account: String,
+        low: u32,
+    ) -> Result<JsValue, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let account = service
+            .borrow_mut()
+            .top_up_bundles(&handle, &account, low)
+            .await
+            .map_err(service_error)?;
+        to_js(&account)
+    }
+
+    /// Take up the highest address this wallet's uploads for the X account
+    /// `account` named, under any handle, from the hint the names service
+    /// keeps for its name key for that account: what a wallet restored
+    /// from a keyfile or backup saved before an upload runs (the web app
+    /// for each X handle its user enters as one it linked), so that it
+    /// receives tips paid to those addresses: `{ moved, couriers }`,
+    /// whether it moved the addresses issued (and saved that), and the
+    /// couriers those uploads named, each read from a bundle that key
+    /// signed, newest first: tips to those addresses were delivered there,
+    /// so the caller pulls from each. Any failure is thrown, for the caller
+    /// to try again.
+    pub async fn recover_issued(&self, account: String) -> Result<JsValue, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let recovered = service
+            .borrow_mut()
+            .recover_issued(&account)
+            .await
+            .map_err(service_error)?;
+        #[derive(Serialize)]
+        struct View {
+            moved: bool,
+            couriers: Vec<String>,
+        }
+        to_js(&View {
+            moved: recovered.moved,
+            couriers: recovered.couriers,
+        })
+    }
+
+    /// The tips the service holds in escrow for `handle`, asked as its
+    /// name by the key of the X account `account`, every page of the
+    /// listing read in turn: `[{ escrow, amount,
+    /// tipped_at, expires_at, state, payout }]`,
+    /// `state` `"waiting"`, `"expired"`, `"taken_back"` or `"claimed"`, and
+    /// for one this wallet claimed whose payout it has not acknowledged yet,
+    /// `payout` `{ to, amount, coin }` (`to` the address, hex, the sweep
+    /// pays, `coin` its coin, hex, as the service names it), else null.
+    pub async fn waiting_tips(&self, handle: String, account: String) -> Result<JsValue, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let tips = service
+            .borrow()
+            .waiting_tips(&handle, &account)
+            .await
+            .map_err(service_error)?;
+        #[derive(Serialize)]
+        struct PayoutView {
+            to: String,
+            amount: u64,
+            coin: String,
+        }
+        #[derive(Serialize)]
+        struct View {
+            escrow: String,
+            amount: u64,
+            tipped_at: u64,
+            expires_at: u64,
+            state: glass_wallet::names::TipState,
+            payout: Option<PayoutView>,
+        }
+        let views: Vec<View> = tips
+            .into_iter()
+            .map(|tip| View {
+                escrow: tip.escrow,
+                amount: tip.amount,
+                tipped_at: tip.tipped_at,
+                expires_at: tip.expires_at,
+                state: tip.state,
+                payout: tip.payout.map(|p| PayoutView {
+                    to: p.to,
+                    amount: p.amount,
+                    coin: p.coin,
+                }),
+            })
+            .collect();
+        to_js(&views)
+    }
+
+    /// Fetch and credit the payouts of this wallet's claims for `handle`,
+    /// which the names service keeps until this wallet says each is
+    /// credited (it is told here, once one is), a page of the listing at a
+    /// time: `[{ escrow, handle, address, coin, amount, state, acknowledged,
+    /// error, namesCode }]`, `state` `"credited"` (with `acknowledged`
+    /// whether the service confirmed it was told: not yet, it is still
+    /// listed and acknowledged again next time; it is told only once the
+    /// backup at the backup courier holds the credit, so a backup upload
+    /// that fails here leaves it unacknowledged too), `"arriving"` (fetched
+    /// again next time) or `"failed"` (with `error`, tried again next
+    /// time). The handle need not
+    /// be linked to this wallet any more: the service lists this wallet's
+    /// key what it claimed under the handle, and refuses with `namesCode`
+    /// `key` (or `not_registered`) once nothing is owed to it there. What
+    /// the background cycle runs for the linked handle and for every handle
+    /// it linked before, each by the key of its X account `account`.
+    pub async fn collect_payouts(
+        &self,
+        handle: String,
+        account: String,
+    ) -> Result<JsValue, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let payouts = service
+            .borrow_mut()
+            .collect_payouts(&handle, &account)
+            .await
+            .map_err(service_error)?;
+        payouts_js(payouts)
+    }
+
+    /// The payouts the names service keeps for this wallet's name key for
+    /// the X account `account` under every handle, asked by the key alone,
+    /// credited and acknowledged as
+    /// `collect_payouts` does: `[{ escrow, handle, address, coin, amount,
+    /// state, acknowledged, error, namesCode }]`, `handle` the one each tip was
+    /// claimed under.
+    /// What a wallet restored where it does not know the handles it claimed
+    /// under runs; a payout to an address its backup predates is found
+    /// from the claim's hint.
+    pub async fn collect_owed(&self, account: String) -> Result<JsValue, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let payouts = service
+            .borrow_mut()
+            .collect_owed(&account)
+            .await
+            .map_err(service_error)?;
+        payouts_js(payouts)
+    }
+
+    /// Claim every tip waiting for `handle`, the X account `account`'s,
+    /// signed by that account's key, after collecting the payouts
+    /// of earlier claims (`collect_payouts`): one request each, on a fresh
+    /// address saved before the claim is sent (a save that fails rejects the
+    /// call, nothing sent), which the service sweeps to once. Each payout is
+    /// fetched from the service, which keeps it until this wallet has
+    /// credited it, so a claim whose answer is lost needs nothing kept here:
+    /// `collect_payouts` brings it in.
+    /// Returns `{ attempts, payouts }`: `attempts` `[{ escrow, amount,
+    /// address, coin, claimed, error, namesCode }]`, one per tip claimed now,
+    /// `address` the address the sweep pays, `coin` the sweep's coin (hex)
+    /// when the answer carried its handoff, `claimed` the amount swept or
+    /// null with `error` (and `namesCode` where it is the service's
+    /// refusal); `payouts` the payouts of earlier claims it collected
+    /// first, as `collect_payouts` gives them. Whether a tip is in is
+    /// told by its payout, by escrow (`state` `"credited"`: its coin
+    /// credited here), never by a payment to its address, which another
+    /// copy of this wallet may have issued too; once the service lists it
+    /// no more, `received_coins` on its coin tells.
+    pub async fn claim_tips(&self, handle: String, account: String) -> Result<JsValue, JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        let claims = service
+            .borrow_mut()
+            .claim_tips(&handle, &account)
+            .await
+            .map_err(service_error)?;
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Attempt {
+            escrow: String,
+            amount: u64,
+            address: String,
+            coin: Option<String>,
+            claimed: Option<u64>,
+            error: Option<String>,
+            names_code: Option<&'static str>,
+        }
+        #[derive(Serialize)]
+        struct View {
+            attempts: Vec<Attempt>,
+            payouts: Vec<CollectedPayout>,
+        }
+        let attempts: Vec<Attempt> = claims
+            .attempts
+            .into_iter()
+            .map(|attempt| {
+                let (claimed, error, names_code) = match attempt.result {
+                    Ok(claimed) => (Some(claimed.amount), None, None),
+                    Err(e) => (None, Some(e.to_string()), errors::names_code(&e)),
+                };
+                Attempt {
+                    escrow: attempt.escrow,
+                    amount: attempt.amount.0,
+                    address: hex::encode(attempt.address.to_bytes()),
+                    coin: attempt.coin.map(hex::encode),
+                    claimed,
+                    error,
+                    names_code,
+                }
+            })
+            .collect();
+        to_js(&View {
+            attempts,
+            payouts: payout_views(claims.payouts),
+        })
+    }
+
     /// The publisher's status:
     /// `{ consensus_version, pending, uniqueness_window, max_anchor_age }`.
     pub async fn status(&self) -> Result<JsValue, JsValue> {
@@ -3515,4 +4349,56 @@ impl GlassWallet {
         let status = service.borrow().status().await.map_err(error)?;
         to_js(&status)
     }
+}
+
+/// Collected payouts as the web app reads them.
+fn payouts_js(payouts: Vec<glass_wallet::service::Payout>) -> Result<JsValue, JsValue> {
+    to_js(&payout_views(payouts))
+}
+
+/// A collected payout as the web app reads it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CollectedPayout {
+    escrow: String,
+    handle: String,
+    address: Option<String>,
+    /// The sweep's coin, hex, for `received_coins`.
+    coin: Option<String>,
+    amount: u64,
+    state: &'static str,
+    /// For a credited payout, whether the service confirmed its
+    /// acknowledgement: until it has, the payout is still listed, and
+    /// its handle must be collected on again.
+    acknowledged: bool,
+    error: Option<String>,
+    names_code: Option<&'static str>,
+}
+
+fn payout_views(payouts: Vec<glass_wallet::service::Payout>) -> Vec<CollectedPayout> {
+    payouts
+        .into_iter()
+        .map(|payout| {
+            let (state, acknowledged, error, names_code) = match payout.state {
+                PayoutState::Credited { acknowledged, .. } => {
+                    ("credited", acknowledged, None, None)
+                }
+                PayoutState::Arriving => ("arriving", false, None, None),
+                PayoutState::Failed(e) => {
+                    ("failed", false, Some(e.to_string()), errors::names_code(&e))
+                }
+            };
+            CollectedPayout {
+                escrow: payout.escrow,
+                handle: payout.handle,
+                address: payout.address.map(|a| hex::encode(a.to_bytes())),
+                coin: payout.coin.map(hex::encode),
+                amount: payout.amount.0,
+                state,
+                acknowledged,
+                error,
+                names_code,
+            }
+        })
+        .collect()
 }

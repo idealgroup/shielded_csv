@@ -15,6 +15,11 @@ STAGING = ROOT / 'deploy/staging'
 WORKFLOW = 'deploy-staging.yml'
 
 
+# A names directory holding an earlier network's registry: what the
+# faucet keeps across deploys and network resets alike.
+NAMES_KEPT = [f'names/{"ab" * 32}/{name}' for name in ['names.json', 'used.bin', 'escrow/0f.bin']]
+
+
 class StagingSite(unittest.TestCase):
     def build(self, host='staging.example.org', faucet_host='faucet.staging.example.org'):
         with tempfile.TemporaryDirectory() as temporary:
@@ -38,6 +43,8 @@ class StagingSite(unittest.TestCase):
         self.assertEqual(network['faucet'], 'https://faucet.staging.example.org/faucet')
         self.assertEqual(network['faucet_page'], 'https://faucet.staging.example.org/')
         self.assertEqual(network['faucet_wallet_origin'], 'https://staging.example.org')
+        # The names service the faucet serves under /names, on its own host.
+        self.assertEqual(network['names'], 'https://faucet.staging.example.org/faucet/names')
         self.assertEqual(network['chain'], 'test')
         self.assertEqual(network['sequencing'], 'validator')
         # The app copies the marker from the deployed node configuration.
@@ -157,6 +164,105 @@ class StagingSite(unittest.TestCase):
         for service in ['publisher', 'vrpc', 'archive', 'validator', 'courier', 'bridge']:
             self.assertNotIn('handle_path /' + service + '/', body)
 
+    def test_network_json_names_no_names_service_unless_the_config_enables_it(self):
+        config = (STAGING / 'glass_coins.toml').read_text()
+        with tempfile.TemporaryDirectory() as temporary:
+            # Read as node_config.py reads every setting: a comment after the
+            # value, or after the table's header, changes nothing.
+            for header, body, expected in [
+                ('[names]', 'enable = false', None),
+                ('[names]', '#enable = true', None),
+                ('[names]', 'enable = true', True),
+                ('[names]', 'enable = true # tips to X handles', True),
+                ('[names]', 'enable=true#on', True),
+                ('[names]', 'enable = false # off', None),
+                ('[names] # tips to X handles', 'enable = true', True),
+                ('[ names ]', 'enable = true', True),
+            ]:
+                edited = Path(temporary) / 'glass_coins.toml'
+                edited.write_text(config.replace('[names]\nenable = true', f'{header}\n{body}'))
+                network = Path(temporary) / 'network.json'
+                local = json.loads((ROOT / 'web/client/network.json').read_text())
+                # A names key left in the file goes when the config has none.
+                network.write_text(json.dumps({**local, 'names': 'https://stale.example/names'}))
+                result = subprocess.run(
+                    [sys.executable, str(STAGING / 'network-json.py'), 'staging.example.org',
+                     'faucet.staging.example.org', str(edited), str(network)],
+                    capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                names = json.loads(network.read_text()).get('names')
+                self.assertEqual(names is not None, bool(expected), (header, body))
+
+    def test_network_json_refuses_an_enable_it_cannot_read(self):
+        # Not a bare boolean, or a quoted name a TOML parser would take but
+        # this reader does not: the build stops rather than guess, and leaves
+        # network.json as it was.
+        config = (STAGING / 'glass_coins.toml').read_text()
+        with tempfile.TemporaryDirectory() as temporary:
+            for header, body in [
+                ('[names]', 'enable = "true"'), ('[names]', 'enable = 1'), ('[names]', 'enable = yes'),
+                ('[names]', 'enable = True'), ('["names"]', 'enable = true'), ('[names]', '"enable" = true'),
+                ("['names']", "'enable' = true"),
+            ]:
+                edited = Path(temporary) / 'glass_coins.toml'
+                edited.write_text(config.replace('[names]\nenable = true', f'{header}\n{body}'))
+                network = Path(temporary) / 'network.json'
+                shutil.copy2(ROOT / 'web/client/network.json', network)
+                result = subprocess.run(
+                    [sys.executable, str(STAGING / 'network-json.py'), 'staging.example.org',
+                     'faucet.staging.example.org', str(edited), str(network)],
+                    capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0, (header, body))
+                self.assertIn('cannot read', result.stderr)
+                self.assertEqual(network.read_text(), (ROOT / 'web/client/network.json').read_text())
+
+    def test_network_json_needs_no_toml_package(self):
+        # Neither tomllib nor tomli importable, as on a Python before 3.11
+        # without tomli: the build reads [names] all the same.
+        blocked = (
+            'import runpy, sys\n'
+            'class Block:\n'
+            '    def find_spec(self, name, path=None, target=None):\n'
+            '        if name in ("tomllib", "tomli"):\n'
+            '            raise ModuleNotFoundError(name)\n'
+            'sys.meta_path.insert(0, Block())\n'
+            'sys.argv = sys.argv[1:]\n'
+            'runpy.run_path(sys.argv[0], run_name="__main__")\n'
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            network = Path(temporary) / 'network.json'
+            shutil.copy2(ROOT / 'web/client/network.json', network)
+            result = subprocess.run(
+                [sys.executable, '-c', blocked, str(STAGING / 'network-json.py'),
+                 'staging.example.org', 'faucet.staging.example.org',
+                 str(STAGING / 'glass_coins.toml'), str(network)],
+                capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(network.read_text())['names'], 'https://faucet.staging.example.org/faucet/names')
+
+    def test_the_names_service_keeps_its_tips_across_deploys_and_is_proxied(self):
+        config = (STAGING / 'glass_coins.toml').read_text()
+        names = config.split('\n[names]\n', 1)[1].split('\n[', 1)[0]
+        self.assertIn('enable = true', names)
+        self.assertIn('app = "https://DEPLOY_HOST/"', names, 'the sign-in comes back to the wallet')
+        data_dir = re.search(r'data_dir = "([^"]+)"', names).group(1)
+        # Durable, apart from the faucet's records, which go with each restart.
+        self.assertTrue(data_dir.startswith('/var/lib/glass-faucet-test/'), data_dir)
+        self.assertNotIn('/run/', data_dir)
+        unit = (STAGING / 'glass-faucet-test-faucet.service').read_text()
+        state = re.search(r'(?m)^StateDirectory=(\S+)$', unit).group(1)
+        self.assertEqual('/var/lib/' + state, data_dir, 'the unit makes the directory writable')
+        self.assertIn('ProtectSystem=strict', unit)
+        # The faucet's own wallet and records stay volatile.
+        self.assertIn('RuntimeDirectory=glass-faucet-test-faucet\n', unit)
+        faucet = config.split('\n[faucet]\n', 1)[1].split('\n[', 1)[0]
+        self.assertIn('data_dir = "/run/glass-faucet-test-faucet"', faucet)
+        # The faucet host proxies every /faucet/ path, /faucet/names/ among them,
+        # to the faucet, whose routes allow any origin (glass_node::rpc::cors).
+        site = (STAGING / 'site.caddy').read_text()
+        addr = re.search(r'\n\[faucet\]\naddr = "127\.0\.0\.1:(\d+)"', config).group(1)
+        self.assertRegex(site, r'FAUCET_HOST \{[^}]*handle_path /faucet/\* \{\s*reverse_proxy 127\.0\.0\.1:' + addr)
+
     def test_network_json_refuses_a_host_that_is_not_a_bare_name(self):
         for host in ['staging.example.org/x', 'https://staging.example.org', 'a b', '']:
             for hosts in [(host, 'faucet.staging.example.org'), ('staging.example.org', host)]:
@@ -225,8 +331,8 @@ class StagingSite(unittest.TestCase):
         (archive / 'state.bin').write_text('old ledger')
         (archive / 'bundles.jsonl').write_text('signed blocks')
         (archive / 'queue.bin').write_text('pending sigil')
-        for kept in ['node/courier/mailbox', 'bridge/withdrawals.jsonl']:
-            (data / kept).parent.mkdir(parents=True)
+        for kept in ['node/courier/mailbox', 'bridge/withdrawals.jsonl'] + NAMES_KEPT:
+            (data / kept).parent.mkdir(parents=True, exist_ok=True)
             (data / kept).write_text('kept')
         # The clock jumps so that a node that never serves reaches the
         # deadline in a few rounds.
@@ -264,6 +370,31 @@ class StagingSite(unittest.TestCase):
                 actions = [call[1] for call in host.read()['calls'] if call[0] == 'systemctl']
                 self.assertEqual(actions.count('stop'), actions.count('start'))
                 self.assertEqual(actions.count('start'), len(statuses.split(',')))
+
+    def test_a_new_network_leaves_the_names_registries_to_the_faucet(self):
+        # The faucet keeps each network's names registry in a directory of
+        # its own under [names] data_dir, named by the network's id, and
+        # starts the new network's there by itself: the reset, and a deploy
+        # retried after it (the node now serving at once), move nothing of
+        # the names directory, and the faucet's data_dir stays its root.
+        config = (STAGING / 'glass_coins.toml').read_text()
+        names = config.split('\n[names]\n', 1)[1].split('\n[', 1)[0]
+        self.assertIn('data_dir = "/var/lib/glass-faucet-test/names"\n', names)
+        self.assertIn('StateDirectory=glass-faucet-test/names\n', (STAGING / 'glass-faucet-test-faucet.service').read_text())
+        for statuses in ['66', '65,66']:
+            with self.subTest(statuses=statuses), tempfile.TemporaryDirectory() as temporary:
+                base = Path(temporary)
+                host, data, result = self.restart(base, statuses)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                (base / 'retry').mkdir()
+                retried = Host(base / 'retry').run(STAGING / 'restart-node.sh', base / 'stage', data, EXIT_STATUS='0', CLOCK_STEP='600')
+                self.assertEqual(retried.returncode, 0, retried.stderr)
+                self.assertNotIn('::warning', retried.stdout)
+                kept = sorted(str(p.relative_to(data)) for p in (data / 'names').rglob('*') if p.is_file())
+                self.assertEqual(kept, sorted(NAMES_KEPT))
+                for path in NAMES_KEPT:
+                    self.assertEqual((data / path).read_text(), 'kept')
+                self.assertEqual([p.name for p in data.iterdir() if p.name.startswith('names')], ['names'])
 
     def test_no_status_is_handled_twice_and_any_other_failure_keeps_the_log(self):
         for statuses, log_kept in [('1', True), ('78', True), ('65,78', True), ('65,65', True), ('65,1', True),

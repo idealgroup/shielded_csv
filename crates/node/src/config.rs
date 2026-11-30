@@ -81,6 +81,8 @@ pub struct Config {
     pub faucet: FaucetSection,
     #[serde(default)]
     pub lightning: LightningSection,
+    #[serde(default)]
+    pub names: NamesSection,
 }
 
 /// The `bitcoind` JSON-RPC interface the node reaches a regtest chain
@@ -329,6 +331,9 @@ pub struct WalletSection {
     pub bridge: Option<String>,
     /// Lightning payout endpoint override; defaults to `[lightning] addr`.
     pub lightning: Option<String>,
+    /// Names service base URL override (`.../names`); defaults to
+    /// `[faucet] addr` + `/names` when `[names]` is enabled.
+    pub names: Option<String>,
     /// Path to the wallet keyfile.
     pub keyfile: Option<PathBuf>,
     /// The DA chain's block explorer (e.g. `https://mutinynet.com`), for
@@ -372,7 +377,7 @@ pub struct FaucetSection {
     pub courier: Option<String>,
     /// The campaign's first day (`YYYY-MM-DD`, UTC): sign-ins and claims
     /// are taken on the `campaign_days` from it. Required with a login
-    /// provider.
+    /// provider, unless `[names]` is enabled, whose sign-ins need none.
     pub campaign_start: Option<String>,
     /// How many days the campaign runs (default 14).
     pub campaign_days: Option<u32>,
@@ -432,6 +437,46 @@ pub struct LightningSection {
     /// The LND node that pays. Required.
     #[serde(default)]
     pub lnd: LndSection,
+}
+
+/// The names service: X handles bound to wallets, and tips to handles with
+/// none held in escrow until claimed. It runs inside `glass faucet`, under
+/// `/names` on the faucet's address, and signs accounts in with the
+/// faucet's X login (`[faucet.x]`, the same callback URL), whether or not a
+/// faucet campaign is running. Off unless `enable` is true.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamesSection {
+    /// Whether `glass faucet` serves the names service.
+    pub enable: Option<bool>,
+    /// Directory holding the registry, `used.bin` and the escrow accounts'
+    /// keyfiles, which hold tips until they are claimed: durable, backed up
+    /// as one, and apart from the faucet's `data_dir` and every other
+    /// service's `data_dir` where each resolves. Required. The service
+    /// starts only on one that is new or whole.
+    pub data_dir: Option<PathBuf>,
+    /// Where a names sign-in returns with its outcome and, once signed in,
+    /// the one-time code a wallet registers; defaults to `[faucet] app`.
+    pub app: Option<String>,
+    /// The courier escrow payments' requests name and claims' requests must
+    /// name; defaults to the faucet's.
+    pub courier: Option<String>,
+    /// Days after the service took it an escrowed tip can be claimed
+    /// (default 14).
+    pub escrow_days: Option<u32>,
+    /// Unused pairwise bundles kept for one name (default 50).
+    pub max_bundles: Option<u32>,
+    /// Escrowed tips, one account each, waiting for one handle (default
+    /// 100).
+    pub max_escrows_per_handle: Option<u32>,
+    /// Escrowed tips held, or claimed with a payout not yet acknowledged, in
+    /// all (default 10 000).
+    pub max_escrows: Option<u32>,
+    /// Where X profile pages are read for a handle's display name and
+    /// picture (`GET /names/profile/<handle>`): `https://x.com`, or a stub's
+    /// base in a test or a local demo. Unset: the lookup is off and answers
+    /// `503 unavailable`, and the wallet tips the bare handle.
+    pub profiles: Option<String>,
 }
 
 /// One social login of the faucet. It is offered once `client_id` and
@@ -544,6 +589,22 @@ impl Config {
             false,
             LIGHTNING_ADDR,
         )
+    }
+
+    /// The names service a wallet looks X handles up at: `[wallet] names`,
+    /// else `/names` on the faucet's address when `[names]` is enabled.
+    pub fn wallet_names(&self) -> Option<String> {
+        if let Some(names) = &self.wallet.names {
+            return Some(names.clone());
+        }
+        let enabled = self.names.enable.unwrap_or(false);
+        endpoint(
+            &None,
+            &self.faucet.addr.clone().filter(|_| enabled),
+            enabled,
+            "127.0.0.1:8140",
+        )
+        .map(|base| format!("{base}/names"))
     }
 }
 
@@ -692,11 +753,11 @@ mod tests {
     /// The staging site's config (`deploy/staging/glass_coins.toml`), which
     /// every push to main is deployed with: it parses, so an option main
     /// renames or removes fails here and not at the deploy, and it carries
-    /// the three things staging has beyond the demo network (validator
-    /// sequencing, a faucet campaign with both sign-ins, a gated bridge)
-    /// without any key.
+    /// the four things staging has beyond the demo network (validator
+    /// sequencing, a faucet campaign with both sign-ins, a gated bridge,
+    /// the names service) without any key.
     #[test]
-    fn the_staging_config_parses_with_its_three_differences_and_no_keys() {
+    fn the_staging_config_parses_with_its_four_differences_and_no_keys() {
         let path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/staging/glass_coins.toml");
         let config: Config = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
@@ -736,6 +797,20 @@ mod tests {
         assert!(config.bridge.data_dir.is_some(), "payouts need a claim log");
         assert!(config.bridge.gate.issuer.is_some());
         assert!(config.bridge.gate.oembed.is_some());
+
+        // Tips to X handles: the registry and the escrowed tips outlive a
+        // deploy, apart from the faucet's records under /run, and its
+        // sign-ins come back to the wallet's origin.
+        assert_eq!(config.names.enable, Some(true));
+        let names_dir = config.names.data_dir.as_deref().unwrap();
+        assert!(names_dir.starts_with("/var/lib/glass-faucet-test/"));
+        assert!(!names_dir.starts_with(config.faucet.data_dir.as_deref().unwrap()));
+        assert_eq!(config.names.app.as_deref(), Some("https://DEPLOY_HOST/"));
+        assert_eq!(
+            config.wallet_names().as_deref(),
+            Some("http://127.0.0.1:9540/names"),
+            "the faucet's own address, which Caddy proxies"
+        );
 
         assert!(config.secret.is_none(), "the DA key comes from node.env");
         assert!(config.publisher.secret.is_none());
@@ -810,6 +885,9 @@ mod tests {
         assert!(shipped.faucet.github.client_id.is_none());
         // L1 sequencing unless a deployment chooses otherwise.
         assert!(shipped.sequencing.is_none());
+        // No names service unless enabled.
+        assert!(shipped.names.enable.is_none());
+        assert!(shipped.wallet_names().is_none());
 
         // With every commented option uncommented: the whole option surface
         // is documented and still parses.
@@ -892,6 +970,16 @@ mod tests {
         assert!(full.faucet.enrolments_first_day.is_some());
         assert!(full.faucet.enrolments_per_day.is_some());
         assert!(full.faucet.welcome_budget.is_some());
+        assert_eq!(full.names.enable, Some(true));
+        assert!(full.names.data_dir.is_some());
+        assert!(full.names.app.is_some());
+        assert!(full.names.courier.is_some());
+        assert!(full.names.escrow_days.is_some());
+        assert!(full.names.max_bundles.is_some());
+        assert!(full.names.max_escrows_per_handle.is_some());
+        assert!(full.names.max_escrows.is_some());
+        assert!(full.names.profiles.is_some());
+        assert!(full.wallet.names.is_some());
         for provider in [&full.faucet.github, &full.faucet.x] {
             assert!(provider.client_id.is_some());
             assert!(provider.client_secret.is_some());

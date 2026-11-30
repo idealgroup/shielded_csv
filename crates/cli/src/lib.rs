@@ -8,5 +8,7 @@
 
 pub mod faucet;
 pub mod lightning;
+pub mod names;
 mod own_wallet;
+pub mod profiles;
 pub mod wallet;

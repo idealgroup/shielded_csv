@@ -359,6 +359,11 @@ class DeployAutomation(unittest.TestCase):
         self.assertIn('app = "https://dev-faucet.ideal.group/"', faucet)
         self.assertIn('issuer = "https://dev-wallet.ideal.group/faucet"', faucet,
                       'the token issuer keeps the wallet host name')
+        # Tips: the names service on the faucet's host, its sign-in back on
+        # the wallet's.
+        self.assertEqual(network['names'], 'https://dev-faucet.ideal.group/faucet/names')
+        names = config.split('\n[names]\n', 1)[1].split('\n[', 1)[0]
+        self.assertIn('app = "https://dev-wallet.ideal.group/"', names)
         for text in [caddy, config]:
             self.assertNotIn('FAUCET_HOST', text)
             self.assertNotIn('DEPLOY_HOST', text)

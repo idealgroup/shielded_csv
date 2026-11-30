@@ -19,7 +19,8 @@ A Cargo workspace, `crates/*`:
   this is what the CLI, web and iOS wallets drive.
 - `glass-node` — DA layer, publisher, the axum servers, config, `glass node`.
 - `glass-cli` — the `glass` binary (`glass wallet` and `glass faucet` live
-  here) and the e2e tests.
+  here; `glass faucet` also serves the names service, `crates/cli/src/names.rs`)
+  and the e2e tests.
 - `glass-wallet-wasm` — wasm-bindgen bindings (`GlassWallet`) over
   `WalletService` for the browser; `scripts/build-wasm.sh` builds the
   package the web app loads. Empty on native targets.
@@ -182,6 +183,18 @@ supervisor to restart. The ledger takes the most capable shape any enabled role 
   payment is looked up by its hash after a lost answer or a restart, never sent twice
   ([API](../API.md#lightning-payout-service), [wallet](wallet.md#lightning-payments)). Invoice parsing for
   both sides is `glass_core::lightning`, which commits to nothing on the ledger.
+
+Outside `glass node`, `glass faucet` (`crates/cli/src/faucet.rs`) runs a wallet
+of its own that pays social logins during a campaign, and with `[names]
+enable` the **names service** (`crates/cli/src/names.rs`) under `/names` on the
+same address: a registrar binding X accounts, signed in through the faucet's X
+login, to wallets' name keys and handing out their signed payment requests one
+per lookup, and an escrow that holds tips to unregistered handles, in full
+custody, one escrow account per tip, credited from the tip's coin proof,
+whose keyfiles it keeps under `[names] data_dir` until the handle's wallet
+has claimed and credited them or their senders take them back ([names and
+tips](wallet.md#names-and-tips)). The wallet side is
+`glass_wallet::names` and `crates/wallet/src/tips.rs`.
 
 HTTP endpoints for these services are listed in [API.md](../API.md).
 

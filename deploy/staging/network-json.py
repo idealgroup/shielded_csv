@@ -4,17 +4,18 @@
 
 Rewrites <file> (web/client/network.json) to name the node services under
 https://<host> and the faucet URLs `url` and `app` of <config>'s [faucet],
-with <faucet-host> in place of FAUCET_HOST. The bridge key and every
-network setting also come from <config> (deploy/staging/glass_coins.toml),
-so the app pins the node it deploys with: the DA marker, consensus
-windows, sequencing mode and validator key (and under L1 sequencing the
-publisher key; under validator sequencing the validator is the publisher), as
-node_config.app_settings reads them for the main and L2 deploys too. They
-are the network identity the wallet checks every signed root under: built
-with another value of any of them, it takes none of the node's roots. The
-whole config must be in the subset node_config.py reads (a trailing comment
-is allowed); a setting in another form stops the build rather than being
-defaulted.
+with <faucet-host> in place of FAUCET_HOST, and, where <config> enables
+[names] (`enable = true`), the names service at `<faucet url>/names`. The
+bridge key and every network setting also come from <config>
+(deploy/staging/glass_coins.toml), so the app pins the node it deploys
+with: the DA marker, consensus windows, sequencing mode and validator key
+(and under L1 sequencing the publisher key; under validator sequencing the
+validator is the publisher), as node_config.app_settings reads them for the
+main and L2 deploys too. They are the network identity the wallet checks
+every signed root under: built with another value of any of them, it takes
+none of the node's roots. The whole config must be in the subset
+node_config.py reads (a trailing comment is allowed); a setting in another
+form stops the build rather than being defaulted.
 """
 import json
 from pathlib import Path
@@ -33,6 +34,13 @@ def setting(config, section, key):
     if value is None:
         raise SystemExit(f"{key} is not set in [{section}]")
     return value
+
+
+def enabled(config, section):
+    """Whether `[section]` sets `enable = true`, read as node_config.py reads
+    every setting the app takes: unset is false, and anything but a bare
+    `true` or `false` stops the build rather than guess."""
+    return node_config.boolean(config, section, "enable") is True
 
 
 def main(host, faucet_host, config_path, network_path):
@@ -61,6 +69,11 @@ def main(host, faucet_host, config_path, network_path):
     network["faucet"] = setting(config, "faucet", "url").replace("FAUCET_HOST", faucet_host)
     network["faucet_page"] = setting(config, "faucet", "app").replace("FAUCET_HOST", faucet_host)
     network["faucet_wallet_origin"] = origin
+    # Tips to X handles: the names service the faucet serves under /names.
+    if enabled(config, "names"):
+        network["names"] = network["faucet"].rstrip("/") + "/names"
+    else:
+        network.pop("names", None)
     network["chain"] = "test"
     node_config.apply(network, node_config.app_settings(config))
     network["bridge_key"] = setting(config, "bridge", "pubkey")

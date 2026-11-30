@@ -483,6 +483,9 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
             return (first ? welcome : retryWelcome)(to, { details: true, recheck: () => heldRequest(bound, to) });
           },
           navigate: (url) => { requireCurrent(bound); return navigate(url, { attempt: entry.attempt, scope: bound.token }); },
+          // This wallet launched the sign-in: an X one may offer to link
+          // the account for tips (`signInUrl`), only on the faucet page.
+          namesOptIn: !!wallet.names?.available,
           onUnavailable: async (reason) => {
             await noteAsk(bound, entry.attempt, { unavailable: reason });
             if (current(bound)) live.current.offers.onUnavailable?.(reason);

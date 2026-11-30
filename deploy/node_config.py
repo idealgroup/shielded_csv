@@ -176,6 +176,19 @@ def integer(config, section, key):
     return int(found[1])
 
 
+def boolean(config, section, key):
+    """The value of `key` in `[section]` as a bool, None when it is not set
+    there. Raises SystemExit when the config is not in the subset `read`
+    takes, or the key is set but not as a bare `true` or `false`."""
+    found = read(config).get((section, key))
+    if found is None:
+        return None
+    if found[1] not in ("true", "false"):
+        raise SystemExit(f"cannot read {_where(section, key)} (line {found[0]}); "
+                         "set it as true or false")
+    return found[1] == "true"
+
+
 def _is_x_only_key(text):
     """Whether `text` is an x-only secp256k1 public key as the node parses
     one (`XOnlyPublicKey`): 32 bytes of hex that are the x coordinate of a

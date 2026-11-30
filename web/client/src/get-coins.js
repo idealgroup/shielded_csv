@@ -177,13 +177,16 @@ const REDEEMED = {
   first: { title: "Already claimed", description: "This sign-in's first claim was made already. If that was not to this address, nothing was paid here.", error: true },
 };
 
+// Whether a faucet's `status` offers sign-in claims at all: an issuer, a
+// day, and the keys its tokens are signed with.
+export const offersSignInClaims = status => typeof status?.issuer === "string" && Number.isInteger(status.today)
+  && Array.isArray(status.token_keys) && status.token_keys.length > 0;
+
 async function faucetStatus(faucet) {
   const res = await fetch(`${faucet.replace(/\/$/, "")}/status`, { signal: AbortSignal.timeout(8000) });
   if (!res.ok) throw new Error("The faucet is unavailable. Try again after it reconnects.");
   const status = await res.json();
-  if (typeof status?.issuer !== "string" || !Number.isInteger(status.today) || !Array.isArray(status.token_keys) || !status.token_keys.length) {
-    throw new Error("This faucet does not offer sign-in claims.");
-  }
+  if (!offersSignInClaims(status)) throw new Error("This faucet does not offer sign-in claims.");
   return status;
 }
 
@@ -216,7 +219,16 @@ const post = (url, body, timeout = 150_000) => fetch(url, {
 // wallet's side of the claim tokens (`{ owner, requests, finish }`,
 // client-wallet.js) and `store` where they are kept; `onTokens` is told
 // whenever what is kept may have changed.
-export function createFaucetActions({ request, submit, onBusy, onResult, onStatus = () => {}, onUnavailable = () => {}, faucet, navigate, tokens, store, onTokens = () => {}, onPaid = () => {}, onAnswer = () => {} }) {
+// `namesOptIn`: the sign-in was launched by a wallet on a network with a
+// tip service, so an X sign-in asks the faucet (`names=1`) to issue a names
+// code for the account with its return, for the faucet page to offer the
+// wallet (`faucetNamesReturn`, tips.js). The flag grants nothing: the code
+// binds nothing until the wallet registers it with its own signature.
+export function signInUrl(base, provider, asked, today, namesOptIn = false) {
+  return `${base}/login/${provider}?tokens=${asked}&first=${today}${namesOptIn && provider === "x" ? "&names=1" : ""}`;
+}
+
+export function createFaucetActions({ request, submit, onBusy, onResult, onStatus = () => {}, onUnavailable = () => {}, faucet, navigate, tokens, store, onTokens = () => {}, onPaid = () => {}, onAnswer = () => {}, namesOptIn = false }) {
   let busy = false;
   const base = () => faucet.replace(/\/$/, "");
   // Fetch the tokens a sign-in with `provider` put on record for this
@@ -332,7 +344,7 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onStatu
         const status = await faucetStatus(faucet);
         if (running(status) === null) throw new Error("The faucet is not taking sign-ins now.");
         const asked = await tokens.requests(status.issuer, provider, signedIn(status, status.today));
-        await navigate(`${base()}/login/${provider}?tokens=${asked}&first=${status.today}`);
+        await navigate(signInUrl(base(), provider, asked, status.today, typeof namesOptIn === "function" ? namesOptIn() : namesOptIn));
       } catch (error) {
         await onResult({ title: "Could not start sign-in", description: error?.message || "Choose the sign-in again.", error: true });
       }

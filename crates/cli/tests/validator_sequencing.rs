@@ -182,6 +182,7 @@ impl ValidatorNode {
             bridge: None,
             bridge_key: None,
             lightning: None,
+            names: None,
         };
         Self {
             publisher,
