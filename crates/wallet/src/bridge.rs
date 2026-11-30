@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
+use crate::lightning::PayoutClient;
 use crate::rpc::HttpClient;
 use crate::transport::{Response, SharedTransport, TransportError};
 use crate::withdrawal_tokens::Gate;
@@ -15,12 +16,17 @@ use glass_core::hash::Digest;
 use glass_core::relations::AccountProver;
 use glass_core::resource::id::PublicKey;
 use glass_core::resource::value::Value;
+use glass_core::service_url::is_service_url;
 use glass_core::wire;
 
 /// Most of a bridge's response the wallet reads. A bridge is configured, not
 /// named by a peer, but a wrong URL must not make the wallet buffer an
-/// endless body either.
-const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+/// endless body either. The browser reads a bridge's `/status` before it
+/// offers Withdraw under the same bound (`MAX_BRIDGE_STATUS_BYTES` in
+/// `web/client/src/withdraw.js`), so it offers Withdraw for no status too
+/// long for a withdrawal to read; [`parse_status`] refuses a longer body
+/// too.
+pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// The bridge at one URL.
 #[derive(Debug, Clone)]
@@ -28,11 +34,17 @@ pub struct BridgeClient {
     http: HttpClient,
 }
 
-/// What `GET /status` says about the bridge: its key and what it pays.
+/// What `GET /status` says about the bridge: its key, the Lightning payout
+/// service it names, and what it pays. This one answer is how a wallet
+/// learns both ways to withdraw, so one without either is refused
+/// ([`ClientError::Incomplete`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BridgeStatus {
     /// The key acknowledgements are signed with.
     pub bridge: PublicKey,
+    /// The Lightning payout service's REST endpoint, an `http` or `https`
+    /// URL.
+    pub lightning: String,
     pub depth: u32,
     pub policy: WithdrawalPolicy,
     /// The fee in sats a payout to each script type pays when one input
@@ -111,6 +123,12 @@ pub enum ClientError {
         message: String,
     },
     Malformed,
+    /// The bridge's status names no bridge key or no usable Lightning payout
+    /// service (whichever this says): withdrawing needs both. A Lightning
+    /// URL that is not a service base URL
+    /// ([`glass_core::service_url::is_service_url`], the rule the bridge
+    /// checks its own against at startup) is none.
+    Incomplete(&'static str),
     /// The bridge's post gate would not issue tokens for the post, with its
     /// reason: no such post, or one without the wallet's code or the text
     /// the bridge requires, or an account that has had its tokens.
@@ -120,6 +138,12 @@ pub enum ClientError {
     /// another coin, or not a token of its epoch. The status says so, not
     /// the reason's words; the claim may be made again with another token.
     Token(String),
+    /// The status of the bridge a withdrawal was made for names no key, or
+    /// another key than the one kept with the withdrawal
+    /// ([`parse_withdrawal_status`]): whatever answers there now would not
+    /// acknowledge that withdrawal's claim under the kept key, so its gate's
+    /// tokens are not the ones to finish it.
+    KeyChanged,
 }
 
 impl std::fmt::Display for ClientError {
@@ -132,8 +156,15 @@ impl std::fmt::Display for ClientError {
             } => write!(f, "the bridge refused the claim: {message}"),
             Self::Rejected { status, message } => write!(f, "bridge returned {status}: {message}"),
             Self::Malformed => write!(f, "bridge returned a malformed response"),
+            Self::Incomplete(missing) => write!(
+                f,
+                "the bridge's status names no usable {missing}; withdrawing needs both a bridge key and a Lightning payout service"
+            ),
             Self::Post(reason) => f.write_str(reason),
             Self::Token(reason) => f.write_str(reason),
+            Self::KeyChanged => f.write_str(
+                "the bridge this withdrawal was made for no longer reports the key its claim is checked under",
+            ),
         }
     }
 }
@@ -201,7 +232,10 @@ struct WireRecord {
 
 #[derive(Deserialize)]
 struct WireStatus {
-    bridge: String,
+    #[serde(default)]
+    bridge: Option<String>,
+    #[serde(default)]
+    lightning: Option<String>,
     depth: u32,
     scripts: Vec<String>,
     min_value: u64,
@@ -213,13 +247,46 @@ struct WireStatus {
     gate: Option<Gate>,
 }
 
-/// Read a `GET /status` body. A script type name the wallet does not know,
-/// in `scripts` or `fees`, makes the status malformed.
-fn parse_status(body: &[u8]) -> Result<BridgeStatus, ClientError> {
+/// The part of a `/status` answer a withdrawal already made reads
+/// ([`parse_withdrawal_status`]).
+#[derive(Deserialize)]
+struct WireWithdrawalStatus {
+    #[serde(default)]
+    bridge: Option<String>,
+    #[serde(default)]
+    gate: Option<Gate>,
+}
+
+#[derive(Deserialize)]
+struct WireTokens {
+    responses: String,
+}
+
+/// A bridge's `/status` answer as the wallet reads it
+/// ([`BridgeClient::status`]): refused unless it names the bridge's key and a
+/// Lightning payout service URL that is a service base URL
+/// ([`glass_core::service_url::is_service_url`]), and its policy parses. The
+/// browser asks this of a status before it offers Withdraw, so it offers
+/// Withdraw only for a status every withdrawal would accept; a body longer
+/// than [`MAX_RESPONSE_BYTES`], which no withdrawal reads, is refused too
+/// ([`ClientError::Malformed`]). A script type name the wallet does not
+/// know, in `scripts` or `fees`, makes the status malformed.
+pub fn parse_status(body: &[u8]) -> Result<BridgeStatus, ClientError> {
+    if body.len() > MAX_RESPONSE_BYTES {
+        return Err(ClientError::Malformed);
+    }
     let status: WireStatus = serde_json::from_slice(body).map_err(|_| ClientError::Malformed)?;
+    // An empty name is none, and so is a Lightning URL the wallet
+    // cannot send requests under: withdrawing offers both routes or
+    // neither.
+    let named = |value: Option<String>| value.filter(|value| !value.is_empty());
+    let bridge = named(status.bridge).ok_or(ClientError::Incomplete("bridge key"))?;
+    let lightning = named(status.lightning)
+        .filter(|url| is_service_url(url))
+        .ok_or(ClientError::Incomplete("Lightning payout service"))?;
     Ok(BridgeStatus {
-        bridge: PublicKey::from_bytes(digest(&status.bridge)?)
-            .map_err(|_| ClientError::Malformed)?,
+        bridge: PublicKey::from_bytes(digest(&bridge)?).map_err(|_| ClientError::Malformed)?,
+        lightning,
         depth: status.depth,
         policy: WithdrawalPolicy {
             scripts: status
@@ -241,9 +308,36 @@ fn parse_status(body: &[u8]) -> Result<BridgeStatus, ClientError> {
     })
 }
 
-#[derive(Deserialize)]
-struct WireTokens {
-    responses: String,
+/// A bridge's `/status` answer as a withdrawal already made reads it
+/// ([`BridgeClient::withdrawal_gate`]): the bridge's post gate, which a
+/// replacement token for that withdrawal's claim must come from. The coin
+/// is spent, and recovering it needs the bridge's claim and token endpoints
+/// only, so neither the Lightning payout service nor the policy is read:
+/// a bridge that drops or garbles either still finishes the withdrawals
+/// made at it.
+///
+/// The status must name `bridge_key`, the key kept with the withdrawal
+/// ([`crate::wallet::Withdrawal::bridge_key`]); one naming another key, or
+/// none, is refused ([`ClientError::KeyChanged`]). Every acknowledgement of
+/// the withdrawal's claim is checked under the kept key, so a bridge
+/// answering at that address under another key is one whose
+/// acknowledgements the wallet would refuse: a token claimed under its gate
+/// and spent on the claim there would be spent for nothing.
+pub fn parse_withdrawal_status(
+    body: &[u8],
+    bridge_key: &PublicKey,
+) -> Result<Option<Gate>, ClientError> {
+    let status: WireWithdrawalStatus =
+        serde_json::from_slice(body).map_err(|_| ClientError::Malformed)?;
+    let named = status
+        .bridge
+        .filter(|key| !key.is_empty())
+        .ok_or(ClientError::KeyChanged)?;
+    let named = PublicKey::from_bytes(digest(&named)?).map_err(|_| ClientError::Malformed)?;
+    if &named != bridge_key {
+        return Err(ClientError::KeyChanged);
+    }
+    Ok(status.gate)
 }
 
 impl BridgeClient {
@@ -259,7 +353,8 @@ impl BridgeClient {
         }
     }
 
-    /// The bridge's key and policy.
+    /// The bridge's key, the Lightning payout service it names, and its
+    /// policy.
     pub async fn status(&self) -> Result<BridgeStatus, ClientError> {
         let response = self
             .http
@@ -267,6 +362,30 @@ impl BridgeClient {
             .get(&self.http.url("status"), MAX_RESPONSE_BYTES)
             .await?;
         parse_status(&body(response)?)
+    }
+
+    /// The post gate of this bridge, read for a withdrawal made at it under
+    /// `bridge_key` ([`parse_withdrawal_status`]).
+    pub async fn withdrawal_gate(
+        &self,
+        bridge_key: &PublicKey,
+    ) -> Result<Option<Gate>, ClientError> {
+        let response = self
+            .http
+            .transport()
+            .get(&self.http.url("status"), MAX_RESPONSE_BYTES)
+            .await?;
+        parse_withdrawal_status(&body(response)?, bridge_key)
+    }
+
+    /// A client of the Lightning payout service this bridge names, on this
+    /// client's transport.
+    pub async fn payout_client(&self) -> Result<PayoutClient, ClientError> {
+        let status = self.status().await?;
+        Ok(PayoutClient::with_transport(
+            &status.lightning,
+            self.http.transport().clone(),
+        ))
     }
 
     /// Claim the post at `post` with its `secret`: the bridge's responses to
@@ -418,6 +537,7 @@ mod tests {
         let status = |extra: serde_json::Value| {
             let mut body = serde_json::json!({
                 "bridge": key,
+                "lightning": "https://example.com/lightning",
                 "depth": 1,
                 "scripts": ["p2wpkh", "p2tr"],
                 "min_value": 1000,
@@ -443,6 +563,243 @@ mod tests {
 
         assert!(matches!(
             status(serde_json::json!({"fees": {"p2wpkh": 110, "p2xyz": 1}})),
+            Err(ClientError::Malformed)
+        ));
+    }
+
+    /// Answers every request with one bridge status naming `lightning`.
+    struct Status {
+        lightning: String,
+    }
+    impl crate::transport::Transport for Status {
+        fn request<'a>(
+            &'a self,
+            _: &'static str,
+            url: &'a str,
+            _: Option<String>,
+            _: Vec<u8>,
+            max_body: usize,
+        ) -> crate::transport::BoxFuture<'a, Result<Response, TransportError>> {
+            self.get(url, max_body)
+        }
+        fn get<'a>(
+            &'a self,
+            _: &'a str,
+            _: usize,
+        ) -> crate::transport::BoxFuture<'a, Result<Response, TransportError>> {
+            let body = serde_json::to_vec(&serde_json::json!({
+                // The secp256k1 generator's x coordinate: a valid key.
+                "bridge": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+                "lightning": self.lightning,
+                "depth": 1,
+                "scripts": ["p2tr"],
+                "min_value": 1000,
+            }))
+            .unwrap();
+            Box::pin(async move {
+                Ok(Response {
+                    status: 200,
+                    body,
+                    date: None,
+                })
+            })
+        }
+        fn post<'a>(
+            &'a self,
+            url: &'a str,
+            _: &'static str,
+            _: Vec<u8>,
+            max_body: usize,
+        ) -> crate::transport::BoxFuture<'a, Result<Response, TransportError>> {
+            self.get(url, max_body)
+        }
+        fn put<'a>(
+            &'a self,
+            url: &'a str,
+            _: &'static str,
+            _: Vec<u8>,
+            max_body: usize,
+        ) -> crate::transport::BoxFuture<'a, Result<Response, TransportError>> {
+            self.get(url, max_body)
+        }
+    }
+
+    /// A status whose Lightning URL is not a service base URL names no
+    /// payout service, so the wallet offers neither way to withdraw; the
+    /// bridge refuses to start with such a URL by the same rule.
+    #[tokio::test]
+    async fn a_status_naming_an_unusable_lightning_url_is_incomplete() {
+        let status = |lightning: &str| {
+            BridgeClient::with_transport(
+                "http://bridge.invalid",
+                std::sync::Arc::new(Status {
+                    lightning: lightning.to_owned(),
+                }),
+            )
+        };
+        let too_long = format!(
+            "https://example.com/{}",
+            "x".repeat(glass_core::service_url::MAX_SERVICE_URL_BYTES)
+        );
+        for url in [
+            "",
+            "127.0.0.1:8160",
+            "https://#payout",
+            "https:///payout",
+            "https://example.com/?q=1",
+            "https://example.com/lightning#payout",
+            // Hosts a browser's URL parser refuses.
+            "http://[1:2]/payout",
+            "http://256.0.0.1/payout",
+            too_long.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    status(url).status().await,
+                    Err(ClientError::Incomplete("Lightning payout service"))
+                ),
+                "{url:?}"
+            );
+        }
+        let named = status("https://example.com/lightning")
+            .status()
+            .await
+            .unwrap();
+        assert_eq!(named.lightning, "https://example.com/lightning");
+    }
+
+    /// The secp256k1 generator's x coordinate, and twice the generator's:
+    /// two valid keys.
+    const KEY: &str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    const OTHER_KEY: &str = "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5";
+
+    fn key(hex: &str) -> PublicKey {
+        PublicKey::from_bytes(digest(hex).unwrap()).unwrap()
+    }
+
+    /// A bridge that drops its Lightning payout service, or names one the
+    /// wallet cannot use, offers no new withdrawal; a withdrawal already
+    /// made there still reads its gate, without the policy too, so a spare
+    /// token or a post can finish it.
+    #[test]
+    fn a_status_without_lightning_gives_an_existing_withdrawal_its_gate() {
+        let gate = serde_json::json!({
+            "issuer": "bridge.test",
+            "epoch": "1",
+            "key": "02aa",
+            "tokens": 3,
+            "require": ["#glass"],
+        });
+        let expected: Gate = serde_json::from_value(gate.clone()).unwrap();
+        let full = serde_json::json!({
+            "bridge": KEY,
+            "lightning": "https://example.com/lightning",
+            "depth": 1,
+            "scripts": ["p2tr"],
+            "min_value": 1000,
+            "gate": gate,
+        });
+        let with = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut status = full.clone();
+            change(&mut status);
+            serde_json::to_vec(&status).unwrap()
+        };
+        assert_eq!(
+            parse_status(&with(&|_| ())).unwrap().gate,
+            Some(expected.clone())
+        );
+        let without_lightning = [
+            with(&|s| {
+                s.as_object_mut().unwrap().remove("lightning");
+            }),
+            with(&|s| s["lightning"] = "".into()),
+            with(&|s| s["lightning"] = "https://#payout".into()),
+            with(&|s| s["lightning"] = 7.into()),
+        ];
+        for body in &without_lightning[..3] {
+            assert!(matches!(
+                parse_status(body),
+                Err(ClientError::Incomplete("Lightning payout service"))
+            ));
+        }
+        // A Lightning URL that is not even a string leaves the status
+        // malformed for a new withdrawal, and unread for an existing one.
+        assert!(matches!(
+            parse_status(&without_lightning[3]),
+            Err(ClientError::Malformed)
+        ));
+        for body in &without_lightning {
+            assert_eq!(
+                parse_withdrawal_status(body, &key(KEY)).unwrap(),
+                Some(expected.clone())
+            );
+        }
+        // Nor does an existing withdrawal read the policy.
+        let no_policy = with(&|s| {
+            let s = s.as_object_mut().unwrap();
+            for field in ["lightning", "depth", "scripts", "min_value"] {
+                s.remove(field);
+            }
+        });
+        assert!(parse_status(&no_policy).is_err());
+        assert_eq!(
+            parse_withdrawal_status(&no_policy, &key(KEY)).unwrap(),
+            Some(expected)
+        );
+        let ungated = with(&|s| {
+            s.as_object_mut().unwrap().remove("gate");
+        });
+        assert_eq!(parse_withdrawal_status(&ungated, &key(KEY)).unwrap(), None);
+    }
+
+    /// An existing withdrawal's acknowledgements are checked under the key
+    /// kept with it, so a status at its bridge's address that names another
+    /// key, or none, gives it no gate to spend a token under.
+    #[test]
+    fn an_existing_withdrawal_refuses_a_status_under_another_key() {
+        let status = |bridge: Option<&str>| {
+            let mut status = serde_json::json!({ "gate": null });
+            if let Some(bridge) = bridge {
+                status["bridge"] = bridge.into();
+            }
+            serde_json::to_vec(&status).unwrap()
+        };
+        for body in [status(Some(OTHER_KEY)), status(Some("")), status(None)] {
+            assert!(matches!(
+                parse_withdrawal_status(&body, &key(KEY)),
+                Err(ClientError::KeyChanged)
+            ));
+        }
+        assert!(matches!(
+            parse_withdrawal_status(&status(Some("zz")), &key(KEY)),
+            Err(ClientError::Malformed)
+        ));
+        assert_eq!(
+            parse_withdrawal_status(&status(Some(KEY)), &key(KEY)).unwrap(),
+            None
+        );
+    }
+
+    /// A status body is read up to the bound the transport reads it to, and
+    /// no further, so the browser's check of it agrees with a withdrawal's.
+    #[test]
+    fn a_status_longer_than_the_wallet_reads_is_refused() {
+        let status = serde_json::to_vec(&serde_json::json!({
+            "bridge": KEY,
+            "lightning": "https://example.com/lightning",
+            "depth": 1,
+            "scripts": ["p2tr"],
+            "min_value": 1000,
+        }))
+        .unwrap();
+        let padded = |len: usize| {
+            let mut body = status.clone();
+            body.resize(len, b' ');
+            body
+        };
+        assert!(parse_status(&padded(MAX_RESPONSE_BYTES)).is_ok());
+        assert!(matches!(
+            parse_status(&padded(MAX_RESPONSE_BYTES + 1)),
             Err(ClientError::Malformed)
         ));
     }

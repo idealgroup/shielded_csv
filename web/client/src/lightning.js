@@ -32,17 +32,24 @@ function lookup(ask, ms) {
 // is the wallet driver's: `call(wallet)` in that wallet's turn, its failure
 // carrying what it made (`paymentOutcome`). `viewOf(wallet)` is the view of
 // the wallet open, read inside a turn.
-// `available` is whether the network names a Lightning payout service.
+// `rails` says whether Withdraw is offered (withdraw.js,
+// `createWithdrawRails`): the Lightning payout service is the one the
+// network's bridge names.
 // `timeout` is how long, in milliseconds, a lookup (`terms`, `address`) is
 // waited for (`LIGHTNING_LOOKUP_MS`).
 // `storage` (localStorage) keeps the intent of each payment whose outcome
 // has not been heard (`pendingIntents`).
-export function createLightning({ serialized, bound, attempt, requireWallet, viewOf, available, endpoint, storage = null, journal = (change) => change(storage), timeout = LIGHTNING_LOOKUP_MS }) {
+export function createLightning({ serialized, bound, attempt, requireWallet, viewOf, rails, storage = null, journal = (change) => change(storage), timeout = LIGHTNING_LOOKUP_MS }) {
   const pending = pendingIntents(journal);
   const answered = new Set();
   return {
-    available,
+    get available() { return rails.available; },
+    // The routing fee cap the payout service the bridge names now quotes
+    // for paying `sats` to `to` (`POST /fee-quote`), the service read
+    // afresh from the bridge's status (`rails.lightning`), as a payment
+    // reads it.
     async quote(to, sats, signal) {
+      const endpoint = await rails.lightning(signal);
       const response = await fetch(endpoint.replace(/\/$/, "") + "/fee-quote", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ to, sats }), signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]), credentials: "omit", redirect: "error",

@@ -106,9 +106,7 @@ impl Nodes {
             marker: String::new(),
             unbound_for_testing: true,
             explorer: None,
-            bridge: None,
-            bridge_key: None,
-            lightning: None,
+            withdraw: None,
             names: None,
         };
         Self {
@@ -2298,6 +2296,32 @@ async fn served(payouts: &Arc<Payouts>) -> String {
     spawn_router(glass_cli::lightning::router(payouts.clone())).await
 }
 
+/// A wallet's `withdraw` setting for the payout service at `lightning`: a
+/// bridge whose status names it, which is how a wallet finds the service.
+async fn withdraw_at(lightning: &str) -> String {
+    let status = serde_json::json!({
+        "bridge": hex::encode(
+            glass_core::claim::withdrawal::BridgeKey::new(
+                secp256k1::SecretKey::from_slice(&[3; 32]).unwrap(),
+            )
+            .public()
+            .to_bytes(),
+        ),
+        "lightning": lightning,
+        "depth": 1,
+        "scripts": ["p2wpkh", "p2wsh", "p2tr"],
+        "min_value": 1000,
+    });
+    spawn_router(axum::Router::new().route(
+        "/status",
+        axum::routing::get(move || {
+            let status = status.clone();
+            async move { axum::Json(status) }
+        }),
+    ))
+    .await
+}
+
 /// A payment whose instructions would not fit in a note is refused with
 /// nothing kept: no record, and no refund address issued, whose mailbox
 /// every later pull would ask the courier about.
@@ -2319,7 +2343,7 @@ async fn a_payment_refused_as_too_long_issues_no_refund_address() {
     let payouts = open(&dir, &s.lnd, &s.pay, &s.clock, Policy::default(), receiving).await;
     let url = served(&payouts).await;
     let network = Network {
-        lightning: Some(url),
+        withdraw: Some(withdraw_at(&url).await),
         ..long
     };
     let invoice = glass_core::testing::lightning_invoice_described(
@@ -2465,7 +2489,7 @@ async fn a_wallet_pays_nothing_to_a_service_whose_request_binds_no_coin() {
     ))
     .await;
     let network = Network {
-        lightning: Some(url),
+        withdraw: Some(withdraw_at(&url).await),
         ..s.nodes.network.clone()
     };
     let mut alice = wallet(&network).await;
@@ -2505,7 +2529,7 @@ async fn an_answer_for_another_lightning_address_is_refused() {
     ))
     .await;
     let network = Network {
-        lightning: Some(url),
+        withdraw: Some(withdraw_at(&url).await),
         ..s.nodes.network.clone()
     };
     let alice = wallet(&network).await;
@@ -2537,7 +2561,7 @@ async fn a_wallet_pays_nothing_through_a_paused_service() {
     let s = setup("paused", Policy::default()).await;
     let url = served(&s.payouts).await;
     let network = Network {
-        lightning: Some(url),
+        withdraw: Some(withdraw_at(&url).await),
         ..s.nodes.network.clone()
     };
     // LND holds a payout carrying a tag of this service's the log does not
@@ -2584,7 +2608,7 @@ async fn a_wallet_pays_an_address_through_the_service_and_checks_the_preimage() 
     let mut s = setup("wallet", Policy::default()).await;
     let url = served(&s.payouts).await;
     let network = Network {
-        lightning: Some(url),
+        withdraw: Some(withdraw_at(&url).await),
         ..s.nodes.network.clone()
     };
     let mut alice = wallet(&network).await;
@@ -2707,7 +2731,7 @@ async fn replacing_an_earlier_backup_keeps_its_lightning_payment_paid() {
     let s = setup("takeover", Policy::default()).await;
     let url = served(&s.payouts).await;
     let network = Network {
-        lightning: Some(url),
+        withdraw: Some(withdraw_at(&url).await),
         backup: s.nodes.network.courier.clone(),
         ..s.nodes.network.clone()
     };
@@ -2776,7 +2800,7 @@ async fn an_address_payment_is_kept_at_a_size_independent_of_its_metadata() {
     let mut s = setup("metadata-size", Policy::default()).await;
     let url = served(&s.payouts).await;
     let network = Network {
-        lightning: Some(url),
+        withdraw: Some(withdraw_at(&url).await),
         ..s.nodes.network.clone()
     };
     let mut alice = wallet(&network).await;
@@ -2855,7 +2879,7 @@ async fn a_signed_payment_whose_answer_was_lost_is_sent_again_and_paid() {
     let s = setup("lost-publisher-answer", Policy::default()).await;
     let url = served(&s.payouts).await;
     let network = Network {
-        lightning: Some(url),
+        withdraw: Some(withdraw_at(&url).await),
         ..s.nodes.network.clone()
     };
     // A publisher that takes the sigil and never answers.
@@ -2958,8 +2982,8 @@ async fn a_payment_is_refreshed_at_the_service_it_was_made_through_only() {
         async { axum::http::StatusCode::NOT_FOUND }
     }))
     .await;
-    let at = |lightning: Option<String>| Network {
-        lightning,
+    let at = |withdraw: Option<String>| Network {
+        withdraw,
         ..s.nodes.network.clone()
     };
     let mut paid = Vec::new();
@@ -2967,7 +2991,7 @@ async fn a_payment_is_refreshed_at_the_service_it_was_made_through_only() {
     for name in ["moved", "unset"] {
         let storage = Shared::default();
         let mut payer = WalletService::create(
-            at(Some(a.clone())),
+            at(Some(withdraw_at(&a).await)),
             ReqwestTransport::shared(),
             Box::new(storage.clone()),
         )
@@ -2992,9 +3016,9 @@ async fn a_payment_is_refreshed_at_the_service_it_was_made_through_only() {
     }
     s.payouts.receive().await;
     pay_out(&s.payouts).await;
-    let reopen = async |storage: &Shared, lightning| {
+    let reopen = async |storage: &Shared, withdraw| {
         WalletService::open(
-            at(lightning),
+            at(withdraw),
             ReqwestTransport::shared(),
             Box::new(storage.clone()),
         )
@@ -3002,7 +3026,7 @@ async fn a_payment_is_refreshed_at_the_service_it_was_made_through_only() {
         .unwrap()
     };
     // Configured with B now: A is asked, B never.
-    let mut moved = reopen(&storages[0], Some(b.clone())).await;
+    let mut moved = reopen(&storages[0], Some(withdraw_at(&b).await)).await;
     let payments = moved.refresh_lightning().await.unwrap();
     assert!(
         matches!(payments[0].state, LightningState::Paid { .. }),
@@ -3356,7 +3380,7 @@ async fn a_lightning_payment_cut_short_or_unsaved_is_never_paid_twice_or_left_un
     let mut s = setup("interrupted", Policy::default()).await;
     let url = served(&s.payouts).await;
     let network = Network {
-        lightning: Some(url),
+        withdraw: Some(withdraw_at(&url).await),
         ..s.nodes.network.clone()
     };
     let storage = Committing {
@@ -3456,7 +3480,7 @@ async fn a_payout_state_that_could_not_be_saved_is_not_kept() {
     let backups =
         Arc::new(CourierStore::open(s.dir.join("backups"), CourierLimits::default()).unwrap());
     let network = Network {
-        lightning: Some(url),
+        withdraw: Some(withdraw_at(&url).await),
         backup: Some(glass_node::testing::spawn_courier(backups.clone()).await),
         ..s.nodes.network.clone()
     };
@@ -3650,7 +3674,7 @@ async fn a_retry_under_its_intent_after_a_reopen_pays_once() {
     let mut s = setup("reopened-retry", Policy::default()).await;
     let url = served(&s.payouts).await;
     let network = Network {
-        lightning: Some(url),
+        withdraw: Some(withdraw_at(&url).await),
         ..s.nodes.network.clone()
     };
     let storage = Committing {
@@ -3726,7 +3750,7 @@ async fn a_lightning_payment_cut_short_leaves_no_note_and_keeps_its_withdrawal()
     let mut s = setup("cut-short", Policy::default()).await;
     let url = served(&s.payouts).await;
     let network = Network {
-        lightning: Some(url),
+        withdraw: Some(withdraw_at(&url).await),
         ..s.nodes.network.clone()
     };
     // A publisher that takes the connection and never answers.
@@ -3856,7 +3880,7 @@ async fn a_recorded_retry_pays_after_the_service_restarts() {
     // A publisher that takes the connection and never answers.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let paying = Network {
-        lightning: Some(original_url.clone()),
+        withdraw: Some(withdraw_at(&original_url).await),
         publisher: format!("http://{}", silent.local_addr().unwrap()),
         ..s.nodes.network.clone()
     };
@@ -3945,7 +3969,7 @@ async fn a_recorded_retry_pays_after_the_service_restarts() {
     .await;
     let mut alice = WalletService::open(
         Network {
-            lightning: Some(other_url.clone()),
+            withdraw: Some(withdraw_at(&other_url).await),
             ..s.nodes.network.clone()
         },
         ReqwestTransport::shared(),
@@ -3973,7 +3997,7 @@ async fn a_recorded_retry_pays_after_the_service_restarts() {
     *status.lock().unwrap() = second.status();
     let mut alice = WalletService::open(
         Network {
-            lightning: Some(other_url),
+            withdraw: Some(withdraw_at(&other_url).await),
             ..s.nodes.network.clone()
         },
         ReqwestTransport::shared(),
@@ -5314,7 +5338,7 @@ async fn a_withdrawal_is_the_same_in_either_letter_case() {
 /// A wallet with 50 000 sats on a network whose payout service is `s`'s.
 async fn cli_payer(s: &Setup) -> WalletService {
     let network = Network {
-        lightning: Some(served(&s.payouts).await),
+        withdraw: Some(withdraw_at(&served(&s.payouts).await).await),
         ..s.nodes.network.clone()
     };
     let mut alice = wallet(&network).await;

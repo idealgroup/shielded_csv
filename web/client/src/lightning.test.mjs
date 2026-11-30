@@ -74,7 +74,7 @@ function sdkWallet(identity, { pay, instance = "copy-1" } = {}) {
 
 test("terms name the view of the wallet that gave them, and a payment goes through the Lightning payout service with no token", async () => {
   const installed = { wallet: sdkWallet("wallet-a") };
-  const lightning = createLightning({ ...turns(installed), available: true });
+  const lightning = createLightning({ ...turns(installed), rails: { available: true } });
   const terms = await lightning.terms(viewAt("wallet-a"));
   assert.equal(terms.view, viewAt("wallet-a"));
   assert.equal(terms.network, "signet");
@@ -111,7 +111,7 @@ test("a payment whose outcome was never heard is asked again under its intent, a
   const intents = [];
   // The first attempt's answer is lost: the tab reloads while it is out.
   const lost = sdkWallet("wallet-a", { pay: () => new Promise(() => {}) });
-  const first = createLightning({ ...turns({ wallet: lost }), available: true, storage });
+  const first = createLightning({ ...turns({ wallet: lost }), rails: { available: true }, storage });
   const started = Promise.withResolvers();
   const originalPay = lost.pay_lightning;
   lost.pay_lightning = (...args) => { started.resolve(); return originalPay(...args); };
@@ -120,7 +120,7 @@ test("a payment whose outcome was never heard is asked again under its intent, a
   intents.push(lost.calls[0][4]);
 
   const reloaded = sdkWallet("wallet-a");
-  const second = createLightning({ ...turns({ wallet: reloaded }), available: true, storage });
+  const second = createLightning({ ...turns({ wallet: reloaded }), rails: { available: true }, storage });
   // Other terms, or another wallet's, are another payment.
   await second.pay(viewAt("wallet-a"), "bob@pay.test", 6, METADATA);
   intents.push(reloaded.calls.at(-1)[4]);
@@ -141,7 +141,7 @@ test("a payment whose outcome was never heard is asked again under its intent, a
   for (const [pay, kept] of [[review, true], [refused, false]]) {
     const store = memoryStorage();
     const wallet = sdkWallet("wallet-a", { pay });
-    const lightning = createLightning({ ...turns({ wallet }), available: true, storage: store });
+    const lightning = createLightning({ ...turns({ wallet }), rails: { available: true }, storage: store });
     await assert.rejects(lightning.pay(viewAt("wallet-a"), "lntbs1invoice", 5));
     await assert.rejects(lightning.pay(viewAt("wallet-a"), "lntbs1invoice", 5));
     const sends = wallet.calls.filter(([call]) => call === "pay");
@@ -155,7 +155,7 @@ test("reload during shared wallet save recovers the debit even after the address
   const wallet = sdkWallet("wallet-a");
   const stalled = createLightning({
     ...turns({ wallet }, { serialized: async (turn) => { await turn(); committed.resolve(); await new Promise(() => {}); } }),
-    available: true, storage,
+    rails: { available: true }, storage,
   });
   stalled.pay(viewAt("wallet-a"), "bob@pay.test", 5, METADATA);
   await committed.promise;
@@ -163,7 +163,7 @@ test("reload during shared wallet save recovers the debit even after the address
   const journal = storage.getItem("glass_lightning_pending");
   for (const value of ["wallet-a", "bob@pay.test", METADATA]) assert.ok(!journal.includes(value));
   wallet.lightning_payments = async () => [{ intent, payment: 7, state: "sending" }];
-  const resumed = createLightning({ ...turns({ wallet }), available: true, storage });
+  const resumed = createLightning({ ...turns({ wallet }), rails: { available: true }, storage });
   const payment = await resumed.pay(viewAt("wallet-a"), "BOB@pay.test", 5, "new details");
   assert.equal(payment.payment, 7);
   assert.equal(payment.recovered, true);
@@ -176,7 +176,7 @@ test("reload during shared wallet save recovers the debit even after the address
 
 test("changed details need a separate authorization while a previous outcome is unknown", async () => {
   const wallet = sdkWallet("wallet-a", { pay: () => { throw Object.assign(new Error("interrupted"), { reviewPayment: true }); } });
-  const lightning = createLightning({ ...turns({ wallet }), available: true, storage: memoryStorage() });
+  const lightning = createLightning({ ...turns({ wallet }), rails: { available: true }, storage: memoryStorage() });
   await assert.rejects(lightning.pay(viewAt("wallet-a"), "bob@pay.test", 5, METADATA));
   const intent = wallet.calls[0][4];
   await assert.rejects(lightning.pay(viewAt("wallet-a"), "bob@pay.test", 5, "changed"), (e) => e.earlierIntent === intent && e.paymentOutcome === "not-made");
@@ -190,7 +190,7 @@ test("changed details need a separate authorization while a previous outcome is 
 test("journal write failures stop before spending", async () => {
   const wallet = sdkWallet("wallet-a");
   const storage = { ...memoryStorage(), setItem() { throw new Error("full"); } };
-  const lightning = createLightning({ ...turns({ wallet }), available: true, storage });
+  const lightning = createLightning({ ...turns({ wallet }), rails: { available: true }, storage });
   await assert.rejects(lightning.pay(viewAt("wallet-a"), "bob@pay.test", 5, METADATA), (e) => /full/.test(e.message) && e.paymentOutcome === "not-made");
   assert.deepEqual(wallet.calls, []);
 });
@@ -201,7 +201,7 @@ test("a slow payout service holds up no other wallet call while statuses are ask
   installed.wallet.lightning_statuses = () => new Promise((resolve) => { answer = resolve; });
   const turn = turns(installed);
   const { serialized } = turn;
-  const lightning = createLightning({ ...turn, available: true });
+  const lightning = createLightning({ ...turn, rails: { available: true } });
   const listing = lightning.list(viewAt("wallet-a"), true);
   // Another call runs in its turn while the service has not answered.
   assert.equal(await serialized(() => "ran"), "ran");
@@ -219,7 +219,7 @@ test("a slow payout service holds up no other wallet call while statuses are ask
 
 test("an address resolves through the Lightning payout service with its description", async () => {
   const installed = { wallet: sdkWallet("wallet-a") };
-  const lightning = createLightning({ ...turns(installed), available: true });
+  const lightning = createLightning({ ...turns(installed), rails: { available: true } });
   const payee = await lightning.address("refund@lnurl.mutinynet.com");
   assert.equal(payee.description, "Sats for refund");
   assert.equal(payee.metadata, METADATA);
@@ -229,7 +229,7 @@ test("an address resolves through the Lightning payout service with its descript
 
 test("an answer for another Lightning address than the one asked is refused", async () => {
   const installed = { wallet: { ...sdkWallet("wallet-a"), lightning_address: async () => ({ address: "mallory@example.com", min_msat: 1000, max_msat: 5000000, metadata: METADATA }) } };
-  const lightning = createLightning({ ...turns(installed), available: true });
+  const lightning = createLightning({ ...turns(installed), rails: { available: true } });
   await assert.rejects(lightning.address("bob@example.com"), /another address/);
   // The address kept is the one asked, in its canonical case.
   installed.wallet.lightning_address = async (name) => ({ address: name.toUpperCase(), min_msat: 1000, max_msat: 5000000, metadata: METADATA });
@@ -243,7 +243,7 @@ const settlesSoon = (promise) => Promise.race([promise.then(() => true), new Pro
 test("a lookup under way holds no wallet turn: a call queued meanwhile runs first", async () => {
   const installed = { wallet: sdkWallet("wallet-a") };
   const turn = turns(installed);
-  const lightning = createLightning({ ...turn, available: true });
+  const lightning = createLightning({ ...turn, rails: { available: true } });
   const answer = Promise.withResolvers();
   installed.wallet.lightning_address = () => answer.promise;
   const terms = Promise.withResolvers();
@@ -268,7 +268,7 @@ test("terms asked while the wallet is replaced are refused, never given for the 
   const a = sdkWallet("wallet-a");
   const installed = { wallet: a };
   const turn = turns(installed);
-  const lightning = createLightning({ ...turn, available: true });
+  const lightning = createLightning({ ...turn, rails: { available: true } });
   const answer = Promise.withResolvers();
   a.lightning_terms = () => answer.promise;
   const asked = lightning.terms(viewAt("wallet-a"));
@@ -299,7 +299,7 @@ test("a lookup the Lightning payout service does not answer is given up at its d
     let turnsTaken = 0;
     const queue = queued();
     const serialized = (fn) => { turnsTaken += 1; return queue(fn); };
-    const lightning = createLightning({ ...turns(installed, { serialized }), available: true, timeout: 10 });
+    const lightning = createLightning({ ...turns(installed, { serialized }), rails: { available: true }, timeout: 10 });
     const address = Promise.withResolvers();
     const terms = Promise.withResolvers();
     installed.wallet.lightning_address = () => address.promise;
@@ -324,7 +324,7 @@ test("a payment queued behind a restore does not spend from the replacement wall
   const b = sdkWallet("wallet-b");
   const installed = { wallet: a };
   const turn = turns(installed);
-  const lightning = createLightning({ ...turn, available: true });
+  const lightning = createLightning({ ...turn, rails: { available: true } });
   const { view } = await lightning.terms(viewAt("wallet-a"));
   a.calls.length = 0;
   const restore = turn.serialized(async () => { installed.wallet = b; });
@@ -350,17 +350,17 @@ test("a failed payment says what it made", async () => {
   const said = (outcome) => () => { throw Object.freeze(Object.assign(new Error("refused"), { paymentOutcome: outcome })); };
   for (const [pay, made] of [[refusal, "not-made"], [madeThenFailed, "made"], [named, "made"], [review, "unknown"], [said("not-made"), "not-made"], [said("made"), "made"], [said("unknown"), "unknown"]]) {
     const installed = { wallet: sdkWallet("wallet-a", { pay }) };
-    const lightning = createLightning({ ...turns(installed), available: true });
+    const lightning = createLightning({ ...turns(installed), rails: { available: true } });
     await assert.rejects(lightning.pay(viewAt("wallet-a"), "lntbs1invoice", 5), (e) => e.paymentOutcome === made);
   }
   // The binding's own error is left as it was, its fields carried over.
   const installed = { wallet: sdkWallet("wallet-a", { pay: refusal }) };
-  const lightning = createLightning({ ...turns(installed), available: true });
+  const lightning = createLightning({ ...turns(installed), rails: { available: true } });
   await assert.rejects(lightning.pay(viewAt("wallet-a"), "lntbs1invoice", 5), (e) => e.publisherCode === "X" && /not in the ledger yet/.test(e.message));
   // A history that cannot be read leaves the outcome unknown.
   const unreadable = sdkWallet("wallet-a", { pay: refusal });
   unreadable.history = () => { throw new Error("locked"); };
-  await assert.rejects(createLightning({ ...turns({ wallet: unreadable }), available: true }).pay(viewAt("wallet-a"), "lntbs1invoice", 5), (e) => e.paymentOutcome === "unknown");
+  await assert.rejects(createLightning({ ...turns({ wallet: unreadable }), rails: { available: true } }).pay(viewAt("wallet-a"), "lntbs1invoice", 5), (e) => e.paymentOutcome === "unknown");
 });
 
 test("Lightning prefixes choose the signed-invoice parser without accepting Glass requests", () => {
@@ -413,4 +413,32 @@ test("Activity says where each Lightning payment stands, and follows the open on
   assert.equal(lightningMemo({ ...address, state: "kept", reason: "no refund request" }), "The service holds your coins and could not return them: no refund request");
   for (const state of ["recorded", "sending", "refunding", "lost", "kept"]) assert.equal(openLightning(state), true, state);
   for (const state of ["paid", "refunded"]) assert.equal(openLightning(state), false, state);
+});
+
+// A routing fee quote is asked of the payout service the bridge's status
+// names when it is asked (`rails.lightning`), as a payment reads it there:
+// the network names no service of its own.
+test("a routing fee quote is asked of the service the bridge names", async () => {
+  const asked = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    asked.push({ url, body: JSON.parse(options.body) });
+    return Response.json({ fee_cap_sats: 3 });
+  };
+  try {
+    const signals = [];
+    const rails = { available: true, lightning: async (signal) => (signals.push(signal), "https://pay.test/lightning/") };
+    const lightning = createLightning({ ...turns({ wallet: sdkWallet("wallet-a") }), rails });
+    const signal = new AbortController().signal;
+    assert.equal(await lightning.quote("bob@example.com", 2000, signal), 3);
+    assert.deepEqual(asked, [{ url: "https://pay.test/lightning/fee-quote", body: { to: "bob@example.com", sats: 2000 } }]);
+    assert.deepEqual(signals, [signal], "the bridge is asked under the quote's own signal");
+    // A bridge that names no usable service gives no quote, and no service
+    // is asked.
+    const unnamed = createLightning({ ...turns({ wallet: sdkWallet("wallet-a") }), rails: { available: true, lightning: async () => { throw new Error("The bridge names no usable Lightning payout service"); } } });
+    await assert.rejects(unnamed.quote("bob@example.com", 2000, signal), /names no usable Lightning payout service/);
+    assert.equal(asked.length, 1);
+  } finally {
+    globalThis.fetch = original;
+  }
 });

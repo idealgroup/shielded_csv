@@ -2692,9 +2692,7 @@ mod tests {
             marker: String::new(),
             unbound_for_testing: true,
             explorer: None,
-            bridge: None,
-            bridge_key: None,
-            lightning: None,
+            withdraw: None,
             names: None,
         };
         let today = tokens::day_of(now());
@@ -2763,9 +2761,7 @@ mod tests {
             marker: String::new(),
             unbound_for_testing: true,
             explorer: None,
-            bridge: None,
-            bridge_key: None,
-            lightning: None,
+            withdraw: None,
             names: None,
         };
         let section = FaucetSection {
@@ -2894,9 +2890,7 @@ mod tests {
             marker: String::new(),
             unbound_for_testing: true,
             explorer: None,
-            bridge: None,
-            bridge_key: None,
-            lightning: None,
+            withdraw: None,
             names: None,
         };
         let section = FaucetSection {
@@ -3163,9 +3157,7 @@ mod tests {
             marker: String::new(),
             unbound_for_testing: true,
             explorer: None,
-            bridge: None,
-            bridge_key: None,
-            lightning: None,
+            withdraw: None,
             names: None,
         };
         let section = FaucetSection {

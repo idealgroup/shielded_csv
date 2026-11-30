@@ -3497,8 +3497,32 @@ account relations are untouched; the wallet keeps the opening beside the
 payment (`Wallet::withdrawals`, in the keyfile and the backup: the script is
 the user's choice, so nothing re-derives it from the seed).
 
-Before the coin is made the wallet fetches the bridge's policy
-(`GET /status`), checks that the bridge's key is the pinned `bridge_key`, and
+A wallet has one withdrawal setting, `Network::withdraw` (`--withdraw` or
+`[wallet] withdraw`, else `[bridge] addr`, in the CLI; `withdraw` in the
+browser's `network.json`): the bridge's address. The bridge's `GET /status`
+names the two things the wallet withdraws with, its own key and the URL of
+the Lightning payout service ([Lightning payments](#lightning-payments)), and
+a bridge does not start without a service to name. An answer that lacks
+either is refused for both (`bridge::ClientError::Incomplete`), before
+anything is spent: withdrawing offers Bitcoin and Lightning, or neither.
+
+The wallet does not pin the bridge's key in its settings. The status is
+unsigned, so the key is whatever the configured address answers over its
+transport, as the policy and the Lightning URL are: a party who controls
+that address, or the connection to it, can name a key and a payout service
+of its own for a new withdrawal, and a wallet that withdrew there would hold
+that party's acknowledgement for a coin the real bridge never saw. What the
+wallet does keep is the bridge's address and the key it was told, with the
+withdrawal (`Withdrawal::bridge` and `Withdrawal::bridge_key`, in the keyfile
+and the backup, from format 46), saved with the coin before it is published.
+A withdrawal belongs to that bridge from then on: its claim, with the opening
+and any withdrawal token, is handed to the saved address on every retry and
+asked after there on every poll, so a wallet pointed at another bridge later
+hands that one nothing of an earlier withdrawal. Every acknowledgement of the
+claim is checked against the saved key, whatever the address reports by then.
+
+Before the coin is made the wallet fetches the bridge's status
+(`GET /status`), and
 checks the script's type and the amount against the policy and the script's
 dust limit: a coin to a script the bridge will not pay is spent and unpayable,
 like a deposit with a malformed `OP_RETURN`. The policy's minimum already
@@ -3541,7 +3565,7 @@ bridge (`POST /claims`; `WalletService::claim_withdrawal`), so the wallet may
 go offline: the bridge completes the proof itself once the sigil lands, as a
 payee does. The bridge's acknowledgement, its signature over the coin's
 **withdrawal key** `H(0x0f ‖ identifier ‖ recipient ‖ amount_le)`, is checked
-under `bridge_key` and kept; the payment is marked `Delivered`, as a payee's
+under the key kept with the withdrawal and kept; the payment is marked `Delivered`, as a payee's
 coin is on delivery. A wallet that held no receipt, or could not reach the
 bridge, claims later with the proof once ratcheted (`wallet withdrawals` does
 so for every unclaimed withdrawal). The wallet's own `ratchet` is independent
@@ -3550,7 +3574,7 @@ of the claim, as for any payment.
 `WalletService::refresh_withdrawals` asks the bridge where each claimed
 withdrawal stands (`GET /claims/{key}`). Before recording an outcome it checks
 that the returned key is the requested withdrawal's and verifies the returned
-acknowledgement under the pinned `bridge_key`. A wrong key or invalid
+acknowledgement under the key kept with the withdrawal. A wrong key or invalid
 acknowledgement is a hard error and leaves that withdrawal retryable, including
 after reload. A payout reply from polling or claim submission must also match
 the withdrawal's key, script and amount. A mismatch returns
@@ -3638,8 +3662,36 @@ current policy.
 Unpaid-claim replacement reuses the existing claimed-log encoding. The
 recovery changes introduce no additional hash preimage, consensus rule, or
 keyfile encoding change.
-The CLI's `wallet withdrawals` refreshes outcomes before selecting retries,
-including acknowledged, expired and rejected claims.
+The CLI's `wallet withdrawals`, and the browser wallet's `withdrawals`,
+refresh outcomes before selecting retries. They then claim only what needs
+claiming (`WalletService::withdrawals_to_claim`, which both call): a
+withdrawal the bridge has not acknowledged, an expired or rejected attempt to
+replace, and an acknowledged one whose bridge answered the poll that it holds
+no claim of it (`WalletService::poll_withdrawals` names those). Such a one
+keeps its acknowledgement, and reads as acknowledged, while it is handed over
+again; one whose new claim fails is named again by the next poll, and the
+browser follows an acknowledged withdrawal closely, so it is retried until
+its bridge holds it. An acknowledged claim the
+poll found held, under the saved key, stands while its payout is pending and
+is not sent again, so a bridge refusing claim requests then cannot make the
+command report a claim it holds as not handed over. Each withdrawal is polled
+and claimed at the bridge it was made at, so a bridge that is out of reach or
+answers wrongly holds up no other: the claims at every bridge are still made,
+and that bridge's error is returned after them, so the command fails. Its own
+acknowledged withdrawals keep the outcome they had, none, and are not claimed
+again: the poll just failed there, and nothing is re-signed on what it did
+not say. A failure
+of the wallet or its storage while refreshing stops the command before any
+claim; the browser's `withdrawals` goes on past it as past a failed poll,
+with nothing found unheld, and makes the other claims. A claim that is not handed over (the bridge out of reach or refusing
+it, a wrong acknowledgement, a failed save) fails the command too, after the
+other claims are tried: every such claim is reported on its own line as it
+goes, and the error returned is the first to occur, the polling's if it
+failed, else the first claim's. A claim not made because its payment has no
+handoff yet (`NoReceipt` or `NotFinalised`: published without a receipt
+held, and not ratcheted on) is reported as waiting and does not fail the
+command: `withdraw` leaves a claim so, for a later `withdrawals` once the
+payment is published or ratcheted, and nothing has gone wrong.
 `WalletService::claim_withdrawal` re-publishes an expired or rejected pending
 finalisation through the usual authenticated death check;
 only a verified bridge acknowledgement clears an old unpaid outcome. Failed
@@ -3703,7 +3755,9 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
-format 45, which records [tips and escrow recovery](#names-and-tips), on
+format 46, which keeps with each withdrawal the address and key of the bridge
+it was made for on top of format 45. Format 45 records [tips and escrow
+recovery](#names-and-tips) on
 format 44, which adds the approved routing fee cap of each Lightning payment to
 format 43. Format 43 holds consensus version 23's account records, sent coins and
 finalisations, and keeps what format 42 added: the notes sent and received
@@ -3758,11 +3812,55 @@ of every token a withdrawal was given stays with it for good
 wallet, a restored one included, can say which of its tokens are used. If the
 bridge refuses it as spent or not its own, the coin is already made and the
 claim stays retryable: `claim_withdrawal_with` makes it with another token.
+That token must be of the gate of the bridge the withdrawal was made for,
+which need not be the one `withdraw` names now: a token of another bridge's
+gate would only be refused there, and kept with the withdrawal all the same.
+`WalletService::withdrawal_bridge_gate` reads that bridge's gate from its
+status as a withdrawal already made reads it (`bridge::parse_withdrawal_status`):
+the coin is spent and needs only the claim and token endpoints, so a status
+without a usable Lightning payout service, or whose policy does not parse,
+still gives its gate, where a new withdrawal would refuse it. The status must
+name the key kept with the withdrawal, though: one naming another key, or
+none, is refused (`bridge::ClientError::KeyChanged`), since every
+acknowledgement of the claim is checked under the kept key and a token spent
+on a claim the wallet would not accept from that bridge is spent for nothing.
+`withdrawal_tokens_for` claims a post there; the browser
+wallet's `withdrawals` offers a replacement token to one named withdrawal
+only, and reports each withdrawal's `bridge` so the token offered is one
+kept for that bridge's gate ([web app](../web/README.md#withdraw)).
 The CLI has `wallet withdrawal-code`, `wallet withdrawal-tokens <post>` and
 `wallet withdraw --token <hex>`; `wallet withdrawals --token <hex> [--payment
 <id>]` gives a replacement token to a withdrawal the bridge has not
-acknowledged (the one named, or the oldest), since repeating `withdraw` would
-make another coin.
+acknowledged, since repeating `withdraw` would make another coin. Without
+`--payment` the code and tokens are of the bridge `withdraw` names, for new
+withdrawals; with `--payment <id>`, `withdrawal-code` and `withdrawal-tokens`
+read the gate of, and claim the post at, the bridge withdrawal `<id>` was
+made at (`withdrawal_bridge_gate`, `withdrawal_tokens_for`), which is where
+its replacement token must come from. A token is bare hex, and the CLI
+cannot tell which bridge's gate it is of, so it does not guess: `withdrawals
+--token` goes to the withdrawal named, or, with none named, to the oldest
+unacknowledged one only while all the unacknowledged withdrawals are at one
+bridge (the same address and key) and that bridge is the one `withdraw`
+names, the one a token got without `--payment` is of (addresses compared
+but for trailing slashes; with no `withdraw` set, never). Otherwise it is
+refused before any claim, the candidates and their bridges named, with both
+commands to run with `--payment`, and the token is saved with none. Named or
+not, the token is also refused before any claim, unused and kept unspent,
+unless the status of the withdrawal's bridge names the key kept with it
+(`withdrawal_bridge_gate`): a bridge at the same address under another key
+would spend the token on a claim whose acknowledgement the wallet then
+refuses. The CLI makes this check itself, just before the claim; the browser
+reaches `claim_withdrawal_with` only after reading the same gate for the same
+withdrawal. It is a check before sending, not an atomic one: a bridge that
+changes its key between the check and the claim still gets the token. The
+CLI's hints after a claim refused for its token name both commands with the
+withdrawal's `--payment`. Since every withdrawal carries its own bridge,
+`wallet withdrawals` (polling, claiming, and `--token --payment`) and
+`withdrawal-code`/`withdrawal-tokens --payment` work with no `withdraw`
+set, so a wallet that stopped naming a bridge still recovers the
+withdrawals it made there; a new withdrawal, and the code and tokens for
+one, need `withdraw`. The browser follows withdrawals only while `withdraw`
+is set.
 
 What a successful withdrawal demonstrates has the same limits as a payment:
 the coin's account validity rests on the PCD stub
@@ -3778,10 +3876,19 @@ the acknowledgement and the coin are its evidence of an unpaid claim.
 ## Lightning payments
 
 A wallet pays Lightning through the network's payout service (`glass lightning`,
-[API](../API.md#lightning-payout-service)), named by `Network::lightning`
-(`--lightning` or `[wallet] lightning`, else `[lightning] addr`, in the CLI;
-`lightning` in the browser's `network.json`). Starting a new Lightning payment
-requires this setting. The service
+[API](../API.md#lightning-payout-service)), which the bridge at
+`Network::withdraw` names in its status ([withdrawals](#withdrawals)): the
+wallet asks the bridge for it before each new Lightning payment and each
+lookup of the service's terms, a Lightning address's or a routing fee quote,
+and has no setting
+for the service itself. A status whose URL is not a service base URL
+(`glass_core::service_url::is_service_url`: `http` or `https`, a host, no
+query or fragment, at most 2048 bytes, and parsed by the WHATWG URL rules a
+browser follows, so a host a browser refuses, such as `[1:2]` or
+`256.0.0.1`, is none) names no service, and the bridge refuses to start
+with one by the same rule. The browser wallet offers Withdraw only for a
+status this reading accepts (`GlassWallet.usable_bridge_status`). A new payment keeps the URL it was told, and is
+asked about and retried there only. The service
 runs a Glass wallet of its own and an LND node; what it pays is an ordinary
 Glass payment to it, so there is no Lightning-specific opening, claim or
 bridge state.
@@ -4734,6 +4841,10 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
+Wallet keyfile and backup format 46 keeps, with each withdrawal, the address
+and key of the bridge it was made for ([withdrawals](#withdrawals)); a format 45
+keyfile or backup is refused as older, like every earlier one.
+
 Wallet keyfile and backup format 45 adds the escrow records of tips to X
 handles, one per tip with its coin, the count of escrow accounts
 opened and the coins of lost take-back sweeps, the bundles kept for
@@ -4807,7 +4918,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 45.
+record and require format 46.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

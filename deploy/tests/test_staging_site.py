@@ -38,7 +38,7 @@ class StagingSite(unittest.TestCase):
         for key, path in [('publisher', 'publisher'), ('vrpc', 'vrpc'), ('archive', 'archive'),
                           ('courier', 'courier'), ('validator_url', 'validator'),
                           ('explorer_api', 'explorer-api'),
-                          ('bridge', 'bridge'), ('captcha', 'create'), ('metrics', 'metrics')]:
+                          ('withdraw', 'bridge'), ('captcha', 'create'), ('metrics', 'metrics')]:
             self.assertEqual(network[key], f'https://staging.example.org/{path}')
         self.assertEqual(network['faucet'], 'https://faucet.staging.example.org/faucet')
         self.assertEqual(network['faucet_page'], 'https://faucet.staging.example.org/')
@@ -55,11 +55,16 @@ class StagingSite(unittest.TestCase):
         # Each pinned key is the one its section of the config sets. Under
         # validator sequencing the validator is the publisher, so there is
         # no publisher key of its own.
-        for key, section in [('validator', 'validator'), ('bridge_key', 'bridge')]:
+        for key, section in [('validator', 'validator')]:
             body = config.split(f'\n[{section}]\n', 1)[1].split('\n[', 1)[0]
             self.assertIn(f'pubkey = "{network[key]}"', body)
         self.assertNotIn('publisher_key', network)
-        self.assertEqual(len({network['validator'], network['bridge_key']}), 2)
+        # The app names the bridge alone: the bridge's status names its key
+        # and the Lightning payout service, which the config gives it.
+        for key in ['bridge', 'bridge_key', 'lightning']:
+            self.assertNotIn(key, network)
+        bridge = config.split('\n[bridge]\n', 1)[1].split('\n[', 1)[0]
+        self.assertIn('lightning = "https://DEPLOY_HOST/lightning"', bridge)
         # No address of the checked-in local file survives.
         self.assertNotIn('127.0.0.1', json.dumps(network))
 
@@ -86,7 +91,7 @@ class StagingSite(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         _, plain = self.build()
         self.assertEqual(network['marker'], marker)
-        for key in ['sequencing', 'validator', 'bridge_key', 'faucet', 'faucet_page']:
+        for key in ['sequencing', 'validator', 'withdraw', 'faucet', 'faucet_page']:
             self.assertEqual(network[key], plain[key], key)
         # A setting that is there but cannot be read stops the build, for
         # the defaulted identity settings and the required ones alike.

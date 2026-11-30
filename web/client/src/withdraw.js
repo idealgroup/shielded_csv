@@ -1,3 +1,5 @@
+import { newIntentId } from "./payment-intent.js";
+
 // Withdrawing to Bitcoin from Send (web/README.md, Withdraw): what is kept
 // in this browser for it, and the words shown. The wallet (client-wallet.js)
 // does the withdrawing; main.jsx draws it.
@@ -7,6 +9,142 @@
 // and the bridge answers the same post with the same tokens every time, so
 // all this browser has to keep is the post's address and how many of its
 // tokens it has used.
+
+// Whether Withdraw is offered. The network names one place to withdraw
+// (`withdraw` in network.json, the bridge's address at `url`), and the
+// bridge's status names the two ways: its own key, for Bitcoin, and the
+// Lightning payout service. Withdraw always offers both, so:
+//
+// - no `url`: nothing is offered;
+// - the bridge answered with a status the wallet refuses, one without its
+//   key or without a usable Lightning payout service URL: nothing is
+//   offered. `usable(body)` decides, given the status as the bridge sent
+//   it: the wallet's own reading of a status (`usable_bridge_status` in
+//   the wasm), so Withdraw is offered for no status a withdrawal would
+//   refuse. Without `usable` nothing counts as usable;
+// - the bridge answered with more than the wallet reads of a status
+//   ([`MAX_BRIDGE_STATUS_BYTES`]): nothing is offered either, since every
+//   withdrawal would refuse it. The body is read only that far, never
+//   whole;
+// - the bridge has not answered, could not be reached, or sent no JSON, or
+//   its body could not be read within that bound (a response with no
+//   stream), or `usable` could not be had (the wasm did not load):
+//   Withdraw stays, and
+//   each way says so itself when it is used (the wallet asks the bridge
+//   again for every withdrawal and refuses an answer without both).
+//
+// `available` says whether a new withdrawal may start. `configured` says
+// only that the network names a bridge: withdrawals already made are
+// followed and claimed (Activity's check) whenever it does, whatever the
+// status said, since a spent coin is recovered through the claim endpoints
+// of the bridge it was made for, at the address and under the key kept with
+// it, which need neither the Lightning payout service nor the policy (the
+// wallet reads only the gate there, from a status that names the key kept
+// with the withdrawal).
+//
+// `check()` asks the bridge once, within `timeout` milliseconds, and never
+// throws; `subscribe(fn)` hears a change of `available`. `recheck()` asks
+// again only while Withdraw is not offered, and at most once in
+// [`WITHDRAW_RECHECK_MS`]: an answer the wallet refused may have come from
+// a bridge since put right (one being replaced as the page loaded, say),
+// and without it Withdraw would stay away until the page was loaded again.
+// The page calls it when it is shown again and with Activity's checks. `lightning(signal)`
+// asks the bridge afresh, within `timeout` or until `signal` aborts, for the
+// Lightning payout service's URL its status names, and throws, with a reason
+// to show, unless the status is one `usable` accepts: what a routing fee
+// quote is asked of (lightning.js), the service a payment then reads from
+// the bridge's status too.
+export const WITHDRAW_CHECK_MS = 10_000;
+export const WITHDRAW_RECHECK_MS = 60_000;
+
+// Most of a bridge's `/status` the wallet reads: `MAX_RESPONSE_BYTES` in
+// crates/wallet/src/bridge.rs, which every withdrawal reads the status
+// under and `usable_bridge_status` refuses a longer body by. The two are
+// kept equal (withdraw-wasm.test.mjs checks the compiled wallet agrees).
+export const MAX_BRIDGE_STATUS_BYTES = 64 * 1024;
+
+// `response`'s body as text, or null if it is longer than `limit` bytes,
+// counted as the wallet counts them (after any content encoding). Read from
+// its stream, which is cancelled once past the limit, so a long body is
+// never held whole. A response with no stream is not read at all and this
+// throws: reading it would buffer the whole body before it could be
+// measured, and a declared length says nothing of an encoded body's size.
+// `check()` then counts the bridge as not having answered.
+export async function boundedText(response, limit) {
+  const reader = response.body?.getReader?.();
+  if (!reader) throw new Error("the response's body cannot be read within a bound");
+  const chunks = [];
+  let length = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    length += value.byteLength;
+    if (length > limit) {
+      reader.cancel().catch(() => {});
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(length);
+  let at = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
+export function createWithdrawRails({ url, fetch = globalThis.fetch, timeout = WITHDRAW_CHECK_MS, usable = () => false, clock = () => performance.now() }) {
+  let missing = false;
+  let rechecked = -Infinity;
+  let rechecking = null;
+  const listeners = new Set();
+  return {
+    get available() { return !!url && !missing; },
+    get configured() { return !!url; },
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    async lightning(signal) {
+      if (!url) throw new Error("This network names no bridge to withdraw through");
+      const limit = AbortSignal.timeout(timeout);
+      const response = await fetch(`${String(url).replace(/\/+$/, "")}/status`, { signal: signal ? AbortSignal.any([signal, limit]) : limit });
+      if (!response.ok) throw new Error("The bridge did not answer");
+      const body = await boundedText(response, MAX_BRIDGE_STATUS_BYTES);
+      if (body == null || !(await usable(body))) throw new Error("The bridge names no usable Lightning payout service");
+      return JSON.parse(body).lightning;
+    },
+    recheck() {
+      if (!url || !missing) return Promise.resolve();
+      if (rechecking) return rechecking;
+      const now = clock();
+      if (now - rechecked < WITHDRAW_RECHECK_MS) return Promise.resolve();
+      rechecked = now;
+      rechecking = this.check().finally(() => { rechecking = null; });
+      return rechecking;
+    },
+    async check() {
+      if (!url) return;
+      let now;
+      try {
+        const response = await fetch(`${String(url).replace(/\/+$/, "")}/status`, { signal: AbortSignal.timeout(timeout) });
+        if (!response.ok) return;
+        const body = await boundedText(response, MAX_BRIDGE_STATUS_BYTES);
+        if (body == null) {
+          now = true;
+        } else {
+          JSON.parse(body);
+          now = !(await usable(body));
+        }
+      } catch {
+        return;
+      }
+      if (now === missing) return;
+      missing = now;
+      for (const listener of [...listeners]) listener();
+    },
+  };
+}
 
 // The wallet's side of withdrawals, each operation bound to one wallet.
 // `serialized(fn)` runs `fn` in the wallet's turn, under the lock the
@@ -22,9 +160,14 @@
 // `owner` is the identity the withdrawal tokens are kept under.
 // `attempt(view, call)` is the wallet driver's: `call(wallet)` in that
 // wallet's turn, its failure carrying what it made (`paymentOutcome`).
-export function createWithdrawals({ serialized, bound, attempt, requireWallet, viewOf, available, chain }) {
+// `rails` says whether Withdraw is offered, and whether withdrawals already
+// made are followed (`createWithdrawRails`).
+export function createWithdrawals({ serialized, bound, attempt, requireWallet, viewOf, rails, chain }) {
   return {
-    available,
+    // Whether a new withdrawal may start.
+    get available() { return rails.available; },
+    // Whether withdrawals already made are checked and claimed (`list`).
+    get configured() { return rails.configured; },
     // What a post calls the chain withdrawals pay on.
     l1: l1Name(chain),
     // Whether `to` is a Bitcoin address of this network's chain: the same
@@ -44,12 +187,21 @@ export function createWithdrawals({ serialized, bound, attempt, requireWallet, v
     // the view the rest is to be asked under (`view`, the one asked of) and
     // its `owner`: asked only of the wallet `view` names, so a screen pinned
     // to one wallet never takes up another's view from a later status read.
-    status: (view) => bound(view, async (wallet) => {
+    // With `payment`, a withdrawal's id, it is the bridge that withdrawal was
+    // made for that is asked (its `bridge` in `list`), and `payment` is kept
+    // in the answer: its gate is the one that withdrawal's tokens are of.
+    // That answer has the gate and post code only, no policy: it is read
+    // whether or not the bridge still names a usable Lightning payout
+    // service, and refused if the bridge no longer names the key kept with
+    // the withdrawal.
+    status: (view, payment) => bound(view, async (wallet) => {
       const answered = viewOf(wallet);
-      return { ...(await wallet.bridge_status()), owner: answered.identity, view: answered };
+      const status = await wallet.bridge_status(payment == null ? undefined : BigInt(payment));
+      return { ...status, ...(payment == null ? {} : { payment: String(payment) }), owner: answered.identity, view: answered };
     }),
-    // Claim the post at `post` for the gate's tokens.
-    tokens: (view, gate, post) => bound(view, (wallet) => wallet.withdrawal_tokens(gate, post)),
+    // Claim the post at `post` for the gate's tokens: at the bridge
+    // withdrawal `payment` was made for, given one, as `status` was asked.
+    tokens: (view, gate, post, payment) => bound(view, (wallet) => wallet.withdrawal_tokens(gate, post, payment == null ? undefined : BigInt(payment))),
     // Spend a coin to the bridge for `to`. The claim is made at once when
     // the receipt is held; `list` makes it later otherwise. `reuse` is the
     // user's choice, after Send's warning, to withdraw to a Bitcoin address
@@ -57,9 +209,11 @@ export function createWithdrawals({ serialized, bound, attempt, requireWallet, v
     // A failure says what this attempt made (`paymentOutcome`: "made",
     // "not-made" or "unknown"), as a payment's does.
     withdraw: (view, to, sats, token, reuse = false) => attempt(view, (wallet) => wallet.withdraw(String(to), BigInt(sats), token ?? undefined, 0, reuse === true)),
-    // Every withdrawal after asking the bridge about each and claiming any
-    // not with it, with `token` for one whose own was refused.
-    list: (view, token) => bound(view, (wallet) => wallet.withdrawals(token ?? undefined)),
+    // Every withdrawal after asking its bridge about it and claiming any not
+    // with it, with `token` offered to withdrawal `payment` alone, should its
+    // bridge refuse its own: `[{ id, bridge, state, needs_token,
+    // token_tried, … }]`.
+    list: (view, token, payment) => bound(view, (wallet) => wallet.withdrawals(token ?? undefined, token == null || payment == null ? undefined : BigInt(payment))),
     // Where each withdrawal stands as the wallet last recorded it, every
     // one of them and without asking the bridge: `[{ id, state }]`.
     states: (view) => bound(view, (wallet) => wallet.withdrawal_states()),
@@ -76,8 +230,11 @@ export const RESERVED_MS = 2 * 60 * 1000;
 // manager (`navigator.locks`), which every tab of the site shares and which
 // lets go of a lock when its page closes.
 //
-// - `lock(fn)` runs `fn` alone among the tabs: taking a token, and deciding
-//   reservations, are done under it.
+// - `lock(fn)` runs `fn` alone among the tabs. Every write to a gate's
+//   record is made under it (saving a post's tokens, taking one, marking it
+//   used, giving it back), and so is deciding reservations: a write reads
+//   the record and writes it back whole, so one made outside the lock could
+//   undo another tab's, handing a token it had just taken out again.
 // - `hold(token, fn)` runs `fn` holding a lock of that token's own, for as
 //   long as its withdrawal is being made.
 // - `held(token)` says whether some page holds a token's lock now. A
@@ -97,33 +254,96 @@ export function tokenLocks(locks) {
   };
 }
 
+// How many gates' tokens are kept for one wallet. Saving a post's tokens
+// for another gate past this drops used-up gates, the one saved longest ago
+// first: those with no unused token and no reservation, which have nothing
+// left to give a withdrawal. A gate with an unused token or a reservation
+// is never dropped, however many there are: a withdrawal waiting at its
+// bridge is finished with that token, and dropping it would send the user
+// back to find the post. (Each such gate took a post to earn, so they do
+// not pile up unasked.) A used-up gate's tokens come back by claiming its
+// post again, and the wallet's own record (`settleTokens`) says which of
+// them its withdrawals used.
+export const MAX_KEPT_GATES = 8;
+
 // The tokens a post earned, by wallet and by the bridge's gate:
-// `{ owner, issuer, epoch, post, tokens: [hex], spent, reserved }`, `spent`
-// and `reserved` keyed by token. Another wallet, or another epoch of the
-// bridge, starts empty.
+// `{ owner, issuer, epoch, key, post, tokens: [hex], spent, reserved,
+// saved }`, `spent` and `reserved` keyed by token, `saved` when the post's
+// tokens were last saved. Each wallet's gate (issuer, epoch and token key:
+// one bridge's) has a record of its own, under `key` followed by `:` and
+// the four of them, so the tokens kept for one bridge are never handed out
+// for another's withdrawal, and saving one gate's tokens leaves every other
+// gate's, and every other wallet's, as they were: a withdrawal still
+// waiting at an earlier bridge keeps the tokens kept for it.
+//
+// Browsers once kept one record at a time, under `key` itself; that record
+// is still read, for its own wallet and gate, until one of its gate is
+// written, which moves it to that gate's own record. Tokens kept before the
+// gate's key was recorded match on issuer and epoch alone, until then. A
+// tab still running the code that kept one record writes only that one,
+// which is then read only for a gate with no record of its own: until that
+// tab is reloaded, it can be handed a token another tab already took, which
+// the bridge refuses as spent before any coin is made.
 //
 // A token is handed out and counted as used in one step (`take`), before
 // anything is done with it, so a page closed while its coin is being made,
 // or after the bridge took the claim, does not find the token unused on its
 // next load and send a second coin out with it; and two tabs taking under
 // one lock are never given the same token. For a withdrawal the token is
-// also marked `reserved`, with the time: whether it went with a withdrawal
+// also marked `reserved`, with an ID and the time: whether it went with a withdrawal
 // is then the wallet's to say, from its own record of the tokens its
 // withdrawals were given (`settleTokens`), and it is given back only when
 // the wallet says it went with none. Each token is used or not on its own,
 // so one given back is usable again whichever others were handed out since.
 export function createWithdrawalTokens({ storage, key = "glass_withdrawal_tokens" }) {
-  const read = (owner, gate) => {
+  const prefix = `${key}:`;
+  const nameOf = (owner, gate) => prefix + JSON.stringify([owner, gate.issuer, gate.epoch, gate.key ?? null]);
+  const map = (value) => (value && typeof value === "object" ? value : {});
+  const parse = (name) => {
     try {
-      const kept = JSON.parse(storage.getItem(key));
-      if (kept?.owner === owner && kept.issuer === gate.issuer && kept.epoch === gate.epoch && Array.isArray(kept.tokens)) {
-        const map = (value) => (value && typeof value === "object" ? value : {});
-        return { ...kept, spent: map(kept.spent), reserved: map(kept.reserved) };
-      }
+      const kept = JSON.parse(storage.getItem(name));
+      if (kept && typeof kept === "object" && Array.isArray(kept.tokens)) return { ...kept, spent: map(kept.spent), reserved: map(kept.reserved) };
     } catch {}
     return null;
   };
-  const write = (kept) => storage.setItem(key, JSON.stringify(kept));
+  const matches = (kept, owner, gate) => kept?.owner === owner && kept.issuer === gate.issuer && kept.epoch === gate.epoch && (kept.key ?? gate.key) === gate.key;
+  // The gate's own record, else the one record browsers once kept, if it is
+  // of this wallet and gate (`legacy`).
+  const read = (owner, gate) => {
+    const own = parse(nameOf(owner, gate));
+    if (matches(own, owner, gate)) return own;
+    const legacy = parse(key);
+    return matches(legacy, owner, gate) ? { ...legacy, legacy: true } : null;
+  };
+  // A write always goes to the gate's own record. One read from the old
+  // single record moves it: the old record is dropped once its gate's own
+  // is written, so it no longer stands for the gate with stale marks.
+  const write = (owner, gate, { legacy, ...kept }) => {
+    storage.setItem(nameOf(owner, gate), JSON.stringify({ ...kept, owner, issuer: gate.issuer, epoch: gate.epoch, key: gate.key }));
+    if (legacy) {
+      try { storage.removeItem?.(key); } catch {}
+    }
+  };
+  // This wallet's records beyond [`MAX_KEPT_GATES`] are dropped, those
+  // saved longest ago first, but only used-up ones: a record with an unused
+  // token or a reservation stays. `keep` is the one just saved. Other
+  // wallets' records are not looked at. A store that cannot list its keys
+  // keeps everything.
+  const prune = (owner, keep) => {
+    try {
+      if (typeof storage.key !== "function" || typeof storage.length !== "number") return;
+      const names = [];
+      for (let i = 0; i < storage.length; i++) {
+        const name = storage.key(i);
+        if (name?.startsWith(prefix) && name !== keep) names.push(name);
+      }
+      const own = names.map((name) => ({ name, kept: parse(name) })).filter(({ kept }) => kept?.owner === owner);
+      const usedUp = own
+        .filter(({ kept }) => !free(kept).length && !Object.keys(kept.reserved).length)
+        .sort((a, b) => (Number(a.kept.saved) || 0) - (Number(b.kept.saved) || 0));
+      for (const { name } of usedUp.slice(0, Math.max(0, own.length + 1 - MAX_KEPT_GATES))) storage.removeItem(name);
+    } catch {}
+  };
   const without = (map, token) => {
     const { [token]: _, ...rest } = map;
     return rest;
@@ -145,16 +365,20 @@ export function createWithdrawalTokens({ storage, key = "glass_withdrawal_tokens
       return read(owner, gate)?.tokens ?? [];
     },
     // The tokens reserved for a withdrawal nobody has yet said the outcome
-    // of: `[{ token, at }]`.
+    // of: `[{ token, at, id }]`. Older records carry only the timestamp.
     reserved(owner, gate) {
-      return Object.entries(read(owner, gate)?.reserved ?? {}).map(([token, { at }]) => ({ token, at }));
+      return Object.entries(read(owner, gate)?.reserved ?? {}).map(([token, reservation]) => ({ ...reservation, token }));
     },
     // Keep what `post` earned. The same post gives the same tokens, so what
-    // is known of them is kept across a second claim of it.
-    save(owner, gate, post, tokens) {
+    // is known of them is kept across a second claim of it. Another gate's
+    // tokens, and another wallet's, are left as they were.
+    save(owner, gate, post, tokens, { now = Date.now() } = {}) {
       const kept = read(owner, gate);
-      const same = kept && kept.tokens.join() === tokens.join();
-      write({ owner, issuer: gate.issuer, epoch: gate.epoch, post, tokens, spent: same ? kept.spent : {}, reserved: same ? kept.reserved : {} });
+      // A gate may issue a different batch size within the same epoch.
+      // Every token already issued by this gate keeps its own marks.
+      const issued = [...new Set([...tokens, ...(kept?.tokens ?? [])])];
+      write(owner, gate, { legacy: kept?.legacy, post, tokens: issued, spent: kept?.spent ?? {}, reserved: kept?.reserved ?? {}, saved: now });
+      prune(owner, nameOf(owner, gate));
     },
     // Hand out the first unused token, used from this moment, or null when
     // a post is needed. With `reserve` it is for a withdrawal about to be
@@ -163,20 +387,21 @@ export function createWithdrawalTokens({ storage, key = "glass_withdrawal_tokens
       const kept = read(owner, gate);
       const token = kept && free(kept)[0];
       if (!token) return null;
-      write({ ...kept, spent: { ...kept.spent, [token]: true }, reserved: reserve ? { ...kept.reserved, [token]: { at: now } } : kept.reserved });
+      const reserved = reserve ? { ...kept.reserved, [token]: { at: now, id: newIntentId() } } : kept.reserved;
+      write(owner, gate, { ...kept, spent: { ...kept.spent, [token]: true }, reserved });
       return token;
     },
     // `token` went nowhere: it is unused again, and unreserved.
     release(owner, gate, token) {
       const kept = read(owner, gate);
-      if (kept) write({ ...kept, spent: without(kept.spent, token), reserved: without(kept.reserved, token) });
+      if (kept) write(owner, gate, { ...kept, spent: without(kept.spent, token), reserved: without(kept.reserved, token) });
     },
     // `token` went with a withdrawal, or the bridge will not take it: it is
     // used, and no reservation of it is left.
     spend(owner, gate, token) {
       const kept = read(owner, gate);
       if (!kept?.tokens.includes(token)) return;
-      write({ ...kept, spent: { ...kept.spent, [token]: true }, reserved: without(kept.reserved, token) });
+      write(owner, gate, { ...kept, spent: { ...kept.spent, [token]: true }, reserved: without(kept.reserved, token) });
     },
   };
 }
@@ -267,18 +492,64 @@ export function withdrawalCheckDue(states, now, { checked = 0, retried = 0 } = {
 // withdrawal keeps its token for as long as it takes; a closed page gives
 // its token back at once. Another tab's withdrawals change neither answer:
 // each is asked about its own token.
+//
+// A reservation is given back on what the wallet says after it was seen
+// idle, never on an earlier answer: a page can give the token to a
+// withdrawal and close before saying so here, and an answer from before
+// that would give back a token the wallet has since recorded. So the idle
+// reservations are noted first, the wallet is asked about each, and each is
+// given back only if the same reservation is still idle. A fresh ID
+// distinguishes reservations even within one clock tick. A legacy record
+// without an ID can still settle, and any new reservation will have an ID.
 export async function settleTokens({ tokens, owner, gate, used, lock = (fn) => fn(), held, now = Date.now() }) {
   for (const token of tokens.all(owner, gate)) {
-    if (await used(token)) tokens.spend(owner, gate, token);
+    if (await used(token)) await lock(() => tokens.spend(owner, gate, token));
   }
+  const idle = async ({ token, at }) => !(held ? await held(token) : now - at < RESERVED_MS);
+  const reservations = () => tokens.reserved(owner, gate);
   // Under the tabs' lock, so no page is between taking a token and taking
   // hold of it while its reservation is looked at.
-  await lock(async () => {
-    for (const { token, at } of tokens.reserved(owner, gate)) {
-      const inHand = held ? await held(token) : now - at < RESERVED_MS;
-      if (!inHand) tokens.release(owner, gate, token);
-    }
+  const seen = await lock(async () => {
+    const out = [];
+    for (const reservation of reservations()) if (await idle(reservation)) out.push(reservation);
+    return out;
   });
+  for (const { token, at, id } of seen) {
+    // Whoever reserved it is gone, so what the wallet says now is final for
+    // this reservation.
+    const went = await used(token);
+    await lock(async () => {
+      const still = reservations().find((r) => r.token === token && r.id === id && r.at === at);
+      if (!still) return;
+      if (went) tokens.spend(owner, gate, token);
+      else if (await idle(still)) tokens.release(owner, gate, token);
+    });
+  }
+}
+
+// Take the gate's next unused token, reserved, and take hold of its own
+// lock, in one step under the tabs' lock: from then until `over()` is
+// called the token is visibly in hand, so nothing gives its reservation
+// back meanwhile (`settleTokens`), and its gate's record, holding a
+// reservation, is not dropped for newer gates. `{ token, over }`, `token`
+// null when none is left.
+async function takeInHand({ tokens, owner, gate, lock, hold }) {
+  let done = () => {};
+  let holding = Promise.resolve();
+  const token = await lock(async () => {
+    const taken = tokens.take(owner, gate, { reserve: true });
+    if (!taken) return null;
+    await new Promise((got) => {
+      holding = Promise.resolve(hold(taken, () => {
+        got();
+        return new Promise((over) => { done = over; });
+      })).catch(() => {});
+      // A lock that cannot be had must not hang the attempt.
+      holding.then(got);
+    });
+    return taken;
+  });
+  return { token, over: async () => { done(); await holding; } };
 }
 
 // What a failed withdrawal made, as the wallet says for this one attempt
@@ -323,82 +594,98 @@ export async function withdrawWithTokens({ withdraw, used, tokens, owner, gate, 
     }
   }
   for (;;) {
-    // The token is taken, and its own lock taken hold of, in one step under
-    // the tabs' lock: from then until this attempt is over the token is
-    // visibly in hand, so nothing gives its reservation back meanwhile.
-    let done = () => {};
-    let holding = Promise.resolve();
-    const token = await lock(async () => {
-      const taken = tokens.take(owner, gate, { reserve: true });
-      if (!taken) return null;
-      await new Promise((got) => {
-        holding = Promise.resolve(hold(taken, () => {
-          got();
-          return new Promise((over) => { done = over; });
-        })).catch(() => {});
-        // A lock that cannot be had must not hang the withdrawal.
-        holding.then(got);
-      });
-      return taken;
-    });
+    const { token, over } = await takeInHand({ tokens, owner, gate, lock, hold });
     if (!token) throw failed(Object.assign(new Error("This post's withdrawals are used up"), { noTokens: true }), "not-made");
     // The token store is this browser's bookkeeping: a write to it that
     // fails never stands in for what the wallet said. The token stays
     // reserved then, for `settleTokens` to settle from the wallet's record.
-    const keep = (write) => { try { write(); } catch {} };
+    // Each write is made under the tabs' lock, as every write to a gate's
+    // record is: it reads the record and writes it back whole, and another
+    // tab taking a token of the same gate in between would be undone.
+    const keep = async (write) => { try { await lock(write); } catch {} };
     try {
       const result = await withdraw(token);
-      keep(() => tokens.spend(owner, gate, token));
+      await keep(() => tokens.spend(owner, gate, token));
       return result;
     } catch (e) {
       const outcome = outcomeOf(e);
       if (e?.tokenRefused && outcome === "not-made") {
-        keep(() => tokens.spend(owner, gate, token));
+        await keep(() => tokens.spend(owner, gate, token));
         continue;
       }
       if (outcome === "made") {
-        keep(() => tokens.spend(owner, gate, token));
+        await keep(() => tokens.spend(owner, gate, token));
         throw failed(e, outcome);
       }
       if (outcome === "unknown") throw failed(e, outcome);
       const went = await used(token).catch(() => null);
-      if (went === true) keep(() => tokens.spend(owner, gate, token));
-      else if (went === false) keep(() => tokens.release(owner, gate, token));
+      if (went === true) await keep(() => tokens.spend(owner, gate, token));
+      else if (went === false) await keep(() => tokens.release(owner, gate, token));
       throw failed(e, outcome);
     } finally {
-      done();
-      await holding;
+      await over();
     }
   }
 }
 
-// Ask the bridge about every withdrawal and make the claims it does not
-// hold (`list`), then hand a kept token to each one whose own the bridge
-// refused, one token a pass. `gate` gives `{ gate, owner }` for the kept
-// tokens, or null at a bridge with no gate; `tokens` is the token store;
-// `lock(fn)` runs `fn` alone among this browser's tabs.
+// Ask the bridges about every withdrawal and make the claims they do not
+// hold (`list`), then hand kept tokens to each one whose own its bridge
+// refused. `tokens` is the token store; `lock(fn)` runs `fn` alone among
+// this browser's tabs.
+//
+// A token is of one bridge's gate, and a withdrawal's claim goes to the
+// bridge it was made for (its `bridge`), which need not be the one the
+// network names now. So each waiting withdrawal is given only tokens kept
+// for its own bridge's gate: `gate(withdrawal)` gives `{ gate, owner }` for
+// those, or null at a bridge with no gate, and a bridge that cannot be
+// asked is passed over like one with no gate; `list(token, id)` offers
+// `token` to withdrawal `id` alone. One with no tokens kept for its gate
+// stays waiting (`needs_token`) and costs nothing.
+//
+// The gate is asked for each waiting withdrawal, not once for its bridge's
+// address: the answer is also the wallet's check that the bridge still
+// reports the key kept with that withdrawal, and two withdrawals at one
+// address can have been made under different keys. One refused there
+// leaves the other its tokens.
 //
 // A token the wallet gives a withdrawal stays with that withdrawal whatever
-// the bridge answers, so it is taken, on disk, before it is offered, and
-// given back only when the answer says no withdrawal was given it. A page
-// closed in between leaves it used. That is also what gets past tokens
-// spent before this browser knew of them: each one the bridge refuses as
-// spent is passed over for the next, until one is taken or none is left.
-export async function claimWithdrawals({ list, gate, tokens, lock = (fn) => fn() }) {
+// the bridge answers, so it is taken, on disk, before it is offered. It is
+// taken as a withdrawal's is: reserved, and its own lock held
+// (`hold(token, fn)`, [`tokenLocks`]) until the wallet has answered. The
+// answer settles it: used when the wallet gave it to the withdrawal, given
+// back when it did not. Until then the reservation keeps the gate's record,
+// with its post, from being dropped for a newer gate's, though this may be
+// the gate's last token. A page closed in between, or a wallet that does
+// not answer, leaves it reserved, and `settleTokens` settles it from the
+// wallet's own record once nobody holds it. That is also what gets past
+// tokens spent before this browser knew of them: each one the bridge
+// refuses as spent is passed over for the next, until one is taken or none
+// is left.
+export async function claimWithdrawals({ list, gate, tokens, lock = (fn) => fn(), hold = (_token, fn) => fn() }) {
   let withdrawals = await list();
-  if (!withdrawals.some((w) => w.needs_token)) return withdrawals;
-  const kept = await gate();
-  if (!kept) return withdrawals;
-  while (withdrawals.some((w) => w.needs_token)) {
-    const token = await lock(() => tokens.take(kept.owner, kept.gate));
-    if (!token) break;
-    withdrawals = await list(token);
-    if (!withdrawals.some((w) => w.token_tried)) {
-      tokens.release(kept.owner, kept.gate, token);
-      break;
+  const passed = new Set();
+  for (;;) {
+    const waiting = withdrawals.find((w) => w.needs_token && !passed.has(w.id));
+    if (!waiting) return withdrawals;
+    passed.add(waiting.id);
+    const kept = await Promise.resolve().then(() => gate(waiting)).catch(() => null);
+    if (!kept) continue;
+    for (;;) {
+      const { token, over } = await takeInHand({ tokens, owner: kept.owner, gate: kept.gate, lock, hold });
+      if (!token) break;
+      let now;
+      try {
+        withdrawals = await list(token, waiting.id);
+        now = withdrawals.find((w) => w.id === waiting.id);
+        // Under the tabs' lock, as every write to the gate's record is.
+        const tried = now?.token_tried;
+        await lock(() => (tried ? tokens.spend(kept.owner, kept.gate, token) : tokens.release(kept.owner, kept.gate, token)));
+      } finally {
+        await over();
+      }
+      if (!now?.token_tried || !now.needs_token) break;
     }
   }
-  return withdrawals;
 }
 
 // A withdrawal's line in Activity, by where its claim stands.
@@ -428,7 +715,8 @@ export const ADDRESS_USED_WARNING = "You already withdrew to this address. Payou
 
 // What Withdraw asks for when it has no destination: what this network
 // pays out to, Bitcoin through the bridge (`onchain`) and Lightning through
-// the Lightning payout service (`lightning`).
+// the Lightning payout service the bridge names (`lightning`). Withdraw
+// offers both or is not there; a rail's own page asks for that rail's alone.
 export const WITHDRAW_PROMPT = "Enter a Bitcoin address, Lightning invoice or Lightning address";
 export function withdrawPrompt({ onchain = true, lightning = true } = {}) {
   if (onchain && !lightning) return "Enter a Bitcoin address";

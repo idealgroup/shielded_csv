@@ -166,9 +166,7 @@ impl Nodes {
             marker: String::new(),
             unbound_for_testing: false,
             explorer: None,
-            bridge: None,
-            bridge_key: None,
-            lightning: None,
+            withdraw: None,
             names: None,
         };
         Self {
@@ -747,9 +745,7 @@ async fn an_overlapping_names_dir_is_refused_before_the_faucet_moves_anything() 
         marker: String::new(),
         unbound_for_testing: true,
         explorer: None,
-        bridge: None,
-        bridge_key: None,
-        lightning: None,
+        withdraw: None,
         names: None,
     };
     let refused = Faucet::open_with_names(network, &section, Some(&names_section), &[])
