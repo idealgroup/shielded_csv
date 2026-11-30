@@ -61,7 +61,7 @@ export function formatBtc(amount) {
 const FRAME_HEIGHT = 524;
 const widthFor = (height) => Math.min(364, Math.max(260, height - 160));
 
-export function WalletFrame({ tab, dir = 1, onSelect, top, action, foot, inert = false, children }) {
+export function WalletFrame({ tab, dir = 1, onSelect, top, action, foot, inert = false, full = false, children }) {
   // The page never scrolls: the wallet fills the screen (up to 620 px, centred
   // beyond that), and what a taller screen adds goes to the pane, not to the
   // padding above and below; the top section, the foot and the tab bar keep
@@ -85,10 +85,12 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, action, foot, inert =
       <div ref={frame} style={{ maxWidth }} className="mx-auto flex h-full w-full max-h-[620px] min-h-0 flex-col">
         {/* Clipped at the sides only, where the top sections slide in and out:
             a digit rolling above or below the line must not be cut. */}
-        <div className="relative h-[92px] shrink-0 overflow-x-clip">
+        {/* `full`: the pane takes the top section's room too, as the contacts
+            and the settings do, and gives it back when they close. */}
+        <motion.div initial={false} animate={{ height: full ? 0 : 92, marginBottom: full ? 0 : 8 }} transition={SPRING}
+          className={`relative shrink-0 ${full ? "overflow-hidden" : "overflow-x-clip"}`}>
           {top}
-        </div>
-        <div className="h-2 shrink-0" />
+        </motion.div>
         {children}
         {/* A tab without links (Send) gives their row to its pane; the frame's
             height keeps the tab bar where it is either way. */}

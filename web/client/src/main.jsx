@@ -1841,7 +1841,7 @@ function undecideSendDraft(saved) {
 // keeps) come back, unless Send opens with a request of its own.
 // Send's refusal once the wallet it was opened for is no longer the one open.
 const SEND_WALLET_REPLACED = "This wallet was replaced: close Send and review the payment again";
-function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, draft, balance, price, header, onTop, foot, onFoot, book, nameAtMailbox, actions, faucet, onSend, onRequest, onGift, gifts = [], onTakeBackGift, onGiftLink, onDone, onUnlocked, onTipBatch, tipped = [], profiles = {} }) {
+function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, draft, balance, price, header, onFull, foot, onFoot, book, nameAtMailbox, actions, faucet, onSend, onRequest, onGift, gifts = [], onTakeBackGift, onGiftLink, onDone, onUnlocked, onTipBatch, tipped = [], profiles = {} }) {
   const reduced = useReducedMotion();
   // The wallet the screen shows.
   const walletView = useWalletView();
@@ -3618,9 +3618,10 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     </div>
   );
 
-  // On short screens the primary cards share the header's space.
-  const hasTop = mode === "unlock" || (mode === "to" && start.withdraw);
-  useLayoutEffect(() => { onTop?.(hasTop); }, [onTop, hasTop]);
+  // The picker (the contacts) and the settings take the top section's room
+  // as well (`onFull`).
+  const full = !start.withdraw && (mode === "to" || settings);
+  useLayoutEffect(() => { onFull?.(full); }, [onFull, full]);
   const top =
     // The payees kept stay in view while the picker chooses the next.
     mode === "amount" || mode === "pad" || (mode === "to" && !start.withdraw && listed.length > 0) ? (
@@ -4434,13 +4435,11 @@ const REQUEST_MODE_KEY = "glass_request_mode";
 // the code's message row). Off for now: a request still carries the message
 // it was made with, and the rest of the wallet reads it as before.
 const REQUEST_MESSAGES = false;
-// A contact card as text: a request, bech32m, for any network.
-const CONTACT_CARD = /^[tr]?scsv1[a-z0-9]{30,}$/i;
 // The code's tile's padding in its card, the same on every side; the row of
 // Share or Copy sits in the bottom one.
 const CARD_PAD = 36;
 
-export function RequestPanel({ request, shown, checked = null, book, price, header, foot, initialMode, contact = null, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, acceptCards, actions, onAsk, onPay, faucet, viewRef, name = null }) {
+export function RequestPanel({ request, shown, checked = null, book, price, header, foot, onFull, initialMode, contact = null, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, acceptCards, actions, onAsk, onPay, faucet, viewRef, name = null }) {
   // A tab that has started to leave names no request on show.
   const present = useIsPresent();
   const active = useRef(false);
@@ -4467,7 +4466,6 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
   // The contact picked in contacts mode, on the pad, or the one another
   // tab's contacts card asked (`contact`).
   const [picked, setPicked] = useState(contact);
-  const [filter, setFilter] = useState("");
   const current = shown ? shown.request : request;
   if (viewRef) viewRef.current = { view, mode };
   const { copy, status } = useCopyToClipboard();
@@ -4630,24 +4628,11 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
 
   // The contacts card's view and the courier, shared with Activity.
   const people = usePeople(book.view);
-  // The field filters the contacts; a contact card pasted into it opens
-  // Add contact with the card in place.
-  const takeField = (value) => {
-    const text = normalizeScannedPayment(value);
-    if (CONTACT_CARD.test(text)) {
-      setFilter("");
-      people.setPanel({ view: "add", card: text });
-      return;
-    }
-    setFilter(value);
-  };
   // Where the network has a faucet it is a row of its own, not the contact
   // kept for the address it pays: first while it has something to pay.
   const named = book.contacts;
-  const matches = (name) => !filter.trim() || name.toLowerCase().includes(filter.trim().toLowerCase());
-  const listed = named.filter((c) => matches(c.name));
   const welcomedAgo = faucet?.welcomed ? timeAgo(faucet.welcomed) : "";
-  const faucetRow = faucet && matches("Faucet") ? { first: faucetPays(faucet), line: faucetLine({ ...faucet, welcomedAgo }) } : null;
+  const faucetRow = faucet ? { first: faucetPays(faucet), line: faucetLine({ ...faucet, welcomedAgo }) } : null;
 
   // The foot above the tab bar, none on the pad (so its room goes to the
   // pane as on Send): the contacts toggle at its left and the settings toggle
@@ -4672,28 +4657,16 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
       </>
     );
   useEffect(() => onFoot(!!footContent), [!!footContent]);
+  // The contacts and the settings take the top section's room as well.
+  const full = view === "settings" || (view === "show" && mode === "contacts");
+  useLayoutEffect(() => { onFull?.(full); }, [full]);
 
   // The pad comes in from the right and the code or list back from the
   // left; with reduced motion they only fade.
   const reduced = useReducedMotion();
   const turn = reduced ? 0 : view === "show" ? -1 : 1;
   const field =
-    view === "settings" ? (
-      <FloatingLabelInput
-        label="Request"
-        value="Settings"
-        readOnly
-        hintRow={false}
-        trailing={
-          <span className="flex items-center gap-1">
-            <PressDepth depth={2} aria-label="Close settings" onClick={closeSettings} className="h-6! w-6! px-0!">
-              <Icon path={CLOSE_ICON} className="size-[12px]" />
-            </PressDepth>
-          </span>
-        }
-        className="min-w-0 flex-1"
-      />
-    ) : picked ? (
+    picked ? (
       <FloatingLabelInput
         label="Request from"
         value={picked.name}
@@ -4703,27 +4676,6 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
           <PressDepth depth={2} aria-label="Choose another contact" onClick={back} className="h-6! w-6! px-0!">
             <Icon path={CLOSE_ICON} className="size-[12px]" />
           </PressDepth>
-        }
-        className="min-w-0 flex-1"
-      />
-    ) : mode === "contacts" ? (
-      <FloatingLabelInput
-        label="Request from"
-        value={filter}
-        onChange={takeField}
-        autoComplete="off"
-        autoCapitalize="off"
-        autoCorrect="off"
-        spellCheck={false}
-        hintRow={false}
-        trailing={
-          filter ? (
-            <PressDepth depth={2} aria-label="Clear" onClick={() => setFilter("")} className="h-6! w-6! px-0!">
-              <Icon path={CLOSE_ICON} className="size-[12px]" />
-            </PressDepth>
-          ) : (
-            navigator.clipboard?.readText && <PasteButton compact label="Paste a contact card" onPaste={(text) => takeField(text.trim())} />
-          )
         }
         className="min-w-0 flex-1"
       />
@@ -4833,8 +4785,8 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
             <WalletSettings actions={actions} acceptCards={acceptCards} onCourierChanged={async () => { await onCourier(); showOnly(null); }} handles={name} />
           ) : mode === "contacts" ? (
               <ContactRows
-                contacts={listed}
-                introductions={filter.trim() ? [] : book.introductions}
+                contacts={named}
+                introductions={book.introductions}
                 sent={book.sent}
                 empty={named.length === 0}
                 faucet={faucetRow && { ...faucetRow, onSend: faucet.request ? () => onPay(faucet.request) : null, onRequest: () => faucet.onOpen() }}
@@ -5048,7 +5000,9 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
   // Contact list closes `cover`, as it does a form.
   const away = !!cover || NAMED_VIEWS.includes(view);
   const noMatches = !contacts.length && !introductions.length && !faucet;
-  const showFooter = !inline || away || noMatches;
+  // The list ends in + (Add contact); a form or a contact's page has a foot
+  // of its own, Contact list, back to the list.
+  const showFooter = away;
   const toggle = (id) => () => setOpenId((now) => (now === id ? null : id));
   // Requests sent to a contact stay listed once settled; only open ones are counted.
   const openTo = (c) => sent.filter((r) => r.contact === c.id && r.state === "open").length;
@@ -5183,6 +5137,11 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
       ) : noMatches ? (
         <EmptyState icon={PERSON_ICON}>No contact by that name</EmptyState>
       ) : null}
+      <button type="button" aria-label="Add contact" onClick={() => onPanel({ view: "add" })}
+        className={`flex w-full select-none items-center justify-center py-3 outline-none focus-visible:bg-black/5 active:bg-black/5 dark:focus-visible:bg-white/10 dark:active:bg-white/10 border-b border-black dark:border-white ${!noMatches && !bottomDivider ? "border-t" : ""}`}
+        style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}>
+        <Icon path={ADD_ICON} className="size-[20px]" />
+      </button>
               </div>
             )}
           </Fade>
@@ -5190,9 +5149,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
       </div>
       {showFooter && <div className="flex shrink-0 items-center justify-between border-t border-black px-1.5 py-1 dark:border-white">
         <div className="ml-auto">
-          <TextAction icon={away ? LIST_ICON : ADD_ICON} onClick={() => onPanel({ view: away ? "list" : "add" })}>
-            {away ? "Contact list" : "Add contact"}
-          </TextAction>
+          <TextAction icon={LIST_ICON} onClick={() => onPanel({ view: "list" })}>Contact list</TextAction>
         </div>
       </div>}
     </div>
@@ -6750,8 +6707,9 @@ export function App() {
   const [sendTop, setSendTop] = useState(null);
   // Request's top section: the amount it asks, which Request puts there.
   const [requestTop, setRequestTop] = useState(null);
-  const [sendHasTop, setSendHasTop] = useState(true);
-  const [requestHasTop, setRequestHasTop] = useState(true);
+  // Whether Send's and Request's cards take the top section's room too.
+  const [sendFull, setSendFull] = useState(false);
+  const [requestFull, setRequestFull] = useState(false);
   // Request's foot above the tab bar, which Request fills by view: none on
   // its pad, whose room then goes to the pane, as on Send.
   const [requestFoot, setRequestFoot] = useState(null);
@@ -9150,7 +9108,7 @@ export function App() {
       start={inActivity ? { withdraw: true, unlock: activityView === "unlock" && { payment: activityShown.payment } } : sendStart}
       draft={inActivity ? null : sendDraft.current}
       header={sendTop}
-      onTop={inActivity ? undefined : setSendHasTop}
+      onFull={inActivity ? undefined : setSendFull}
       foot={!inActivity && sendHasFoot ? sendFoot : null}
       onFoot={inActivity ? undefined : setSendFooterMode}
       book={book}
@@ -9236,6 +9194,7 @@ export function App() {
               onSelect={selectTab}
               action={myContactButton}
               inert={cardOpen}
+              full={tab === "activity" ? activityView === "contacts" || activitySettings : tab === "request" ? requestFull : sendFull}
               foot={
                 tab === "activity" ? (
                   <PeopleToggles
@@ -9415,7 +9374,7 @@ export function App() {
                         initialMode={requestInitialMode}
                         contact={requestContact}
                         header={requestTop}
-                        onTop={setRequestHasTop}
+                        onFull={setRequestFull}
                         foot={requestHasFoot ? requestFoot : null}
                         onFoot={setRequestHasFoot}
                         onCreate={createRequest}

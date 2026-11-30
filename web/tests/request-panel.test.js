@@ -232,7 +232,7 @@ for (const destination of ["Contacts", "Request settings"]) {
       assert.equal(app.button("Show QR"), undefined, "a late failure must not force the pad back on screen");
       assert.match(app.host.querySelector('[role="alert"]').textContent, /Storage full/);
       if (destination === "Contacts") assert.ok(app.button("Alice"));
-      else assert.equal(app.host.querySelector('input[aria-label="Request"]').value, "Settings");
+      else assert.equal(app.button("Close settings").getAttribute("aria-pressed"), "true", "the settings stay open");
     } finally { await app.close(); }
   });
 }
