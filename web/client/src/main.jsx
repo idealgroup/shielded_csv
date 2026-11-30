@@ -4549,8 +4549,9 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
   };
   const [mode, setModeState] = useState(() => initialMode ?? (readJson(REQUEST_MODE_KEY, "qr") === "contacts" ? "contacts" : "qr"));
   // QR mode opens on the pad; its code shows over the whole screen once
-  // asked for (`view` "show"), or at once for a request Activity opened.
-  const firstView = contact ? "pad" : mode === "contacts" || (initialMode === "qr" && shown) ? "show" : "pad";
+  // asked for (`view` "show"), or at once for a request Activity opened
+  // (`initialMode` "qr"), its placeholder until the wallet has checked it.
+  const firstView = contact ? "pad" : mode === "contacts" || initialMode === "qr" ? "show" : "pad";
   const page = useRef({ mode, view: firstView });
   const setMode = (next) => {
     page.current.mode = next;
@@ -4564,14 +4565,6 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
     page.current.view = next;
     setViewState(next);
   };
-  // A request Activity opened shows its code as soon as the wallet has
-  // checked it, which may be after the tab opened; once only.
-  const fromActivity = useRef(initialMode === "qr" && !contact && !shown);
-  useEffect(() => {
-    if (!fromActivity.current || !shown) return;
-    fromActivity.current = false;
-    if (page.current.view === "pad" && page.current.mode === "qr") setView("show");
-  }, [shown?.request]);
   // The contact picked in contacts mode, on the pad, or the one another
   // tab's contacts card asked (`contact`).
   const [picked, setPicked] = useState(contact);

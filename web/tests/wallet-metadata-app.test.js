@@ -948,7 +948,7 @@ test("real App: Request shows no address until the wallet stored here is verifie
   } finally { await app.close(); }
 });
 
-test("real App: a saved request picked to show waits on the wallet that saved it being the one stored", { todo: "suspected app bug: Activity's Show QR opens the code only once `shown` arrives (RequestPanel firstView/fromActivity in main.jsx), so while the check is pending, or when it finds another wallet, Request stays on its pad instead of showing the placeholder and then the verified wallet's request" }, async () => {
+test("real App: a saved request picked to show waits on the wallet that saved it being the one stored", async () => {
   const selected = request("selected", "SAVED BY WALLET A");
   const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
     metadata.activate("wallet-a");
