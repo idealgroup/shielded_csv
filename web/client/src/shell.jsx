@@ -1,5 +1,5 @@
 // The wallet screen's frame: each tab's top section, then the tab bar, then
-// the tab's pane. index.html also carries it prerendered with a new wallet's balance
+// the tab's pane. index.html also carries it prerendered with a new wallet's Activity
 // (build.mjs), so Create on a first visit shows the wallet at once, before
 // any script has run.
 
@@ -9,12 +9,12 @@ import { HoldToConfirm } from "./components/interior/hold-to-confirm";
 import { PressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { ValueFlash } from "./components/interior/value-flash";
-import { Fade, IN, Swap } from "./motion.jsx";
+import { Fade, IN, SPRING, Slide, Swap } from "./motion.jsx";
 
 export const TABS = [
-  { value: "send", label: "Send" },
-  { value: "request", label: "Request" },
   { value: "activity", label: "Activity" },
+  { value: "request", label: "Request" },
+  { value: "send", label: "Send" },
 ];
 
 export function formatDigits(amount) {
@@ -61,7 +61,7 @@ export function formatBtc(amount) {
 const FRAME_HEIGHT = 524;
 const widthFor = (height) => Math.min(364, Math.max(260, height - 160));
 
-export function WalletFrame({ tab, onSelect, balance, top, foot, actionRef, children, compact = false, showTop = true }) {
+export function WalletFrame({ tab, dir = 1, onSelect, top, action, foot, full = false, children }) {
   // The page never scrolls: the wallet fills the screen (up to 620 px, centred
   // beyond that), and what a taller screen adds goes to the pane, not to the
   // padding above and below; the top section, the foot and the tab bar keep
@@ -80,25 +80,35 @@ export function WalletFrame({ tab, onSelect, balance, top, foot, actionRef, chil
     watch.observe(el);
     return () => watch.disconnect();
   }, []);
-  const topClass = tab === "activity"
-    ? "flex shrink-0 flex-col"
-    : showTop ? "relative mb-2 h-[92px] shrink-0 overflow-x-clip" : "hidden";
   return (
-    <main className={`mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 ${compact && !showTop ? "wallet-compact-frame" : "pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]"}`}>
+    <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
       <div ref={frame} style={{ maxWidth }} className="mx-auto flex h-full w-full max-h-[620px] min-h-0 flex-col">
         {/* Clipped at the sides only, where the top sections slide in and out:
             a digit rolling above or below the line must not be cut. */}
-        {balance}
-        <div className={topClass}>{top}</div>
+        {/* `full`: the pane takes the top section's room too, as the contacts
+            and the settings do, and gives it back when they close. */}
+        <motion.div initial={false} animate={{ height: full ? 0 : 92, marginBottom: full ? 0 : 8 }} transition={SPRING}
+          className={`relative shrink-0 ${full ? "overflow-hidden" : "overflow-x-clip"}`}>
+          {top}
+        </motion.div>
         {children}
-        <div ref={actionRef} className="flex shrink-0 items-center justify-between text-[12px]" />
-        <div className="mt-[clamp(16px,4dvh,24px)] shrink-0">
-          <SegmentedControl label="Wallet" options={TABS} value={tab} onValueChange={onSelect} className="w-full" />
+        {/* A tab without links (Send) gives their row to its pane; the frame's
+            height keeps the tab bar where it is either way. */}
+        <motion.div initial={false} animate={{ height: foot ? 36 : 8 }} transition={SPRING} className="relative mt-1 shrink-0 overflow-hidden">
+          <AnimatePresence initial={false} custom={dir}>
+            {foot && (
+              <Slide key={tab} dir={dir} className="absolute inset-0 flex items-center justify-between text-[12px]">
+                {foot}
+              </Slide>
+            )}
+          </AnimatePresence>
+        </motion.div>
+        {/* `action` (My contact) at the tab bar's right end, on every tab. */}
+        <div className="flex items-stretch gap-2 pt-1">
+          <SegmentedControl label="Wallet" options={TABS} value={tab} onValueChange={onSelect} className="min-w-0 flex-1" />
+          {action}
         </div>
-        <footer className={`grid shrink-0 grid-cols-[1fr_auto_1fr] items-center text-[12px] ${compact ? "" : "mt-2"}`}>
-          {foot}
-          <ExplorerLink />
-        </footer>
+        <ExplorerLink />
       </div>
     </main>
   );
@@ -141,12 +151,14 @@ export function useFit(max, bound = (el) => el.parentElement, inset = 0) {
   }, [max]);
 }
 
-export function Balance({ balance, usd, compact = false, size = compact ? 32 : 44 }) {
-  const figure = useFit(size);
+// `text` takes the figure's place (Request's "Any amount"); `label` names the
+// digits.
+export function Balance({ balance, usd, text, label = "Balance in ₿" }) {
+  const figure = useFit(44);
   return (
-    <section className={`flex min-w-0 flex-1 flex-col items-start ${compact ? "" : "gap-1"}`}>
+    <section className="flex h-full w-full flex-col items-center justify-center gap-1 pb-4">
       {/* Hidden only until a wallet without a cached balance first opens. */}
-      {/* The ₿ and the digits are one unit:
+      {/* The ₿ and the digits are one unit, centred over the fiat value:
           ValueFlash's arrow slot on the right is taken out of the unit's
           width (the arrow shows beside it for a moment). */}
       <motion.div
@@ -155,31 +167,25 @@ export function Balance({ balance, usd, compact = false, size = compact ? 32 : 4
         transition={IN}
         aria-hidden={balance === null}
         ref={figure}
-        style={{ fontSize: size }}
-        className="inline-flex items-center whitespace-nowrap leading-none"
+        className="inline-flex items-center whitespace-nowrap text-[44px] leading-none"
       >
-        <span aria-hidden className="pr-[0.2em] font-semibold tracking-tight">
-          ₿
-        </span>
-        <ValueFlash value={balance ?? 0} format={formatDigits} label="Balance in ₿" className="-mr-[calc(1em+0.375rem)] px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
+        {text ? (
+          <span className="font-semibold tracking-tight">{text}</span>
+        ) : (
+          <>
+            <span aria-hidden className="pr-[0.2em] font-semibold tracking-tight">
+              ₿
+            </span>
+            <ValueFlash value={balance ?? 0} format={formatDigits} label={label} className="-mr-[calc(1em+0.375rem)] px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
+          </>
+        )}
       </motion.div>
-      <div className="h-5 text-[14px] leading-5 text-black dark:text-white">{usd}</div>
+      <div className="h-5 text-[14px] text-black dark:text-white">{usd}</div>
     </section>
   );
 }
 
 export const CARD_AMOUNT_SIZE = 36;
-
-export function ActivityBalance({ balance, usd, compact, action }) {
-  return (
-    <div className={`flex shrink-0 flex-col justify-center ${compact ? "mb-1 h-16" : "mb-2 h-[92px] pb-4"}`}>
-      <div className="flex items-end gap-2">
-        <Balance balance={balance} usd={usd} compact={compact} size={42} />
-        {action}
-      </div>
-    </div>
-  );
-}
 
 // A card's frame. Inside a `BoxFrame` the card leaves it to the frame, which
 // stays put while what it holds changes (`view`): the history, the contacts,
@@ -201,12 +207,18 @@ export function BoxFrame({ view, children }) {
   );
 }
 
-// Activity rows scroll inside the card with the menu fixed at the bottom.
-export function ActivityLayout({ history, foot }) {
+// The Activity pane's layout: the history in a closed frame filling the
+// space, with `message` above its rows, which scroll inside (no scrollbar),
+// and `foot`, a menu bar under the rows behind a line.
+export function ActivityLayout({ message, history, foot }) {
+  const box = useBox();
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">{history}</div>
-      {foot && <div className="flex shrink-0 items-center justify-end border-t border-black px-1.5 py-1 dark:border-white">{foot}</div>}
+      <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${box}`}>
+        {message}
+        <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">{history}</div>
+        {foot && <div className="flex shrink-0 items-center justify-end border-t border-black px-1.5 py-1 dark:border-white">{foot}</div>}
+      </div>
     </div>
   );
 }
@@ -262,12 +274,12 @@ export function TextAction({ icon, onClick, disabled, children, label, pressed }
 export function PeopleToggles({ contacts, back, settingsOn, onContacts, onSettings }) {
   return (
     <>
-      <span className="col-start-1 row-start-1 flex min-w-0 justify-start">
+      <span className="flex min-w-0 flex-1 justify-start">
         <TextAction icon={contacts ? back.icon : PERSON_ICON} label={contacts ? back.aria : "Contacts"} pressed={contacts} onClick={onContacts}>
           {contacts ? back.label : "Contacts"}
         </TextAction>
       </span>
-      <span className="col-start-3 row-start-1 flex min-w-0 justify-end">
+      <span className="flex min-w-0 flex-1 justify-end">
         <TextAction icon={settingsOn ? CLOSE_ICON : SETTINGS_ICON} label={settingsOn ? "Close settings" : "Request settings"} pressed={settingsOn} onClick={onSettings}>
           {settingsOn ? "Close" : "Settings"}
         </TextAction>
@@ -303,7 +315,7 @@ export function GetCoinsLink({ onClick }) {
 // under the tab bar, as the explorer's own "To Wallet" is under its card.
 export function ExplorerLink() {
   return (
-    <div className="col-start-2 row-start-1 flex justify-center">
+    <div className="mt-3 flex shrink-0 justify-center">
       <PressDepth depth={0} onClick={() => location.assign("/explorer")} className={TEXT_ACTION}>
         <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
           <path d={EXPLORE_ICON} />
@@ -355,14 +367,22 @@ export function BackupWordsButton({ onClick }) {
 const KEY_ICON =
   "M280-400q-33 0-56.5-23.5T200-480q0-33 23.5-56.5T280-560q33 0 56.5 23.5T360-480q0 33-23.5 56.5T280-400Zm0 160q-100 0-170-70T40-480q0-100 70-170t170-70q67 0 121.5 33t86.5 87h352l120 120-180 180-80-60-80 60-85-60h-47q-32 54-86.5 87T280-240Zm0-80q56 0 98.5-34t56.5-86h125l58 41 82-61 71 55 75-75-40-40H435q-14-52-56.5-86T280-640q-66 0-113 47t-47 113q0 66 47 113t113 47Z";
 
-// An early Create tap shows Send until its interactive keypad mounts.
-export function NewWalletShell({ balance }) {
+// A new wallet's Activity, as the prerendered shell shows it. `withdraw`:
+// the network has a bridge, so the foot offers Withdraw.
+export function NewWalletShell({ balance, withdraw = false }) {
+  const nothing = () => {};
   return (
-    <WalletFrame tab="send" onSelect={() => {}} showTop={false}
-      balance={<ActivityBalance balance={balance} usd="" />}>
-      <BoxFrame view="send">
-        <p role="status" className="m-auto text-[14px]">Opening wallet…</p>
-      </BoxFrame>
+    <WalletFrame
+      tab="activity"
+      onSelect={() => {}}
+      // My contact's place, kept so the tabs keep their width when the app takes over.
+      action={<span aria-hidden className="w-11 shrink-0" />}
+      top={<Balance balance={balance} usd="" />}
+      foot={<PeopleToggles contacts={false} back={{ icon: HISTORY_ICON, label: "History", aria: "Show the history" }} settingsOn={false} onContacts={nothing} onSettings={nothing} />}
+    >
+      <div className="flex min-h-0 flex-1 flex-col">
+        <ActivityLayout history={<NoTransactions />} foot={<ActivityFoot withdraw={withdraw ? <WithdrawButton onClick={nothing} /> : null} />} />
+      </div>
     </WalletFrame>
   );
 }
