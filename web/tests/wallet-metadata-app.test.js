@@ -1,4 +1,4 @@
-import { typeAmount } from "./native-amount.js";
+import { typeAmount } from "./pad-amount.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 // A 32-byte hex value, as the wallet lists request hashes and mailboxes.
@@ -35,8 +35,11 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 const wrapper = ({ children }) => React.createElement(React.Fragment, null, children);
 const element = tag => ({ children, className, ref }) => React.createElement(tag, { className, ref }, children);
 const motionTags = new Map();
+// A motion element keeps what a screen reader and a tap meet (its role,
+// label and click), and drops the animation.
+const motionElement = tag => ({ children, className, ref, role, onClick, ...props }) => React.createElement(tag, { className, ref, role, onClick, "aria-label": props["aria-label"], "aria-modal": props["aria-modal"] }, children);
 const motion = new Proxy({}, { get: (_, tag) => {
-  if (!motionTags.has(tag)) motionTags.set(tag, element(tag));
+  if (!motionTags.has(tag)) motionTags.set(tag, motionElement(tag));
   return motionTags.get(tag);
 } });
 const request = (id, memo, amount = 7) => ({ request: id, address: id, memo, amount, paid: 0, created: "2026-11-14T00:00:00.000Z" });
@@ -375,7 +378,7 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     ownKeys: () => [...new Set([...Reflect.ownKeys(wallet), ...BOUND])],
     getOwnPropertyDescriptor: (_, name) => ({ configurable: true, enumerable: true, writable: true, value: undefined }),
   });
-  const tabs = ["Activity", "Send", "Request"].map(label => ({ label, value: label.toLowerCase() }));
+  const tabs = ["Activity", "Request", "Send"].map(label => ({ label, value: label.toLowerCase() }));
   const context = {
     module: { exports: {} }, h: React.createElement, React,
     window, document, crypto: webcrypto, btoa: window.btoa.bind(window), location: window.location, history: window.history,
@@ -461,12 +464,11 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
       if (name === "./motion.jsx") return { FADE: { exit: {} }, Fade: element("div"), Slide: element("div"), Swap: element("span"), Collapse: wrapper, Pane: element("div") };
       if (name === "./shell.jsx") return {
         ...shellActions(React), TABS: tabs, formatBtc: amount => `₿ ${amount}`, useFit: () => () => {},
-        WalletFrame: ({ balance, top, foot, children, onSelect }) => React.createElement("main", null, balance, top, children, foot,
+        WalletFrame: ({ top, action, foot, children, onSelect, inert }) => React.createElement("main", { inert: inert || undefined }, top, action, children, foot,
           React.createElement("nav", null, tabs.map(tab => React.createElement("button", { key: tab.value, onClick: () => onSelect(tab.value) }, tab.label)))),
-        ActivityLayout: ({ history, foot }) => React.createElement("section", null, history, foot),
+        ActivityLayout: ({ message, history, foot }) => React.createElement("section", null, message, history, foot),
         GetCoinsLink: ({ onClick }) => React.createElement("button", { onClick }, "Get coins"),
-        ActivityBalance: ({ balance, action }) => React.createElement("p", { "data-activity-balance": "" }, `Balance ${balance}`, action),
-        Balance: ({ balance }) => React.createElement("p", null, `Balance ${balance}`, action),
+        Balance: ({ balance, text }) => React.createElement("p", { "data-balance": "" }, text ?? `Balance ${balance}`),
         NoTransactions: () => React.createElement("p", null, "No transactions yet"),
         EmptyState: ({ children }) => React.createElement("p", null, children),
         ActivityFoot: ({ withdraw, more }) => React.createElement(React.Fragment, null, more, withdraw), HISTORY_ICON: "", ExplorerLink: () => null, EXPLORE_ICON: "",
@@ -527,14 +529,32 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     // Send's first payee: a contact's row opens its Send ("Send to …"),
     // Request and Edit; another payee: a tap ("Pay …") picks it at once.
     // "Pay …" stands for either.
+    // Send's picker opens from To ("Choose who to pay"), which "Contact"
+    // stands for; Back closes it ("Close contact picker"); + on the pad is
+    // "Add another payment" ("Add another payee"). Request's code is copied
+    // by Copy ("Copy link"), and a tap on the requested amount over it opens
+    // the pad ("Add amount", "Edit amount").
     button(label) {
-      const find = (name) => [...host.querySelectorAll("button")].find(button => button.getAttribute("aria-label") === name || button.textContent === name);
+      // Request's code is over the whole screen, portalled out of the host.
+      const code = this.card();
+      const find = (name) => [...host.querySelectorAll("button"), ...(code?.querySelectorAll("button") ?? [])].find(button => button.getAttribute("aria-label") === name || button.textContent === name);
+      const alias = { Contact: "Choose who to pay", "Close contact picker": "Back to the payment" }[label];
+      if (alias) return find(alias);
+      if (label === "Copy link") return find("Copy link") ?? find("Copy");
+      // With one payee its × cancels the payment.
+      const remove = typeof label === "string" && label.match(/^Remove the payment to (.*)$/);
+      if (remove && !find(label) && host.querySelectorAll('button[aria-label^="Payment to "]').length === 1 && find(`Payment to ${remove[1]}`)) return find("Cancel the payment");
+      // Back from the code to the pad: a tap on the code's page outside its buttons.
+      if (label === "Add amount" || label === "Edit amount") return code ?? undefined;
       const pay = typeof label === "string" && label.match(PAY);
       return find(label)
         ?? (PAYEE_ACTION.test(label) ? find(`Payment to ${label.match(PAYEE_ACTION)[1]}`) : undefined)
         ?? (pay ? find(`Send to ${pay[1]}`) ?? [...host.querySelectorAll("button[aria-expanded]")].find(button => button.getAttribute("aria-label") === pay[1]) : undefined);
     },
-    card() { return host.querySelector('[role="group"][aria-label^="Requested amount,"]') ?? undefined; },
+    // Request's code, over the whole screen once Show QR is pressed, and the
+    // amount above it ("" while it is not on show).
+    card() { return document.querySelector('[role="dialog"][aria-label="Request QR code"]') ?? undefined; },
+    codeAmount() { return this.card()?.querySelector("span")?.textContent ?? ""; },
     // A wallet event arrives and `label` is pressed before React has
     // rendered what the event changes.
     async pressAsEventArrives(label, event) {
@@ -559,11 +579,24 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     expandable(text) { return [...host.querySelectorAll("button[aria-expanded]")].some(button => button.textContent.includes(text)); },
     tappable(text) { return [...host.querySelectorAll("li > button")].some(button => button.textContent.includes(text)); },
     amountKey(key) { return typeAmount(host, key); },
+    // Send's payees' rows, each with its amount at its end, and the amount
+    // on the pad, in ₿, as its figure reads to a screen reader.
+    rows() { return [...host.querySelectorAll('button[aria-label^="Payment to "]')]; },
+    shownAmount() { return host.querySelector(".sr-only")?.textContent.replace(/^₿ /, ""); },
     async click(label) {
-      if (typeof label === "string" && PAY.test(label) && this.button("Contact") && !this.button("Close contact picker")) await this.click("Contact");
+      // My contact closes with Escape, or a tap outside its code.
+      if (label === "Close my contact") { await act(async () => { window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" })); await tick(); }); return; }
+      // Request's pad shows its code with Show QR ("Done").
+      if (label === "Done" && !this.button("Done") && this.button("Show QR")) label = "Show QR";
+      // What Send's picker holds (contacts, Scan, Paste, Gift) needs it open.
+      if (typeof label === "string" && (PAY.test(label) || ["Scan", "Paste", "Gift"].includes(label)) && !this.button(label) && this.button("Contact")) await this.click("Contact");
       if (typeof label === "string" && PAYEE_ACTION.test(label) && this.button(label)?.getAttribute("aria-label") !== label) await this.click(`Payment to ${label.match(PAYEE_ACTION)[1]}`);
       if (typeof label === "string" && PAY.test(label) && this.button(label)?.hasAttribute("aria-expanded")) await this.click(this.button(label));
-      const button = typeof label === "string" ? this.button(label) : label; assert.ok(button, `button ${label}`); await act(async () => { button.click(); await tick(); }); },
+      const button = typeof label === "string" ? this.button(label) : label; assert.ok(button, `button ${label}`); await act(async () => { button.click(); await tick(); });
+      // Request opens on its pad: its code is what these tests look at, as
+      // Show QR shows it.
+      if (label === "Request" && !this.card() && this.button("Show QR")) await this.click("Show QR");
+    },
     async activate(identity) { await act(async () => { metadata.activate(identity); finishOpen(); await tick(); }); },
     async fill(label, value) {
       const input = host.querySelector(`input[aria-label="${label}"], textarea[aria-label="${label}"]`); assert.ok(input, `input ${label}`);
@@ -574,7 +607,10 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
       });
     },
     // Manual entry is available alongside the contact list.
-    async payTo(value) { if (!this.button("Enter payment request")) await this.click("Scan"); await this.click("Enter payment request"); await this.fill(wallet.withdrawals.available ? "Request or address" : "Payment request", value); await this.click("Done"); },
+    // The request field: Paste in Send's picker opens it (where the browser
+    // hands over no clipboard, empty), or Enter payment request on Scan.
+    async openEditor() { await this.click(this.button("Enter payment request") ? "Enter payment request" : "Paste"); },
+    async payTo(value) { await this.openEditor(); await this.fill(host.querySelector("form textarea")?.getAttribute("aria-label"), value); await this.click("Done"); },
     pendingSendTransitions: () => sendTransitions.size,
     async finishSendTransition() {
       await act(async () => {
@@ -605,13 +641,14 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
   return app;
 }
 
-test("real App: the wallet opens on Send with its balance above the keypad", async () => {
+test("real App: the wallet opens on Activity with its balance over the card and My contact at the top", async () => {
   const app = await harness({ openActivity: false });
   try {
-    const balance = app.host.querySelector("[data-activity-balance]");
-    const keypad = app.host.querySelector('[aria-label="Number pad"]');
-    assert.ok(app.button("Gift"));
-    assert.ok(balance.compareDocumentPosition(keypad) & window.Node.DOCUMENT_POSITION_FOLLOWING);
+    const balance = app.host.querySelector("[data-balance]");
+    assert.ok(balance);
+    assert.match(app.host.textContent, /No transactions yet/);
+    assert.ok(balance.compareDocumentPosition(app.button("My contact")) & window.Node.DOCUMENT_POSITION_FOLLOWING);
+    assert.ok(app.button("Contacts"), "Activity's foot");
   } finally { await app.close(); }
 });
 
@@ -628,9 +665,9 @@ test("real App: identity activation hydrates its stored requests and selected QR
     assert.match(app.host.textContent, /NEW WALLET REQUEST/);
     assert.equal(app.metadata.getItem("glass_shown_request"), '"selected"');
     await app.click("Request");
-    assert.match(app.card().getAttribute("aria-label"), /any amount/);
+    assert.match(app.codeAmount(), /any amount/i);
     await app.click("Activity"); await app.expand("NEW WALLET REQUEST"); await app.click("Show this request");
-    assert.match(app.card().getAttribute("aria-label"), /₿ 7, NEW WALLET REQUEST/);
+    assert.match(app.codeAmount(), /₿ 7$/);
     assert.equal(app.metadata.getItem("glass_shown_request"), '"selected"');
   } finally { await app.close(); }
 });
@@ -930,7 +967,7 @@ test("real App: a saved request picked to show waits on the wallet that saved it
     app.wallet.storedOwner = () => new Promise(resolve => { verify = resolve; });
     await app.expand("SAVED BY WALLET A"); await app.click("Show this request");
     assert.equal(await offered(), null);
-    assert.doesNotMatch(app.card()?.getAttribute("aria-label") ?? "", /SAVED BY WALLET A/);
+    assert.doesNotMatch(app.codeAmount(), /₿ 7$/);
 
     // Another tab has replaced the wallet with b, and nothing has told this
     // tab, whose saved list is still a's: the request a saved is not shown.
@@ -938,13 +975,13 @@ test("real App: a saved request picked to show waits on the wallet that saved it
     await app.settle(() => verify("wallet-b"));
     assert.match(await offered(), /issued-by-wallet-b/);
     assert.doesNotMatch(app.copied.join(" "), /selected/);
-    assert.doesNotMatch(app.card()?.getAttribute("aria-label") ?? "", /SAVED BY WALLET A/);
+    assert.doesNotMatch(app.codeAmount(), /₿ 7$/);
 
     // With a verified to be stored, it is.
     app.wallet.storedOwner = async () => "wallet-a";
     await app.click("Activity"); await app.expand("SAVED BY WALLET A"); await app.click("Show this request");
     assert.match(await offered(), /selected/);
-    assert.match(app.card().getAttribute("aria-label"), /SAVED BY WALLET A/);
+    assert.match(app.codeAmount(), /₿ 7$/);
 
     // The owner and the request come from one check. Here that check finds
     // b, where a second look at the stored wallet would find a again: what
@@ -954,7 +991,7 @@ test("real App: a saved request picked to show waits on the wallet that saved it
     app.wallet.takeIssuedRequest = async () => "issued-by-wallet-a";
     await app.click("Activity"); await app.expand("SAVED BY WALLET A"); await app.click("Show this request");
     assert.match(await offered(), /issued-by-wallet-b/);
-    assert.doesNotMatch(app.card()?.getAttribute("aria-label") ?? "", /SAVED BY WALLET A/);
+    assert.doesNotMatch(app.codeAmount(), /₿ 7$/);
   } finally { await app.close(); }
 });
 
@@ -985,6 +1022,8 @@ test("real App: a request selected and not yet rendered is checked when the wall
     await app.pressThenEvent("Request", () => {
       app.wallet.checkStored = async () => ({ owner: "wallet-a", holds: () => false, take: () => null });
     }, { type: "wallet_changed" });
+    // Request opens on its pad; Show QR shows what it would hand out.
+    if (!app.card()) await app.click("Show QR");
     await app.click("Copy link");
     assert.doesNotMatch(app.copied.join(" "), /any-wallet-a/);
   } finally { await app.close(); }
@@ -1179,7 +1218,7 @@ test("real App: a saved request on show is taken off once the stored keyfile doe
     await app.emit({ type: "balance_update" });
     const shown = await offered();
     assert.doesNotMatch(shown, /selected/);
-    assert.doesNotMatch(app.card()?.getAttribute("aria-label") ?? "", /SAVED BY WALLET A/);
+    assert.doesNotMatch(app.codeAmount(), /₿ 7$/);
   } finally { await app.close(); }
 });
 
@@ -1209,7 +1248,7 @@ test("real App: a request made on the pad leaves no other wallet's request on sc
         assert.doesNotMatch(shown, /any-wallet-a|request-wallet-a/);
         assert.match(shown, /issued-by-wallet-b/);
       } else assert.equal(shown, null);
-      assert.doesNotMatch(app.card()?.getAttribute("aria-label") ?? "", /₿ 5/);
+      assert.doesNotMatch(app.codeAmount(), /₿ 5/);
     } finally { await app.close(); }
   }
 });
@@ -1433,7 +1472,7 @@ test("real App: entering a pasted list preserves review across tabs and sends on
     await app.payTo("scsv:alice\nbob");
     await app.click("Activity");
     await app.click("Send");
-    assert.ok([...app.host.querySelectorAll('input[aria-label^="Amount for"]')].some(input => !input.value));
+    assert.ok(app.rows().some(row => /₿ 0$/.test(row.textContent)), "a payee waits for its amount");
     assert.equal(paid.length, 0);
     await app.amountKey("3");
     await app.click("Slide to send 2 payments");
@@ -1711,7 +1750,7 @@ for (const replacement of ["identity", "generation"]) {
         await app.click("Send");
         assert.equal(Boolean(app.button("Change the payment to old-payee…old-payee")), false, "the previous wallet lifetime's payment must not be restored");
         assert.ok(app.button("Contact"));
-        assert.ok(app.host.querySelector('output[aria-label="Amount"]'), "the replacement starts on the amount keypad");
+        assert.ok(app.button("Choose who to pay"), "the replacement starts on the amount keypad");
       } finally { await app.close(); }
     });
   }
@@ -1745,7 +1784,7 @@ test("real App: an earlier tip to @dave keeps its label after paying @dave's new
     await app.activate("wallet-a"); await app.emit();
     assert.match(app.host.textContent, /Tip to @dave/);
     await app.click("Send");
-    await app.click("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@dave"); await app.click("Done");
+    await app.openEditor(); await app.fill("Request or @handle", "@dave"); await app.click("Done");
     assert.match(app.host.textContent, /@dave's wallet changed since you last tipped them/);
     await app.amountKey("2");
     await app.click("Pay @dave's new wallet");
@@ -1783,10 +1822,10 @@ test("real App: a tip confirmed for escrow is checked again once the handle's ro
   try {
     await app.activate("wallet-a"); await app.click("Send");
     await app.amountKey("4");
-    await app.click("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@erin"); await app.click("Done");
+    await app.openEditor(); await app.fill("Request or @handle", "@erin"); await app.click("Done");
     assert.match(app.host.textContent, /They can claim this by signing in with X/);
     assert.equal(app.button("Tip on X")?.getAttribute("aria-pressed"), "true", "the handle opens Gift's row on Tip on X");
-    assert.equal(app.host.querySelector('output[aria-label="Amount"]')?.value, "4", "with the amount typed on the keypad");
+    assert.equal(app.shownAmount(), "4", "with the amount typed on the keypad");
     assert.deepEqual(calls, [["resolve", "erin"]], "a handle entered on Send is shown, not tipped");
     await app.click("Tip");
     assert.deepEqual(calls, [["resolve", "erin"], ["tip", "erin", 4, "escrow", null], ["resolve", "erin"]], "the handle is read afresh");
@@ -1795,7 +1834,7 @@ test("real App: a tip confirmed for escrow is checked again once the handle's ro
     assert.match(alert?.textContent ?? "", /@erin's tip route changed\. Nothing was sent\./);
     assert.match(app.host.textContent, /Their wallet · /);
     assert.doesNotMatch(app.host.textContent, /They can claim this by signing in with X/);
-    assert.equal(app.host.querySelector('output[aria-label="Amount"]')?.value, "4", "the amount typed is kept");
+    assert.equal(app.shownAmount(), "4", "the amount typed is kept");
     assert.equal(calls.length, 3, "the new route is not tipped by itself");
     await app.click("Tip");
     assert.deepEqual(calls.at(-1), ["tip", "erin", 4, "registered", "e".repeat(64)], "the second Tip pays the route shown");
@@ -1905,7 +1944,7 @@ test("real App: a tipped handle's X profile is kept in its own wallet and pictur
   app.wallet.getBalance = async () => ({ available: 20 });
   try {
     await app.activate("wallet-a"); await app.click("Send");
-    await app.click("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@erin_x"); await app.click("Done");
+    await app.openEditor(); await app.fill("Request or @handle", "@erin_x"); await app.click("Done");
     assert.match(app.host.textContent, /@Erin_X/);
     await app.click("4");
     await app.click("Tip");
@@ -1946,7 +1985,7 @@ test("real App: a tip that failed unpaid keeps no X profile", async () => {
   app.wallet.getBalance = async () => ({ available: 20 });
   try {
     await app.activate("wallet-a"); await app.click("Send");
-    await app.click("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@erin_x"); await app.click("Done");
+    await app.openEditor(); await app.fill("Request or @handle", "@erin_x"); await app.click("Done");
     await app.click("4");
     await app.click("Tip");
     await act(async () => { await tick(); await tick(); });
@@ -1963,7 +2002,7 @@ test("real App: finishing initial wallet loading preserves a typed Request draft
     await app.click("Add amount"); await app.amountKey("7");
     await app.activate("wallet-a");
     assert.equal(app.host.querySelector('textarea[aria-label="Message"]'), null);
-    assert.equal(app.host.querySelector('input[aria-label="Amount"]').value,"7");
+    assert.equal(app.shownAmount(), "7");
     assert.equal(app.issued(), 0);
   } finally { await app.close(); }
 });
@@ -1990,7 +2029,7 @@ test("real App: Show QR waits for the active wallet's view before saving", async
     assert.equal(rows[0].amount, 9);
     assert.equal(rows[0].memo, "");
     assert.equal(app.issued(), 1);
-    assert.match(app.card().getAttribute("aria-label"), /₿ 9/);
+    assert.match(app.codeAmount(), /₿ 9/);
     assert.equal(app.button("Copy link").disabled, false);
   } finally { finishHistory(); await app.close(); }
 });
@@ -2219,7 +2258,7 @@ for (const batch of [false, true]) {
       assert.equal(Boolean(app.button("Change the payment to alice…alice")), false,
         "a saved queue intent cannot also remain as an independently sendable draft");
       assert.ok(app.button("Contact"));
-      assert.ok(app.host.querySelector('output[aria-label="Amount"]'));
+      assert.ok(app.button("Choose who to pay"), "back to the amount keypad, with no payee");
       refusing = false;
       for (const _ of saved) {
         await app.click("Activity"); await app.click("Queued payment"); await app.click("Send again");
@@ -2261,7 +2300,7 @@ test("real App: Queue takes a refused payment at the amount its draft was change
     await app.click("Send");
     assert.equal(Boolean(app.button("Change the payment to alice…alice")), false,
       "an edited draft entry cannot stay behind as a second payment of the same intent");
-    assert.ok(app.host.querySelector('output[aria-label="Amount"]'));
+    assert.ok(app.button("Choose who to pay"), "back to the amount keypad, with no payee");
   } finally { await app.close(); }
 });
 
@@ -2310,7 +2349,7 @@ for (const replacement of [{ address: "carol", amount: 3 }, { address: "alice", 
           await app.click("Send");
           assert.equal(Boolean(app.button("Change the payment to alice…alice")), false,
             "even a failed durable save transfers the intent out of its source draft");
-          assert.ok(app.host.querySelector('output[aria-label="Amount"]'));
+          assert.ok(app.button("Choose who to pay"), "back to the amount keypad, with no payee");
         } else {
           await app.click("Send");
           await app.click("Remove the payment to alice…alice");
@@ -2441,14 +2480,14 @@ test("real App: an unreadable Queue baseline preserves a newer draft until a fre
     assert.ok(app.button("Retry queueing"));
     assert.equal(Boolean(queuedWithAmount(app, 4)), false, "a failed baseline read does not install an optimistic edit");
     await app.click("Send");
-    assert.equal(app.host.querySelector('[aria-label="Amount for alice…alice"]').value, "4", "the newer amount remains in its source draft");
+    assert.match(app.button("Payment to alice…alice").textContent, /₿ 4$/, "the newer amount remains in its source draft");
     assert.ok(app.button("Change the payment to carol…carol"), "the other source payment is preserved too");
     await app.click("Activity"); app.recover(); await app.click("Retry queueing");
     const saved = JSON.parse(app.metadata.getItem("glass_queued"));
     assert.deepEqual(saved.map(({ address, amount }) => ({ address, amount })).sort((a, b) => a.address.localeCompare(b.address)),
       [{ address: "alice", amount: 4 }, { address: "bob", amount: 1 }, { address: "carol", amount: 1 }], "retry uses the fresh revision while retaining the predecessor's independent payee");
     await app.click("Send");
-    assert.ok(app.host.querySelector('output[aria-label="Amount"]'));
+    assert.ok(app.button("Choose who to pay"), "back to the amount keypad, with no payee");
     assert.equal(app.button("Payment to alice…alice"), undefined, "successful queueing consumes the source only once");
   } finally { app.recover(); await app.settle(() => { finishSave?.(); releaseSecond(); }); await app.close(); }
 });
@@ -2574,7 +2613,7 @@ for (const batch of [false, true]) {
       await app.click("Review payments");
       assert.ok(app.button("Change the payment to alice…alice"));
       if (batch) assert.ok(app.button("Change the payment to bob…bob"));
-      assert.equal(Number(app.host.querySelector("[data-current-amount]").value), 0, "the edited zero remains available for correction");
+      assert.equal(app.shownAmount(), "0", "the edited zero remains available for correction");
       assert.equal(Boolean(app.button("Paste")), false, "rejection did not consume the source draft");
     } finally { await app.close(); }
   });
@@ -2841,18 +2880,17 @@ test("real App faucet: the first welcome waits for the newly created wallet cont
 });
 
 
-test("real App faucet: Get coins opens the faucet and shows its notice above the Activity card", async () => {
+test("real App faucet: Get coins opens the faucet and says so in the Activity card, under the balance", async () => {
   const app = await harness({ faucet: { submit: async () => "new" }, seed({ metadata }) { metadata.activate("wallet-a"); } });
   try {
     await app.activate("wallet-a");
     await app.click("Get coins");
     assert.equal(app.faucetPages.length, 1);
-    const balance = app.host.querySelector("[data-activity-balance]");
+    const balance = app.host.querySelector("[data-balance]");
     const card = app.button("Get coins").closest("[data-card]");
     assert.ok(balance.compareDocumentPosition(card) & window.Node.DOCUMENT_POSITION_FOLLOWING);
     assert.ok(!card.contains(balance));
-    assert.match(app.host.textContent, /Faucet opened in a new tab/);
-    assert.doesNotMatch(card.textContent, /Faucet opened in a new tab/);
+    assert.match(card.textContent, /Faucet opened in a new tab/, "the notice is the card's first row");
     assert.deepEqual(app.faucetSubmissions, [], "opening the page does not submit a payment");
   } finally { await app.close(); }
 });
@@ -2974,8 +3012,8 @@ test("real App faucet: a delayed welcome keeps its label and ownership after a c
     const labels = JSON.parse(app.metadata.getItem("glass_payees"));
     assert.equal(labels[welcome.address], "faucet");
     assert.equal(labels[claim.address], "faucet", "the separate claim address retains its Activity label");
-    await app.click("Send"); await app.click("Contact");
-    assert.equal(app.button("Pay Faucet").disabled, true, "the Faucet labels this wallet's own addresses; with no request of its own it cannot be paid");
+    await app.click("Send"); await app.click("Contact"); await app.click("Faucet");
+    assert.equal(app.button("Send to Faucet").disabled, true, "the Faucet labels this wallet's own addresses; with no request of its own it cannot be paid");
     assert.doesNotMatch(app.host.textContent, new RegExp(claim.address));
   } finally { globalThis.fetch = priorFetch; await app.close(); }
 });
@@ -3172,20 +3210,22 @@ test("real App: My contact shows the wallet's public card, and a new card needs 
     }
     await app.click("My contact");
     assert.ok(app.host.querySelector('[role="dialog"][aria-label="My contact"]'));
-    assert.ok(app.button("Gift"), "Send stays mounted behind the dialog");
+    assert.ok(app.button("Choose who to pay"), "Send stays mounted behind it");
     assert.ok(app.button("Copy"), "the card's Copy is under its code");
     assert.equal(JSON.stringify(app.contactCalls.map(c => c.name)), '["publicCard"]');
     await app.click("Close my contact");
-    assert.equal(app.host.querySelector('[role="dialog"]'), null);
-    assert.ok(app.button("Gift"), "returns to Send");
+    assert.equal(app.host.querySelector('[role="dialog"]'), null, "Escape closes it");
+    assert.ok(app.button("Choose who to pay"), "returns to Send");
     await app.click("My contact");
     await app.click("New card");
     assert.equal(app.contactCalls.some(c => c.name === "rotatePublicCard"), false, "replacing a card the world holds asks first");
     assert.ok(app.host.textContent.includes("Share the new QR with anyone who wants to add you. Your existing contacts stay connected."));
     await app.click("Tap again to replace");
     assert.equal(app.contactCalls.filter(c => c.name === "rotatePublicCard").length, 1);
-    await app.click("Close my contact");
-    assert.ok(app.button("Gift"));
+    assert.ok(app.host.querySelector('[role="dialog"]'), "its buttons leave it open");
+    await app.settle(() => app.host.querySelector('[role="dialog"]').click());
+    assert.equal(app.host.querySelector('[role="dialog"]'), null, "a tap outside the code and its buttons closes it");
+    assert.ok(app.button("Choose who to pay"));
   } finally { await app.close(); }
 });
 
@@ -3786,12 +3826,11 @@ test("real App: a request is sent to a contact and taken back", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   app.book.contacts = [alice];
   try {
-    await app.activate("wallet-a");
-    await app.click("Request"); await app.click("Add amount"); await app.amountKey("5");
-    await app.click("Done");
-    await app.click("Ask a contact");
-    await app.click("Alice");
+    await contactsMode(app);
+    await app.click("Alice"); await app.click("Request from Alice");
+    await app.amountKey("5");
     await app.click("Ask Alice");
+    // No message while Request offers none.
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "sendRequest").args), '[1,5,""]');
     await app.click("Activity"); await app.click("Contacts");
     assert.match(app.host.textContent, /1 open request/);
