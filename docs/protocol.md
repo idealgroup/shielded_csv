@@ -92,8 +92,10 @@ refuses a marker change as a change of network identity
 (`deploy/verify-l2-network.py`). Its scanner therefore does read earlier
 versions' batches when it replays, and ingest rejects them: a validator's
 block signature is over the network identity, which includes the consensus
-version. Staging, also validator-sequenced, keeps its marker `d3b6` the same
-way.
+version. Staging, also validator-sequenced, does the opposite: every deploy
+there starts a new network under a marker no staging network has had
+(`deploy/staging/fresh-network.py`) and a scan start height just below the
+chain's tip, so it reads none of the batches of the networks before it.
 
 On Bitcoin a bundle travels in one of two **carriers**
 (`crates/node/src/da/{annex,envelope}.rs`), chosen per node by `da_publish`:
@@ -183,7 +185,8 @@ Consensus version 19 introduces deployment-bound requests and sealed detached
 handoffs. The new consensus version derives a new network identity and genesis
 while retaining version 17's DA, Merkle and proof encodings. Use a fresh
 history and wallets, drain pending activity on the earlier demo deployment, and
-reissue requests and contact cards. Version 19 used keyfile format 33. Version 20 uses keyfile format 34. Version 21 removes the finalised count from the account commitment and uses keyfile format 35 (and 36). Version 22 removes the Lightning withdrawal opening and uses keyfile format 42. Version 23 moves every proven object onto MORPS's layouts: one tagged hash in two families, fixed-depth 4-ary trees (the history, the window of depth 15, the sigil tree, the account's pending, finalisations and received trees), ledgers as `(root, N)` pairs, the account's keys, ledger and coins records, coin IDs `H_SEND(seed)`, Sends of sixteen slots, and the account and prepare proofs. It changes every hash, root, proof and handoff encoding, and uses keyfile format 43, ledger sidecar format 24, bridge store format 5 and publisher index format 10. Wallet format 44 adds payer-approved Lightning fee caps, and format 45 tips to X handles, neither changing consensus. Start a fresh network history and wallet for version 23. Version 24 keys the window, the sigil log and every lookup by nullifier digest, adds the genesis deposit in block 1 and ReceiveDeposit, and uses keyfile format 46, ledger sidecar format 25, bridge store format 6 and publisher index format 11; the network identity hashes the network nonce. Start a fresh network history and wallet for version 24.
+reissue requests and contact cards. Version 19 used keyfile format 33. Version 20 uses keyfile format 34. Version 21 removes the finalised count from the account commitment and uses keyfile format 35 (and 36). Version 22 removes the Lightning withdrawal opening and uses keyfile format 42. Version 23 moves every proven object onto MORPS's layouts: one tagged hash in two families, fixed-depth 4-ary trees (the history, the window of depth 15, the sigil tree, the account's pending, finalisations and received trees), ledgers as `(root, N)` pairs, the account's keys, ledger and coins records, coin IDs `H_SEND(seed)`, Sends of sixteen slots, and the account and prepare proofs. It changes every hash, root, proof and handoff encoding, and uses keyfile format 43, ledger sidecar format 24, bridge store format 5 and publisher index format 10. Wallet format 44 adds payer-approved Lightning fee caps, and format 45 tips to X handles, neither changing consensus. Keyfile format 46, under the same consensus version, keeps with each withdrawal the address and key of the bridge it was made for. Start a fresh network history and wallet for version 23. Version 24 keys the window, the sigil log and every lookup by nullifier digest, adds the genesis deposit in block 1 and ReceiveDeposit, and uses keyfile format 47, ledger sidecar format 25, bridge store format 6 and publisher index format 11; the network identity hashes the network nonce. Start a fresh network history and wallet for version 24.
+
 
 
 The wallet's full **sigil** represents an **account-state transition**

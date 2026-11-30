@@ -166,9 +166,7 @@ impl Nodes {
             marker: String::new(),
             unbound_for_testing: false,
             explorer: None,
-            bridge: None,
-            bridge_key: None,
-            lightning: None,
+            withdraw: None,
             names: None,
         };
         Self {
@@ -672,9 +670,15 @@ async fn setup_full(name: &str, ttl_secs: u64, app: Option<&str>, campaign: bool
         ..Default::default()
     };
     let faucet = Arc::new(
-        Faucet::open_with_names(nodes.network.clone(), &section, None, Some(&names_section), &[])
-            .await
-            .unwrap(),
+        Faucet::open_with_names(
+            nodes.network.clone(),
+            &section,
+            None,
+            Some(&names_section),
+            &[],
+        )
+        .await
+        .unwrap(),
     );
     let names = faucet.names().unwrap().clone();
     let clock = Clock::new();
@@ -746,9 +750,7 @@ async fn an_overlapping_names_dir_is_refused_before_the_faucet_moves_anything() 
         marker: String::new(),
         unbound_for_testing: true,
         explorer: None,
-        bridge: None,
-        bridge_key: None,
-        lightning: None,
+        withdraw: None,
         names: None,
     };
     let refused = Faucet::open_with_names(network, &section, None, Some(&names_section), &[])

@@ -632,7 +632,7 @@ network identity also covers the consensus version, so each later version
 change gives a new genesis leaf and history. Nodes
 require sidecar format 25 and refuse incompatible data directories (exit 65),
 which are then re-synced.
-Wallets write keyfile format 46 and refuse older keyfiles, formats 43 to 45 included, without migration.
+Wallets write keyfile format 47 and refuse older keyfiles, formats 43 to 46 included, without migration.
 In both sequencing modes a wallet needs the network's `marker`, windows and
 sequencing mode, and its publisher key: under
 L1 sequencing the configured publisher key, and under validator sequencing
@@ -1455,10 +1455,12 @@ remain if an earlier carrier settles the bundle after the current generation
 has saved a signed attempt that never relayed. This includes an outstanding
 legacy carrier landing after an undrained upgrade.
 
-The L2 and staging deploys keep `da-publications.json` with the log and queue
+The L2 deploy keeps `da-publications.json` with the log and queue
 during a status-65 ledger rebuild (`deploy/rebuild-l2-ledger.sh`). A new
 network (status 66) sets those files aside. The main L1 deploy moves the
-entire node directory aside on either status. Pending attempts are then
+entire node directory aside on either status, and the staging deploy sets
+its node's whole state aside every time, since each staging deploy starts a
+new network (`deploy/staging/restart-node.sh`). Pending attempts are then
 absent from the active directory, so a resubmission can fund a new anchor.
 
 A validator setup requires its pinned signing key before it can admit
@@ -1471,8 +1473,10 @@ A rollback that keeps the signed publisher state works only between
 builds that are otherwise compatible: the same consensus version, and the
 same publisher log apart from `carried`. Across a consensus-version change
 the older binary refuses the log (status 66), and its deploy sets the
-signed state aside. Between compatible builds, to roll back an L2 or
-staging VPS deploy while retaining its signed publisher state, pause
+signed state aside. A staging deploy retains none: deploying an older
+build there starts a new network like any other deploy. Between compatible
+builds, to roll back an L2 VPS deploy while retaining its signed publisher
+state, pause
 submissions, drain pending publications, and wait until the newest landing
 has six confirmations. Stop the node and back up
 its data directory. Remove only the `carried` lines from `bundles.jsonl` and
@@ -1544,11 +1548,14 @@ have signed history skipped, and changes nothing. That log should replay, so
 it is damaged and is restored from a backup; a refusal by the ledger has one
 more cause, which the error names first: a pinned validator key other than
 the one the log was signed with, corrected in the configuration.
-The validator-sequenced deploys
-keep `bundles.jsonl` and `queue.bin` in place through every status-65 ledger
-rebuild; on status 66, and only then, they move both to the dated backup
-with the ledger and start the node again. That is a new network under the
+The L2 deploy
+keeps `bundles.jsonl` and `queue.bin` in place through every status-65 ledger
+rebuild; on status 66, and only then, it moves both to the dated backup
+with the ledger and starts the node again. That is a new network under the
 same keys, marker and scan start height: every coin of the old one is gone.
+(Staging does not wait for either status: every deploy there starts a new
+network under a marker and a scan start height of its own, so its node
+replays nothing and scans none of the old network's batches.)
 The old network's batches are still on the DA layer in the new one's scan
 range. The validator signs each block, and each root, together with the
 [network identity](#network-identity) ([protocol](protocol.md#batches)),
@@ -1580,7 +1587,7 @@ nullifier digest, adds the genesis deposit in block 1 and hashes the network
 nonce into the identity. Ledger sidecar
 format 25 holds the digests and the genesis deposit, publisher index format
 11 the digests, bridge store format 6 (staging data directory `bridge-v6`)
-records with an optional publisher, and wallet keyfile and backup format 46
+records with an optional publisher, and wallet keyfile and backup format 47
 each received coin's kind.
 Consensus version 23 moves every proven object onto MORPS's layouts, the
 4-ary trees, the account's records and the account and prepare proofs. Wallet

@@ -153,18 +153,12 @@ pub struct NetworkArgs {
     /// links the transactions carrying the sigils.
     #[arg(long)]
     explorer: Option<String>,
-    /// Bridge REST endpoint: where `withdraw` sends its claim. Defaults to
-    /// `[bridge] addr`.
+    /// Where `withdraw` withdraws: the bridge's REST endpoint. It takes
+    /// Bitcoin withdrawal claims, and its status names the bridge's key,
+    /// which acknowledgements are checked against, and the Lightning payout
+    /// service Lightning is paid through. Defaults to `[bridge] addr`.
     #[arg(long)]
-    bridge: Option<String>,
-    /// The bridge's x-only pubkey (hex, 32 bytes): `withdraw` checks the
-    /// bridge's acknowledgement against it. Defaults to `[bridge] pubkey`.
-    #[arg(long)]
-    bridge_key: Option<String>,
-    /// Lightning payout REST endpoint: where `withdraw` pays Lightning
-    /// through. Defaults to `[lightning] addr`.
-    #[arg(long)]
-    lightning: Option<String>,
+    withdraw: Option<String>,
     /// The names service's base URL, where `tip` looks X handles up.
     /// Defaults to `[wallet] names`, else `[faucet] url` + `/names` when
     /// `[names]` is enabled.
@@ -218,13 +212,7 @@ impl NetworkArgs {
             marker: self.marker.or(file.marker.clone()).unwrap_or_default(),
             unbound_for_testing: false,
             explorer: self.explorer.or(file.wallet.explorer.clone()),
-            bridge: self.bridge.or(file.wallet_bridge()),
-            bridge_key: self
-                .bridge_key
-                .or(file.bridge.pubkey.clone())
-                .map(|key| parse_key("--bridge-key", &key))
-                .transpose()?,
-            lightning: self.lightning.or(file.wallet_lightning()),
+            withdraw: self.withdraw.or(file.wallet_withdraw()),
             names: self.names.or(file.wallet_names()),
         })
     }
@@ -384,7 +372,13 @@ enum Commands {
     },
     /// Show what a post on X must say to unlock withdrawals at a bridge with
     /// a post gate: this wallet's code and the text the bridge requires.
-    WithdrawalCode,
+    WithdrawalCode {
+        /// The withdrawal, by its payment's history id, whose bridge's gate
+        /// to show: the one a replacement token for its claim comes from.
+        /// Without it, the gate of the bridge `--withdraw` names.
+        #[arg(long)]
+        payment: Option<u64>,
+    },
     /// Claim a post on X for the bridge's withdrawal tokens and print them,
     /// one a line, each good for one `withdraw --token`. The post must carry
     /// what `withdrawal-code` shows. Asking again prints the same tokens,
@@ -392,19 +386,37 @@ enum Commands {
     WithdrawalTokens {
         /// The post's address: `https://x.com/<handle>/status/<number>`.
         post: String,
+        /// The withdrawal, by its payment's history id, a replacement token
+        /// is for (`withdrawals --token <hex> --payment <id>`): the post is
+        /// claimed at the bridge that withdrawal was made at, whose tokens
+        /// are the only ones its claim is taken with. Without it, at the
+        /// bridge `--withdraw` names, for new withdrawals.
+        #[arg(long)]
+        payment: Option<u64>,
     },
     /// List every withdrawal and ask the bridge where each claim stands; a
-    /// withdrawal whose claim never reached the bridge is claimed now.
+    /// withdrawal whose claim never reached the bridge, or that the bridge
+    /// no longer holds, is claimed now. Each
+    /// is asked after and claimed at the bridge it was made at, so this
+    /// needs no `--withdraw`.
     Withdrawals {
         /// A withdrawal token (hex) for a withdrawal the bridge has not
         /// acknowledged, replacing the one it was made with: for a claim a
         /// gated bridge refused because its token was spent or not its own.
         /// The coin is already made, so this is how it gets claimed;
-        /// `withdraw --token` would make another coin.
+        /// `withdraw --token` would make another coin. Get it with
+        /// `withdrawal-tokens <post> --payment <id>`, so it is of that
+        /// withdrawal's bridge: the wallet cannot tell which bridge a token
+        /// is of, and one of another bridge is only refused. The token is
+        /// not used, and kept unspent, unless that bridge still reports the
+        /// key the withdrawal was made under.
         #[arg(long)]
         token: Option<String>,
         /// The withdrawal `--token` is for, by its payment's history id.
-        /// Without it the token goes to the oldest unacknowledged one.
+        /// Without it the token goes to the oldest unacknowledged one, and
+        /// is refused, before any claim, while unacknowledged withdrawals
+        /// are at more than one bridge, or that one's is not the bridge
+        /// `--withdraw` names (or none is named).
         #[arg(long, requires = "token")]
         payment: Option<u64>,
     },
@@ -734,8 +746,8 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
             )
             .await
         }
-        Commands::WithdrawalCode => {
-            match wallet.withdrawal_gate().await? {
+        Commands::WithdrawalCode { payment } => {
+            match withdrawal_gate(&wallet, payment).await? {
                 Some(gate) => {
                     println!(
                         "post on X with this code: {}",
@@ -745,20 +757,17 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
                         println!("the post must also contain: {text}");
                     }
                     println!(
-                        "then `wallet withdrawal-tokens <post address>` for {} tokens",
+                        "then `wallet withdrawal-tokens <post address>{}` for {} tokens",
+                        payment.map_or(String::new(), |id| format!(" --payment {id}")),
                         gate.tokens
                     );
                 }
-                None => println!("this bridge has no post gate: withdraw needs no token"),
+                None => println!("{}", no_gate(payment)),
             }
             Ok(())
         }
-        Commands::WithdrawalTokens { post } => {
-            let gate = wallet
-                .withdrawal_gate()
-                .await?
-                .context("this bridge has no post gate: withdraw needs no token")?;
-            for token in wallet.withdrawal_tokens(&gate, &post).await? {
+        Commands::WithdrawalTokens { post, payment } => {
+            for token in withdrawal_tokens(&wallet, &post, payment).await? {
                 println!("{}", hex::encode(token));
             }
             Ok(())
@@ -2191,8 +2200,9 @@ async fn withdraw(
             withdrawn.id,
             if withdrawn.claim_token_refused {
                 format!(
-                    ", with `--token <hex> --payment {}` for another token",
-                    withdrawn.id
+                    ", with `--token <hex> --payment {id}` for another token, of this \
+                     withdrawal's bridge: `wallet withdrawal-tokens <post address> --payment {id}`",
+                    id = withdrawn.id
                 )
             } else {
                 String::new()
@@ -2223,47 +2233,200 @@ fn state_name(state: &glass_wallet::bridge::ClaimState) -> &'static str {
     }
 }
 
+/// The post gate tokens come from: that of the bridge withdrawal `payment`
+/// was made at, or, with none named, of the bridge `withdraw` names.
+async fn withdrawal_gate(
+    wallet: &WalletService,
+    payment: Option<u64>,
+) -> anyhow::Result<Option<glass_wallet::withdrawal_tokens::Gate>> {
+    Ok(match payment {
+        Some(payment) => wallet.withdrawal_bridge_gate(payment).await?,
+        None => wallet.withdrawal_gate().await?,
+    })
+}
+
+fn no_gate(payment: Option<u64>) -> String {
+    match payment {
+        Some(payment) => format!(
+            "the bridge withdrawal {payment} was made at has no post gate: its claim needs no token"
+        ),
+        None => "this bridge has no post gate: withdraw needs no token".into(),
+    }
+}
+
+/// Claim `post` for withdrawal tokens. With `payment` named, at the bridge
+/// that withdrawal was made at, under its gate: a replacement token for its
+/// claim (`withdrawals --token <hex> --payment <id>`) is taken only there,
+/// whatever bridge `withdraw` names now. Without, at the bridge `withdraw`
+/// names, for new withdrawals.
+pub async fn withdrawal_tokens(
+    wallet: &WalletService,
+    post: &str,
+    payment: Option<u64>,
+) -> anyhow::Result<Vec<Vec<u8>>> {
+    let gate = withdrawal_gate(wallet, payment)
+        .await?
+        .with_context(|| no_gate(payment))?;
+    Ok(match payment {
+        Some(payment) => wallet.withdrawal_tokens_for(payment, &gate, post).await?,
+        None => wallet.withdrawal_tokens(&gate, post).await?,
+    })
+}
+
 /// Refresh the bridge's word on each withdrawal and hand any claim not yet
 /// with it over, `token` replacing the token of `payment` (or the oldest
-/// unacknowledged one).
-async fn claim_withdrawals(
+/// unacknowledged one). A claim is handed over when the bridge has not
+/// acknowledged it, its attempt is to be replaced (expired or rejected), or
+/// the polling found the bridge no longer holds it; one the polling found
+/// held, payout pending, is not sent again.
+///
+/// A token is of one bridge's gate, and the wallet cannot tell which from
+/// the token, so with `payment` not named a token is refused, before any
+/// claim, while the unacknowledged withdrawals are at more than one bridge,
+/// or the oldest is at another than the one `withdraw` names (or none is
+/// named): the token, got without a withdrawal named, is of that bridge,
+/// and the oldest's would only refuse it, and keep it with the withdrawal
+/// all the same. Named, the token goes to that withdrawal's bridge. Either
+/// way, the token is refused, before any claim, unless that bridge's status
+/// names the key kept with the withdrawal: one there under another key
+/// would spend it on a claim whose acknowledgement the wallet then refuses.
+/// That is read just before the claim, so a bridge changing its key in
+/// between is not caught before the token is sent.
+///
+/// Every withdrawal carries the bridge it was made at and its key, so this
+/// needs no bridge configured: a wallet whose `withdraw` was removed still
+/// follows and claims the withdrawals it made.
+///
+/// Each withdrawal is asked after at the bridge it was made at, so one
+/// bridge out of reach, or answering wrongly, stops neither the polling nor
+/// the claims of withdrawals at another: they are all tried, each claim's
+/// result said as it goes, and an error returned after them. That is the
+/// first to occur: the polling's, else the first claim not handed over.
+/// Every claim's failure is said on its own line as it goes, so one not
+/// returned is still reported. A claim not made because its payment has no
+/// handoff yet (not published with a receipt held, nor ratcheted on) is
+/// waiting, not failed: `withdraw` leaves it so, to be claimed by a later
+/// run once the payment is out.
+pub async fn claim_withdrawals(
     wallet: &mut WalletService,
     mut token: Option<Vec<u8>>,
     payment: Option<u64>,
 ) -> anyhow::Result<()> {
     // Learn expiry before choosing retries. The service proves a pending
     // candidate dead and re-signs before claiming its replacement.
-    wallet.refresh_withdrawals().await?;
+    //
+    // Expiry is learnt only from a verified answer of the withdrawal's own
+    // bridge, and a withdrawal whose bridge failed to answer keeps the
+    // outcome it had: none, for every withdrawal polled. Such a withdrawal
+    // is acknowledged already, and is not claimed again below: its bridge
+    // just failed to answer, and a claim sent there would only add a
+    // second failure to the polling's. So going on after a poll failed
+    // acts on nothing stale. Only a failure of the poll itself goes on;
+    // one of the wallet or its storage (settling, saving the outcomes
+    // learnt) stops here, as every claim would meet it.
+    let (unheld, polled) = match wallet.poll_withdrawals().await? {
+        (unheld, Ok(())) => (unheld, None),
+        (
+            unheld,
+            Err(
+                e @ (glass_wallet::service::Error::Bridge(_)
+                | glass_wallet::service::Error::WrongClaim
+                | glass_wallet::service::Error::BadAcknowledgement
+                | glass_wallet::service::Error::WrongPayout),
+            ),
+        ) => (unheld, Some(e)),
+        (_, Err(e)) => return Err(e.into()),
+    };
     // The replacement token goes to one unacknowledged withdrawal: the one
-    // named, or the oldest. Say so before any claim if there is none.
+    // named, or the oldest when they are all at one bridge. Say so before
+    // any claim if there is none, or the oldest is not plainly the one.
     let replace = match &token {
-        Some(_) => Some(
-            wallet
+        Some(_) => {
+            let waiting: Vec<&glass_wallet::Withdrawal> = wallet
                 .withdrawals()
                 .iter()
                 .filter(|w| !w.claimed())
-                .map(|w| w.payment)
-                .find(|id| payment.is_none_or(|named| named == *id))
+                .collect();
+            let chosen = waiting
+                .iter()
+                .find(|w| payment.is_none_or(|named| named == w.payment))
                 .with_context(|| match payment {
                     Some(id) => format!(
                         "withdrawal {id} is not waiting for the bridge's acknowledgement: --token replaces the token of one that is"
                     ),
                     None => "no withdrawal is waiting for the bridge's acknowledgement: --token has nothing to replace".into(),
-                })?,
-        ),
+                })?;
+            if payment.is_none()
+                && waiting
+                    .iter()
+                    .any(|w| (&w.bridge, &w.bridge_key) != (&chosen.bridge, &chosen.bridge_key))
+            {
+                let candidates: Vec<String> = waiting
+                    .iter()
+                    .map(|w| format!("withdrawal {} at {}", w.payment, w.bridge))
+                    .collect();
+                anyhow::bail!(
+                    "withdrawals at more than one bridge are waiting for its acknowledgement ({}): \
+                     name the one --token is for with --payment <id>, the token got with \
+                     `wallet withdrawal-tokens <post address> --payment <id>`",
+                    candidates.join(", ")
+                );
+            }
+            // A token got without a withdrawal named is of the bridge
+            // `withdraw` names (`withdrawal-tokens <post>`). Unless that is
+            // the chosen withdrawal's own bridge, the token is not plainly
+            // for it, and is refused as above. URLs are compared as the
+            // bridge's client reaches them, trailing slashes aside.
+            let configured = wallet.network().withdraw.as_deref();
+            if payment.is_none() && configured.is_none_or(|url| !same_bridge(url, &chosen.bridge)) {
+                let id = chosen.payment;
+                anyhow::bail!(
+                    "withdrawal {id} is waiting for the acknowledgement of the bridge at {}, \
+                     which is not the bridge `withdraw` names ({}): name it with --payment {id}, \
+                     the token got from its bridge with \
+                     `wallet withdrawal-tokens <post address> --payment {id}` and given with \
+                     `wallet withdrawals --token <hex> --payment {id}`",
+                    chosen.bridge,
+                    configured.map_or("none is set".to_string(), |url| format!("at {url}")),
+                );
+            }
+            // The token is spent by the bridge that takes it, before the
+            // wallet checks the acknowledgement under the key kept with the
+            // withdrawal. A bridge at that address under another key would
+            // spend it on a claim whose acknowledgement is then refused, so
+            // its key is read first, and the token is not used unless it is
+            // the kept one. This is a check before sending, not a guarantee:
+            // the bridge could change its key between it and the claim.
+            let (id, url) = (chosen.payment, chosen.bridge.clone());
+            if let Err(e) = wallet.withdrawal_bridge_gate(id).await {
+                let reason = if matches!(
+                    e,
+                    Error::Bridge(glass_wallet::bridge::ClientError::KeyChanged)
+                ) {
+                    format!(
+                        "the bridge at {url} no longer reports the key withdrawal {id} was made under"
+                    )
+                } else {
+                    format!(
+                        "the key of the bridge at {url}, which withdrawal {id} was made at, could not be read"
+                    )
+                };
+                return Err(anyhow::Error::from(e).context(format!(
+                    "{reason}: --token was not used, and the token is kept unspent"
+                )));
+            }
+            Some(id)
+        }
         None => None,
     };
-    let unclaimed: Vec<u64> = wallet
-        .withdrawals()
-        .iter()
-        .filter(|w| {
-            !matches!(
-                w.outcome,
-                Some(glass_wallet::WithdrawalOutcome::Recorded { .. })
-            )
-        })
-        .map(|w| w.payment)
-        .collect();
+    // Sent: each claim the bridge has not acknowledged, each to be replaced
+    // (expired or rejected), and each the polling found its bridge no
+    // longer holds. A claim the polling found held, under its saved key, is
+    // left to stand while its payout is pending; one it could not ask after
+    // is left to the polling's error.
+    let unclaimed = wallet.withdrawals_to_claim(&unheld);
+    let mut failed = polled
+        .map(|e| anyhow::Error::from(e).context("withdrawals: not refreshed at every bridge"));
     for payment in unclaimed {
         let claimed = match token.take_if(|_| replace == Some(payment)) {
             Some(token) => wallet.claim_withdrawal_with(payment, token).await,
@@ -2271,24 +2434,45 @@ async fn claim_withdrawals(
         };
         match claimed {
             Ok(_) => eprintln!("withdrawal {payment}: claim handed to the bridge"),
-            Err(e) => eprintln!(
-                "withdrawal {payment}: not claimed ({e}){}",
-                // A gated bridge that will not take this withdrawal's token
-                // names the token in its refusal.
-                if matches!(
-                    e,
-                    glass_wallet::service::Error::Bridge(glass_wallet::bridge::ClientError::Token(
-                        _
-                    ))
-                ) {
-                    format!("; retry with `wallet withdrawals --token <hex> --payment {payment}`")
-                } else {
-                    String::new()
-                }
+            Err(Error::Wallet(
+                glass_wallet::WalletError::NotFinalised | glass_wallet::WalletError::NoReceipt,
+            )) => eprintln!(
+                "withdrawal {payment}: not claimed yet: its payment has no handoff until it is \
+                 published with a receipt or ratcheted on"
             ),
+            Err(e) => {
+                eprintln!(
+                    "withdrawal {payment}: not claimed ({e}){}",
+                    // A gated bridge that will not take this withdrawal's
+                    // token names the token in its refusal. The replacement
+                    // must be of that withdrawal's bridge.
+                    if matches!(
+                        e,
+                        Error::Bridge(glass_wallet::bridge::ClientError::Token(_))
+                    ) {
+                        format!(
+                            "; get a token from its bridge with `wallet withdrawal-tokens <post address> --payment {payment}` and retry with `wallet withdrawals --token <hex> --payment {payment}`"
+                        )
+                    } else {
+                        String::new()
+                    }
+                );
+                if failed.is_none() {
+                    failed = Some(
+                        anyhow::Error::from(e)
+                            .context(format!("withdrawal {payment}: claim not handed over")),
+                    );
+                }
+            }
         }
     }
-    Ok(())
+    failed.map_or(Ok(()), Err)
+}
+
+/// Whether bridge URLs `a` and `b` reach the same bridge: equal but for
+/// trailing slashes, which its client drops.
+fn same_bridge(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
 }
 
 async fn withdrawals(
@@ -2296,33 +2480,26 @@ async fn withdrawals(
     token: Option<Vec<u8>>,
     payment: Option<u64>,
 ) -> anyhow::Result<()> {
-    // The bridge and the Lightning payout service are asked apart: a
-    // network may have either, and one that cannot be reached does not hide
-    // the other's payments. What the keyfile holds is listed either way.
-    // The bridge's withdrawals are refreshed only with the bridge named; a
-    // Lightning payment is refreshed at the payout service it was made
-    // through, which it names itself, so with or without the flag, and
-    // never at another.
-    let onchain = if wallet.network().bridge.is_none() {
-        anyhow::ensure!(
-            token.is_none(),
-            "--token replaces a withdrawal's token at the bridge, and this network has none"
-        );
-        Ok(wallet.withdrawals().to_vec())
-    } else {
-        match claim_withdrawals(wallet, token, payment).await {
-            Ok(()) => wallet
-                .refresh_withdrawals()
-                .await
-                .map_err(anyhow::Error::from),
-            Err(e) => Err(e),
-        }
+    // The bridge and the Lightning payout service are asked apart: one that
+    // cannot be reached does not hide the other's payments. What the
+    // keyfile holds is listed either way. Each withdrawal is refreshed and
+    // claimed at the bridge it was made at, which it names itself, so with
+    // or without `withdraw` set: a wallet that no longer names a bridge
+    // still recovers the withdrawals it made. A Lightning payment likewise
+    // is refreshed at the payout service it was made through, and never at
+    // another. `claim_withdrawals` says itself what failed: the polling, a
+    // claim, or the `--token` asked for.
+    let onchain = match claim_withdrawals(wallet, token, payment).await {
+        Ok(()) => wallet.refresh_withdrawals().await.map_err(|e| {
+            anyhow::Error::from(e).context("withdrawals: not refreshed at every bridge")
+        }),
+        Err(e) => Err(e),
     };
     let open_lightning = wallet
         .lightning_payments()
         .iter()
         .any(|p| !p.state.is_final());
-    let lightning = if wallet.network().lightning.is_some() || open_lightning {
+    let lightning = if wallet.network().withdraw.is_some() || open_lightning {
         // A sigil signed whose publisher answer never came (the process
         // stopped, the answer was lost) is sent again first, as `publish`
         // sends it: without the receipt its coins cannot be handed over
@@ -2438,7 +2615,7 @@ async fn withdrawals(
             if let Some(lightning_error) = lightning_error {
                 eprintln!("{lightning_error:#}");
             }
-            Err(e.context("withdrawals: the bridge was not asked"))
+            Err(e)
         }
         (None, Some(e)) => Err(e),
         (None, None) => Ok(()),
@@ -2552,6 +2729,14 @@ fn parse_key(flag: &str, s: &str) -> anyhow::Result<XOnlyPublicKey> {
 mod tests {
     use super::*;
     use glass_wallet::request::PaymentRequest;
+
+    #[test]
+    fn bridges_compare_but_for_trailing_slashes() {
+        assert!(same_bridge("http://a:1", "http://a:1/"));
+        assert!(same_bridge("http://a:1//", "http://a:1"));
+        assert!(!same_bridge("http://a:1", "http://a:2"));
+        assert!(!same_bridge("http://a:1/x", "http://a:1"));
+    }
 
     #[test]
     fn regtest_uses_test_requests_and_checks_regtest_addresses() {

@@ -1,31 +1,58 @@
 #!/usr/bin/env bash
-# Called only by the staging deploy, after installation: restart the node and
-# wait until it serves. Never discard signed state, with one exception the
-# node itself names.
+# Called only by the staging deploy, after installation: start the node on a
+# new network and wait until it serves.
 #
-# Status 65: the node cannot resume its ledger. The ledger files move to a
-# dated backup and the node replays the retained signed-block log.
-# Status 66: the log is of another consensus version, so no replay of it can
-# succeed and its network ends here. The log and the queue move to a dated
-# backup with the ledger, and the node starts a new network from the same
-# scan start height, where it skips the old network's batches.
-# A version change shows as 65 and then 66, so each is handled at most once.
-# Any other failure, a damaged log among them, fails here with the data
-# untouched. That includes status 78: a bridge claim log holding a record
-# the node's verifier cannot decode or does not decide, whether written under
-# another verifier or corrupted (the node unit does not restart on it). No
-# ledger rebuild changes that, and the log records payouts, so it is left to
-# an operator. The courier's data and the
-# bridge's claim log are never moved.
+# Every staging deploy is a new network: the config it installs carries a DA
+# marker and a scan start height of this deploy's own
+# (deploy/staging/fresh-network.py). Nothing on staging is worth a replay of
+# the network before it, which takes hours once that network is some days
+# old, during which the node serves nothing. So the state of the network
+# before goes, whatever the node would have made of it: the ledger with its
+# signed-block log, queue and publication records, the courier's mailboxes
+# and backups, the bridge's claim log and gate, the faucet's wallet and
+# records, and the names registries.
+# They are moved to one directory, previous-network, which holds the last
+# network only: the one before that is deleted here.
+#
+# The faucet and the Lightning payout service each set a wallet of another
+# network aside by themselves, but only one they can read. Staging also
+# runs branches before they merge, and a keyfile one build wrote is not
+# always one the next reads; such a keyfile is refused, not set aside, and
+# the service does not start. So neither wallet is left for its service to
+# judge. The faucet's goes with the rest of the network, and its new one is
+# made here, by this build, before the node starts: the new network's
+# genesis deposit pays it, so the config's FAUCET_ADDRESS is filled with its
+# address first. The payout service's cannot be
+# emptied: started on an empty directory it would hold payouts back over
+# the payments LND still lists, until an operator settled them.
+# Its wallet and payout log are set aside here as the service itself sets
+# them aside (crates/cli/src/own_wallet.rs), and as its user: moved to
+# wallet.bak-<seconds> beside them, with that name written to
+# lightning.set-aside, and synced, first. The
+# service takes such a record for a setting aside of its own that a stop
+# cut short: it makes a new wallet, starts the new log at LND's latest
+# payment and removes the record. The wallets set aside before go to
+# previous-network; the one just made stays until the next deploy.
+#
+# The node finds no data and so has nothing to refuse: any exit, the
+# statuses 65, 66 and 78 among them, fails the deploy with what is there
+# left alone.
 set -euo pipefail
 stage=$1
 data_dir=${2:-/var/lib/glass-faucet-test}
+config=${3:-/opt/glass-faucet-test/glass_coins.toml}
+# The user the services run as.
+user=${4:-glass-faucet-test}
 unit=glass-faucet-test-node
-# Ready when the vRPC, the validator and the bridge answer. A rebuilt ledger
-# replays the network first, hence the long wait; a unit that has stopped for
-# good ends it early.
+# The data directory `[section]` of the config sets.
+dir_of() {
+  sed -n "/^\[$1\]\$/,/^\[/s/^data_dir = \"\(.*\)\"\$/\1/p" "$config"
+}
+# Ready when the vRPC, the validator and the bridge answer. A node with
+# nothing to replay has five minutes for it; a unit that has stopped for
+# good ends the wait early.
 ready() {
-  deadline=$(( $(date +%s) + 1800 ))
+  deadline=$(( $(date +%s) + 300 ))
   restarts=$(systemctl show -p NRestarts --value "$unit")
   while [ "$(date +%s)" -lt "$deadline" ]; do
     if curl --max-time 2 -fs -o /dev/null http://127.0.0.1:9490/health \
@@ -42,29 +69,95 @@ ready() {
   journalctl -u "$unit" -n 20 --no-pager
   return 1
 }
-handled=
-systemctl restart "$unit"
-until ready; do
-  status=$(systemctl show -p ExecMainStatus --value "$unit")
-  case "$status:$handled" in
-    65:) mode= ;;
-    66:|66:65) mode=new-network ;;
-    *) exit 1 ;;
+# Run a command as the services' user.
+as_service() {
+  if [ "$(id -un)" = "$user" ]; then "$@"; else runuser -u "$user" -- "$@"; fi
+}
+# Whether $2 is a directory of its own inside $1.
+inside() {
+  case "$2" in
+    "$1"/*/..|"$1"/*/../*|"$1"/..|"$1"/../*) return 1 ;;
+    "$1"/?*) return 0 ;;
+    *) return 1 ;;
   esac
-  handled=$status
-  systemctl stop "$unit"
-  if systemctl is-active --quiet "$unit"; then
-    echo "refusing to rebuild a running staging node" >&2
-    exit 1
-  fi
-  backup=$data_dir/node-ledger.bak-$(date -u +%Y%m%dT%H%M%SZ)-$status
-  if [ -z "$mode" ]; then
-    echo "the node cannot resume its data; rebuilding the ledger, old files in $backup"
-  else
-    # A line of its own on the job page: every coin of the old network is gone.
-    echo "::warning title=Staging started a new network::The signed-block log was of another consensus version, so the old network could not continue. Its ledger, log and queue are in $backup."
-  fi
-  bash "$stage/rebuild-l2-ledger.sh" "$data_dir/node-v13/archive" "$backup" $mode
-  systemctl reset-failed "$unit" 2>/dev/null || true
-  systemctl start "$unit"
+}
+# Everything to move is named before anything moves, and each must be a
+# directory of its own inside the data directory.
+old=()
+for section in archive vrpc publisher courier bridge names faucet; do
+  dir=$(dir_of "$section")
+  inside "$data_dir" "$dir" || { echo "[$section] data_dir is not a directory inside $data_dir" >&2; exit 1; }
+  old+=("$dir")
 done
+lightning=$(dir_of lightning)
+inside "$data_dir" "$lightning" || { echo "[lightning] data_dir is not a directory inside $data_dir" >&2; exit 1; }
+faucet=$(dir_of faucet)
+# The genesis deposit's recipient is filled here, so it must be unfilled.
+grep -qx 'recipient = "FAUCET_ADDRESS"' "$config" \
+  || { echo "[genesis_deposit] recipient is not FAUCET_ADDRESS to fill" >&2; exit 1; }
+# The faucet, which serves the names registries, and the payout service
+# stop with the node; the deploy starts them again once the app is in.
+systemctl stop glass-faucet-test-faucet glass-faucet-test-lightning "$unit"
+if systemctl is-active --quiet "$unit"; then
+  echo "refusing to reset a running staging node" >&2
+  exit 1
+fi
+previous=$data_dir/previous-network
+rm -rf "$previous"
+# Each directory is emptied, not moved: it stays its service's own.
+shopt -s dotglob nullglob
+for dir in "${old[@]}"; do
+  [ -d "$dir" ] || continue
+  kept=$previous/${dir#"$data_dir"/}
+  mkdir -p "$kept"
+  for entry in "$dir"/*; do
+    mv "$entry" "$kept/"
+  done
+done
+if [ -d "$lightning" ]; then
+  # The payout service can write its own directory, so nothing is written
+  # there as root, where a link it left could send the write elsewhere: the
+  # setting aside runs as the service's user, as the service's own does. It
+  # prints the name of the directory the record names, if any.
+  aside=$(as_service bash -s -- "$lightning" <<'ROTATE'
+    set -euo pipefail
+    lightning=$1
+    record=$lightning/lightning.set-aside
+    # A setting aside the service has not taken up yet keeps its directory.
+    aside=
+    [ ! -f "$record" ] || aside=$(cat "$record")
+    if [ -d "$lightning/wallet" ]; then
+      aside=wallet.bak-$(date +%s)
+      # The record first, whole, and durable before the wallet moves, as
+      # the service writes it: a crash between the two leaves a record
+      # naming no directory, which the service drops, and never a wallet
+      # moved with no record of it, over which a new wallet would start
+      # its log at LND's first payment and hold payouts back.
+      partial=$(mktemp "$lightning/lightning.set-aside.XXXXXX")
+      printf %s "$aside" > "$partial"
+      sync "$partial"
+      mv "$partial" "$record"
+      sync "$lightning"
+      mv "$lightning/wallet" "$lightning/$aside"
+      sync "$lightning"
+    fi
+    printf %s "$aside"
+ROTATE
+  )
+  for entry in "$lightning"/wallet.bak-*; do
+    [ "${entry##*/}" != "$aside" ] || continue
+    mkdir -p "$previous/lightning"
+    mv "$entry" "$previous/lightning/"
+  done
+fi
+echo "the network before this deploy is in $previous until the next deploy"
+# The new network's faucet wallet, made by this build in the faucet's
+# emptied directory, and the genesis deposit paid to its address.
+[ -d "$faucet" ] || install -d -o "$user" -m 700 "$faucet"
+address=$(as_service "$(dirname "$config")/glass" faucet --config "$config" address)
+[[ "$address" =~ ^[0-9a-f]{64}$ ]] || { echo "glass faucet address printed no address" >&2; exit 1; }
+filled=$(sed "s/^recipient = \"FAUCET_ADDRESS\"\$/recipient = \"$address\"/" "$config")
+printf '%s\n' "$filled" > "$config"
+systemctl reset-failed "$unit" 2>/dev/null || true
+systemctl start "$unit"
+ready

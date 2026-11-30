@@ -1836,7 +1836,9 @@ impl<I: SigilStore> Ledger<I> {
         // Block 1's deposit leads the block: its nullifier is taken and its
         // leaf filled.
         let deposit = self.block_one_deposit().map(|record| record.nullifier);
-        let room = self.room(leaving.len()).saturating_sub(usize::from(deposit.is_some()));
+        let room = self
+            .room(leaving.len())
+            .saturating_sub(usize::from(deposit.is_some()));
         let mut seen: HashSet<Nullifier> = deposit.into_iter().collect();
         let mut accepted = Accepted {
             records: Vec::new(),
@@ -6019,7 +6021,11 @@ mod tests {
             .prove_nullifier_inclusion(&crate::claim::deposit::nullifier(&genesis))
             .unwrap();
         assert_eq!((inclusion.block.ordinal, inclusion.block.height), (1, 12));
-        assert_eq!(BlockSigils::proven_index(&inclusion.block_proof), 0, "the deposit leads block 1");
+        assert_eq!(
+            BlockSigils::proven_index(&inclusion.block_proof),
+            0,
+            "the deposit leads block 1"
+        );
     }
 
     /// Under validator sequencing every node builds block 1 from its own

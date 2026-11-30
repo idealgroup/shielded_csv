@@ -50,6 +50,8 @@ pub mod parameters;
 
 pub mod relations;
 
+pub mod service_url;
+
 pub mod transaction;
 
 pub mod validator;

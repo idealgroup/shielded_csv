@@ -102,9 +102,7 @@ fn offline_network() -> Network {
         marker: String::new(),
         unbound_for_testing: true,
         explorer: None,
-        bridge: None,
-        bridge_key: None,
-        lightning: None,
+        withdraw: None,
         names: None,
     }
 }
@@ -199,9 +197,7 @@ impl Nodes {
             marker: String::new(),
             unbound_for_testing: true,
             explorer: None,
-            bridge: None,
-            bridge_key: None,
-            lightning: None,
+            withdraw: None,
             names: None,
         };
         let mut nodes = Self {

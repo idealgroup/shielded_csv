@@ -298,6 +298,9 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // built for; each escrow's refund address ([`Escrow::refund`]); and which
 // of its addresses it handed a names service, for which account
 // ([`NamedRange`]).
+// Format 46 keeps, with each withdrawal, the address and key of the bridge it
+// was made for ([`Withdrawal::bridge`], [`Withdrawal::bridge_key`]), neither
+// of which the wallet has pinned in its network settings.
 // Format 41 adds the keyfile's instance ([`Wallet::instance`]), which a
 // restore or an import makes afresh, so a copy put in place of another of the
 // same seed is told apart from it, and the requests dismissed with an
@@ -372,7 +375,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 /// The most opaque application data a wallet carries ([`Wallet::set_app_data`]).
 pub const MAX_APP_DATA_BYTES: usize = 64 * 1024;
 
-const KEYFILE_FORMAT: u32 = 46;
+const KEYFILE_FORMAT: u32 = 47;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Mailbox keys).
@@ -500,6 +503,15 @@ pub struct Withdrawal {
     /// The history id of the payment: the coin paid to the commitment.
     pub payment: u64,
     pub opening: WithdrawalOpening,
+    /// The address of the bridge the coin was made for: the network's
+    /// `withdraw` when it was made. The claim, with its opening and any
+    /// withdrawal token, is handed to this bridge and asked after there,
+    /// whatever bridge the wallet is configured with later.
+    pub bridge: String,
+    /// The key of that bridge, as its status gave it before the coin was
+    /// made. Every acknowledgement of this withdrawal's claim is checked
+    /// against it, whatever key the bridge reports later.
+    pub bridge_key: PublicKey,
     /// The bridge's acknowledgement of the claim, once it was handed over
     /// and the bridge answered.
     pub acknowledgement: Option<Signature>,
@@ -3213,6 +3225,8 @@ impl<P: AccountProver> Wallet<P> {
         &mut self,
         opening: WithdrawalOpening,
         amount: Value,
+        bridge: String,
+        bridge_key: PublicKey,
     ) -> Result<Coin, WalletError> {
         opening
             .validate()
@@ -3222,6 +3236,8 @@ impl<P: AccountProver> Wallet<P> {
         self.withdrawals.push(Withdrawal {
             payment,
             opening,
+            bridge,
+            bridge_key,
             acknowledgement: None,
             outcome: None,
             token: None,
@@ -4906,6 +4922,13 @@ mod tests {
         assert_eq!(reloaded.account().blind(), w.state_blind);
     }
 
+    fn test_bridge_key() -> PublicKey {
+        glass_core::claim::withdrawal::BridgeKey::new(
+            secp256k1::SecretKey::from_slice(&[24; 32]).unwrap(),
+        )
+        .public()
+    }
+
     #[test]
     fn oversized_withdrawal_script_is_refused_before_spending() {
         let mut wallet = wallet(23);
@@ -4916,7 +4939,9 @@ mod tests {
                     script: vec![0; glass_core::claim::withdrawal::MAX_SCRIPT_BYTES + 1],
                     salt: [0; 32],
                 },
-                Value(1)
+                Value(1),
+                "http://bridge.test".into(),
+                test_bridge_key(),
             ),
             Err(WalletError::WithdrawalScriptTooLong)
         ));
@@ -4937,6 +4962,8 @@ mod tests {
                     salt: [24; 32],
                 },
                 Value(5),
+                "http://bridge.test".into(),
+                test_bridge_key(),
             )
             .unwrap();
         let key = wallet.withdrawal_key(0).unwrap();
@@ -6339,7 +6366,7 @@ mod tests {
             ),
             (
                 3993,
-                "eee54a9c04c7626afa48a57d99e81c56384678e60b9ab0aba51075ad09eabfde".to_string()
+                "2e7878fc0f98255d6b4e6b478754abe3d1b7f3cf8cd6bd0eeb0fdf6955f6549b".to_string()
             )
         );
     }

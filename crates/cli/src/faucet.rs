@@ -899,13 +899,16 @@ pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
     .into_iter()
     .filter_map(|(what, dir)| Some((what, dir.as_deref()?)))
     .collect();
-    let faucet = Arc::new(Faucet::open_with_names(
-        network,
-        &file.faucet,
-        file.genesis_deposit()?,
-        names,
-        &reserved,
-    ).await?);
+    let faucet = Arc::new(
+        Faucet::open_with_names(
+            network,
+            &file.faucet,
+            file.genesis_deposit()?,
+            names,
+            &reserved,
+        )
+        .await?,
+    );
     if let Some(names) = faucet.names() {
         let names = names.clone();
         tokio::spawn(async move {
@@ -2775,9 +2778,7 @@ mod tests {
             marker: String::new(),
             unbound_for_testing: true,
             explorer: None,
-            bridge: None,
-            bridge_key: None,
-            lightning: None,
+            withdraw: None,
             names: None,
         };
         let today = tokens::day_of(now());
@@ -2845,9 +2846,7 @@ mod tests {
             marker: String::new(),
             unbound_for_testing: true,
             explorer: None,
-            bridge: None,
-            bridge_key: None,
-            lightning: None,
+            withdraw: None,
             names: None,
         };
         let section = FaucetSection {
@@ -2975,9 +2974,7 @@ mod tests {
             marker: String::new(),
             unbound_for_testing: true,
             explorer: None,
-            bridge: None,
-            bridge_key: None,
-            lightning: None,
+            withdraw: None,
             names: None,
         };
         let section = FaucetSection {
@@ -3243,9 +3240,7 @@ mod tests {
             marker: String::new(),
             unbound_for_testing: true,
             explorer: None,
-            bridge: None,
-            bridge_key: None,
-            lightning: None,
+            withdraw: None,
             names: None,
         };
         let section = FaucetSection {

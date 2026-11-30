@@ -157,6 +157,10 @@ pub struct BridgeConfig {
     /// needs before the sigil's withdrawals are paid. At least 1.
     pub depth: u32,
     pub policy: WithdrawalPolicy,
+    /// The Lightning payout service's URL, which the status names: a wallet
+    /// is given this bridge's address alone and finds both ways to withdraw
+    /// from it.
+    pub lightning: String,
 }
 
 /// A payout the bridge recorded: what its L1 transaction carries, whether
@@ -1704,8 +1708,11 @@ enum Outcome<P: AccountProver> {
 
 #[derive(Serialize)]
 struct StatusResponse {
-    /// The bridge's x-only key, hex: what wallets pin acknowledgements to.
+    /// The bridge's x-only key, hex: what a wallet checks acknowledgements
+    /// against, and keeps with each withdrawal it makes.
     bridge: String,
+    /// The Lightning payout service's URL.
+    lightning: String,
     receipt_key: String,
     depth: u32,
     scripts: Vec<&'static str>,
@@ -1996,6 +2003,7 @@ where
         .count();
     Json(StatusResponse {
         bridge: hex::encode(config.key.public().to_bytes()),
+        lightning: config.lightning.clone(),
         receipt_key: hex::encode(config.receipt_key.to_bytes()),
         depth: config.depth,
         scripts: config
@@ -2424,6 +2432,9 @@ mod tests {
         s
     }
 
+    /// The Lightning payout service the test bridge names.
+    const LIGHTNING_URL: &str = "http://127.0.0.1:8160";
+
     fn bridge_key() -> BridgeKey {
         BridgeKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap())
     }
@@ -2438,6 +2449,7 @@ mod tests {
             receipt_key: publisher().public(),
             depth,
             policy: WithdrawalPolicy::default(),
+            lightning: LIGHTNING_URL.into(),
         }
     }
 
@@ -4776,6 +4788,7 @@ mod tests {
             status["bridge"],
             hex::encode(bridge_key().public().to_bytes())
         );
+        assert_eq!(status["lightning"], LIGHTNING_URL);
 
         assert_eq!(
             http.get(format!("{url}/health"))

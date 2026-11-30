@@ -11,19 +11,21 @@ User=glass-faucet-test
 # GLASS_FAUCET_X_SECRET, made on the host by hand; no deploy writes this file.
 EnvironmentFile=-/etc/glass-faucet-test/faucet.env
 ExecStart=/opt/glass-faucet-test/glass faucet --config /opt/glass-faucet-test/glass_coins.toml
-# Kept across restarts and deploys, writable under ProtectSystem=strict:
-# - /var/lib/glass-faucet-test-faucet ([faucet] data_dir): the faucet's
-#   wallet, which the genesis deposit pays, its token secret and enrolment
-#   records. The deposit pays this wallet's address once, so a new wallet
-#   needs a new network. The deploy makes the wallet before the node's first
-#   start (`glass faucet address`).
-# - /var/lib/glass-faucet-test/names ([names] data_dir): the names service's
-#   registry and the escrowed tips' accounts.
-StateDirectory=glass-faucet-test-faucet glass-faucet-test/names
-StateDirectoryMode=0700
-# The CLI wallet's keyfile ([wallet] keyfile) goes with every restart.
+# The CLI wallet's keyfile ([wallet] keyfile), unused by the faucet, goes
+# with every start: the directory is emptied before the faucet starts,
+# whatever systemd left in it.
 RuntimeDirectory=glass-faucet-test-faucet
 RuntimeDirectoryMode=0700
+ExecStartPre=/usr/bin/find /run/glass-faucet-test-faucet -mindepth 1 -delete
+# Kept across restarts, writable under ProtectSystem=strict, until the next
+# deploy empties them with the rest of the old network (restart-node.sh):
+# - /var/lib/glass-faucet-test/faucet ([faucet] data_dir): the faucet's
+#   wallet, which the network's genesis deposit pays, made by the deploy
+#   before the node first starts, and its token secret and enrolment records.
+# - /var/lib/glass-faucet-test/names ([names] data_dir): the names service's
+#   registry and the escrowed tips' accounts.
+StateDirectory=glass-faucet-test/faucet glass-faucet-test/names
+StateDirectoryMode=0700
 Restart=always
 RestartSec=2
 NoNewPrivileges=true

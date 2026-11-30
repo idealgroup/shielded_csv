@@ -4,7 +4,7 @@ import test from "node:test";
 import init, { GlassWallet } from "../pkg/glass_wallet.js";
 
 const network = {
-  publisher: "http://publisher.invalid", courier: "https://courier.invalid", lightning: "http://payout.invalid", chain: "local",
+  publisher: "http://publisher.invalid", courier: "https://courier.invalid", withdraw: "http://bridge.invalid", chain: "local",
   publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100,
 };
 
@@ -44,6 +44,16 @@ test("WASM Lightning lookups: the wallet can be freed while one is out, and its 
   const asked = [];
   globalThis.fetch = async (request) => {
     const url = new URL(request.url);
+    // The bridge at `withdraw` names the payout service, and answers at once.
+    if (url.origin === "http://bridge.invalid") {
+      assert.equal(url.pathname, "/status");
+      const response = new Response(
+        JSON.stringify({ bridge: network.publisher_key, lightning: "http://payout.invalid", depth: 1, scripts: ["p2wpkh"], min_value: 1000 }),
+        { headers: { "content-type": "application/json" } },
+      );
+      Object.defineProperty(response, "url", { value: request.url });
+      return response;
+    }
     assert.equal(url.origin, "http://payout.invalid", "unexpected network request");
     asked.push(url.pathname);
     const answer = Promise.withResolvers();

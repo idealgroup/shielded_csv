@@ -83,6 +83,14 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   the whole flow against a local `bitcoind -regtest`
   (`crates/cli/tests/regtest_withdrawal.rs`). See
   [wallet](wallet.md#withdrawals) and [API](../API.md#bridge).
+- The wallet learns the bridge's key from the bridge. The spec has the wallet
+  verify an acknowledgement under its pinned bridge key
+  ([spec](spec.md#withdrawals)); as built, a wallet is configured with the
+  bridge's address alone, reads the key (and the Lightning payout service's
+  URL) from the bridge's unsigned `GET /status`, and keeps it with each
+  withdrawal from before the coin is made. Later acknowledgements are checked
+  against the kept key, but the first answer is trusted to the address's
+  transport ([wallet](wallet.md#withdrawals)).
 - Lightning is paid through the Lightning payout service (`glass lightning`), not the bridge:
   a wallet pays the service's standing request as an ordinary Glass payment,
   with the payout's instructions as the coin's note, and the

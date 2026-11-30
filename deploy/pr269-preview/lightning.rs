@@ -209,9 +209,7 @@ async fn local_fee_preview() {
         marker: cfg["marker"].as_str().unwrap().into(),
         unbound_for_testing: false,
         explorer: None,
-        bridge: None,
-        bridge_key: None,
-        lightning: None,
+        withdraw: None,
         names: None,
     };
     let (app, service, _) = app(network, Path::new("/var/lib/glass-pr269-ln")).await;

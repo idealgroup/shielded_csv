@@ -219,15 +219,16 @@ pub struct Network {
     /// The block explorer of the DA chain, e.g. [`MUTINYNET_EXPLORER`], for
     /// [`WalletService::explorer_url`]; `None` links nothing.
     pub explorer: Option<String>,
-    /// The bridge REST endpoint withdrawal claims go to
-    /// ([`WalletService::withdraw`]); `None` withdraws nothing.
-    pub bridge: Option<String>,
-    /// The bridge's x-only key, which its acknowledgements are checked
-    /// against. Required to withdraw.
-    pub bridge_key: Option<XOnlyPublicKey>,
-    /// The Lightning payout REST endpoint, which pays Lightning for coins paid
-    /// to it ([`WalletService::pay_lightning`]); `None` pays no Lightning.
-    pub lightning: Option<String>,
+    /// Where the wallet withdraws: the bridge's REST endpoint. Withdrawal
+    /// claims go to it ([`WalletService::withdraw`]), and its status names
+    /// the two things the wallet withdraws with
+    /// ([`WalletService::bridge_status`]): the bridge's key, which its
+    /// acknowledgements are checked against, and the Lightning payout
+    /// service ([`WalletService::pay_lightning`]). Neither is pinned here:
+    /// the wallet trusts this endpoint's transport for them when it makes a
+    /// withdrawal, and keeps what it was told with the withdrawal. `None`
+    /// withdraws nothing.
+    pub withdraw: Option<String>,
     /// The names service's base URL (`<faucet url>/names`): where X handles
     /// are looked up and tipped ([`WalletService::tip`]); `None` tips no
     /// handle.
@@ -828,11 +829,9 @@ pub enum Error {
     WithdrawalScriptReused {
         payment: u64,
     },
-    /// The bridge's acknowledgement does not verify under the pinned
-    /// `bridge_key`.
+    /// The bridge's acknowledgement does not verify under the bridge key
+    /// kept with the withdrawal ([`Withdrawal::bridge_key`]).
     BadAcknowledgement,
-    /// The unsigned status advertises a key other than the configured key.
-    BridgeKeyMismatch,
     /// The bridge admits a new coin only with a withdrawal token
     /// ([`crate::withdrawal_tokens`]), and none was given. Raised before any
     /// coin is made.
@@ -1157,13 +1156,9 @@ impl std::fmt::Display for Error {
                 f,
                 "the bridge will not take this withdrawal token ({reason}); no coin was made"
             ),
-            Error::BridgeKeyMismatch => write!(
-                f,
-                "the bridge status key differs from the pinned bridge key"
-            ),
             Error::BadAcknowledgement => write!(
                 f,
-                "the bridge's acknowledgement does not verify under the pinned bridge key"
+                "the bridge's acknowledgement does not verify under the bridge key this withdrawal was made for"
             ),
             Error::WrongClaim => write!(f, "the bridge acknowledged another claim"),
             Error::WrongPayout => write!(
@@ -1777,12 +1772,12 @@ impl<P: AccountProver> ProofsSeen<P> {
     }
 }
 
-/// Why a Lightning payment cannot be made without a payout service: the
-/// network names none (`Network::lightning`: `--lightning` or `[wallet]
-/// lightning`, else `[lightning] addr`, in the CLI; `lightning` in the
-/// browser's `network.json`).
-const NO_LIGHTNING: &str =
-    "lightning is required to pay over Lightning: the Lightning payout service pays it";
+/// Why nothing can be withdrawn, to Bitcoin or over Lightning: the network
+/// names no bridge (`Network::withdraw`: `--withdraw` or `[wallet]
+/// withdraw`, else `[bridge] addr`, in the CLI; `withdraw` in the browser's
+/// `network.json`).
+const NO_WITHDRAW: &str = "withdraw is required to withdraw: the bridge at it takes Bitcoin \
+    withdrawal claims and names the Lightning payout service";
 
 /// How long [`WalletService::pay`] waits between asks for its sigil under L1
 /// sequencing, where a block takes a DA block.
@@ -4210,8 +4205,11 @@ impl<P: AccountProver> WalletService<P> {
     /// ([`Error::WithdrawalScriptReused`]) before any coin is made: a payout
     /// is public on L1, so the spec has the wallet never reuse one.
     ///
-    /// Needs `bridge` and `bridge_key` in the [`Network`]. An earlier
-    /// finalisation still pending is ratcheted on first.
+    /// Needs `withdraw` in the [`Network`], and a bridge there whose status
+    /// names both its key and a Lightning payout service. The key is kept
+    /// with the withdrawal before the coin is made
+    /// ([`Withdrawal::bridge_key`]). An earlier finalisation still pending
+    /// is ratcheted on first.
     pub async fn withdraw<S, F>(
         &mut self,
         script: Vec<u8>,
@@ -4228,21 +4226,19 @@ impl<P: AccountProver> WalletService<P> {
     }
 
     /// The bridge's post gate, if it has one: a coin it holds no claim for
-    /// then needs a withdrawal token. The bridge's key is checked against
-    /// the pinned `bridge_key` first, as before a withdrawal.
+    /// then needs a withdrawal token.
     pub async fn withdrawal_gate(&self) -> Result<Option<Gate>, Error> {
         Ok(self.bridge_status().await?.gate)
     }
 
-    /// What the bridge says it pays: its policy, depth and post gate, from
-    /// a bridge whose key is the pinned `bridge_key`. The policy and gate
-    /// are unsigned; they rely on the configured endpoint's transport.
+    /// What the bridge at `withdraw` says: its key, the Lightning payout
+    /// service it names, its policy, depth and post gate. All of it is
+    /// unsigned and relies on the configured endpoint's transport. An answer
+    /// without the key or without the payout service is refused
+    /// ([`bridge::ClientError::Incomplete`]): withdrawing offers both or
+    /// neither.
     pub async fn bridge_status(&self) -> Result<bridge::BridgeStatus, Error> {
-        let status = self.bridge()?.status().await?;
-        if Some(status.bridge.0) != self.network.bridge_key {
-            return Err(Error::BridgeKeyMismatch);
-        }
-        Ok(status)
+        Ok(self.withdraw_client()?.status().await?)
     }
 
     /// The word this wallet's post for `gate` must carry.
@@ -4258,10 +4254,57 @@ impl<P: AccountProver> WalletService<P> {
     /// with the same post returns the same tokens, spent ones included: the
     /// caller keeps count of those it has used.
     pub async fn withdrawal_tokens(&self, gate: &Gate, post: &str) -> Result<Vec<Vec<u8>>, Error> {
+        self.tokens_at(&self.withdraw_client()?, gate, post).await
+    }
+
+    /// The post gate of the bridge withdrawal `payment` was made for
+    /// ([`Withdrawal::bridge`]), if it has one: the gate a replacement token
+    /// for that withdrawal's claim ([`Self::claim_withdrawal_with`]) must
+    /// come from, whatever bridge `withdraw` names now. Its status is read
+    /// as a withdrawal already made reads it
+    /// ([`bridge::parse_withdrawal_status`]): without the Lightning payout
+    /// service or the policy, which recovering a spent coin does not need,
+    /// and refused ([`bridge::ClientError::KeyChanged`]) unless it names the
+    /// key kept with the withdrawal ([`Withdrawal::bridge_key`]), the one
+    /// its acknowledgement is checked under.
+    pub async fn withdrawal_bridge_gate(&self, payment: u64) -> Result<Option<Gate>, Error> {
+        let withdrawal = self
+            .wallet
+            .withdrawal(payment)
+            .ok_or(WalletError::NotAWithdrawal)?;
+        Ok(self
+            .bridge_of(withdrawal)
+            .withdrawal_gate(&withdrawal.bridge_key)
+            .await?)
+    }
+
+    /// [`Self::withdrawal_tokens`] claimed at the bridge withdrawal `payment`
+    /// was made for, under that bridge's `gate`
+    /// ([`Self::withdrawal_bridge_gate`]): the tokens a claim it refused
+    /// for its token can be retried with there.
+    pub async fn withdrawal_tokens_for(
+        &self,
+        payment: u64,
+        gate: &Gate,
+        post: &str,
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        let withdrawal = self
+            .wallet
+            .withdrawal(payment)
+            .ok_or(WalletError::NotAWithdrawal)?;
+        self.tokens_at(&self.bridge_of(withdrawal), gate, post)
+            .await
+    }
+
+    async fn tokens_at(
+        &self,
+        bridge: &BridgeClient,
+        gate: &Gate,
+        post: &str,
+    ) -> Result<Vec<Vec<u8>>, Error> {
         let key = self.wallet.faucet_token_key();
         let requests = withdrawal_tokens::requests(&key, gate).map_err(Error::Tokens)?;
-        let responses = self
-            .bridge()?
+        let responses = bridge
             .tokens(post, &withdrawal_tokens::post_secret(&key, gate), &requests)
             .await?;
         withdrawal_tokens::tokens(&key, gate, &responses).map_err(Error::Tokens)
@@ -4332,14 +4375,14 @@ impl<P: AccountProver> WalletService<P> {
 
     /// What the network's Lightning payout service pays.
     pub async fn lightning_terms(&self) -> Result<PayoutTerms, Error> {
-        Ok(self.payout_client()?.status().await?)
+        Ok(self.payout_client().await?.status().await?)
     }
 
     /// What a Lightning address's service takes, asked through the payout
     /// service, which a browser can reach where the address's own service
     /// may send no usable CORS headers.
     pub async fn lightning_address(&self, address: &str) -> Result<AddressTerms, Error> {
-        Ok(self.payout_client()?.address(address).await?)
+        Ok(self.payout_client().await?.address(address).await?)
     }
 
     /// The routing fee cap the payout service quotes for paying `sats` to
@@ -4348,7 +4391,7 @@ impl<P: AccountProver> WalletService<P> {
     /// [`Self::pay_lightning_with_cap`] then funds on top of a fixed
     /// invoice's amount, or takes out of an open amount's budget.
     pub async fn lightning_fee_quote(&self, to: &str, sats: u64) -> Result<u64, Error> {
-        let client = self.payout_client()?;
+        let client = self.payout_client().await?;
         let terms = client.status().await?;
         Ok(client.fee_quote(to, sats, terms.fee_limit_sats).await?)
     }
@@ -4469,11 +4512,12 @@ impl<P: AccountProver> WalletService<P> {
         // A recorded intent belongs to its original endpoint. The signed
         // standing request identifies the coin's recipient, but publishing
         // that request at another URL does not make it the status service.
-        let service = earlier
-            .as_ref()
-            .map(|record| record.service.clone())
-            .or_else(|| self.network.lightning.clone())
-            .ok_or(Error::MissingConfig(NO_LIGHTNING))?;
+        // A new one goes to the service the bridge names now, which is kept
+        // with it before anything is paid.
+        let service = match &earlier {
+            Some(record) => record.service.clone(),
+            None => self.bridge_status().await?.lightning,
+        };
         let client = PayoutClient::with_transport(&service, self.transport.clone());
 
         // A wallet signs one sigil at a time: the last payment lands first,
@@ -5080,7 +5124,7 @@ impl<P: AccountProver> WalletService<P> {
         S: FnMut(Duration) -> F,
         F: Future<Output = ()>,
     {
-        let bridge = self.bridge()?;
+        let bridge = self.withdraw_client()?;
         // A script already withdrawn to is refused before anything else:
         // the answer is the wallet's own and needs no bridge. Every earlier
         // withdrawal counts, whatever became of it, since the bridge was
@@ -5097,10 +5141,11 @@ impl<P: AccountProver> WalletService<P> {
         {
             return Err(WalletError::PublicationPending.into());
         }
+        // The key this withdrawal's acknowledgements are checked against is
+        // the one this answer gives, kept with the withdrawal from before
+        // its coin is made. An answer naming no Lightning payout service is
+        // refused too: withdrawing offers both or neither.
         let status = bridge.status().await?;
-        if Some(status.bridge.0) != self.network.bridge_key {
-            return Err(Error::BridgeKeyMismatch);
-        }
         status
             .policy
             .check(opening.onchain_script(), amount)
@@ -5126,7 +5171,11 @@ impl<P: AccountProver> WalletService<P> {
         // The wallet as it stands, to go back to if the coin cannot be
         // saved: nothing has left this process until it is.
         let unspent = self.wallet.clone();
-        self.wallet.withdraw(opening, amount)?;
+        // The bridge asked is kept with the withdrawal, as its key is: the
+        // claim goes to it, wherever `withdraw` points by then.
+        let asked = self.network.withdraw.clone().expect("the client's own");
+        self.wallet
+            .withdraw(opening, amount, asked, status.bridge)?;
         let now = self.now();
         let id = self.wallet.last_transfer().expect("just recorded").id;
         self.wallet.stamp_transfer(id, now);
@@ -5232,18 +5281,22 @@ impl<P: AccountProver> WalletService<P> {
 
     /// Hand the bridge the claim for withdrawal `payment`: the coin's
     /// handoff — pending, with the receipt, or its proof once ratcheted on —
-    /// and the opening. The acknowledgement is checked under the pinned
-    /// `bridge_key` and kept; the bridge answers with the same one for a
+    /// and the opening. The acknowledgement is checked under the bridge key
+    /// kept with the withdrawal ([`Withdrawal::bridge_key`]), not the one
+    /// the bridge reports now, and kept; the bridge answers with the same one for a
     /// claim it already holds. A settled claim's outcome is recorded too.
     /// For an expired attempt, re-publish a pending finalisation (proving
     /// death before replacement); clear expiry only after the bridge's new
     /// acknowledgement verifies. Failed requests remain retryable.
     pub async fn claim_withdrawal(&mut self, payment: u64) -> Result<bridge::Acknowledged, Error> {
         self.settle().await?;
-        let bridge = self.bridge()?;
-        let key = self.network.bridge_key.ok_or(Error::MissingConfig(
-            "bridge_key is required to withdraw: the bridge's acknowledgement is checked against it",
-        ))?;
+        let (bridge, key) = {
+            let withdrawal = self
+                .wallet
+                .withdrawal(payment)
+                .ok_or(WalletError::NotAWithdrawal)?;
+            (self.bridge_of(withdrawal), withdrawal.bridge_key)
+        };
         if self.wallet.withdrawal(payment).is_some_and(|w| {
             matches!(
                 w.outcome,
@@ -5268,7 +5321,7 @@ impl<P: AccountProver> WalletService<P> {
         if acknowledged.key != expected {
             return Err(Error::WrongClaim);
         }
-        if !verify_acknowledgement(&PublicKey(key), &expected, &acknowledged.acknowledgement) {
+        if !verify_acknowledgement(&key, &expected, &acknowledged.acknowledgement) {
             return Err(Error::BadAcknowledgement);
         }
         let outcome = self.withdrawal_outcome(payment, &acknowledged.state)?;
@@ -5298,7 +5351,11 @@ impl<P: AccountProver> WalletService<P> {
     /// [`Self::claim_withdrawal`] with another withdrawal token: for an
     /// unacknowledged withdrawal whose own token a gated bridge would not
     /// take. The token replaces the one kept with the withdrawal, and is
-    /// saved before the claim is made.
+    /// saved before the claim is made. The bridge's key is not read here: a
+    /// caller first reads the withdrawal's gate
+    /// ([`Self::withdrawal_bridge_gate`]), which refuses a bridge no longer
+    /// under the kept key, so a token is not handed to one that would spend
+    /// it on a claim whose acknowledgement is then refused.
     pub async fn claim_withdrawal_with(
         &mut self,
         payment: u64,
@@ -5317,8 +5374,22 @@ impl<P: AccountProver> WalletService<P> {
     /// outcomes before returning the first per-withdrawal error, if any.
     /// On success, return every withdrawal, oldest first, as it stands after.
     pub async fn refresh_withdrawals(&mut self) -> Result<Vec<Withdrawal>, Error> {
+        let (_, polled) = self.poll_withdrawals().await?;
+        polled.map(|()| self.wallet.withdrawals().to_vec())
+    }
+
+    /// [`Self::refresh_withdrawals`], telling apart what it learnt of each
+    /// withdrawal. The outer error is the wallet's or its storage's
+    /// (settling, saving the outcomes learnt); the inner one the first
+    /// per-withdrawal failure, after every withdrawal was asked after.
+    /// Alongside it, the claimed withdrawals whose bridge answered that it
+    /// holds no claim of theirs: their acknowledgement is kept, but the
+    /// bridge has lost the claim, so only handing it over again
+    /// ([`Self::claim_withdrawal`]) gets it paid. A claimed, unsettled
+    /// withdrawal not named there either was confirmed held, under its
+    /// saved key, or failed to be asked after.
+    pub async fn poll_withdrawals(&mut self) -> Result<(Vec<u64>, Result<(), Error>), Error> {
         self.settle().await?;
-        let bridge = self.bridge()?;
         let open: Vec<u64> = self
             .wallet
             .withdrawals()
@@ -5328,26 +5399,30 @@ impl<P: AccountProver> WalletService<P> {
             .collect();
         let mut changed = false;
         let mut first_error = None;
+        let mut unheld = Vec::new();
         for payment in open {
             // A failed request or invalid reply affects only this withdrawal.
+            // `Ok(Err(()))`: the bridge holds no claim of it; `Ok(Ok(_))`:
+            // a verified record, with the outcome it settles, if any.
             let result = async {
                 let key = self.wallet.withdrawal_key(payment).expect("a withdrawal");
+                let withdrawal = self.wallet.withdrawal(payment).expect("a withdrawal");
+                let (bridge, bridge_key) = (self.bridge_of(withdrawal), withdrawal.bridge_key);
                 let Some(record) = bridge.claim(&key).await? else {
-                    return Ok(None);
+                    return Ok(Err(()));
                 };
                 if record.key != key {
                     return Err(Error::WrongClaim);
                 }
-                let bridge_key = self.network.bridge_key.ok_or(Error::MissingConfig(
-                    "bridge_key is required to poll withdrawals: the bridge's acknowledgement is checked against it",
-                ))?;
-                if !verify_acknowledgement(&PublicKey(bridge_key), &key, &record.acknowledgement) {
+                if !verify_acknowledgement(&bridge_key, &key, &record.acknowledgement) {
                     return Err(Error::BadAcknowledgement);
                 }
-                self.withdrawal_outcome(payment, &record.state)
-            }.await;
+                self.withdrawal_outcome(payment, &record.state).map(Ok)
+            }
+            .await;
             match result {
-                Ok(Some(outcome)) => {
+                Ok(Err(())) => unheld.push(payment),
+                Ok(Ok(Some(outcome))) => {
                     if self
                         .wallet
                         .withdrawal(payment)
@@ -5358,7 +5433,7 @@ impl<P: AccountProver> WalletService<P> {
                         changed = true;
                     }
                 }
-                Ok(None) => {}
+                Ok(Ok(None)) => {}
                 Err(error) => {
                     first_error.get_or_insert(error);
                 }
@@ -5369,10 +5444,29 @@ impl<P: AccountProver> WalletService<P> {
         if changed {
             self.persist().await?;
         }
-        if let Some(error) = first_error {
-            return Err(error);
-        }
-        Ok(self.wallet.withdrawals().to_vec())
+        Ok((unheld, first_error.map_or(Ok(()), Err)))
+    }
+
+    /// The withdrawals whose claim is to be handed to their bridge
+    /// ([`Self::claim_withdrawal`]), oldest first, after a poll
+    /// ([`Self::poll_withdrawals`]) that found `unheld` no longer held: each
+    /// claim the bridge has not acknowledged, each to be replaced (expired
+    /// or rejected), and each in `unheld`. A claim the poll found held,
+    /// under its saved key, is left to stand while its payout is pending;
+    /// one it could not ask after is left to the poll's error, since a
+    /// claim sent to a bridge that just failed to answer would only fail
+    /// again. A recorded payout is never claimed again.
+    pub fn withdrawals_to_claim(&self, unheld: &[u64]) -> Vec<u64> {
+        self.wallet
+            .withdrawals()
+            .iter()
+            .filter(|w| match &w.outcome {
+                Some(WithdrawalOutcome::Recorded { .. }) => false,
+                Some(WithdrawalOutcome::Expired | WithdrawalOutcome::Rejected(_)) => true,
+                None => !w.claimed() || unheld.contains(&w.payment),
+            })
+            .map(|w| w.payment)
+            .collect()
     }
 
     /// Bind a reported payout to the coin before making it terminal locally.
@@ -5415,23 +5509,31 @@ impl<P: AccountProver> WalletService<P> {
         self.wallet.withdrawals()
     }
 
-    /// A client of the network's Lightning payout service. Reads the
-    /// network only, so a caller can ask the service's terms or an
-    /// address's ([`PayoutClient::status`], [`PayoutClient::address`])
-    /// without holding the wallet while it waits.
-    pub fn payout_client(&self) -> Result<PayoutClient, Error> {
-        let url = self
-            .network
-            .lightning
-            .as_deref()
-            .ok_or(Error::MissingConfig(NO_LIGHTNING))?;
-        Ok(PayoutClient::with_transport(url, self.transport.clone()))
+    /// A client of the Lightning payout service the network's bridge names
+    /// now ([`Self::bridge_status`]), to ask the service's terms or an
+    /// address's ([`PayoutClient::status`], [`PayoutClient::address`]).
+    pub async fn payout_client(&self) -> Result<PayoutClient, Error> {
+        Ok(self.withdraw_client()?.payout_client().await?)
     }
 
-    fn bridge(&self) -> Result<BridgeClient, Error> {
-        let url = self.network.bridge.as_deref().ok_or(Error::MissingConfig(
-            "bridge is required to withdraw: the claim goes to it",
-        ))?;
+    /// A client of the bridge `withdrawal` was made for
+    /// ([`Withdrawal::bridge`]): its claim, with the opening and any
+    /// withdrawal token, goes there and is asked after there, not to
+    /// whatever bridge `withdraw` names now.
+    fn bridge_of(&self, withdrawal: &Withdrawal) -> BridgeClient {
+        BridgeClient::with_transport(&withdrawal.bridge, self.transport.clone())
+    }
+
+    /// A client of the bridge at `withdraw`. Reads the network only, so a
+    /// caller can ask the bridge, or the payout service it names
+    /// ([`BridgeClient::payout_client`]), without holding the wallet while
+    /// it waits.
+    pub fn withdraw_client(&self) -> Result<BridgeClient, Error> {
+        let url = self
+            .network
+            .withdraw
+            .as_deref()
+            .ok_or(Error::MissingConfig(NO_WITHDRAW))?;
         Ok(BridgeClient::with_transport(url, self.transport.clone()))
     }
 
@@ -9723,9 +9825,7 @@ mod tests {
             marker: String::new(),
             unbound_for_testing: true,
             explorer: None,
-            bridge: None,
-            bridge_key: None,
-            lightning: None,
+            withdraw: None,
             names: None,
         };
         let wallet = Wallet::generate_at_with_window(
@@ -9888,7 +9988,7 @@ mod tests {
     #[tokio::test]
     async fn a_payment_is_asked_about_and_answered_only_at_its_own_service() {
         let mut service = service();
-        assert_eq!(service.network.lightning, None);
+        assert_eq!(service.network.withdraw, None);
         for (payout, at) in [
             ("p", "https://a.test"),
             ("q", "https://b.test"),

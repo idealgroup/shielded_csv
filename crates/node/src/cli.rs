@@ -182,6 +182,8 @@ struct BridgeSettings {
     payout_key: Option<SecretKey>,
     /// The post gate, when new coins need a withdrawal token.
     gate: Option<crate::gate::GateConfig>,
+    /// The Lightning payout service's URL, which the status names.
+    lightning: String,
 }
 
 struct PublisherSettings {
@@ -581,14 +583,6 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
             }
         };
         let key = BridgeKey::new(secret);
-        if let Some(hex) = file.bridge.pubkey.as_deref() {
-            let pinned = secp256k1::XOnlyPublicKey::from_str(hex)
-                .map(PublicKey)
-                .context("parsing [bridge] pubkey as an x-only key")?;
-            if pinned != key.public() {
-                anyhow::bail!("[bridge] pubkey does not match [bridge] secret");
-            }
-        }
         let defaults = WithdrawalPolicy::default();
         let scripts = match &file.bridge.scripts {
             Some(names) => names
@@ -630,6 +624,30 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                 policy.min_value.0,
                 kind.name(),
                 kind.name()
+            );
+        }
+        // A wallet is given the bridge's address alone and reads the
+        // Lightning payout service's from its status, and withdrawing always
+        // offers both, so a bridge with none to name does not start. The URL
+        // is checked by the rule the wallet reads it with, so a bridge that
+        // starts names one its wallets use.
+        let lightning = file
+            .bridge
+            .lightning
+            .clone()
+            .or_else(|| {
+                let addr = file.lightning.addr.as_ref()?;
+                Some(format!("http://{addr}"))
+            })
+            .context(
+                "[bridge] needs the Lightning payout service's URL, which its status names to \
+             wallets: set [bridge] lightning, or [lightning] addr on a local network",
+            )?;
+        if !glass_core::service_url::is_service_url(&lightning) {
+            anyhow::bail!(
+                "[bridge] lightning must be an http or https base URL with a host, no query or \
+                 fragment, and at most {} bytes",
+                glass_core::service_url::MAX_SERVICE_URL_BYTES
             );
         }
         let gate = match &file.bridge.gate.issuer {
@@ -677,6 +695,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                 })
                 .transpose()?,
             gate,
+            lightning,
         })
     } else {
         None
@@ -2221,6 +2240,7 @@ where
             receipt_key,
             depth: cfg.depth,
             policy: cfg.policy.clone(),
+            lightning: cfg.lightning.clone(),
         };
         // The prover every claim is decided with, for this node's consensus.
         let prover = glass_core::relations::Mock {
@@ -2639,7 +2659,10 @@ mod tests {
             ));
             std::fs::write(
                 &path,
-                format!("[publisher]\nenable = true\n[bridge]\nenable = true\n{bridge}\n"),
+                format!(
+                    "[publisher]\nenable = true\n[bridge]\nenable = true\n\
+                     lightning = \"http://127.0.0.1:8160\"\n{bridge}\n"
+                ),
             )
             .unwrap();
             async move {
@@ -2690,6 +2713,87 @@ mod tests {
         );
     }
 
+    /// A wallet reads the Lightning payout service's URL from the bridge's
+    /// status and withdraws only where both are named, so a bridge with no
+    /// service to name does not start. `[lightning] addr` names a local one.
+    #[tokio::test]
+    async fn a_bridge_without_a_lightning_payout_service_is_refused_at_startup() {
+        let start = |name: &str, config: &str| {
+            let path = std::env::temp_dir().join(format!(
+                "glass-bridge-lightning-{name}-{}.toml",
+                std::process::id()
+            ));
+            std::fs::write(&path, format!("[publisher]\nenable = true\n{config}\n")).unwrap();
+            async move {
+                let result = run(NodeArgs {
+                    config: Some(path.clone()),
+                    da: None,
+                    da_publish: None,
+                    uniqueness_window: None,
+                    max_anchor_age: None,
+                    secret: None,
+                    marker: None,
+                    scan_start_height: None,
+                    validator_secret: None,
+                    sequencing: None,
+                })
+                .await;
+                std::fs::remove_file(path).unwrap();
+                result.unwrap_err().to_string()
+            }
+        };
+        assert!(
+            start("none", "[bridge]\nenable = true")
+                .await
+                .starts_with("[bridge] needs the Lightning payout service's URL")
+        );
+        let too_long = format!(
+            "https://example.com/{}",
+            "x".repeat(glass_core::service_url::MAX_SERVICE_URL_BYTES)
+        );
+        for (name, url) in [
+            ("not-a-url", "127.0.0.1:8160"),
+            ("fragment-only", "https://#payout"),
+            ("no-host", "https:///lightning"),
+            ("query", "https://example.com/lightning?fee=1"),
+            ("fragment", "https://example.com/lightning#payout"),
+            ("too-long", too_long.as_str()),
+        ] {
+            assert_eq!(
+                start(
+                    name,
+                    &format!("[bridge]\nenable = true\nlightning = \"{url}\"")
+                )
+                .await,
+                format!(
+                    "[bridge] lightning must be an http or https base URL with a host, no \
+                     query or fragment, and at most {} bytes",
+                    glass_core::service_url::MAX_SERVICE_URL_BYTES
+                ),
+                "{name}"
+            );
+        }
+        // Named either way, the node gets past it to the next thing a
+        // bridge needs.
+        for (name, config) in [
+            (
+                "named",
+                "[bridge]\nenable = true\nlightning = \"https://example.com/lightning\"",
+            ),
+            (
+                "local",
+                "[bridge]\nenable = true\n[lightning]\naddr = \"127.0.0.1:8160\"",
+            ),
+        ] {
+            assert!(
+                start(name, config)
+                    .await
+                    .starts_with("[bridge] checks claims against this node's own ledger view"),
+                "{name}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_payout_key_without_storage_is_refused_before_backend_startup() {
         let path = std::env::temp_dir().join(format!(
@@ -2707,6 +2811,7 @@ url = "http://127.0.0.1:1"
 enable = true
 [bridge]
 enable = true
+lightning = "http://127.0.0.1:8160"
 payout_secret = "{}"
 "#,
                 "07".repeat(32)

@@ -2785,9 +2785,7 @@ mod tests {
             marker: String::new(),
             unbound_for_testing: true,
             explorer: None,
-            bridge: None,
-            bridge_key: None,
-            lightning: None,
+            withdraw: None,
             names: Some("http://names.test/names".into()),
         };
         let mut wallet =
