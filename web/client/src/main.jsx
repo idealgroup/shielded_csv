@@ -9135,7 +9135,7 @@ export function App() {
   // My contact, beside the tab bar on every tab and in its style: its
   // card, fullscreen.
   const myContactButton = (
-    <button type="button" aria-label="My contact" title="My contact" aria-haspopup="dialog" aria-expanded={cardOpen} onClick={() => setCardOwner({ view: walletView })}
+    <button type="button" aria-label="My contact" title="My contact" aria-haspopup="dialog" onClick={() => setCardOwner({ view: walletView })}
       className="grid w-11 shrink-0 select-none place-items-center rounded-[9px] border border-black bg-white shadow-[inset_0_1px_2px_rgba(28,25,23,0.07)] outline-none focus-visible:bg-black/5 active:bg-black/5 dark:border-white dark:bg-black dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.45)] dark:focus-visible:bg-white/10 dark:active:bg-white/10"
       style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}>
       <Icon path={QR_ICON} className="size-[24px]" />
