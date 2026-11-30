@@ -1,12 +1,12 @@
 //! Throwaway benchmark: how long does materializing a window snapshot take,
-//! and what does serving a proof from a materialized SMT cost?
+//! and what does serving a proof from a materialized window cost?
 //! Run: cargo run --release --example snapshot_bench
 
 use std::time::Instant;
 
-use glass_core::hash::hash_bytes;
+use glass_core::hash::{Untagged, hash};
+use glass_core::ledger::accumulator::Window;
 use glass_core::ledger::accumulator::{Accumulator, NonInclusionAccumulator};
-use glass_core::ledger::smt::{SmtAccumulator, key_of};
 
 fn main() {
     // Raw hash throughput, the primitive everything else is built from.
@@ -14,24 +14,24 @@ fn main() {
     let start = Instant::now();
     let mut acc = [0u8; 32];
     for i in 0..n_hashes {
-        acc = hash_bytes(&i.to_le_bytes());
+        acc = hash(Untagged, &[&i.to_le_bytes()]);
     }
     let per_hash = start.elapsed() / n_hashes as u32;
-    println!("hash_bytes: {per_hash:?}/hash ({acc:02x?}...)\n");
+    println!("hash: {per_hash:?}/hash ({acc:02x?}...)\n");
 
     for &n in &[100usize, 1_000, 10_000, 100_000] {
         let items: Vec<[u8; 32]> = (0..n as u64)
-            .map(|i| hash_bytes(&i.to_le_bytes()))
+            .map(|i| hash(Untagged, &[&i.to_le_bytes()]))
             .collect();
 
         // Rebuild: what a snapshot-cache miss costs.
         let start = Instant::now();
-        let mut smt = SmtAccumulator::new();
+        let mut smt = Window::default();
         smt.batch_append(items.iter().copied());
         let build = start.elapsed();
 
         // Proof generation from a materialized snapshot: what a cache hit costs.
-        let absent = key_of(&hash_bytes(b"absent"));
+        let absent = Window::key_of(&hash(Untagged, &[b"absent"]));
         let start = Instant::now();
         let reps = 100u32;
         for _ in 0..reps {

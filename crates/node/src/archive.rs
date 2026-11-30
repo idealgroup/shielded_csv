@@ -26,7 +26,9 @@
 //! - `GET /non-inclusion-range/{hex}/{anchor}` — an
 //!   `AttestedResponse<`[`RangeNonInclusionResponse`](glass_core::vrpc::RangeNonInclusionResponse)`>`
 //!   tiling history from the account anchor root `anchor` (hex) to the tip
-//!   (bincode).
+//!   (bincode); with `?max_tiles=N`, ending at the ledger right after the
+//!   block of its `N`-th tile when the tip is further (400 for `0` or a
+//!   malformed value).
 //! - `GET /non-inclusion-range/{hex}/{anchor}/{end}` — the same, ending at
 //!   the root `end` (hex) and verifying under it.
 //! - `GET /consistency-roots/{from}/{to}` — a root-consistency proof between
@@ -48,7 +50,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::publications::PublicationIndex;
-use crate::rpc::{ConsistencyQuery, parse_nullifier, proving, reading};
+use crate::rpc::{ConsistencyQuery, RangeQuery, parse_nullifier, proving, reading};
 use crate::validator::Attestations;
 use glass_core::archive::{Archive, ArchiveApi};
 use glass_core::claim::sigil::Nullifier;
@@ -314,14 +316,17 @@ async fn inclusion<A: ServedArchive>(
 async fn range_non_inclusion<A: ServedArchive>(
     State(state): State<ArchiveState<A>>,
     Path((nullifier, anchor)): Path<(String, String)>,
+    Query(query): Query<RangeQuery>,
 ) -> impl IntoResponse {
     let (nullifier, anchor) = match (parse_nullifier(&nullifier), parse_nullifier(&anchor)) {
         (Ok(nullifier), Ok(anchor)) => (Nullifier(nullifier), StateRoot(anchor)),
         (Err(response), _) | (_, Err(response)) => return response,
     };
     let ledger = state.reader();
+    let max_tiles = query.max_tiles;
     let response =
-        proving(move || vrpc::range_non_inclusion(&ledger, nullifier, &anchor, None)).await;
+        proving(move || vrpc::range_non_inclusion_to_tip(&ledger, nullifier, &anchor, max_tiles))
+            .await;
     match response {
         Some(response) => state.serve(&response, &response.root).await,
         None => (

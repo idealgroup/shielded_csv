@@ -22,7 +22,7 @@ use secp256k1::{Keypair, Message, SECP256K1, SecretKey, XOnlyPublicKey, schnorr}
 use serde::{Deserialize, Serialize};
 
 use crate::claim::sigil::{PublishedSigil, Sigil, Signature, block_body_digest, receipt_message};
-use crate::hash::hash_bytes;
+use crate::hash::hash;
 use crate::ledger::{Ledger, SigilStore, StateRoot};
 use crate::parameters::{Consensus, NetworkId};
 use crate::resource::id::{PublicKey, tag};
@@ -39,11 +39,7 @@ use crate::resource::id::{PublicKey, tag};
 /// keeps the message apart from every other one the key signs.
 /// **Protocol format.**
 fn signing_message(network: &NetworkId, root: &StateRoot) -> Message {
-    let mut preimage = [0u8; 65];
-    preimage[0] = tag::ROOT_MESSAGE;
-    preimage[1..33].copy_from_slice(&network.0);
-    preimage[33..].copy_from_slice(&root.digest());
-    Message::from_digest(hash_bytes(&preimage))
+    Message::from_digest(hash(tag::ROOT_MESSAGE, &[&network.0, &root.digest()]))
 }
 
 /// The BIP340 message a validator signs for a block it sequenced, under
@@ -74,23 +70,25 @@ fn signing_message(network: &NetworkId, root: &StateRoot) -> Message {
 /// The ordinal a batch states is then the validator's word, not the
 /// poster's: a copy of a block under another ordinal fails here.
 ///
-/// The same key signs roots and receipts. A root signature is over the
-/// `hash_bytes` of 65 bytes ([`signing_message`]), and a receipt over the
-/// `hash_bytes` of 193; this message hashes 105. Each opens with a tag of
-/// its own, so none passes for another short of a hash collision.
+/// The same key signs roots and receipts. A root signature is over the hash
+/// of a 65-byte string ([`signing_message`]), and a receipt over that of a
+/// 193-byte one; this message hashes 105. Each opens with a tag of its own,
+/// so none passes for another short of a hash collision.
 fn block_message(
     network: &NetworkId,
     ordinal: u64,
     sigils: &[PublishedSigil],
     root: &StateRoot,
 ) -> Message {
-    let mut preimage = [0u8; 105];
-    preimage[0] = tag::BLOCK_MESSAGE;
-    preimage[1..33].copy_from_slice(&network.0);
-    preimage[33..41].copy_from_slice(&ordinal.to_le_bytes());
-    preimage[41..73].copy_from_slice(&block_body_digest(sigils));
-    preimage[73..].copy_from_slice(&root.digest());
-    Message::from_digest(hash_bytes(&preimage))
+    Message::from_digest(hash(
+        tag::BLOCK_MESSAGE,
+        &[
+            &network.0,
+            &ordinal.to_le_bytes(),
+            &block_body_digest(sigils),
+            &root.digest(),
+        ],
+    ))
 }
 
 /// Whether `signature` is `validator`'s over the block at `ordinal` holding
@@ -401,7 +399,7 @@ mod tests {
             panic!("two sigils")
         };
         assert_eq!(a.anchor, b.anchor);
-        let mut body_preimage = vec![tag::BLOCK_BODY];
+        let mut body_preimage = vec![tag::BLOCK_BODY.0];
         body_preimage.extend_from_slice(&a.anchor);
         body_preimage.push(2);
         for sigil in [a, b] {
@@ -410,20 +408,20 @@ mod tests {
             body_preimage.extend_from_slice(&sigil.nonce);
         }
         assert_eq!(body_preimage.len(), 1 + 33 + 2 * 96);
-        let body_digest = hash_bytes(&body_preimage);
+        let body_digest = hash(crate::hash::Untagged, &[&body_preimage]);
         assert_eq!(block_body_digest(&body), body_digest);
 
-        let mut preimage = vec![tag::BLOCK_MESSAGE];
+        let mut preimage = vec![tag::BLOCK_MESSAGE.0];
         preimage.extend_from_slice(&[1; 32]);
         preimage.extend_from_slice(&7u64.to_le_bytes());
         preimage.extend_from_slice(&body_digest);
         preimage.extend_from_slice(&[2; 32]);
         assert_eq!(preimage.len(), 105);
         let message = block_message(&network, 7, &body, &root);
-        assert_eq!(message.as_ref(), &hash_bytes(&preimage));
+        assert_eq!(message.as_ref(), &hash(crate::hash::Untagged, &[&preimage]));
         assert_eq!(
             hex::encode(message.as_ref()),
-            "728626d2fade5edc4f9385589c1b0b8b67ed6b78b0080c649f39386c5c8ff212"
+            "d6c526951d2470e98c59843a919e1367a1f4349d105577326a85c1071949f19e"
         );
     }
 
@@ -466,14 +464,14 @@ mod tests {
         let network = NetworkId([1; 32]);
         let root = StateRoot([2; 32]);
         let message = signing_message(&network, &root);
-        let mut preimage = vec![tag::ROOT_MESSAGE];
+        let mut preimage = vec![tag::ROOT_MESSAGE.0];
         preimage.extend_from_slice(&[1; 32]);
         preimage.extend_from_slice(&[2; 32]);
-        assert_eq!(message.as_ref(), &hash_bytes(&preimage));
+        assert_eq!(message.as_ref(), &hash(crate::hash::Untagged, &[&preimage]));
         assert_ne!(message.as_ref(), &root.digest());
         assert_eq!(
             hex::encode(message.as_ref()),
-            "0cd13e45849fb8ea3eb76fd406cbd920c1c35f13883c8f4ee9421fef4b497157"
+            "cc02a34e93458b8ae7d50d4a9087e15648e39deb061a269e4096126fbb8bfeec"
         );
     }
 

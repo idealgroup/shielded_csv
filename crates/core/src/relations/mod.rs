@@ -3,24 +3,28 @@
 //! returning the first violated constraint as a [`RelationError`].
 //!
 //! The recursive proofs are the one stub; every other check here — Merkle
-//! and MMR openings, hash derivations — is real. No relation verifies a
+//! and tree openings, hash derivations — is real. No relation verifies a
 //! signature, reads a receipt or attestation, or takes a vRPC response:
 //! those checks are its callers' (`docs/relations.md`).
 //!
+//! The relations are the two proofs of the MORPS prover's two-proof design
+//! (`docs/morps.md` §5): the account proof `A`, which every
+//! account transition makes ([`state_transition`]), and the prepare proof
+//! `P` ([`prepare`]), the one proof a sender hands over. A coin is a `P`
+//! with Merkle paths attached and no proof of its own ([`coin`]).
+//!
 //! This is the proof system's seam: [`AccountProver`], one method per
-//! relation where a proof is made and one per statement where one is
+//! transition where a proof is made and one per proof kind where one is
 //! decided. [`Mock`] implements it by checking each relation in the clear;
 //! a real prover and decider implement the trait instead.
 
 pub mod coin;
 
-pub mod exclusion;
-
 mod mock;
 
 pub use mock::Mock;
 
-pub mod prepare_sigil;
+pub mod prepare;
 
 pub mod publication;
 
@@ -28,112 +32,146 @@ pub mod state_transition;
 
 use std::fmt;
 
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    account::AccountState,
-    claim::{coin::Coin, sigil::Sigil},
+    account::AccountRecord,
+    claim::coin::Coin,
     hash::Digest,
     ledger::{
-        RangeNonInclusion, SigilInclusion, StateRoot, mmr::MmrConsistencyProof,
-        smt::CompiledNonInclusionProof,
+        LedgerRef, StateRoot,
+        accumulator::{AppendOnlyAccumulator, History, HistoryExtension, ReceivedAbsence},
     },
+    parameters::SEND_SLOTS,
 };
 
 use self::{
-    coin::{CoinProof, CoinWitness},
-    prepare_sigil::PreparedSigil,
-    state_transition::{Account, AccountValidityProof},
+    coin::SentCoin,
+    prepare::{PrepareWitness, Prepared},
+    publication::Publication,
+    state_transition::{Account, AccountValidityProof, exclude::Exclusion},
 };
 
 /// The proof system for the account relations (`docs/relations.md`): one
-/// prove method per spec relation, each taking its witnesses and returning
-/// its output statement, and one decide method per statement. A prover holds
+/// prove method per transition, each taking its witnesses and returning its
+/// output statement, and one decide method per proof kind. A prover holds
 /// its own public parameters — the consensus window `B` for [`Mock`] — so no
 /// method takes them. The associated types are the proofs the statements
 /// carry; a relation that consumes a predecessor statement decides it with
 /// the same prover. A refused witness is the first violated constraint.
 ///
 /// A prover computes no state. The next account state is its caller's to
-/// compute (the [`AccountState`] methods) and to pass in as the claimed
+/// compute (the [`AccountRecord`] methods) and to pass in as the claimed
 /// state; a state transition returns that same state, unchanged, with the
-/// proof of it. The prover's own bounds let the generic statements and the
-/// wallet derive theirs.
+/// proof of it. Every prove method takes `seed`, the 256-bit seed its
+/// randomness is expanded from; [`Mock`] ignores it.
 pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
-    /// The proof an [`AccountValidityProof`] carries.
+    /// The proof an [`AccountValidityProof`] carries: an `A`.
     type AccountProof: Clone + fmt::Debug + Eq + Serialize + DeserializeOwned;
-    /// The proof a [`PreparedSigil`] carries.
-    type SigilProof: Clone + fmt::Debug + Eq + Serialize + DeserializeOwned;
-    /// The proof a [`CoinProof`] carries.
-    type CoinProof: Clone + fmt::Debug + Eq + Serialize + DeserializeOwned;
+    /// The proof a [`Prepared`] carries: a `P`.
+    type PrepareProof: Clone + fmt::Debug + Eq + Serialize + DeserializeOwned;
 
     /// Genesis ([`state_transition::genesis`]).
     fn genesis(
         &self,
         salt: Digest,
-        state: AccountState,
+        state: AccountRecord,
         blind: u128,
+        seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError>;
-    /// Update ledgerState ([`state_transition::update_ledger_state`]).
-    fn update_ledger(
+    /// The demo's unbacked issuance ([`state_transition::check_mint`]). Mock
+    /// only: a real prover refuses it.
+    fn mint(
         &self,
-        prior: Account<Self>,
-        claimed: AccountState,
-        consistency: impl Into<MmrConsistencyProof>,
+        state: Account<Self>,
+        claimed: AccountRecord,
+        seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError>;
-    /// Update the outgoing coin accumulator
-    /// ([`state_transition::outgoing_coin`]).
+    /// Send ([`state_transition::outgoing_coin`]).
     fn send(
         &self,
         state: Account<Self>,
-        claimed: AccountState,
-        coin: Coin,
+        claimed: AccountRecord,
+        coins: &[Coin; SEND_SLOTS],
+        seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError>;
-    /// Update the incoming coin accumulator
-    /// ([`state_transition::incoming_coin`]).
+    /// Exclude ([`state_transition::exclude`]).
+    fn exclude(
+        &self,
+        state: Account<Self>,
+        claimed: AccountRecord,
+        step: &Exclusion,
+        seed: [u8; 32],
+    ) -> Result<Account<Self>, RelationError>;
+    /// Ratchet ([`state_transition::ratchet`]): from the account's own
+    /// prepare proof, the state it prepared opened by `blind`.
+    fn ratchet(
+        &self,
+        prepared: &Prepared<Self>,
+        finalised: AccountRecord,
+        blind: u128,
+        ratcheted: AccountRecord,
+        publication: &Publication,
+        seed: [u8; 32],
+    ) -> Result<Account<Self>, RelationError>;
+    /// Receive ([`state_transition::incoming_coin`]).
     #[allow(clippy::too_many_arguments)]
     fn receive(
         &self,
         state: Account<Self>,
-        claimed: AccountState,
-        coin_proof: CoinProof<Self>,
+        claimed: AccountRecord,
+        coin: &SentCoin<Self>,
         blind: Digest,
-        absence: CompiledNonInclusionProof,
-        ledger_consistency: impl Into<MmrConsistencyProof>,
+        absence: &ReceivedAbsence,
+        chain: &Chain,
+        seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError>;
-    /// Ratchet ([`state_transition::ratchet`]).
-    #[allow(clippy::too_many_arguments)]
-    fn ratchet(
-        &self,
-        finalised: Account<Self>,
-        ratcheted: AccountState,
-        blind: u128,
-        prepared: &PreparedSigil<Self>,
-        publication: &SigilInclusion,
-        sigil_chain: impl Into<MmrConsistencyProof>,
-        ledger_consistency: impl Into<MmrConsistencyProof>,
-    ) -> Result<Account<Self>, RelationError>;
-    /// PrepareSigil ([`prepare_sigil`]).
-    fn prepare_sigil(
+    /// Prepare ([`prepare`]).
+    fn prepare(
         &self,
         account: &Account<Self>,
-        blind: u128,
-        sigil: Sigil,
-        end: StateRoot,
-        range: &RangeNonInclusion,
-        ledger_consistency: &MmrConsistencyProof,
-    ) -> Result<PreparedSigil<Self>, RelationError>;
-    /// The account coin case ([`coin`]).
-    fn coin_proof(&self, witness: CoinWitness<Self>) -> Result<CoinProof<Self>, RelationError>;
+        witness: &PrepareWitness,
+        seed: [u8; 32],
+    ) -> Result<Prepared<Self>, RelationError>;
 
     /// Decide an account proof's statement. [`Account::verify`] adds the
-    /// checks of the state against it.
+    /// opening of its commitment.
     fn verify_account(&self, proof: &AccountValidityProof<Self>) -> bool;
-    /// Decide a prepared sigil.
-    fn verify_prepared(&self, prepared: &PreparedSigil<Self>) -> bool;
-    /// Decide a coin proof. Whether its anchor is real is the receiver's
-    /// check, out of circuit.
-    fn verify_coin(&self, proof: &CoinProof<Self>) -> bool;
+    /// Decide a prepare proof's statement.
+    fn verify_prepared(&self, prepared: &Prepared<Self>) -> bool;
+    /// The consensus uniqueness window `B` this prover proves and decides
+    /// under: what a coin's publication is checked against, never the window
+    /// a statement carries.
+    fn uniqueness_window(&self) -> u32;
+}
+
+/// Two ledgers on one chain, ordered by the prover — a witness bit of
+/// Exclude and Receive (`docs/morps.md` §5) — with
+/// the one prefix proof from the older to the newer. Prefix is reflexive, so
+/// either order holds equal ledgers with the ledger's proof over itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Chain {
+    /// The other ledger extends the account's ledger state.
+    Extends(HistoryExtension),
+    /// The account's ledger state extends the other ledger.
+    Within(HistoryExtension),
+}
+
+impl Chain {
+    /// The newer of the account's `held` ledger and `other`, if the prefix
+    /// proof shows the older a prefix of the newer in this order.
+    pub fn newer(&self, held: &LedgerRef, other: &LedgerRef) -> Option<LedgerRef> {
+        let (older, newer, proof) = match self {
+            Self::Extends(proof) => (held, other, proof),
+            Self::Within(proof) => (other, held, proof),
+        };
+        History::verify_consistency(
+            &StateRoot::of(newer).digest(),
+            &StateRoot::of(older).digest(),
+            proof,
+        )
+        .then_some(*newer)
+    }
 }
 
 /// A relation's constraint does not hold for the witnesses it was given,

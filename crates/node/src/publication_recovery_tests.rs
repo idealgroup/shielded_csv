@@ -87,6 +87,7 @@ async fn checkpoint_before_index_is_recovered_on_restart() {
             ledger
                 .accepted_root(&glass_core::ledger::sigil_log::SigilRecord::of(
                     &sigil(901),
+                    glass_core::ledger::LedgerRef::genesis(),
                     test_publisher().public(),
                 ))
                 .unwrap()
@@ -281,6 +282,7 @@ async fn a_leftover_journal_does_not_override_fresh_unset_tip_seeding() {
                 .with_trail(|ledger| ledger.accepted_root(
                     &glass_core::ledger::sigil_log::SigilRecord::of(
                         &sigil(904),
+                        glass_core::ledger::LedgerRef::genesis(),
                         test_publisher().public(),
                     )
                 ))

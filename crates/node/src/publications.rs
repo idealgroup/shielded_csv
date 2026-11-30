@@ -40,10 +40,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::rpc::{parse_nullifier, reading};
 use glass_core::claim::sigil::decode_bundle;
-use glass_core::hash::{Digest, hash_bytes};
+use glass_core::hash::{Digest, Untagged, hash};
 use glass_core::ledger::batch::{Batch, CarriedBlock};
 use glass_core::ledger::sigil_log::SigilRecord;
-use glass_core::ledger::{Ledger, SigilStore, StateRoot};
+use glass_core::ledger::{Ledger, LedgerRef, SigilStore, StateRoot};
 use glass_core::parameters::Sequencing;
 
 /// The canonical ledger facts needed to distinguish individual sigil
@@ -60,6 +60,8 @@ pub trait PublicationLedger {
         None
     }
     fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot>;
+    /// The ledger behind `root`, if this one had it ([`Ledger::ledger_ref_of`]).
+    fn ledger_ref_of(&self, root: &StateRoot) -> Option<LedgerRef>;
     fn complete_block_records(&self, root: &StateRoot, records: &[SigilRecord]) -> bool;
     fn carried_block_root(&self, block: &CarriedBlock) -> Option<StateRoot>;
     /// Whether ingest takes blocks from `batch` ([`Ledger::batch_verifies`]).
@@ -82,6 +84,10 @@ impl<I: SigilStore> PublicationLedger for Ledger<I> {
 
     fn accepted_root(&self, record: &SigilRecord) -> Option<StateRoot> {
         Ledger::accepted_root(self, record)
+    }
+
+    fn ledger_ref_of(&self, root: &StateRoot) -> Option<LedgerRef> {
+        Ledger::ledger_ref_of(self, root)
     }
 
     fn complete_block_records(&self, root: &StateRoot, records: &[SigilRecord]) -> bool {
@@ -156,7 +162,13 @@ impl PublishedBlock {
                     bundle
                         .sigils
                         .iter()
-                        .map(|sigil| (SigilRecord::published(sigil, bundle.publisher), None))
+                        .filter_map(|sigil| {
+                            let anchor = ledger.ledger_ref_of(&StateRoot(sigil.anchor))?;
+                            Some((
+                                SigilRecord::published(sigil, anchor, bundle.publisher),
+                                None,
+                            ))
+                        })
                         .collect()
                 }
                 Sequencing::Validator => {
@@ -185,8 +197,9 @@ impl PublishedBlock {
                     };
                     held.into_iter()
                         .flat_map(|(block, root)| {
-                            block.sigils.iter().map(move |sigil| {
-                                (SigilRecord::published(sigil, publisher), Some(root))
+                            block.sigils.iter().filter_map(move |sigil| {
+                                let anchor = ledger.ledger_ref_of(&StateRoot(sigil.anchor))?;
+                                Some((SigilRecord::published(sigil, anchor, publisher), Some(root)))
                             })
                         })
                         .collect()
@@ -732,7 +745,10 @@ impl Inner {
 }
 
 fn publication_id(block: &PublishedBlock) -> Digest {
-    hash_bytes(&serde_json::to_vec(block).expect("publication metadata serialises"))
+    hash(
+        Untagged,
+        &[&serde_json::to_vec(block).expect("publication metadata serialises")],
+    )
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -809,7 +825,11 @@ mod tests {
                     .iter()
                     .map(|&(i, root)| {
                         (
-                            SigilRecord::of(&sigil(i), test_publisher().public()),
+                            SigilRecord::of(
+                                &sigil(i),
+                                LedgerRef::genesis(),
+                                test_publisher().public(),
+                            ),
                             StateRoot([root; 32]),
                         )
                     })
@@ -828,6 +848,11 @@ mod tests {
                 .iter()
                 .find(|(accepted, _)| accepted == record)
                 .map(|(_, root)| *root)
+        }
+
+        /// Its sigils are anchored at genesis.
+        fn ledger_ref_of(&self, root: &StateRoot) -> Option<LedgerRef> {
+            (*root == StateRoot::genesis()).then(LedgerRef::genesis)
         }
 
         fn complete_block_records(&self, root: &StateRoot, records: &[SigilRecord]) -> bool {
@@ -1184,11 +1209,8 @@ mod tests {
         let mut changed = valid;
         changed.anchor = [0x55; 32];
         assert!(!changed.verify(&changed.sig));
-        // The compact leaf also binds the anchor explicitly.
-        assert_ne!(
-            SigilRecord::of(&changed, test_publisher().public()),
-            SigilRecord::of(&valid, test_publisher().public())
-        );
+        // A record names its anchor's ledger, which this one never had.
+        assert_eq!(ledger.ledger_ref_of(&StateRoot(changed.anchor)), None);
         let malformed = bundle(&[changed]);
         assert!(!decode_bundle(&malformed).unwrap().verify());
         assert!(

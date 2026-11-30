@@ -37,7 +37,7 @@ use privacypass::private_tokens::{
 use privacypass::{Deserialize as _, Serialize as _, TokenType};
 use serde::{Deserialize, Serialize};
 
-use glass_core::hash::{Digest, hash_bytes};
+use glass_core::hash::{Digest, Untagged, hash};
 
 /// The tokens' cipher suite: RFC 9578's token type `0x0001`.
 pub type Suite = NistP384;
@@ -117,7 +117,7 @@ fn derive(key: &Digest, issuer: &str, slot: &str, day: u32, day_key: &[u8], part
     }
     preimage.extend_from_slice(&day.to_le_bytes());
     preimage.extend_from_slice(day_key);
-    hash_bytes(&preimage)
+    hash(Untagged, &[&preimage])
 }
 
 /// The request for `day`'s token and the state that finishes it.
@@ -276,7 +276,7 @@ mod tests {
         // tokens they were issued.
         assert_eq!(
             hex::encode(&asked[..REQUEST_LEN]),
-            "0001f302715b5aa92d60d32fa4ce23675705d23ad96e47b9261d958e37c45d987eb02f3c1dcea9ddc3ff2a9d430cc519470bc29d"
+            "0001f302de24e253a5d8663e42503c89653037a369a22124b64239deb73dd0ec01af298608164c90bf76007667c0311dd2fe1707"
         );
         // Another wallet, issuer, slot, day or key each makes other requests.
         let other = |wallet: &[u8; 32], issuer, slot, days: &[DayKey]| {

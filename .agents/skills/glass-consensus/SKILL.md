@@ -12,9 +12,9 @@ read [protocol formats](../../../docs/protocol.md). Commands run from the repo r
 1. Locate the boundary: `Ledger::ingest_block` owns acceptance;
    `Ledger::nullifier_is_spent` and `anchor_is_fresh` are shared with publisher
    admission. A publisher-only fix may leave DA ingest inconsistent.
-2. Identify which commitment or proof changes. `StateRoot` is the history MMR
-   root; each bearing block commits its DA height, post-block SMT root, and sigil
-   tree root. Distinguish DA height from the history ordinal (genesis is zero).
+2. Identify which commitment or proof changes. `StateRoot` is the history
+   tree's root bound to its count; each block leaf commits its height, the
+   post-block window root, and the sigil tree root. Distinguish DA height from the history ordinal (genesis is zero).
 3. Preserve the caller's `B`, account anchor, and authenticated proof endpoints.
    `A` controls sigil freshness, `B` controls uniqueness, and retention controls
    serving reach. A server's retention or archival shape must not change consensus.

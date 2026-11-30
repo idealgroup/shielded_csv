@@ -2508,7 +2508,7 @@ for (const fail of [false, true]) {
     const gate = new Promise(resolve => { release = resolve; });
     const receiving = new Promise(resolve => { entered = resolve; });
     const w = {
-      ratchet_pending: () => false, history: () => [], update_ledger_state: async () => {},
+      ratchet_pending: () => false, history: () => [], refresh_publications: async () => {},
       incoming: () => [], requests: () => [], sent_requests: () => [], received_requests: () => [], contacts: () => [], introductions: () => [], set_collect_couriers() {}, contacts_courier: () => undefined,
       receive: async () => { entered(); await gate; },
     };

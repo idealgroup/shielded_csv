@@ -21,7 +21,8 @@ use std::path::PathBuf;
 use clap::Parser;
 use glass_cli::wallet::NetworkArgs;
 use glass_core::backup::{backup_digest, sign_backup};
-use glass_core::hash::{ZERO_DIGEST, hash_bytes};
+use glass_core::hash::{Untagged, ZERO_DIGEST, hash};
+use glass_core::ledger::StateRoot;
 use glass_core::resource::id::IDSeed;
 use glass_core::testing::sigil_anchored;
 use glass_core::transaction::{Transaction, TxProof};
@@ -74,7 +75,7 @@ fn generate(args: Args) -> anyhow::Result<()> {
     let network = NetworkArgs::default().network(&Config::load(Some(&config))?)?;
     network.consensus.check_bounds()?;
     network.require_identity()?;
-    let genesis = network.genesis();
+    let genesis = StateRoot::of(&network.genesis());
     fs::create_dir_all(&out)?;
     let lock = fs::File::options()
         .create(true)
@@ -101,7 +102,7 @@ fn generate(args: Args) -> anyhow::Result<()> {
 
     // Hash-expanded from the seed, so equal seeds give equal files.
     let content: Vec<u8> = (0u64..)
-        .flat_map(|i| hash_bytes(&[seed.to_le_bytes(), i.to_le_bytes()].concat()))
+        .flat_map(|i| hash(Untagged, &[&[seed.to_le_bytes(), i.to_le_bytes()].concat()]))
         .take(CONTENT_BYTES)
         .collect();
     fs::write(out.join("content.bin"), &content)?;
@@ -217,7 +218,11 @@ mod tests {
             .network(&Config::load(Some(&config)).unwrap())
             .unwrap()
             .genesis();
-        fs::write(out.join("genesis"), hex::encode(genesis.digest())).unwrap();
+        fs::write(
+            out.join("genesis"),
+            hex::encode(StateRoot::of(&genesis).digest()),
+        )
+        .unwrap();
         run(2, 2, 2, 2, 2);
         assert_eq!(rows("sigils.json"), 2);
         fs::remove_dir_all(out).unwrap();
@@ -249,7 +254,7 @@ mod tests {
             let network = NetworkArgs::default()
                 .network(&Config::load(Some(&config)).unwrap())
                 .unwrap();
-            assert_eq!(tx.sigil.anchor, network.genesis().digest());
+            assert_eq!(tx.sigil.anchor, StateRoot::of(&network.genesis()).digest());
             assert!(tx.sigil.verify(&tx.sigil.sig));
             tx.sigil.anchor
         };

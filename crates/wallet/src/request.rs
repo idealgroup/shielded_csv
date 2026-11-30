@@ -696,20 +696,20 @@ mod tests {
     fn encodings_are_pinned() {
         assert_eq!(
             bare().encode().unwrap(),
-            "rscsv1qqqszqjqrrjhnlyjft3dajkq8rmk3c38x4en5tkdswlu9rs7dd57m4pk7hvzyg3zyg\
+            "rscsv1qqqszqjq8zh3de00hrjhak5av3zcqq477myypzk35jnwva633sd65dr2qgkjyg3zyg\
              3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygsgzpzyg3zyg3zyg3zyg3zyg3zyg3\
-             zq5sryp25pphcceqg9780wy4ld4tnrejadg822mjk023zdezvhyqm97sfzsndyg2cgwjym2m\
-             nhnaxxtn4rveexfxrkj09006dwfzzrza8ucrpqg4z52329g4z52329g4z52329g4z52329g4\
-             z52329g4z52329g4zsyuf9tq"
+             zq5sxqz9dfk670mf7ptmv9glw69a9vx3hc0rktnkhe8sa0d656tpaf3wdpa8uk678u23cjra\
+             wqfrkjg8thhjvmn9z5h3hygw2xsxswrkeuvrpqg4z52329g4z52329g4z52329g4z52329g4\
+             z52329g4z52329g4zs7amg85"
         );
         assert_eq!(
             full().encode().unwrap(),
-            "tscsv1qqqszqjqrrjhnlyjft3dajkq8rmk3c38x4en5tkdswlu9rs7dd57m4pk7hvzyg3zyg\
+            "tscsv1qqqszqjq8zh3de00hrjhak5av3zcqq477myypzk35jnwva633sd65dr2qgkjyg3zyg\
              3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygsrr358garswvaz7tec8yhrzd3h9c\
              6rqt3n8qhkxmm4wf5k2us9pqqqqqqqqqqqq9g8qe3k7enxv4jssypnxvenxvenxvenxvenxv\
-             enxvenpfq8rs7qy4uncjfjtpvqck9sxxkkjqmt2nhgtuwq72fal2t49er9jt5ly6a4zkvefw\
-             s7tdg9h90z5rawqyxwljxqa9sf5vc3p9vz8zauugxzq329g4z52329g4z52329g4z52329g4\
-             z52329g4z52329g4z52329hcy5t5"
+             enxvenpfq2ha9g6n6ntk4l9agdyd0k7q0de6y8hqeg6jm4n3allejz40jwvf2cfaaxfrva27\
+             n9qwvaj02jghg0452z6dtvdwkzq89mdsx9309y6vxzq329g4z52329g4z52329g4z52329g4\
+             z52329g4z52329g4z52329q0z5a7"
         );
     }
 

@@ -1,12 +1,12 @@
 //! End-to-end account/balance demo: mint, send, and receive real coins.
 //!
 //! Balances and coin mechanics are real (checked arithmetic, real coin
-//! identifiers); the client-side validity proof is still stubbed. The coin
+//! seeds); the client-side validity proof is still stubbed. The coin
 //! handoff from sender to receiver is manual here — over the wire it will go
 //! through the publisher / web wallets.
 
 use glass_core::{
-    ledger::StateRoot,
+    ledger::LedgerRef,
     resource::{
         id::{ID, IDSeed},
         value::Value,
@@ -19,13 +19,16 @@ fn account(rng: &mut StdRng) -> Account {
     // The account's identity and genesis key both derive from the seed *and*
     // the ledger accumulator it is created against, so the two are chosen
     // together.
-    let ledger_state = StateRoot::empty();
+    let ledger_state = LedgerRef {
+        root: [0; 32],
+        n: 0,
+    };
     let id = ID {
         randomness: IDSeed::random(rng),
-        ledger_accumulator: ledger_state.digest(),
+        ledger: ledger_state,
     };
     let blind: u128 = rng.random();
-    Account::new(id, blind, ledger_state)
+    Account::new(id, blind)
 }
 
 fn main() {

@@ -1,15 +1,15 @@
-//! The accepted-sigil log behind the history MMR's leaves, block by block.
+//! The accepted-sigil log behind the history tree's leaves, block by block.
 //!
 //! A history leaf commits to a block's sigils only through the block's sigil
 //! tree root (see [`history_leaf`](super::history_leaf)), so a node that
 //! serves inclusion proofs must keep the preimages: the records of block
 //! ordinal `b` are the leaves of the sigil tree whose root that history leaf
 //! binds, in accepted order. Alongside each block the log keeps the other two
-//! leaf components — the block's DA height and post-block window SMT root —
+//! leaf components — the block's DA height and post-block window root —
 //! so a served proof can open the leaf without rebuilding old windows.
 //!
 //! Only [`Archival`](super::Archival) keeps one — a pruned node keeps no
-//! records at all. The log grows with the history MMR and is truncated with
+//! records at all. The log grows with the history tree and is truncated with
 //! it at the crash-consistency checkpoint (see
 //! [`SigilStore::restore`](super::SigilStore::restore)), so the two can never
 //! disagree about which blocks were accepted.
@@ -29,14 +29,18 @@ use serde::{Deserialize, Serialize};
 
 use super::store::FileStore;
 use crate::claim::sigil::Nullifier;
-use crate::claim::sigil::{AccountStateCommitment, PublishedSigil, Sigil, inclusion_leaf};
+use crate::claim::sigil::{
+    AccountStateCommitment, PublishedSigil, Sigil, inclusion_leaf, sigil_digest,
+};
 use crate::hash::Digest;
+use crate::ledger::{LedgerRef, StateRoot};
 use crate::resource::id::PublicKey;
 
-/// nullifier ‖ commitment ‖ anchor ‖ public nonce ‖ publisher.
-const RECORD_LEN: usize = 5 * 32;
+/// nullifier ‖ commitment ‖ anchor root ‖ anchor count ‖ public nonce ‖
+/// publisher.
+const RECORD_LEN: usize = 5 * 32 + 8;
 
-/// Bytes per block-meta record: height ‖ post-block SMT root ‖ cumulative
+/// Bytes per block-meta record: height ‖ post-block window root ‖ cumulative
 /// record count after the block.
 const BLOCK_LEN: usize = 4 + 32 + 8;
 
@@ -45,13 +49,14 @@ const SIGILS_FILE: &str = "sigils";
 const BLOCKS_FILE: &str = "sigil_blocks";
 
 /// One accepted sigil, as recorded behind a block's sigil tree: everything the
-/// tree leaf's preimage binds ([`inclusion_leaf`]).
-///
+/// tree leaf's preimage binds ([`inclusion_leaf`] over [`sigil_digest`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SigilRecord {
     pub nullifier: Nullifier,
     pub commitment: AccountStateCommitment,
-    pub anchor: Digest,
+    /// The ledger the sigil's anchor root names: ingest opens the signed
+    /// root to it ([`StateRoot::of`] it is the sigil's `anchor`).
+    pub anchor: LedgerRef,
     pub nonce: Digest,
     /// The publisher whose signed bundle carried this sigil onto the DA layer
     /// — verified at ingest, so this attribution is cryptographic.
@@ -59,29 +64,35 @@ pub struct SigilRecord {
 }
 
 impl SigilRecord {
-    pub fn of(sigil: &Sigil, publisher: PublicKey) -> Self {
-        Self::published(&sigil.published(), publisher)
+    /// `sigil`'s record, `anchor` the ledger its anchor root names.
+    pub fn of(sigil: &Sigil, anchor: LedgerRef, publisher: PublicKey) -> Self {
+        Self::published(&sigil.published(), anchor, publisher)
     }
 
-    pub fn published(sigil: &PublishedSigil, publisher: PublicKey) -> Self {
+    /// As [`Self::of`], from the published fields.
+    pub fn published(sigil: &PublishedSigil, anchor: LedgerRef, publisher: PublicKey) -> Self {
+        debug_assert_eq!(
+            StateRoot::of(&anchor).digest(),
+            sigil.anchor,
+            "a record's anchor is the ledger its sigil's anchor names"
+        );
         Self {
             nullifier: sigil.nullifier(),
             commitment: sigil.msg,
-            anchor: sigil.anchor,
+            anchor,
             nonce: sigil.nonce,
             publisher,
         }
     }
 
+    /// The sigil digest `ξd` this record names ([`sigil_digest`]).
+    pub fn digest(&self) -> Digest {
+        sigil_digest(&self.nullifier.digest(), &self.commitment, &self.anchor)
+    }
+
     /// The block-tree leaf this record hashes to.
     pub fn inclusion_leaf(&self) -> Digest {
-        inclusion_leaf(
-            &self.nullifier,
-            &self.commitment,
-            &self.anchor,
-            &self.nonce,
-            &self.publisher,
-        )
+        inclusion_leaf(&self.digest(), &self.nonce, &self.publisher)
     }
 
     /// Fixed-width serialisation (the on-disk record layout).
@@ -89,9 +100,10 @@ impl SigilRecord {
         let mut bytes = [0u8; RECORD_LEN];
         bytes[..32].copy_from_slice(&self.nullifier.0);
         bytes[32..64].copy_from_slice(&self.commitment.0);
-        bytes[64..96].copy_from_slice(&self.anchor);
-        bytes[96..128].copy_from_slice(&self.nonce);
-        bytes[128..].copy_from_slice(&self.publisher.to_bytes());
+        bytes[64..96].copy_from_slice(&self.anchor.root);
+        bytes[96..104].copy_from_slice(&self.anchor.n.to_le_bytes());
+        bytes[104..136].copy_from_slice(&self.nonce);
+        bytes[136..].copy_from_slice(&self.publisher.to_bytes());
         bytes
     }
 
@@ -104,12 +116,15 @@ impl SigilRecord {
         let mut commitment = [0u8; 32];
         commitment.copy_from_slice(&bytes[32..64]);
         let mut publisher = [0u8; 32];
-        publisher.copy_from_slice(&bytes[128..]);
+        publisher.copy_from_slice(&bytes[136..]);
         Some(Self {
             nullifier: Nullifier(nullifier),
             commitment: AccountStateCommitment(commitment),
-            anchor: bytes[64..96].try_into().expect("32-byte anchor"),
-            nonce: bytes[96..128].try_into().expect("32-byte nonce"),
+            anchor: LedgerRef {
+                root: bytes[64..96].try_into().expect("32-byte anchor root"),
+                n: u64::from_le_bytes(bytes[96..104].try_into().expect("8-byte count")),
+            },
+            nonce: bytes[104..136].try_into().expect("32-byte nonce"),
             publisher: PublicKey::from_bytes(publisher).ok()?,
         })
     }
@@ -146,7 +161,7 @@ impl BlockMeta {
     }
 }
 
-/// Block-structured log of accepted sigils, one entry per history MMR leaf:
+/// Block-structured log of accepted sigils, one entry per history tree leaf:
 /// in memory (the default) or flat files (disk-backed nodes).
 enum Backing {
     Mem {
@@ -256,7 +271,7 @@ impl SigilLog {
         }
     }
 
-    /// Number of blocks recorded — equal to the history MMR's leaf count.
+    /// Number of blocks recorded — equal to the history tree's leaf count.
     pub fn blocks(&self) -> u64 {
         match &self.backing {
             Backing::Mem { blocks, .. } => blocks.len() as u64,
@@ -289,7 +304,7 @@ impl SigilLog {
         }
     }
 
-    /// The block's DA height and post-block window SMT root — the history-leaf
+    /// The block's DA height and post-block window root — the history-leaf
     /// components the records themselves do not carry.
     pub fn block_meta(&self, ordinal: u64) -> Option<(u32, Digest)> {
         self.meta(ordinal).map(|meta| (meta.height, meta.smt_root))
@@ -369,7 +384,7 @@ impl SigilLog {
     }
 
     /// Append one nullifier-bearing block's accepted sigils, with the height
-    /// and post-block SMT root its history leaf binds.
+    /// and post-block window root its history leaf binds.
     pub fn push_block(&mut self, height: u32, smt_root: &Digest, records: &[SigilRecord]) {
         let start = self.len();
         let meta = BlockMeta {
@@ -396,7 +411,7 @@ impl SigilLog {
     }
 
     /// Truncate to `records` sigils in `blocks` blocks — the crash-consistency
-    /// rollback that keeps the log in step with the history MMR.
+    /// rollback that keeps the log in step with the history tree.
     pub fn truncate(&mut self, records: u64, blocks: u64) -> io::Result<()> {
         if records > self.len() || blocks > self.blocks() {
             return Err(io::Error::new(
@@ -479,7 +494,7 @@ mod tests {
     use crate::testing::{publisher_key, sigil, test_publisher};
 
     fn record(i: u128) -> SigilRecord {
-        SigilRecord::of(&sigil(i), test_publisher().public())
+        SigilRecord::of(&sigil(i), LedgerRef::genesis(), test_publisher().public())
     }
 
     fn smt(byte: u8) -> Digest {
@@ -490,17 +505,51 @@ mod tests {
     fn records_round_trip_through_their_fixed_width_encoding() {
         let first = record(1);
         assert_eq!(SigilRecord::from_bytes(&first.to_bytes()), Some(first));
-        // The record opens exactly the block-tree leaf the ledger folded.
-        assert_eq!(
-            first.inclusion_leaf(),
-            sigil(1).inclusion_leaf(&test_publisher().public())
-        );
         // Distinct sigils never share a record...
         assert_ne!(record(2), first);
         // ...nor do identical sigils from different publishers.
-        assert_ne!(SigilRecord::of(&sigil(1), publisher_key(9).public()), first);
+        assert_ne!(
+            SigilRecord::of(&sigil(1), LedgerRef::genesis(), publisher_key(9).public()),
+            first
+        );
         // Bytes that are not a valid x-only publisher key are not a record.
         assert_eq!(SigilRecord::from_bytes(&[0xffu8; RECORD_LEN]), None);
+    }
+
+    /// Each field of a record moves its leaf on its own: a proof for one
+    /// sigil can never be re-presented as a proof for another, nor
+    /// re-attributed to a different publisher.
+    #[test]
+    fn the_inclusion_leaf_binds_every_field() {
+        let a = record(1);
+        let leaf = a.inclusion_leaf();
+        let b = record(2);
+        let mut anchor_n = a;
+        anchor_n.anchor.n += 1;
+        let mut anchor_root = a;
+        anchor_root.anchor.root[0] ^= 1;
+        for other in [
+            SigilRecord {
+                nullifier: b.nullifier,
+                ..a
+            },
+            SigilRecord {
+                commitment: b.commitment,
+                ..a
+            },
+            SigilRecord {
+                nonce: b.nonce,
+                ..a
+            },
+            SigilRecord {
+                publisher: publisher_key(9).public(),
+                ..a
+            },
+            anchor_n,
+            anchor_root,
+        ] {
+            assert_ne!(other.inclusion_leaf(), leaf);
+        }
     }
 
     #[test]

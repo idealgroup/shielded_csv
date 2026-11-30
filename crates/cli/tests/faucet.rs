@@ -459,7 +459,7 @@ async fn request(wallet: &mut WalletService) -> String {
 
 /// The coin proof a courier post carries, if it is a handoff to a mailbox
 /// `request` issued: the opening, then the sealed message.
-fn posted_proof(body: &[u8]) -> Option<Box<glass_core::relations::coin::CoinProof>> {
+fn posted_proof(body: &[u8]) -> Option<Box<glass_core::relations::coin::SentCoin>> {
     use glass_core::claim::coin::CoinHandoff;
     use glass_wallet::message::{CourierMessage, open_message};
     let (opening, envelope) = body.split_first_chunk::<64>()?;
@@ -471,7 +471,7 @@ fn posted_proof(body: &[u8]) -> Option<Box<glass_core::relations::coin::CoinProo
         .get(&opening.address().0)?;
     match open_message(Chain::Local.hrp(), &opening, &key, None, envelope)? {
         CourierMessage::Handoff {
-            handoff: CoinHandoff::Proof(proof),
+            handoff: CoinHandoff::Coin(proof),
         } => Some(proof),
         _ => None,
     }
@@ -1670,8 +1670,9 @@ async fn welcome_recovery_redelivers_expired_proof_without_another_payment() {
             .unwrap(),
     );
     assert!(
-        !original.contains(&recovered),
-        "a later ratchet changes the account proof while preserving the coin"
+        original.contains(&recovered),
+        "the coin is handed over again under a prepare proof of its own finalisation, \
+         whatever the account finalised since"
     );
     let received = recipient.receive(Origin::Courier).await.unwrap().received;
     assert_eq!(received.len(), 1);
@@ -1827,7 +1828,8 @@ async fn an_active_recovery_does_not_delay_a_later_payment_to_the_same_address()
                         let (parts, body) = req.into_parts();
                         let bytes = axum::body::to_bytes(body, 1024 * 1024).await.unwrap();
                         if gate.load(Ordering::SeqCst)
-                            && posted_proof(&bytes).is_some_and(|proof| proof.index == 0)
+                            && posted_proof(&bytes)
+                                .is_some_and(|proof| proof.coin.amount == Value(WELCOME))
                         {
                             return StatusCode::SERVICE_UNAVAILABLE.into_response();
                         }
@@ -1946,8 +1948,8 @@ async fn recovery_gets_a_turn_before_the_normal_delivery_backlog() {
                         if let Some(proof) = posted_proof(&bytes) {
                             let delayed = {
                                 let mut uploads = observed.lock().unwrap();
-                                uploads.push(proof.index);
-                                uploads.len() == 2 && proof.index == 0
+                                uploads.push(proof.opening.path.index);
+                                uploads.len() == 2 && proof.opening.path.index == 0
                             };
                             if delayed {
                                 tokio::time::sleep(std::time::Duration::from_secs(6)).await;
@@ -2005,7 +2007,8 @@ async fn recovery_gets_a_turn_before_the_normal_delivery_backlog() {
     normal.sort_unstable();
     assert_eq!(
         normal,
-        vec![1, 2],
+        // The two later welcomes share one Send, slots 0 and 1.
+        vec![0, 1],
         "normal delivery gets a turn in the same pass"
     );
     drop(uploads);

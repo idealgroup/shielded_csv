@@ -79,6 +79,17 @@ pub struct ConsistencyQuery {
     pub max_leaves: Option<u64>,
 }
 
+/// `?max_tiles=` on `GET /non-inclusion-range/{hex}/{anchor}`: the most
+/// tiles the caller will take in one response. A range the tip is more
+/// tiles away for ends at the ledger right after the block of its last
+/// tile allowed, the root the response names, from which the caller asks
+/// for the next page. `0` or a value that is not a number is refused with
+/// `400`.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct RangeQuery {
+    pub max_tiles: Option<std::num::NonZeroUsize>,
+}
+
 impl ConsistencyQuery {
     /// The span a proof for this request may have: the caller's bound,
     /// within the service's own.

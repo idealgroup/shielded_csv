@@ -5,14 +5,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     claim::Claim,
-    hash::{Digest, hash_bytes},
-    ledger::HistoricalNonInclusion,
+    hash::{Digest, hash, kind},
+    ledger::{
+        HistoricalNonInclusion, LedgerRef,
+        accumulator::{NonInclusionAccumulator, Window},
+    },
     resource::id::{ID, PrivateKey, PublicKey, tag},
     state::ledger::Validator,
 };
 
 /// A commitment to an account state (see
-/// [`AccountState::commit`](crate::account::AccountState::commit)):
+/// [`AccountRecord::commit`](crate::account::AccountRecord::commit)):
 /// binds the identity, the keys, the balance, both coin accumulator roots,
 /// and both ledger roots, hidden by the blinding factor.
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Serialize, Deserialize)]
@@ -23,7 +26,7 @@ impl AccountStateCommitment {
     /// account-state binding.
     #[cfg(any(test, feature = "testing"))]
     pub fn dummy(i: u128) -> Self {
-        Self(crate::hash::hash_bytes(&i.to_le_bytes()))
+        Self(hash(crate::hash::Untagged, &[&i.to_le_bytes()]))
     }
 }
 
@@ -39,16 +42,13 @@ pub struct Signature(pub schnorr::Signature);
 /// ```
 ///
 /// binding the account-state commitment to the anchor under a domain tag of
-/// its own ([`tag::SIGIL_MESSAGE`]). Every other protocol preimage opens
-/// with a different tag, the sparse Merkle tree's nodes included
-/// ([`tag::SMT_NODE`]), so a sigil's message coincides with another
-/// protocol digest only through a hash collision. **Protocol format.**
+/// its own ([`tag::SIGIL_MESSAGE`]). Every other unproven protocol string
+/// opens with a different tag, and no proven record or tree node is an
+/// unproven string ([`crate::hash`]), so a sigil's message coincides with
+/// another protocol digest only through a hash collision. **Protocol
+/// format.**
 fn signing_message(commitment: &AccountStateCommitment, anchor: Digest) -> Message {
-    let mut preimage = [0u8; 65];
-    preimage[0] = tag::SIGIL_MESSAGE;
-    preimage[1..33].copy_from_slice(&commitment.0);
-    preimage[33..].copy_from_slice(&anchor);
-    Message::from_digest(hash_bytes(&preimage))
+    Message::from_digest(hash(tag::SIGIL_MESSAGE, &[&commitment.0, &anchor]))
 }
 
 /// A nullifier: the x-only bytes of the ephemeral key a sigil exposes, which
@@ -67,6 +67,13 @@ impl Nullifier {
 
     pub fn to_bytes(self) -> Digest {
         self.0
+    }
+
+    /// The nullifier's digest `nf = H_nf(vk)`: what proven objects and the
+    /// window hold in place of the key, the window's key for it
+    /// ([`Window`]'s `key_of`).
+    pub fn digest(&self) -> Digest {
+        Window::key_of(&self.0)
     }
 }
 
@@ -121,12 +128,6 @@ impl Sigil {
         Nullifier::from(self.pubkey)
     }
 
-    /// This sigil's leaf in its block's sigil tree, as submitted by
-    /// `publisher` — see [`inclusion_leaf`].
-    pub fn inclusion_leaf(&self, publisher: &PublicKey) -> Digest {
-        self.published().inclusion_leaf(publisher)
-    }
-
     pub fn published(&self) -> PublishedSigil {
         PublishedSigil {
             pubkey: self.pubkey,
@@ -179,66 +180,57 @@ impl PublishedSigil {
             nonce: self.nonce,
         }
     }
-
-    pub fn inclusion_leaf(&self, publisher: &PublicKey) -> Digest {
-        inclusion_leaf(
-            &self.nullifier(),
-            &self.msg,
-            &self.anchor,
-            &self.nonce,
-            publisher,
-        )
-    }
 }
 
-/// The block-tree leaf committing to an accepted sigil *and its publisher* —
-/// the spec's `(sigil, publisher)` tuple, recoverable from compact DA:
+/// The sigil digest `ξd`, the proven record naming a sigil without its
+/// signature (`docs/morps.md` §4):
 ///
 /// ```text
-/// leaf = H(0x25 ‖ nullifier ‖ cm(σ) ‖ anchor ‖ nonce ‖ publisher)
-/// //         1  ‖    32     ‖  32   ‖   32   ‖  32   ‖    32   = 161 bytes
+/// ξd = H_XI(nf ‖ cm(σ) ‖ anchor.root ‖ anchor.n)   // bytes 0–31, 32–63, 64–95, 96–103
 /// ```
 ///
-/// under the tag [`tag::INCLUSION_LEAF`].
+/// with `nf` the nullifier's digest ([`Nullifier::digest`]) and `anchor` the
+/// ledger the sigil's anchor root names. A prepared sigil's statement names
+/// its sigil by this digest alone. **Consensus format.**
+pub fn sigil_digest(
+    nf: &Digest,
+    commitment: &AccountStateCommitment,
+    anchor: &LedgerRef,
+) -> Digest {
+    hash(
+        kind::XI,
+        &[nf, &commitment.0, &anchor.root, &anchor.n.to_le_bytes()],
+    )
+}
+
+/// The block-tree leaf committing to an accepted sigil *and its publisher*
+/// — the spec's `(sigil, publisher)` tuple, recoverable from compact DA:
+///
+/// ```text
+/// leaf = H_SIGIL(ξd ‖ nonce ‖ publisher)   // bytes 0–31, 32–63, 64–95
+/// ```
+///
+/// with `ξd` the [`sigil_digest`] and `nonce` the signature's public nonce,
+/// the leaf's `sd` (`docs/morps.md` §4, §7).
 ///
 /// **This preimage and its ordering are consensus format**: every node computes
 /// the same leaf for the same sigil, and a verifier recomputes it from the
 /// components a server hands back with the proof paths (see
 /// [`SigilInclusion::verify`](crate::ledger::SigilInclusion::verify)).
 ///
-/// Binding the commitment, anchor and public nonce is what makes an inclusion
-/// proof say "*this transition* was accepted" rather than merely "some
-/// nullifier existed". The response scalar is not on the DA layer, so it is
-/// not a component: a valid BIP340 response is unique given the key, message
-/// and nonce, and a wallet matching its own sigil checks the full signature
+/// Binding the key, commitment, anchor and public nonce is what makes an
+/// inclusion proof say "*this transition* was accepted" rather than merely
+/// "some nullifier existed". The response scalar is not on the DA layer, so
+/// it is not a component: a valid BIP340 response is unique given the key,
+/// message and nonce, and a wallet matching its own sigil checks the full
+/// signature
 /// ([`InclusionResponse::matches_sigil`](crate::vrpc::InclusionResponse::matches_sigil)).
 /// Binding the `publisher` (the x-only key that signed the [`Bundle`]
 /// carrying it, verified at ingest) is what makes every accepted sigil
 /// cryptographically attributable — the basis for fee attribution and for
 /// preconfirmation accountability.
-///
-/// All components are fixed-width, so one flat [`hash_bytes`] over their
-/// concatenation is already unambiguous; nesting
-/// [`hash_pair`](crate::hash::hash_pair)s would buy nothing and cost extra
-/// compressions. [`hash_bytes`] also tags and length-prefixes the preimage,
-/// so a leaf can never collide with a tree's internal node (see
-/// [`crate::hash`]), and the leaf's own tag keeps it apart from every other
-/// byte-string hash.
-pub fn inclusion_leaf(
-    nullifier: &Nullifier,
-    commitment: &AccountStateCommitment,
-    anchor: &Digest,
-    nonce: &Digest,
-    publisher: &PublicKey,
-) -> Digest {
-    let mut preimage = [0u8; 161];
-    preimage[0] = tag::INCLUSION_LEAF;
-    preimage[1..33].copy_from_slice(&nullifier.0);
-    preimage[33..65].copy_from_slice(&commitment.0);
-    preimage[65..97].copy_from_slice(anchor);
-    preimage[97..129].copy_from_slice(nonce);
-    preimage[129..].copy_from_slice(&publisher.to_bytes());
-    hash_bytes(&preimage)
+pub fn inclusion_leaf(xi: &Digest, nonce: &Digest, publisher: &PublicKey) -> Digest {
+    hash(kind::SIGIL, &[xi, nonce, &publisher.to_bytes()])
 }
 
 /// A **sigil bundle**: the unit a publisher writes to the DA layer — the sigils
@@ -283,10 +275,9 @@ pub fn bundle_signing_message(
     sigils: &[PublishedSigil],
     response: &Digest,
 ) -> Message {
-    let mut preimage = vec![tag::BUNDLE_MESSAGE];
-    preimage.extend_from_slice(&publisher.to_bytes());
-    encode_body(&mut preimage, sigils, response);
-    Message::from_digest(hash_bytes(&preimage))
+    let mut body = publisher.to_bytes().to_vec();
+    encode_body(&mut body, sigils, response);
+    Message::from_digest(hash(tag::BUNDLE_MESSAGE, &[&body]))
 }
 
 impl Bundle {
@@ -529,9 +520,9 @@ pub fn decode_bundle(bytes: &[u8]) -> Option<Bundle> {
 /// The group encoding is unique, so the block's sigils cannot be re-split or
 /// re-grouped under the same digest.
 pub fn block_body_digest(sigils: &[PublishedSigil]) -> Digest {
-    let mut preimage = vec![tag::BLOCK_BODY];
-    encode_groups(&mut preimage, sigils);
-    hash_bytes(&preimage)
+    let mut groups = Vec::new();
+    encode_groups(&mut groups, sigils);
+    hash(tag::BLOCK_BODY, &[&groups])
 }
 
 /// Write a validator-sequenced block's body, `group+` as in
@@ -609,11 +600,10 @@ impl PrivateKey {
 /// sequencing the publisher is the validator, which signs receipts with its
 /// one key ([`ValidatorKey::receipt`](crate::ledger::ValidatorKey::receipt)).
 pub fn receipt_message(publisher: &PublicKey, sigil: &Sigil) -> Message {
-    let mut preimage = [0u8; 1 + 32 + SIGIL_BYTES];
-    preimage[0] = tag::RECEIPT_MESSAGE;
-    preimage[1..33].copy_from_slice(&publisher.to_bytes());
-    preimage[33..].copy_from_slice(&sigil.canonical_bytes());
-    Message::from_digest(hash_bytes(&preimage))
+    Message::from_digest(hash(
+        tag::RECEIPT_MESSAGE,
+        &[&publisher.to_bytes(), &sigil.canonical_bytes()],
+    ))
 }
 
 /// Whether `receipt` is `publisher`'s receipt for `sigil`.
@@ -666,96 +656,42 @@ mod tests {
     use crate::ledger::StateRoot;
     use crate::testing::{publisher_key, sigil, sigil_anchored, test_publisher};
 
-    /// The sigil message and the inclusion leaf are protocol format, so their
-    /// outputs are pinned for fixed inputs.
+    /// The sigil message, the sigil digest and the inclusion leaf are
+    /// protocol format, so their outputs are pinned for fixed inputs (the
+    /// digest and the leaf computed with Python's `hashlib`).
     #[test]
     fn the_sigil_digests_are_pinned() {
         let commitment = AccountStateCommitment([1u8; 32]);
         assert_eq!(
             hex::encode(signing_message(&commitment, [2u8; 32]).as_ref()),
-            "dc4112882d7b4482607becb53a63016d052d9b7002c70f30cf54dcc92981da58"
+            "19a2942546710d5ae03cb7e590ec752a050c3f12755e6832a42ad5f8bb5ca95b"
         );
         let publisher = PrivateKey(SecretKey::from_slice(&[4u8; 32]).unwrap()).derive_pubkey();
-
+        let anchor = LedgerRef {
+            root: [2; 32],
+            n: 7,
+        };
+        let xi = sigil_digest(&[5; 32], &commitment, &anchor);
         assert_eq!(
-            hex::encode(inclusion_leaf(
-                &Nullifier(publisher.to_bytes()),
-                &commitment,
-                &[2; 32],
-                &[3; 32],
-                &publisher,
-            )),
-            "6bf72918b98ab24852049679fb7ed84b7fad70ac6c6196eb2ba0d0e4940feb46"
+            hex::encode(xi),
+            "76f4caf4dc93b99564671229ff03cb5d8a5f94c46b2ad39b7cf41fe3303fb00e"
         );
-    }
-
-    #[test]
-    fn the_inclusion_leaf_binds_every_component() {
-        let (a, b) = (sigil(1), sigil(2));
-        let p = test_publisher().public();
-        let leaf = a.inclusion_leaf(&p);
         assert_eq!(
-            leaf,
-            inclusion_leaf(&a.nullifier(), &a.msg, &a.anchor, &a.published().nonce, &p)
-        );
-
-        // Each of the four components moves the leaf on its own — a proof for
-        // one sigil can never be re-presented as a proof for another, nor
-        // re-attributed to a different publisher.
-        assert_ne!(
-            leaf,
-            inclusion_leaf(&b.nullifier(), &a.msg, &a.anchor, &a.published().nonce, &p)
-        );
-        assert_ne!(
-            leaf,
-            inclusion_leaf(&a.nullifier(), &b.msg, &a.anchor, &a.published().nonce, &p)
-        );
-        assert_ne!(
-            leaf,
-            inclusion_leaf(&a.nullifier(), &a.msg, &a.anchor, &b.published().nonce, &p)
-        );
-        assert_ne!(
-            leaf,
-            inclusion_leaf(
-                &a.nullifier(),
-                &a.msg,
-                &a.anchor,
-                &a.published().nonce,
-                &publisher_key(9).public()
-            )
-        );
-
-        assert_ne!(
-            leaf,
-            inclusion_leaf(
-                &a.nullifier(),
-                &a.msg,
-                &[0x77; 32],
-                &a.published().nonce,
-                &p
-            )
-        );
-
-        // The components are fixed-width, so the flat concatenation is
-        // unambiguous.
-        let mut msg = a.msg;
-        msg.0[0] ^= 1;
-        assert_ne!(
-            inclusion_leaf(&a.nullifier(), &msg, &a.anchor, &a.published().nonce, &p),
-            leaf
+            hex::encode(inclusion_leaf(&xi, &[3; 32], &publisher)),
+            "2520a1609db35bd126922ecdc6fb14c12f43d73c36111fc21dc9eb154743e996"
         );
     }
 
     /// The receipt message is protocol format, so it is pinned; a receipt
     /// verifies only for its own sigil under its own publisher. The test sigil
-    /// is anchored at the genesis root, so the pin also moves with the MMR
+    /// is anchored at the genesis root, so the pin also moves with the history tree
     /// root format.
     #[test]
     fn receipts_are_pinned_and_bind_sigil_and_publisher() {
         let key = test_publisher();
         assert_eq!(
             hex::encode(receipt_message(&key.public(), &sigil(1)).as_ref()),
-            "66b73ca062694cc30e2cc4ebf51eb686f7ac2c32ab478e7dfd958dfdbcaa86a7"
+            "d007bfe9293124a252dcc11d88b0c5befb9cb77794c69a74daabc215393cc8ea"
         );
         let receipt = key.receipt(&sigil(1));
         assert!(verify_receipt(&key.public(), &sigil(1), &receipt));
@@ -859,7 +795,7 @@ mod tests {
         let digest = block_body_digest(&published);
         assert_eq!(
             digest,
-            hash_bytes(&[&[tag::BLOCK_BODY][..], &expected].concat())
+            hash(crate::hash::Untagged, &[&[tag::BLOCK_BODY.0], &expected])
         );
         // The bundle of the same sigils signs another message: its tag,
         // publisher and response come first.

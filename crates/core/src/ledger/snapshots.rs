@@ -1,8 +1,8 @@
 //! The historical-window serving tier: materialized snapshots of the window
-//! SMT at past history ordinals, and the range prover tiled over them.
+//! at past history ordinals, and the range prover tiled over them.
 //!
 //! A window snapshot's content is a pure function of its ordinal, so serving
-//! runs through tiers of decreasing speed — the live SMT (the tip snapshot),
+//! runs through tiers of decreasing speed — the live window (the tip snapshot),
 //! a small protected-LRU RAM cache, a disk store of grid-aligned
 //! snapshots (archive-only), and last an O(B) rebuild from the retained
 //! blocks. Every served tile is authenticated against the recorded history
@@ -23,20 +23,21 @@ use std::sync::{Arc, Mutex};
 use super::{BlockCommitment, BlockEntry, HistoricalNonInclusion, history_leaf};
 use crate::claim::sigil::Nullifier;
 use crate::hash::Digest;
-use crate::ledger::accumulator::{Accumulator, NonInclusionAccumulator};
-use crate::ledger::mmr::{MmrAccumulator, MmrInclusionProof};
-use crate::ledger::smt::{SmtAccumulator, key_of};
+use crate::ledger::accumulator::{
+    Accumulator, AppendOnlyAccumulator, History, HistoryOpening, NonInclusionAccumulator, Window,
+};
 
 /// Subdirectory holding persisted grid snapshots.
 pub(super) const SNAPSHOTS_DIR: &str = "snapshots";
 
 /// Disk store of materialized window snapshots, one file per *grid*
 /// history ordinal (`ordinal ≡ B−1 (mod B)`, the tile grid of
-/// [`range_ordinals`]). Saved as the grid block is appended, when the live SMT
+/// [`range_ordinals`]). Saved as the grid block is appended, when the live window
 /// *is* the newest snapshot — persisting costs serialization only, no
-/// hashing — and loaded on a RAM-cache miss, which beats an O(B) rebuild by
-/// orders of magnitude (each SMT insert is dozens of hashes; a reload hashes
-/// nothing).
+/// hashing — and loaded on a RAM-cache miss. A snapshot is the window's
+/// nullifiers in accepted order ([`Window::to_snapshot_bytes`]), which a load
+/// rebuilds the tree from: about `4/3` of a hash a nullifier, the rebuild
+/// tier's work, but for a window the retained blocks no longer hold.
 ///
 /// A snapshot's content is a function of the history up to its ordinal, and
 /// a file can outlive the history it was saved for: a block appended and
@@ -44,11 +45,11 @@ pub(super) const SNAPSHOTS_DIR: &str = "snapshots";
 /// by a different block at the same ordinal (a DA reorganisation in between,
 /// or a validator sequencing its queue afresh). So [`Self::save`] replaces
 /// whatever file is there, and loads are authenticated against the history
-/// MMR before use ([`Missing::materialise`]): a stale or foreign file degrades to
+/// tree before use ([`Missing::materialise`]): a stale or foreign file degrades to
 /// a miss, never a wrong proof, and the rebuild that then serves the tile
 /// saves the right one over it.
 ///
-/// The store is append-only and unbounded (like the archival MMR): grid
+/// The store is append-only and unbounded (like the archival history tree): grid
 /// windows are disjoint, so its total size is one copy of the full nullifier
 /// history plus tree overhead. That growth is why it is an *archive*
 /// capability, enabled by [`LedgerConfig::persist_snapshots`](super::LedgerConfig::persist_snapshots)
@@ -79,7 +80,7 @@ impl SnapshotStore {
         ordinal: u64,
         height: u32,
         sigil_root: &Digest,
-        smt: &SmtAccumulator,
+        smt: &Window,
     ) -> io::Result<()> {
         let path = self.path(ordinal);
         let bytes = crate::wire::encode(&(height, *sigil_root, smt.to_snapshot_bytes()));
@@ -94,20 +95,16 @@ impl SnapshotStore {
 
     /// Load the snapshot at `ordinal` with its recorded height and sigil root,
     /// or `None` if absent or undecodable. The caller must authenticate the
-    /// result against the history MMR — the file is not self-certifying.
-    fn load(&self, ordinal: u64) -> Option<(u32, Digest, SmtAccumulator)> {
+    /// result against the history tree — the file is not self-certifying.
+    fn load(&self, ordinal: u64) -> Option<(u32, Digest, Window)> {
         let bytes = std::fs::read(self.path(ordinal)).ok()?;
         let (height, sigil_root, smt_bytes): (u32, Digest, Vec<u8>) =
             crate::wire::decode_exact(&bytes)?;
-        Some((
-            height,
-            sigil_root,
-            SmtAccumulator::from_snapshot_bytes(&smt_bytes)?,
-        ))
+        Some((height, sigil_root, Window::from_snapshot_bytes(&smt_bytes)?))
     }
 }
 
-/// How many materialized historical window SMTs a ledger keeps in RAM for
+/// How many materialized historical windows a ledger keeps in RAM for
 /// serving historical/range non-inclusion proofs. Each entry holds up to `B`
 /// blocks of nullifiers. Grid-aligned range tiling (see [`range_ordinals`]) means
 /// every client's range request addresses the same snapshots, so a handful
@@ -134,13 +131,13 @@ pub(super) struct SnapshotCache {
     /// `(ordinal, block height, sigil root, snapshot)`, most recently used at
     /// the back. A snapshot is shared with whoever is proving from it, which
     /// they do without the ledger.
-    entries: VecDeque<(u64, u32, Digest, Arc<SmtAccumulator>)>,
+    entries: VecDeque<(u64, u32, Digest, Arc<Window>)>,
 }
 
 impl SnapshotCache {
     /// The cached snapshot at `ordinal` (with the height and sigil root its
     /// history leaf binds), now the most recently used.
-    fn get(&mut self, ordinal: u64) -> Option<(u32, Digest, Arc<SmtAccumulator>)> {
+    fn get(&mut self, ordinal: u64) -> Option<(u32, Digest, Arc<Window>)> {
         let i = self.entries.iter().position(|(o, ..)| *o == ordinal)?;
         let entry = self.entries.remove(i).expect("position is in bounds");
         self.entries.push_back(entry);
@@ -178,7 +175,7 @@ impl SnapshotCache {
 }
 
 /// The nullifiers of the window as of the retained block at `idx`: what
-/// rebuilding its SMT takes, the O(B) materialization the snapshot cache
+/// rebuilding its window takes, the O(B) materialization the snapshot cache
 /// amortizes. Copied out so the rebuild itself needs no ledger. `None` if
 /// the window at that time (the `B` entries ending at `idx`) is no longer
 /// fully retained.
@@ -207,13 +204,13 @@ fn window_nullifiers(
 }
 
 /// The read-side inputs of the historical/range provers: the retained blocks,
-/// the history MMR, the live window SMT (which *is* the newest snapshot),
+/// the history tree, the live window (which *is* the newest snapshot),
 /// the optional disk snapshot store, and the consensus window. Bundled so the
 /// tier chain in [`tile_source`] has one signature instead of five.
 pub(super) struct ProofContext<'a> {
     pub(super) blocks: &'a VecDeque<BlockEntry>,
-    pub(super) history: &'a MmrAccumulator,
-    pub(super) live_smt: &'a SmtAccumulator,
+    pub(super) history: &'a History,
+    pub(super) live_smt: &'a Window,
     pub(super) store: Option<&'a SnapshotStore>,
     pub(super) uniqueness_window: u32,
 }
@@ -224,14 +221,14 @@ pub(super) struct Held {
     ordinal: u64,
     height: u32,
     sigil_root: Digest,
-    history_proof: MmrInclusionProof,
-    snapshot: Arc<SmtAccumulator>,
+    history_proof: HistoryOpening,
+    snapshot: Arc<Window>,
 }
 
 impl Held {
     /// The tile: `nullifier` absent from the snapshot's window.
     pub(super) fn tile(self, nullifier: &Nullifier) -> HistoricalNonInclusion {
-        let key = key_of(&nullifier.0);
+        let key = Window::key_of(&nullifier.0);
         HistoricalNonInclusion {
             block: BlockCommitment {
                 height: self.height,
@@ -240,7 +237,7 @@ impl Held {
                 sigil_root: self.sigil_root,
                 history_proof: self.history_proof,
             },
-            smt_proof: self.snapshot.get_non_inclusion_proof(&key).compile(&key),
+            smt_proof: self.snapshot.get_non_inclusion_proof(&key),
         }
     }
 }
@@ -250,7 +247,7 @@ impl Held {
 pub(super) struct Missing {
     ordinal: u64,
     recorded_leaf: Digest,
-    history_proof: MmrInclusionProof,
+    history_proof: HistoryOpening,
     /// The disk store, if the ledger keeps one: where the snapshot is loaded
     /// from, and where a rebuilt grid snapshot is saved.
     store: Option<SnapshotStore>,
@@ -281,7 +278,7 @@ impl Missing {
         let (height, sigil_root, snapshot) = match self.rebuild {
             // Rebuild tier: replay the window's nullifiers.
             Some((height, sigil_root, nullifiers)) => {
-                let mut snapshot = SmtAccumulator::new();
+                let mut snapshot = Window::default();
                 snapshot.batch_append(nullifiers);
                 // Backfill the store (grid ordinals only), over a file that
                 // failed its check if there was one, so this rebuild never
@@ -308,7 +305,7 @@ impl Missing {
                 (height, sigil_root, snapshot)
             }
             // Disk tier: a persisted grid snapshot, accepted only if its
-            // claimed (height, sigil root, SMT root) hash to the
+            // claimed (height, sigil root, window root) hash to the
             // consensus-recorded history leaf — a stale or foreign file
             // degrades to a miss, never a wrong snapshot.
             None => self.store.as_ref()?.load(self.ordinal).filter(
@@ -329,7 +326,7 @@ impl Missing {
 
 /// What the ledger has towards the tile at an ordinal.
 pub(super) enum TileSource {
-    /// The tile itself: the tip's, proved from the live SMT.
+    /// The tile itself: the tip's, proved from the live window.
     Tile(HistoricalNonInclusion),
     /// The snapshot, from the cache.
     Snapshot(Held),
@@ -338,7 +335,7 @@ pub(super) enum TileSource {
 }
 
 /// What the ledger has towards the tile at `ordinal`, with its history path
-/// generated against the MMR as of `as_of_leaves` leaves, so it verifies
+/// generated against the history tree as of `as_of_leaves` leaves, so it verifies
 /// under that root rather than only the current one;
 /// `ordinal < as_of_leaves <= leaf_count`. Cheap whatever the answer: no
 /// snapshot is loaded or rebuilt here.
@@ -360,17 +357,17 @@ pub(super) fn tile_source(
     }
     let tip_ordinal = leaf_count - 1;
 
-    // Tip tile: the live SMT is exactly the newest snapshot — serve it
+    // Tip tile: the live window is exactly the newest snapshot — serve it
     // directly. This matters: the tip moves every block, so it can never be
     // pre-persisted, and rebuilding it would put an O(B) cost on every range.
     if ordinal == tip_ordinal {
-        let key = key_of(&nullifier.0);
+        let key = Window::key_of(&nullifier.0);
         let entry = ctx.blocks.back()?;
         let smt_root = ctx.live_smt.get_root();
         debug_assert_eq!(
             ctx.history.retrieve(&ordinal),
             Some(history_leaf(entry.height, &smt_root, &entry.sigil_root)),
-            "live SMT must match the recorded tip history leaf"
+            "live window must match the recorded tip history leaf"
         );
         return Some(TileSource::Tile(HistoricalNonInclusion {
             block: BlockCommitment {
@@ -378,14 +375,18 @@ pub(super) fn tile_source(
                 ordinal,
                 smt_root,
                 sigil_root: entry.sigil_root,
-                history_proof: ctx.history.inclusion_proof_as_of(ordinal, as_of_leaves)?,
+                history_proof: ctx
+                    .history
+                    .get_inclusion_proof_as_of(ordinal, as_of_leaves)?,
             },
-            smt_proof: ctx.live_smt.get_non_inclusion_proof(&key).compile(&key),
+            smt_proof: ctx.live_smt.get_non_inclusion_proof(&key),
         }));
     }
 
     let recorded_leaf = ctx.history.retrieve(&ordinal)?;
-    let history_proof = ctx.history.inclusion_proof_as_of(ordinal, as_of_leaves)?;
+    let history_proof = ctx
+        .history
+        .get_inclusion_proof_as_of(ordinal, as_of_leaves)?;
     if let Some((height, sigil_root, snapshot)) = cache.get(ordinal) {
         return Some(TileSource::Snapshot(Held {
             ordinal,
@@ -468,4 +469,121 @@ pub(super) fn range_ordinals(
         o += b;
     }
     Some(ordinals)
+}
+
+/// [`range_ordinals`]' plan as arithmetic: how many tiles it has and which
+/// ordinal each is, in constant time whatever the range's length, for a
+/// caller that needs one of them and not the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RangeGrid {
+    /// The first tile's ordinal: the tip's, or the smallest grid ordinal
+    /// covering the anchor.
+    first: u64,
+    tip: u64,
+    uniqueness_window: u64,
+    len: u64,
+}
+
+impl RangeGrid {
+    /// The plan [`range_ordinals`] makes for these arguments; `None` where
+    /// it makes none.
+    pub(super) fn new(
+        anchor: u64,
+        as_of_leaves: u64,
+        leaf_count: u64,
+        uniqueness_window: u32,
+    ) -> Option<Self> {
+        let tip = as_of_leaves.checked_sub(1)?;
+        if anchor > tip || as_of_leaves > leaf_count || uniqueness_window == 0 {
+            return None;
+        }
+        let b = u64::from(uniqueness_window);
+        // As in `range_ordinals`: the tip alone when its window covers the
+        // anchor, else grid ordinals `b` apart from the one covering the
+        // anchor (below the tip, as `anchor + b <= tip`), then the tip.
+        let (first, len) = if anchor.checked_add(b).is_none_or(|end| end > tip) {
+            (tip, 1)
+        } else {
+            let first = anchor + (b - 1 - anchor % b);
+            (first, (tip - first).div_ceil(b) + 1)
+        };
+        Some(Self {
+            first,
+            tip,
+            uniqueness_window: b,
+            len,
+        })
+    }
+
+    /// How many tiles the plan has.
+    pub(super) fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// The ordinal of the plan's `index`-th tile, from 0; `None` past its
+    /// last.
+    pub(super) fn get(&self, index: u64) -> Option<u64> {
+        if index >= self.len {
+            None
+        } else if index == self.len - 1 {
+            Some(self.tip)
+        } else {
+            // Short of the tip, so it does not overflow.
+            Some(self.first + index * self.uniqueness_window)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The grid agrees with the list [`range_ordinals`] builds, in length
+    /// and tile for tile, over anchors on and off the grid, tips near and
+    /// far, windows of several sizes and every index to past the end; and
+    /// makes no plan where the list has none.
+    #[test]
+    fn the_range_grid_agrees_with_the_ordinals_it_stands_for() {
+        for window in [1u32, 2, 3, 4, 7] {
+            for leaves in 0..40u64 {
+                for anchor in 0..=leaves + 1 {
+                    for leaf_count in [leaves.saturating_sub(1), leaves, leaves + 1] {
+                        let list = range_ordinals(anchor, leaves, leaf_count, window);
+                        let grid = RangeGrid::new(anchor, leaves, leaf_count, window);
+                        let at = format!("anchor {anchor}, {leaves} leaves, window {window}");
+                        let Some(list) = list else {
+                            assert_eq!(grid, None, "{at}");
+                            continue;
+                        };
+                        let grid = grid.expect("a plan");
+                        assert_eq!(grid.len(), list.len() as u64, "{at}");
+                        for index in 0..list.len() as u64 + 3 {
+                            assert_eq!(
+                                grid.get(index),
+                                list.get(index as usize).copied(),
+                                "{at}, tile {index}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A plan over a history of any length is made without walking it,
+    /// near the top of the ordinal range too.
+    #[test]
+    fn the_range_grid_of_a_long_range_is_made_at_once() {
+        let grid = RangeGrid::new(0, u64::MAX, u64::MAX, 200).unwrap();
+        let tip = u64::MAX - 1;
+        assert_eq!(grid.get(0), Some(199));
+        assert_eq!(grid.len(), (tip - 199).div_ceil(200) + 1);
+        assert_eq!(grid.get(grid.len() - 1), Some(tip));
+        let before = grid.get(grid.len() - 2).unwrap();
+        assert_eq!(before, 199 + (grid.len() - 2) * 200);
+        assert!(before < tip && tip - before <= 200);
+        // An anchor whose window passes the largest ordinal is the tip's.
+        let near = RangeGrid::new(u64::MAX - 3, u64::MAX, u64::MAX, 200).unwrap();
+        assert_eq!((near.len(), near.get(0)), (1, Some(tip)));
+    }
 }

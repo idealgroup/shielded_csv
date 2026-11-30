@@ -276,7 +276,7 @@ impl Transport for ProofFault {
                 self.hits.fetch_add(1, Ordering::SeqCst);
                 let mut proof: RootConsistencyResponse =
                     glass_core::wire::decode_exact(&response.body).unwrap();
-                proof.proof = glass_core::ledger::mmr::MmrConsistencyProof::identity();
+                proof.proof = glass_core::testing::unchained();
                 response.body = glass_core::wire::encode(&proof);
             }
             Ok(response)
@@ -310,7 +310,7 @@ async fn l2_replacement_handoffs_complete_in_session_and_after_reopen() {
     let old = pending(&alice, 0).await;
     // A publisher signature is not an L2 receipt, even for this exact sigil.
     let mut wrong_receipt = old.clone();
-    wrong_receipt.receipt = publisher_key().receipt(&old.prepared.sigil);
+    wrong_receipt.receipt = publisher_key().receipt(&old.sigil);
     assert!(matches!(
         bob.receive(Origin::Handoff(Handoff::Pending(wrong_receipt)))
             .await,
@@ -343,7 +343,7 @@ async fn l2_replacement_handoffs_complete_in_session_and_after_reopen() {
     assert!(alice.publish().await.unwrap().resigned);
     let replacement = pending(&alice, 0).await;
     assert_eq!(old.nullifier(), replacement.nullifier());
-    assert_ne!(old.prepared.sigil, replacement.prepared.sigil);
+    assert_ne!(old.sigil, replacement.sigil);
     alice.deliver_pending().await;
     assert_eq!(
         fixture
@@ -357,10 +357,7 @@ async fn l2_replacement_handoffs_complete_in_session_and_after_reopen() {
     let before_landing = bob.receive(Origin::Courier).await.unwrap();
     assert_eq!(before_landing.rejected, 1);
     assert_eq!(before_landing.pending, 1);
-    assert_eq!(
-        bob.wallet().incoming()[0].pending.prepared.sigil,
-        replacement.prepared.sigil
-    );
+    assert_eq!(bob.wallet().incoming()[0].pending.sigil, replacement.sigil);
     fixture.sequence().await;
     assert_eq!(
         bob.receive(Origin::Courier).await.unwrap().received.len(),

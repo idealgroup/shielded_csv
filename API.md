@@ -13,11 +13,10 @@ for a payout to land and is answered `503` after three.
 
 The vRPC's and the archive's inclusion, range and consistency proofs are made
 off the request-serving threads. Range and consistency proofs are made at
-most four at a time across the node: one from an old root is as long as the
-history it spans, and the others wait their turn, so under a flood of them a
-request that waits past the 60 s is one of the `503`s. Inclusion proofs take
-no turn. Consistency hashing and range-snapshot work run with the ledger lock
-released, allowing the publisher, scan and sequencing to progress between
+most four at a time across the node: a range from an old root is as long as
+the history it spans, and the others wait their turn, so under a flood of them
+a request that waits past the 60 s is one of the `503`s. Inclusion proofs take
+no turn. Range-snapshot work runs with the ledger lock released, allowing the publisher, scan and sequencing to progress between
 reads ([consensus](docs/consensus.md)).
 
 `/status` is JSON; proof endpoints return bincode `*Response` types
@@ -39,10 +38,11 @@ node's own consensus and DA marker and whose signature is the one of the
 validator key the node pins (`[validator] pubkey`, required with `url`),
 under the node's own network identity; across a mismatch, or for a signature
 by any other key, its proofs go out with `None` and nothing is cached. A client uses `attestation` only if it is the pinned key's over exactly
-the response's root, and asks the validator itself if not. A consistency proof names no root; it is served bare
-and checked between two roots the client already holds. `{nullifier}`, `{anchor}`,
-`{from}`, `{to}` and `{root}` are 64-char hex: a nullifier, or a history-MMR
-root the service looks up in its own history.
+the response's root, and asks the validator itself if not. A consistency proof
+(the history's prefix proof) names no root; it is served bare and checked
+between two roots the client already holds. `{nullifier}`, `{anchor}`,
+`{from}`, `{to}` and `{root}` are 64-char hex: a nullifier, or a signed ledger
+root `H_LEDGER(root ‖ N)` the service looks up in its own history.
 
 The publisher, vRPC and archive report their node's consensus in `/status` as
 `consensus_version`, `max_anchor_age` (`A`), `uniqueness_window` (`B`) and
@@ -50,7 +50,7 @@ The publisher, vRPC and archive report their node's consensus in `/status` as
 empty when unset), and `scan_start_height`, the inclusive historical replay
 origin or `null` when fresh ledgers start at the live tip. An explicit `0`
 replays from DA genesis. Existing ledgers always resume their saved cursor.
-This layer reports consensus version 22: origin-bound replay from version 9,
+This layer reports consensus version 23: origin-bound replay from version 9,
 prepared sigils from version 10, withdrawal commitments, claims and bridge
 acknowledgements from version 11, typed on-chain/Lightning withdrawal openings
 from version 12, validator batches that carry each block as a signed bundle
@@ -66,14 +66,20 @@ against its own configured window. Version 18 hashes with SHA3-256 in the
 MORPS fresh-sponge format; it changes every hash, root and signature.
 Version 19 binds payment requests and detached handoffs to the deployment.
 Version 20 makes an address the blinded ID alone; its key only names the
-courier mailbox.
+courier mailbox. Version 21 removes the finalised index from the account
+commitment.
 Version 22 removes the Lightning withdrawal opening, its claim encoding and
 hash domain `0x12` (Lightning is paid through the [payout
 service](#lightning-payout-service)); on-chain withdrawal hashes are unchanged.
+Version 23 moves every proven object onto MORPS's layouts: the
+proven and unproven hash families, fixed-depth 4-ary trees (history, window
+of depth 15, sigil tree), ledgers as `(root, N)` pairs, the sigil digest, the
+account's records and trees, and the account and prepare proofs; it changes
+every hash, root, proof and handoff encoding.
 Versions 7 and 8 already identified
 earlier prepared-payment and withdrawal networks and are refused, as is version 6
 replay history that may contain publications before its configured scan origin.
-The sidecar is format 23; older data directories must be re-synced.
+The sidecar is format 24; older data directories must be re-synced.
 See [Consensus version](docs/consensus.md#consensus-version).
 
 ## Publisher
@@ -92,13 +98,13 @@ Non-inclusion and inclusion proofs within retention `B'`; same routes for pruned
 |---|---|
 | `GET /health` | `OK` |
 | `GET /status` | `{ consensus_version, uniqueness_window, max_anchor_age, sequencing, marker, scan_start_height, tip_height }` |
-| `GET /non-inclusion/{nullifier}` | Unspent *now* (window SMT), under the vRPC's tip root — used by `receive` to obtain the root the validator is asked to attest and the sender's anchor is checked against; `publish` gets the same statement as the last tile of its lifetime range. Wallet `init` creates an account offline. |
-| `GET /non-inclusion-range/{nullifier}/{anchor}` | Tiled lifetime-uniqueness range from the account anchor root `{anchor}` to the tip — fetched by `publish` with the wallet's own anchor; the response opens the anchor's newest block under that root and ends at the newest leaf of the root it names. `404` if the anchor is not in the vRPC's history or an older hop is out of reach (use archive). |
-| `GET /non-inclusion-range/{nullifier}/{anchor}/{end}` | The same, ending at the root `{end}` and verifying under it. For [PrepareSigil](docs/spec.md#prepare-sigil), `{end}` must be the sigil's signed anchor. |
+| `GET /non-inclusion/{nullifier}` | Unspent *now* (the window), under the vRPC's tip root — used by `receive` to obtain the root the validator is asked to attest and the sender's anchor is checked against; `publish` gets the same statement as the last tile of its lifetime range. Wallet `init` creates an account offline. |
+| `GET /non-inclusion-range/{nullifier}/{anchor}` | Tiled lifetime-uniqueness range from the account anchor root `{anchor}` to the tip — fetched by `publish` and `update_ledger_state` with the wallet's own anchor; the response opens the anchor's newest block under that root and ends at the newest leaf of the root it names. With `?max_tiles={n}` (`n ≥ 1`) a range the tip is more than `n` tiles away for ends instead at the ledger right after the block of its `n`-th tile, the root the response names: exactly the `{end}` form's range to that root. A wallet takes its range in such pages (1,023 tiles, about 3 MiB), each from the root the last one ended at ([wallet](docs/wallet.md#client-root-update)). `400` for `max_tiles=0` or a value that is not a count. `404` if the anchor is not in the vRPC's history or an older hop is out of reach (use archive). |
+| `GET /non-inclusion-range/{nullifier}/{anchor}/{end}` | The same, ending at the root `{end}` and verifying under it: the tiles of an [Exclude](docs/spec.md#2-exclude) step to `{end}`, which a dormant account's catch-up asks for at each intermediate ledger. |
 | `GET /inclusion/{nullifier}` | First retained occurrence of the nullifier, for inspection. |
-| `GET /inclusion/{nullifier}/{anchor}` | First retained publication strictly after the prepared sigil's exclusion root. Use `?inclusive=true` for an account-lifetime lookup starting at the anchor's block. The proof opens the accepting block as the newest leaf under its publication root. An earlier occurrence may have been pruned. Check the proof against the requested admissible interval and use the archive when the vRPC lacks the needed occurrence. |
-| `GET /non-inclusion-range/{nullifier}/{anchor}/deadline` | A `CandidateExpiryResponse`: absence from the blocks strictly after `{anchor}`'s newest (ordinal `t`), ending at the earlier of the tip and the candidate's last admissible history ordinal `t+A`, with a consistency proof from `{anchor}` to the returned root. Block `t` is not opened, so the proof is served after it leaves retention. A service past the deadline that can no longer rebuild the window there ends the proof at its tip instead, while the tip is within `B` blocks of `t`. To expire a candidate, authenticate the returned root and verify that the response covers at least `A` blocks. `404` supplies no evidence of absence. |
-| `GET /consistency-roots/{from}/{to}` | History-MMR append-only proof between two roots — anchors a newer root to a trusted one; `404` if either root is not in the vRPC's history. The proof carries 32 bytes for every block between the roots and its span is not bounded, since a wallet crosses a gap in one proof or not at all ([status](docs/status.md)). With `?max_leaves={n}` the caller bounds it: `422` if the roots are more than `n` blocks apart, which a wallet uses where it would reject a longer extension anyway. |
+| `GET /inclusion/{nullifier}/{anchor}` | First retained publication strictly after the prepared sigil's anchor. Use `?inclusive=true` for an account-lifetime lookup starting at the anchor's block. The proof opens the accepting block as the newest leaf under its publication root. An earlier occurrence may have been pruned. Check the proof against the requested admissible interval and use the archive when the vRPC lacks the needed occurrence. |
+| `GET /non-inclusion-range/{nullifier}/{anchor}/deadline` | A `CandidateExpiryResponse`: absence from the blocks strictly after `{anchor}`'s newest (ordinal `t`), ending at the earlier of the tip and the candidate's last admissible history ordinal `t+A`, with a prefix proof from `{anchor}` to the returned root. Block `t` is not opened, so the proof is served after it leaves retention. A service past the deadline that can no longer rebuild the window there ends the proof at its tip instead, while the tip is within `B` blocks of `t`. To expire a candidate, authenticate the returned root and verify that the response covers at least `A` blocks. `404` supplies no evidence of absence. |
+| `GET /consistency-roots/{from}/{to}` | The history tree's prefix proof between two roots — anchors a newer root to a trusted one; `404` if either root is not in the vRPC's history. The proof is fixed-size, two 16-level paths, whatever the gap, and its span is not bounded ([status](docs/status.md)). With `?max_leaves={n}` the caller bounds it: `422` if the roots are more than `n` blocks apart, which a wallet uses where it would reject a longer extension anyway. |
 | `GET /publication/{nullifier}` | JSON `{ txid, height, block_hash, number }`: the DA transaction carrying the sigil with this nullifier (`number`: its block's place among the Shielded CSV blocks, 1 the oldest), from the node's index of scanned publications: the latest carrier scanned, so after a DA reorganisation the block that carries the bundle now, and after a copy of the bundle in a later block, that copy. A display location only; confirmation depth is counted from `/publications/{root}` — what `ratchet` records on a payment so a wallet can link it to a block explorer. `404` if the node has not indexed a verified carrier. With `?root={root}`, the result locates this nullifier's occurrence in the ledger block at that root: its carrier in the earliest complete indexed block, or, while no complete block is indexed (a reorganisation restored only some of a block's carriers), the latest verified carrier of that sigil under the root. Like the unqualified form it is a display location, not depth evidence. The memory DA returns synthetic handles rather than Bitcoin transaction IDs. |
 | `GET /publications/{root}` | JSON `{ height, block_hash, txids }`: the earliest DA block, among those still on the chain the node scanned, whose verified publisher-signed carriers contain the complete canonical ordered sigil set of the ledger block at `{root}`. Partial carriers remain queryable by nullifier but cannot establish whole-block publication, and locations orphaned by a DA reorganisation are removed, the next complete one then taking over. Under validator sequencing, the carried block's ordinal, ordered sigils, root and validator signature must match the node's accepted history. An exact copy of the carriers in a later DA block, which anyone can post, is a valid carrier but never replaces this location: it is what the bridge counts withdrawal depth from, so a copy cannot make a block look younger. `receive` uses this lookup to link a coin only when one transaction carries the complete block. `404` when no complete verified location is indexed, including legacy index entries whose completeness is unknown. |
 
@@ -110,13 +116,13 @@ Full history, any gap. Standalone `Archive` or co-located `FullVrpc`.
 |---|---|
 | `GET /health` | `OK` |
 | `GET /status` | `{ consensus_version, uniqueness_window, max_anchor_age, sequencing, marker, scan_start_height, tip_height }` |
-| `GET /tip` | An `AttestedResponse<TipResponse>`: `{ root, tip_height }`, the ledger's current root and last ingested DA height, with the validator's signature over the root when the node has it. The same size whatever the history. A wallet whose vRPC is out, ahead of the validator or behind the root the wallet holds asks here for a current root, then for the consistency proof from its own. |
-| `GET /inclusion/{nullifier}` | First occurrence of the nullifier over full history, for inspection. Two levels: a path from the leaf `H(0x25 ‖ nullifier ‖ cm(σ) ‖ anchor ‖ nonce ‖ publisher)` to its block's sigil-tree root, then the block's history leaf at its ordinal. Carries the account-state commitment, anchor, public nonce and publisher the leaf is recomputed from, so it attests which transition landed, who published it, and in which block. The response's root is the one the ledger had right after that block, of which the block is the newest leaf — the root an account ratcheting on the sigil anchors at — however far the tip has moved since. The vRPC serves the same response within its retained blocks; the archive serves it over any gap. |
+| `GET /tip` | An `AttestedResponse<TipResponse>`: `{ root, tip_height }`, the ledger's current root and last ingested DA height, with the validator's signature over the root when the node has it. The same size whatever the history. A wallet whose vRPC is out, ahead of the validator or behind the root the wallet holds asks here for a current root, then for the prefix proof from its own. |
+| `GET /inclusion/{nullifier}` | First occurrence of the nullifier over full history, for inspection. Two levels: a path from the leaf `H_SIGIL(ξd ‖ nonce ‖ publisher)`, `ξd = H_XI(nf ‖ cm(σ) ‖ anchor.root ‖ anchor.n)`, to its block's sigil-tree root, then the block's history leaf at its ordinal. Carries the nullifier, account-state commitment, anchor ledger, public nonce and publisher the leaf is recomputed from, so it attests which transition landed, who published it, and in which block. The response's root is the one the ledger had right after that block, of which the block is the newest leaf — the root an account ratcheting on the sigil anchors at — however far the tip has moved since. The vRPC serves the same response within its retained blocks; the archive serves it over any gap. |
 | `GET /inclusion/{nullifier}/{anchor}` | First publication strictly after the named root over all archived history. Use `?inclusive=true` to include the anchor's block. |
 | `GET /non-inclusion-range/{nullifier}/{anchor}/deadline` | Historical candidate expiry proof, with the same verification as for vRPC. |
-| `GET /non-inclusion-range/{nullifier}/{anchor}` | Range non-inclusion from the anchor root, any gap. |
+| `GET /non-inclusion-range/{nullifier}/{anchor}` | Range non-inclusion from the anchor root, any gap; `?max_tiles={n}` as on the vRPC. |
 | `GET /non-inclusion-range/{nullifier}/{anchor}/{end}` | Range non-inclusion from the anchor root ending at `{end}`, any gap. |
-| `GET /consistency-roots/{from}/{to}` | History-MMR consistency between two roots, any gap, or at most `?max_leaves={n}` as on the vRPC. |
+| `GET /consistency-roots/{from}/{to}` | The history's prefix proof between two roots, any gap, or at most `?max_leaves={n}` as on the vRPC. |
 | `GET /publication/{nullifier}` | JSON `{ txid, height, block_hash, number }`: the DA transaction carrying the sigil with this nullifier (`number`: its block's place among the Shielded CSV blocks, 1 the oldest), from the node's index of scanned publications: the latest carrier scanned, so after a DA reorganisation the block that carries the bundle now, and after a copy of the bundle in a later block, that copy. A display location only; confirmation depth is counted from `/publications/{root}` — what `ratchet` records on a payment so a wallet can link it to a block explorer. `404` if the node has not indexed a verified carrier. With `?root={root}`, the result locates this nullifier's occurrence in the ledger block at that root: its carrier in the earliest complete indexed block, or, while no complete block is indexed (a reorganisation restored only some of a block's carriers), the latest verified carrier of that sigil under the root. Like the unqualified form it is a display location, not depth evidence. The memory DA returns synthetic handles rather than Bitcoin transaction IDs. |
 | `GET /publications/{root}` | JSON `{ height, block_hash, txids }`: the earliest DA block, among those still on the chain the node scanned, whose verified publisher-signed carriers contain the complete canonical ordered sigil set of the ledger block at `{root}`. Partial carriers remain queryable by nullifier but cannot establish whole-block publication, and locations orphaned by a DA reorganisation are removed, the next complete one then taking over. Under validator sequencing, the carried block's ordinal, ordered sigils, root and validator signature must match the node's accepted history. An exact copy of the carriers in a later DA block, which anyone can post, is a valid carrier but never replaces this location: it is what the bridge counts withdrawal depth from, so a copy cannot make a block look younger. `receive` uses this lookup to link a coin only when one transaction carries the complete block. `404` when no complete verified location is indexed, including legacy index entries whose completeness is unknown. |
 
@@ -214,13 +220,16 @@ ledger consensus (a handoff stating another window is refused; a stored claim
 under another window prevents the node starting, with exit status 78, as
 described below), that the opening commits to the coin's
 recipient, that the script's type and the value pass its policy, and that a
-pending coin's receipt is the network's receipt key's; a completed proof's
-anchor must be a root the node's own ledger has had. It answers with its
+pending coin's receipt is the network's receipt key's; a completed coin's
+time must be a root the node's own ledger has had. The bridge proves nothing:
+it decides the coin's prepare proof with its prover and checks the paths and
+publication natively (`SentCoin::check`), the check a wallet runs before
+proving Receive. It answers with its
 **acknowledgement**, a BIP340 signature over `H(0x10 ‖ bridge ‖ key)`, where
-`key` is the coin's **withdrawal key**, `H(0x0f ‖ identifier ‖ recipient ‖
+`key` is the coin's **withdrawal key**, `H(0x0f ‖ seed ‖ recipient ‖
 amount_le)`: a hash of the whole leaf, so one coin is paid once however it is
-proved, and no other coin can take its place. A settlement pass every few
-seconds completes each pending claim's proof from the node's own publication
+handed over, and no other coin can take its place. A settlement pass every few
+seconds completes each pending claim's coin from the node's own publication
 proof once the sigil is in its ledger, and once the DA block carrying the
 sigil's block has `[bridge] depth` confirmations (read from the publication
 index, so under validator sequencing once the batch landed) records the on-chain
@@ -237,7 +246,7 @@ the prover rejects.
 |---|---|
 | `GET /health` | `200 OK`; `503` after a claim-log write failure, with restart required. |
 | `GET /status` | `{ bridge, receipt_key, depth, scripts, min_value, max_value?, gate?, claims, payouts_recorded, payouts, address? }`: the bridge's x-only key (hex), the receipt key it checks pending coins against, the depth `D`, the script types it pays (`p2wpkh`, `p2wsh`, `p2tr`, `p2pkh`, `p2sh`), its minimum and, when there is one, its ceiling for one withdrawal in satoshis (the minimum is at least what a payout to any of those script types needs, the 1 sat/vB fee plus the script's dust limit: a node configured with less refuses to start), its [post gate](#post-gate) `{ issuer, epoch, key, tokens, require }` when it has one, and counts of all claims (`claims`) and recorded on-chain payouts (`payouts_recorded`). `payouts` is `"recorded"`, or `"broadcast"` with the `address` payouts are made from. |
-| `POST /claims` | Octet-stream body: the claim. `201` acknowledged or `200` already held (including recorded payouts, returning the stored acknowledgement and outcome without another write or payout), JSON `{ key, acknowledgement, new, state, payout?, reason? }` (`state` one of `acknowledged`, `payout_recorded`, `expired`, `rejected`; hex throughout; `reason` on an `acknowledged` claim is what it waits for when that is not its sigil landing with depth, see below). `400` not a claim; `422` refused, with the reason as text: the handoff does not verify, the opening is not of the coin's recipient, the script or value fails the policy, or the value is below the payout's own fee plus the script's dust limit so that no transaction could pay it, and the bridge holds no claim for the coin (a key it already holds was admitted under an earlier policy and is not refused under a later one), the receipt is not the network's, a pending coin's exclusion root is not one this node's ledger has had (a ledger behind the wallet's has it later) or is not at the ordinal the claim states, the proof's anchor is unknown here, or the attempt cannot replace the held claim. `500` the claim could not be durably logged. |
+| `POST /claims` | Octet-stream body: the claim. `201` acknowledged or `200` already held (including recorded payouts, returning the stored acknowledgement and outcome without another write or payout), JSON `{ key, acknowledgement, new, state, payout?, reason? }` (`state` one of `acknowledged`, `payout_recorded`, `expired`, `rejected`; hex throughout; `reason` on an `acknowledged` claim is what it waits for when that is not its sigil landing with depth, see below). `400` not a claim; `422` refused, with the reason as text: the handoff does not verify, the opening is not of the coin's recipient, the script or value fails the policy, or the value is below the payout's own fee plus the script's dust limit so that no transaction could pay it, and the bridge holds no claim for the coin (a key it already holds was admitted under an earlier policy and is not refused under a later one), the receipt is not the network's, a pending coin's sigil anchor is not one this node's ledger has had (a ledger behind the wallet's has it later), the completed coin's time is unknown here, or the attempt cannot replace the held claim. `500` the claim could not be durably logged. |
 | `POST /gated-claims` | Octet-stream body: a withdrawal token (the RFC 9578 `Token`, 146 bytes) and then the claim. Answers as `POST /claims`. On a bridge with a [post gate](#post-gate), a coin it holds no claim for is admitted only here, and the token is spent in the claim's own log record; `403` when the token is not this epoch's or is spent, and on `POST /claims` when a new coin comes with none: a status of its own, so a wallet knows the claim may be made again with another token. A held coin's retry or replacement needs no token, and one sent with it is not spent. On an ungated bridge the token is ignored. |
 | `POST /tokens` | JSON `{ post, secret, requests }`: the address of a post on X, the post secret (hex, 32 bytes) and the token requests (hex, exactly the gate's `tokens` of them). `200` `{ responses }` (hex, one `TokenResponse` per request). `400` not a post address or malformed requests; `422` with the reason as text: no public post there, the post lacks the secret's code or a required text, or the account's tokens went to another wallet's requests; `503` the post could not be looked up or the issuance recorded; `429` the caller has had its share of new lookups for now (see [post gate](#post-gate)); `404` on a bridge with no gate. |
 | `POST /tokens/check` | Octet-stream body: a withdrawal token. `204` if it would admit a coin the bridge holds no claim for as things stand, and always on a bridge with no gate; `403` with the reason as text when it is not this epoch's or is spent. Nothing is reserved: of two wallets told yes for one token, the second to claim is refused. A wallet asks before it makes a coin, since a coin made with a token the bridge will not take is spent all the same. |
@@ -261,21 +270,24 @@ The withdrawal key appears in the public payout list and the transaction's
 `OP_RETURN`, so revealing the ledger location would link the payout to one
 ledger block.
 
-The bridge store is format 4, whose
-claims carry window-bound coin proofs and on-chain openings only, and whose settlement of a pending coin
-keeps the coin proof it completed. On every open and before paying, the
-bridge re-decides each stored claim with its prover under its consensus
-window, and for a settled pending coin the completed proof that authorised the
-payout too. A format-4 log with any claim its prover does not decide, or whose
-claims or completed proofs do not decode under its proof encoding, stops the
+The bridge store is format 5 (the staging deployment keeps it in
+`bridge-v5`), whose claims carry coins of consensus version 23, each with its
+window-bound prepare proof, and on-chain openings only, and whose settlement
+of a pending coin keeps the coin it completed. On every open and before
+paying, the bridge re-decides each stored claim with its prover under its
+consensus window, and for a settled pending coin the completed coin that
+authorised the payout too. A format-5 log with any claim its prover does not
+decide, or whose claims or completed coins do not decode under its proof
+encoding, stops the
 node with exit status 78 (`EX_CONFIG`). That has two causes the node cannot
 tell apart: the log was written under another verifier (a different proof
 system, encoding or consensus window), or its claim bytes were corrupted under
 this one. Either way a single such record prevents startup, including a claim
 proved under a window other than the ledger's, and no ledger rebuild changes
 that: an operator restores the log or runs the verifier that wrote it. Stores of any other format are refused with the stale-data
-status 65, including format-3 stores (which could hold Lightning claim
-state), format-1 and format-2 stores (even with no claims) and
+status 65, including format-4 stores (coin proofs under consensus version
+22), format-3 stores (which could hold Lightning claim state), format-1 and
+format-2 stores (even with no claims) and
 logs created before format 1's typed openings; use a fresh data directory
 rather than deleting individual payment records.
 
@@ -418,14 +430,14 @@ the committed sigil records establish absence in every admissible block. If
 pruning or a read failure leaves the evidence unavailable, the claim stays
 `acknowledged` for retry.
 Any unpaid pending claim can be replaced with a verified later pending handoff
-or a completed proof. A completed proof can be replaced only when its anchor
-lacks complete publication evidence and the replacement proof's anchor has it;
+or a completed coin. A completed coin can be replaced only when its time
+lacks complete publication evidence and the replacement coin's time has it;
 different proof bytes alone do not append another claim record. This also
 covers superseded sigils and completed claims waiting for absent or rewound
 publication evidence. A recorded on-chain payout makes the claim final.
 
-A completed proof is paid once the DA block that carried the whole ledger
-block at its anchor has depth, and the publication index knows that block
+A completed coin is paid once the DA block that carried the whole ledger
+block at its time has depth, and the publication index knows that block
 only when it indexed every carrier of it together: not for an anchor that is
 no block's own root, a block the index holds only some carriers of (a
 reorganisation that did not land it whole again), or an index entry written
@@ -434,8 +446,8 @@ its coin may be as good as any other, and is not waiting for confirmations:
 it reports `reason` saying that no complete publication of its anchor's
 block is indexed. It settles with no further request if the index comes to
 hold the block, and its wallet can replace it at any time with a completed
-proof at an indexed anchor. The reason is kept in memory, set by the first
-settlement pass after a start. A held completed proof is verified once per
+coin at an indexed time. The reason is kept in memory, set by the first
+settlement pass after a start. A held completed coin is checked once per
 process and costs one index lookup a pass after that.
 
 Three locks decide what settlement may count. The **vRPC lock** (the vRPC service's, which
@@ -552,20 +564,20 @@ takes a signature by its key; the courier sees only the key and the
 ciphertext.
 
 A payment reaches the mailbox as a `CoinHandoff` (tagged bincode): a
-**pending coin** — the payer's prepared sigil, the coin's opening in the sent
-coins it commits to, and the publisher's receipt — posted as soon as the
-publisher has accepted the sigil, or the whole **coin proof**, posted once the
-payer has ratcheted on the sigil. A wallet also posts other
+**pending coin** — the payer's prepare proof, the coin's opening in the pending
+tree it states, the signed sigil and the publisher's receipt — posted as soon as
+the publisher has accepted the sigil, or the whole **coin**, posted once the
+payer has ratcheted on the sigil, with a prepare proof of its finalisation. A wallet also posts other
 [courier messages](docs/spec.md#courier-messages) (introductions, payment
 requests, cancellations, declines and contact updates, carrying cards and requests as
 bech32m text) to a contact's mailbox. The wallet opens an entry anonymously or,
 on a mailbox kept for a contact, under that contact's card keys, and acts on the
 message it holds; it keeps a pending coin only if
-its prepared sigil and opening verify and its receipt verifies under the
-network's receipt key, and the pinned validator attests its exclusion endpoint.
+its prepare proof and opening verify and its receipt verifies under the
+network's receipt key, and the pinned validator attests the sigil's anchor.
 The wallet retains separate replacement candidates within local count and byte
 limits. A landed handoff can be verified and credited directly even when the
-queue is full; an unknown endpoint or unlanded overflow is deferred without
+queue is full; an unknown anchor or unlanded overflow is deferred without
 marking the mailbox entry seen. A wallet awaiting its own ratchet also defers
 credit transitions without stopping the pull or marking those entries seen;
 requests and retainable pending candidates can still be processed. A receipt
@@ -719,7 +731,7 @@ controls the Lightning payment: binding the coin to its instructions does not
 make the service pay them.
 
 Publishing the identity has a cost to the service's own privacy. The identity
-enters the identifiers of coins the service's wallet sends, so a recipient of
+enters the seeds of coins the service's wallet sends, so a recipient of
 one of them (a refund) can verify a guess of the service's balance just after
 that refund, if the relevant public key and balance are known or guessable;
 one who can narrow both down can confirm the pair with their refund coin, and
@@ -839,7 +851,7 @@ that a wallet pays nothing new through it. It pauses when:
   account for it, while any attempt of that coin does). Every
   payout carries a tag of the coin that funds it as a first-hop custom
   record (type `0x676c6173`, odd, so a peer that does not know it ignores
-  it; a hash of the coin's identifier, so the operator can tell which coin
+  it; a hash of the coin's seed, so the operator can tell which coin
   it paid, with or without the log). The record reaches LND's channel peer
   on the first hop: an intermediary on a routed payment, but the payee
   itself on a direct channel, which then sees the tag, opaque but the same

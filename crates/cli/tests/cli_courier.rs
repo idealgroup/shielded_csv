@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use secp256k1::SecretKey;
 
 use glass_core::claim::sigil::PublisherKey;
-use glass_core::ledger::StateRoot;
 use glass_core::resource::value::Value;
 use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{FullVrpc, VrpcConfig};
@@ -24,16 +23,6 @@ use tokio::sync::Mutex;
 /// The consensus window the nodes run: the smallest window a
 /// network may configure, the maximum anchor age `A`.
 const WINDOW: u32 = glass_core::parameters::MAX_ANCHOR_AGE;
-
-/// The genesis root of the network the `glass wallet` binary is on in these
-/// tests: it is given the window and derives its identity with an empty DA marker. The
-/// in-process nodes run the same network ([`on_the_binarys_network`]), and
-/// wallets made here bind its genesis root.
-fn genesis() -> glass_core::ledger::StateRoot {
-    glass_core::ledger::StateRoot::genesis_of(
-        &on_the_binarys_network(glass_core::ledger::LedgerConfig::new(WINDOW)).network(),
-    )
-}
 
 /// What tells the binary which network a wallet is on, with no service to
 /// reach: the settings the network identity derives from. A keyfile is
@@ -57,7 +46,8 @@ fn offline_flags() -> Vec<String> {
 /// opens its keyfile.
 fn new_wallet(rng: &mut rand::rngs::StdRng) -> Wallet {
     let network = on_the_binarys_network(glass_core::ledger::LedgerConfig::new(WINDOW)).network();
-    Wallet::generate_at_with_window(rng, genesis(), WINDOW).on_network(network)
+    let genesis = glass_core::ledger::LedgerRef::genesis_of(&network);
+    Wallet::generate_at_with_window(rng, genesis, WINDOW).on_network(network)
 }
 
 /// Configure the binary's network with its pinned publisher, consensus
@@ -327,7 +317,11 @@ async fn courier_delivery_and_receive_through_the_binary() {
             .is_ok()
     );
     let mut forged = load(&alice_key).coin_proof(&code.parse().unwrap()).unwrap();
-    forged.anchor = StateRoot([0xab; 32]);
+    if let glass_core::relations::prepare::PrepareStatement::Finalised(finalisation) =
+        &mut forged.prepared.statement
+    {
+        finalisation.published.root = [0xab; 32];
+    }
     // The courier lists entries in the order they were posted: the payment's
     // are taken out and posted again after the forged proof, so that it is
     // tried before the coin is received.
@@ -357,7 +351,7 @@ async fn courier_delivery_and_receive_through_the_binary() {
                 &bob.opening_at(0),
                 None,
                 &glass_wallet::message::CourierMessage::Handoff {
-                    handoff: glass_core::claim::coin::CoinHandoff::Proof(Box::new(forged)),
+                    handoff: glass_core::claim::coin::CoinHandoff::Coin(Box::new(forged)),
                 },
             )
             .unwrap(),

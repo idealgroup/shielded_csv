@@ -4,19 +4,20 @@
 //! accessors a real prover would use.
 
 use glass_core::{
-    account::AccountState,
-    claim::{coin::Coin, sigil::Sigil},
+    account::AccountRecord,
+    claim::coin::Coin,
     hash::Digest,
     ledger::{
-        RangeNonInclusion, SigilInclusion, StateRoot, mmr::MmrConsistencyProof,
-        smt::CompiledNonInclusionProof,
+        LedgerRef, accumulator::Accumulator, accumulator::History, accumulator::ReceivedAbsence,
+        genesis_leaf,
     },
-    parameters::NetworkId,
+    parameters::{NetworkId, SEND_SLOTS},
     relations::{
-        AccountProver, Mock, RelationError,
-        coin::{CoinProof, CoinWitness},
-        prepare_sigil::PreparedSigil,
-        state_transition::{Account, AccountValidityProof},
+        AccountProver, Chain, Mock, RelationError,
+        coin::SentCoin,
+        prepare::{PrepareWitness, Prepared},
+        publication::Publication,
+        state_transition::{Account, AccountValidityProof, exclude::Exclusion},
     },
     resource::id::{ID, IDSeed},
 };
@@ -25,6 +26,7 @@ use glass_core::{
 struct Wrapped(Mock);
 
 type MockAccountProof = <Mock as AccountProver>::AccountProof;
+type MockPrepareProof = <Mock as AccountProver>::PrepareProof;
 
 fn to_mock(account: &Account<Wrapped>) -> Account<Mock> {
     let proof = account
@@ -44,150 +46,116 @@ fn from_mock(account: Account<Mock>) -> Account<Wrapped> {
     )
 }
 
-fn sigil_to<From: AccountProver, To: AccountProver>(
-    prepared: &PreparedSigil<From>,
-    proof: To::SigilProof,
-) -> PreparedSigil<To> {
-    PreparedSigil {
-        sigil: prepared.sigil,
-        end: prepared.end,
-        end_ordinal: prepared.end_ordinal,
-        sent_root: prepared.sent_root,
-        sent_count: prepared.sent_count,
+fn prepared_to<From, To>(prepared: &Prepared<From>) -> Prepared<To>
+where
+    From: AccountProver<PrepareProof = MockPrepareProof>,
+    To: AccountProver<PrepareProof = MockPrepareProof>,
+{
+    Prepared {
+        statement: prepared.statement,
         uniqueness_window: prepared.uniqueness_window,
-        proof,
-    }
-}
-
-fn coin_to<From: AccountProver, To: AccountProver>(
-    coin: &CoinProof<From>,
-    proof: To::CoinProof,
-) -> CoinProof<To> {
-    CoinProof {
-        coin: coin.coin,
-        index: coin.index,
-        opening: coin.opening.clone(),
-        sent_root: coin.sent_root,
-        sent_count: coin.sent_count,
-        anchor: coin.anchor,
-        uniqueness_window: coin.uniqueness_window,
-        proof,
+        proof: prepared.proof,
     }
 }
 
 impl AccountProver for Wrapped {
     type AccountProof = MockAccountProof;
-    type SigilProof = <Mock as AccountProver>::SigilProof;
-    type CoinProof = <Mock as AccountProver>::CoinProof;
+    type PrepareProof = MockPrepareProof;
 
     fn genesis(
         &self,
         salt: Digest,
-        state: AccountState,
+        state: AccountRecord,
         blind: u128,
+        seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
-        self.0.genesis(salt, state, blind).map(from_mock)
+        self.0.genesis(salt, state, blind, seed).map(from_mock)
     }
 
-    fn update_ledger(
+    fn mint(
         &self,
-        prior: Account<Self>,
-        claimed: AccountState,
-        consistency: impl Into<MmrConsistencyProof>,
+        state: Account<Self>,
+        claimed: AccountRecord,
+        seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
-        self.0
-            .update_ledger(to_mock(&prior), claimed, consistency)
-            .map(from_mock)
+        self.0.mint(to_mock(&state), claimed, seed).map(from_mock)
     }
 
     fn send(
         &self,
         state: Account<Self>,
-        claimed: AccountState,
-        coin: Coin,
+        claimed: AccountRecord,
+        coins: &[Coin; SEND_SLOTS],
+        seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
-        self.0.send(to_mock(&state), claimed, coin).map(from_mock)
+        self.0
+            .send(to_mock(&state), claimed, coins, seed)
+            .map(from_mock)
     }
 
-    fn receive(
+    fn exclude(
         &self,
         state: Account<Self>,
-        claimed: AccountState,
-        coin_proof: CoinProof<Self>,
-        blind: Digest,
-        absence: CompiledNonInclusionProof,
-        ledger_consistency: impl Into<MmrConsistencyProof>,
+        claimed: AccountRecord,
+        step: &Exclusion,
+        seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
-        let coin_proof = coin_to::<Self, Mock>(&coin_proof, coin_proof.proof);
         self.0
-            .receive(
-                to_mock(&state),
-                claimed,
-                coin_proof,
-                blind,
-                absence,
-                ledger_consistency,
-            )
+            .exclude(to_mock(&state), claimed, step, seed)
             .map(from_mock)
     }
 
     fn ratchet(
         &self,
-        finalised: Account<Self>,
-        ratcheted: AccountState,
+        prepared: &Prepared<Self>,
+        finalised: AccountRecord,
         blind: u128,
-        prepared: &PreparedSigil<Self>,
-        publication: &SigilInclusion,
-        sigil_chain: impl Into<MmrConsistencyProof>,
-        ledger_consistency: impl Into<MmrConsistencyProof>,
+        ratcheted: AccountRecord,
+        publication: &Publication,
+        seed: [u8; 32],
     ) -> Result<Account<Self>, RelationError> {
         self.0
             .ratchet(
-                to_mock(&finalised),
-                ratcheted,
+                &prepared_to(prepared),
+                finalised,
                 blind,
-                &sigil_to::<Self, Mock>(prepared, prepared.proof),
+                ratcheted,
                 publication,
-                sigil_chain,
-                ledger_consistency,
+                seed,
             )
             .map(from_mock)
     }
 
-    fn prepare_sigil(
+    fn receive(
         &self,
-        account: &Account<Self>,
-        blind: u128,
-        sigil: Sigil,
-        end: StateRoot,
-        range: &RangeNonInclusion,
-        ledger_consistency: &MmrConsistencyProof,
-    ) -> Result<PreparedSigil<Self>, RelationError> {
-        self.0
-            .prepare_sigil(
-                &to_mock(account),
-                blind,
-                sigil,
-                end,
-                range,
-                ledger_consistency,
-            )
-            .map(|prepared| sigil_to::<Mock, Self>(&prepared, prepared.proof))
-    }
-
-    fn coin_proof(&self, witness: CoinWitness<Self>) -> Result<CoinProof<Self>, RelationError> {
-        let witness = CoinWitness {
-            prepared: sigil_to::<Self, Mock>(&witness.prepared, witness.prepared.proof),
-            publication: witness.publication,
-            published_at: witness.published_at,
-            chain: witness.chain,
-            coin: witness.coin,
-            index: witness.index,
-            opening: witness.opening,
+        state: Account<Self>,
+        claimed: AccountRecord,
+        coin: &SentCoin<Self>,
+        blind: Digest,
+        absence: &ReceivedAbsence,
+        chain: &Chain,
+        seed: [u8; 32],
+    ) -> Result<Account<Self>, RelationError> {
+        let coin = SentCoin {
+            prepared: prepared_to(&coin.prepared),
+            coin: coin.coin,
+            opening: coin.opening.clone(),
+            publication: coin.publication.clone(),
         };
         self.0
-            .coin_proof(witness)
-            .map(|proof| coin_to::<Mock, Self>(&proof, proof.proof))
+            .receive(to_mock(&state), claimed, &coin, blind, absence, chain, seed)
+            .map(from_mock)
+    }
+
+    fn prepare(
+        &self,
+        account: &Account<Self>,
+        witness: &PrepareWitness,
+        seed: [u8; 32],
+    ) -> Result<Prepared<Self>, RelationError> {
+        self.0
+            .prepare(&to_mock(account), witness, seed)
+            .map(|prepared| prepared_to(&prepared))
     }
 
     fn verify_account(&self, proof: &AccountValidityProof<Self>) -> bool {
@@ -195,14 +163,11 @@ impl AccountProver for Wrapped {
             .verify_account(&proof.with_relation::<Mock>(*proof.relation()))
     }
 
-    fn verify_prepared(&self, prepared: &PreparedSigil<Self>) -> bool {
-        self.0
-            .verify_prepared(&sigil_to::<Self, Mock>(prepared, prepared.proof))
+    fn verify_prepared(&self, prepared: &Prepared<Self>) -> bool {
+        self.0.verify_prepared(&prepared_to(prepared))
     }
-
-    fn verify_coin(&self, proof: &CoinProof<Self>) -> bool {
-        self.0
-            .verify_coin(&coin_to::<Self, Mock>(proof, proof.proof))
+    fn uniqueness_window(&self) -> u32 {
+        self.0.uniqueness_window
     }
 }
 
@@ -213,26 +178,27 @@ fn a_newtype_prover_proves_and_decides_a_genesis_account() {
         uniqueness_window: window,
     });
     let seed = IDSeed([3u8; 32]);
-    let ledger_state = StateRoot::genesis_of(&NetworkId(Digest::default()));
+    let mut history = History::default();
+    history.append(genesis_leaf(&NetworkId(Digest::default())));
+    let (root, n) = history.reference_at(1).unwrap();
+    let ledger = LedgerRef { root, n };
     let id = ID {
         randomness: seed,
-        ledger_accumulator: ledger_state.digest(),
+        ledger,
     };
-    let state = AccountState::genesis(
-        id.identity(),
-        id.genesis_privkey().derive_pubkey(),
-        id.ephemeral_privkey(1).derive_pubkey(),
-        ledger_state,
-    );
+    let state = AccountRecord::genesis(&id);
 
-    let account = prover.genesis(seed.salt(), state, 12).unwrap();
+    let account = prover.genesis(seed.salt(), state, 12, [0; 32]).unwrap();
     assert!(account.verify(&prover));
     assert_eq!(account.blind(), 12);
-    assert_eq!(account.proof.anchor(), account.state.anchor);
-    assert_eq!(account.proof.sent_root(), account.state.sent_root());
+    let prepared = prover
+        .prepare(&account, &PrepareWitness::Sigil, [0; 32])
+        .unwrap();
+    assert!(prover.verify_prepared(&prepared));
 
     let other_window = Wrapped(Mock {
         uniqueness_window: window + 1,
     });
     assert!(!account.verify(&other_window));
+    assert!(!other_window.verify_prepared(&prepared));
 }

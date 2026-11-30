@@ -13,15 +13,15 @@
 //!
 //! The sender hands the bridge a [`WithdrawalClaim`]: the coin's ordinary
 //! [`CoinHandoff`] — the pending coin as soon as the receipt is held, the
-//! sender going offline after, or the completed proof — plus the opening.
+//! sender going offline after, or the published coin — plus the opening.
 //! The bridge checks it as a payee checks a handoff ([`WithdrawalClaim::verify`]),
-//! completes the proof itself once the sigil lands, and pays the destination once
+//! completes the coin itself once the sigil lands, and pays the destination once
 //! the sigil's block has its confirmation depth on L1.
 //!
 //! The bridge pays each coin at most once, recorded under its
 //! [`withdrawal_key`]: a hash of the whole outgoing leaf, so the same leaf
 //! proved again (under a later sigil of the same account, say) has the same
-//! key, while another sender's coin, whatever its identifier, has a
+//! key, while another sender's coin, whatever its seed, has a
 //! different one. The salt plays no part in that: the commitment is binding,
 //! so a leaf has one opening, and a second leaf to the same script is a
 //! second coin, paid for by a second `Send`.
@@ -41,7 +41,7 @@ use crate::{
         coin::{Coin, CoinHandoff},
         sigil::Signature,
     },
-    hash::{Digest, hash_bytes},
+    hash::{Digest, hash},
     relations::{AccountProver, Mock},
     resource::{
         id::{Address, PublicKey, tag},
@@ -134,18 +134,15 @@ impl WithdrawalOpening {
     /// H(0x0e ‖ len(script)_le16 ‖ script ‖ salt)
     /// ```
     ///
-    /// which occupies the coin's `recipient` field. The length prefix keeps
-    /// the preimage unambiguous for every script length; the tag keeps it
-    /// out of the address domain. **Protocol format.**
+    /// an unproven string under a label of its own, which occupies the
+    /// coin's `recipient` field. The length prefix keeps the preimage
+    /// unambiguous for every script length. An address is a proven record
+    /// ([`Address::binding`]), so no withdrawal commitment is an address
+    /// short of a hash collision. **Protocol format.**
     pub fn commitment(&self) -> Address {
         let Self::Onchain { script, salt } = self;
         let len = u16::try_from(script.len()).expect("withdrawal script within limits");
-        let mut preimage = Vec::with_capacity(1 + 2 + script.len() + 32);
-        preimage.push(tag::WITHDRAWAL);
-        preimage.extend_from_slice(&len.to_le_bytes());
-        preimage.extend_from_slice(script);
-        preimage.extend_from_slice(salt);
-        Address(hash_bytes(&preimage))
+        Address(hash(tag::WITHDRAWAL, &[&len.to_le_bytes(), script, salt]))
     }
 
     /// The output script the withdrawal pays.
@@ -173,7 +170,7 @@ impl WithdrawalOpening {
 /// the coin's whole outgoing leaf,
 ///
 /// ```text
-/// H(0x0f ‖ identifier ‖ recipient ‖ amount_le)
+/// H(0x0f ‖ seed ‖ recipient ‖ amount_le)
 /// ```
 ///
 /// A function of the leaf alone, so one coin has one key however many
@@ -181,12 +178,14 @@ impl WithdrawalOpening {
 /// that carries it to nothing on the ledger: the leaf is private to the
 /// sender and the bridge. **Protocol format.**
 pub fn withdrawal_key(coin: &Coin) -> Digest {
-    let mut preimage = [0u8; 73];
-    preimage[0] = tag::WITHDRAWAL_KEY;
-    preimage[1..33].copy_from_slice(&coin.identifier);
-    preimage[33..65].copy_from_slice(&coin.recipient.to_bytes());
-    preimage[65..].copy_from_slice(&coin.amount.0.to_le_bytes());
-    hash_bytes(&preimage)
+    hash(
+        tag::WITHDRAWAL_KEY,
+        &[
+            &coin.seed,
+            &coin.recipient.to_bytes(),
+            &coin.amount.0.to_le_bytes(),
+        ],
+    )
 }
 
 /// The output script types a bridge may pay: the standard ones Bitcoin
@@ -358,8 +357,9 @@ pub struct WithdrawalClaim<P: AccountProver = Mock> {
 /// Why a claim is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimError {
-    /// The handoff does not verify: the prepared sigil or coin proof fails,
-    /// or the coin does not open under the sent coins it exposes.
+    /// The handoff does not verify: the coin's prepare proof or its
+    /// publication fails, or the coin does not open in the pending tree the
+    /// proof states.
     HandoffRejected,
     /// The opening is not of the coin's recipient field.
     WrongOpening,
@@ -402,7 +402,7 @@ impl<P: AccountProver> WithdrawalClaim<P> {
     /// has succeeded.
     pub fn verify(&self, policy: &WithdrawalPolicy, prover: &P) -> Result<(), ClaimError> {
         let verifies = match &self.handoff {
-            CoinHandoff::Proof(proof) => prover.verify_coin(proof),
+            CoinHandoff::Coin(coin) => coin.check(prover).is_ok(),
             CoinHandoff::Pending(pending) => pending.verify(prover),
         };
         if !verifies {
@@ -450,15 +450,14 @@ impl<P: AccountProver> std::str::FromStr for WithdrawalClaim<P> {
 /// H(0x10 ‖ bridge ‖ withdrawal key)
 /// ```
 ///
-/// The withdrawal key binds the whole leaf — identifier, commitment and
+/// The withdrawal key binds the whole leaf — seed, commitment and
 /// amount — so the acknowledgement names exactly one coin. **Protocol
 /// format.**
 pub fn acknowledgement_message(bridge: &PublicKey, key: &Digest) -> Message {
-    let mut preimage = [0u8; 65];
-    preimage[0] = tag::ACKNOWLEDGEMENT_MESSAGE;
-    preimage[1..33].copy_from_slice(&bridge.to_bytes());
-    preimage[33..].copy_from_slice(key);
-    Message::from_digest(hash_bytes(&preimage))
+    Message::from_digest(hash(
+        tag::ACKNOWLEDGEMENT_MESSAGE,
+        &[&bridge.to_bytes(), key],
+    ))
 }
 
 /// Whether `acknowledgement` is `bridge`'s acknowledgement of the claim
@@ -513,18 +512,9 @@ impl std::fmt::Debug for BridgeKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        claim::{coin::PendingCoin, sigil::Nullifier},
-        ledger::StateRoot,
-        resource::id::IDSeed,
-        state::account::account_state::sent_coin_opening,
-        testing::{bundle, sigil},
-    };
+    use crate::{claim::coin::PendingCoin, ledger::StateRoot};
 
     const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
-    const MOCK: Mock = Mock {
-        uniqueness_window: B,
-    };
 
     /// A P2WPKH script: `OP_0 <20 bytes>`.
     fn p2wpkh(byte: u8) -> Vec<u8> {
@@ -557,50 +547,18 @@ mod tests {
 
     fn coin_to(recipient: Address, amount: u64, i: u8) -> Coin {
         Coin {
-            identifier: [i; 32],
+            seed: [i; 32],
             recipient,
             amount: Value(amount),
             anchor: StateRoot::empty(),
         }
     }
 
-    /// A sender whose sigil over `coins` was admitted, and the pending coin
-    /// it hands the bridge for `coins[index]`.
+    /// The pending coin a sender whose sigil over `coins`' payments was
+    /// admitted hands the bridge for `coins[index]`.
     fn pending(coins: &[Coin], index: usize) -> PendingCoin {
-        let (id, mut account) =
-            crate::testing::genesis_account_at(IDSeed([5u8; 32]), StateRoot::genesis());
-        for coin in coins {
-            account.state.sent = account.state.sent.append(&coin.outgoing_leaf());
-        }
-        crate::testing::refresh_account_stub(&mut account);
-        let mut vrpc = crate::testing::range_vrpc();
-        vrpc.ingest_block(1, [bundle(&[sigil(1_000_000)])]);
-        let range = vrpc
-            .range_non_inclusion(Nullifier::from(account.state.pubkey), &StateRoot::genesis())
-            .expect("a real range within retention");
-        let signed = id
-            .genesis_privkey()
-            .sign_account_state(&account.state.commit(7), range.root.digest());
-        let ancestry = vrpc
-            .root_consistency_between(&account.state.ledger_state, &range.root)
-            .unwrap();
-        let prepared = MOCK
-            .prepare_sigil(
-                &account,
-                7,
-                signed,
-                range.root,
-                &range.range,
-                &ancestry.proof,
-            )
-            .unwrap();
-        PendingCoin {
-            prepared,
-            coin: coins[index],
-            index: index as u64,
-            opening: sent_coin_opening(coins, index).expect("in range"),
-            receipt: signed.sig,
-        }
+        let payments: Vec<_> = coins.iter().map(|c| (c.recipient, c.amount)).collect();
+        crate::testing::payment(&payments).pending(index)
     }
 
     #[test]
@@ -628,15 +586,15 @@ mod tests {
     #[test]
     fn the_commitment_is_pinned() {
         let w = opening(p2wpkh(0xab), 0x01).commitment();
-        let mut preimage = vec![tag::WITHDRAWAL, 22, 0];
+        let mut preimage = vec![tag::WITHDRAWAL.0, 22, 0];
         preimage.extend_from_slice(&p2wpkh(0xab));
         preimage.extend_from_slice(&[0x01; 32]);
-        assert_eq!(w.0, hash_bytes(&preimage));
-        // Unchanged since version 12, with the claim's bincode variant index.
+        assert_eq!(w.0, hash(crate::hash::Untagged, &[&preimage]));
+        // Pinned, with the claim's bincode variant index.
         let onchain = opening(p2wpkh(0xab), 1);
         assert_eq!(
             hex::encode(onchain.commitment().0),
-            "f819067d642af8c1178c34dfb1ed248bddd382ad2e6c3b8b2c385bb09fae3ff1"
+            "b3e7aae20a214d52a8a0e6d0658194a18fc8a70e8bdacca61dd61c919f9eaef5"
         );
         let bytes = crate::wire::encode(&onchain);
         assert_eq!(
@@ -665,11 +623,14 @@ mod tests {
         );
         assert_ne!(withdrawal_key(&coin), withdrawal_key(&coin_to(w, 5_000, 2)));
         assert_ne!(withdrawal_key(&coin), withdrawal_key(&coin_to(w, 5_001, 1)));
-        let mut preimage = vec![tag::WITHDRAWAL_KEY];
-        preimage.extend_from_slice(&coin.identifier);
+        let mut preimage = vec![tag::WITHDRAWAL_KEY.0];
+        preimage.extend_from_slice(&coin.seed);
         preimage.extend_from_slice(&w.to_bytes());
         preimage.extend_from_slice(&5_000u64.to_le_bytes());
-        assert_eq!(withdrawal_key(&coin), hash_bytes(&preimage));
+        assert_eq!(
+            withdrawal_key(&coin),
+            hash(crate::hash::Untagged, &[&preimage])
+        );
         assert_ne!(withdrawal_key(&coin), coin.outgoing_leaf());
     }
 
@@ -746,8 +707,11 @@ mod tests {
             ),
             Err(ClaimError::HandoffRejected)
         );
-        assert_eq!(claim.coin(), &coins[1]);
-        assert_eq!(claim.key(), withdrawal_key(&coins[1]));
+        assert_eq!(
+            (claim.coin().recipient, claim.coin().amount),
+            (coins[1].recipient, coins[1].amount)
+        );
+        assert_eq!(claim.key(), withdrawal_key(claim.coin()));
 
         // The claim round-trips through its hex form.
         let text = claim.to_string();
@@ -813,7 +777,7 @@ mod tests {
         // before anything else.
         let mut forged = claim.clone();
         if let CoinHandoff::Pending(pending) = &mut forged.handoff {
-            pending.coin.amount = Value(3_000);
+            pending.coin.coin.amount = Value(3_000);
         }
         assert_eq!(
             forged.verify(

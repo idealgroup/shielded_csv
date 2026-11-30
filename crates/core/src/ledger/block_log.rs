@@ -1,7 +1,7 @@
 //! The retained blocks on disk: an append-only file of bincode
 //! [`BlockEntry`]s, oldest first, the last of them the newest history leaf.
 //!
-//! It follows the crash-consistency pattern of the history MMR and the sigil
+//! It follows the crash-consistency pattern of the history tree and the sigil
 //! log: a new block's entry is appended and synced before the sidecar
 //! checkpoint that covers it, and [`BlockLog::open`] truncates the file back
 //! to the checkpointed length, so an append a crash left uncovered is dropped

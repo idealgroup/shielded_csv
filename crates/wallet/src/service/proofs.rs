@@ -31,8 +31,8 @@
 //!
 //! A **current root is only one the wallet can move onto**. Services lag one
 //! another, and a wallet that took a root from the archive may be ahead of
-//! its vRPC. So a root is offered ([`Proofs::tip`],
-//! [`Proofs::range_extending`]) only together with the chain from the root
+//! its vRPC. So a root is offered ([`Proofs::tip`], the last page of
+//! [`Proofs::range_page`]) only together with the chain from the root
 //! the wallet holds ([`Extension`]): a service whose root is behind that one,
 //! or on another history, has no usable answer, and the next is asked.
 //!
@@ -49,6 +49,8 @@
 //! [`Proofs::publication`], [`Proofs::candidate_expiry`]) and get it
 //! verified, with the root it stands under attested.
 
+use std::num::NonZeroU32;
+
 use super::{CandidateExpiry, Error, LocatedPublication, Publication, Source, is_txid};
 use crate::archive::ArchiveClient;
 use crate::rpc::{self, BoundedConsistency, ClientError};
@@ -56,8 +58,8 @@ use crate::validator::{AttestError, ValidatorClient};
 use crate::vrpc::VrpcClient;
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::{
-    StateRoot,
-    mmr::{MmrAccumulator, MmrConsistencyProof},
+    LedgerRef, StateRoot,
+    accumulator::{AppendOnlyAccumulator, History, HistoryExtension},
 };
 use glass_core::parameters::Consensus;
 use glass_core::validator::{AttestedResponse, AttestedRoot, SignedRoot};
@@ -71,11 +73,53 @@ use glass_core::vrpc::{
 pub(super) struct Extension {
     /// The root, attested.
     pub(super) tip: AttestedRoot,
-    /// The consistency proof from the root held to `tip`: the identity when
-    /// they are the same root. Verified, as [`Proofs::consistency`]'s is.
-    pub(super) consistency: MmrConsistencyProof,
-    /// The service the consistency proof is from.
-    pub(super) via: Source,
+    /// How `tip` stands to the root held.
+    pub(super) onto: Onto,
+}
+
+/// How a root stands to the one a wallet holds.
+pub(super) enum Onto {
+    /// It is the root held.
+    Held,
+    /// It extends the root held by `proof`, verified as
+    /// [`Proofs::consistency`]'s is, which `via` served.
+    Extends {
+        proof: HistoryExtension,
+        via: Source,
+    },
+    /// The root held extends it by `proof`, verified as
+    /// [`Proofs::consistency`]'s is, which `via` served: the end of a full
+    /// page of a lifetime range ([`Proofs::range_page`]) can be behind the
+    /// root held. Never a current root to move onto ([`Extension`]).
+    Within {
+        proof: HistoryExtension,
+        via: Source,
+    },
+}
+
+impl Onto {
+    /// The blocks the root is past the one held, `held`, to the root `tip`,
+    /// none if it is behind; an error, `invalid`, if the proof shows no
+    /// extension.
+    fn blocks(
+        &self,
+        held: &StateRoot,
+        tip: &StateRoot,
+        invalid: &'static str,
+    ) -> Result<u64, Error> {
+        match self {
+            Self::Held => Ok(0),
+            Self::Extends { proof, .. } => {
+                History::verified_extension(&tip.digest(), &held.digest(), proof)
+                    .ok_or(Error::InvalidProof(invalid))
+            }
+            Self::Within { proof, .. } => {
+                History::verified_extension(&held.digest(), &tip.digest(), proof)
+                    .map(|_| 0)
+                    .ok_or(Error::InvalidProof(invalid))
+            }
+        }
+    }
 }
 
 /// A range non-inclusion proof from a root to an attested one, verified
@@ -115,6 +159,23 @@ impl VerifiedRange {
             blocks,
         })
     }
+}
+
+/// A page of a lifetime range ([`Proofs::range_page`]), verified under its
+/// attested root.
+pub(super) struct RangePage {
+    pub(super) range: RangeNonInclusionResponse,
+    /// The root the page ends at, attested.
+    pub(super) attested: AttestedRoot,
+    /// How the root stands to the root held, verified. The last page, one
+    /// with fewer tiles than asked for, ends at a service's tip, which is
+    /// the root held or extends it. A full page, after which the range
+    /// goes on from where it ends, may also end behind the root held
+    /// ([`Onto::Within`]).
+    pub(super) onto: Onto,
+    /// Whether this is the last page.
+    pub(super) last: bool,
+    pub(super) via: Source,
 }
 
 /// What a lookup for one thing found.
@@ -196,10 +257,15 @@ impl Service<'_> {
         self,
         nullifier: &Nullifier,
         anchor: &StateRoot,
+        max_tiles: Option<NonZeroU32>,
     ) -> Result<Option<AttestedResponse<RangeNonInclusionResponse>>, ClientError> {
         match self {
-            Self::Vrpc(vrpc) => vrpc.range_non_inclusion(nullifier, anchor).await,
-            Self::Archive(archive) => archive.range_non_inclusion(nullifier, anchor).await,
+            Self::Vrpc(vrpc) => vrpc.range_non_inclusion(nullifier, anchor, max_tiles).await,
+            Self::Archive(archive) => {
+                archive
+                    .range_non_inclusion(nullifier, anchor, max_tiles)
+                    .await
+            }
         }
     }
 
@@ -223,7 +289,7 @@ impl Service<'_> {
         self,
         from: &StateRoot,
         to: &StateRoot,
-    ) -> Result<Option<MmrConsistencyProof>, ClientError> {
+    ) -> Result<Option<HistoryExtension>, ClientError> {
         let response = match self {
             Self::Vrpc(vrpc) => vrpc.root_consistency_between(from, to).await,
             Self::Archive(archive) => archive.root_consistency_between(from, to).await,
@@ -377,14 +443,11 @@ impl Proofs {
             if let Some(reach) = asked.answer(reach) {
                 let age = match reach {
                     Reach::TooFar => return Ok(limit),
-                    Reach::Extends(extension) => MmrAccumulator::verified_extension(
-                        &extension.tip.root().digest(),
-                        &held.digest(),
-                        &extension.consistency,
-                    )
-                    .ok_or(Error::InvalidProof(
+                    Reach::Extends(extension) => extension.onto.blocks(
+                        held,
+                        &extension.tip.root(),
                         "invalid publication tip consistency proof",
-                    ))?,
+                    )?,
                 };
                 if age >= limit {
                     return Ok(limit);
@@ -435,21 +498,20 @@ impl Proofs {
         tip: AttestedRoot,
         max: Option<u64>,
     ) -> Result<Reach, Error> {
-        let (consistency, via) = if tip.root() == *held {
-            (MmrConsistencyProof::identity(), Source::Vrpc)
-        } else if let Some(max) = max {
-            match self.consistency_within(held, &tip.root(), max).await? {
-                Some(chain) => chain,
-                None => return Ok(Reach::TooFar),
-            }
+        let onto = if tip.root() == *held {
+            Onto::Held
         } else {
-            self.consistency(held, &tip.root()).await?
+            let (proof, via) = if let Some(max) = max {
+                match self.consistency_within(held, &tip.root(), max).await? {
+                    Some(chain) => chain,
+                    None => return Ok(Reach::TooFar),
+                }
+            } else {
+                self.consistency(held, &tip.root()).await?
+            };
+            Onto::Extends { proof, via }
         };
-        Ok(Reach::Extends(Extension {
-            tip,
-            consistency,
-            via,
-        }))
+        Ok(Reach::Extends(Extension { tip, onto }))
     }
 
     /// A root-consistency proof from root `from` to root `to`, addressed by
@@ -461,7 +523,7 @@ impl Proofs {
         &self,
         from: &StateRoot,
         to: &StateRoot,
-    ) -> Result<(MmrConsistencyProof, Source), Error> {
+    ) -> Result<(HistoryExtension, Source), Error> {
         let mut asked = Asked::default();
         for service in self.services() {
             let proof = service
@@ -500,7 +562,7 @@ impl Proofs {
         from: &StateRoot,
         to: &StateRoot,
         max_leaves: u64,
-    ) -> Result<Option<(MmrConsistencyProof, Source)>, Error> {
+    ) -> Result<Option<(HistoryExtension, Source)>, Error> {
         let mut asked = Asked::default();
         let mut too_far = false;
         for service in self.services() {
@@ -552,7 +614,7 @@ impl Proofs {
         let mut ranges: Vec<VerifiedRange> = Vec::new();
         for service in self.services() {
             let range = self
-                .range_from(service, nullifier, anchor)
+                .range_from(service, nullifier, anchor, None)
                 .await
                 .and_then(|range| {
                     let Some((range, attested)) = range else {
@@ -634,26 +696,40 @@ impl Proofs {
         ))
     }
 
-    /// The range from `anchor` to a service's tip, as
+    /// One page of the lifetime range from `anchor`, at most `max_tiles`
+    /// tiles ([`RangePage`]): the range to a service's tip, as
     /// [`Self::ranges_to_tips`]' are, where that tip is `held` or extends
-    /// it, with the chain from `held` ([`Self::tip`]): the range a wallet
-    /// signs over, which moves onto the root it ends at. The range is
-    /// verified before its service is the one chosen, so one that proves
-    /// nothing asked leaves the next service to be asked.
-    pub(super) async fn range_extending(
+    /// it, with the chain from `held` ([`Self::tip`]); or, where the tip is
+    /// further than `max_tiles` tiles, the range to the root right after the
+    /// block of its last tile, which may be behind `held` as well as past
+    /// it, with the chain between the two either way. A service that
+    /// ignores the cap and sends the range to its tip has sent a page as
+    /// full as the cap or not, and is taken as such. The range, and its
+    /// end's place on the history of `held`, are verified before its
+    /// service is the one chosen: one that proves nothing asked, or whose
+    /// page ends on another history, leaves the next service to be asked.
+    pub(super) async fn range_page(
         &self,
         nullifier: &Nullifier,
         anchor: &StateRoot,
-        held: &StateRoot,
+        held: &LedgerRef,
+        max_tiles: NonZeroU32,
         uniqueness_window: u32,
-    ) -> Result<(RangeNonInclusionResponse, Extension, Source), Error> {
+    ) -> Result<RangePage, Error> {
         let mut asked = Asked::default();
         for service in self.services() {
-            let range = self
-                .range_extending_from(service, nullifier, anchor, held, uniqueness_window)
+            let page = self
+                .range_page_from(
+                    service,
+                    nullifier,
+                    anchor,
+                    held,
+                    max_tiles,
+                    uniqueness_window,
+                )
                 .await;
-            if let Some((range, extension)) = asked.answer(range) {
-                return Ok((range, extension, service.source()));
+            if let Some(page) = asked.answer(page) {
+                return Ok(page);
             }
         }
         asked.none()?;
@@ -680,12 +756,9 @@ impl Proofs {
         uniqueness_window: u32,
     ) -> Result<(RangeNonInclusionResponse, Extension), Error> {
         let reach = |extension: &Extension| {
-            MmrAccumulator::verified_extension(
-                &extension.tip.root().digest(),
-                &held.digest(),
-                &extension.consistency,
-            )
-            .ok_or(Error::InvalidProof("invalid tip consistency proof"))
+            extension
+                .onto
+                .blocks(held, &extension.tip.root(), "invalid tip consistency proof")
         };
         // Every configured service names its tip: one that names none may
         // be the one that has seen what another has not.
@@ -741,7 +814,8 @@ impl Proofs {
         held: &StateRoot,
         uniqueness_window: u32,
     ) -> Result<Option<(RangeNonInclusionResponse, Extension)>, Error> {
-        let Some((range, attested)) = self.range_from(service, nullifier, anchor).await? else {
+        let Some((range, attested)) = self.range_from(service, nullifier, anchor, None).await?
+        else {
             return Ok(None);
         };
         let verified = VerifiedRange::verified(
@@ -758,13 +832,97 @@ impl Proofs {
         }
     }
 
+    async fn range_page_from(
+        &self,
+        service: Service<'_>,
+        nullifier: &Nullifier,
+        anchor: &StateRoot,
+        held: &LedgerRef,
+        max_tiles: NonZeroU32,
+        uniqueness_window: u32,
+    ) -> Result<Option<RangePage>, Error> {
+        let Some((range, attested)) = self
+            .range_from(service, nullifier, anchor, Some(max_tiles))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let verified = VerifiedRange::verified(
+            range,
+            attested,
+            service.source(),
+            nullifier,
+            anchor,
+            uniqueness_window,
+        )?;
+        // One that is not full ends at the service's tip, which has to be a
+        // root the wallet can move onto. A full page may end behind the
+        // root held as well as past it, and the next page goes on from it;
+        // either way it has to be on the history of the root held, or the
+        // wallet cannot catch up onto it.
+        let full = verified.range.range.tiles.len() >= max_tiles.get() as usize;
+        let onto = if full {
+            let end = verified
+                .range
+                .range
+                .tiles
+                .last()
+                .expect("a verified range has tiles")
+                .block
+                .ledger();
+            if StateRoot::of(&end) != verified.attested.root() {
+                return Err(Error::InvalidProof(
+                    "a page of a lifetime range does not end at its last tile's block",
+                ));
+            }
+            self.placed(held, &end).await?
+        } else {
+            match self
+                .reach(&StateRoot::of(held), verified.attested, None)
+                .await?
+            {
+                Reach::Extends(extension) => extension.onto,
+                Reach::TooFar => unreachable!("no bound was given"),
+            }
+        };
+        Ok(Some(RangePage {
+            range: verified.range,
+            attested: verified.attested,
+            onto,
+            last: !full,
+            via: service.source(),
+        }))
+    }
+
+    /// How the ledger `end` stands to the ledger `held`, by a consistency
+    /// proof from the older to the newer ([`Self::consistency`]). None
+    /// having one is [`Error::Pruned`]: the two are not on one history the
+    /// services hold.
+    async fn placed(&self, held: &LedgerRef, end: &LedgerRef) -> Result<Onto, Error> {
+        let behind = end.n < held.n;
+        let (held, end) = (StateRoot::of(held), StateRoot::of(end));
+        Ok(if end == held {
+            Onto::Held
+        } else if behind {
+            let (proof, via) = self.consistency(&end, &held).await?;
+            Onto::Within { proof, via }
+        } else {
+            let (proof, via) = self.consistency(&held, &end).await?;
+            Onto::Extends { proof, via }
+        })
+    }
+
     async fn range_from(
         &self,
         service: Service<'_>,
         nullifier: &Nullifier,
         anchor: &StateRoot,
+        max_tiles: Option<NonZeroU32>,
     ) -> Result<Option<(RangeNonInclusionResponse, AttestedRoot)>, Error> {
-        let Some(range) = service.range_non_inclusion(nullifier, anchor).await? else {
+        let Some(range) = service
+            .range_non_inclusion(nullifier, anchor, max_tiles)
+            .await?
+        else {
             return Ok(None);
         };
         let attested = self
@@ -808,7 +966,7 @@ impl Proofs {
         ))
     }
 
-    /// Open the newest history leaf under the exclusion root `end`, attested
+    /// Open the newest history leaf under `end`, a pending sigil's anchor, attested
     /// here: by the signature the service relays with the opening, as any
     /// root a proof stands under is, and by the validator itself only if it
     /// relays none that verifies. The same-root range is one tile, and the
@@ -826,7 +984,7 @@ impl Proofs {
                     return Ok(None);
                 };
                 let opening = &range.response.range.anchor_block;
-                if range.response.root != *end || !opening.verify_tip(&end.digest()) {
+                if range.response.root != *end || !opening.newest(&end.digest()) {
                     return Err(Error::InvalidProof(
                         "a range non-inclusion proof does not open the root asked for",
                     ));
@@ -894,8 +1052,13 @@ impl Proofs {
         let attested = self
             .attested(&proof.root, response.attestation.as_ref())
             .await?;
+        // The root over itself, from the publication's block, its newest.
+        let block = &proof.inclusion.block;
         let chained = if start.root() == proof.root {
-            Ok(Some(MmrConsistencyProof::identity()))
+            Ok(History::reflexive_extension(
+                &block.history_proof,
+                &block.leaf(),
+            ))
         } else if let Some(max) = max_gap {
             self.consistency_within(&start.root(), &proof.root, max.into())
                 .await
@@ -912,11 +1075,9 @@ impl Proofs {
             Ok(None) | Err(Error::Pruned(_)) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let Some(gap) = MmrAccumulator::verified_extension(
-            &proof.root.digest(),
-            &start.root().digest(),
-            &consistency,
-        ) else {
+        let Some(gap) =
+            History::verified_extension(&proof.root.digest(), &start.root().digest(), &consistency)
+        else {
             return Err(Error::InvalidProof("invalid publication consistency proof"));
         };
         if (matches!(start, InclusionStart::After(_)) && gap == 0)
@@ -1053,10 +1214,10 @@ impl Proofs {
 
 /// How many blocks `proof` shows root `to` to be past root `from`. A proof
 /// that does not connect the two is a wrong answer.
-fn connecting(from: &StateRoot, to: &StateRoot, proof: &MmrConsistencyProof) -> Result<u64, Error> {
-    MmrAccumulator::verified_extension(&to.digest(), &from.digest(), proof).ok_or(
-        Error::InvalidProof("a consistency proof does not connect the roots asked for"),
-    )
+fn connecting(from: &StateRoot, to: &StateRoot, proof: &HistoryExtension) -> Result<u64, Error> {
+    History::verified_extension(&to.digest(), &from.digest(), proof).ok_or(Error::InvalidProof(
+        "a consistency proof does not connect the roots asked for",
+    ))
 }
 
 /// What the services asked so far have left unsettled: the rules this

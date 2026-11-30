@@ -18,7 +18,7 @@
 //!   try {
 //!     if (wallet.ratchet_pending()) await wallet.ratchet();
 //!     if (!wallet.ratchet_pending()) {
-//!       await wallet.update_ledger_state();
+//!       await wallet.refresh_publications();
 //!       for (const t of wallet.history().filter((t) => t.direction === "sent" && t.status === "confirmed")) {
 //!         const r = await wallet.deliver(BigInt(t.id), t.courier ? { courier: t.courier } : "download");
 //!         if (r.proof) download(r.proof);
@@ -1605,8 +1605,8 @@ impl GlassWallet {
     /// `[{ coin, address, amount, timestamp }]`, `coin` the coin identifier
     /// and `address` this wallet's address it pays, in hex, `timestamp` when
     /// the courier took it or null. Preconfirmed, not in the balance:
-    /// `receive` or the background `update_ledger_state` credits each once
-    /// its sigil lands.
+    /// `receive` or the app's background `refresh_publications` credits each
+    /// once its sigil lands.
     pub fn incoming(&self) -> Result<JsValue, JsValue> {
         #[derive(Serialize)]
         struct View {
@@ -2887,6 +2887,18 @@ impl GlassWallet {
             .await
             .map_err(error)?;
         to_js(&LedgerStateView::from(advance))
+    }
+
+    /// Refresh settled DA links and complete pending incoming coins.
+    pub async fn refresh_publications(&self) -> Result<(), JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        service
+            .borrow_mut()
+            .refresh_publications()
+            .await
+            .map_err(error)
     }
 
     /// Prepare a sent payment's recipient-sealed handoff, without marking it

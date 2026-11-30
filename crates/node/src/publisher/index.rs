@@ -27,7 +27,7 @@ const CARRIED_QUERY: &str =
 const RECONCILE_ABOVE_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM batches WHERE max_landing>?1) OR EXISTS(SELECT 1 FROM carriers WHERE scanned>?1)";
 const RECONCILE_ANY_QUERY: &str = "SELECT EXISTS(SELECT 1 FROM batches WHERE max_landing IS NOT NULL) OR EXISTS(SELECT 1 FROM carriers WHERE scanned IS NOT NULL)";
 
-const INDEX_FORMAT: u32 = 9;
+const INDEX_FORMAT: u32 = 10;
 
 /// The connection, the sequencing mode, and the id [`Index::watched`] last
 /// paged to.
@@ -193,7 +193,7 @@ impl Index {
             Event::Published { bytes } => {
                 let bytes = hex::decode(bytes)
                     .map_err(|_| io::Error::other("bad logged publication hex"))?;
-                let bid = hex::encode(hash_bytes(&bytes));
+                let bid = hex::encode(hash(Untagged, &[&bytes]));
                 // A batch posts sequenced blocks; an L1 bundle stands alone.
                 if self.1 == Sequencing::Validator {
                     let batch =
@@ -762,7 +762,7 @@ mod tests {
         let mut index = Index::open(None, Sequencing::L1).unwrap();
         let page = MAX_WATCHED - WATCHED_RECENT;
         let total = 2 * page + 5 + WATCHED_RECENT;
-        let bid = |i: usize| hex::encode(hash_bytes(&[i as u8]));
+        let bid = |i: usize| hex::encode(hash(Untagged, &[&[i as u8]]));
         for i in 0..total {
             let published = Event::<String>::Published {
                 bytes: hex::encode([i as u8]),
@@ -827,7 +827,7 @@ mod tests {
     fn in_flight_remains_watched_when_a_full_page_wraps() {
         for total in [MAX_WATCHED, 2 * MAX_WATCHED] {
             let mut index = Index::open(None, Sequencing::L1).unwrap();
-            let bid = |i: usize| hex::encode(hash_bytes(&[i as u8]));
+            let bid = |i: usize| hex::encode(hash(Untagged, &[&[i as u8]]));
             for i in 0..total {
                 index
                     .apply(
@@ -862,7 +862,7 @@ mod tests {
             index
                 .apply(Event::<String>::Reconciled { through: None }, 0)
                 .unwrap();
-            let newest = hash_bytes(&[(total - 1) as u8]);
+            let newest = hash(Untagged, &[&[(total - 1) as u8]]);
             for round in 0..6 {
                 let watched = index.watched::<String>();
                 assert_eq!(
@@ -900,7 +900,7 @@ mod tests {
     /// found, and neither touches the signed log or the queue.
     #[test]
     fn an_incompatible_index_is_emptied_and_a_corrupt_one_refused_without_touching_signed_state() {
-        for version in [0, 1, 2, 4, 5, 6, 7, 99] {
+        for version in [0, 1, 2, 4, 5, 6, 7, 9, 99] {
             let (dir, _, _) = populated_index(&format!("refuse-{version}"));
             let log = dir.join(LOG_FILE);
             let queue = dir.join(QUEUE_FILE);

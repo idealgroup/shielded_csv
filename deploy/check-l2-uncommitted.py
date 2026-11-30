@@ -17,11 +17,11 @@ or the length of that one line. On a Bitcoin DA a start that finds that log
 and no DA publication records writes the empty record file: only that exact
 content, or none, is admissible for it and its temporary file.
 Ledger files may already hold genesis and a scan checkpoint before catch-up
-starts, of the current format 23 or of format 21 or 22, which a first install
-interrupted before this format left behind. Bound their histories to one genesis entry and sigils to zero;
+starts, of the current format 24 or of format 21, 22 or 23, which a first
+install interrupted before this format left behind. Bound their histories to one genesis entry and sigils to zero;
 a checkpoint alone is scan policy, not a signed block. Any observed ledger
 history beyond genesis pins identity. Bounds mirror the fixed records in
-core/ledger/{store,mmr,sigil_log,block_log}.rs, not a general ledger decoder.
+core/ledger/{store,tree,sigil_log,block_log}.rs, not a general ledger decoder.
 The deploy_l2_startup CLI integration test checks these bounds against data
 created by the real node; run it when changing startup or storage formats.
 """
@@ -48,9 +48,9 @@ FILE_SIZES = {
 }
 DIRECTORIES = {'archive', 'archive/history', 'archive/snapshots'}
 CHECKPOINTS = {'archive/state.bin', 'archive/state.bin.tmp'}
-# The checkpoint formats whose first byte is known here. Both lay the ledger
-# files out as FILE_SIZES bounds them.
-CHECKPOINT_FORMATS = {21, 22, 23}
+# The checkpoint formats whose first byte is known here. Each lays the
+# ledger files out as FILE_SIZES bounds them.
+CHECKPOINT_FORMATS = {21, 22, 23, 24}
 INDEX_FILES = {
     'archive/publisher-index.sqlite',
     'archive/publisher-index.sqlite-wal',
@@ -82,7 +82,7 @@ def empty_index(path, log_size):
         # it needs, including for a WAL database closed by the Rust node.
         db = sqlite3.connect(copied.as_uri() + '?mode=rw', uri=True, timeout=0.1)
         try:
-            if db.execute('PRAGMA user_version').fetchone() not in ((5,), (6,), (7,), (8,), (9,)):
+            if db.execute('PRAGMA user_version').fetchone() not in ((5,), (6,), (7,), (8,), (9,), (10,)):
                 return False
             if db.execute('PRAGMA quick_check').fetchall() != [('ok',)]:
                 return False

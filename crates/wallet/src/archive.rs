@@ -10,6 +10,8 @@
 
 use crate::rpc::{BlockPublications, ClientError, HttpClient, PublicationLocation};
 use crate::transport::SharedTransport;
+use std::num::NonZeroU32;
+
 use glass_core::claim::sigil::Nullifier;
 use glass_core::ledger::StateRoot;
 use glass_core::parameters::Consensus;
@@ -139,18 +141,24 @@ impl ArchiveClient {
             .await
     }
 
-    /// retention `B'`. `Ok(None)` if the range is empty/out of range (HTTP 404).
+    /// Fetch a range non-inclusion proof from the account anchor root
+    /// `anchor` to the tip over any gap, the dormant client's fallback past a
+    /// vRPC's retention `B'` (`GET /non-inclusion-range/{hex}/{anchor}`);
+    /// with `max_tiles`, at most that many tiles, ending at the root the
+    /// response names. `Ok(None)` if the range is empty/out of range (HTTP 404).
     pub async fn range_non_inclusion(
         &self,
         nullifier: &Nullifier,
         anchor: &StateRoot,
+        max_tiles: Option<NonZeroU32>,
     ) -> Result<Option<AttestedResponse<RangeNonInclusionResponse>>, ClientError> {
         self.http
             .get_attested_optional(
                 &format!(
-                    "non-inclusion-range/{}/{}",
+                    "non-inclusion-range/{}/{}{}",
                     hex::encode(nullifier.0),
-                    hex::encode(anchor.digest())
+                    hex::encode(anchor.digest()),
+                    max_tiles.map_or(String::new(), |max| format!("?max_tiles={max}")),
                 ),
                 &self.consensus,
             )
@@ -274,11 +282,23 @@ mod tests {
         // The archive tiles the whole gap from the very first leaf to the tip
         // — the dormant-client (> B') path — and it verifies for B = 2.
         let response = client
-            .range_non_inclusion(&fresh, &StateRoot::genesis())
+            .range_non_inclusion(&fresh, &StateRoot::genesis(), None)
             .await
             .unwrap()
             .unwrap()
             .response;
         assert!(response.verify(&fresh, &StateRoot::genesis(), 2));
+        assert_eq!(response.range.tiles.len(), 6);
+        // A page of two tiles ends at the root after the second, short of
+        // the tip, and verifies under it.
+        let page = client
+            .range_non_inclusion(&fresh, &StateRoot::genesis(), NonZeroU32::new(2))
+            .await
+            .unwrap()
+            .unwrap()
+            .response;
+        assert_eq!(page.range.tiles.len(), 2);
+        assert_ne!(page.root, response.root);
+        assert!(page.verify(&fresh, &StateRoot::genesis(), 2));
     }
 }

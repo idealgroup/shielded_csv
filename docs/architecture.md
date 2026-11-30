@@ -26,7 +26,7 @@ A Cargo workspace, `crates/*`:
 
 Outside the workspace, `web/` is the browser wallet app and block explorer:
 static files that load that package, served by a small Node.js static file
-server. Coin proofs, gifts, payment links and the wallet's encrypted backup
+server. Coins, gifts, payment links and the wallet's encrypted backup
 all go through the node's courier (every message in a mailbox is sealed to the
 recipient's mailbox key, and mailbox reads are signed by it), and the explorer reads the node's explorer service ([its
 README](../web/README.md)).
@@ -122,7 +122,7 @@ supervisor to restart. The ledger takes the most capable shape any enabled role 
   lost, while rejected retries must not evict successfully broadcast change.
   These caches are process-local; after a restart, old change must confirm first.
 - **vRPC** (`crates/core/src/vrpc`, HTTP in `crates/node/src/vrpc.rs`) — serves non-inclusion / inclusion /
-  range / consistency proofs, each hash-only under the root it names. It holds no key, so anyone can run one. `Vrpc` = `Pruned` (window queries only);
+  range / prefix proofs, each hash-only under the root it names. It holds no key, so anyone can run one. `Vrpc` = `Pruned` (window queries only);
   `FullVrpc` = `Archival`.
 - **Archive** (`crates/core/src/archive`, HTTP in `crates/node/src/archive.rs`) — `Ledger<Archival>` with unbounded retention; keeps
   all sigils and serves full-history inclusion + historical/range non-inclusion.
@@ -155,8 +155,8 @@ supervisor to restart. The ledger takes the most capable shape any enabled role 
   withdrawals ([spec](spec.md#withdrawal-flow)): takes a `WithdrawalClaim` (a coin's handoff plus
   the opening of its recipient field to an L1 script), checks it as a payee would against the
   node's own ledger view (`[vrpc]` is required; a validator's signature alone is never enough),
-  acknowledges it with its own key (`[bridge] secret`), completes the coin proof itself once the
-  sigil is in the ledger, and once the DA block carrying the sigil's block has `[bridge] depth`
+  acknowledges it with its own key (`[bridge] secret`), completes and checks the coin itself once the
+  sigil is in the ledger (deciding its prepare proof and checking the paths: it proves nothing), and once the DA block carrying the sigil's block has `[bridge] depth`
   confirmations records the withdrawal key as paid together with the payout it would make.
   Every record goes to `withdrawals.jsonl` under `[bridge] data_dir` before it takes effect.
   A lifetime exclusive lock on `withdrawals.lock` prevents another store from replaying or

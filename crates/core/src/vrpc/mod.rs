@@ -3,21 +3,21 @@
 //! verifies under.
 //!
 //! A wallet building a transaction must show its nullifier has not already
-//! been spent — a non-inclusion proof against the ledger's sliding SMT
-//! window, anchored at the tip leaf of the history MMR. The vRPC runs
+//! been spent — a non-inclusion proof against the ledger's sliding
+//! window, anchored at the tip leaf of the history tree. The vRPC runs
 //! a pruned [`Ledger<Pruned>`]: it scans the DA layer (like the publisher)
 //! but keeps no sigil records, so it is cheap to run and can be replicated.
 //!
 //! # Consensus window `B` vs. retention `B'`
 //!
 //! There is ONE consensus window `B` ([`VrpcConfig::uniqueness_window`]) — every
-//! node expires nullifiers from the SMT after `B` nullifier-bearing blocks,
-//! so all nodes agree on the SMT root. What distinguishes a vRPC is
+//! node expires nullifiers from the window after `B` nullifier-bearing blocks,
+//! so all nodes agree on the window root. What distinguishes a vRPC is
 //! *retention* `B'` ([`VrpcConfig::retention`]): it keeps exactly the
 //! last `B'` nullifier-bearing blocks. A proof is servable while its
 //! ingredient blocks remain — sigil inclusion over the whole deque, and
 //! lifetime-uniqueness range tiles for every grid window still fully
-//! retained, however long ago those windows expired from the live SMT. See
+//! retained, however long ago those windows expired from the live window. See
 //! [`RangeNonInclusionResponse`].
 //!
 //! # Trust
@@ -29,13 +29,14 @@
 //! separately, by the validator it pins — see [`crate::validator`].
 
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
 use crate::archive::ArchiveApi;
 use crate::claim::sigil::Nullifier;
-use crate::ledger::mmr::{MmrAccumulator, MmrConsistencyProof};
+use crate::ledger::accumulator::{AppendOnlyAccumulator, History, HistoryExtension};
 use crate::ledger::serving::{self, ConsistencyRefusal, WithLedger};
 use crate::ledger::{
     Archival, BlockOutcome, Cursor, HistoricalNonInclusion, Ledger, LedgerConfig, Pruned,
@@ -81,7 +82,7 @@ pub struct VrpcConfig {
 
 /// A verifiable-RPC service, generic over its ledger shape: pruned
 /// ([`Vrpc`], the common standalone form) or full ([`FullVrpc`], sharing one
-/// ledger with an archive — the MMR history rides along in the same state).
+/// ledger with an archive — the history tree rides along in the same state).
 pub struct VrpcService<S: SigilStore> {
     config: VrpcConfig,
     ledger: SharedLedger<S>,
@@ -113,7 +114,7 @@ impl<S: SigilStore> VrpcService<S> {
     }
 
     /// A vRPC whose window + scan cursor persist to (and reload from) `dir`, so
-    /// it resumes after a restart. The SMT itself is rebuilt from the retained
+    /// it resumes after a restart. The window itself is rebuilt from the retained
     /// window on open.
     pub fn open(config: VrpcConfig, dir: PathBuf) -> io::Result<Self> {
         Ok(Self::with_ledger(
@@ -242,6 +243,21 @@ impl<S: SigilStore> VrpcService<S> {
         anchor: &StateRoot,
     ) -> Option<RangeNonInclusionResponse> {
         range_non_inclusion(&self.ledger, nullifier, anchor, None)
+    }
+
+    /// [`Self::range_non_inclusion`] of at most `max_tiles` tiles: a range
+    /// the tip is more tiles away for ends at an earlier root, the ledger
+    /// right after the block of its `max_tiles`-th tile, under which it
+    /// verifies, as [`Self::range_non_inclusion_as_of`] to that root would
+    /// ([`serving::range_non_inclusion_to_tip`]). The response's root says
+    /// where it ended.
+    pub fn range_non_inclusion_capped(
+        &self,
+        nullifier: Nullifier,
+        anchor: &StateRoot,
+        max_tiles: NonZeroUsize,
+    ) -> Option<RangeNonInclusionResponse> {
+        range_non_inclusion_to_tip(&self.ledger, nullifier, anchor, Some(max_tiles))
     }
 
     /// [`Self::range_non_inclusion`] ending at `end` rather than the tip: a
@@ -491,6 +507,25 @@ pub fn range_non_inclusion<I: SigilStore>(
     })
 }
 
+/// [`range_non_inclusion`] to the tip, of at most `max_tiles` tiles if that
+/// is given: a range the tip is more tiles away for ends at the root right
+/// after the block of its `max_tiles`-th tile
+/// ([`serving::range_non_inclusion_to_tip`]).
+pub fn range_non_inclusion_to_tip<I: SigilStore>(
+    ledger: &impl WithLedger<I>,
+    nullifier: Nullifier,
+    anchor: &StateRoot,
+    max_tiles: Option<NonZeroUsize>,
+) -> Option<RangeNonInclusionResponse> {
+    let served = serving::range_non_inclusion_to_tip(ledger, &nullifier, anchor, max_tiles)?;
+    Some(RangeNonInclusionResponse {
+        nullifier,
+        range: served.range,
+        root: served.root,
+        tip_height: served.tip_height,
+    })
+}
+
 /// A consistency proof between two roots `ledger` has had, over at most
 /// `max_leaves` blocks: the response every service gives, from whatever
 /// guards its ledger ([`WithLedger`]).
@@ -538,16 +573,16 @@ pub struct TipResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootConsistencyResponse {
     /// The proof that the later root extends the earlier.
-    pub proof: MmrConsistencyProof,
+    pub proof: HistoryExtension,
 }
 
-impl From<RootConsistencyResponse> for MmrConsistencyProof {
+impl From<RootConsistencyResponse> for HistoryExtension {
     fn from(response: RootConsistencyResponse) -> Self {
         response.proof
     }
 }
 
-impl From<&RootConsistencyResponse> for MmrConsistencyProof {
+impl From<&RootConsistencyResponse> for HistoryExtension {
     fn from(response: &RootConsistencyResponse) -> Self {
         response.proof.clone()
     }
@@ -594,8 +629,8 @@ impl NonInclusionResponse {
 /// A [`RangeNonInclusion`] bundled with the root it verifies against:
 /// `nullifier` was absent from the consensus window across every
 /// nullifier-bearing block from the account's anchor to that root — provable
-/// however long ago the anchor was, because each tile's historical SMT root is
-/// committed in the root's history MMR.
+/// however long ago the anchor was, because each tile's historical window root is
+/// committed in the root's history tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RangeNonInclusionResponse {
     /// The nullifier this proves was absent across the range.
@@ -669,7 +704,7 @@ pub struct CandidateExpiryResponse {
     /// none when `root` is the candidate's own root.
     pub tiles: Vec<HistoricalNonInclusion>,
     /// That `root` extends the candidate's root, by the blocks covered.
-    pub consistency: MmrConsistencyProof,
+    pub consistency: HistoryExtension,
     /// The root the proof verifies against: the one after the candidate's
     /// last admissible block, or the tip while that is earlier, or while it
     /// is later and the service can only prove from its tip.
@@ -717,11 +752,8 @@ impl CandidateExpiryResponse {
         if &self.nullifier != expected_nullifier {
             return None;
         }
-        let blocks = MmrAccumulator::verified_extension(
-            &root.digest(),
-            &anchor.digest(),
-            &self.consistency,
-        )?;
+        let blocks =
+            History::verified_extension(&root.digest(), &anchor.digest(), &self.consistency)?;
         if blocks == 0 {
             return self.tiles.is_empty().then_some(0);
         }
@@ -1111,17 +1143,22 @@ mod tests {
     }
 
     /// The wire bytes of an inclusion response, pinned by length and digest:
-    /// a wallet sends and persists it, and nothing else pins it.
+    /// a wallet sends and persists it, and nothing else pins it. Most of the
+    /// length is the fixed-depth paths (`docs/consensus.md`), whatever the
+    /// ledger holds.
     #[test]
     fn the_inclusion_response_encoding_is_pinned() {
         let mut vrpc = vrpc(4, 8);
         vrpc.ingest_block(1, [bundle(&[sigil(1), sigil(2)])]);
         let bytes = vrpc.inclusion(sigil(2).nullifier()).unwrap().to_bytes();
         assert_eq!(
-            (bytes.len(), hex::encode(crate::hash::hash_bytes(&bytes))),
             (
-                330,
-                "44dce22973c4b3ce8b7301b3787f1cf17f8cc4a2f365800328498f932df58604".to_string()
+                bytes.len(),
+                hex::encode(crate::hash::hash(crate::hash::Untagged, &[&bytes]))
+            ),
+            (
+                2570,
+                "5a94a4ccfea3cca93a7568cf02ef9348f25ac34f725a52cd670e7587e1005089".to_string()
             )
         );
     }
@@ -1260,7 +1297,7 @@ mod tests {
         // Window side: spent, so no non-inclusion, and inclusion serves.
         assert!(!vrpc.non_inclusion(nullifier).verify(&nullifier));
         assert!(vrpc.inclusion(nullifier).unwrap().verify(&nullifier));
-        // History side (MMR, via the archive API) — same ledger, same ingest.
+        // History side (the history tree, via the archive API) — same ledger, same ingest.
         assert!(
             ArchiveApi::inclusion(&vrpc, nullifier)
                 .unwrap()

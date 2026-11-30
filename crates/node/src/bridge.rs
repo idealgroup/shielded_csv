@@ -7,8 +7,8 @@
 //! ([`crate::payout`]). That balance is whatever was sent to the key, not
 //! deposits the ledger accounts for.
 //! Claim validity still rests on stub PCD proofs. In particular, completed
-//! claims have no receipt: the stub accepts a self-consistent opening under
-//! a sent root without establishing that an account ever committed that root.
+//! claims have no receipt: the stub accepts a prepare proof of a pending
+//! tree without establishing that an account ever committed that tree.
 //!
 //! A sender withdraws by paying a coin to a withdrawal commitment and
 //! handing the bridge a [`WithdrawalClaim`]: the coin's ordinary handoff
@@ -16,17 +16,17 @@
 //!
 //! - checks the claim as a payee checks a handoff, plus the opening and its
 //!   script policy ([`WithdrawalClaim::verify`]), and the receipt against
-//!   the key its network pins; a pending coin's exclusion root must be at
-//!   its stated ordinal in this node's own ledger, which is what orders
-//!   replacements and expires a claim that never lands; a completed proof's
-//!   anchor must be a root
+//!   the key its network pins; a pending coin's sigil's anchor must be a
+//!   root this node's own ledger has had, whose block count is what orders
+//!   replacements and expires a claim that never lands; a completed coin's
+//!   time must be a root
 //!   this node's own ledger has had — never a validator's signature alone,
 //!   since a validator that signed a root with an invalid sigil could
 //!   otherwise have coins under it paid out;
 //! - acknowledges it ([`BridgeKey::acknowledge`]), a signed record of what
 //!   was claimed, and keeps the claim durably;
-//! - once the sigil is in its ledger, completes the coin proof itself from
-//!   its own publication proof ([`PendingCoin::complete`]), as a payee would;
+//! - once the sigil is in its ledger, completes the coin itself from its
+//!   own publication proof ([`PendingCoin::complete`]), as a payee would;
 //! - once the DA block carrying the sigil's block has [`BridgeConfig::depth`]
 //!   confirmations, records the withdrawal key and the payout it
 //!   would make, writing the key before anything else;
@@ -100,7 +100,8 @@ use glass_core::claim::withdrawal::{
 use glass_core::hash::Digest;
 use glass_core::ledger::serving::{WithLedger, consistency_between_roots};
 use glass_core::ledger::{Cursor, Ledger, SigilStore, StateRoot};
-use glass_core::relations::coin::CoinProof;
+use glass_core::relations::coin::SentCoin;
+use glass_core::relations::prepare::PrepareStatement;
 use glass_core::relations::{AccountProver, Mock};
 use glass_core::resource::id::PublicKey;
 use glass_core::vrpc::{self, InclusionStart, VrpcService};
@@ -123,7 +124,9 @@ const LOCK_POLL: Duration = Duration::from_millis(2);
 /// Version 3 keeps the coin proof a pending coin's settlement completed, so
 /// its payout is re-decided with the verifier that holds the log.
 /// Version 4 drops Lightning claim state; older stores are refused as before.
-const STORE_FORMAT: u32 = 4;
+/// Version 5 holds claims and completed coins under consensus version 23: a
+/// coin is a prepare proof with its paths and publication, not a coin proof.
+const STORE_FORMAT: u32 = 5;
 const FORMAT_FILE: &str = "withdrawals.format";
 /// Largest claim body accepted: a handoff with its Merkle paths, and room
 /// for a PCD-sized proof.
@@ -212,7 +215,7 @@ pub struct Record<P: AccountProver = Mock> {
     /// evidence that authorised its payout, decided again by the bridge's
     /// prover on every reopen and before any payment. `None` for a
     /// completed-proof handoff, whose own proof is that evidence.
-    pub completed: Option<CoinProof<P>>,
+    pub completed: Option<SentCoin<P>>,
     /// Why an acknowledged claim is not settled, when it waits for something
     /// other than its sigil landing with depth. Not logged: each settlement
     /// pass says it anew.
@@ -220,6 +223,12 @@ pub struct Record<P: AccountProver = Mock> {
 }
 
 impl<P: AccountProver> Record<P> {
+    fn acknowledged_as(&self, snapshot: &Self) -> bool {
+        self.key == snapshot.key
+            && self.claim == snapshot.claim
+            && self.state == ClaimState::Acknowledged
+    }
+
     /// Whether `prover` decides this record under the ledger's consensus
     /// window `uniqueness_window`: its claim's handoff and, once a pending
     /// coin's settlement authorised a payout, the coin proof it completed.
@@ -235,10 +244,11 @@ impl<P: AccountProver> Record<P> {
             return true;
         };
         self.completed.as_ref().is_some_and(|proof| {
-            proof.uniqueness_window == uniqueness_window
-                && proof.coin == pending.coin
-                && hex::encode(proof.anchor.digest()) == payout.anchor
-                && prover.verify_coin(proof)
+            proof.prepared.uniqueness_window == uniqueness_window
+                && proof.coin == pending.coin.coin
+                && proof
+                    .check(prover)
+                    .is_ok_and(|time| hex::encode(StateRoot::of(&time).digest()) == payout.anchor)
         })
     }
 }
@@ -514,7 +524,7 @@ impl<P: AccountProver> Store<P> {
             } => {
                 let key = parse_digest(&key).ok_or_else(|| invalid("bad key"))?;
                 let completed = completed
-                    .map(|text| text.parse::<CoinProof<P>>())
+                    .map(|text| text.parse::<SentCoin<P>>())
                     .transpose()
                     .map_err(|_| io::Error::other(ClaimLogOfAnotherVerifier))?;
                 let record = self
@@ -566,11 +576,20 @@ impl<P: AccountProver> Store<P> {
     }
 }
 
+/// The ledger a pending coin's sigil is anchored at, as its prepare proof
+/// states it.
+fn anchor_of<P: AccountProver>(pending: &PendingCoin<P>) -> Option<glass_core::ledger::LedgerRef> {
+    match pending.coin.prepared.statement {
+        PrepareStatement::Sigil { anchor, .. } => Some(anchor),
+        PrepareStatement::Finalised(_) => None,
+    }
+}
+
 /// The consensus uniqueness window a claim's handoff states.
 fn handoff_window<P: AccountProver>(handoff: &CoinHandoff<P>) -> u32 {
     match handoff {
-        CoinHandoff::Proof(proof) => proof.uniqueness_window,
-        CoinHandoff::Pending(pending) => pending.prepared.uniqueness_window,
+        CoinHandoff::Coin(coin) => coin.prepared.uniqueness_window,
+        CoinHandoff::Pending(pending) => pending.coin.prepared.uniqueness_window,
     }
 }
 
@@ -583,7 +602,7 @@ fn decides<P: AccountProver>(
 ) -> bool {
     handoff_window(&claim.handoff) == uniqueness_window
         && match &claim.handoff {
-            CoinHandoff::Proof(proof) => prover.verify_coin(proof),
+            CoinHandoff::Coin(coin) => coin.check(prover).is_ok(),
             CoinHandoff::Pending(pending) => pending.verify(prover),
         }
 }
@@ -619,13 +638,10 @@ pub enum SubmitError {
     BadToken,
     /// The withdrawal token was spent on another coin.
     TokenSpent,
-    /// A pending coin whose exclusion root (`prepared.end`) this node's
-    /// ledger has not had, so its ordinal cannot be told. A ledger that is
-    /// behind the wallet's has it later.
+    /// A pending coin whose sigil's anchor this node's ledger has not had,
+    /// so when it can land cannot be told. A ledger that is behind the
+    /// wallet's has it later.
     UnknownEnd,
-    /// A pending coin whose stated `prepared.end_ordinal` is not where this
-    /// node's ledger has its exclusion root.
-    WrongOrdinal,
     /// The coin is worth less than `min` satoshis: a payout's own fee plus
     /// the script's dust limit ([`Payer::minimum_value`]), so no transaction
     /// could pay it.
@@ -654,12 +670,7 @@ impl std::fmt::Display for SubmitError {
             Self::TokenRequired => f.write_str("a withdrawal token is required"),
             Self::BadToken => f.write_str("not a withdrawal token of this bridge"),
             Self::TokenSpent => f.write_str("this withdrawal token has been spent"),
-            Self::UnknownEnd => {
-                f.write_str("the sigil's exclusion root is not a root this ledger has had")
-            }
-            Self::WrongOrdinal => f.write_str(
-                "the sigil's exclusion root is not at its stated ordinal in this ledger",
-            ),
+            Self::UnknownEnd => f.write_str("the sigil's anchor is not a root this ledger has had"),
             Self::Unpayable { min } => write!(
                 f,
                 "below the {min} sats a payout to this script needs: its fee plus the script's dust limit"
@@ -697,18 +708,12 @@ pub struct Settled {
 /// A prover a served bridge can hold: an [`AccountProver`] whose proofs can
 /// cross the bridge's tasks.
 pub trait BridgeProver:
-    AccountProver<AccountProof: Send + Sync, SigilProof: Send + Sync, CoinProof: Send + Sync>
-    + Send
-    + Sync
-    + 'static
+    AccountProver<AccountProof: Send + Sync, PrepareProof: Send + Sync> + Send + Sync + 'static
 {
 }
 
 impl<P> BridgeProver for P where
-    P: AccountProver<AccountProof: Send + Sync, SigilProof: Send + Sync, CoinProof: Send + Sync>
-        + Send
-        + Sync
-        + 'static
+    P: AccountProver<AccountProof: Send + Sync, PrepareProof: Send + Sync> + Send + Sync + 'static
 {
 }
 
@@ -731,10 +736,10 @@ pub struct Bridge<S: SigilStore, P: AccountProver = Mock> {
     gate: Option<Gate>,
     /// One payout pass at a time: two would spend the same outputs.
     paying: Mutex<()>,
-    /// The held completed proofs that verified, so one waiting for
-    /// publication evidence is verified once, not every pass. A replacement
-    /// is verified anew.
-    verified_proofs: std::sync::Mutex<HashSet<Digest>>,
+    /// The held completed proofs that verified, with their times, so one
+    /// waiting for publication evidence is verified once, not every pass. A
+    /// replacement is verified anew.
+    verified_proofs: std::sync::Mutex<std::collections::HashMap<Digest, StateRoot>>,
     // Rebuilt on restart. Deep reorgs beyond six confirmations need an operator.
     final_payouts: std::sync::Mutex<HashSet<Digest>>,
     build_reported: std::sync::Mutex<HashSet<Digest>>,
@@ -960,30 +965,19 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
         };
         match &claim.handoff {
             CoinHandoff::Pending(pending) => {
-                if !verify_receipt(
-                    &self.config.receipt_key,
-                    &pending.prepared.sigil,
-                    &pending.receipt,
-                ) {
+                if !verify_receipt(&self.config.receipt_key, &pending.sigil, &pending.receipt) {
                     return Err(SubmitError::BadReceipt);
                 }
-                // The handoff binds the sigil's anchor to `end`'s digest but
-                // nothing binds `end_ordinal` (the recursive proof that
-                // would is a stub), and both replacement and expiry turn on
-                // it. So it is this ledger's to say, not the claim's.
-                match self.end_ordinal(&pending.prepared.end).await {
-                    None => return Err(SubmitError::UnknownEnd),
-                    Some(ordinal) if ordinal != pending.prepared.end_ordinal => {
-                        return Err(SubmitError::WrongOrdinal);
-                    }
-                    Some(_) => {}
+                // Replacement and expiry are counted from the anchor's
+                // block, so the anchor has to be a root of this ledger.
+                if !self.ledger_had(&StateRoot(pending.sigil.anchor)).await {
+                    return Err(SubmitError::UnknownEnd);
                 }
             }
-            CoinHandoff::Proof(proof) => {
-                if !self.ledger_had(&proof.anchor).await {
-                    return Err(SubmitError::UnknownAnchor);
-                }
-            }
+            CoinHandoff::Coin(coin) => match coin.time() {
+                Some(time) if self.ledger_had(&StateRoot::of(&time)).await => {}
+                _ => return Err(SubmitError::UnknownAnchor),
+            },
         }
         let key = claim.key();
         let mut store = self.store.lock().unwrap();
@@ -1033,16 +1027,17 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
                             // and its receipt is over a sigil anchored at
                             // that root: a later handoff takes another
                             // receipt, not another number.
-                            new.prepared.end_ordinal > old.prepared.end_ordinal
+                            anchor_of(new).map(|anchor| anchor.n)
+                                > anchor_of(old).map(|anchor| anchor.n)
                         }
-                        (CoinHandoff::Proof(old), CoinHandoff::Proof(new)) => {
+                        (CoinHandoff::Coin(old), CoinHandoff::Coin(new)) => {
                             // Different bytes alone do not advance settlement.
                             // Repair missing evidence once; alternating proofs
                             // cannot force durable full-claim writes.
-                            self.index.publications_at(&old.anchor).is_none()
-                                && self.index.publications_at(&new.anchor).is_some()
+                            let held = |t| self.index.publications_at(&StateRoot::of(&t)).is_some();
+                            old.time().is_some_and(|t| !held(t)) && new.time().is_some_and(held)
                         }
-                        (CoinHandoff::Pending(_), CoinHandoff::Proof(_)) => true,
+                        (CoinHandoff::Pending(_), CoinHandoff::Coin(_)) => true,
                         _ => false,
                     } => {}
                 settled => return Err(SubmitError::Settled(Box::new(settled.clone()))),
@@ -1094,14 +1089,6 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
         *root == tip || ledger.root_consistency_between(root, &tip).is_some()
     }
 
-    /// The ordinal of `end`'s newest block in this node's ledger: one less
-    /// than the leaf count its history had at that root, the genesis leaf
-    /// being ordinal 0. `None` for a root the ledger has not had.
-    async fn end_ordinal(&self, end: &StateRoot) -> Option<u64> {
-        let ledger = self.ledger.lock().await;
-        ordinal_of(&ledger, end)
-    }
-
     /// One settlement pass over every acknowledged claim: complete the coin
     /// proof of each whose sigil has landed, and pay those whose block has
     /// depth. Each outcome is logged before it is applied.
@@ -1134,7 +1121,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             self.verified_proofs
                 .lock()
                 .unwrap()
-                .retain(|key| held.contains(key));
+                .retain(|key, _| held.contains(key));
         }
         for batch in pending.chunks(SETTLE_BATCH) {
             let (outcomes, scan) = {
@@ -1142,13 +1129,13 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
                 let prover = &self.prover;
                 let outcomes: Vec<Outcome<P>> = batch
                     .iter()
-                    .map(|(_, record)| match &record.claim.handoff {
+                    .map(|(slot, record)| match &record.claim.handoff {
                         handoff if handoff_window(handoff) != self.uniqueness_window => {
                             Outcome::Rejected(
                                 "the handoff is not under this ledger's consensus window".into(),
                             )
                         }
-                        CoinHandoff::Proof(proof) => self.proof_outcome(&record.key, proof),
+                        CoinHandoff::Coin(coin) => self.proof_outcome(*slot, record, coin),
                         CoinHandoff::Pending(pending) => {
                             pending_outcome(ledger.ledger(), pending, prover)
                         }
@@ -1160,7 +1147,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
                 // A payout's depth check and log write are one step to the
                 // scan's rewinds ([`PublicationIndex::hold_rewinds`]).
                 let _rewinds = match outcome {
-                    Outcome::Proven(_) => Some(self.index.hold_rewinds().await),
+                    Outcome::Proven(..) => Some(self.index.hold_rewinds().await),
                     _ => None,
                 };
                 // Waits for the store and the disk: off the async workers.
@@ -1190,7 +1177,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             // A completed coin proof keeps its publication key private.
             // Complete canonical block availability at its verified anchor
             // is the required L1 evidence.
-            CoinHandoff::Proof(_) => self.index.publications_at(anchor),
+            CoinHandoff::Coin(_) => self.index.publications_at(anchor),
         }
     }
 
@@ -1217,14 +1204,38 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
 
     /// Whether a held completed proof verifies: checked once for each claim
     /// held, since nothing it rests on changes while the bridge runs.
-    fn proof_outcome(&self, key: &Digest, proof: &CoinProof<P>) -> Outcome<P> {
-        if !self.verified_proofs.lock().unwrap().contains(key) {
-            if !self.prover.verify_coin(proof) {
-                return Outcome::Rejected("completed proof does not verify".into());
+    fn proof_outcome(&self, slot: usize, record: &Record<P>, proof: &SentCoin<P>) -> Outcome<P> {
+        let verified = self
+            .verified_proofs
+            .lock()
+            .unwrap()
+            .get(&record.key)
+            .copied();
+        let time = match verified {
+            Some(time) if proof.time().is_some_and(|at| StateRoot::of(&at) == time) => time,
+            _ => {
+                let Ok(time) = proof.check(&self.prover) else {
+                    return Outcome::Rejected("completed proof does not verify".into());
+                };
+                let time = StateRoot::of(&time);
+                // A replacement may have cleared the cache after this pass
+                // took its snapshot. Check the held claim under the store lock
+                // so inserting here cannot restore a superseded proof's time.
+                let store = self.store.lock().unwrap();
+                if store
+                    .records
+                    .get(slot)
+                    .is_some_and(|held| held.acknowledged_as(record))
+                {
+                    self.verified_proofs
+                        .lock()
+                        .unwrap()
+                        .insert(record.key, time);
+                }
+                time
             }
-            self.verified_proofs.lock().unwrap().insert(*key);
-        }
-        Outcome::Proven(Box::new(proof.clone()))
+        };
+        Outcome::Proven(Box::new(proof.clone()), time)
     }
 
     /// Log and apply what a settlement pass found for `record`, held at
@@ -1245,11 +1256,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
     ) -> io::Result<()> {
         // A submit may have replaced this snapshot while settlement awaited
         // the ledger: then this outcome is not the held claim's.
-        let still_held = |held: &Record<P>| {
-            held.key == record.key
-                && held.claim == record.claim
-                && held.state == ClaimState::Acknowledged
-        };
+        let still_held = |held: &Record<P>| held.acknowledged_as(record);
         let mut completed = None;
         let state = match outcome {
             Outcome::Waiting => {
@@ -1258,8 +1265,8 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             }
             Outcome::Expired => ClaimState::Expired,
             Outcome::Rejected(reason) => ClaimState::Rejected { reason },
-            Outcome::Proven(proof) => {
-                let landed = self.landed(record, &proof.anchor);
+            Outcome::Proven(proof, anchor) => {
+                let landed = self.landed(record, &anchor);
                 // A completed proof whose anchor has no indexed complete
                 // publication is not waiting for confirmations: no block
                 // will supply them unless the index comes to hold the
@@ -1269,7 +1276,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
                 // with a proof at an indexed anchor. One the index holds
                 // but the scan has not reached waits for depth like any.
                 let waiting = (landed.is_none()
-                    && matches!(record.claim.handoff, CoinHandoff::Proof(_)))
+                    && matches!(record.claim.handoff, CoinHandoff::Coin(_)))
                 .then(|| NO_PUBLICATION_EVIDENCE.to_string());
                 let confirmations = landed.as_ref().map_or(0, |landed| {
                     Self::confirmations(&scan.lock().unwrap(), landed)
@@ -1298,7 +1305,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
                     key: hex::encode(record.key),
                     script: hex::encode(record.claim.opening.onchain_script()),
                     value: proof.coin.amount.0,
-                    anchor: hex::encode(proof.anchor.digest()),
+                    anchor: hex::encode(anchor.digest()),
                     height: landed.expect("counted").height,
                     confirmations,
                     recorded_at: now(),
@@ -1603,7 +1610,7 @@ fn pending_outcome<S: SigilStore, P: AccountProver>(
     pending: &PendingCoin<P>,
     prover: &P,
 ) -> Outcome<P> {
-    let end = pending.prepared.end;
+    let end = StateRoot(pending.sigil.anchor);
     let start = InclusionStart::After(end);
     let (first, consensus, leaf_count) = ledger.with_ledger(|ledger| {
         (
@@ -1640,23 +1647,20 @@ fn pending_outcome<S: SigilStore, P: AccountProver>(
             Outcome::Waiting
         };
     };
-    if !publication.matches_sigil(&pending.prepared.sigil) {
+    if !publication.matches_sigil(&pending.sigil) {
         return Outcome::Rejected(
             "superseded by another sigil at the same nullifier; submit a later handoff or completed proof"
                 .into(),
         );
     }
-    let published_at = publication.root;
-    let Ok(chain) = consistency_between_roots(ledger, &end.digest(), &published_at.digest(), age)
+    let Ok(chain) =
+        consistency_between_roots(ledger, &end.digest(), &publication.root.digest(), age)
     else {
         return Outcome::Waiting;
     };
-    match pending
-        .clone()
-        .complete(publication, published_at, chain, prover)
-    {
-        Ok(proof) if prover.verify_coin(&proof) => Outcome::Proven(Box::new(proof)),
-        Ok(_) => Outcome::Rejected("completed proof does not verify".into()),
+    let time = StateRoot::of(&publication.inclusion.block.ledger());
+    match pending.clone().complete(publication, chain, prover) {
+        Ok(coin) => Outcome::Proven(Box::new(coin), time),
         Err(e) => Outcome::Rejected(format!("{e:?}")),
     }
 }
@@ -1677,17 +1681,6 @@ fn on_scanned_branch(
     }
 }
 
-/// The ordinal of `root`'s newest block in `ledger`'s history, if the
-/// ledger has had `root`.
-fn ordinal_of<S: SigilStore>(ledger: &VrpcService<S>, root: &StateRoot) -> Option<u64> {
-    ledger
-        .ledger()
-        .lock()
-        .unwrap()
-        .history_leaf_count_of(&root.digest())?
-        .checked_sub(1)
-}
-
 /// A recorded on-chain payout as the payer reads it.
 struct RecordedClaim {
     key: Digest,
@@ -1701,7 +1694,8 @@ enum Outcome<P: AccountProver> {
     Waiting,
     Expired,
     Rejected(String),
-    Proven(Box<CoinProof<P>>),
+    /// The completed coin, and its time as [`SentCoin::check`] found it.
+    Proven(Box<SentCoin<P>>, StateRoot),
 }
 
 // ---- HTTP
@@ -2191,13 +2185,17 @@ mod tests {
     use glass_core::claim::sigil::Nullifier;
     use glass_core::claim::sigil::PublisherKey;
     use glass_core::claim::withdrawal::{WithdrawalOpening, verify_acknowledgement};
+    use glass_core::ledger::LedgerRef;
+    use glass_core::ledger::accumulator::{
+        Accumulator, AppendOnlyAccumulator, Finalisations, InclusionAccumulator,
+    };
+    use glass_core::relations::prepare::PrepareWitness;
     use glass_core::relations::{AccountProver, Mock};
     use glass_core::resource::id::IDSeed;
     use glass_core::resource::value::Value;
-    use glass_core::state::account::account_state::sent_coin_opening;
     use glass_core::testing::{
-        bundle, genesis_account_at, genesis_account_state_at, range_vrpc, refresh_account_stub,
-        sigil, sigil_anchored,
+        Ranges, SEED, bundle, genesis_account_at, range_vrpc, refresh_account_stub, sigil,
+        sigil_anchored,
     };
     use glass_core::vrpc::{FullVrpc, Vrpc, VrpcConfig};
     use secp256k1::SecretKey;
@@ -2218,13 +2216,10 @@ mod tests {
         vrpc.ingest_block(2, [sigil_bundle]);
         let publication = vrpc.inclusion(nullifier).unwrap();
         let root = publication.root;
-        let chain = vrpc
-            .root_consistency_between(&pending.prepared.end, &root)
-            .unwrap()
-            .proof;
-        let proof = pending.complete(publication, root, chain, &MOCK).unwrap();
+        let chain = vrpc.chain(&StateRoot(pending.sigil.anchor), &root);
+        let proof = pending.complete(publication.clone(), chain, &MOCK).unwrap();
         let claim = WithdrawalClaim {
-            handoff: CoinHandoff::Proof(Box::new(proof)),
+            handoff: CoinHandoff::Coin(Box::new(proof)),
             opening,
         };
         let key = claim.key();
@@ -2254,7 +2249,7 @@ mod tests {
             let settled = bridge.settle().await.unwrap();
             assert_eq!((settled.waiting, settled.recorded.len()), (1, 0));
         }
-        assert!(bridge.verified_proofs.lock().unwrap().contains(&key));
+        assert!(bridge.verified_proofs.lock().unwrap().contains_key(&key));
         let record = bridge.record(&key).unwrap();
         assert_eq!(record.state, ClaimState::Acknowledged);
         assert_eq!(record.waiting.as_deref(), Some(NO_PUBLICATION_EVIDENCE));
@@ -2279,6 +2274,67 @@ mod tests {
                 .is_none()
         );
         assert!(bridge.verified_proofs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn settlement_of_a_replaced_claim_keeps_the_replacement_time() {
+        let (opening, coin) = withdrawal(p2wpkh(2), 2, 5_000, 2);
+        let (mut vrpc, first, first_bundle) = sender(&[coin], 0);
+        let first_key = first.nullifier();
+        assert_eq!(vrpc.ingest_block(2, [first_bundle]).accepted, 1);
+
+        let replacement = pending_at(&vrpc, IDSeed([6; 32]), &[coin], 0, B);
+        let replacement_key = replacement.nullifier();
+        assert_eq!(
+            vrpc.ingest_block(3, [bundle(&[replacement.sigil])])
+                .accepted,
+            1
+        );
+        let complete = |pending: PendingCoin| {
+            let publication = vrpc.inclusion(pending.nullifier()).unwrap();
+            let prefix = vrpc.chain(&StateRoot(pending.sigil.anchor), &publication.root);
+            let root = publication.root;
+            let proof = pending.complete(publication, prefix, &MOCK).unwrap();
+            (
+                root,
+                WithdrawalClaim {
+                    handoff: CoinHandoff::Coin(Box::new(proof)),
+                    opening: opening.clone(),
+                },
+            )
+        };
+        let (first_root, first) = complete(first);
+        let (replacement_root, replacement) = complete(replacement);
+        assert_ne!(first_root, replacement_root);
+        let key = first.key();
+        assert_eq!(key, replacement.key());
+        let index = PublicationIndex::default();
+        land(&index, 3, replacement_root, replacement_key);
+        let bridge = Bridge::open(config(1), Arc::new(Mutex::new(vrpc)), index.clone(), None)
+            .await
+            .unwrap();
+        assert!(bridge.submit(first).await.unwrap().new);
+        let snapshot = bridge.record(&key).unwrap();
+        assert!(bridge.submit(replacement).await.unwrap().new);
+
+        // A pass took this snapshot before replacement and checked it after.
+        let CoinHandoff::Coin(proof) = &snapshot.claim.handoff else {
+            unreachable!("the snapshotted claim was completed");
+        };
+        assert!(matches!(
+            bridge.proof_outcome(0, &snapshot, proof),
+            Outcome::Proven(_, root) if root == first_root
+        ));
+        assert!(bridge.verified_proofs.lock().unwrap().is_empty());
+
+        // Even if the first block is indexed again, use the held claim's time.
+        land(&index, 2, first_root, first_key);
+        assert_eq!(bridge.settle().await.unwrap().recorded, vec![key]);
+        let ClaimState::Recorded { payout } = bridge.record(&key).unwrap().state else {
+            panic!("the replacement reached payout depth");
+        };
+        assert_eq!(payout.anchor, hex::encode(replacement_root.digest()));
+        assert_eq!(payout.height, 3);
     }
 
     /// A settlement pass over many claims gives the ledger up between
@@ -2342,7 +2398,7 @@ mod tests {
         assert!(
             matches!(Store::<Mock>::open(Some(&dir), &MOCK, B), Err(error) if error.kind() == io::ErrorKind::InvalidData && error.to_string().contains("older bridge store format"))
         );
-        for older in [b"1\n", b"2\n", b"3\n"] {
+        for older in [b"1\n", b"2\n", b"3\n", b"4\n"] {
             std::fs::write(dir.join(FORMAT_FILE), older).unwrap();
             assert!(
                 matches!(Store::<Mock>::open(Some(&dir), &MOCK, B), Err(error) if error.kind() == io::ErrorKind::InvalidData && error.to_string().contains("incompatible bridge store format"))
@@ -2397,47 +2453,29 @@ mod tests {
         index: usize,
         window: u32,
     ) -> (VrpcService<S>, PendingCoin, Vec<u8>) {
-        let seed = IDSeed([5; 32]);
-        let (id, state) = genesis_account_state_at(seed, StateRoot::genesis());
-        let mut account = Mock {
-            uniqueness_window: window,
-        }
-        .genesis(seed.salt(), state, 0)
-        .unwrap();
-        for coin in coins {
-            account.state.sent = account.state.sent.append(&coin.outgoing_leaf());
-        }
-        refresh_account_stub(&mut account);
         vrpc.ingest_block(1, [bundle(&[sigil(1_000_000)])]);
-        let range = vrpc
-            .range_non_inclusion(Nullifier::from(account.state.pubkey), &StateRoot::genesis())
-            .expect("a real range within retention");
-        let signed = id
-            .genesis_privkey()
-            .sign_account_state(&account.state.commit(7), range.root.digest());
-        let ancestry = vrpc
-            .root_consistency_between(&account.state.ledger_state, &range.root)
-            .unwrap();
-        let prepared = Mock {
-            uniqueness_window: window,
-        }
-        .prepare_sigil(
-            &account,
-            7,
-            signed,
-            range.root,
-            &range.range,
-            &ancestry.proof,
-        )
-        .unwrap();
-        let pending = PendingCoin {
-            prepared,
-            coin: coins[index],
-            index: index as u64,
-            opening: sent_coin_opening(coins, index).expect("in range"),
-            receipt: publisher().receipt(&signed),
-        };
+        let pending = pending_at(&vrpc, IDSeed([5; 32]), coins, index, window);
+        let signed = pending.sigil;
         (vrpc, pending, bundle(&[signed]))
+    }
+
+    /// The pending coin for `coins[index]` of the genesis account of
+    /// `seed`, proved under `window`, its sigil anchored at `vrpc`'s tip
+    /// ([`glass_core::testing::pending_coins`]). One key and one pending
+    /// tree whatever the tip, so a later call re-signs the same coins.
+    fn pending_at<S: SigilStore>(
+        vrpc: &VrpcService<S>,
+        seed: IDSeed,
+        coins: &[Coin],
+        index: usize,
+        window: u32,
+    ) -> PendingCoin {
+        let tip = {
+            let ledger = vrpc.ledger().lock().unwrap();
+            ledger.ledger_ref_of(&ledger.root()).unwrap()
+        };
+        glass_core::testing::pending_coins(seed, coins, window, tip, &publisher())
+            .swap_remove(index)
     }
 
     #[test]
@@ -2445,7 +2483,7 @@ mod tests {
         let (_, coin) = withdrawal(p2wpkh(47), 47, 5_000, 47);
         for competitor_at_deadline in [true, false] {
             let (mut vrpc, pending, _) = sender(&[coin], 0);
-            let (id, _) = genesis_account_at(IDSeed([5u8; 32]), StateRoot::genesis());
+            let (id, _) = genesis_account_at(IDSeed([5u8; 32]), LedgerRef::genesis());
             let deadline = 1 + vrpc.max_anchor_age();
             let competitor = |vrpc: &mut FullVrpc, height| {
                 let root = vrpc.ledger().lock().unwrap().root();
@@ -2531,7 +2569,7 @@ mod tests {
             assert_eq!(vrpc.ingest_block(height, [bundle(&[filler])]).accepted, 1);
         }
         let root = vrpc.ledger().lock().unwrap().root();
-        let (id, _) = genesis_account_at(IDSeed([5; 32]), StateRoot::genesis());
+        let (id, _) = genesis_account_at(IDSeed([5; 32]), LedgerRef::genesis());
         let late = id.genesis_privkey().sign_account_state(
             &glass_core::claim::sigil::AccountStateCommitment([7; 32]),
             root.digest(),
@@ -2543,8 +2581,12 @@ mod tests {
         // older history and the tip window includes the late publication.
         assert_eq!(vrpc.ledger().lock().unwrap().first_retained_ordinal(), 2);
         assert!(
-            vrpc::candidate_expiry(vrpc.ledger(), pending.nullifier(), &pending.prepared.end)
-                .is_none()
+            vrpc::candidate_expiry(
+                vrpc.ledger(),
+                pending.nullifier(),
+                &StateRoot(pending.sigil.anchor)
+            )
+            .is_none()
         );
         assert!(matches!(
             pending_outcome(
@@ -2564,7 +2606,7 @@ mod tests {
             salt: [salt; 32],
         };
         let coin = Coin {
-            identifier: [i; 32],
+            seed: [i; 32],
             recipient: opening.commitment(),
             amount: Value(amount),
             anchor: StateRoot::empty(),
@@ -3567,13 +3609,10 @@ mod tests {
             .unwrap();
         let publication = vrpc.inclusion(nullifier).unwrap();
         let root = publication.root;
-        let chain = vrpc
-            .root_consistency_between(&pending.prepared.end, &root)
-            .unwrap()
-            .proof;
-        let proof = pending.complete(publication, root, chain, &MOCK).unwrap();
+        let chain = vrpc.chain(&StateRoot(pending.sigil.anchor), &root);
+        let proof = pending.complete(publication.clone(), chain, &MOCK).unwrap();
         let claim = WithdrawalClaim {
-            handoff: CoinHandoff::Proof(Box::new(proof)),
+            handoff: CoinHandoff::Coin(Box::new(proof)),
             opening,
         };
         let index = PublicationIndex::default();
@@ -3656,36 +3695,16 @@ mod tests {
             salt: [1; 32],
         };
         let amount = Value(5_000);
-        let genesis = StateRoot::genesis();
         let mut vrpc = range_vrpc();
         vrpc.ingest_block(1, [bundle(&[sigil(1_000_000)])]);
 
         let mut claims = Vec::new();
         let mut sigils = Vec::new();
         for seed in [5, 6] {
-            let (id, mut account) = genesis_account_at(IDSeed([seed; 32]), genesis);
-            account.state.mint(amount).unwrap();
-            let mut debited = account.state.clone();
-            let coin = debited.send(opening.commitment(), amount).unwrap();
-            let account = MOCK.send(account, debited, coin).unwrap();
-            let range = vrpc
-                .range_non_inclusion(Nullifier::from(account.state.pubkey), &genesis)
-                .unwrap();
-            let signed = id
-                .genesis_privkey()
-                .sign_account_state(&account.state.commit(7), range.root.digest());
-            let chain = vrpc
-                .root_consistency_between(&genesis, &range.root)
-                .unwrap();
-            let pending = PendingCoin {
-                prepared: MOCK
-                    .prepare_sigil(&account, 7, signed, range.root, &range.range, &chain.proof)
-                    .unwrap(),
-                coin,
-                index: 0,
-                opening: sent_coin_opening(&[coin], 0).unwrap(),
-                receipt: publisher().receipt(&signed),
-            };
+            let (_, account) = genesis_account_at(IDSeed([seed; 32]), LedgerRef::genesis());
+            let coin = account.state.coins_for(&[(opening.commitment(), amount)])[0];
+            let pending = pending_at(&vrpc, IDSeed([seed; 32]), &[coin], 0, B);
+            let signed = pending.sigil;
             claims.push(WithdrawalClaim {
                 handoff: CoinHandoff::Pending(Box::new(pending)),
                 opening: opening.clone(),
@@ -3749,8 +3768,8 @@ mod tests {
     async fn a_pending_claim_whose_sigil_has_a_bad_signature_is_refused() {
         let (opening, coin) = withdrawal(p2wpkh(2), 2, 5_000, 2);
         let (vrpc, mut pending, sigil_bundle) = sender(&[coin], 0);
-        pending.prepared.sigil = glass_core::testing::with_bad_response(pending.prepared.sigil);
-        pending.receipt = publisher().receipt(&pending.prepared.sigil);
+        pending.sigil = glass_core::testing::with_bad_response(pending.sigil);
+        pending.receipt = publisher().receipt(&pending.sigil);
         let nullifier = pending.nullifier();
         let vrpc = Arc::new(Mutex::new(vrpc));
         let index = PublicationIndex::default();
@@ -3782,7 +3801,7 @@ mod tests {
         let (opening, coin) = withdrawal(p2wpkh(1), 1, 5_000, 1);
         let (vrpc, pending, sigil_bundle) = sender(&[coin], 0);
         let nullifier = pending.nullifier();
-        let end_ordinal = pending.prepared.end_ordinal;
+        let end_ordinal = anchor_of(&pending).unwrap().n - 1;
         let max_anchor_age = vrpc.max_anchor_age();
         let vrpc = Arc::new(Mutex::new(vrpc));
         let index = PublicationIndex::default();
@@ -3861,18 +3880,16 @@ mod tests {
                 let chain = vrpc
                     .lock()
                     .await
-                    .root_consistency_between(&pending.prepared.end, &root)
-                    .unwrap()
-                    .proof;
+                    .chain(&StateRoot(pending.sigil.anchor), &root);
                 (**pending)
                     .clone()
-                    .complete(publication, root, chain, &MOCK)
+                    .complete(publication.clone(), chain, &MOCK)
                     .unwrap()
             }
             _ => unreachable!(),
         };
         let proven = WithdrawalClaim {
-            handoff: CoinHandoff::Proof(Box::new(proof)),
+            handoff: CoinHandoff::Coin(Box::new(proof)),
             opening: claim.opening.clone(),
         };
         let paid_log_len = std::fs::metadata(dir.join(LOG_FILE)).unwrap().len();
@@ -3934,15 +3951,11 @@ mod tests {
         let publication = full.inclusion(nullifier).unwrap();
         let original_root = publication.root;
         land(&index, 2, original_root, nullifier);
-        let chain = full
-            .root_consistency_between(&pending.prepared.end, &original_root)
-            .unwrap()
-            .proof;
+        let chain = full.chain(&StateRoot(pending.sigil.anchor), &original_root);
         let completed = pending
             .clone()
             .complete(
-                publication,
-                original_root,
+                publication.clone(),
                 chain,
                 &Mock {
                     uniqueness_window: window.uniqueness_window,
@@ -3958,7 +3971,7 @@ mod tests {
             assert_eq!(pruned_ledger.ingest_block(height, [&payload]).accepted, 1);
         }
         let root = full.ledger().lock().unwrap().root();
-        let (id, _) = genesis_account_at(IDSeed([5; 32]), StateRoot::genesis());
+        let (id, _) = genesis_account_at(IDSeed([5; 32]), LedgerRef::genesis());
         let recurrence = id.genesis_privkey().sign_account_state(
             &glass_core::claim::sigil::AccountStateCommitment([7; 32]),
             root.digest(),
@@ -3997,7 +4010,7 @@ mod tests {
             .unwrap();
         assert_eq!(reopened.settle().await.unwrap().waiting, 1);
         let completed_claim = WithdrawalClaim {
-            handoff: CoinHandoff::Proof(Box::new(completed)),
+            handoff: CoinHandoff::Coin(Box::new(completed)),
             opening,
         };
         assert!(reopened.submit(completed_claim).await.unwrap().new);
@@ -4025,7 +4038,7 @@ mod tests {
         let index = PublicationIndex::default();
         assert_eq!(vrpc.ingest_block(2, [payload]).accepted, 1);
         let nullifier = pending.nullifier();
-        let start = InclusionStart::After(pending.prepared.end);
+        let start = InclusionStart::After(StateRoot(pending.sigil.anchor));
         let root = vrpc.inclusion(nullifier).unwrap().root;
         land(&index, 2, root, nullifier);
         assert_eq!(
@@ -4091,12 +4104,10 @@ mod tests {
         let chain = vrpc
             .lock()
             .await
-            .root_consistency_between(&pending.prepared.end, &root)
-            .unwrap()
-            .proof;
+            .chain(&StateRoot(pending.sigil.anchor), &root);
         let proven = WithdrawalClaim {
-            handoff: CoinHandoff::Proof(Box::new(
-                pending.complete(publication, root, chain, &MOCK).unwrap(),
+            handoff: CoinHandoff::Coin(Box::new(
+                pending.complete(publication.clone(), chain, &MOCK).unwrap(),
             )),
             opening: claim.opening.clone(),
         };
@@ -4132,15 +4143,15 @@ mod tests {
             let mut bad_receipt = claim.clone();
             if let CoinHandoff::Pending(pending) = &mut bad_receipt.handoff {
                 pending.receipt = PublisherKey::new(SecretKey::from_slice(&[8; 32]).unwrap())
-                    .receipt(&pending.prepared.sigil);
+                    .receipt(&pending.sigil);
             }
             assert_eq!(
                 bridge.submit(bad_receipt).await,
                 Err(SubmitError::BadReceipt)
             );
             let mut bad_proof = proven.clone();
-            if let CoinHandoff::Proof(proof) = &mut bad_proof.handoff {
-                proof.sent_count = 0;
+            if let CoinHandoff::Coin(proof) = &mut bad_proof.handoff {
+                proof.publication = None;
             }
             assert_eq!(
                 bridge.submit(bad_proof).await,
@@ -4294,7 +4305,6 @@ mod tests {
             mock: MOCK,
             rejects: false,
             reblind: false,
-            rejects_coins: false,
             refuses_genesis: false,
         };
         let rejecting = Shim {
@@ -4344,35 +4354,16 @@ mod tests {
                 .is_some_and(|inner| inner.is::<ClaimLogOfAnotherVerifier>())
         };
         assert!(matches!(refused, Err(error) if of_another_verifier(&error)));
-        // Its settlement is bound to the coin proof it completed: a verifier
-        // that decides the prepared sigil and opening, but not that proof,
-        // cannot reopen the log either.
-        let coin_rejecting = Shim {
-            rejects_coins: true,
-            ..accepting
-        };
-        let refused = Bridge::open_with_prover(
-            config(1),
-            coin_rejecting,
-            ledger.clone(),
-            index.clone(),
-            Some(&dir),
-        )
-        .await;
-        assert!(matches!(refused, Err(error) if of_another_verifier(&error)));
 
         // Nor does a bridge sign a payout for a claim its prover has since
-        // come to reject, the completed coin proof included ([`Bridge::pay`]
-        // signs only claims that `decided`).
+        // come to reject ([`Bridge::pay`] signs only claims that `decided`).
         let accepted = Bridge::open_with_prover(config(1), accepting, ledger, index, Some(&dir))
             .await
             .unwrap();
         let record = accepted.record(&claim.key()).unwrap();
         assert!(record.completed.is_some());
         assert!(record.decided(&accepting, accepted.uniqueness_window));
-        for prover in [rejecting, coin_rejecting] {
-            assert!(!record.decided(&prover, accepted.uniqueness_window));
-        }
+        assert!(!record.decided(&rejecting, accepted.uniqueness_window));
         drop(accepted);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -4385,13 +4376,10 @@ mod tests {
         vrpc.ingest_block(2, [sigil_bundle]);
         let publication = vrpc.inclusion(nullifier).unwrap();
         let root = publication.root;
-        let chain = vrpc
-            .root_consistency_between(&pending.prepared.end, &root)
-            .unwrap()
-            .proof;
+        let chain = vrpc.chain(&StateRoot(pending.sigil.anchor), &root);
         let proof = pending
             .clone()
-            .complete(publication, root, chain, &MOCK)
+            .complete(publication.clone(), chain, &MOCK)
             .unwrap();
         let index = PublicationIndex::default();
         land(&index, 2, root, nullifier);
@@ -4402,7 +4390,7 @@ mod tests {
             .await
             .unwrap();
         let claim = WithdrawalClaim {
-            handoff: CoinHandoff::Proof(Box::new(proof)),
+            handoff: CoinHandoff::Coin(Box::new(proof)),
             opening,
         };
         assert_eq!(
@@ -4416,14 +4404,14 @@ mod tests {
             .await
             .unwrap();
         let mut wrong_pending = pending;
-        wrong_pending.prepared.uniqueness_window = B + 1;
+        wrong_pending.coin.prepared.uniqueness_window = B + 1;
         let wrong_pending = WithdrawalClaim {
             handoff: CoinHandoff::Pending(Box::new(wrong_pending)),
             opening: claim.opening.clone(),
         };
         let mut wrong_proof = claim.clone();
-        if let CoinHandoff::Proof(proof) = &mut wrong_proof.handoff {
-            proof.uniqueness_window = B + 1;
+        if let CoinHandoff::Coin(proof) = &mut wrong_proof.handoff {
+            proof.prepared.uniqueness_window = B + 1;
         }
         for wrong in [wrong_pending, wrong_proof] {
             assert_eq!(
@@ -4431,39 +4419,34 @@ mod tests {
                 Err(SubmitError::Claim(ClaimError::HandoffRejected))
             );
         }
-        // The current PCD stub permits a self-consistent proof at genesis,
-        // which has no complete carrier evidence. Such a claim must not
-        // occupy this leaf forever: a later valid completed proof replaces it.
+        // The current PCD stub permits a sender's state holding a
+        // finalisation published at genesis, whose coin has no complete
+        // carrier evidence. Such a claim must not occupy this leaf forever:
+        // a later valid completed proof replaces it.
         let mut without_evidence = claim.clone();
-        if let CoinHandoff::Proof(proof) = &mut without_evidence.handoff {
-            proof.anchor = StateRoot::genesis();
+        if let CoinHandoff::Coin(proof) = &mut without_evidence.handoff {
+            let finalisation = glass_core::account::Finalisation {
+                pending: proof.prepared.statement.pending(),
+                published: LedgerRef::genesis(),
+            };
+            let mut finalisations = Finalisations::default();
+            finalisations.append(finalisation.leaf());
+            let (_, mut sender) = genesis_account_at(IDSeed([5; 32]), LedgerRef::genesis());
+            sender.state.finalisations = finalisations.frontier();
+            refresh_account_stub(&mut sender);
+            let witness = PrepareWitness::Finalised {
+                finalisation,
+                opening: finalisations.get_inclusion_proof(&0).unwrap(),
+            };
+            proof.prepared = MOCK.prepare(&sender, &witness, SEED).unwrap();
+            proof.publication = None;
         }
         bridge.submit(without_evidence.clone()).await.unwrap();
-        let initial_len = std::fs::metadata(dir.join(LOG_FILE)).unwrap().len();
-        let mut equivalent = without_evidence.clone();
-        if let CoinHandoff::Proof(proof) = &mut equivalent.handoff {
-            proof.sent_count += 1;
-        }
-        assert!(
-            equivalent
-                .verify(&WithdrawalPolicy::default(), &MOCK)
-                .is_ok()
-        );
-        assert!(bridge.submit(equivalent).await.is_err());
-        assert_eq!(
-            std::fs::metadata(dir.join(LOG_FILE)).unwrap().len(),
-            initial_len
-        );
         assert_eq!(bridge.settle().await.unwrap().waiting, 1);
         assert!(bridge.submit(claim.clone()).await.unwrap().new);
         let repaired_len = std::fs::metadata(dir.join(LOG_FILE)).unwrap().len();
-        let mut equivalent = claim.clone();
-        if let CoinHandoff::Proof(proof) = &mut equivalent.handoff {
-            proof.sent_count += 1;
-        }
         for _ in 0..4 {
             assert!(bridge.submit(without_evidence.clone()).await.is_err());
-            assert!(bridge.submit(equivalent.clone()).await.is_err());
             assert!(!bridge.submit(claim.clone()).await.unwrap().new);
         }
         assert_eq!(
@@ -4486,8 +4469,8 @@ mod tests {
 
         // Someone else's receipt.
         let mut forged = pending.clone();
-        forged.receipt = PublisherKey::new(SecretKey::from_slice(&[8u8; 32]).unwrap())
-            .receipt(&pending.prepared.sigil);
+        forged.receipt =
+            PublisherKey::new(SecretKey::from_slice(&[8u8; 32]).unwrap()).receipt(&pending.sigil);
         let claim = WithdrawalClaim {
             handoff: CoinHandoff::Pending(Box::new(forged)),
             opening: opening.clone(),
@@ -4581,66 +4564,17 @@ mod tests {
         assert!(bridge.submit(least).await.unwrap().new);
     }
 
-    /// Regression: the ordinal of a pending coin's exclusion root is this
-    /// ledger's to say. Nothing in the handoff binds the stated one (the
-    /// receipt is over the sigil, whose anchor is the root's digest), so it
-    /// used to be taken on trust: one receipt's holder could resubmit the
-    /// claim at ever higher ordinals, each a "later" replacement appended to
-    /// the log, and at `u64::MAX` a claim that never lands never expired.
+    /// A pending coin's anchor is the root its sigil signs, which binds the
+    /// anchor's block count: when it can land is counted in this ledger, so
+    /// a bridge whose ledger never had the anchor refuses it.
     #[tokio::test]
-    async fn a_pending_claims_ordinal_is_its_exclusion_roots_in_this_ledger() {
+    async fn a_pending_claim_anchored_where_this_ledger_never_was_is_refused() {
         let (opening, coin) = withdrawal(p2wpkh(23), 23, 5_000, 23);
         let (vrpc, pending, _) = sender(&[coin], 0);
-        let stated = pending.prepared.end_ordinal;
-        let claim_at = |ordinal: u64| {
-            let mut pending = pending.clone();
-            pending.prepared.end_ordinal = ordinal;
-            WithdrawalClaim {
-                handoff: CoinHandoff::Pending(Box::new(pending)),
-                opening: opening.clone(),
-            }
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending)),
+            opening,
         };
-        let honest = claim_at(stated);
-        // Every one of them verifies as a handoff and carries the receipt.
-        assert_eq!(
-            claim_at(u64::MAX).verify(&WithdrawalPolicy::default(), &MOCK),
-            Ok(())
-        );
-        let dir = temp_dir("stated-ordinal");
-        let vrpc = Arc::new(Mutex::new(vrpc));
-        let bridge = Bridge::open(
-            config(1),
-            vrpc.clone(),
-            PublicationIndex::default(),
-            Some(&dir),
-        )
-        .await
-        .unwrap();
-        let claimed = || {
-            std::fs::read_to_string(dir.join(LOG_FILE))
-                .unwrap()
-                .lines()
-                .filter(|line| line.contains(r#""event":"claimed""#))
-                .count()
-        };
-
-        assert_eq!(
-            bridge.submit(claim_at(u64::MAX)).await,
-            Err(SubmitError::WrongOrdinal)
-        );
-        assert!(bridge.records().is_empty());
-        assert!(bridge.submit(honest.clone()).await.unwrap().new);
-        for later in [stated + 1, stated + 2, u64::MAX] {
-            assert_eq!(
-                bridge.submit(claim_at(later)).await,
-                Err(SubmitError::WrongOrdinal),
-                "one receipt admits one claim, not a replacement per ordinal"
-            );
-        }
-        assert_eq!(bridge.record(&honest.key()).unwrap().claim, honest);
-        assert_eq!(claimed(), 1);
-
-        // A root this ledger has not had has no ordinal here.
         let behind = Bridge::open(
             config(1),
             Arc::new(Mutex::new(range_vrpc())),
@@ -4650,36 +4584,18 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            behind.submit(honest.clone()).await,
+            behind.submit(claim.clone()).await,
             Err(SubmitError::UnknownEnd)
         );
-
-        // A claim held from a log written before the check expires by the
-        // ledger's ordinal for its root, not by the one it states.
-        let (old_opening, old_coin) = withdrawal(p2wpkh(24), 24, 5_000, 24);
-        let (_, mut old_pending, _) = sender(&[old_coin], 0);
-        old_pending.prepared.end_ordinal = u64::MAX;
-        let old = WithdrawalClaim {
-            handoff: CoinHandoff::Pending(Box::new(old_pending)),
-            opening: old_opening,
-        };
-        hold(&bridge, &old);
-        let a = glass_core::parameters::MAX_ANCHOR_AGE;
-        for height in 2..(a + 10) {
-            let mut vrpc = vrpc.lock().await;
-            let root = vrpc.ledger().lock().unwrap().root();
-            vrpc.ingest_block(
-                height,
-                [bundle(&[sigil_anchored(u128::from(height) * 1_000, root)])],
-            );
-        }
-        let mut expired = bridge.settle().await.unwrap().expired;
-        expired.sort_unstable();
-        let mut both = vec![honest.key(), old.key()];
-        both.sort_unstable();
-        assert_eq!(expired, both);
-        drop(bridge);
-        std::fs::remove_dir_all(dir).unwrap();
+        let bridge = Bridge::open(
+            config(1),
+            Arc::new(Mutex::new(vrpc)),
+            PublicationIndex::default(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(bridge.submit(claim).await.unwrap().new);
     }
 
     /// Regression: `GET /payouts` is read by anyone, and used to list each
@@ -4978,34 +4894,8 @@ mod tests {
                         [bundle(&[sigil_anchored(90_000 + u128::from(height), root)])],
                     );
                 }
-                let (id, mut account) = genesis_account_at(IDSeed([5; 32]), StateRoot::genesis());
-                account.state.sent = account.state.sent.append(&coin.outgoing_leaf());
-                refresh_account_stub(&mut account);
-                let range = vrpc
-                    .range_non_inclusion(old.nullifier(), &StateRoot::genesis())
-                    .unwrap();
-                let signed = id
-                    .genesis_privkey()
-                    .sign_account_state(&account.state.commit(7), range.root.digest());
-                let ancestry = vrpc
-                    .root_consistency_between(&StateRoot::genesis(), &range.root)
-                    .unwrap();
-                let new = PendingCoin {
-                    prepared: MOCK
-                        .prepare_sigil(
-                            &account,
-                            7,
-                            signed,
-                            range.root,
-                            &range.range,
-                            &ancestry.proof,
-                        )
-                        .unwrap(),
-                    coin,
-                    index: 0,
-                    opening: old.opening.clone(),
-                    receipt: publisher().receipt(&signed),
-                };
+                let new = pending_at(&vrpc, IDSeed([5; 32]), &[coin], 0, B);
+                let signed = new.sigil;
                 assert_eq!(new.nullifier(), old.nullifier());
                 let vrpc = Arc::new(Mutex::new(vrpc));
                 let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir))
@@ -5052,15 +4942,10 @@ mod tests {
                     }
                     let publication = vrpc.lock().await.inclusion(new.nullifier()).unwrap();
                     let root = publication.root;
-                    let chain = vrpc
-                        .lock()
-                        .await
-                        .root_consistency_between(&new.prepared.end, &root)
-                        .unwrap()
-                        .proof;
-                    replacement.handoff = CoinHandoff::Proof(Box::new(
+                    let chain = vrpc.lock().await.chain(&StateRoot(new.sigil.anchor), &root);
+                    replacement.handoff = CoinHandoff::Coin(Box::new(
                         new.clone()
-                            .complete(publication, root, chain, &MOCK)
+                            .complete(publication.clone(), chain, &MOCK)
                             .unwrap(),
                     ));
                     land(&index, replacement_height, root, new.nullifier());
@@ -5111,7 +4996,7 @@ mod tests {
     async fn a_live_bridge_accepts_the_replacement_at_the_consensus_stale_boundary() {
         let (opening, coin) = withdrawal(p2wpkh(21), 21, 5_000, 21);
         let (vrpc, old, _) = sender(&[coin], 0);
-        let end_ordinal = old.prepared.end_ordinal;
+        let end_ordinal = anchor_of(&old).unwrap().n - 1;
         let max_anchor_age = vrpc.max_anchor_age();
         let old_claim = WithdrawalClaim {
             handoff: CoinHandoff::Pending(Box::new(old.clone())),
@@ -5150,38 +5035,8 @@ mod tests {
             "bridge expires the claim once canonical history covers the last admissible block"
         );
         // The wallet proves the old sigil dead and signs the same state afresh.
-        let (id, mut account) = genesis_account_at(IDSeed([5; 32]), StateRoot::genesis());
-        account.state.sent = account.state.sent.append(&coin.outgoing_leaf());
-        refresh_account_stub(&mut account);
-        let (signed, new) = {
-            let v = vrpc.lock().await;
-            let range = v
-                .range_non_inclusion(old.nullifier(), &StateRoot::genesis())
-                .unwrap();
-            let signed = id
-                .genesis_privkey()
-                .sign_account_state(&account.state.commit(7), range.root.digest());
-            let ancestry = v
-                .root_consistency_between(&StateRoot::genesis(), &range.root)
-                .unwrap();
-            let new = PendingCoin {
-                prepared: MOCK
-                    .prepare_sigil(
-                        &account,
-                        7,
-                        signed,
-                        range.root,
-                        &range.range,
-                        &ancestry.proof,
-                    )
-                    .unwrap(),
-                coin,
-                index: 0,
-                opening: old.opening.clone(),
-                receipt: publisher().receipt(&signed),
-            };
-            (signed, new)
-        };
+        let new = pending_at(&*vrpc.lock().await, IDSeed([5; 32]), &[coin], 0, B);
+        let signed = new.sigil;
         let replacement = WithdrawalClaim {
             handoff: CoinHandoff::Pending(Box::new(new.clone())),
             opening: opening.clone(),
@@ -5199,19 +5054,14 @@ mod tests {
         let settled = bridge.settle().await.unwrap();
         assert_eq!(settled.recorded, vec![old_claim.key()]);
         // The replacement finalised this coin: its completed proof verifies.
-        let chain = vrpc
-            .lock()
-            .await
-            .root_consistency_between(&new.prepared.end, &root)
-            .unwrap()
-            .proof;
+        let chain = vrpc.lock().await.chain(&StateRoot(new.sigil.anchor), &root);
         let proof = new
             .clone()
-            .complete(publication, root, chain, &MOCK)
+            .complete(publication.clone(), chain, &MOCK)
             .unwrap();
-        assert!(MOCK.verify_coin(&proof));
+        assert!(proof.check(&MOCK).is_ok());
         let proven = WithdrawalClaim {
-            handoff: CoinHandoff::Proof(Box::new(proof)),
+            handoff: CoinHandoff::Coin(Box::new(proof)),
             opening,
         };
         for claim in [proven, replacement] {
@@ -5286,34 +5136,8 @@ mod tests {
                         [bundle(&[sigil_anchored(90_000 + u128::from(height), root)])],
                     );
                 }
-                let (id, mut account) = genesis_account_at(IDSeed([5; 32]), StateRoot::genesis());
-                account.state.sent = account.state.sent.append(&coin.outgoing_leaf());
-                refresh_account_stub(&mut account);
-                let range = vrpc
-                    .range_non_inclusion(old.nullifier(), &StateRoot::genesis())
-                    .unwrap();
-                let signed = id
-                    .genesis_privkey()
-                    .sign_account_state(&account.state.commit(7), range.root.digest());
-                let ancestry = vrpc
-                    .root_consistency_between(&StateRoot::genesis(), &range.root)
-                    .unwrap();
-                let new = PendingCoin {
-                    prepared: MOCK
-                        .prepare_sigil(
-                            &account,
-                            7,
-                            signed,
-                            range.root,
-                            &range.range,
-                            &ancestry.proof,
-                        )
-                        .unwrap(),
-                    coin,
-                    index: 0,
-                    opening: old.opening.clone(),
-                    receipt: publisher().receipt(&signed),
-                };
+                let new = pending_at(&vrpc, IDSeed([5; 32]), &[coin], 0, B);
+                let signed = new.sigil;
                 let vrpc = Arc::new(Mutex::new(vrpc));
                 // The original policy admits and acknowledges the claim.
                 let bridge = Bridge::open(config(1), vrpc.clone(), index.clone(), Some(&dir))
@@ -5345,15 +5169,10 @@ mod tests {
                     opening: opening.clone(),
                 };
                 if completed {
-                    let chain = vrpc
-                        .lock()
-                        .await
-                        .root_consistency_between(&new.prepared.end, &root)
-                        .unwrap()
-                        .proof;
-                    replacement.handoff = CoinHandoff::Proof(Box::new(
+                    let chain = vrpc.lock().await.chain(&StateRoot(new.sigil.anchor), &root);
+                    replacement.handoff = CoinHandoff::Coin(Box::new(
                         new.clone()
-                            .complete(publication, root, chain, &MOCK)
+                            .complete(publication.clone(), chain, &MOCK)
                             .unwrap(),
                     ));
                 }

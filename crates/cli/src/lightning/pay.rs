@@ -414,5 +414,5 @@ impl Payouts {
 /// it all the same, and an operator settling a pause can tell which coin a
 /// payout LND holds was for.
 pub(super) fn tag(coin: &Digest) -> Digest {
-    hash_bytes(&[&b"glass lightning payout"[..], &coin[..]].concat())
+    hash(Untagged, &[b"glass lightning payout", coin])
 }

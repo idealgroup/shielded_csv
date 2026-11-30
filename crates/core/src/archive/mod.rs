@@ -5,7 +5,7 @@
 //! [`Ledger<Archival>`] with *unbounded* retention, so it answers the
 //! long-range questions no pruned node can:
 //! - full-history **inclusion** — "was this nullifier *ever* accepted?" (a
-//!   block-tree path plus a history-MMR path, however old the sigil), and
+//!   block-tree path plus a history-tree path, however old the sigil), and
 //! - **non-inclusion over any gap** — the client root-update path once an
 //!   anchor is older than the vRPC's retention `B'`
 //!   ([`Archive::range_non_inclusion`]).
@@ -37,7 +37,7 @@ pub struct Archive {
 impl Archive {
     /// An in-memory archive (loses its history on exit). `uniqueness_window` is
     /// the consensus window `B` — the archive runs the same `B` as every node
-    /// (so its SMT root and replay behaviour match), but retains all history.
+    /// (so its window root and replay behaviour match), but retains all history.
     pub fn new(uniqueness_window: u32) -> Self {
         Self::with_config(LedgerConfig::unbounded_retention(uniqueness_window))
     }
@@ -128,6 +128,17 @@ impl Archive {
         crate::vrpc::range_non_inclusion(&self.ledger, nullifier, anchor, None)
     }
 
+    /// [`Self::range_non_inclusion`] of at most `max_tiles` tiles (see
+    /// [`FullVrpc::range_non_inclusion_capped`](crate::vrpc::FullVrpc::range_non_inclusion_capped)).
+    pub fn range_non_inclusion_capped(
+        &self,
+        nullifier: Nullifier,
+        anchor: &StateRoot,
+        max_tiles: std::num::NonZeroUsize,
+    ) -> Option<RangeNonInclusionResponse> {
+        crate::vrpc::range_non_inclusion_to_tip(&self.ledger, nullifier, anchor, Some(max_tiles))
+    }
+
     /// [`Self::range_non_inclusion`] ending at, and verifying under, the
     /// root `end` (see
     /// [`FullVrpc::range_non_inclusion_as_of`](crate::vrpc::FullVrpc::range_non_inclusion_as_of)).
@@ -172,7 +183,7 @@ impl Archive {
 
 /// The archive's query API — what its HTTP server serves. Implemented by the
 /// standalone [`Archive`] and by a `FullVrpc`: a full ledger carries the
-/// same MMR the archive would maintain, so a node running both services
+/// same history tree the archive would maintain, so a node running both services
 /// answers vRPC *and* archive queries from one shared ledger.
 pub trait ArchiveApi {
     /// A complete inclusion response for `nullifier` against
@@ -282,7 +293,7 @@ mod tests {
     fn rejects_replays_within_the_window_like_a_full_node() {
         // A re-published sigil within the window B must not be appended a
         // second time, so the archive's root matches a full node's (the
-        // archive IS a full-state node — it rejects via its own SMT).
+        // archive IS a full-state node — it rejects via its own window).
         let mut archive = archive(); // B = 4
         let mut full = crate::ledger::Ledger::<crate::ledger::Archival>::new_for_testing(
             crate::ledger::LedgerConfig::new(4),
@@ -332,10 +343,14 @@ mod tests {
 
         let response = archive.inclusion(sigil(1).nullifier()).unwrap();
         assert!(response.verify(&sigil(1).nullifier()));
-        // The response opens the leaf the ledger actually appended.
+        // The response opens the record of the sigil the ledger accepted.
         assert_eq!(
-            response.inclusion.record.inclusion_leaf(),
-            sigil(1).inclusion_leaf(&crate::testing::test_publisher().public())
+            response.inclusion.record,
+            crate::ledger::sigil_log::SigilRecord::of(
+                &sigil(1),
+                crate::ledger::LedgerRef::genesis(),
+                crate::testing::test_publisher().public()
+            )
         );
 
         // A server cannot pair the genuine nullifier + Merkle path with a

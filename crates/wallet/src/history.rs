@@ -21,7 +21,7 @@ pub enum Direction {
 /// Where a transfer stands. A received coin is `Confirmed` at once: it is
 /// credited only against a verified proof (a coin pending its sigil is kept
 /// apart, in [`Wallet::incoming`](crate::Wallet::incoming), until then). A
-/// sent payment starts `Pending` (the coin is in `sentCoins`, its
+/// sent payment starts `Pending` (the coin is in the pending tree, its
 /// finalisation not yet accepted by the publisher), becomes `Published` once
 /// the publisher holds the sigil that finalises it, `L2Confirmed` once a
 /// publication proof for that sigil verifies under a validator-attested root,

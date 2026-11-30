@@ -4,8 +4,8 @@
 //! For coins:
 //! - resource: value
 //!     - claim: Coin
-//!         - validityProof: coin proof
-//!         - nullifier: Coin.identifier
+//!         - validityProof: the sender's prepare proof
+//!         - nullifier: Coin::id
 //!         - uniquenessProof: relative to account
 //!
 //! For accounts:

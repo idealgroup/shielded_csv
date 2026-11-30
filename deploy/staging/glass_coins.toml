@@ -95,9 +95,9 @@ min_value = 800
 max_value = 20000
 scripts = ["p2wpkh", "p2wsh", "p2tr"]
 # One directory per bridge store format: the bridge refuses a store of
-# another format, even an empty one. Format 4 starts in bridge-v4; the
-# stores of formats 1 to 3 stay in bridge-v1 to bridge-v3, untouched.
-data_dir = "/var/lib/glass-faucet-test/bridge-v4"
+# another format, even an empty one. Format 5 starts in bridge-v5; the
+# stores of formats 1 to 4 stay in bridge-v1 to bridge-v4, untouched.
+data_dir = "/var/lib/glass-faucet-test/bridge-v5"
 
 # A withdrawal takes a token, and a public post earns a batch of them. Posts
 # are looked up at the stand-in for X the host runs

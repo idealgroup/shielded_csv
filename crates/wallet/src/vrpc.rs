@@ -8,6 +8,8 @@
 //! it to relay; a caller has the root attested by the validator it pins
 //! either way ([`crate::validator::ValidatorClient::attest_relayed`]).
 
+use std::num::NonZeroU32;
+
 use crate::rpc::{BlockPublications, HttpClient, PublicationLocation};
 use crate::transport::SharedTransport;
 use glass_core::claim::sigil::Nullifier;
@@ -98,20 +100,23 @@ impl VrpcClient {
     /// nullifier-bearing block from the account anchor root `anchor` to the
     /// tip (`GET /non-inclusion-range/{hex}/{anchor}`). `Ok(None)` if the
     /// anchor is not in the vRPC's history or an older hop is pruned beyond
-    /// its retention (HTTP 404) — the caller falls back to an archive. The
-    /// response verifies under the root it names via
-    /// [`RangeNonInclusionResponse::verify`].
+    /// its retention (HTTP 404) — the caller falls back to an archive. With
+    /// `max_tiles`, at most that many tiles (`?max_tiles=`): a range the tip
+    /// is further than that ends at an earlier root. The response verifies
+    /// under the root it names via [`RangeNonInclusionResponse::verify`].
     pub async fn range_non_inclusion(
         &self,
         nullifier: &Nullifier,
         anchor: &StateRoot,
+        max_tiles: Option<NonZeroU32>,
     ) -> Result<Option<AttestedResponse<RangeNonInclusionResponse>>, ClientError> {
         self.http
             .get_attested_optional(
                 &format!(
-                    "non-inclusion-range/{}/{}",
+                    "non-inclusion-range/{}/{}{}",
                     hex::encode(nullifier.0),
-                    hex::encode(anchor.digest())
+                    hex::encode(anchor.digest()),
+                    max_tiles.map_or(String::new(), |max| format!("?max_tiles={max}")),
                 ),
                 &self.consensus,
             )
@@ -324,7 +329,7 @@ mod tests {
         // The range from the start of history to the tip round-trips and
         // verifies for the caller's known window B = 4.
         let response = client
-            .range_non_inclusion(&fresh, &empty)
+            .range_non_inclusion(&fresh, &empty, None)
             .await
             .unwrap()
             .unwrap()
@@ -333,7 +338,7 @@ mod tests {
         // An anchor the ledger never had is out of range → 404 (None).
         assert!(
             client
-                .range_non_inclusion(&fresh, &StateRoot([9u8; 32]))
+                .range_non_inclusion(&fresh, &StateRoot([9u8; 32]), NonZeroU32::new(1))
                 .await
                 .unwrap()
                 .is_none()
@@ -341,11 +346,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn root_consistency_round_trips_and_advances_a_wallet_anchor() {
-        use crate::Wallet;
+    async fn root_consistency_round_trips_and_chains_two_roots() {
+        use glass_core::ledger::accumulator::{AppendOnlyAccumulator, History};
 
-        // A vRPC at 3 nullifier-bearing blocks, and a wallet anchored to the
-        // root as of block 1.
+        // A vRPC at 3 nullifier-bearing blocks.
         let mut vrpc = Vrpc::new_for_testing(VrpcConfig {
             uniqueness_window: 2,
             max_anchor_age: glass_core::parameters::MAX_ANCHOR_AGE,
@@ -357,15 +361,6 @@ mod tests {
         vrpc.ingest_block(3, [bundle(&[sigil(3)])]);
         let root_at_3 = vrpc.non_inclusion(sigil(99).nullifier()).root;
 
-        let mut rng: rand::rngs::StdRng = rand::make_rng();
-        let mut wallet = Wallet::generate(&mut rng);
-        let from_genesis = vrpc
-            .root_consistency_between(&StateRoot::genesis(), &root_at_1)
-            .unwrap();
-        wallet
-            .update_ledger_state(root_at_1, &from_genesis.proof)
-            .unwrap();
-
         let base = spawn_router(server::router(
             Arc::new(Mutex::new(vrpc)),
             Default::default(),
@@ -374,17 +369,18 @@ mod tests {
         .await;
         let client = VrpcClient::new(base, Consensus::new(MAX_ANCHOR_AGE, 2));
 
-        // Fetch the consistency proof over HTTP and advance the wallet's anchor
-        // to the block-3 root — a genuine append-only successor.
+        // Fetch the consistency proof over HTTP: the block-3 root is a
+        // genuine append-only successor of the block-1 root.
         let consistency = client
             .root_consistency_between(&root_at_1, &root_at_3)
             .await
             .unwrap()
             .unwrap();
-        wallet
-            .update_ledger_state(root_at_3, &consistency.proof)
-            .unwrap();
-        assert_eq!(wallet.ledger_state(), root_at_3);
+        assert!(History::verify_consistency(
+            &root_at_3.digest(),
+            &root_at_1.digest(),
+            &consistency.proof
+        ));
 
         // A caller that takes only a short extension is refused a longer
         // one rather than sent it.
@@ -413,11 +409,10 @@ mod tests {
 
         // A forged target root the proof does not attest is refused.
         let forged = StateRoot([9u8; 32]);
-        assert!(
-            wallet
-                .clone()
-                .update_ledger_state(forged, &consistency.proof)
-                .is_err()
-        );
+        assert!(!History::verify_consistency(
+            &forged.digest(),
+            &root_at_1.digest(),
+            &consistency.proof
+        ));
     }
 }

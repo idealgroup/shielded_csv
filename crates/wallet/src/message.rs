@@ -8,7 +8,7 @@
 
 use glass_core::claim::coin::CoinHandoff;
 use glass_core::courier::{ENC_BYTES, Purpose, envelope_info, open, seal, tagged_hash};
-use glass_core::hash::{Digest, hash_bytes};
+use glass_core::hash::{Digest, Untagged, hash};
 use glass_core::parameters::NetworkId;
 use glass_core::relations::{AccountProver, Mock};
 use glass_core::resource::id::{MailboxId, MailboxOpening, PrivateKey, PublicKey};
@@ -325,7 +325,7 @@ fn introduction_digest(card: &PaymentRequest, request: Option<&PaymentRequest>) 
         Some(request) => Some(text(request)?),
         None => None,
     };
-    Some(hash_bytes(&wire::encode(&(text(card)?, request))))
+    Some(hash(Untagged, &[&wire::encode(&(text(card)?, request))]))
 }
 
 /// What a carded handoff's attribution commits to: its handoff and card.
@@ -333,10 +333,13 @@ fn carded_handoff_digest<P: AccountProver>(
     handoff: &CoinHandoff<P>,
     card: &PaymentRequest,
 ) -> Option<Digest> {
-    Some(hash_bytes(&wire::encode(&(
-        hash_bytes(&wire::encode(handoff)),
-        card.encode().ok()?,
-    ))))
+    Some(hash(
+        Untagged,
+        &[&wire::encode(&(
+            hash(Untagged, &[&wire::encode(handoff)]),
+            card.encode().ok()?,
+        ))],
+    ))
 }
 
 /// Whether `attribution` shows that the holder of the key of `card` sent
@@ -396,7 +399,7 @@ fn attributed_handoff<P: AccountProver>(
         &to.key,
         Some(sender),
         info,
-        &hash_bytes(&wire::encode(&handoff)),
+        &hash(Untagged, &[&wire::encode(&handoff)]),
         rng,
     );
     CourierMessage::AttributedHandoff {
@@ -413,7 +416,7 @@ fn verifies_handoff_attribution<P: AccountProver>(
     attribution: &[u8],
 ) -> bool {
     open(key, Some(sender), info, attribution)
-        .is_some_and(|digest| digest == hash_bytes(&wire::encode(handoff)))
+        .is_some_and(|digest| digest == hash(Untagged, &[&wire::encode(handoff)]))
 }
 
 /// The message `envelope` holds for the wallet whose mailbox key is `key`,
@@ -617,9 +620,6 @@ impl std::str::FromStr for DetachedHandoff {
 mod tests {
     use super::*;
     use crate::request::Chain;
-    use glass_core::claim::coin::{Coin, CoinAccumulatorRoot};
-    use glass_core::ledger::{StateRoot, accumulator::Accumulator, mmr::MmrAccumulator};
-    use glass_core::relations::coin::{CoinProof, CoinRelationProof};
     use glass_core::resource::id::IDSeed;
     use glass_core::resource::value::Value;
 
@@ -641,24 +641,8 @@ mod tests {
     }
 
     fn handoff() -> CoinHandoff {
-        let coin = Coin {
-            identifier: [1; 32],
-            recipient: card(1).0.opening.address(),
-            amount: Value(3),
-            anchor: StateRoot::empty(),
-        };
-        let mut mmr = MmrAccumulator::new();
-        mmr.append(coin.outgoing_leaf());
-        CoinHandoff::Proof(Box::new(CoinProof {
-            coin,
-            index: 0,
-            opening: mmr.inclusion_proof_as_of(0, 1).unwrap(),
-            sent_root: CoinAccumulatorRoot(mmr.get_root()),
-            sent_count: 1,
-            anchor: StateRoot([3; 32]),
-            uniqueness_window: glass_core::parameters::UNIQUENESS_WINDOW,
-            proof: CoinRelationProof,
-        }))
+        let payment = glass_core::testing::payment(&[(card(1).0.opening.address(), Value(3))]);
+        CoinHandoff::Coin(Box::new(payment.coin(0)))
     }
 
     #[test]
@@ -874,14 +858,14 @@ mod tests {
             &other_key.derive_pubkey(),
             &handoff
         ));
-        let CoinHandoff::Proof(mut altered) = handoff else {
+        let CoinHandoff::Coin(mut altered) = handoff else {
             unreachable!();
         };
         altered.coin.amount = Value(4);
         assert!(!verifies(
             recipient.mailbox(),
             &sender,
-            &CoinHandoff::Proof(altered)
+            &CoinHandoff::Coin(altered)
         ));
     }
 

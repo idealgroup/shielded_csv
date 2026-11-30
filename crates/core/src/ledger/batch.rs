@@ -27,6 +27,7 @@ use crate::claim::sigil::{
     verify_aggregate,
 };
 use crate::hash::Digest;
+use crate::ledger::accumulator::AppendOnlyAccumulator;
 use crate::ledger::sigil_log::SigilRecord;
 use crate::ledger::{Ledger, SigilStore, StateRoot};
 use crate::parameters::{NetworkId, Sequencing};
@@ -57,7 +58,7 @@ pub const MAX_BLOCK_SIGILS: usize = u16::MAX as usize;
 /// One validator-sequenced ledger block, as the validator signed it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct L2Block {
-    /// The block's leaf index in the history MMR: the first block after
+    /// The block's leaf index in the history tree: the first block after
     /// genesis is ordinal 1. Under validator sequencing it is also the
     /// block's height, the height component of its history leaf.
     pub ordinal: u64,
@@ -232,7 +233,7 @@ impl<I: SigilStore> Ledger<I> {
         let root = StateRoot(
             self.window
                 .history()
-                .root_at_leaf_count(block.ordinal.checked_add(1)?)?,
+                .get_root_as_of(block.ordinal.checked_add(1)?)?,
         );
         let validator = self.config.validator?;
         if block.root != root
@@ -242,11 +243,14 @@ impl<I: SigilStore> Ledger<I> {
             return None;
         }
         let publisher = PublicKey(validator);
-        let records: Vec<_> = block
+        let records = block
             .sigils
             .iter()
-            .map(|sigil| SigilRecord::published(sigil, publisher))
-            .collect();
+            .map(|sigil| {
+                let anchor = self.ledger_ref_of(&StateRoot(sigil.anchor))?;
+                Some(SigilRecord::published(sigil, anchor, publisher))
+            })
+            .collect::<Option<Vec<_>>>()?;
         self.complete_block_records(&root, &records).then_some(root)
     }
 }
