@@ -246,17 +246,17 @@ class StagingSite(unittest.TestCase):
         self.assertIn('enable = true', names)
         self.assertIn('app = "https://DEPLOY_HOST/"', names, 'the sign-in comes back to the wallet')
         data_dir = re.search(r'data_dir = "([^"]+)"', names).group(1)
-        # Durable, apart from the faucet's records, which go with each restart.
+        # Durable, apart from the faucet's own data directory.
         self.assertTrue(data_dir.startswith('/var/lib/glass-faucet-test/'), data_dir)
         self.assertNotIn('/run/', data_dir)
         unit = (STAGING / 'glass-faucet-test-faucet.service').read_text()
-        state = re.search(r'(?m)^StateDirectory=(\S+)$', unit).group(1)
-        self.assertEqual('/var/lib/' + state, data_dir, 'the unit makes the directory writable')
+        states = re.search(r'(?m)^StateDirectory=(.+)$', unit).group(1).split()
+        self.assertIn(data_dir, ['/var/lib/' + s for s in states], 'the unit makes the directory writable')
         self.assertIn('ProtectSystem=strict', unit)
-        # The faucet's own wallet and records stay volatile.
-        self.assertIn('RuntimeDirectory=glass-faucet-test-faucet\n', unit)
+        # The faucet's wallet, which the genesis deposit pays, is kept too.
         faucet = config.split('\n[faucet]\n', 1)[1].split('\n[', 1)[0]
-        self.assertIn('data_dir = "/run/glass-faucet-test-faucet"', faucet)
+        faucet_dir = re.search(r'(?m)^data_dir = "([^"]+)"', faucet).group(1)
+        self.assertIn(faucet_dir, ['/var/lib/' + s for s in states])
         # The faucet host proxies every /faucet/ path, /faucet/names/ among them,
         # to the faucet, whose routes allow any origin (glass_node::rpc::cors).
         site = (STAGING / 'site.caddy').read_text()
@@ -380,7 +380,8 @@ class StagingSite(unittest.TestCase):
         config = (STAGING / 'glass_coins.toml').read_text()
         names = config.split('\n[names]\n', 1)[1].split('\n[', 1)[0]
         self.assertIn('data_dir = "/var/lib/glass-faucet-test/names"\n', names)
-        self.assertIn('StateDirectory=glass-faucet-test/names\n', (STAGING / 'glass-faucet-test-faucet.service').read_text())
+        unit = (STAGING / 'glass-faucet-test-faucet.service').read_text()
+        self.assertIn('glass-faucet-test/names', re.search(r'(?m)^StateDirectory=(.+)$', unit).group(1).split())
         for statuses in ['66', '65,66']:
             with self.subTest(statuses=statuses), tempfile.TemporaryDirectory() as temporary:
                 base = Path(temporary)
