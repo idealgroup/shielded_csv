@@ -301,6 +301,9 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // Format 46 keeps, with each withdrawal, the address and key of the bridge it
 // was made for ([`Withdrawal::bridge`], [`Withdrawal::bridge_key`]), neither
 // of which the wallet has pinned in its network settings.
+// Format 47 holds state under consensus version 24: each received coin
+// records its kind (sent or deposit), which fixes the ID its received set
+// holds; publications name nullifiers by digest and a publisher as optional.
 // Format 41 adds the keyfile's instance ([`Wallet::instance`]), which a
 // restore or an import makes afresh, so a copy put in place of another of the
 // same seed is told apart from it, and the requests dismissed with an
@@ -323,9 +326,6 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // format 42's notes, note-taking mailboxes and Lightning payments; the
 // coins a mailbox refused for want of their note are kept as sent coins,
 // not coin proofs.
-// Format 44 holds state under consensus version 24: each received coin
-// records its kind (sent or deposit), which fixes the ID its received set
-// holds; publications name nullifiers by digest and a publisher as optional.
 // Format 40 records the courier each card given with a payment names, and
 // keeps one record of each request a contact sent, with where its messages
 // were found, in place of the bounded received history, its decline queue

@@ -205,7 +205,8 @@ ratchet. Publishing it atomically nullifies the old state (by exposing `P`) and
 finalises it; the publisher bundles sigils onto the DA layer and consensus
 tracks their nullifiers. A sigil's nullifier is therefore *always* an x-only
 pubkey on the wire, in the publication index and over the vRPC. Proven objects
-hold its digest instead, `nf = H(0x29 ‖ P)` (`Nullifier::digest`), and name a
+hold its digest instead, `nf = H(0x29 ‖ P)` (`Nullifier`, from `P` by its
+`From<PublicKey>`), and name a
 sigil without its signature by the sigil digest
 `ξd = H_XI(nf ‖ cm(Σ) ‖ anchor.root ‖ anchor.n)` (`sigil_digest`), the anchor
 as the ledger pair ingest opens it to. The anchor is checked at ingest for
@@ -788,7 +789,7 @@ the same values.
   | `0x21` | identity ‖ balance_le ‖ nf_cur | `AccountRecord::hash`, the base of the wallet's coin seeds |
   | `0x22` | account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le | `coin_seed`, the seed a wallet picks for a coin |
   | `0x26` | publisher ‖ aggregate_response ‖ (anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖ nonce){count})+ | `bundle_signing_message`, over the bundle's encoded anchor groups |
-  | `0x29` | item | `key_of`, a gap tree's key for an item: a nullifier's digest `nf` in the window (`Nullifier::digest`) |
+  | `0x29` | P | `H_nf`, a published key's nullifier digest `nf`, the gap tree's key in the window (`Nullifier`'s `From<PublicKey>`) |
   | `0x2c` | version_le32 ‖ A_le32 ‖ B_le32 ‖ sequencing ‖ len_le32 ‖ marker ‖ publisher ‖ sequencer (each `0x01 ‖ key`, or `0x00`; the sequencer is the pinned validator under validator sequencing only) ‖ nonce (32 bytes) | `NetworkId::derive`, the [network identity](consensus.md#network-identity) |
   | `0x2d` | network ‖ root | the message a validator's root signature is over (`validator.rs`) |
   | `0x2e` | (anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖ nonce){count})+ | `block_body_digest`, a validator-sequenced block's body: the `0x26` preimage without the publisher and the response |

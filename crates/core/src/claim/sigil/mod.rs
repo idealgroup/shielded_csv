@@ -192,7 +192,7 @@ impl PublishedSigil {
 /// ξd = H_XI(nf ‖ cm(σ) ‖ anchor.root ‖ anchor.n)   // bytes 0–31, 32–63, 64–95, 96–103
 /// ```
 ///
-/// with `nf` the nullifier's digest ([`Nullifier::digest`]) and `anchor` the
+/// with `nf` the sigil's nullifier, a digest ([`Nullifier`]), and `anchor` the
 /// ledger the sigil's anchor root names. A prepared sigil's statement names
 /// its sigil by this digest alone. **Consensus format.**
 pub fn sigil_digest(

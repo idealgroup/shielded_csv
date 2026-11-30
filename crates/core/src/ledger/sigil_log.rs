@@ -51,7 +51,7 @@ const BLOCKS_FILE: &str = "sigil_blocks";
 /// One accepted sigil, as recorded behind a block's sigil tree: everything the
 /// tree leaf's preimage binds ([`inclusion_leaf`] over [`sigil_digest`]).
 /// The deposit sigil, which consensus inserts itself, is a record too
-/// ([`crate::claim::deposit::deposit_record`]): its nonce is zero and it has
+/// ([`crate::claim::deposit::record`]): its nonce is zero and it has
 /// no publisher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SigilRecord {

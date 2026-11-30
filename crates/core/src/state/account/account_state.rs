@@ -114,7 +114,7 @@ impl Finalisation {
 ///
 /// It holds **no key**: [`Self::nf_cur`] and [`Self::nf_next`] are the
 /// digests of the nullifiers this state's own spend and the one after it
-/// expose ([`Nullifier::digest`](crate::claim::sigil::Nullifier::digest)),
+/// expose ([`Nullifier`](crate::claim::sigil::Nullifier)),
 /// and the secrets stay with whoever can derive them: the wallet, from its
 /// seed and rotation index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

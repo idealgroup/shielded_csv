@@ -64,7 +64,7 @@ impl ID {
     }
 
     /// The digest of the key at rotation `index`, 0 the genesis key: what a
-    /// record names the key by ([`Nullifier::digest`]).
+    /// record names the key by ([`Nullifier`]'s `From<PublicKey>`).
     pub fn nullifier_digest(&self, index: u32) -> Digest {
         Nullifier::from(self.ephemeral_privkey(index).derive_pubkey()).0
     }
