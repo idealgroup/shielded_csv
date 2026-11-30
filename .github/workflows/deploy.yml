@@ -10,14 +10,30 @@
 # The node goes first, so the browser wallet the app ships, built from the
 # same commit, always meets a node that speaks its format.
 #
-# If the restarted node does not come up because it exited with status 65
-# (its data directory cannot be resumed, say an older on-disk format) or 66
-# (its publisher log is of another consensus version), the job
-# moves /var/lib/glasscoins/node to a timestamped backup next to it and starts
-# the node once more from empty, except for the courier's directory, which is
-# moved back: mailboxes and account backups are not ledger data, and the
-# courier opens its directory whatever the ledger holds. Any other failure
-# fails the job and leaves the data alone.
+# A deploy never changes a network that has started. The genesis deposit
+# (block 1, which pays the faucet) and the DA height of block 1 are not part
+# of the network identity wallets check, which hashes the config's nonce, so
+# a ledger started over under the same nonce would be one the network's
+# wallets accept and that holds none of their coins. The node itself starts
+# a ledger from nothing only under a start permit naming the config's nonce
+# (ledger_start_permit in deploy/glass_coins.toml), which it consumes once
+# the ledger's first checkpoint is durable; with no checkpoint and no permit
+# it exits 65 on any start, a boot or an automatic restart included. The
+# host keeps a record of the network it runs,
+# /var/lib/glasscoins-deploy/network (the nonce and the genesis deposit's
+# recipient and amount), and deploy/install-node.sh fills the deposit in
+# from it. While the config's nonce is the record's, the faucet's wallet
+# must be the one it pays, and a node that cannot resume its data (status
+# 65 or 66: a lost ledger among them) or fails otherwise fails the job with
+# its data, the wallet and the record left in place. A new nonce in
+# deploy/glass_coins.toml is a new network: the job adds the old nonce to
+# /var/lib/glasscoins-deploy/retired-nonces, moves the node's data (all but
+# the courier's directory: mailboxes and account backups are not ledger
+# data) and the faucet's directory to timestamped backups beside them,
+# makes a new faucet wallet, writes the start permit, records the network
+# and starts the node from empty at the Mutinynet tip. A nonce on the
+# retired list is refused, so a rollback to an earlier config never starts
+# a network under an identity wallets of an old one hold.
 #
 # Repository settings it needs: the DEPLOY_SSH_KEY secret (a private key in
 # root's authorized_keys on the host), the GLASS_DA_SECRET secret (the funded
@@ -224,76 +240,27 @@ jobs:
           fi
           scp -F "$RUNNER_TEMP/deploy-ssh/config" \
             target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service deploy/glasscoins-faucet.service node.env faucet.env \
-            deploy/glasscoins-prune deploy/glasscoins-prune.service deploy/glasscoins-prune.timer \
+            deploy/glasscoins-prune deploy/glasscoins-prune.service deploy/glasscoins-prune.timer deploy/install-node.sh \
             app.tar.gz deploy/glasscoins-app.service deploy/caddy.service deploy/Caddyfile deploy/caddy-transaction.sh deploy/recover-l2-caddy.sh \
             "deploy:$stage/"
 
+      # deploy/install-node.sh installs the binary, the config (with the
+      # genesis deposit's recipient filled in), node.env and the units, and
+      # restarts the node. It never resets a network that has started: the
+      # host's record of the network (/var/lib/glasscoins-deploy/network)
+      # names the faucet wallet the deposit pays, and any failure of that
+      # network's node, its refusal of a lost ledger included, fails the job
+      # with its data in place. Only for a new network does it write the
+      # start permit the node needs to start a ledger from nothing. A new
+      # network is started only by a new nonce in deploy/glass_coins.toml,
+      # never one on the host list of retired nonces.
       - name: Install and restart the node
         run: |
-          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
             set -e
-            stage=${{ env.STAGE }}
-            install -m 755 "$stage/glass" /usr/local/bin/glass
-            install -d -o glasscoins -g glasscoins /var/lib/glasscoins/node
-            install -d /etc/glasscoins
-            # The config, with the faucet address in place of
-            # FAUCET_ADDRESS: the genesis deposit pays the faucet wallet,
-            # which must exist before the network first starts. It is made
-            # once under the faucet data directory and kept; the faucet is
-            # stopped first, as it holds the wallet lock.
-            install_config() {
-              install -m 644 "$stage/glass_coins.toml" /etc/glasscoins/glass_coins.toml
-              systemctl stop glasscoins-faucet 2>/dev/null || true
-              install -d -o glasscoins -g glasscoins /var/lib/glasscoins/faucet
-              address=$(runuser -u glasscoins -- /usr/local/bin/glass faucet --config /etc/glasscoins/glass_coins.toml address)
-              printf %s "$address" | grep -Eqx "[0-9a-f]{64}" || { echo "glass faucet address printed no address"; exit 1; }
-              sed -i "s#FAUCET_ADDRESS#$address#" /etc/glasscoins/glass_coins.toml
-            }
-            install_config
-            install -m 640 -o root -g glasscoins "$stage/node.env" /etc/glasscoins/node.env
-            install -m 644 "$stage/glasscoins-node.service" /etc/systemd/system/glasscoins-node.service
-            install -m 644 "$stage/glasscoins-faucet.service" /etc/systemd/system/glasscoins-faucet.service
-            install -m 755 "$stage/glasscoins-prune" /usr/local/bin/glasscoins-prune
-            install -m 644 "$stage/glasscoins-prune.service" /etc/systemd/system/glasscoins-prune.service
-            install -m 644 "$stage/glasscoins-prune.timer" /etc/systemd/system/glasscoins-prune.timer
-            rm "$stage/node.env"
-            systemctl daemon-reload
-            systemctl enable --now glasscoins-prune.timer
-            systemctl enable --now glasscoins-node
-            healthy() {
-              for _ in $(seq 30); do
-                curl -fs http://127.0.0.1:8090/health && curl -fs http://127.0.0.1:8120/health && return
-                systemctl is-failed --quiet glasscoins-node && break
-                sleep 1
-              done
-              journalctl -u glasscoins-node -n 20 --no-pager
-              return 1
-            }
-            systemctl restart glasscoins-node
-            if ! healthy; then
-              # 65 and 66 both mean this data cannot go on. Under L1
-              # sequencing the ledger is rebuilt from the chain, so the
-              # whole directory starts over for either.
-              status=$(systemctl show -p ExecMainStatus --value glasscoins-node)
-              [ "$status" = 65 ] || [ "$status" = 66 ] || exit 1
-              backup=/var/lib/glasscoins/node.bak-$(date -u +%Y%m%dT%H%M%SZ)
-              echo "node cannot resume its data; moving it to $backup and starting fresh"
-              systemctl stop glasscoins-node
-              mv /var/lib/glasscoins/node "$backup"
-              # The coins of the faucet are on the old ledger: it starts over
-              # too, with a new wallet, which the new block 1 pays.
-              systemctl stop glasscoins-faucet 2>/dev/null || true
-              [ ! -d /var/lib/glasscoins/faucet ] || mv /var/lib/glasscoins/faucet "/var/lib/glasscoins/faucet.bak-${backup#*.bak-}"
-              install_config
-              install -d -o glasscoins -g glasscoins /var/lib/glasscoins/node
-              if [ -d "$backup/courier" ]; then
-                mv "$backup/courier" /var/lib/glasscoins/node/courier
-              fi
-              systemctl reset-failed glasscoins-node
-              systemctl start glasscoins-node
-              healthy
-            fi
-          '
+            stage=$1
+            bash "$stage/install-node.sh" "$stage"
+          REMOTE
 
       # The faucet pays welcomes, and the sign-ins configured above, from its
       # wallet, which the genesis deposit funds: it credits block 1's deposit

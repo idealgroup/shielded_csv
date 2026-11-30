@@ -817,9 +817,11 @@ class StagingSite(unittest.TestCase):
         for unit in [STAGING / 'glass-faucet-test-node.service', ROOT / 'deploy/glasscoins-node-l2.service',
                      ROOT / 'deploy/glasscoins-node.service']:
             self.assertIn('RestartPreventExitStatus=65 66 78\n', unit.read_text(), unit.name)
-        # The L1 demo starts its whole directory over for either status.
+        # The L1 demo fails its deploy for either, with the data in place
+        # (deploy/tests/test_main_node.py).
         restart = workflow_step('Install and restart the node', 'deploy.yml')
-        self.assertIn('[ "$status" = 65 ] || [ "$status" = 66 ] || exit 1\n', restart)
+        self.assertIn('bash "$stage/install-node.sh" "$stage"\n', restart)
+        self.assertNotIn('ExecMainStatus', restart)
 
 
 if __name__ == '__main__':

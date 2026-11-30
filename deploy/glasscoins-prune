@@ -1,6 +1,8 @@
 #!/bin/sh
-# Removes the node data backups older than 7 days. The deploy moves a data
-# directory the node cannot resume to <dir>.bak-<UTC stamp> beside it; the
+# Removes the node data backups older than 7 days. A deploy that starts a
+# new network (deploy/install-node.sh) moves the old network's node data
+# and faucet directory to node.bak-<UTC stamp> and faucet.bak-<UTC stamp>
+# here, and the L2 deploy its ledger to node-l2.bak-<UTC stamp>.<suffix>; the
 # stamp in the name decides the age, since the moved directory keeps its old
 # modification time. Run daily by glasscoins-prune.timer.
 cutoff=$(date -u -d "7 days ago" +%Y%m%d)

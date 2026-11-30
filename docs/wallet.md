@@ -4192,6 +4192,44 @@ A new faucet wallet, or a new deposit, is a new block 1 and so a new
 network: its nodes need new data directories. A faucet that finds its
 wallet set aside (below) starts empty, since the deposit pays the old one.
 
+The main demo's deploy ([`deploy/install-node.sh`](../deploy/install-node.sh))
+follows these steps once per network and never again. Neither the deposit
+nor block 1's DA height is part of the network identity wallets check, so a
+ledger started over under the same `nonce` would be accepted by the
+network's wallets and hold none of their coins. The node therefore starts a
+ledger from nothing only under a start permit: its config's
+`ledger_start_permit` names a file
+(`/var/lib/glasscoins/permit/first-start`, in a directory of its own owned
+by the node's user), and a node whose ledger has no checkpoint goes on only
+if that file holds exactly the config's `nonce`, and otherwise exits 65,
+writing nothing, which its unit does not restart. Once the new ledger's
+first checkpoint is durable, and before it serves, the node removes the
+permit, as it does whenever it starts on a checkpoint. That holds for every
+start, a boot and the unit's automatic restarts included, so a ledger
+directory lost at any time after the network started is never started over.
+The host records the network it runs in `/var/lib/glasscoins-deploy/network`
+(the `nonce` and the deposit's recipient and amount), a root-owned file no
+service writes. A config whose `nonce` is the record's gets the recorded
+recipient; the deploy checks that `glass faucet address` still prints it
+before the node restarts, writes no permit, and fails, resetting nothing,
+if the wallet differs, if the amount differs, or if the node cannot resume
+its data (a lost ledger among them). A `nonce` with no record is a new
+network: the record's old `nonce` is added to
+`/var/lib/glasscoins-deploy/retired-nonces` (synced, before anything moves),
+the old node data (all but the courier's directory) and the faucet's
+directory move to dated `.bak-` backups, step 2 makes a new wallet, the
+permit naming the new `nonce` is written and synced, then the record, and
+only then is the config naming the wallet installed and the node started.
+A deploy cut short after the record resumes that network, whose node has
+its permit until it has initialised the ledger, so a first start that
+cannot reach the DA chain for a while is restarted, by the unit or by the
+next deploy, until it does. A `nonce` on the retired list is refused, so a
+rollback to an older config never gives an old network's wallets another
+ledger. Only a crash in the instant between the node's first checkpoint and
+its removal of the permit, followed by the ledger's loss before the next
+start, could start a ledger over, before the node has served anything; the
+node's next start on the checkpoint closes that window.
+
 A keyfile format bump leaves that keyfile unreadable like every other wallet's;
 since it held demo coins only, the faucet's start (not `glass faucet address`,
 above) then moves `<data_dir>/wallet` (the
