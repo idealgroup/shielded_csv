@@ -20,7 +20,7 @@ request would exceed one of its budgets, before any work is done for it
 
 | Budget | Burst | Refilled |
 |---|---|---|
-| Unsigned `GET`s | 400 | 100/s |
+| Unsigned reads (`GET`, `OPTIONS`, the names service's `POST /names/lookup` and `/names/key`) | 400 | 100/s |
 | Range and consistency proofs | 20 | 4/s |
 | Signed courier reads and deletes | 200 | 30/s |
 | Mailboxes in `POST /list` | 512 | 64/s |

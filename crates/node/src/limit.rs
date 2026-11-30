@@ -183,6 +183,9 @@ fn costs(method: &Method, path: &str, headers: &HeaderMap) -> Vec<Cost> {
     let read = matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS);
     match (method, segments.as_slice()) {
         (&Method::POST, ["tx"]) => vec![(Budget::Submits, None, 1)],
+        // The faucet's names service answers these from memory, and a tip
+        // to 25 handles asks both for each.
+        (&Method::POST, ["names", "lookup" | "key"]) => vec![(Budget::Reads, None, 1)],
         // A time, then 128 bytes per mailbox.
         (&Method::POST, ["list"]) => {
             let listed = length.map_or(256, |l| l.saturating_sub(8) / 128);
@@ -354,6 +357,10 @@ mod tests {
         assert_eq!(
             costs(&Method::POST, "/claim", &headers),
             vec![(Budget::Writes, None, 1)]
+        );
+        assert_eq!(
+            costs(&Method::POST, "/names/lookup", &headers),
+            vec![(Budget::Reads, None, 1)]
         );
     }
 
