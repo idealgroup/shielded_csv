@@ -84,8 +84,116 @@ body {
 }
 
 
-/* Withdraw's review on a short screen: a lower heading, and the Lightning
-   fee review in three columns. */
+/* The amount and keypad share a pane with a fixed action bar. Give the
+   keys the available height up to their normal size. */
+.wallet-card-input {
+    padding-block: 12px 16px;
+}
+
+.wallet-compact-frame {
+    padding-top: max(6px, env(safe-area-inset-top));
+    padding-bottom: max(6px, env(safe-area-inset-bottom));
+}
+
+.wallet-amount-top {
+    padding-top: clamp(18px, calc(18dvh - 62px), 36px);
+}
+
+.wallet-amount-entry {
+    container-type: size;
+    --key-row-gap: clamp(4px, calc(5cqh - 7px), 9px);
+}
+
+.wallet-send-input-slot {
+    --key-height: clamp(26px, 5dvh, 44px);
+    /* Four key faces, their 1px press depth, and the three row gaps. */
+    height: calc(4 * (var(--key-height) + 1px) + 3 * var(--key-row-gap));
+    flex: none;
+    margin-top: clamp(8px, calc(22cqh - 40px), 36px);
+}
+
+.wallet-send-input-slot:has(> .wallet-contact-picker) {
+    flex-grow: 1;
+    min-height: 0;
+    margin-bottom: 4px;
+}
+
+/* Split the space below the keypad between the open picker and the gap. */
+.wallet-amount-entry:has(.wallet-contact-picker)::after {
+    content: "";
+    flex: 1 0 0;
+}
+
+.wallet-send-input-slot > * {
+    height: 100%;
+    margin-block: 0;
+}
+
+.wallet-send-input-slot [aria-label="Number pad"] {
+    row-gap: var(--key-row-gap);
+}
+
+.wallet-contact-picker .wallet-contact-row {
+    flex-direction: row !important;
+    align-items: center !important;
+    gap: 8px !important;
+    min-height: 36px;
+    padding-block: 6px;
+}
+
+.wallet-contact-picker .wallet-contact-row > span:first-child {
+    flex: 1;
+}
+
+.wallet-contact-picker .wallet-contact-row > span:last-child {
+    width: auto;
+    max-width: 45%;
+}
+
+[data-request-card] .wallet-contact-picker {
+    flex: 1;
+    margin-block: 0;
+}
+
+.wallet-contact-picker > :last-child,
+.wallet-contact-picker > :last-child > .overflow-y-auto {
+    flex-grow: 1;
+}
+
+.wallet-card-action {
+    height: 56px;
+}
+
+@media (max-height: 480px) {
+    .wallet-card-input {
+        padding-block: 6px 8px;
+    }
+
+    .wallet-card-action {
+        height: 42px;
+    }
+}
+
+@media (max-height: 500px) {
+    .send-review .send-review-receivers { min-height: 76px; }
+    .send-review li > button { padding-block: 2px; }
+    .send-review [aria-label="Number pad"] { margin-top: 0; row-gap: 1px; }
+}
+
+.number-pad-key {
+    height: min(clamp(26px, 5dvh, 44px), var(--key-height-limit, 44px));
+}
+
+.withdraw-keypad-slot {
+    container-type: size;
+}
+
+.withdraw-keypad-slot [aria-label="Number pad"] {
+    /* Four 1px key shadows and three 4px gaps share this slot. */
+    --key-height-limit: calc(25cqh - 4px);
+    margin-block: 0;
+}
+
 @media (max-height: 600px) {
     .withdraw-review-heading { height: 32px; }
     .withdraw-review dl {
