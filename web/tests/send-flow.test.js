@@ -759,7 +759,7 @@ test("Send: Back from choosing the next payee returns to the pad with the last p
     await app.click("Add another payee");
     await app.type("bob"); await app.amountKey("3");
     await app.click("Add another payee");
-    assert.equal(app.button("Payment to Alice"), undefined, "choosing: the payees kept are not listed");
+    assert.ok(app.button("Payment to Alice") && app.button("Payment to bob…bob"), "choosing: the payees kept stay in view");
     await app.click("Close contact picker");
     assert.ok(app.button("Payment to Alice") && app.button("Payment to bob…bob"), "both kept payees are back");
     assert.equal(app.button("Payment to bob…bob").getAttribute("aria-current"), "true", "the last one kept is on the pad");
@@ -2007,7 +2007,7 @@ test("Send: + on the pad adds another payee, a payee's row puts it on the pad, �
     assert.equal(app.button("Gift"), undefined, "a gift is made on its own, not among payments kept");
     assert.ok(app.buttons("Pay Alice")[0], "another payee: a tap picks the contact at once");
     assert.equal(app.buttons("Send to Alice").length, 0);
-    assert.equal(app.button("Payment to Alice"), undefined, "the payees kept wait on the pad, unseen");
+    assert.ok(app.button("Payment to Alice"), "the payees kept stay in view while choosing the next");
     await app.type("bob"); await app.amountKey("3");
     assert.equal(app.button("Payment to bob…bob").getAttribute("aria-current"), "true", "the new payee is on the pad");
     await app.click("Payment to Alice");

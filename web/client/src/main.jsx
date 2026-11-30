@@ -4908,6 +4908,8 @@ function QrCard({ uri: current, amount, memo, message, canShare, copied, onHandO
         <TextAction icon={canShare ? SHARE_ICON : copied ? CHECK_ICON : COPY_ICON} onClick={onHandOut} disabled={!uri}>
           {canShare ? "Share" : copied ? "Copied" : "Copy"}
         </TextAction>
+        {/* Beside it, what the figure over the card does too: the pad. */}
+        <TextAction icon={EDIT_ICON} onClick={onEdit}>{amount ? "Change amount" : "Set amount"}</TextAction>
       </QrPanel>
       {REQUEST_MESSAGES && <div className="flex shrink-0 items-center border-t border-black px-1.5 py-1 dark:border-white">
         <PressDepth
