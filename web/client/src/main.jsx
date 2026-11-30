@@ -1664,6 +1664,64 @@ function ContactDetail({ contact, contacts, sent, courier, nameField, actions, o
   );
 }
 
+// My contact's button: the QR icon, in the tab bar's style. Its hint,
+// "Display your contact card QR code", shows while a mouse is over it, or
+// while a finger holds it (a hold that showed the hint opens nothing).
+const MY_CONTACT_HINT = "Display your contact card QR code";
+function MyContactButton({ onOpen }) {
+  const [hint, setHint] = useState(false);
+  const hold = useRef(null);
+  const held = useRef(false);
+  const release = () => {
+    clearTimeout(hold.current);
+    hold.current = null;
+  };
+  useEffect(() => release, []);
+  return (
+    <div className="relative flex shrink-0">
+      <AnimatePresence>
+        {hint && (
+          <motion.span key="hint" {...FADE} role="tooltip" id="my-contact-hint"
+            className="pointer-events-none absolute bottom-full right-0 mb-2 whitespace-nowrap rounded-[9px] border border-black bg-white px-2.5 py-1.5 text-[12px] dark:border-white dark:bg-black">
+            {MY_CONTACT_HINT}
+          </motion.span>
+        )}
+      </AnimatePresence>
+      <button type="button" aria-label="My contact" aria-describedby="my-contact-hint" aria-haspopup="dialog"
+        onClick={() => {
+          if (held.current) return void (held.current = false);
+          setHint(false);
+          onOpen();
+        }}
+        onPointerEnter={(event) => event.pointerType === "mouse" && setHint(true)}
+        onPointerLeave={(event) => event.pointerType === "mouse" && setHint(false)}
+        onPointerDown={(event) => {
+          if (event.pointerType === "mouse") return;
+          held.current = false;
+          release();
+          hold.current = setTimeout(() => {
+            held.current = true;
+            setHint(true);
+          }, 500);
+        }}
+        onPointerUp={(event) => {
+          if (event.pointerType === "mouse") return;
+          release();
+          setHint(false);
+        }}
+        onPointerCancel={() => {
+          release();
+          setHint(false);
+        }}
+        onContextMenu={(event) => event.preventDefault()}
+        className="grid w-11 select-none place-items-center rounded-[9px] border border-black bg-white shadow-[inset_0_1px_2px_rgba(28,25,23,0.07)] outline-none [-webkit-touch-callout:none] focus-visible:bg-black/5 active:bg-black/5 dark:border-white dark:bg-black dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.45)] dark:focus-visible:bg-white/10 dark:active:bg-white/10"
+        style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}>
+        <Icon path={QR_ICON} className="size-[24px]" />
+      </button>
+    </div>
+  );
+}
+
 // My contact, over the whole screen: the card's code with Copy and New card,
 // nothing else. A tap anywhere but those three, or Escape, closes it, back to
 // whatever was on show.
@@ -9117,13 +9175,7 @@ export function App() {
   const cardOpen = !!cardOwner && sameShown(cardOwner.view, walletView);
   // My contact, beside the tab bar on every tab and in its style: its
   // card, fullscreen.
-  const myContactButton = (
-    <button type="button" aria-label="My contact" title="My contact" aria-haspopup="dialog" onClick={() => setCardOwner({ view: walletView })}
-      className="grid w-11 shrink-0 select-none place-items-center rounded-[9px] border border-black bg-white shadow-[inset_0_1px_2px_rgba(28,25,23,0.07)] outline-none focus-visible:bg-black/5 active:bg-black/5 dark:border-white dark:bg-black dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.45)] dark:focus-visible:bg-white/10 dark:active:bg-white/10"
-      style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}>
-      <Icon path={QR_ICON} className="size-[24px]" />
-    </button>
-  );
+  const myContactButton = <MyContactButton onOpen={() => setCardOwner({ view: walletView })} />;
 
   const renderSend = (inActivity) => (
     <SendFlow
