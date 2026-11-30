@@ -193,11 +193,10 @@ async function harness({ props = {}, book = defaultBook, requested = [], shareCa
     // Request and Edit; choosing another, a tap ("Pay …") picks it at once.
     // "Pay …" stands for either. The picker opens from To ("Choose who to
     // pay"), which "Contact" stands for; Back closes it ("Close contact
-    // picker"), and + on the pad is "Add another payment" ("Add another payee").
+    // picker"), and Add payee, at the end of the list, is "Add another payee".
     button(label) {
       if (label === "Contact") label = "Choose who to pay";
       if (label === "Close contact picker") label = "Back to the payment";
-      if (label === "Add another payee") label = "Add another payment";
       const pay = typeof label === "string" && label.match(PAY);
       const change = typeof label === "string" && label.match(/^Change the payment to (.*)$/);
       return this.buttons(label)[0]
@@ -214,6 +213,9 @@ async function harness({ props = {}, book = defaultBook, requested = [], shareCa
       // What the picker holds (contacts, Scan, Paste, Gift) needs it open.
       if (typeof label === "string" && (PAY.test(label) || ["Scan", "Paste", "Gift"].includes(label)) && !this.button(label) && this.button("Choose who to pay")) await this.click("Choose who to pay");
       if (typeof label === "string" && PAY.test(label) && this.button(label)?.hasAttribute("aria-expanded")) await this.click(this.button(label));
+      // A payee's Remove is in its row, open while it is on the pad.
+      const removing = typeof label === "string" && label.match(/^Remove the payment to (.*)$/);
+      if (removing && !this.button(label) && this.button(`Payment to ${removing[1]}`)) await this.click(`Payment to ${removing[1]}`);
       const button = typeof label === "string" ? this.button(label) : label; assert.ok(button, `button ${label}`); await act(async () => { button.click(); await tick(); }); },
     async settle(fn) { await act(async () => { fn(); await tick(); }); },
     async scan(value) { assert.ok(scanner, "scanner mounted"); await act(async () => { scanner.onResult(value); await tick(); }); },
@@ -259,9 +261,9 @@ test("Send: pasted ordinary requests are reviewed in order with fixed and open a
   });
   try {
     await app.pasteFromClipboard();
-    assert.match(app.host.textContent, /Lunch/);
     assert.equal(app.rows().filter(row => /₿ 0$/.test(row.textContent)).length, 2, "two rows have no amount yet");
     await app.click("Change the payment to Alice");
+    assert.match(app.host.textContent, /Lunch/, "the row on the pad shows its message");
     await app.amountKey("9");
     await app.click("Slide to send 3 payments");
     assert.equal(app.sent.length, 0);
@@ -604,6 +606,8 @@ test("Send: a recipient added again after a pasted list is refused at the slide"
     await app.click("Slide to send 3 payments");
     assert.equal(app.sent.length, 0);
     assert.match(app.host.textContent, /Two payments have the same recipient/);
+    // The first Alice: on the pad, its row is open with its Remove.
+    await app.click(app.buttons("Payment to Alice")[0]);
     await app.click("Remove the payment to Alice");
     assert.doesNotMatch(app.host.textContent, /Two payments have the same recipient/, "removing a duplicate retires the refusal");
     await app.click("Slide to send 2 payments");
@@ -759,7 +763,7 @@ test("Send: Back from choosing the next payee returns to the pad with the last p
     await app.click("Add another payee");
     await app.type("bob"); await app.amountKey("3");
     await app.click("Add another payee");
-    assert.ok(app.button("Payment to Alice") && app.button("Payment to bob…bob"), "choosing: the payees kept stay in view");
+    assert.ok(!app.button("Payment to Alice"), "choosing: the picker takes the card");
     await app.click("Close contact picker");
     assert.ok(app.button("Payment to Alice") && app.button("Payment to bob…bob"), "both kept payees are back");
     assert.equal(app.button("Payment to bob…bob").getAttribute("aria-current"), "true", "the last one kept is on the pad");
@@ -2007,7 +2011,7 @@ test("Send: + on the pad adds another payee, a payee's row puts it on the pad, �
     assert.equal(app.button("Gift"), undefined, "a gift is made on its own, not among payments kept");
     assert.ok(app.buttons("Pay Alice")[0], "another payee: a tap picks the contact at once");
     assert.equal(app.buttons("Send to Alice").length, 0);
-    assert.ok(app.button("Payment to Alice"), "the payees kept stay in view while choosing the next");
+    assert.ok(!app.button("Payment to Alice"), "the picker takes the card while choosing the next");
     await app.type("bob"); await app.amountKey("3");
     assert.equal(app.button("Payment to bob…bob").getAttribute("aria-current"), "true", "the new payee is on the pad");
     await app.click("Payment to Alice");
@@ -2764,16 +2768,16 @@ test("Send: a tip refused because its route changed shows the new route and wait
 
 // Where there is a names service, Gift's close is on its To row, over the
 // card, and its switch in the card's action row.
-test("Send: with a names service Gift's close is on its To row and its switch in the card", async () => {
+test("Send: with a names service Gift's close is on its To row and its switch under the pad", async () => {
   const app = await harness({ names: tipNames({}) });
   try {
     await app.amountKey("4");
     await app.click("Gift");
     const close = app.button("Close gift");
-    assert.ok(close.closest("header"), "on the To row");
+    assert.ok(close.closest("[data-payees]"), "on the To row");
     assert.ok(app.host.querySelector('[aria-label="Gift type"]'), "the switch is in the card");
     await app.click("Tip on X");
-    assert.ok(app.button("Close gift").closest("header"));
+    assert.ok(app.button("Close gift").closest("[data-payees]"));
     await app.click("Close gift");
     assert.ok(app.button("Choose who to pay"));
     assert.equal(app.button("Tip on X"), undefined);

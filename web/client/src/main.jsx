@@ -964,6 +964,7 @@ function BackAction({ onClick, label }) {
 }
 
 const CHEVRON_RIGHT_ICON = "M504-480 320-664l56-56 240 240-240 240-56-56 184-184Z";
+const CHEVRON_UP_ICON = "M480-528 296-344l-56-56 240-240 240 240-56 56-184-184Z";
 const OPEN_TAB_ICON = "M200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h280v80H200v560h560v-280h80v280q0 33-23.5 56.5T760-120H200Zm188-212-56-56 372-372H560v-80h280v280h-80v-144L388-332Z";
 const EDIT_ICON = "M200-200h57l391-391-57-57-391 391v57Zm-80 80v-170l528-527q12-11 26.5-17t30.5-6q16 0 31 6t26 18l55 56q12 11 17.5 26t5.5 30q0 16-5.5 30.5T817-647L290-120H120Zm640-584-56-56 56 56Zm-141 85-28-29 57 57-29-28Z";
 const REDEEM_ICON = "M160-280v80h640v-80H160Zm0-440h88q-5-9-6.5-19t-1.5-21q0-50 35-85t85-35q30 0 55.5 15.5T460-826l20 26 20-26q18-24 44-39t56-15q50 0 85 35t35 85q0 11-1.5 21t-6.5 19h88q33 0 56.5 23.5T880-640v440q0 33-23.5 56.5T800-120H160q-33 0-56.5-23.5T80-200v-440q0-33 23.5-56.5T160-720Zm0 320h640v-240H596l84 114-64 46-136-184-136 184-64-46 82-114H160v240Zm200-320q17 0 28.5-11.5T400-760q0-17-11.5-28.5T360-800q-17 0-28.5 11.5T320-760q0 17 11.5 28.5T360-720Zm240 0q17 0 28.5-11.5T640-760q0-17-11.5-28.5T600-800q-17 0-28.5 11.5T560-760q0 17 11.5 28.5T600-720Z";
@@ -1824,14 +1825,17 @@ function undecideSendDraft(saved) {
   return { ...saved, list: saved.list.map((p) => (p.recipient && !p.recipient.withdraw ? { ...p, recipient: strip(p.recipient) } : p)) };
 }
 
-// Send: whom the payment goes to in the top section (To, until a payee is
-// chosen), and under it one card, the amount over the number pad and at its
-// foot the slide. To opens the picker: Scan, Paste and Gift over the contacts, a tap
-// on a contact paying it. With payees, each is a row with its amount, the
-// one on the pad marked; a tap puts another on the pad, × removes one, and
-// + on the pad opens the picker for the next; the slide pays them all on one
-// sigil, under their Total. Gift makes the payee a gift link for the amount
-// on the pad, funded by its slide; where the network has a tip service, the
+// Send: the balance in the top section, and under it one card: whom the
+// payment goes to (To, until a payee is chosen), the amount over the
+// number pad, and at its foot the slide. To opens the picker: Scan, Paste
+// and Gift over the contacts, a tap on a contact paying it. With payees,
+// the card lists them, each with its recipient and amount, the one on the
+// pad marked and open (its details, switches and Remove); a tap puts
+// another on the pad, Add payee at the list's end opens the picker for the
+// next, and scrolling the list folds the pad into one line. The slide pays
+// them all on one sigil, under their Total. Gift makes the payee a gift
+// link for the amount on the pad, funded by its slide; where the network
+// has a tip service, the
 // row's switch turns it to Tip on X, a tip of the pad's amount to an X
 // handle (`TipRow`). The row above the tab bar (`foot`, asked for with
 // `onFoot`) holds Settings at its right, and Back at its left in the picker.
@@ -1943,6 +1947,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const activeGiftReview = useRef(giftReview);
   const giftFunding = giftReview?.funding === true;
   const giftActions = useRef(null);
+  // Whether the pad is folded into one line under Send's list of payees.
+  const [padFolded, setPadFolded] = useState(false);
   // To, in the top section: focused again when Gift's row closes.
   const toRow = useRef(null);
   const restoreGiftFocus = useRef(false);
@@ -3528,56 +3534,77 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     />
   );
 
-  // Whom the payment goes to, in the top section over the card. No payee
-  // yet: one row,
-  // To, which opens the picker (contacts, Scan, Paste, Gift), or the gift
-  // link chosen there. With payees: a row for each, its amount at the
-  // right; a tap puts it on the pad below (the one on the pad is marked,
-  // and scrolled to), and × removes it (with one payee, cancels the
-  // payment). + on the pad, beside 0, opens the picker for another.
+  // Whom the payment goes to, the first thing in Send's card. No payee yet:
+  // one row, To, which opens the picker (contacts, Scan, Paste, Gift), or
+  // the gift link chosen there. With payees: the list, a row for each with
+  // its recipient and amount; the one on the pad is marked and open, with
+  // its courier, its Tell and Attach switches and Remove (with one payee,
+  // Cancel), and a tap on another puts that one on the pad. The list ends
+  // in Add payee, which opens the picker for another.
+  const rowButton = "flex w-full select-none items-center gap-3 text-left outline-none focus-visible:bg-black/5 active:bg-black/5 dark:focus-visible:bg-white/10 dark:active:bg-white/10";
+  const tapStyle = { touchAction: "manipulation", WebkitTapHighlightColor: "transparent" };
   const payees = mode === "amount" ? (
     giftReview ? (
-      <div className="flex h-12 shrink-0 items-center gap-3 rounded-[10px] border-2 border-black pl-3 pr-1 dark:border-white">
+      <div className="flex shrink-0 items-center gap-3 border-b border-black py-2 pl-3.5 pr-1.5 dark:border-white">
         <span className="text-[12px]">To</span>
         <span className="min-w-0 flex-1 truncate text-[14px] font-medium">{giftKind === "tip" ? "Tip on X" : "Gift link"}</span>
         {closeGift}
       </div>
     ) : (
-      <button ref={toRow} type="button" onClick={() => go("to")} aria-label="Choose who to pay"
-        className="flex h-12 w-full shrink-0 select-none items-center gap-3 rounded-[10px] border-2 border-black px-3 text-left outline-none focus-visible:bg-black/5 active:bg-black/5 dark:border-white dark:focus-visible:bg-white/10 dark:active:bg-white/10"
-        style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}>
+      <button ref={toRow} type="button" onClick={() => go("to")} aria-label="Choose who to pay" className={`${rowButton} shrink-0 border-b border-black px-3.5 py-3 dark:border-white`} style={tapStyle}>
         <span className="text-[12px]">To</span>
         <span className="min-w-0 flex-1 truncate text-[14px] opacity-60">A contact, a scan or a paste</span>
         <Icon path={CHEVRON_RIGHT_ICON} className="size-[18px] shrink-0" />
       </button>
     )
   ) : (
-    <ul inert={submitting || undefined} className="no-scrollbar max-h-full min-h-0 overflow-y-auto rounded-[10px] border-2 border-black dark:border-white">
+    <ul inert={submitting || undefined}>
       {listed.map((p) => {
         const onPad = p.i === at;
         return (
-          <li key={p.id} ref={onPad ? (el) => el?.scrollIntoView?.({ block: "nearest" }) : undefined} className="flex items-center border-b border-black last:border-b-0 dark:border-white">
-            <button type="button" onClick={() => pick(p.i)} aria-label={`Payment to ${label(p)}`} aria-current={many && onPad ? "true" : undefined}
-              className={`flex min-w-0 flex-1 select-none items-start justify-between gap-3 py-2 pl-3 pr-1 text-left outline-none ${many && onPad ? "shadow-[inset_3px_0_0_currentColor]" : ""}`}
-              style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}>
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-[14px] font-medium">{label(p)}</span>
-                <span className="block truncate text-[12px]">{details(p) || " "}</span>
-              </span>
+          <li key={p.id} ref={onPad ? (el) => el?.scrollIntoView?.({ block: "nearest" }) : undefined} className={`border-b border-black dark:border-white ${many && onPad ? "shadow-[inset_3px_0_0_currentColor]" : ""}`}>
+            <button type="button" onClick={() => { setPadFolded(false); pick(p.i); }} aria-label={`Payment to ${label(p)}`} aria-current={many && onPad ? "true" : undefined}
+              className={`${rowButton} justify-between px-3.5 py-3`} style={tapStyle}>
+              <span className="min-w-0 flex-1 truncate text-[14px] font-medium">{label(p)}</span>
               <span className="shrink-0 text-[14px] tabular-nums">{formatBtc(onPad ? sats : p.amount)}</span>
             </button>
-            <PressDepth depth={0} aria-label={many ? `Remove the payment to ${label(p)}` : "Cancel the payment"} onClick={() => (many ? drop(p.i) : abort())} className="mr-1 h-8! w-8! shrink-0 border-0! px-0!">
-              <Icon path={CLOSE_ICON} className="size-[12px]" />
-            </PressDepth>
+            {onPad && (
+              <div className="flex flex-col px-3.5 pb-1.5">
+                <div className="-mt-2 flex items-center justify-between gap-2">
+                  <p className="min-w-0 truncate text-[12px]">{details(p)}</p>
+                  <TextAction icon={CLOSE_ICON} label={many ? `Remove the payment to ${label(p)}` : "Cancel the payment"} onClick={() => (many ? drop(p.i) : abort())}>
+                    {many ? "Remove" : "Cancel"}
+                  </TextAction>
+                </div>
+                {!deciding && (recipient?.attribution || attachable({ address, recipient })) && (
+                  <div className="flex min-h-8 flex-wrap items-center gap-x-3">{sharingControls}</div>
+                )}
+              </div>
+            )}
           </li>
         );
       })}
+      {!withdrawing && (
+        <li className="border-b border-black dark:border-white">
+          <button type="button" onClick={addAnother} aria-label="Add another payee" className={`${rowButton} px-3.5 py-3 text-[14px]`} style={tapStyle}>
+            <Icon path={ADD_ICON} className="size-[18px]" />
+            Add payee
+          </button>
+        </li>
+      )}
     </ul>
   );
   // The amount on the pad over the keys: the payee's on the pad, or, with
   // none yet, the amount the next payee is paid (or a gift link holds).
+  // With payees listed, scrolling the list folds the pad into one line
+  // (`padFolded`), which a tap on it or on a row opens again.
   const padKeys = requested === null && !reading;
-  const amountPad = (
+  const amountPad = padFolded && mode === "pad" ? (
+    <button type="button" onClick={() => setPadFolded(false)} aria-label="Show the number pad" className={`${rowButton} shrink-0 justify-between border-t border-black px-3.5 py-3 text-[14px] dark:border-white`} style={tapStyle}>
+      <span className="min-w-0 truncate"><span className="font-semibold tabular-nums">{formatBtc(sats)}</span>{standing[at] && ` for ${label(standing[at])}`}</span>
+      <span className="flex shrink-0 items-center gap-1 text-[12px]">Show pad <Icon path={CHEVRON_UP_ICON} className="size-[16px]" /></span>
+    </button>
+  ) : (
     <div className="flex min-h-0 flex-1 flex-col px-3 pt-2" inert={submitting || undefined}>
       <AmountLine
         amount={amount}
@@ -3588,7 +3615,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
           </span>
         }
       />
-      {padKeys && <Keypad onPress={pressAmount} onAdd={mode === "pad" && !withdrawing ? addAnother : undefined} />}
+      {padKeys && <Keypad fit onPress={pressAmount} />}
     </div>
   );
 
@@ -3623,12 +3650,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const full = !start.withdraw && (mode === "to" || settings);
   useLayoutEffect(() => { onFull?.(full); }, [onFull, full]);
   const top =
-    // The payees kept stay in view while the picker chooses the next.
-    mode === "amount" || mode === "pad" || (mode === "to" && !start.withdraw && listed.length > 0) ? (
-      <Slide key="payees" dir={side} className="absolute inset-0 flex flex-col justify-end pb-2">
-        {payees}
-      </Slide>
-    ) : mode === "link" || mode === "scan" || (mode === "to" && !start.withdraw) ? (
+    mode === "amount" || mode === "pad" || mode === "link" || mode === "scan" || (mode === "to" && !start.withdraw) ? (
       // The balance, as Activity shows it, over the card.
       <Slide key="balance" dir={side} className="absolute inset-0">
         <Balance balance={balance} usd={formatUsd(balance, price)} />
@@ -3733,14 +3755,17 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
           <Slide key={mode} dir={side} className="flex min-h-0 flex-1 flex-col">
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
               {mode === "pad" ? paymentError : <CardError message={sendError} />}
+              {/* The list scrolls in the room the pad leaves; a scroll by
+                  hand folds the pad, so the list gets the card. */}
+              <div data-payees onWheel={() => many && setPadFolded(true)} onTouchMove={() => many && setPadFolded(true)}
+                className={`no-scrollbar overflow-y-auto ${padFolded && mode === "pad" ? "min-h-0 flex-1" : "max-h-[124px] min-h-12 shrink-0"}`}>
+                {payees}
+              </div>
               {reading && <p role="status" className="shrink-0 px-3.5 pt-2 text-[12px]">Reading request…</p>}
               {amountPad}
               <div className="flex shrink-0 flex-col gap-1 p-2" inert={submitting || undefined}>
                 {mode === "pad" ? (
                   <>
-                    {!deciding && (recipient?.attribution || attachable({ address, recipient })) && (
-                      <div className="flex min-h-8 flex-wrap items-center gap-x-3">{sharingControls}</div>
-                    )}
                     {/* What a Lightning address's service says the payment is
                         for, in full: the slide confirms it, and the Lightning payout service
                         checks each invoice it fetches against these details. */}

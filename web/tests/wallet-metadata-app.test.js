@@ -536,7 +536,7 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     // the pad ("Add amount", "Edit amount").
     button(label) {
       const find = (name) => [...host.querySelectorAll("button")].find(button => button.getAttribute("aria-label") === name || button.textContent === name);
-      const alias = { Contact: "Choose who to pay", "Close contact picker": "Back to the payment", "Add another payee": "Add another payment" }[label];
+      const alias = { Contact: "Choose who to pay", "Close contact picker": "Back to the payment" }[label];
       if (alias) return find(alias);
       if (label === "Copy link") return find("Copy link") ?? find("Copy");
       // With one payee its × cancels the payment.
