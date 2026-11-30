@@ -43,6 +43,8 @@ use glass_cli::faucet::{Faucet, MAX_WELCOMES, Redeemed, Unwelcome, WelcomeStatus
 use glass_wallet::faucet_tokens::{self, DayKey, DayToken};
 
 const WINDOW: u32 = MAX_ANCHOR_AGE;
+/// The most sigils the test publisher puts in a bundle, one bundle a block.
+const BUNDLE: usize = 4;
 const AMOUNT: u64 = 100;
 /// The day the first token's key is listed under.
 const FIRST: u32 = 0;
@@ -160,7 +162,7 @@ impl Nodes {
         let validator_url = spawn_router(validator_server::router(validator, ledger)).await;
         let publisher_key = publisher_key();
         let publisher_config = PublisherConfig {
-            max_bundle_size: 4,
+            max_bundle_size: BUNDLE,
             max_queue: 10_000,
             uniqueness_window: WINDOW,
             max_anchor_age: MAX_ANCHOR_AGE,
@@ -1090,6 +1092,155 @@ async fn welcomes_stop_at_the_days_share_of_their_budget() {
 }
 
 const WELCOME: u64 = 5;
+/// The deployed faucet's welcome amount (deploy/glass_coins.toml).
+const DEPLOYED_WELCOME: u64 = 2;
+
+/// The deployed faucet's welcomes (deploy/glass_coins.toml, social sign-in
+/// off as on main): ₿ 2 a welcome, no welcome budget and the default total,
+/// so nothing but its queue and batches bounds them.
+fn deployed_section(dir: &std::path::Path) -> FaucetSection {
+    FaucetSection {
+        url: Some("http://127.0.0.1:1".into()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join("faucet")),
+        welcome_addr: Some("127.0.0.1:0".into()),
+        welcome_amount: Some(DEPLOYED_WELCOME),
+        ..Default::default()
+    }
+}
+
+/// Red team, with the deployed faucet: a welcome is paid once per address,
+/// and nothing ties an address to a new wallet, so one wallet issuing a
+/// fresh address for each welcome fills the whole queue, is paid it in
+/// batches, and is let in again once they are out. Only payout throughput
+/// bounds it. This asks the faucet's listener as the app's server does once
+/// a wallet is let through; web/tests/create.test.js shows one client let
+/// through for each captcha it solves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "red team: pays 1,000 welcomes (about 80 s); run with --ignored"]
+async fn one_wallet_on_fresh_addresses_fills_the_deployed_welcome_queue() {
+    use glass_cli::faucet::WELCOME_BATCH;
+
+    let dir = std::env::temp_dir().join(format!("glass-welcome-drain-one-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut nodes = Nodes::spawn(&dir).await;
+    let faucet = Arc::new(
+        Faucet::open(nodes.network.clone(), &deployed_section(&dir))
+            .await
+            .unwrap(),
+    );
+    let welcomes = spawn_router(glass_cli::faucet::welcome_router(faucet.clone())).await;
+
+    let mut attacker = wallet(&nodes.network).await;
+    let mut taken = Vec::new();
+    loop {
+        let to = request(&mut attacker).await;
+        let (status, body) = welcome(&welcomes, &to).await;
+        if status != StatusCode::ACCEPTED {
+            assert_eq!(
+                (status, body),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    serde_json::json!({ "error": "full" })
+                )
+            );
+            break;
+        }
+        taken.push(to);
+    }
+    assert_eq!(taken.len(), MAX_WELCOMES);
+    for _ in 0..MAX_WELCOMES.div_ceil(WELCOME_BATCH) {
+        faucet.pay_welcomes().await;
+        nodes.flush_and_scan().await;
+        faucet.settle().await;
+    }
+    // Checked at the faucet: a wallet's receive slows with its addresses
+    // (about 25 s for 100 and 100 s for 200 in a debug build), so receiving
+    // a whole queue would take most of an hour; the sweep test below
+    // receives a batch.
+    for to in &taken {
+        let (status, body) = welcome_status(&welcomes, to).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["payment_coins"].as_array().unwrap().len(), 1);
+    }
+
+    let (status, _) = welcome(&welcomes, &request(&mut attacker).await).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
+/// Red team, with the deployed faucet: the same with a new wallet for each
+/// welcome, as an attacker would need if a wallet could ask for one welcome
+/// only. A batch of them each sweep their welcome to one wallet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_wallets_take_a_deployed_welcome_batch_and_sweep_it_to_one() {
+    use glass_cli::faucet::WELCOME_BATCH;
+    use glass_wallet::service::Recipient;
+
+    let dir = std::env::temp_dir().join(format!("glass-welcome-drain-many-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut nodes = Nodes::spawn(&dir).await;
+    let faucet = Arc::new(
+        Faucet::open(nodes.network.clone(), &deployed_section(&dir))
+            .await
+            .unwrap(),
+    );
+    let welcomes = spawn_router(glass_cli::faucet::welcome_router(faucet.clone())).await;
+
+    let mut sybils = Vec::new();
+    for _ in 0..WELCOME_BATCH {
+        let mut sybil = wallet(&nodes.network).await;
+        let (status, _) = welcome(&welcomes, &request(&mut sybil).await).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        sybils.push(sybil);
+    }
+    faucet.pay_welcomes().await;
+    nodes.flush_and_scan().await;
+    faucet.settle().await;
+
+    // Each sweeps to a fresh address of the attacker's: the courier keeps at
+    // most 64 messages a mailbox, and a sweep posts its proof at once.
+    let mut attacker = wallet(&nodes.network).await;
+    for sybil in &mut sybils {
+        let to = attacker.new_request(None, None).await.unwrap();
+        sybil.receive(Origin::Courier).await.unwrap();
+        assert_eq!(sybil.balance(), Value(DEPLOYED_WELCOME));
+        sybil
+            .pay(
+                vec![Recipient {
+                    to,
+                    amount: Some(Value(DEPLOYED_WELCOME)),
+                    destination: None,
+                    tell_sender: false,
+                    intent: None,
+                    attach_card: None,
+                    expect: None,
+                    require_unpaid: false,
+                    listed: None,
+                    note: None,
+                }],
+                std::time::Duration::ZERO,
+                |_| async {},
+            )
+            .await
+            .unwrap();
+    }
+    // The test publisher lands BUNDLE sigils a block.
+    for _ in 0..WELCOME_BATCH.div_ceil(BUNDLE) {
+        nodes.flush_and_scan().await;
+    }
+    let received = attacker.receive(Origin::Courier).await.unwrap().received;
+    assert_eq!(received.len(), WELCOME_BATCH);
+    assert_eq!(
+        attacker.balance(),
+        Value(WELCOME_BATCH as u64 * DEPLOYED_WELCOME)
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
 
 /// POST a welcome for `request` to the listener at `url`: its status and
 /// body.

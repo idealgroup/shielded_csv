@@ -4644,10 +4644,14 @@ is per request mailbox `H_addr(Q, b)` and per faucet wallet lifetime, not per
 person; any earlier payout to the mailbox, a claim included, suppresses a
 welcome, but claim tokens are each paid regardless; resetting the
 faucet wallet resets its history. It cannot tell
-the app from a script: the server's limit (three wallets a day per client
-address, then a proof-of-work captcha) is the only one for creation;
-welcome retries always require a proof-of-work challenge without consuming
-free creations. These are speed bumps. The queue holds at most 1,000; beyond that it refuses, and also when
+the app from a script: the server's admission is the only limit on creation
+(one free welcome per client, none for a hosting, VPN or Tor address, then
+Argon2id proof of work doubling with each further one up to about five
+minutes of a desktop core, never refused; see
+[the web app's captcha](../web/README.md#captcha));
+a welcome retry always requires a proof-of-work challenge, and one the faucet
+answers with a new payout counts like a creation. These raise the cost of
+many welcomes; they do not stop a script. The queue holds at most 1,000; beyond that it refuses, and also when
 the faucet holds less than this welcome and every one queued before it, so
 a `202` reserves its coins. The background step pays the queue, up to 100
 payees on one sigil and no more than the faucet holds (`pay_deferred` takes many

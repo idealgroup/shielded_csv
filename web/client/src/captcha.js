@@ -1,8 +1,8 @@
 // The captcha on wallet creation. Where network.json names `captcha` (the
 // wallet server's `/create`, see server.js), a new wallet asks it first;
-// past the few wallets a client may make in a day, it answers with an
-// ALTCHA proof-of-work challenge, solved here in a worker
-// (captcha-worker.js) and sent back. A speed bump only: `mint` is unbacked
+// past a client's first, it answers with an ALTCHA proof-of-work challenge
+// whose work doubles with each further wallet (create-handler.js), solved
+// here in workers (captcha-worker.js) and sent back. A speed bump only: `mint` is unbacked
 // demo issuance any other client can call, and a script solves the
 // challenge as well as this page.
 //
@@ -12,7 +12,7 @@
 // it lets a new wallet through, has the faucet pay its request a welcome
 // (`welcome`).
 
-import { faucetReceipt } from "./get-coins.js";
+import { busyRetry, faucetReceipt } from "./get-coins.js";
 
 const network = JSON.parse(document.getElementById("network").textContent);
 export const CAPTCHA = network.captcha ?? null;
@@ -45,11 +45,14 @@ function welcomeFailure(reason) {
 async function createAnswer(solved, request, url = CAPTCHA) {
   let res, answer;
   try {
-    res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...solved, request }), signal: AbortSignal.timeout(15000) });
-    answer = await res.json();
+    ({ res, answer } = await busyRetry(async () => {
+      const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...solved, request }), signal: AbortSignal.timeout(15000) });
+      return { res, answer: await res.json() };
+    }));
   } catch {
     throw new Error("Could not reach the server");
   }
+  if (res.status === 429) throw new Error("The server is busy. Try again in a minute.");
   if (!answer || typeof answer !== "object" || Array.isArray(answer)) {
     throw new Error("Could not reach the server");
   }
@@ -66,14 +69,39 @@ export async function askCreate(solved, request) {
   return (await createAnswer(solved, request)).challenge ?? null;
 }
 
-// `{ challenge, solution }`, once a worker has solved `challenge`.
+// `{ challenge, solution }`, once workers have solved `challenge`: up to
+// four, each trying every fourth counter, until the challenge expires, since
+// a client that has asked for many welcomes is given long ones. Each worker
+// holds a quarter of the counters, so one that fails (out of memory on a
+// small phone, say) fails the solve rather than leaving the rest searching
+// for an answer that may be its.
 export function solve(challenge) {
-  const worker = new Worker(CAPTCHA_WORKER_URL);
+  const count = Math.min(4, Math.max(1, globalThis.navigator?.hardwareConcurrency || 1));
+  const workers = Array.from({ length: count }, () => new Worker(CAPTCHA_WORKER_URL));
+  let expiry;
   return new Promise((resolve, reject) => {
-    worker.onmessage = ({ data }) => (data?.counter === undefined ? reject(new Error("Could not verify")) : resolve({ challenge, solution: data }));
-    worker.onerror = () => reject(new Error("Could not verify"));
-    worker.postMessage({ type: "work", challenge });
-  }).finally(() => worker.terminate());
+    const fail = () => reject(new Error("Could not verify"));
+    const left = (challenge.parameters?.expiresAt ?? 0) * 1000 - Date.now();
+    if (left > 0) expiry = setTimeout(fail, left);
+    workers.forEach((worker, i) => {
+      worker.onmessage = ({ data }) => (data?.counter === undefined ? fail() : resolve({ challenge, solution: data }));
+      worker.onerror = fail;
+      worker.postMessage({ type: "work", challenge, counterStart: i, counterStep: count, timeout: 0 });
+    });
+  }).finally(() => {
+    clearTimeout(expiry);
+    workers.forEach((worker) => worker.terminate());
+  });
+}
+
+// The server's answer once every challenge it asks for is solved: it may
+// ask again when the work required rose while one was being solved.
+async function admitted(request, recheck, url) {
+  let answer = await createAnswer(undefined, request, url);
+  for (let round = 0; answer.challenge && round < 3; round++) {
+    answer = await createAnswer(await solved(answer.challenge, recheck), request, url);
+  }
+  return answer;
 }
 
 async function solved(challenge, recheck) {
@@ -91,18 +119,17 @@ async function solved(challenge, recheck) {
 // the solution and authorizes the payment: solving takes a while, and the
 // wallet `request` pays may have changed meanwhile. It throws to stop.
 export async function welcome(request, { details = false, recheck = null } = {}) {
-  let answer = await createAnswer(undefined, request);
-  if (answer.challenge) answer = await createAnswer(await solved(answer.challenge, recheck), request);
+  const answer = await admitted(request, recheck, CAPTCHA);
   if (answer.welcome !== true) throw welcomeFailure(answer.error);
   const receipt = faucetReceipt(answer);
   return details ? receipt : receipt.payment_status;
 }
 
-// Retries always solve a challenge and never spend a free wallet creation.
+// Retries always solve a challenge; one the faucet answers with a new
+// payout counts like a wallet creation.
 export async function retryWelcome(request, { details = false, recheck = null } = {}) {
   if (!WELCOME_RETRY) throw welcomeFailure("disabled");
-  let answer = await createAnswer(undefined, request, WELCOME_RETRY);
-  if (answer.challenge) answer = await createAnswer(await solved(answer.challenge, recheck), request, WELCOME_RETRY);
+  const answer = await admitted(request, recheck, WELCOME_RETRY);
   if (answer.welcome !== true) throw welcomeFailure(answer.error);
   const receipt = faucetReceipt(answer);
   return details ? receipt : receipt.payment_status;

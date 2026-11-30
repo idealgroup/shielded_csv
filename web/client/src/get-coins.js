@@ -16,18 +16,35 @@ export function faucetReceipt(value) {
   return receipt;
 }
 
+// The server makes each client only so many challenges at a time, and
+// answers one asking faster `busy` with the seconds to wait (the server's create-handler.js):
+// wait them and ask again, up to BUSY_TRIES times.
+const BUSY_TRIES = 10;
+export async function busyRetry(ask) {
+  for (let tries = 0; ; tries++) {
+    const answered = await ask();
+    const { res, answer } = answered;
+    if (res.status !== 429 || answer?.error !== "busy" || tries >= BUSY_TRIES) return answered;
+    const seconds = Math.min(60, Math.max(1, Number(answer.retry_after) || 1));
+    await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+  }
+}
+
 // Reading exact sender history neither admits another payment nor asks for
 // proof redelivery. The public proxy requires its own captcha; inject the
 // existing worker solver so this helper does not depend on browser setup.
 // An older server can lack this additive endpoint.
 export async function inspectFaucetPayment(request, url = "/welcome-status", solveChallenge) {
   const lookup = async (solved) => {
-    const res = await fetch(url, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...solved, request }), cache: "no-store", signal: AbortSignal.timeout(8000),
+    const { res, answer } = await busyRetry(async () => {
+      const res = await fetch(url, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...solved, request }), cache: "no-store", signal: AbortSignal.timeout(8000),
+      });
+      return { res, answer: res.status === 429 ? await res.json().catch(() => null) : null };
     });
     if (!res.ok) throw new Error("Could not check the faucet payment. Retry welcome when the faucet status service is available.");
-    return res.json();
+    return answer ?? res.json();
   };
   let answer = await lookup();
   if (answer?.challenge) {

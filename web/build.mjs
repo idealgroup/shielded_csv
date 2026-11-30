@@ -23,7 +23,7 @@ fs.mkdirSync(ASSETS, { recursive: true });
 
 // The workers, scripts of their own that the app starts by URL: the QR
 // worker (client/src/qr-worker.js), and the captcha's, which carries
-// altcha-lib's MIT notice.
+// altcha-lib's and hash-wasm's MIT notices.
 async function buildWorker(entry, banner) {
   const worker = await esbuild.build({
     entryPoints: [entry],
@@ -34,15 +34,16 @@ async function buildWorker(entry, banner) {
     minify: true,
     outdir: ASSETS,
     entryNames: "[name]-[hash]",
-    banner: banner && { js: `/*! altcha-lib\n${banner}*/` },
+    banner: banner && { js: banner },
     metafile: true,
   });
   return "/" + path.relative(DIST, Object.keys(worker.metafile.outputs)[0]).split(path.sep).join("/");
 }
 const QR_WORKER_URL = await buildWorker("client/src/qr-worker.js");
+const notice = (name, file) => `/*! ${name}\n${fs.readFileSync(file, "utf8")}*/`;
 const CAPTCHA_WORKER_URL = await buildWorker(
   "client/src/captcha-worker.js",
-  fs.readFileSync("node_modules/altcha-lib/LICENSE.txt", "utf8"),
+  `${notice("altcha-lib", "node_modules/altcha-lib/LICENSE.txt")}\n${notice("hash-wasm", "node_modules/hash-wasm/LICENSE")}`,
 );
 
 const { metafile } = await esbuild.build({

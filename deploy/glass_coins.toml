@@ -117,9 +117,13 @@ issuer = "https://DEPLOY_HOST/faucet"
 data_dir = "/var/lib/glasscoins/faucet"
 # The courier the app's requests name, network.json's.
 courier = "https://DEPLOY_HOST/courier"
-# Welcomes, ₿ 5 each, for the wallets the app's server lets be made
+# Welcomes, ₿ 2 each, for the wallets the app's server lets be made
 # (FAUCET_WELCOME_URL in glasscoins-app.service); loopback only, not proxied.
+# Small beside what a sign-in is paid, so that what one home connection can
+# farm in welcomes over a campaign comes to less than a sign-in; many
+# networks or residential proxies farm more (web/README.md, Captcha).
 welcome_addr = "127.0.0.1:8141"
+welcome_amount = 2
 
 # No sign-in here: welcomes only, unless FAUCET_SOCIAL_ENABLED is true and
 # the deploy job appends a campaign below. With the repository's

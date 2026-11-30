@@ -16,6 +16,9 @@ Environment=METRICS_FILE=/var/lib/glasscoins/app/metrics.json
 # The faucet's welcome listener ([faucet] welcome_addr), when the faucet runs:
 # each new wallet the captcha lets through is paid a welcome.
 Environment=FAUCET_WELCOME_URL=http://127.0.0.1:8141/welcome
+# Hosting, VPN and Tor addresses, which the captcha never lets in free
+# (glasscoins-ip-intel.timer refreshes it daily).
+Environment=IP_INTEL_FILE=/var/lib/glasscoins/app/ip-intel.txt
 ExecStart=/usr/bin/node server.js
 Restart=always
 RestartSec=2
