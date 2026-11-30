@@ -1727,24 +1727,42 @@ function MyContactButton({ onOpen }) {
 // whatever was on show.
 function MyCardDialog({ actions, onClose }) {
   const [message, setMessage] = useState(null);
+  return (
+    <FullscreenCard label="My contact" onClose={onClose}>
+      <div className="flex aspect-[10/11] w-full flex-col">
+        <MyCardView actions={actions} onMessage={setMessage} />
+      </div>
+      <p role={message?.error ? "alert" : "status"} className={`min-h-10 px-4 text-center text-[13px] ${message?.error ? "text-red-600 dark:text-red-400" : ""}`}>{message?.text}</p>
+    </FullscreenCard>
+  );
+}
+
+// A page over the whole screen (My contact, Request's code): what it holds,
+// centred, and nothing else. A tap anywhere but a button, or Escape, closes
+// it, back to whatever was on show.
+function FullscreenCard({ label, onClose, children }) {
   useEffect(() => {
     const onKey = (event) => event.key === "Escape" && onClose();
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
   }, [onClose]);
+  // The wallet under it takes no input meanwhile.
+  useEffect(() => {
+    const frame = document.querySelector("main");
+    if (!frame) return;
+    frame.inert = true;
+    return () => { frame.inert = false; };
+  }, []);
   return (
     <motion.div
       {...FADE}
       role="dialog"
       aria-modal="true"
-      aria-label="My contact"
+      aria-label={label}
       onClick={(event) => !event.target.closest("button") && onClose()}
       className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-white px-4 dark:bg-black"
     >
-      <div className="flex aspect-[10/11] w-full max-w-[420px] flex-col">
-        <MyCardView actions={actions} onMessage={setMessage} />
-      </div>
-      <p role={message?.error ? "alert" : "status"} className={`min-h-10 max-w-[420px] px-4 text-center text-[13px] ${message?.error ? "text-red-600 dark:text-red-400" : ""}`}>{message?.text}</p>
+      <div className="flex w-full max-w-[420px] flex-col items-center">{children}</div>
     </motion.div>
   );
 }
@@ -4498,31 +4516,27 @@ function MessageBox({ value, onChange }) {
 }
 
 // Request: two modes, remembered in this browser (`REQUEST_MODE_KEY`). QR
-// mode is for whoever is in front of you: one card from the top of the
-// frame, the amount it asks and the message in a tag at its top left, and
-// the code below, filling the card, as a button (Share where there is a
-// share sheet, Copy elsewhere) with the same action as text centred under
-// it. Contacts mode is for someone elsewhere: the contacts card (`ContactRows`,
-// as Send has it), and a field above it that filters the list or takes a pasted contact link. Above the tab bar,
-// the foot holds two toggles, Contacts (QR code in contacts mode) at its left
-// and Settings (Close while they show) at its right; My card and Add contact
-// are in the contacts card's bottom row. Tapping the card, or picking a contact, opens the
-// pad: the message, the amount on Send's number pad, and one button, Show
-// QR or Ask Alice; it has no foot. Settings are a page of the same view, not
-// a popover: the courier the requests name (a page deeper) and Import, for a
-// payer's proof file. Copy, Share and the code give a link that opens Send
-// with the request.
+// mode is for whoever is in front of you: the balance in the top section,
+// and the pad, the amount over the number pad with Show QR under it, which
+// shows the request's code over the whole screen, the amount above it and
+// Share (a phone or tablet) or Copy under it; a tap anywhere else closes it
+// back to the pad. Contacts mode is for someone elsewhere: the contacts
+// card, the whole pane. Above the tab bar, the foot holds two toggles,
+// Contacts (QR code in contacts mode) at its left and Settings (Close
+// while they show) at its right. A contact's Request opens the pad with Ask
+// Alice in place of Show QR. Settings are the wallet's, in the card. Copy,
+// Share and the code give a link that opens Send with the request.
 // `shown`: the request asked on show, or null for the any-amount one.
 const REQUEST_MODE_KEY = "glass_request_mode";
-// Whether Request offers a message with a request (the pad's message box and
-// the code's message row). Off for now: a request still carries the message
-// it was made with, and the rest of the wallet reads it as before.
+// Whether Request offers a message with a request (the pad's message box).
+// Off for now: a new request carries none, while one made with a message
+// keeps it, and the rest of the wallet reads it as before.
 const REQUEST_MESSAGES = false;
 // The code's tile's padding in its card, the same on every side; the row of
 // Share or Copy sits in the bottom one.
 const CARD_PAD = 36;
 
-export function RequestPanel({ request, shown, checked = null, book, price, header, foot, onFull, initialMode, contact = null, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, acceptCards, actions, onAsk, onPay, faucet, viewRef, name = null }) {
+export function RequestPanel({ request, shown, checked = null, book, price, balance = null, header, foot, onFull, initialMode, contact = null, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, acceptCards, actions, onAsk, onPay, faucet, viewRef, name = null }) {
   // A tab that has started to leave names no request on show.
   const present = useIsPresent();
   const active = useRef(false);
@@ -4534,18 +4548,30 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
     if (active.current) onShow(entry?.request ?? null);
   };
   const [mode, setModeState] = useState(() => initialMode ?? (readJson(REQUEST_MODE_KEY, "qr") === "contacts" ? "contacts" : "qr"));
-  const page = useRef({ mode, view: contact ? "pad" : "show" });
+  // QR mode opens on the pad; its code shows over the whole screen once
+  // asked for (`view` "show"), or at once for a request Activity opened.
+  const firstView = contact ? "pad" : mode === "contacts" || (initialMode === "qr" && shown) ? "show" : "pad";
+  const page = useRef({ mode, view: firstView });
   const setMode = (next) => {
     page.current.mode = next;
     writeJson(REQUEST_MODE_KEY, next);
     setModeState(next);
   };
-  // "show" (the code, or the list), "pad", "settings" or "courier".
-  const [view, setViewState] = useState(contact ? "pad" : "show");
+  // "show" (the code over the whole screen, or the list), "pad" or
+  // "settings".
+  const [view, setViewState] = useState(firstView);
   const setView = (next) => {
     page.current.view = next;
     setViewState(next);
   };
+  // A request Activity opened shows its code as soon as the wallet has
+  // checked it, which may be after the tab opened; once only.
+  const fromActivity = useRef(initialMode === "qr" && !contact && !shown);
+  useEffect(() => {
+    if (!fromActivity.current || !shown) return;
+    fromActivity.current = false;
+    if (page.current.view === "pad" && page.current.mode === "qr") setView("show");
+  }, [shown?.request]);
   // The contact picked in contacts mode, on the pad, or the one another
   // tab's contacts card asked (`contact`).
   const [picked, setPicked] = useState(contact);
@@ -4717,14 +4743,14 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
   const welcomedAgo = faucet?.welcomed ? timeAgo(faucet.welcomed) : "";
   const faucetRow = faucet ? { first: faucetPays(faucet), line: faucetLine({ ...faucet, welcomedAgo }) } : null;
 
-  // The foot above the tab bar, none on the pad (so its room goes to the
-  // pane as on Send): the contacts toggle at its left and the settings toggle
-  // at its right, as text actions like Send's, saying what a tap does:
-  // Contacts or QR code, Settings or Close.
+  // The foot above the tab bar, none while a contact is asked (so its room
+  // goes to the pane): the contacts toggle at its left and the settings
+  // toggle at its right, as text actions like Send's, saying what a tap
+  // does: Contacts or QR code, Settings or Close.
   const settingsOn = view === "settings";
   const inContacts = mode === "contacts";
   const footContent =
-    view === "pad" ? null : (
+    view === "pad" && picked ? null : (
       <>
         <PeopleToggles
           contacts={inContacts}
@@ -4733,7 +4759,10 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
           onContacts={() => {
             setMode(inContacts ? "qr" : "contacts");
             people.setPanel({ view: "list" });
-            back();
+            setPicked(null);
+            setError("");
+            // Back to QR mode is back to its pad, not the code.
+            setView(inContacts ? "pad" : "show");
           }}
           onSettings={gear}
         />
@@ -4778,17 +4807,9 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
       <div ref={padTop} className="absolute inset-x-0 top-0 z-10 flex flex-col" style={{ height: padHeight, paddingTop: padHeight - PANE_TOP >= 80 ? PANE_TOP : 0 }}>
         <MessageBox value={memo} onChange={typeMemo} />
       </div>
-    ) : view === "show" && mode === "qr" ? (
-      <PressDepth
-        depth={0}
-        tilt={2}
-        onClick={() => openPad()}
-        aria-label={`Change the requested amount, ${askedAmount ? formatBtc(askedAmount) : "any amount"}`}
-        wrapperClassName="h-full w-full"
-        className="h-full! w-full! border-0! bg-transparent! p-0! dark:bg-transparent!"
-      >
-        <Balance balance={askedAmount} usd={askedAmount ? formatUsd(askedAmount, price) || "" : ""} text={askedAmount ? undefined : "Any amount"} label="Requested amount in ₿" />
-      </PressDepth>
+    ) : mode === "qr" && !picked && (view === "pad" || view === "show") ? (
+      // QR mode's pad has the balance over it, as Send has.
+      <Balance balance={balance} usd={formatUsd(balance, price)} />
     ) : (
       <div className="absolute inset-0">
         <div className="flex items-start gap-2">{field}</div>
@@ -4799,7 +4820,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
       {header &&
         createPortal(
           <AnimatePresence initial={false} mode="popLayout">
-            <Fade key={view === "pad" && !picked?.faucet && REQUEST_MESSAGES ? "pad" : view === "show" && mode === "qr" ? "card" : "field"} className="absolute inset-0">
+            <Fade key={view === "pad" && !picked?.faucet && REQUEST_MESSAGES ? "pad" : mode === "qr" && !picked && (view === "pad" || view === "show") ? "balance" : "field"} className="absolute inset-0">
               {top}
             </Fade>
           </AnimatePresence>,
@@ -4819,7 +4840,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
       <div className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden">
         {error && view !== "pad" && view !== "show" && <p role="alert" className="shrink-0 px-3 py-2 text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
         <AnimatePresence initial={false} mode="popLayout" custom={turn}>
-          {view === "pad" ? (
+          {view === "pad" || (view === "show" && mode === "qr") ? (
             <Slide key="pad" dir={turn} className="flex min-h-0 flex-1 flex-col">
               {/* The room the keys leave, which the message in the top section
                   reaches down to; nothing scrolls. */}
@@ -4861,12 +4882,12 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
               </div>
             </Slide>
           ) : (
-            // The code, the contacts and the settings: one card whose content changes.
+            // The contacts and the settings: one card whose content changes.
             <Slide key="card" dir={turn} className="flex min-h-0 flex-1 flex-col">
-            <BoxFrame view={view === "settings" ? view : mode === "contacts" ? "contacts" : "code"}>
+            <BoxFrame view={view === "settings" ? view : "contacts"}>
           {view === "settings" ? (
             <WalletSettings actions={actions} acceptCards={acceptCards} onCourierChanged={async () => { await onCourier(); showOnly(null); }} handles={name} />
-          ) : mode === "contacts" ? (
+          ) : (
               <ContactRows
                 contacts={named}
                 introductions={book.introductions}
@@ -4882,28 +4903,33 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
                 onSend={(c) => onPay(c.card)}
                 onRequest={(c) => openPad(c)}
               />
-          ) : (
-              <QrCard
-                uri={uri}
-                canShare={canShare}
-                copied={status === "copied"}
-                onHandOut={handOutCode}
-                amount={askedAmount}
-                memo={askedMemo}
-                message={
-                  <>
-                    <CardMessage message={error ? { key: error, text: error, error: true, onDismiss: () => setError("") } : null} />
-                    <CardNotice />
-                  </>
-                }
-                onEdit={() => openPad()}
-              />
           )}
             </BoxFrame>
             </Slide>
           )}
         </AnimatePresence>
       </div>
+      {createPortal(
+        <AnimatePresence>
+          {present && view === "show" && mode === "qr" && (
+            <FullscreenCard key="request-code" label="Request QR code" onClose={() => setView("pad")}>
+              <div className="flex shrink-0 flex-col items-center gap-1 pb-4">
+                <span className="text-[44px] font-semibold leading-none tracking-tight">{askedAmount ? formatBtc(askedAmount) : "Any amount"}</span>
+                <span className="h-5 text-[14px]">{askedAmount ? formatUsd(askedAmount, price) || "" : ""}</span>
+              </div>
+              <div className="flex aspect-[10/11] w-full flex-col">
+                <QrPanel text={uri} label={canShare ? "Share the request" : "Copy the request"} disabled={!uri} onClick={handOutCode}>
+                  <TextAction icon={canShare ? SHARE_ICON : status === "copied" ? CHECK_ICON : COPY_ICON} onClick={handOutCode} disabled={!uri}>
+                    {canShare ? "Share" : status === "copied" ? "Copied" : "Copy"}
+                  </TextAction>
+                </QrPanel>
+              </div>
+              <p role="alert" className="min-h-10 px-4 text-center text-[13px] text-red-600 dark:text-red-400">{error}</p>
+            </FullscreenCard>
+          )}
+        </AnimatePresence>,
+        document.body,
+      )}
     </>
   );
 }
@@ -4929,37 +4955,6 @@ function usePeople(view) {
     if (NAMED_VIEWS.includes(next.view)) nameField.current?.focus({ preventScroll: true });
   };
   return { panel, setPanel, nameField };
-}
-
-// The code shares or copies the request. Older requests can carry a saved message.
-function QrCard({ uri: current, amount, memo, message, canShare, copied, onHandOut, onEdit }) {
-  // A card fading out keeps the request it last rendered: no code to scan.
-  const uri = useIsPresent() ? current : "";
-  const box = useBox();
-  return (
-    <div data-request-card className={`flex min-h-0 flex-1 flex-col overflow-hidden ${box}`}>
-      {message}
-      <QrPanel text={uri} label={canShare ? "Share the request" : "Copy the request"} disabled={!uri} onClick={onHandOut}>
-        <TextAction icon={canShare ? SHARE_ICON : copied ? CHECK_ICON : COPY_ICON} onClick={onHandOut} disabled={!uri}>
-          {canShare ? "Share" : copied ? "Copied" : "Copy"}
-        </TextAction>
-        {/* Beside it, what the figure over the card does too: the pad. */}
-        <TextAction icon={EDIT_ICON} onClick={onEdit}>{amount ? "Change amount" : "Set amount"}</TextAction>
-      </QrPanel>
-      {REQUEST_MESSAGES && <div className="flex shrink-0 items-center border-t border-black px-1.5 py-1 dark:border-white">
-        <PressDepth
-          depth={0}
-          onClick={onEdit}
-          aria-label={`Change the amount or message, ${amount ? formatBtc(amount) : "any amount"}${memo ? `, ${memo}` : ""}`}
-          wrapperClassName="min-w-0 flex-1"
-          className={`${TEXT_ACTION} w-full justify-between!`}
-        >
-          <span className={`min-w-0 truncate ${memo ? "" : "opacity-60"}`}>{memo || "Add a message"}</span>
-          <Icon path={EDIT_ICON} className="size-[20px] shrink-0" />
-        </PressDepth>
-      </div>}
-    </div>
-  );
 }
 
 // An on/off choice: a switch before its label, filled when on. `fit`: it
@@ -9270,7 +9265,6 @@ export function App() {
               dir={shift}
               onSelect={selectTab}
               action={myContactButton}
-              inert={cardOpen}
               full={tab === "activity" ? activityView === "contacts" || activitySettings : tab === "request" ? requestFull : sendFull}
               foot={
                 tab === "activity" ? (
@@ -9445,6 +9439,7 @@ export function App() {
                         request={requestCheck ? request : ""}
                         acceptCards={acceptCards}
                         checked={requestCheck}
+                        balance={balance}
                         shown={(displaySelectedRequest && requestCheck?.owner && requestCheck.owner === metadataIdentity && requests.find((entry) => entry.request === shownRequest && requestCheck.holds(entry.request))) || null}
                         book={book}
                         price={price}
