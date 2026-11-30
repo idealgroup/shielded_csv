@@ -920,6 +920,7 @@ impl<D: NullifierDa> Clone for Committer<D> {
 /// trail, and where it accepted a sigil.
 trait ScanTrail: PublicationLedger {
     fn missing_bootstrap_block(&self) -> bool;
+    fn first_signed_ordinal(&self) -> u64;
     fn trail(&self) -> Vec<Cursor>;
     fn has_checkpoint(&self) -> bool;
     fn rewind_trail(&mut self, height: u32) -> std::io::Result<()>;
@@ -943,6 +944,9 @@ impl<I: SigilStore> ScanTrail for Ledger<I> {
 
     fn missing_bootstrap_block(&self) -> bool {
         self.missing_bootstrap_block()
+    }
+    fn first_signed_ordinal(&self) -> u64 {
+        Ledger::first_signed_ordinal(self)
     }
     fn restore_scan_trail(&mut self, trail: &[Cursor]) -> std::io::Result<()> {
         Ledger::restore_scan_trail(self, trail)
@@ -1917,11 +1921,15 @@ fn scan_exit_status(error: &anyhow::Error) -> i32 {
 async fn check_bootstrap_gap<D: NullifierDa>(services: &Services<D>) -> anyhow::Result<()> {
     let missing = services
         .committer
-        .with_trail(|ledger| ledger.missing_bootstrap_block())
+        .with_trail(|ledger| {
+            ledger
+                .missing_bootstrap_block()
+                .then(|| ledger.first_signed_ordinal())
+        })
         .await;
-    if missing {
+    if let Some(first) = missing {
         eprintln!(
-            "waiting for validator block 1: a future candidate is visible at the DA tip; verify scan_start_height if its predecessor does not arrive"
+            "waiting for validator block {first}: a future candidate is visible at the DA tip; verify scan_start_height if its predecessor does not arrive"
         );
     }
     Ok(())

@@ -146,7 +146,8 @@ value: the node cannot tell whether a configured height is early enough, so
 the operator has to verify that it is at or before the first batch. A follower
 whose origin is after the batch carrying block 1 starts and keeps scanning,
 but its ledger stays at genesis, and once it sees a later batch it reports
-that it is waiting for block 1. A
+that it is waiting for block 1 (block 2 when a genesis deposit occupies
+block 1). A
 validator publisher whose ledger is rebuilt around its retained signed-block
 log has a checkpoint and no scan cursor, so it scans from DA height 0 and its
 services wait until the scan reaches the tip; the node warns of this at

@@ -1324,11 +1324,27 @@ impl<I: SigilStore> Ledger<I> {
         Ok(from)
     }
 
-    /// A future signed block was seen, but the network's first block is absent.
-    /// At the DA tip this diagnoses an incomplete bootstrap origin/source.
+    /// The ordinal of the network's first validator-signed block: 1, or 2
+    /// when a genesis deposit is configured under validator sequencing, as
+    /// every node then builds the deposit's block 1 itself
+    /// (`seed_genesis`).
+    pub fn first_signed_ordinal(&self) -> u64 {
+        if self.config.consensus.sequencing == Sequencing::Validator
+            && self.config.genesis_deposit.is_some()
+        {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// A future signed block was seen, but the network's first signed block
+    /// ([`Self::first_signed_ordinal`]) is absent: the history still holds
+    /// only what the ledger built itself. At the DA tip this diagnoses an
+    /// incomplete bootstrap origin/source.
     pub fn missing_bootstrap_block(&self) -> bool {
         self.config.consensus.sequencing == Sequencing::Validator
-            && self.history_leaf_count() == 1
+            && self.history_leaf_count() == self.first_signed_ordinal()
             && self.deferred_from.is_some()
     }
 
@@ -6047,6 +6063,31 @@ mod tests {
         for other in [deposited(71), sequenced_config(8)] {
             let mut follower = Ledger::<Archival>::new_for_testing(other);
             assert!(follower.apply_block(&block).is_err());
+        }
+    }
+
+    /// A validator-sequenced follower shown a later block before the first
+    /// signed one reports the bootstrap block missing: block 2 when the
+    /// genesis deposit is block 1, block 1 without one.
+    #[test]
+    fn a_later_block_before_the_first_signed_one_is_a_missing_bootstrap_block() {
+        let deposited = LedgerConfig {
+            genesis_deposit: Some(genesis_deposit(70)),
+            ..sequenced_config(8)
+        };
+        for (config, first) in [(deposited, 2), (sequenced_config(8), 1)] {
+            let mut validator = Ledger::<Archival>::new_for_testing(config);
+            assert_eq!(validator.first_signed_ordinal(), first);
+            let signed = sequence(&mut validator, &[sigil(1)]);
+            assert_eq!(signed.ordinal, first);
+            let later = sequence(&mut validator, &[sigil(2)]);
+            let mut follower = Ledger::<Archival>::new_for_testing(config);
+            assert!(!follower.missing_bootstrap_block());
+            follower.ingest_block(10, [Batch::encode_blocks(&[later])]);
+            assert!(follower.deferred_from.is_some());
+            assert!(follower.missing_bootstrap_block());
+            follower.ingest_block(11, [Batch::encode_blocks(&[signed])]);
+            assert!(!follower.missing_bootstrap_block());
         }
     }
 
