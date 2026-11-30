@@ -40,3 +40,58 @@ fn another_service_cannot_impersonate_a_permanent_publisher_refusal() {
     assert_eq!(errors::publisher_code(&Error::AlreadySwept), None);
     assert_eq!(errors::publisher_code(&Error::NothingToSweep), None);
 }
+
+#[test]
+fn names_codes_come_from_documented_status_and_word_pairs_only() {
+    use glass_wallet::names::ClientError as Names;
+    let refused = |status, error: &str| {
+        Error::Names(Names::Refused {
+            status,
+            error: error.into(),
+        })
+    };
+    assert_eq!(
+        errors::names_code(&refused(503, "exhausted")),
+        Some("exhausted")
+    );
+    assert_eq!(
+        errors::names_code(&Error::Names(Names::Exhausted)),
+        Some("exhausted")
+    );
+    assert_eq!(errors::names_code(&refused(409, "bound")), Some("bound"));
+    assert_eq!(
+        errors::names_code(&refused(410, "taken_back")),
+        Some("taken_back")
+    );
+    // A word under another status is the service's to say, not a code.
+    assert_eq!(
+        errors::names_code(&refused(500, "exhausted")),
+        Some("refused")
+    );
+    assert_eq!(
+        errors::names_code(&refused(409, "key_changed")),
+        Some("refused")
+    );
+    assert_eq!(
+        errors::names_code(&Error::Names(Names::Http("connection refused".into()))),
+        Some("unreachable")
+    );
+    assert_eq!(
+        errors::names_code(&Error::NameKeyChanged {
+            handle: "carol".into()
+        }),
+        Some("key_changed")
+    );
+    assert_eq!(errors::names_code(&Error::BadHandle), Some("handle"));
+    assert_eq!(
+        errors::names_code(&Error::Names(Names::OtherNetwork { service: None })),
+        Some("network")
+    );
+    assert_eq!(
+        errors::names_code(&Error::Names(Names::OtherNetwork {
+            service: Some("ab".repeat(32))
+        })),
+        Some("network")
+    );
+    assert_eq!(errors::names_code(&Error::AlreadySwept), None);
+}

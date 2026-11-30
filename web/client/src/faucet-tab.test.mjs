@@ -193,6 +193,36 @@ test("sign-in survives provider opener isolation and a faucet-page reload, clear
   } finally { release(); callback?.(); connection?.dispose(); app.controller.dispose(); }
 });
 
+// The faucet's opt-in: a names sign-in an X sign-in's return carried goes
+// to the faucet page alone, for its offer; the wallet gets the faucet's
+// result and never the code; and the sign-in tab drops it from its address.
+test("a names sign-in a return carries reaches the faucet page, not the wallet", async () => {
+  const app = walletPage({ onAsk: async ({ navigate }) => navigate("https://faucet.test/faucet/login/x?tokens=blind&names=1", { attempt: "attempt", scope: "scope" }) });
+  app.page.BroadcastChannel = broadcast();
+  const auth = browser("about:blank"); auth.BroadcastChannel = app.page.BroadcastChannel;
+  auth.document = { documentElement: { style: {} }, body: { style: {} } };
+  app.page.open = () => auth;
+  const offered = [];
+  const connection = connectFaucetPage({ host: app.page, walletOrigin: app.wallet.location.origin, onState: () => {}, onError: () => {}, onDisconnected: () => {}, onNames: hash => offered.push(hash) });
+  let callback;
+  try {
+    connection.ask("signin", "x");
+    await tick();
+    const names = "#names=signed_in&code=AbC-d_e012345678901&handle=max&id=42";
+    auth.location.href = `https://faucet.test/?faucet=issued&provider=x${names}`;
+    callback = relayFaucetCallback({ host: auth, onSaved: () => {} });
+    await tick(); await tick();
+    assert.deepEqual(offered, [names]);
+    assert.equal(app.returns.length, 1);
+    assert.doesNotMatch(JSON.stringify(app.returns), /AbC-d_e012345678901/, "the wallet tab never gets the code");
+    assert.equal(auth.location.hash, "", "taken out of the sign-in tab's address");
+  } finally { callback?.(); connection.dispose(); app.controller.dispose(); }
+  // The page state says only whether the wallet has room for another handle.
+  assert.equal(faucetPageState({ ...state(), tipsFull: true }).tipsFull, true);
+  assert.equal(faucetPageState({ ...state(), tipsFull: ["1", "2"] }).tipsFull, false);
+  assert.equal(faucetPageState(state()).tipsFull, false);
+});
+
 test("a sign-in tab that reads closed after its login began still returns its result", async () => {
   const app = walletPage({ onAsk: async ({ navigate }) => navigate("https://faucet.test/faucet/login/x?tokens=blind", { attempt: "attempt", scope: "scope" }) });
   app.page.BroadcastChannel = broadcast();

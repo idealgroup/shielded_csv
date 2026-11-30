@@ -54,6 +54,48 @@ pub fn lightning_invoice_described(
     amount_msat: Option<u64>,
     description: &str,
 ) -> String {
+    build_lightning_invoice(
+        network,
+        preimage,
+        timestamp,
+        expiry,
+        amount_msat,
+        description,
+        &[],
+    )
+}
+
+/// [`lightning_invoice`] carrying `hints` as its route hints (`r` fields),
+/// each hop with an arbitrary channel and CLTV delta. Each hop's `source`
+/// must be a valid compressed public key.
+pub fn lightning_invoice_routed(
+    network: crate::claim::withdrawal::L1Network,
+    preimage: crate::hash::Digest,
+    timestamp: u64,
+    expiry: u64,
+    amount_msat: Option<u64>,
+    hints: &[crate::lightning::InvoiceRouteHint],
+) -> String {
+    build_lightning_invoice(
+        network,
+        preimage,
+        timestamp,
+        expiry,
+        amount_msat,
+        "Glass Coins withdrawal fixture",
+        hints,
+    )
+}
+
+fn build_lightning_invoice(
+    network: crate::claim::withdrawal::L1Network,
+    preimage: crate::hash::Digest,
+    timestamp: u64,
+    expiry: u64,
+    amount_msat: Option<u64>,
+    description: &str,
+    hints: &[crate::lightning::InvoiceRouteHint],
+) -> String {
     use bitcoin::hashes::Hash;
     use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
     use std::time::Duration;
@@ -72,6 +114,25 @@ pub fn lightning_invoice_described(
         .min_final_cltv_expiry_delta(18);
     if let Some(amount) = amount_msat {
         builder = builder.amount_milli_satoshis(amount);
+    }
+    for (i, hint) in hints.iter().enumerate() {
+        builder = builder.private_route(lightning_invoice::RouteHint(
+            hint.hops
+                .iter()
+                .enumerate()
+                .map(|(j, hop)| lightning_invoice::RouteHintHop {
+                    src_node_id: secp256k1::PublicKey::from_slice(&hop.source).unwrap(),
+                    short_channel_id: ((i as u64 + 1) << 40) | j as u64,
+                    fees: lightning_invoice::RoutingFees {
+                        base_msat: hop.base_msat,
+                        proportional_millionths: hop.proportional_millionths,
+                    },
+                    cltv_expiry_delta: 40,
+                    htlc_minimum_msat: None,
+                    htlc_maximum_msat: None,
+                })
+                .collect(),
+        ));
     }
     builder
         .build_signed(|message| {

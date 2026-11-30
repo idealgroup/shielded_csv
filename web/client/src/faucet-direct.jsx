@@ -3,6 +3,8 @@ import { FaucetClaimForm } from "./faucet-claim-form.jsx";
 import { FaucetAmount, readFaucetOutcome } from "./faucet.jsx";
 import { FAUCET_PROVIDERS, isFaucetProvider } from "./faucet-providers.js";
 import { createFaucetActions, createTokenStore, discoverFaucetActions, running } from "./get-coins.js";
+import { FaucetTipOffer } from "./faucet-tip-offer.jsx";
+import { faucetNamesReturn, faucetOffer } from "./tips.js";
 
 // Every sign-in has a claim key of its own, random and kept in this browser
 // with the provider it was for. A provider's token requests come from the
@@ -41,7 +43,16 @@ function destinationInput(input, walletOrigin) {
 
 // `address` fills the field in while it is empty, for a page a wallet
 // opened; `extra` are its own claim buttons, shown after the sign-ins.
-export function DirectFaucet({ network, address = "", extra = [], walletAmount }) {
+// `launched`, for a page a wallet opened (`{ tipsFull }`: whether that
+// wallet links as many X handles as it can), lets an X sign-in ask the
+// faucet for a names sign-in with its return (`names=1`), which the page
+// then offers the wallet (`FaucetTipOffer`): saved with the sign-in, since
+// the page comes back from X with no wallet attached. A visit with no
+// wallet (an address pasted) never asks, and is never offered.
+export function DirectFaucet({ network, address = "", extra = [], walletAmount, launched = null }) {
+  const launchedRef = useRef(launched);
+  launchedRef.current = launched;
+  const [offer, setOffer] = useState(null);
   const [input, setInput] = useState("");
   useEffect(() => { if (address) setInput(current => current || address); }, [address]);
   const [claims, setClaims] = useState(null);
@@ -68,9 +79,26 @@ export function DirectFaucet({ network, address = "", extra = [], walletAmount }
         login = value;
         setPending(value?.issued ? value : null);
       };
+      // A names sign-in the faucet returned with: offered only for the
+      // sign-in a wallet launched, and taken out of the address bar
+      // whatever it is, so its code is kept nowhere.
+      const names = faucetNamesReturn(location.hash);
+      if (location.hash.startsWith("#names=")) {
+        const url = new URL(location.href);
+        url.hash = "";
+        history.replaceState(null, "", url.href);
+      }
       if (outcome && login) {
-        if (outcome.resume === login.provider) saveLogin({ ...login, issued: true });
-        else {
+        if (outcome.resume === login.provider) {
+          saveLogin({ ...login, issued: true });
+          // Offered only for a code the faucet's own names service issued,
+          // the one this page is configured with, and only to the wallet
+          // app the sign-in was started for (saved with it, `wallet`): the
+          // link puts the code in that app's address.
+          const walletApp = network.faucet_wallet_origin ?? location.origin;
+          const offer = login.launched && login.provider === "x" && login.wallet === walletApp ? faucetOffer(names, network.names) : null;
+          if (offer) setOffer({ ...offer, walletApp });
+        } else {
           setNotice({ title: "Sign-in did not go through", description: outcome.note, error: true });
           saveLogin(null);
         }
@@ -95,6 +123,9 @@ export function DirectFaucet({ network, address = "", extra = [], walletAmount }
         },
       });
       if (login?.issued) setBusy(true);
+      // Only a page a wallet launched, on a network with a tip service, for
+      // a wallet with room for another handle.
+      const optIn = () => !!launchedRef.current && !launchedRef.current.tipsFull && !!network.names;
       let status, amounts, providers = [], candidate, leaving = false, using = null, spare = newKey();
       // The faucet's day and signing keys change under an open tab, and a
       // claim reads them afresh: so does the view, keeping what it had when
@@ -138,6 +169,7 @@ export function DirectFaucet({ network, address = "", extra = [], walletAmount }
         const actions = createFaucetActions({
           faucet: network.faucet,
           request: () => candidate,
+          namesOptIn: () => optIn(),
           tokens: {
             owner: status => `${signing(status)}.${key.slice(0, 16)}`,
             requests: (issuer, provider, keys) => token_requests(bytes, issuer, provider, keys),
@@ -153,7 +185,7 @@ export function DirectFaucet({ network, address = "", extra = [], walletAmount }
           onAnswer: outcome => { if (outcome === "spent" && login?.issued) saveLogin(null); },
           navigate: href => {
             const provider = new URL(href).pathname.split("/").at(-1);
-            saveLogin({ provider, request: candidate, key: using });
+            saveLogin({ provider, request: candidate, key: using, ...(optIn() ? { launched: true, wallet: network.faucet_wallet_origin ?? location.origin } : {}) });
             location.assign(href);
             leaving = true;
           },
@@ -299,6 +331,7 @@ export function DirectFaucet({ network, address = "", extra = [], walletAmount }
         {notice && <p role={notice.error ? "alert" : "status"} className="text-sm">
           <strong>{notice.title}</strong>{notice.description && <> {notice.description}</>}
         </p>}
+        {offer && <FaucetTipOffer signIn={offer} walletApp={offer.walletApp} onDismiss={() => setOffer(null)} />}
         {pending && <button type="button" className="rounded-lg border border-current px-3 py-2 disabled:opacity-45"
           disabled={busy} onClick={() => controller.current.cancelRetry()}>Back to claims</button>}
         {claims && !notice && !actions.length && <p role="status" className="text-sm">No claims are available right now.</p>}

@@ -632,7 +632,7 @@ network identity also covers the consensus version, so each later version
 change gives a new genesis leaf and history. Nodes
 require sidecar format 25 and refuse incompatible data directories (exit 65),
 which are then re-synced.
-Wallets require keyfile format 43 and refuse older keyfiles without migration.
+Wallets write keyfile format 46 and refuse older keyfiles, formats 43 to 45 included, without migration.
 In both sequencing modes a wallet needs the network's `marker`, windows and
 sequencing mode, and its publisher key: under
 L1 sequencing the configured publisher key, and under validator sequencing
@@ -1580,7 +1580,7 @@ nullifier digest, adds the genesis deposit in block 1 and hashes the network
 nonce into the identity. Ledger sidecar
 format 25 holds the digests and the genesis deposit, publisher index format
 11 the digests, bridge store format 6 (staging data directory `bridge-v6`)
-records with an optional publisher, and wallet keyfile and backup format 44
+records with an optional publisher, and wallet keyfile and backup format 46
 each received coin's kind.
 Consensus version 23 moves every proven object onto MORPS's layouts, the
 4-ary trees, the account's records and the account and prepare proofs. Wallet

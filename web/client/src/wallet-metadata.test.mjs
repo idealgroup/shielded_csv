@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createRequestHistory } from "./request-history.js";
 import { createFaucetHistory } from "./faucet-history.js";
-import { createWalletMetadata, formerNetworkScopes, removeSavedRequest, RETIRED_METADATA_KEYS, WALLET_METADATA_KEYS } from "./wallet-metadata.js";
+import { createWalletMetadata, formerNetworkScopes, RETIRED_METADATA_KEYS, WALLET_METADATA_KEYS } from "./wallet-metadata.js";
 
 const scope = ["local", "publisher", "validator"];
 const REQUESTS = "glass_requests";
@@ -187,18 +186,6 @@ test("what older builds kept for contacts is dropped in every wallet's namespace
   for (const key of RETIRED_METADATA_KEYS) assert.equal(f.saved.has(physicalKey("a", key)), false);
   store.activate("b"); store.cleanup();
   for (const key of RETIRED_METADATA_KEYS) assert.equal(f.saved.has(physicalKey("b", key)), false);
-});
-
-test("failed request removal reports its error and leaves the saved row for retry", async () => {
-  const f = fixture(); const store = f.manager(); store.activate("a"); store.setItem(REQUESTS, '[{"request":"one"},{"request":"two"}]');
-  const history = createRequestHistory({ storage: store.bind(), key: REQUESTS });
-  const errors = []; f.state.payloadWrites = true;
-  assert.equal(await removeSavedRequest(history, "one", error => errors.push(error)), false);
-  assert.equal(errors.length, 1);
-  assert.equal(history.read().length, 2);
-  f.state.payloadWrites = false;
-  assert.equal(await removeSavedRequest(history, "one", error => errors.push(error)), true);
-  assert.deepEqual(history.read().map(row => row.request), ["two"]);
 });
 
 

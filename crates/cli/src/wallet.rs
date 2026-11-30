@@ -32,6 +32,17 @@
 //! wallet history                                # every payment sent and coin received
 //! wallet mnemonic                               # the 12 backup words
 //! wallet status                                 # query the publisher
+//! wallet tip @handle 5                          # tip an X handle (its wallet, or escrow)
+//! wallet tips                                   # escrowed tips, after syncing them
+//! wallet tip-take-back @handle [--escrow E]     # sweep a waiting tip (or every one) back
+//! wallet tip-forget @handle                     # drop the address kept for a handle whose key changed
+//! wallet name login-url                         # where to sign in with X; its page shows:
+//! wallet name register --code C --id I --service S [--replace]
+//!                                               # bind the signed-in account, upload requests
+//! wallet name top-up @handle                    # keep its payment requests topped up
+//! wallet name status @handle                    # the name as the service holds it
+//! wallet name tips @handle                      # tips waiting for the name
+//! wallet name claim @handle                     # fetch earlier claims' payouts, claim the rest
 //! ```
 //!
 //! Proofs come from `--vrpc` and `--archive`, which anyone can run. The root
@@ -62,8 +73,8 @@ use glass_wallet::WithdrawalOutcome;
 use glass_wallet::contacts::RequestState;
 use glass_wallet::request::Chain;
 use glass_wallet::service::{
-    Binding, Delivered, Destination, Error, Incoming, LedgerStateAdvance, Origin, RatchetOutcome,
-    Recipient,
+    Binding, Delivered, Destination, Error, Incoming, LedgerStateAdvance, Origin, PayoutState,
+    RatchetOutcome, Recipient, TipChange, TipRoute, TipStatus,
 };
 use glass_wallet::storage::FileStorage;
 use glass_wallet::transport::ReqwestTransport;
@@ -154,6 +165,11 @@ pub struct NetworkArgs {
     /// through. Defaults to `[lightning] addr`.
     #[arg(long)]
     lightning: Option<String>,
+    /// The names service's base URL, where `tip` looks X handles up.
+    /// Defaults to `[wallet] names`, else `[faucet] url` + `/names` when
+    /// `[names]` is enabled.
+    #[arg(long)]
+    names: Option<String>,
 }
 
 impl NetworkArgs {
@@ -209,6 +225,7 @@ impl NetworkArgs {
                 .map(|key| parse_key("--bridge-key", &key))
                 .transpose()?,
             lightning: self.lightning.or(file.wallet_lightning()),
+            names: self.names.or(file.wallet_names()),
         })
     }
 }
@@ -339,6 +356,12 @@ enum Commands {
         /// amountless or naming exactly `--amount`.
         #[arg(long)]
         to: String,
+        /// Sats. For Lightning, the payout service quotes a routing fee
+        /// cap the coin funds besides: an invoice naming an amount receives
+        /// it and the cap is added to the debit; for a Lightning address or
+        /// an amountless invoice this is the whole budget, the cap taken
+        /// out of it. The cap's unused whole sats come back once the
+        /// payment settles.
         #[arg(long)]
         amount: u64,
         /// Seconds to wait for the sigil's block.
@@ -399,6 +422,119 @@ enum Commands {
     Mnemonic,
     /// Query the publisher's status.
     Status,
+    /// Tip an X account: to its wallet when one has registered the handle at
+    /// the names service (`--names`), else into an escrow account of this
+    /// wallet's, one per tip, that the service holds — handed over once the
+    /// payment is reported, if the tip is final by then, else by `tips` once
+    /// it is — until the handle's owner signs in and claims it. A tip in escrow can be taken back (`tip-take-back`) until
+    /// it is claimed, and is taken back by `tips` once past its expiry.
+    Tip {
+        /// The handle, with or without `@`.
+        handle: String,
+        amount: u64,
+        /// Seconds to wait for the sigil's block.
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+    },
+    /// Bring the escrowed tips up to date (hand the service each tip that
+    /// is final, with its coin proof, see which were claimed, take back
+    /// those past their expiry) and list them.
+    Tips {
+        /// Seconds to wait for a take-back's block.
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+    },
+    /// Take back a tip to a handle still in escrow, once final: sweep it
+    /// back to this wallet and credit it. `--escrow` names the one tip (its
+    /// escrow, as `tips` lists it); without it, every tip to the handle
+    /// still in escrow is taken back.
+    TipTakeBack {
+        handle: String,
+        /// The tip's escrow address, hex, as `tips` lists it.
+        #[arg(long)]
+        escrow: Option<String>,
+        /// Seconds to wait for the sweep's block.
+        #[arg(long, default_value_t = 60)]
+        timeout: u64,
+    },
+    /// Forget the address kept for a registered handle: a tip to a handle
+    /// pays the bundle its first lookup gave this wallet, again and again,
+    /// and refuses when the service names another key for it since. Once
+    /// you trust the new key, forget the old address and tip again.
+    TipForget { handle: String },
+    /// This wallet's names at the names service: X accounts each bound to
+    /// the wallet's name key for that account, and the tips waiting for
+    /// them.
+    Name {
+        #[command(subcommand)]
+        command: NameCommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum NameCommand {
+    /// Print the address to open in a browser to sign in with X. It names
+    /// no key: the sign-in ends at a page of the names service's own that
+    /// shows the command to run next, `name register --code --id --service`,
+    /// with a one-time code, the account's numeric X id and the service
+    /// that issued the code.
+    LoginUrl,
+    /// Bind the account a sign-in's code names to this wallet's name key
+    /// for that account, then upload payment requests on fresh addresses,
+    /// signed by that key, for senders to be handed one each. The code is
+    /// sent only to the service that issued it: when `--service` is not the
+    /// names service configured now (`[wallet] names`, `--names`), nothing
+    /// is sent.
+    Register {
+        /// The one-time code the sign-in ended with (ten minutes).
+        #[arg(long)]
+        code: String,
+        /// The account's numeric X id the sign-in ended with (`id=`): the
+        /// wallet derives the account's name key from it. The service
+        /// refuses an id that is not the code's account.
+        #[arg(long)]
+        id: String,
+        /// The names service that issued the code, as the sign-in's page
+        /// names it (its origin, or any address under it).
+        #[arg(long)]
+        service: String,
+        /// Replace the key the account is bound to, dropping its requests.
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Top the name's payment requests up to the service's maximum.
+    TopUp { handle: String },
+    /// For each X account this wallet's keyfile records handing the names
+    /// service addresses for, and each account a handle given here names
+    /// when this wallet holds it, take up the highest address its uploads
+    /// for that account named, from the hint the service keeps for the
+    /// account's name key, pull from each courier those uploads named,
+    /// then collect every payout the service keeps for that key, whatever
+    /// handle its tip was claimed under: what a wallet restored from a
+    /// keyfile or backup saved before an upload or a claim runs, so that it
+    /// receives tips paid to those addresses and the payouts of its claims.
+    /// An account the keyfile records is recovered whoever holds its handle
+    /// now: those payments are this wallet's. A handle given that another
+    /// wallet holds, or none, is passed over, saying so. A courier that
+    /// cannot be read or a payout not credited fails the command, after
+    /// the rest are tried. `restore` runs this by itself, and only warns.
+    Recover {
+        /// X handles this wallet linked since the keyfile or backup was
+        /// saved; the accounts the keyfile records need none.
+        handles: Vec<String>,
+    },
+    /// The name as the service holds it: its X id and unused requests.
+    Status { handle: String },
+    /// The tips the service holds in escrow for the name, and the payouts
+    /// of this wallet's claims it still keeps.
+    Tips { handle: String },
+    /// Fetch and credit the payouts of this wallet's earlier claims, then
+    /// claim every tip waiting for the name. The service sweeps each to a
+    /// fresh address of this wallet's and keeps the payout for this wallet
+    /// until it is credited: run `name claim` again to collect one still
+    /// arriving. A payout not credited or a tip not claimed fails the
+    /// command, after the rest are tried and the balance printed.
+    Claim { handle: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -637,6 +773,63 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
             history(&wallet);
             Ok(())
         }
+        Commands::Tip {
+            handle,
+            amount,
+            timeout,
+        } => tip(&mut wallet, &handle, amount, timeout).await,
+        Commands::Tips { timeout } => tips(&mut wallet, timeout).await,
+        Commands::TipTakeBack {
+            handle,
+            escrow,
+            timeout,
+        } => {
+            let escrow = escrow
+                .map(|hex| {
+                    hex::decode(hex.trim())
+                        .ok()
+                        .and_then(|b| <[u8; 32]>::try_from(b).ok())
+                        .map(glass_core::resource::id::Address)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("--escrow is an escrow address: 64 hex digits")
+                        })
+                })
+                .transpose()?;
+            let taken = wallet
+                .take_back(
+                    &handle,
+                    escrow,
+                    Duration::from_secs(timeout),
+                    tokio::time::sleep,
+                )
+                .await?;
+            for taken in taken {
+                println!(
+                    "took back {} from @{}'s escrow {}{}",
+                    taken.amount.0,
+                    taken.handle,
+                    hex::encode(taken.escrow.to_bytes()),
+                    if taken.credited {
+                        "; credited"
+                    } else {
+                        "; not landed yet: `tips` credits it once it has"
+                    }
+                );
+            }
+            Ok(())
+        }
+        Commands::TipForget { handle } => {
+            let forgot = wallet.forget_handle(&handle).await?;
+            // As the wallet read it: `@carol` is printed `@carol`.
+            let handle = glass_wallet::names::normalise_handle(&handle).unwrap_or(handle);
+            if forgot {
+                println!("forgot the address kept for @{handle}: the next tip looks it up afresh");
+            } else {
+                println!("no address was kept for @{handle}");
+            }
+            Ok(())
+        }
+        Commands::Name { command } => name(&mut wallet, command).await,
         Commands::Mnemonic => match wallet.wallet().mnemonic() {
             Some(mnemonic) => {
                 println!("{mnemonic}");
@@ -651,6 +844,467 @@ async fn run_async(args: WalletArgs, to_groups: Vec<Vec<String>>) -> anyhow::Res
         eprintln!("warning: the wallet's backup was not updated: {e}");
     }
     done
+}
+
+async fn tip(
+    wallet: &mut WalletService,
+    handle: &str,
+    amount: u64,
+    timeout: u64,
+) -> anyhow::Result<()> {
+    let tipped = wallet
+        .tip(
+            handle,
+            Value(amount),
+            // Nothing was shown before: where it went is printed after.
+            None,
+            Duration::from_secs(timeout),
+            tokio::time::sleep,
+        )
+        .await
+        .map_err(|e| match e {
+            Error::NameKeyChanged { handle } => anyhow::anyhow!(
+                "@{handle}'s key changed since this wallet last paid it: the names service now \
+                 names another wallet for the handle. Check with them; `tip-forget @{handle}` \
+                 then tips the new one"
+            ),
+            e => e.into(),
+        })?;
+    match &tipped.route {
+        TipRoute::Registered {
+            user_id,
+            key,
+            address,
+            ..
+        } => {
+            println!(
+                "tipped @{} {amount}: their wallet (X id {user_id}, name key {}) at {}",
+                tipped.handle,
+                hex::encode(key.to_bytes()),
+                hex::encode(address.to_bytes()),
+            );
+        }
+        TipRoute::Escrow { address, .. } => {
+            println!(
+                "tipped @{} {amount} into escrow {}: @{} has no wallet yet, and can claim it \
+                 once they sign in; until then `tip-take-back @{}` takes it back",
+                tipped.handle,
+                hex::encode(address.to_bytes()),
+                tipped.handle,
+                tipped.handle
+            );
+        }
+    }
+    for (id, delivered) in &tipped.paid.deliveries {
+        if let Err(e) = delivered {
+            eprintln!("payment {id}: delivery failed ({e}); `deliver {id}` to retry");
+        }
+    }
+    if tipped.paid.ratcheted.is_none() {
+        println!("published, not on the ledger after {timeout}s: run `ratchet` once it lands");
+    }
+    println!("  balance:   {}", wallet.balance().0);
+    // Handed over only now, everything about the payment printed: `tip`
+    // returns as soon as the payment does, so a command stopped here has
+    // reported the tip, and `tips` hands it over.
+    if let TipRoute::Escrow { address, .. } = tipped.route
+        && let Err(e) = wallet.hand_over_tip(address).await
+    {
+        // Not final yet is the wallet's own reason, not the service's.
+        let why = match e {
+            Error::BadNameRequest(why) => why.to_owned(),
+            e => e.to_string(),
+        };
+        eprintln!("the escrow is not with the names service yet ({why}); `tips` hands it over");
+    }
+    Ok(())
+}
+
+/// `tips`: bring the escrowed tips up to date ([`WalletService::refresh_tips`])
+/// and list them. A tip that could not be (a hand-over, take-back or
+/// refund that failed) is said so and the rest are still listed; the
+/// command then fails, since running it again retries that tip.
+async fn tips(wallet: &mut WalletService, timeout: u64) -> anyhow::Result<()> {
+    let mut failed = None;
+    for change in wallet
+        .refresh_tips(Duration::from_secs(timeout), tokio::time::sleep)
+        .await
+    {
+        match change {
+            TipChange::Uploaded { handle, .. } => {
+                println!("handed the names service the escrow for @{handle}")
+            }
+            TipChange::Spent { handle, .. } => println!(
+                "your tip to @{handle} was claimed, or taken back by another copy of this wallet"
+            ),
+            TipChange::TakenBack(taken) => println!(
+                "took back {} from @{}'s escrow{}",
+                taken.amount.0,
+                taken.handle,
+                if taken.expired { " (expired)" } else { "" }
+            ),
+            // Not retried by running again: the escrow waits, its secret
+            // sent nowhere, for that names service to be configured again,
+            // or for a take-back.
+            TipChange::OtherService {
+                handle, escrowed, ..
+            } => eprintln!(
+                "tip to @{handle}: escrowed with the names service at {escrowed}, not the one \
+                 configured now, so nothing was sent; configure that one again ([wallet] names) \
+                 to hand it over, or `tip-take-back @{handle}`"
+            ),
+            TipChange::Failed { handle, error, .. } => {
+                eprintln!("tip to @{handle}: {error}; tried again next time");
+                failed.get_or_insert_with(|| anyhow::anyhow!("tip to @{handle}: {error}"));
+            }
+        }
+    }
+    let tips = wallet.tips();
+    if tips.is_empty() {
+        println!("no escrowed tips");
+    }
+    for tip in tips {
+        let status = match tip.status {
+            TipStatus::Landing => "landing (not with the names service yet)",
+            TipStatus::Waiting => "waiting",
+            TipStatus::Spent => "claimed, or taken back elsewhere",
+            TipStatus::TakenBack => "taken back",
+            TipStatus::Refunded => "expired, refunded",
+        };
+        print!(
+            "{:>4}  @{:<15} {:>10}  {status}",
+            tip.payment, tip.handle, tip.amount.0
+        );
+        if let Some(service) = &tip.other_service {
+            print!("  (escrowed with {service}, not the names service configured now)");
+        }
+        match (tip.timestamp, tip.expires_at) {
+            (Some(at), Some(expires)) => print!("  (sent {at}, taken back at {expires})"),
+            (Some(at), None) => print!("  (sent {at})"),
+            _ => {}
+        }
+        println!("  escrow {}", hex::encode(tip.escrow.to_bytes()));
+    }
+    match failed {
+        Some(e) => Err(e.context("run `tips` again")),
+        None => Ok(()),
+    }
+}
+
+async fn name(wallet: &mut WalletService, command: NameCommand) -> anyhow::Result<()> {
+    match command {
+        NameCommand::LoginUrl => {
+            println!("{}", wallet.cli_name_login_url().await?);
+            println!(
+                "open it in a browser and sign in with X: the page it ends at shows the command \
+                 to run next, `glass wallet name register --code <code> --id <id> --service \
+                 <origin>`, with the wallet options this command ran with"
+            );
+        }
+        NameCommand::Register {
+            code,
+            id,
+            service,
+            replace,
+        } => {
+            // The code goes only to the service that issued it: compared
+            // before anything is sent, as origins.
+            let issued = glass_wallet::names::service_origin(&service).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--service {service} is not a names service's address: pass the one the \
+                     sign-in's page shows; nothing was sent"
+                )
+            })?;
+            let configured = wallet.names_origin();
+            if configured.as_deref() != Some(issued.as_str()) {
+                anyhow::bail!(
+                    "the sign-in's code was issued by the names service at {issued}, not the one \
+                     configured ({}): nothing was sent; configure that service ([wallet] names, \
+                     --names) and run this again, or sign in again with `name login-url`",
+                    configured.as_deref().unwrap_or("none")
+                );
+            }
+            let registration =
+                wallet
+                    .register_name(&code, &id, replace)
+                    .await
+                    .map_err(|e| match e {
+                        Error::Names(glass_wallet::names::ClientError::Refused {
+                            status: 409,
+                            error,
+                        }) if error == "account" => anyhow::anyhow!(
+                            "the sign-in's code is for another X account than --id {id}: use the \
+                         `id=` the same sign-in ended with"
+                        ),
+                        Error::Names(glass_wallet::names::ClientError::Refused {
+                            status: 409,
+                            ..
+                        }) => anyhow::anyhow!(
+                            "the account is bound to another wallet's key; `--replace` to bind it \
+                         to this one instead"
+                        ),
+                        e => e.into(),
+                    })?;
+            println!("{} @{}", registration.outcome, registration.account.handle);
+            let status = wallet.names_status().await?;
+            let account = wallet
+                .top_up_bundles(&registration.account.handle, &id, status.max_bundles)
+                .await?;
+            print_account(&account);
+        }
+        NameCommand::TopUp { handle } => {
+            let account = own_account(wallet, &handle).await?;
+            let status = wallet.names_status().await?;
+            print_account(
+                &wallet
+                    .top_up_bundles(&handle, &account, status.max_bundles)
+                    .await?,
+            );
+        }
+        NameCommand::Recover { handles } => recover(wallet, &handles).await?,
+        NameCommand::Status { handle } => {
+            let account = own_account(wallet, &handle).await?;
+            print_account(&wallet.name_account(&handle, &account).await?)
+        }
+        NameCommand::Tips { handle } => {
+            let account = own_account(wallet, &handle).await?;
+            let tips = wallet.waiting_tips(&handle, &account).await?;
+            if tips.is_empty() {
+                println!("no tips held for this name");
+            }
+            for tip in tips {
+                println!(
+                    "{}  {:>10}  {:?}  tipped {}  expires {}",
+                    tip.escrow, tip.amount, tip.state, tip.tipped_at, tip.expires_at
+                );
+                if let Some(payout) = tip.payout {
+                    println!(
+                        "    payout to {}: {}",
+                        payout.to,
+                        if payout.handoff.is_some() {
+                            "ready to collect (`name claim`)"
+                        } else {
+                            "not signed yet"
+                        }
+                    );
+                }
+            }
+        }
+        NameCommand::Claim { handle } => {
+            let account = own_account(wallet, &handle).await?;
+            let claims = wallet.claim_tips(&handle, &account).await?;
+            // Everything is tried and said; a payout not credited or a tip
+            // not claimed then fails the command, which run again retries
+            // them.
+            let mut failed = print_payouts(&claims.payouts).err();
+            if claims.attempts.is_empty() {
+                println!("no tips waiting");
+            }
+            for attempt in claims.attempts {
+                match attempt.result {
+                    Ok(claimed) => println!(
+                        "claimed {} from {}: `name claim` again collects it once it lands",
+                        claimed.amount, attempt.escrow
+                    ),
+                    Err(e) => {
+                        eprintln!("could not claim {}: {e}", attempt.escrow);
+                        failed.get_or_insert_with(|| {
+                            anyhow::anyhow!("could not claim {}: {e}", attempt.escrow)
+                        });
+                    }
+                }
+            }
+            println!("  balance:   {}", wallet.balance().0);
+            if let Some(e) = failed {
+                return Err(e.context("run `name claim` again"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The X account `handle` names at the names service, when this wallet
+/// holds it ([`WalletService::own_account`]): the account whose name key a
+/// `name` command signs with. The wallet keeps no list of its handles, so
+/// the service's word on the handle is checked against the key this wallet
+/// derives for the account it names.
+async fn own_account(wallet: &WalletService, handle: &str) -> anyhow::Result<String> {
+    wallet.own_account(handle).await?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "@{} is not linked to this wallet: no wallet has registered it, or another \
+             wallet's key holds it",
+            glass_wallet::names::normalise_handle(handle).unwrap_or_default()
+        )
+    })
+}
+
+/// `name recover`: for each X account this wallet's keyfile records
+/// ([`glass_wallet::Wallet::named_accounts`]) and each of `handles` this
+/// wallet holds, take up its account's upload hint, pull from the couriers
+/// its uploads named, and collect the payouts kept for its key. A saved
+/// account needs no handle: the service answers those calls by the key
+/// alone, whoever the account's handle names now. A handle this wallet
+/// does not hold is said so and passed over. An account that fails (a
+/// courier not read, a payout not credited) is said so and the rest are
+/// still recovered; the first failure is then returned.
+async fn recover(wallet: &mut WalletService, handles: &[String]) -> anyhow::Result<()> {
+    let done = recover_accounts(wallet, handles).await;
+    println!("  balance:   {}", wallet.balance().0);
+    done
+}
+
+/// [`recover`], without the balance.
+async fn recover_accounts(wallet: &mut WalletService, handles: &[String]) -> anyhow::Result<()> {
+    // (account, how it is named here): a typed handle names its account
+    // where one does; the rest are named by their X id.
+    let mut accounts: Vec<(String, String)> = Vec::new();
+    let mut failed = None;
+    for handle in handles {
+        let shown = glass_wallet::names::normalise_handle(handle).unwrap_or_else(|| handle.clone());
+        match wallet.own_account(handle).await {
+            Ok(Some(account)) => {
+                if !accounts.iter().any(|(a, _)| *a == account) {
+                    accounts.push((account, format!("@{shown}")));
+                }
+            }
+            Ok(None) => {
+                eprintln!("@{shown} is not linked to this wallet: nothing to recover for it")
+            }
+            Err(e) => {
+                eprintln!("could not look @{shown} up ({e}); run `name recover {shown}` again");
+                failed.get_or_insert(anyhow::Error::from(e));
+            }
+        }
+    }
+    for account in wallet.wallet().named_accounts() {
+        if !accounts.iter().any(|(a, _)| *a == account) {
+            let label = format!("X account {account}");
+            accounts.push((account, label));
+        }
+    }
+    if accounts.is_empty() && failed.is_none() {
+        println!("no X account to recover: this wallet's keyfile names none");
+    }
+    for (account, label) in &accounts {
+        if let Err(e) = recover_account(wallet, account, label).await {
+            eprintln!("could not recover {label} ({e:#}); run `name recover` again");
+            failed.get_or_insert(e);
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+/// Recover one X account, `label` naming it in what is printed.
+async fn recover_account(
+    wallet: &mut WalletService,
+    account: &str,
+    label: &str,
+) -> anyhow::Result<()> {
+    let recovered = wallet.recover_issued(account).await?;
+    if recovered.moved {
+        println!("took up the addresses this wallet's uploads for {label} named");
+    } else {
+        println!("no addresses to take up for {label}");
+    }
+    // A courier that cannot be read leaves the account's payouts to
+    // collect all the same, and fails the account after, as does a payout
+    // that could not be credited.
+    let pulled = pull_recovered(wallet, &recovered.couriers).await;
+    let collected = print_payouts(&wallet.collect_owed(account).await?);
+    pulled.and(collected)
+}
+
+/// Pull from each courier this wallet's uploads named
+/// ([`WalletService::recover_issued`], each once), the one it names now
+/// included: tips paid to those uploads' addresses were delivered there,
+/// and the addresses just taken up were not pulled from yet, wherever they
+/// pointed. A courier that cannot be read is said so and the rest are
+/// still pulled; the first such failure is then returned, since a tip
+/// delivered there is not credited yet. The wallet's own courier is put
+/// back after.
+async fn pull_recovered(wallet: &mut WalletService, couriers: &[String]) -> anyhow::Result<()> {
+    let own = wallet.network().courier.clone();
+    let mut pulled: Vec<&String> = Vec::new();
+    let mut failed = None;
+    for courier in couriers {
+        if pulled.contains(&courier) {
+            continue;
+        }
+        pulled.push(courier);
+        // A name that is no courier URL is reported like one that cannot
+        // be read.
+        let pull = match wallet.set_courier(Some(courier.clone())) {
+            Ok(()) => wallet.receive(Origin::Courier).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        match pull {
+            Ok(_) => println!(
+                "pulled from {courier}, a courier this wallet's uploads named: `name recover` \
+                 pulls from it again"
+            ),
+            Err(e) => {
+                eprintln!(
+                    "could not pull from {courier}, a courier this wallet's uploads named ({e}); \
+                     run `name recover` again"
+                );
+                failed.get_or_insert(anyhow::Error::from(e).context(format!(
+                    "could not pull from {courier}, a courier this wallet's uploads named"
+                )));
+            }
+        }
+    }
+    wallet.set_courier(own)?;
+    failed.map_or(Ok(()), Err)
+}
+
+/// What collecting payouts did, one line each; then the first payout that
+/// could not be credited, as an error, since it is credited only by
+/// collecting again.
+fn print_payouts(payouts: &[glass_wallet::service::Payout]) -> anyhow::Result<()> {
+    let mut failed = None;
+    for payout in payouts {
+        match &payout.state {
+            PayoutState::Credited {
+                acknowledged: true, ..
+            } => println!(
+                "received {} from {} (@{})",
+                payout.amount.0, payout.escrow, payout.handle
+            ),
+            PayoutState::Credited {
+                awaiting_backup: true,
+                ..
+            } => println!(
+                "received {} from {} (@{}); the names service is not told until the wallet's \
+                 backup holds it, and the backup could not be updated: the service keeps it \
+                 listed, and `name recover` tells it once the backup is",
+                payout.amount.0, payout.escrow, payout.handle
+            ),
+            PayoutState::Credited { .. } => println!(
+                "received {} from {} (@{}); the names service has not confirmed it was told: \
+                 `name recover` tells it again",
+                payout.amount.0, payout.escrow, payout.handle
+            ),
+            PayoutState::Arriving => println!(
+                "{} from {} (@{}) is arriving: `name recover` collects it",
+                payout.amount.0, payout.escrow, payout.handle
+            ),
+            PayoutState::Failed(e) => {
+                eprintln!("could not collect {}: {e}", payout.escrow);
+                failed.get_or_insert_with(|| {
+                    anyhow::anyhow!("could not collect the payout from {}: {e}", payout.escrow)
+                });
+            }
+        }
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+fn print_account(account: &glass_wallet::names::Account) {
+    println!("@{} (X id {})", account.handle, account.user_id);
+    println!(
+        "  requests:    {} unused of {}",
+        account.unused, account.max_bundles
+    );
 }
 
 async fn init(
@@ -703,7 +1357,7 @@ async fn restore(
 ) -> anyhow::Result<WalletService> {
     let mut words = String::new();
     std::io::stdin().read_line(&mut words)?;
-    let wallet = WalletService::restore(network, ReqwestTransport::shared(), storage, &words)
+    let mut wallet = WalletService::restore(network, ReqwestTransport::shared(), storage, &words)
         .await
         .map_err(|e| match e {
             Error::WalletExists(_) => {
@@ -713,6 +1367,26 @@ async fn restore(
         })?;
     println!("wallet restored at {}", keyfile.display());
     println!("  identity: {}", hex::encode(wallet.wallet().identity()));
+    // The backup may predate an upload of bundles, or a claim, and the
+    // account's handle may name another wallet by now. The name keys are
+    // one per X account, derived from the account's id: the backup records
+    // the accounts it handed addresses for, and those are recovered here,
+    // whoever holds their handles now. An account linked after the backup
+    // was saved is found from its handle alone.
+    if wallet.network().names.is_some() {
+        if !wallet.wallet().named_accounts().is_empty()
+            && recover_accounts(&mut wallet, &[]).await.is_err()
+        {
+            eprintln!(
+                "the wallet is restored, but not every X account it linked was recovered: run \
+                 `name recover`"
+            );
+        }
+        println!(
+            "  names:    if this wallet linked X handles since its backup, run `name recover \
+             <handle>...` to find tips sent to them"
+        );
+    }
     println!("  balance:  {}", wallet.balance().0);
     Ok(wallet)
 }
@@ -1299,18 +1973,113 @@ fn withdrawal_network(da: Option<&str>, chain: Chain) -> Option<L1Network> {
     }
 }
 
-/// Pay `to`, a Lightning address or invoice, through the Lightning payout service.
-async fn pay_lightning(
+/// What a Lightning payment through the payout service is made with: the
+/// sats the payee receives and the routing fee cap the coin funds besides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LightningCost {
+    pub recipient: u64,
+    pub fee_cap_sats: u64,
+}
+
+impl LightningCost {
+    /// The most the payment debits: the recipient amount and the cap.
+    pub fn debit(&self) -> u64 {
+        self.recipient.saturating_add(self.fee_cap_sats)
+    }
+}
+
+/// What paying `amount` to `to`, a Lightning address or BOLT11 invoice,
+/// is made with. An invoice naming an amount must name `amount`, which the
+/// payee receives, and the cap is added to the debit; for an address or an
+/// amountless invoice `amount` is the whole budget, and the cap comes out
+/// of it. The cap is the payout service's quote for that amount, or, when
+/// `intent` already names a payment of this wallet's, the cap recorded for
+/// it: a retry under an intent pays under the terms it was recorded with,
+/// and one that asks other terms is refused as it would be with any cap.
+/// Nothing is spent here; a quote that cannot be had fails.
+pub async fn lightning_cost(
+    wallet: &WalletService,
+    to: &str,
+    amount: u64,
+    intent: Option<&str>,
+) -> anyhow::Result<LightningCost> {
+    let to = glass_wallet::lightning::destination(to);
+    // An address's invoices are made for the amount asked: only a pasted
+    // invoice can fix what the payee receives.
+    let fixed = !to.contains('@') && {
+        let info = glass_core::lightning::parse_lightning_invoice(to, None, 0)?;
+        if info.amount_msat.is_some() {
+            info.check_amount(Value(amount))?;
+        }
+        info.amount_msat.is_some()
+    };
+    let earlier = intent.and_then(|intent| {
+        wallet
+            .lightning_payments()
+            .iter()
+            .find(|p| p.intent.as_deref() == Some(intent))
+    });
+    let fee_cap_sats = match earlier {
+        Some(payment) => payment.fee_cap_sats,
+        None => wallet
+            .lightning_fee_quote(to, amount)
+            .await
+            .context("no routing fee quote from the Lightning payout service; nothing was paid")?,
+    };
+    let recipient = if fixed {
+        amount
+    } else {
+        amount
+            .checked_sub(fee_cap_sats)
+            .filter(|recipient| *recipient > 0)
+            .with_context(|| {
+                format!(
+                    "a routing fee cap of {fee_cap_sats} sats leaves nothing of {amount} sats \
+                     for the payee; nothing was paid"
+                )
+            })?
+    };
+    Ok(LightningCost {
+        recipient,
+        fee_cap_sats,
+    })
+}
+
+/// Pay `to`, a Lightning address or invoice, through the Lightning payout
+/// service, with the routing fee cap [`lightning_cost`] finds.
+pub async fn pay_lightning(
     wallet: &mut WalletService,
     to: &str,
     amount: u64,
     timeout: u64,
     intent: Option<&str>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<glass_wallet::LightningPayment> {
+    let cost = lightning_cost(wallet, to, amount, intent).await?;
+    // A retry answered with a payment already made shows that payment's
+    // terms below, not what it is about to pay.
+    let made = intent.is_some_and(|intent| {
+        wallet.lightning_payments().iter().any(|p| {
+            p.intent.as_deref() == Some(intent) && p.state != glass_wallet::LightningState::Recorded
+        })
+    });
+    if !made {
+        println!(
+            "Paying Lightning to {}: {} sats to the payee, with a routing fee cap of {} sats",
+            glass_wallet::lightning::destination(to),
+            cost.recipient,
+            cost.fee_cap_sats
+        );
+        println!(
+            "  most debited: {} sats; whatever routing does not use of the cap comes back \
+             once the payment settles",
+            cost.debit()
+        );
+    }
     let payment = wallet
-        .pay_lightning(
+        .pay_lightning_with_cap(
             to,
-            Value(amount),
+            Value(cost.recipient),
+            cost.fee_cap_sats,
             None,
             intent,
             Duration::from_secs(timeout),
@@ -1326,6 +2095,7 @@ async fn pay_lightning(
         payment.payment.map_or("?".into(), |id| id.to_string())
     );
     println!("  withdrawal:  {}", payment.payout);
+    println!("  fee cap:     {} sats", payment.fee_cap_sats);
     let handed_over = payment.payment.is_some_and(|id| {
         wallet
             .history()
@@ -1346,7 +2116,7 @@ async fn pay_lightning(
         );
     }
     println!("  balance:   {}", wallet.balance().0);
-    Ok(())
+    Ok(payment)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1372,7 +2142,9 @@ async fn withdraw(
     let lightning = invoice.to_ascii_lowercase().starts_with("ln")
         || (invoice.contains('@') && !invoice.contains(char::is_whitespace));
     if lightning {
-        return pay_lightning(wallet, invoice, amount, timeout, intent).await;
+        return pay_lightning(wallet, invoice, amount, timeout, intent)
+            .await
+            .map(|_| ());
     }
     let withdrawn = {
         let script = script_of_address(destination, address_network)
@@ -1589,8 +2361,9 @@ async fn withdrawals(
             glass_wallet::LightningState::Paid {
                 preimage, fee_msat, ..
             } => format!(
-                "paid over Lightning (preimage {}, routing fee {fee_msat} msat paid by the service)",
-                hex::encode(preimage)
+                "paid over Lightning (preimage {}, routing fee {fee_msat} msat of a {}-sat cap)",
+                hex::encode(preimage),
+                p.fee_cap_sats
             ),
             glass_wallet::LightningState::Refunded => "paid back".to_string(),
             glass_wallet::LightningState::Refunding => format!(

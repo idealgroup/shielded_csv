@@ -135,6 +135,24 @@ pub struct Transfer {
     /// or nobody had. Kept, not looked up again, since anyone can later send
     /// a request naming a mailbox paid before. `None` for a received coin.
     pub payee: Option<ContactId>,
+    /// For a sent payment that tipped an X handle, the handle (normalised,
+    /// [`crate::names::normalise_handle`]): recorded as the payment is made,
+    /// so it stays when the handle's kept bundle is forgotten, its key
+    /// changes or its escrow record is dropped.
+    pub tip: Option<String>,
+    /// For a payment of a tip list, the list's token and what it was paid
+    /// for, saved with its coins ([`TipBatch`]).
+    pub tip_batch: Option<TipBatch>,
+}
+
+/// The tip list a payment belongs to: the list's token, and a digest of the
+/// list as it was confirmed and paid (every row's handle and route, the
+/// address a direct tip pays, the amount, in order). Paying the token again
+/// returns the payments only for that very list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TipBatch {
+    pub id: [u8; 16],
+    pub list: [u8; 32],
 }
 
 impl Transfer {
@@ -153,6 +171,12 @@ impl Transfer {
             recipient: self.counterparty.0,
             amount: self.amount.0,
         }
+    }
+
+    /// The ID of the transfer's coin, what a receiver credits it under
+    /// ([`glass_core::claim::coin::Coin::id`]).
+    pub(crate) fn coin_id(&self) -> glass_core::claim::coin::CoinId {
+        self.coin_code().coin().id()
     }
 }
 

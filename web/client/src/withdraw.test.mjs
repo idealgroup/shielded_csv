@@ -4,7 +4,7 @@ import test from "node:test";
 
 import {
   RESERVED_MS, WITHDRAWAL_CHECK_MS, WITHDRAWAL_RETRY_MS, claimWithdrawals, createWithdrawalTokens, createWithdrawals, isPostAddress, l1Name, postIntent, postText,
-  retryableWithdrawal, settleTokens, tokenLocks, unsettledWithdrawal, withdrawWithTokens, withdrawPrompt, withdrawalCheckDue, withdrawalLabel, withdrawalMemo, withdrawalRefusal,
+  retryableWithdrawal, settleTokens, tokenLocks, unsettledWithdrawal, withdrawWithTokens, withdrawPrompt, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal,
 } from "./withdraw.js";
 
 function memory() {
@@ -400,6 +400,28 @@ test("an amount outside the bridge's limits is refused in words", () => {
   assert.equal(withdrawalRefusal(null, 1), "");
 });
 
+test("a withdrawal's network fee is shown where the bridge names one for the address's type", () => {
+  const status = { min_value: 800, fees: { p2tr: 154, p2wpkh: 142 } };
+  const btc = (sats) => `${sats} sats`;
+  // Nothing known: no line.
+  assert.equal(withdrawalFee(null, "p2tr", 1000), "");
+  assert.equal(withdrawalFee(status, undefined, 1000), "");
+  assert.equal(withdrawalFee(status, null, 1000), "");
+  assert.equal(withdrawalFee(status, "p2pkh", 1000), "", "a type the bridge names no fee for");
+  assert.equal(withdrawalFee({ min_value: 800, fees: {} }, "p2tr", 1000), "");
+  assert.equal(withdrawalFee({ min_value: 800 }, "p2tr", 1000), "");
+  assert.equal(withdrawalFee({ fees: { p2tr: "154" } }, "p2tr", 1000), "", "only a number is a fee");
+  // The fee alone while the amount does not exceed it.
+  assert.equal(withdrawalFee(status, "p2tr", 0), "Network fee about 154");
+  assert.equal(withdrawalFee(status, "p2tr", 100, btc), "Network fee about 154 sats");
+  assert.equal(withdrawalFee(status, "p2tr", 154, btc), "Network fee about 154 sats");
+  // Above it, what the address receives too.
+  assert.equal(withdrawalFee(status, "p2tr", 155, btc), "Network fee about 154 sats · the address receives about 1 sats");
+  assert.equal(withdrawalFee(status, "p2wpkh", 1000), "Network fee about 142 · the address receives about 858");
+  // A free payout is still a known fee.
+  assert.equal(withdrawalFee({ fees: { p2tr: 0 } }, "p2tr", 5), "Network fee about 0 · the address receives about 5");
+});
+
 // The wallet's turn as the app runs it: one at a time, first come first
 // served, each taking whichever wallet is installed when its turn comes.
 // `bound` is the driver's: a turn that runs only while the wallet
@@ -444,7 +466,8 @@ function sdkWallet(identity, instance = "copy-1") {
     identity: () => identity,
     instance: () => instance,
     is_l1_address: () => true,
-    bridge_status: async () => ({ min_value: 800, gate: null }),
+    l1_address_type: (to) => (to.startsWith("bc1p") ? "p2tr" : undefined),
+    bridge_status: async () => ({ min_value: 800, fees: { p2tr: 154 }, gate: null }),
     withdraw: async (...args) => { calls.push(["withdraw", ...args]); return { id: 0 }; },
     withdrawals: async (...args) => { calls.push(["withdrawals", ...args]); return []; },
     withdrawal_states: () => { calls.push(["states"]); return []; },
@@ -458,6 +481,14 @@ test("a withdrawal passes its amount as a bigint, asking the ledger for no wait"
   const withdrawals = createWithdrawals({ ...turns(installed), available: true });
   await withdrawals.withdraw(viewAt("wallet-a"), "bc1qexample", 12345, null);
   assert.deepEqual(installed.wallet.calls, [["withdraw", "bc1qexample", 12345n, undefined, 0, false]]);
+});
+
+test("an address's script type is the wallet's, and the bridge's fees come with its status", async () => {
+  const installed = { wallet: sdkWallet("wallet-a") };
+  const withdrawals = createWithdrawals({ ...turns(installed), available: true });
+  assert.equal(await withdrawals.addressType("bc1pexample"), "p2tr");
+  assert.equal(await withdrawals.addressType("not-an-address"), undefined);
+  assert.deepEqual((await withdrawals.status(viewAt("wallet-a"))).fees, { p2tr: 154 });
 });
 
 test("Withdraw asks for the destinations the network pays out to", () => {

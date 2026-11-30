@@ -25,7 +25,7 @@ pub struct PayoutTerms {
     pub network: String,
     pub min_sats: u64,
     pub max_sats: u64,
-    /// The routing fee the service pays, at most, on a payment.
+    /// Maximum routing fee the service allows a payer to reserve, in sats.
     pub fee_limit_sats: u64,
     /// How long a failing payment is retried before the coins come back.
     pub retry_secs: u64,
@@ -104,7 +104,10 @@ pub struct Instructions {
     pub withdrawal: String,
     /// A Lightning address (lower-cased) or a canonical BOLT11 invoice.
     pub to: String,
-    /// The sats the Lightning payee is paid: the coin's amount.
+    /// The coin funds this cap plus the recipient amount. Old notes approve zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fee_cap_sats: u64,
+    /// The sats the Lightning payee receives.
     pub amount: u64,
     /// The Lightning network the payer took the service to pay on, as the
     /// service names it (`signet`, `regtest`): a service now paying on
@@ -126,6 +129,10 @@ pub struct Instructions {
     /// be guessed from the rest, however few the destinations it could be.
     /// Required: instructions without one are not read.
     pub salt: String,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl Instructions {
@@ -236,6 +243,19 @@ fn json<T: for<'de> Deserialize<'de>>(response: Response) -> Result<T, ClientErr
     serde_json::from_slice(&body(response)?).map_err(|_| ClientError::Malformed)
 }
 
+/// A fee quote's cap: a whole number of sats, at most `fee_limit_sats`.
+fn fee_cap(body: &[u8], fee_limit_sats: u64) -> Result<u64, ClientError> {
+    #[derive(Deserialize)]
+    struct FeeQuote {
+        fee_cap_sats: u64,
+    }
+    let quote: FeeQuote = serde_json::from_slice(body).map_err(|_| ClientError::Malformed)?;
+    if quote.fee_cap_sats > fee_limit_sats {
+        return Err(ClientError::Malformed);
+    }
+    Ok(quote.fee_cap_sats)
+}
+
 /// `text` as one path segment.
 fn segment(text: &str) -> String {
     text.bytes()
@@ -293,6 +313,34 @@ impl PayoutClient {
         Ok(terms)
     }
 
+    /// The routing fee cap, in whole sats, the service quotes for paying
+    /// `sats` to `to` (`POST /fee-quote`): `sats` is the amount a fixed
+    /// invoice names, else the payer's whole budget, which the cap then
+    /// comes out of. The destination is read as a payment reads it
+    /// ([`destination`]). A cap above `fee_limit_sats`, the most the
+    /// service's terms let a payer reserve ([`PayoutTerms::fee_limit_sats`]),
+    /// is refused ([`ClientError::Malformed`]): the service would refuse a
+    /// coin funding it.
+    pub async fn fee_quote(
+        &self,
+        to: &str,
+        sats: u64,
+        fee_limit_sats: u64,
+    ) -> Result<u64, ClientError> {
+        let request = serde_json::json!({ "to": destination(to), "sats": sats });
+        let response = self
+            .http
+            .transport()
+            .post(
+                &self.http.url("fee-quote"),
+                "application/json",
+                request.to_string().into_bytes(),
+                MAX_RESPONSE_BYTES,
+            )
+            .await?;
+        fee_cap(&body(response)?, fee_limit_sats)
+    }
+
     /// Payout `id`; `None` if the service holds none.
     pub async fn payout(&self, id: &str) -> Result<Option<PayoutStatus>, ClientError> {
         let response = self
@@ -332,5 +380,27 @@ mod tests {
         assert!(reason.starts_with("no[2Jxxx"));
         assert_eq!(reason.chars().count(), crate::rpc::SERVICE_TEXT_CHARS);
         assert_eq!(status(serde_json::Value::Null).reason, None);
+    }
+
+    /// A fee quote is a whole, non-negative number of sats within the
+    /// service's own limit; anything else is a malformed answer.
+    #[test]
+    fn a_fee_quote_is_a_whole_number_of_sats_within_the_limit() {
+        let cap = |body: &str| fee_cap(body.as_bytes(), 10);
+        assert_eq!(cap(r#"{"fee_cap_sats":0}"#).unwrap(), 0);
+        assert_eq!(cap(r#"{"fee_cap_sats":7}"#).unwrap(), 7);
+        assert_eq!(cap(r#"{"fee_cap_sats":10}"#).unwrap(), 10);
+        for body in [
+            r#"{"fee_cap_sats":11}"#,
+            r#"{"fee_cap_sats":-1}"#,
+            r#"{"fee_cap_sats":1.5}"#,
+            r#"{"fee_cap_sats":"3"}"#,
+            r#"{"fee_cap_sats":null}"#,
+            r#"{}"#,
+            "3",
+            "",
+        ] {
+            assert!(matches!(cap(body), Err(ClientError::Malformed)), "{body}");
+        }
     }
 }

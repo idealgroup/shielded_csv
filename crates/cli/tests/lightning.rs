@@ -5,6 +5,9 @@
 //! the coin's note, and is paid over Lightning once the service holds the
 //! coin preconfirmed, or paid back when Lightning fails.
 
+#[path = "../../../deploy/pr269-preview/lightning.rs"]
+mod preview;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -106,6 +109,7 @@ impl Nodes {
             bridge: None,
             bridge_key: None,
             lightning: None,
+            names: None,
         };
         Self {
             da,
@@ -184,6 +188,12 @@ struct Lnd {
     lose_answers: std::sync::atomic::AtomicBool,
     /// The payment listing fails.
     unlisted: std::sync::atomic::AtomicBool,
+    /// The routing fee a route estimate answers, in sats; `None`: no route
+    /// can be estimated.
+    estimate: StdMutex<Option<u64>>,
+    /// What a route estimate to each of these nodes answers instead of
+    /// `estimate`, in sats; `None`: no route to it.
+    routes: StdMutex<HashMap<[u8; 33], Option<u64>>>,
 }
 
 impl Lnd {
@@ -203,6 +213,13 @@ impl Payments for Lnd {
     }
     fn node_id(&self) -> &str {
         &self.node
+    }
+    async fn estimate_fee_msat(&self, dest: &[u8; 33], _: u64) -> anyhow::Result<u64> {
+        let routed = self.routes.lock().unwrap().get(dest).copied();
+        routed
+            .unwrap_or(*self.estimate.lock().unwrap())
+            .map(|sats| sats * 1_000)
+            .ok_or_else(|| anyhow::anyhow!("no route to estimate"))
     }
     async fn send(
         &self,
@@ -225,9 +242,12 @@ impl Payments for Lnd {
         self.fee_limits.lock().unwrap().push(fee);
         let mut script = self.script.lock().unwrap();
         let outcome = if script.is_empty() {
-            Payment::Succeeded {
-                preimage: hex::encode(self.preimages.lock().unwrap()[hash]),
-                fee_msat: 1_000,
+            match self.preimages.lock().unwrap().get(hash) {
+                Some(preimage) => Payment::Succeeded {
+                    preimage: hex::encode(preimage),
+                    fee_msat: fee.min(1) * 1000,
+                },
+                None => Payment::Failed("Unknown test invoice".into()),
             }
         } else {
             script.remove(0)
@@ -500,6 +520,7 @@ async fn pay_request(
 /// metadata's hash.
 fn instructions(to: &str, amount: u64, refund: &str) -> Instructions {
     Instructions {
+        fee_cap_sats: 0,
         withdrawal: hex::encode(rand::random::<[u8; 16]>()),
         to: to.into(),
         amount,
@@ -552,7 +573,12 @@ async fn an_address_is_paid_once_the_coin_is_preconfirmed() {
     alice.mint(Value(50_000)).await.unwrap();
 
     // Nothing is known of a withdrawal before its coin arrives.
-    let id = withdraw(&s.payouts, &mut alice, "Bob@Pay.test", 1_000).await;
+    let refund = refund_request(&mut alice).await;
+    let mut terms = instructions("Bob@Pay.test", 1_000, &refund);
+    terms.fee_cap_sats = 3;
+    pay_with(&s.payouts, &mut alice, 1_003, Some(terms.encode())).await;
+    let id = terms.withdrawal;
+    assert_eq!(alice.balance(), Value(48_997));
     assert!(s.payouts.payout(&id).is_none());
     pay_out(&s.payouts).await;
     assert_eq!(s.pay.issued.load(Ordering::SeqCst), 0);
@@ -596,6 +622,18 @@ async fn an_address_is_paid_once_the_coin_is_preconfirmed() {
     pay_out(&reopened).await;
     assert_eq!(s.lnd.sends.load(Ordering::SeqCst), 1);
     s.nodes.flush_and_scan().await;
+    reopened.receive().await;
+    reopened.refund().await;
+    s.nodes.flush_and_scan().await;
+    reopened.refund().await;
+    alice.ratchet().await.unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!(
+        alice.balance(),
+        Value(48_999),
+        "only one sat of the three reserved was used"
+    );
+    assert_eq!(reopened.payout(&id).unwrap().state, "paid");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -603,9 +641,13 @@ async fn a_failing_address_is_retried_with_fresh_invoices_then_paid_back() {
     let mut s = setup("refund", Policy::default()).await;
     let mut alice = wallet(&s.nodes.network).await;
     alice.mint(Value(50_000)).await.unwrap();
-    let id = withdraw(&s.payouts, &mut alice, "bob@pay.test", 2_000).await;
+    let refund = refund_request(&mut alice).await;
+    let mut terms = instructions("bob@pay.test", 2_000, &refund);
+    terms.fee_cap_sats = 3;
+    pay_with(&s.payouts, &mut alice, 2_003, Some(terms.encode())).await;
+    let id = terms.withdrawal;
     s.payouts.receive().await;
-    assert_eq!(alice.balance(), Value(48_000));
+    assert_eq!(alice.balance(), Value(47_997));
 
     // A routing failure, an unknown outcome, then failures.
     *s.lnd.script.lock().unwrap() = vec![
@@ -3116,7 +3158,7 @@ async fn an_attempt_is_judged_by_its_own_node_and_lnds_own_payments_are_never_ta
     .await;
     pay_out(&reopened).await;
     assert_eq!(reopened.payout(&lost).unwrap().state, "paid");
-    assert_eq!(*s.lnd.fee_limits.lock().unwrap(), [10]);
+    assert_eq!(*s.lnd.fee_limits.lock().unwrap(), [0]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3627,9 +3669,10 @@ async fn a_retry_under_its_intent_after_a_reopen_pays_once() {
     alice.mint(Value(50_000)).await.unwrap();
     let pay = async |alice: &mut WalletService, amount, timeout| {
         alice
-            .pay_lightning(
+            .pay_lightning_with_cap(
                 "bob@pay.test",
                 Value(amount),
+                3,
                 Some(METADATA),
                 Some("send-1"),
                 timeout,
@@ -3653,11 +3696,11 @@ async fn a_retry_under_its_intent_after_a_reopen_pays_once() {
     let mut alice = WalletService::open(network, ReqwestTransport::shared(), Box::new(storage))
         .await
         .unwrap();
-    assert_eq!(alice.balance(), Value(49_000));
+    assert_eq!(alice.balance(), Value(48_997));
     let again = pay(&mut alice, 1_000, Duration::from_secs(1))
         .await
         .unwrap();
-    assert_eq!(alice.balance(), Value(49_000));
+    assert_eq!(alice.balance(), Value(48_997));
     assert_eq!(alice.lightning_payments().len(), 1);
     assert_eq!(again.payout, alice.lightning_payments()[0].payout);
     // Another amount under the same intent is refused, not answered with
@@ -3667,7 +3710,7 @@ async fn a_retry_under_its_intent_after_a_reopen_pays_once() {
         matches!(refused, glass_wallet::service::Error::IntentConflict { .. }),
         "{refused}"
     );
-    assert_eq!(alice.balance(), Value(49_000));
+    assert_eq!(alice.balance(), Value(48_997));
 }
 
 /// A Lightning payment cut short while its sigil was being published, its
@@ -4226,7 +4269,7 @@ async fn a_wallet_set_aside_leaves_lnds_earlier_payouts_to_it() {
 
     let keyfile = data_dir.join("wallet").join("wallet.bin");
     let mut older = std::fs::read(&keyfile).unwrap();
-    older[0] -= 1;
+    older[0] = 41; // Last incompatible format for a wallet without Lightning history.
     std::fs::write(&keyfile, &older).unwrap();
     let payouts = open_in(&s, &data_dir).await;
     let aside: Vec<_> = std::fs::read_dir(&data_dir)
@@ -4672,7 +4715,7 @@ async fn a_start_stopped_after_setting_the_wallet_aside_still_leaves_lnds_payout
 
     let keyfile = data_dir.join("wallet").join("wallet.bin");
     let mut older = std::fs::read(&keyfile).unwrap();
-    older[0] -= 1;
+    older[0] = 41; // Last incompatible format for a wallet without Lightning history.
     std::fs::write(&keyfile, &older).unwrap();
     lnd.no_index.store(true, Ordering::SeqCst);
     let refused = open_in_over(&s, &data_dir, lnd.clone())
@@ -5238,6 +5281,7 @@ async fn a_withdrawal_is_the_same_in_either_letter_case() {
     let upper = lower.to_ascii_uppercase();
     let refund = refund_request(&mut alice).await;
     let first = Instructions {
+        fee_cap_sats: 0,
         withdrawal: lower.clone(),
         ..instructions("bob@pay.test", 2_000, &refund)
     };
@@ -5254,6 +5298,7 @@ async fn a_withdrawal_is_the_same_in_either_letter_case() {
     land(&mut s.nodes, &mut alice).await;
     let refund = refund_request(&mut alice).await;
     let second = Instructions {
+        fee_cap_sats: 0,
         withdrawal: upper.clone(),
         ..instructions("bob@pay.test", 2_000, &refund)
     };
@@ -5264,4 +5309,186 @@ async fn a_withdrawal_is_the_same_in_either_letter_case() {
     pay_out(&s.payouts).await;
     assert_eq!(s.lnd.sends.load(Ordering::SeqCst), 1, "paid once");
     assert_eq!(s.payouts.payout(&upper).unwrap().state, "paid");
+}
+
+/// A wallet with 50 000 sats on a network whose payout service is `s`'s.
+async fn cli_payer(s: &Setup) -> WalletService {
+    let network = Network {
+        lightning: Some(served(&s.payouts).await),
+        ..s.nodes.network.clone()
+    };
+    let mut alice = wallet(&network).await;
+    alice.mint(Value(50_000)).await.unwrap();
+    alice
+}
+
+/// The CLI's Lightning payment to an address funds the service's quote out
+/// of the amount entered, the whole budget: the payee receives the rest,
+/// the payment is sent under the quoted cap, and the cap's unused sats come
+/// back. A retry under its intent keeps the cap recorded, whatever the
+/// service quotes now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cli_funds_an_addresss_quoted_fee_cap_out_of_its_budget() {
+    let mut s = setup("cli-address-cap", Policy::default()).await;
+    *s.lnd.estimate.lock().unwrap() = Some(3);
+    let mut alice = cli_payer(&s).await;
+    let paid = glass_cli::wallet::pay_lightning(&mut alice, "bob@pay.test", 1_000, 0, Some("tip"))
+        .await
+        .unwrap();
+    assert_eq!((paid.amount, paid.fee_cap_sats), (Value(997), 3));
+    assert_eq!(alice.balance(), Value(49_000));
+
+    *s.lnd.estimate.lock().unwrap() = Some(5);
+    let again = glass_cli::wallet::pay_lightning(&mut alice, "bob@pay.test", 1_000, 0, Some("tip"))
+        .await
+        .unwrap();
+    assert_eq!(again.payout, paid.payout);
+    assert_eq!(alice.balance(), Value(49_000), "paid once");
+
+    s.payouts.receive().await;
+    pay_out(&s.payouts).await;
+    let status = s.payouts.payout(&paid.payout).unwrap();
+    assert_eq!(status.state, "paid", "{status:?}");
+    assert_eq!(*s.lnd.fee_limits.lock().unwrap(), [3]);
+    let info = parse_lightning_invoice(status.invoice.as_deref().unwrap(), None, 0).unwrap();
+    assert_eq!(info.amount_msat, Some(997_000));
+
+    s.nodes.flush_and_scan().await;
+    s.payouts.receive().await;
+    s.payouts.refund().await;
+    s.nodes.flush_and_scan().await;
+    s.payouts.refund().await;
+    alice.ratchet().await.unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!(
+        alice.balance(),
+        Value(49_002),
+        "two of the three sats came back"
+    );
+}
+
+/// The CLI's Lightning payment of an invoice naming an amount pays that
+/// amount and funds the quoted cap on top of it, which the payment is sent
+/// under; of an amountless invoice, the cap comes out of the amount entered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cli_adds_a_fixed_invoices_quoted_fee_cap_to_its_debit() {
+    let mut s = setup("cli-invoice-cap", Policy::default()).await;
+    *s.lnd.estimate.lock().unwrap() = Some(4);
+    let mut alice = cli_payer(&s).await;
+    let preimage = [41; 32];
+    s.lnd.knows(preimage);
+    let pasted = invoice(preimage, Some(1_000_000), 600);
+    let paid = glass_cli::wallet::pay_lightning(&mut alice, &pasted, 1_000, 0, None)
+        .await
+        .unwrap();
+    assert_eq!((paid.amount, paid.fee_cap_sats), (Value(1_000), 4));
+    assert_eq!(alice.balance(), Value(48_996));
+
+    s.payouts.receive().await;
+    pay_out(&s.payouts).await;
+    assert_eq!(s.payouts.payout(&paid.payout).unwrap().state, "paid");
+    assert_eq!(*s.lnd.fee_limits.lock().unwrap(), [4]);
+
+    // An amountless invoice takes the cap out of the amount entered.
+    s.nodes.flush_and_scan().await;
+    let preimage = [43; 32];
+    s.lnd.knows(preimage);
+    let open = invoice(preimage, None, 600);
+    let paid = glass_cli::wallet::pay_lightning(&mut alice, &open, 1_000, 0, None)
+        .await
+        .unwrap();
+    assert_eq!((paid.amount, paid.fee_cap_sats), (Value(996), 4));
+    assert_eq!(alice.balance(), Value(47_996));
+    s.payouts.receive().await;
+    pay_out(&s.payouts).await;
+    assert_eq!(s.payouts.payout(&paid.payout).unwrap().state, "paid");
+    assert_eq!(*s.lnd.fee_limits.lock().unwrap(), [4, 4]);
+
+    // An amount other than the invoice's is refused before any quote.
+    let refused = glass_cli::wallet::pay_lightning(&mut alice, &pasted, 1_004, 0, None)
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("different amount"),
+        "{refused}"
+    );
+}
+
+/// A payee the node's graph has no route to, reached by a private channel
+/// its invoice hints at, is quoted the graph's fee to the hint's entry plus
+/// the hint's own; without the hint it is not quoted at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_privately_connected_payee_is_quoted_through_its_route_hint() {
+    let s = setup("hinted-quote", Policy::default()).await;
+    let url = served(&s.payouts).await;
+    let entry = secp256k1::PublicKey::from_secret_key(
+        secp256k1::SECP256K1,
+        &SecretKey::from_slice(&[5; 32]).unwrap(),
+    )
+    .serialize();
+    let hint = glass_core::lightning::InvoiceRouteHint {
+        hops: vec![glass_core::lightning::InvoiceRouteHop {
+            source: entry,
+            base_msat: 1_000,
+            proportional_millionths: 1_000,
+        }],
+    };
+    let hinted = glass_core::testing::lightning_invoice_routed(
+        L1Network::Signet,
+        [44; 32],
+        START - 10,
+        600,
+        Some(1_000_000),
+        &[hint],
+    );
+    let payee = parse_lightning_invoice(&hinted, None, 0).unwrap().payee;
+    s.lnd
+        .routes
+        .lock()
+        .unwrap()
+        .extend([(payee, None), (entry, Some(2))]);
+    let quote = |to: String| {
+        let url = url.clone();
+        async move {
+            reqwest::Client::new()
+                .post(format!("{url}/fee-quote"))
+                .json(&serde_json::json!({"to": to, "sats": 1_000}))
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    // 2 000 msat to the entry, and 1 000 + 0.1% of 1 000 000 msat over the
+    // private channel: 4 000 msat.
+    let answer = quote(hinted).await;
+    assert_eq!(answer.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = answer.json().await.unwrap();
+    assert_eq!(body["fee_cap_sats"], 4);
+
+    let unhinted = invoice([45; 32], Some(1_000_000), 600);
+    let refused = quote(unhinted).await;
+    assert_eq!(refused.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(refused.text().await.unwrap().contains("no route"));
+}
+
+/// A quote the CLI cannot get spends nothing and records nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cli_pays_nothing_without_a_fee_quote() {
+    let s = setup("cli-no-quote", Policy::default()).await;
+    let mut alice = cli_payer(&s).await;
+    let issued = alice.wallet().addresses_issued();
+    let pasted = invoice([42; 32], Some(1_000_000), 600);
+    for to in ["bob@pay.test", pasted.as_str()] {
+        let refused = glass_cli::wallet::pay_lightning(&mut alice, to, 1_000, 0, Some("order"))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("no routing fee quote"),
+            "{refused:#}"
+        );
+    }
+    assert_eq!(alice.balance(), Value(50_000));
+    assert!(alice.lightning_payments().is_empty());
+    assert_eq!(alice.wallet().addresses_issued(), issued);
+    assert!(s.lnd.fee_limits.lock().unwrap().is_empty());
 }

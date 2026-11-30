@@ -183,7 +183,8 @@ Consensus version 19 introduces deployment-bound requests and sealed detached
 handoffs. The new consensus version derives a new network identity and genesis
 while retaining version 17's DA, Merkle and proof encodings. Use a fresh
 history and wallets, drain pending activity on the earlier demo deployment, and
-reissue requests and contact cards. Version 19 used keyfile format 33. Version 20 uses keyfile format 34. Version 21 removes the finalised count from the account commitment and uses keyfile format 35 (and 36). Version 22 removes the Lightning withdrawal opening and uses keyfile format 42. Version 23 moves every proven object onto MORPS's layouts: one tagged hash in two families, fixed-depth 4-ary trees (the history, the window of depth 15, the sigil tree, the account's pending, finalisations and received trees), ledgers as `(root, N)` pairs, the account's keys, ledger and coins records, coin IDs `H_SEND(seed)`, Sends of sixteen slots, and the account and prepare proofs. It changes every hash, root, proof and handoff encoding, and uses keyfile format 43, ledger sidecar format 24, bridge store format 5 and publisher index format 10. Start a fresh network history and wallet for version 23. Version 24 keys the window, the sigil log and every lookup by nullifier digest, adds the genesis deposit in block 1 and ReceiveDeposit, and uses keyfile format 44, ledger sidecar format 25, bridge store format 6 and publisher index format 11; the network identity hashes the network nonce. Start a fresh network history and wallet for version 24.
+reissue requests and contact cards. Version 19 used keyfile format 33. Version 20 uses keyfile format 34. Version 21 removes the finalised count from the account commitment and uses keyfile format 35 (and 36). Version 22 removes the Lightning withdrawal opening and uses keyfile format 42. Version 23 moves every proven object onto MORPS's layouts: one tagged hash in two families, fixed-depth 4-ary trees (the history, the window of depth 15, the sigil tree, the account's pending, finalisations and received trees), ledgers as `(root, N)` pairs, the account's keys, ledger and coins records, coin IDs `H_SEND(seed)`, Sends of sixteen slots, and the account and prepare proofs. It changes every hash, root, proof and handoff encoding, and uses keyfile format 43, ledger sidecar format 24, bridge store format 5 and publisher index format 10. Wallet format 44 adds payer-approved Lightning fee caps, and format 45 tips to X handles, neither changing consensus. Start a fresh network history and wallet for version 23. Version 24 keys the window, the sigil log and every lookup by nullifier digest, adds the genesis deposit in block 1 and ReceiveDeposit, and uses keyfile format 46, ledger sidecar format 25, bridge store format 6 and publisher index format 11; the network identity hashes the network nonce. Start a fresh network history and wallet for version 24.
+
 
 The wallet's full **sigil** represents an **account-state transition**
 (`crates/core/src/claim/sigil/mod.rs`).
@@ -566,6 +567,23 @@ A typed request must use the dedicated fields for the courier, amount,
 memo, card mark and identity. The wallet rejects those types in the extension records before
 debiting so the payment uses the signed terms.
 
+A request names no handle. A wallet's name key for an X account at a names
+service, `H(0x19 ‖ seed ‖ account_utf8)` (`IDSeed::name_key`; `account` the
+account's numeric id as the service names it, 1 to 32 ASCII digits, after the
+fixed-length seed; one key per account, apart from every mailbox key, so two
+accounts linked to one wallet show the service and their senders no key in
+common), signs each request the wallet uploads for that account, beside the
+request's own mailbox key. A **bundle** is the request's text, a `.` and the
+name key's BIP340 signature, hex, over
+`H(0x18 ‖ network ‖ "glass-names/1 bundle " ‖ request)`
+(`glass_core::names`, `glass_wallet::names::sign_bundle`; **protocol format**,
+pinned in tests), and a payer checks a bundle against the name key the lookup
+returned. The wallet's calls to the service are signed over the same hash of
+the call's statement. `network` is the signing wallet's network identity, so a
+signature made on one network verifies on no other
+([names and tips](wallet.md#names-and-tips)); no request signature uses the
+tag.
+
 ### Note-derived addresses
 
 A payer may send a **note** with a coin, at most 2048 bytes and opaque to the
@@ -758,7 +776,7 @@ the same values.
   request message, moved to the courier's tagged hashes and per-address keys),
   `0x0d` (the history's root, now `H_LEDGER`), `0x12` (the Lightning
   withdrawal commitment, removed in consensus version 22) and `0x14` (the
-  address binding, now `H_ADDRESS`). `0x17` to `0x1f` are unassigned. The ledger-side labels
+  address binding, now `H_ADDRESS`). `0x17` through `0x1a` label escrow secrets, names signatures, name keys and payout hints. `0x1b` to `0x1f` are unassigned. The ledger-side labels
   start at `0x20`:
 
   | Label | Preimage after the label | Function |

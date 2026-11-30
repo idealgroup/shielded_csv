@@ -33,6 +33,8 @@ pub mod claim;
 
 pub mod courier;
 
+pub mod names;
+
 pub mod state;
 pub use state::account;
 

@@ -20,6 +20,11 @@ StateDirectoryMode=0700
 # The CLI wallet's keyfile ([wallet] keyfile) goes with every restart.
 RuntimeDirectory=glass-faucet-test-faucet
 RuntimeDirectoryMode=0700
+# The names service's registry and the escrowed tips' accounts ([names]
+# data_dir) are kept across restarts and deploys, unlike the records above:
+# /var/lib/glass-faucet-test/names, writable under ProtectSystem=strict.
+StateDirectory=glass-faucet-test/names
+StateDirectoryMode=0700
 Restart=always
 RestartSec=2
 NoNewPrivileges=true

@@ -105,6 +105,7 @@ fn offline_network() -> Network {
         bridge: None,
         bridge_key: None,
         lightning: None,
+        names: None,
     }
 }
 
@@ -201,6 +202,7 @@ impl Nodes {
             bridge: None,
             bridge_key: None,
             lightning: None,
+            names: None,
         };
         let mut nodes = Self {
             da,
@@ -1473,7 +1475,7 @@ async fn an_older_keyfile_is_set_aside_and_the_faucet_starts_afresh() {
     // the old wallet's address, so the new one is refused it: a new faucet
     // needs a new network.
     let mut older = saved.clone();
-    older[0] -= 1;
+    older[0] = 41; // Last incompatible format for a wallet without Lightning history.
     std::fs::write(&keyfile, &older).unwrap();
     let refused = Faucet::open(nodes.network.clone(), &section, Some(deposit)).await;
     assert!(
