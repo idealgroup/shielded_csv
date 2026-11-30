@@ -294,7 +294,23 @@ jobs:
             stage=$1
             install -m 644 "$stage/x-standin.mjs" /opt/glass-faucet-test/x-standin.mjs
             systemctl enable glass-faucet-test-faucet glass-faucet-test-xstandin glass-faucet-test-lightning
-            systemctl restart glass-faucet-test-faucet glass-faucet-test-xstandin glass-faucet-test-lightning
+            since=$(date "+%Y-%m-%d %H:%M:%S")
+            # What each service said first, from this restart on: a service
+            # that cannot start repeats its last line at every retry, and
+            # the reason is in the lines before the first. A line repeated
+            # is shown once. Only the routine lines of a start and a stop
+            # are left out: what systemd says of a failure stays, since for
+            # a process that never ran (status 203/EXEC, say) it is all
+            # there is.
+            said() {
+              for name in faucet xstandin lightning; do
+                echo "glass-faucet-test-$name:"
+                journalctl -u "glass-faucet-test-$name" --since "$since" --no-pager -o cat | grep -v ": Scheduled restart job\|: Deactivated successfully\|^Started \|^Stopped \|^Stopping " | awk "!seen[\$0]++" | head -n 20
+              done
+            }
+            # A restart that fails outright is reported like one whose
+            # services never answer.
+            systemctl restart glass-faucet-test-faucet glass-faucet-test-xstandin glass-faucet-test-lightning || { said; exit 1; }
             for _ in $(seq 60); do
               # The payout service is up once it answers /status. Its /health
               # is 503 whenever it holds payouts back (a pause the operator
@@ -312,7 +328,7 @@ jobs:
               fi
               sleep 1
             done
-            journalctl -u glass-faucet-test-faucet -u glass-faucet-test-xstandin -u glass-faucet-test-lightning -n 30 --no-pager
+            said
             exit 1
           REMOTE
 

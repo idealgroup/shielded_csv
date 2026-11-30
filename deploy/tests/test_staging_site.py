@@ -725,6 +725,42 @@ class StagingSite(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(config.read_text(), arguments.get('change', lambda c: c)((STAGING / 'glass_coins.toml').read_text()))
 
+    def test_services_that_do_not_start_say_why_whichever_way_they_fail(self):
+        step = workflow_step('Restart the faucet, the stand-in for X and the Lightning payout service', WORKFLOW)
+        # Under `set -e` a failed restart would end the script before the
+        # journal is read.
+        self.assertIn('systemctl restart glass-faucet-test-faucet glass-faucet-test-xstandin glass-faucet-test-lightning '
+                      '|| { said; exit 1; }\n', step)
+        self.assertEqual(step.count('systemctl restart'), 1)
+        self.assertTrue(step.rstrip().endswith('  done\n  said\n  exit 1\nREMOTE'), step[-80:])
+        # From this restart on, and what was said first.
+        self.assertLess(step.index('since=$(date'), step.index('systemctl restart'))
+        self.assertIn('--since "$since"', step)
+        self.assertIn('| awk "!seen[\\$0]++" | head -n 20\n', step)
+        # Run on what a unit whose process never launched leaves in the
+        # journal, the filter keeps what systemd says of the failure.
+        said = step.split('--no-pager -o cat | ', 1)[1].split('\n', 1)[0]
+        journal = '\n'.join([
+            'Started glass-faucet-test-faucet.service - Glass Coins staging faucet.',
+            'glass-faucet-test-faucet.service: Failed to locate executable /opt/glass-faucet-test/glass: No such file or directory',
+            'glass-faucet-test-faucet.service: Main process exited, code=exited, status=203/EXEC',
+            "glass-faucet-test-faucet.service: Failed with result 'exit-code'.",
+            'glass-faucet-test-faucet.service: Scheduled restart job, restart counter is at 1.',
+            'Stopped glass-faucet-test-faucet.service - Glass Coins staging faucet.',
+            'Started glass-faucet-test-faucet.service - Glass Coins staging faucet.',
+            'Error: keyfile is not a valid wallet',
+            'glass-faucet-test-faucet.service: Main process exited, code=exited, status=203/EXEC',
+            'glass-faucet-test-faucet.service: Scheduled restart job, restart counter is at 2.',
+            'Error: keyfile is not a valid wallet',
+        ]) + '\n'
+        shown = subprocess.run(['bash', '-c', said], input=journal, capture_output=True, text=True)
+        self.assertEqual(shown.stdout.splitlines(), [
+            'glass-faucet-test-faucet.service: Failed to locate executable /opt/glass-faucet-test/glass: No such file or directory',
+            'glass-faucet-test-faucet.service: Main process exited, code=exited, status=203/EXEC',
+            "glass-faucet-test-faucet.service: Failed with result 'exit-code'.",
+            'Error: keyfile is not a valid wallet',
+        ])
+
     def test_the_network_is_chosen_before_the_app_is_built_and_the_config_copied(self):
         source = (ROOT / '.github/workflows' / WORKFLOW).read_text()
         choose = workflow_step("Choose this deploy's network", WORKFLOW)
