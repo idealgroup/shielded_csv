@@ -67,7 +67,7 @@ impl Payouts {
             }
             (
                 held.destination.clone(),
-                held.amount,
+                held.recipient_amount(),
                 held.network,
                 held.sending.clone(),
             )
@@ -186,7 +186,14 @@ impl Payouts {
             self.contradict(&id, &info.payment_hash);
             return Ok(());
         }
-        let fee_limit_sats = self.payments.fee_limit_sats();
+        let fee_limit_sats = self.payments.fee_limit_sats().min(
+            self.book
+                .lock()
+                .unwrap()
+                .coin(coin)
+                .expect("received coin")
+                .fee_cap_sats,
+        );
         let send = Act::Send {
             coin,
             hash: &info.payment_hash,

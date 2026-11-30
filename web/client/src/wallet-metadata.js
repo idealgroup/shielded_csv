@@ -351,15 +351,3 @@ export function createWalletMetadata({ storage, scope = null, formerScopes = [],
     cleanup,
   };
 }
-
-// A row stays visible when its durable removal fails; the caller presents
-// the error and an explicit retry rather than throwing from a click handler.
-export async function removeSavedRequest(history, request, failed) {
-  try {
-    await history.update((list) => list.filter((entry) => entry.request !== request));
-    return true;
-  } catch (error) {
-    failed(error);
-    return false;
-  }
-}

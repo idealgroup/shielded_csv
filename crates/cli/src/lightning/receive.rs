@@ -85,8 +85,11 @@ impl Payouts {
         derived: bool,
         now: u64,
     ) -> Entry {
+        let decoded = note.and_then(Instructions::decode).filter(|_| derived);
+        let fee_cap_sats = decoded.as_ref().map_or(0, |i| i.fee_cap_sats);
         let entry = |withdrawal, destination, refund: Option<String>, returned: Option<&str>| {
             Entry::Received {
+                fee_cap_sats,
                 coin: hex::encode(coin),
                 at: now,
                 amount,
@@ -106,7 +109,7 @@ impl Payouts {
                 refund.amount.is_none() && refund.courier.as_deref() == Some(self.courier.as_str())
             })
         };
-        let Some(instructions) = note.and_then(Instructions::decode).filter(|_| derived) else {
+        let Some(instructions) = decoded else {
             // Instructions it cannot read (another build's, say), or a coin
             // not bound to them, that name a refund request it can pay still
             // send the coin back; without one, the coin cannot go back, and
@@ -183,7 +186,7 @@ impl Payouts {
         } else {
             parse_lightning_invoice(&instructions.to, Some(network), now)
                 .ok()
-                .filter(|info| info.check_amount(Value(amount)).is_ok())
+                .filter(|info| info.check_amount(Value(instructions.amount)).is_ok())
                 .map(|info| Destination::Invoice {
                     invoice: info.invoice,
                     payment_hash: hex::encode(info.payment_hash),
@@ -202,9 +205,9 @@ impl Payouts {
             .any(|other| other.pays() && other.stands(present.contains(&other.coin)))
         {
             Some("another coin was paid for this withdrawal".into())
-        } else if instructions.amount != amount {
+        } else if instructions.amount.checked_add(fee_cap_sats) != Some(amount) {
             Some("the coin is not of the amount its instructions name".into())
-        } else if amount < self.policy.min_sats || amount > self.policy.max_sats {
+        } else if instructions.amount < self.policy.min_sats || instructions.amount > self.policy.max_sats {
             Some(format!(
                 "Lightning payments are {} to {} sats",
                 self.policy.min_sats, self.policy.max_sats

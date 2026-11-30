@@ -1,0 +1,10 @@
+da = "memory"
+[courier]
+enable = true
+addr = "127.0.0.1:17691"
+url = "@COURIER_URL@"
+data_dir = "/var/lib/glass-pr269-courier"
+store_cap_mb = 64
+backup_cap_mb = 16
+[publisher]
+pubkey = "@PUBLISHER@"

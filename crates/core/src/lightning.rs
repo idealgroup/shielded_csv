@@ -23,6 +23,8 @@ pub const MAX_INVOICE_BYTES: usize = lightning_invoice::MAX_LENGTH;
 /// amount asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LightningInvoiceInfo {
+    /// Compressed node key recovered from the signed invoice, for route estimates.
+    pub payee: [u8; 33],
     pub payment_hash: Digest,
     pub expires_at: u64,
     pub invoice: String,
@@ -31,6 +33,30 @@ pub struct LightningInvoiceInfo {
     /// The SHA-256 of the description the invoice commits to by hash (`h`),
     /// if it commits to one that way: LNURL-pay's metadata hash.
     pub description_hash: Option<Digest>,
+    /// The invoice's route hints (`r` fields), in invoice order: the private
+    /// channels its payee is reached by, which the public graph does not know.
+    pub route_hints: Vec<InvoiceRouteHint>,
+}
+
+/// One route hint of an invoice: a path of channels ending at the payee, which
+/// a payer reaches the first hop's source node to take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvoiceRouteHint {
+    /// The hint's hops in order, from its entry node towards the payee.
+    pub hops: Vec<InvoiceRouteHop>,
+}
+
+/// One hop of an [`InvoiceRouteHint`]: the node that forwards over the hop's
+/// channel, towards the next hop's source or the payee, and what it charges
+/// for the amount it forwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvoiceRouteHop {
+    /// Compressed node key of the hop's source, the node that forwards.
+    pub source: [u8; 33],
+    /// Flat fee, in millisatoshis.
+    pub base_msat: u32,
+    /// Fee in millionths of the amount forwarded.
+    pub proportional_millionths: u32,
 }
 
 /// The SHA-256 of LNURL-pay `metadata`, which an invoice made under it
@@ -132,6 +158,7 @@ pub fn parse_lightning_invoice(
         return Err(LightningInvoiceError::Expired);
     }
     Ok(LightningInvoiceInfo {
+        payee: parsed.get_payee_pub_key().serialize(),
         payment_hash: parsed.payment_hash().to_byte_array(),
         expires_at,
         invoice: parsed.to_string(),
@@ -142,6 +169,21 @@ pub fn parse_lightning_invoice(
             }
             lightning_invoice::Bolt11InvoiceDescriptionRef::Direct(_) => None,
         },
+        route_hints: parsed
+            .route_hints()
+            .into_iter()
+            .map(|hint| InvoiceRouteHint {
+                hops: hint
+                    .0
+                    .iter()
+                    .map(|hop| InvoiceRouteHop {
+                        source: hop.src_node_id.serialize(),
+                        base_msat: hop.fees.base_msat,
+                        proportional_millionths: hop.fees.proportional_millionths,
+                    })
+                    .collect(),
+            })
+            .collect(),
     })
 }
 
@@ -278,6 +320,7 @@ mod tests {
             )
             .is_ok()
         );
+        assert!(checked.route_hints.is_empty());
         assert_eq!(validate_lightning_amount(Value(1)), Ok(1_000));
         assert_eq!(
             validate_lightning_amount(Value(0)),
@@ -287,5 +330,40 @@ mod tests {
             validate_lightning_amount(Value(u64::MAX)),
             Err(LightningInvoiceError::Overflow)
         );
+    }
+
+    #[test]
+    fn invoices_carry_their_route_hints_in_order() {
+        let key = |i: u8| {
+            secp256k1::PublicKey::from_secret_key(
+                SECP256K1,
+                &SecretKey::from_slice(&[i; 32]).unwrap(),
+            )
+            .serialize()
+        };
+        let hop = |i, base_msat, proportional_millionths| InvoiceRouteHop {
+            source: key(i),
+            base_msat,
+            proportional_millionths,
+        };
+        let hints = vec![
+            InvoiceRouteHint {
+                hops: vec![hop(1, 1_000, 100)],
+            },
+            InvoiceRouteHint {
+                hops: vec![hop(2, 0, 2_500), hop(3, 7, 1)],
+            },
+        ];
+        let invoice = crate::testing::lightning_invoice_routed(
+            L1Network::Signet,
+            [7; 32],
+            1_700_000_000,
+            3_600,
+            Some(21_000),
+            &hints,
+        );
+        let parsed = parse_lightning_invoice(&invoice, Some(L1Network::Signet), 0).unwrap();
+        assert_eq!(parsed.route_hints, hints);
+        assert_eq!(parsed.payee, key(9));
     }
 }

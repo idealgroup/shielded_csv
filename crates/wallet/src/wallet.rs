@@ -263,6 +263,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // restore or an import makes afresh, so a copy put in place of another of the
 // same seed is told apart from it, and the requests dismissed with an
 // introduction, by its card and their hashes.
+// Format 44 adds the payer-approved routing fee cap to Lightning payments.
 // Format 42 keeps the notes sent and received with coins, a pending coin's
 // with each of its candidates; the issued addresses whose mailboxes take
 // coins paid to the address their note derives; with a pending coin so
@@ -329,7 +330,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 /// The most opaque application data a wallet carries ([`Wallet::set_app_data`]).
 pub const MAX_APP_DATA_BYTES: usize = 64 * 1024;
 
-const KEYFILE_FORMAT: u32 = 43;
+const KEYFILE_FORMAT: u32 = 44;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Mailbox keys).
@@ -508,7 +509,9 @@ pub struct LightningPayment {
     /// payment, and the status it is asked for.
     pub payout: String,
     pub to: LightningDestination,
-    /// What the Lightning payee is paid, in sats: what this wallet paid.
+    /// Maximum routing fee approved in whole sats, reserved with the recipient amount.
+    pub fee_cap_sats: u64,
+    /// What the Lightning payee receives.
     pub amount: Value,
     /// The Bitcoin network Lightning is paid on, as the service's terms
     /// named it when quoting (`signet`, `bitcoin`): an invoice of another is
@@ -546,6 +549,7 @@ impl LightningPayment {
             withdrawal: self.payout.clone(),
             to: self.to.text().to_owned(),
             amount: self.amount.0,
+            fee_cap_sats: self.fee_cap_sats,
             network: self.network.clone(),
             refund: self.refund.clone(),
             metadata_hash: match &self.to {
@@ -5478,7 +5482,7 @@ mod tests {
             ),
             (
                 3983,
-                "d4ed8bb8e7ebe6bfda8d9fdd5500c613196b16702f257b023bf3d3669384b027".to_string()
+                "b52e8c46c6702d7d742c839df0f5dc0d5e3b1534e5ac46e9ad95d1affdc424b0".to_string()
             )
         );
     }

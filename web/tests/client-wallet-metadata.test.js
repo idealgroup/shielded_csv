@@ -2744,7 +2744,7 @@ test("an automatic backup that left gifts out for its size says so, and what hel
   fixture.history.set(ownerA, sent);
   await adapter.unlockStored();
   for (let i = 0; i < 20 && !adapter.backupError(); i++) await new Promise((resolve) => setImmediate(resolve));
-  assert.match(adapter.backupError(), /^backed up, but this wallet has more unclaimed gift links than a backup holds, so some are left out: send them, paste one into Send to take its coins back, or remove from Activity those no longer needed/);
+  assert.match(adapter.backupError(), /^backed up, but this wallet has more unclaimed gift links than a backup holds, so some are left out: send them, or take back those no longer needed \(Take back in Activity, or paste one into Send\)/);
   assert.doesNotMatch(adapter.backupError(), /storage/);
 });
 

@@ -245,7 +245,7 @@ the prover rejects.
 | Route | Returns |
 |---|---|
 | `GET /health` | `200 OK`; `503` after a claim-log write failure, with restart required. |
-| `GET /status` | `{ bridge, receipt_key, depth, scripts, min_value, max_value?, gate?, claims, payouts_recorded, payouts, address? }`: the bridge's x-only key (hex), the receipt key it checks pending coins against, the depth `D`, the script types it pays (`p2wpkh`, `p2wsh`, `p2tr`, `p2pkh`, `p2sh`), its minimum and, when there is one, its ceiling for one withdrawal in satoshis (the minimum is at least what a payout to any of those script types needs, the 1 sat/vB fee plus the script's dust limit: a node configured with less refuses to start), its [post gate](#post-gate) `{ issuer, epoch, key, tokens, require }` when it has one, and counts of all claims (`claims`) and recorded on-chain payouts (`payouts_recorded`). `payouts` is `"recorded"`, or `"broadcast"` with the `address` payouts are made from. |
+| `GET /status` | `{ bridge, receipt_key, depth, scripts, min_value, fees, max_value?, gate?, claims, payouts_recorded, payouts, address? }`: the bridge's x-only key (hex), the receipt key it checks pending coins against, the depth `D`, the script types it pays (`p2wpkh`, `p2wsh`, `p2tr`, `p2pkh`, `p2sh`), its minimum and, when there is one, its ceiling for one withdrawal in satoshis (the minimum is at least what a payout to any of those script types needs, the 1 sat/vB fee plus the script's dust limit: a node configured with less refuses to start), `fees`, an object from each of those script type names to the size fee in satoshis of a payout to that type with one input and no change, so a wallet can show the fee before the coin is made, its [post gate](#post-gate) `{ issuer, epoch, key, tokens, require }` when it has one, and counts of all claims (`claims`) and recorded on-chain payouts (`payouts_recorded`). `payouts` is `"recorded"`, or `"broadcast"` with the `address` payouts are made from. |
 | `POST /claims` | Octet-stream body: the claim. `201` acknowledged or `200` already held (including recorded payouts, returning the stored acknowledgement and outcome without another write or payout), JSON `{ key, acknowledgement, new, state, payout?, reason? }` (`state` one of `acknowledged`, `payout_recorded`, `expired`, `rejected`; hex throughout; `reason` on an `acknowledged` claim is what it waits for when that is not its sigil landing with depth, see below). `400` not a claim; `422` refused, with the reason as text: the handoff does not verify, the opening is not of the coin's recipient, the script or value fails the policy, or the value is below the payout's own fee plus the script's dust limit so that no transaction could pay it, and the bridge holds no claim for the coin (a key it already holds was admitted under an earlier policy and is not refused under a later one), the receipt is not the network's, a pending coin's sigil anchor is not one this node's ledger has had (a ledger behind the wallet's has it later), the completed coin's time is unknown here, or the attempt cannot replace the held claim. `500` the claim could not be durably logged. |
 | `POST /gated-claims` | Octet-stream body: a withdrawal token (the RFC 9578 `Token`, 146 bytes) and then the claim. Answers as `POST /claims`. On a bridge with a [post gate](#post-gate), a coin it holds no claim for is admitted only here, and the token is spent in the claim's own log record; `403` when the token is not this epoch's or is spent, and on `POST /claims` when a new coin comes with none: a status of its own, so a wallet knows the claim may be made again with another token. A held coin's retry or replacement needs no token, and one sent with it is not spent. On an ungated bridge the token is ignored. |
 | `POST /tokens` | JSON `{ post, secret, requests }`: the address of a post on X, the post secret (hex, 32 bytes) and the token requests (hex, exactly the gate's `tokens` of them). `200` `{ responses }` (hex, one `TokenResponse` per request). `400` not a post address or malformed requests; `422` with the reason as text: no public post there, the post lacks the secret's code or a required text, or the account's tokens went to another wallet's requests; `503` the post could not be looked up or the issuance recorded; `429` the caller has had its share of new lookups for now (see [post gate](#post-gate)); `404` on a bridge with no gate. |
@@ -376,7 +376,9 @@ with the following outputs.
 | 1 | `OP_RETURN` and the 32-byte withdrawal key | 0 |
 | 2 | the bridge's address | the change, omitted when it would be dust and left to the fee |
 
-The withdrawal pays only the size fee: `paid + fee == value`. Any omitted dust
+The withdrawal pays only the size fee: `paid + fee == value`. `/status.fees`
+gives that fee per script type for a payout with one input and no change; a
+payout that needs more inputs is larger and pays more. Any omitted dust
 change is paid by the bridge in addition, so `transaction_fee` includes both
 the withdrawal fee and the bridge's discarded change. The signed log retains
 the total mining fee; the API derives the withdrawal fee from its value and
@@ -668,8 +670,8 @@ service's courier, with its payout instructions sealed with the coin as the
 coin's note ([courier messages](docs/spec.md#courier-messages)), so the coin
 pays the address those instructions derive
 ([notes with coins](docs/wallet.md#notes-with-coins)), and need not stay
-online after that. Nothing is asked of the service, and nothing is kept by it, before
-a coin arrives. Once the service holds the coin preconfirmed (its pending
+online after that. Before a coin arrives the wallet only reads the service's
+terms, an address's terms and a routing fee quote, and nothing is kept by it. Once the service holds the coin preconfirmed (its pending
 handoff, with a receipt under the network's pinned publisher key), it pays the
 Lightning destination; if Lightning keeps failing, it returns the coin to the
 wallet's refund request. The service's operator is trusted with the coins in
@@ -679,16 +681,19 @@ bridge.
 | Route | Returns |
 |---|---|
 | `GET /health` | `OK` while payouts and refunds may be made; `503` with the reason as text while they are held: a pause (below), the wallet not yet known to be current, LND's payments not yet looked through to their end by the last completed pass, or the payout log not writable (from a failed write until restart). `/status` names the same reason as `paused`. |
-| `GET /status` | `{ network, min_sats, max_sats, fee_limit_sats, retry_secs, courier, request }`, `Cache-Control: no-store`: the Bitcoin network Lightning is paid on (`signet` or `regtest`), the least and most one payout pays in sats, the routing fee the service pays at most on a payment (never taken from the amount), how long a failing payment is retried before the coin goes back, the courier its standing request and refund requests name, and the standing request. |
+| `GET /status` | `{ network, min_sats, max_sats, fee_limit_sats, retry_secs, courier, request }`, `Cache-Control: no-store`: the Bitcoin network Lightning is paid on (`signet` or `regtest`), the least and most one payout pays in sats, the largest routing fee cap the service accepts, how long a failing payment is retried before the coin goes back, the courier its standing request and refund requests name, and the standing request. |
 | `GET /address/{address}` | `{ address, min_msat, max_msat, metadata }`: a Lightning address's terms from its LNURL-pay service (the address lower-cased; its metadata verbatim), for a wallet to check and show before it pays. `422` with the reason as text when it does not resolve; `503` while 8 lookups are already under way, so that public lookups hold up no payment. For wallets that cannot ask the service themselves: a browser reads one only when its CORS headers are valid, and lnurl.mutinynet.com sends `Access-Control-Allow-Origin` twice. |
+| `POST /fee-quote` | Send `{to, sats}` with the signed invoice amount or the total budget for an amountless destination. Returns `{fee_cap_sats}`, at most `fee_limit_sats`: the cheapest of LND's read-only graph estimates (no payment or probe is sent) to the payee and, for each of the invoice's first three route hints of at most three hops, to the hint's entry node plus the hint hops' own fees (BOLT 7 integer arithmetic), rounded up to sats once. A hint that starts at the service's own node costs only its later hops' fees, as the node pays itself none. A payee reached only by a private channel is not in the public graph, so its invoice's route hints are the only way to price it. `422` with the reason when no candidate has a route or the recipient amount would fall outside the payout limits. The wallet funds recipient amount plus the approved cap, and the payment is sent under a fee limit of that cap (at most `fee_limit_sats`). Unused reserve returns to the refund request after settlement. A coin whose instructions carry no cap is sent with no routing fee allowance: it is paid only over a route that charges none, and otherwise retried and returned. |
 | `GET /payouts/{withdrawal}` | `{ id, state, amount, destination?, invoice?, preimage?, fee_msat?, reason? }`, `Cache-Control: no-store` (on the `404` of a payout not known yet too, whose coin may arrive a moment later), by the coin that pays the withdrawal or else its first coin. `state` is `sending`, `paid` (with the invoice paid, its preimage and the routing fee in millisatoshis), `refunding` (once the coin can go back: credited, and due back, or its refund being made), `refunded` (its coin handed to the courier), `lost` (the payment to the service never landed) or `kept` (it cannot be returned: the operator's). A coin due back while still pending stays `sending`, its `reason` saying it goes back once the payment to the service lands: it may yet never land, and be `lost`, so its payer is not told it is coming back before it can. `reason` is why the coin is being returned or the last attempt failed, while it is not paid. `404` until a coin under the withdrawal arrives. |
 
-**Instructions.** A coin's note is JSON `{ withdrawal, to, amount, network,
+**Instructions.** A coin's note is JSON `{ withdrawal, to, fee_cap_sats?, amount, network,
 refund, metadata_hash?, salt }` (`glass_wallet::lightning::Instructions`):
 `withdrawal` 16 random bytes in hex, chosen by the wallet, which names the
 payout (the bytes, in whatever letter case: the service keeps and answers the
 id in lower case, and finds it by either spelling); `to` a Lightning address (lower-cased) or a canonical BOLT11 invoice;
-`amount` the sats paid over Lightning, the coin's own amount; `network` the
+`amount` the sats paid over Lightning; `fee_cap_sats` the routing fee cap the
+payer approved (omitted when zero), the coin's own amount being `amount` plus
+the cap; `network` the
 Lightning network the payer took the service to pay on, as `/status` names
 it; `refund` a signed payment request of the wallet's, naming no amount,
 through the service's own courier; and, for an address, `metadata_hash`, the
@@ -908,8 +913,10 @@ hand.
 `daily_sats` (500 000) bound what is paid out. The day's cap counts the coins
 received to pay their withdrawals, by the UTC day they arrive on, a returned
 or lost one not at all; a coin that arrives when the day is full is returned. What LND
-can pay bounds it further: a payment it cannot route is returned. There are no
-quotes, so there is nothing to reserve or flood: the service holds a record
+can pay bounds it further: a payment it cannot route is returned. A payer can
+ask for a routing fee estimate before sending (`POST /fee-quote`), which
+reserves nothing: it records nothing and holds no payout capacity or share of
+the day's cap, so there is nothing to flood. The service holds a record
 only for a coin it was paid, and pulls one mailbox. That one mailbox is
 shared by every payer, under the courier's `mailbox_cap`: while it is full
 (more handoffs than the cap between two pulls, or posts by anyone, since a
@@ -1060,8 +1067,7 @@ names, refunds go through and its mailbox is pulled at.
 
 **Lightning node.** `[lightning.lnd]` names the LND REST node that pays:
 `endpoint`, `macaroon_file`, optional `tls_cert`, and `fee_limit_sats`
-(default 10), the most routing fee the service pays on one payment, from
-LND's own balance and never from the amount. `[lightning] network` names its
+(default 10), the largest routing fee a payer can reserve for one payment: each payment is sent under the smaller of this and its coin's cap. `[lightning] network` names its
 network: `signet` or `regtest`. Bitcoin mainnet (`bitcoin`) is refused at
 startup until launch: this is unaudited software for test funds only, and
 the service pays on preconfirmation, so a receipted sigil that then fails to

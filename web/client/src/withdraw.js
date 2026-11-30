@@ -30,12 +30,17 @@ export function createWithdrawals({ serialized, bound, attempt, requireWallet, v
     // Whether `to` is a Bitcoin address of this network's chain: the same
     // for every wallet of the network.
     isAddress: (to) => serialized(() => requireWallet().is_l1_address(String(to))),
+    // The script type of the Bitcoin address `to` ("p2wpkh", "p2tr", ...),
+    // as the bridge's `fees` are keyed, or undefined for anything that is
+    // not a standard address of this network's chain.
+    addressType: (to) => serialized(() => requireWallet().l1_address_type(String(to)) ?? undefined),
     // Whether the wallet `view` names has already withdrawn to the Bitcoin
     // address `to`. It refuses a second withdrawal to one unless told to
     // reuse it: payouts are public on Bitcoin, and two to one address are
     // linked there.
     addressUsed: (view, to) => bound(view, (wallet) => wallet.withdrawal_address_used(String(to))),
-    // What the bridge pays, its post gate and this wallet's post code, with
+    // What the bridge pays, the network fee it takes by script type (`fees`,
+    // `{}` when it does not say), its post gate and this wallet's post code, with
     // the view the rest is to be asked under (`view`, the one asked of) and
     // its `owner`: asked only of the wallet `view` names, so a screen pinned
     // to one wallet never takes up another's view from a later status read.
@@ -210,6 +215,18 @@ export function withdrawalRefusal(status, sats, format = String) {
   if (sats < status.min_value) return `Withdraw at least ${format(status.min_value)}`;
   if (status.max_value != null && sats > status.max_value) return `Withdraw at most ${format(status.max_value)} at a time`;
   return "";
+}
+
+// What a Bitcoin withdrawal of `sats` to an address of script type `type`
+// is shown of its network fee under the bridge's `status`, or "" when the
+// bridge names no fee for that type. The bridge's figure (`status.fees`) is
+// a payout of one input and no change; one needing more inputs pays more,
+// so it is only ever "about".
+export function withdrawalFee(status, type, sats, format = String) {
+  const fee = type ? status?.fees?.[type] : undefined;
+  if (typeof fee !== "number") return "";
+  if (!(sats > fee)) return `Network fee about ${format(fee)}`;
+  return `Network fee about ${format(fee)} · the address receives about ${format(sats - fee)}`;
 }
 
 // Whether a withdrawal in `state` still has something to hear from the

@@ -68,6 +68,7 @@ pub fn router(payouts: Arc<Payouts>) -> Router {
             get(|State(s): State<Arc<Payouts>>| async move { (NO_STORE, Json(s.status())) }),
         )
         .route("/address/{address}", get(address))
+        .route("/fee-quote", axum::routing::post(fee_quote))
         .route("/payouts/{id}", get(payout))
         .layer(glass_node::rpc::timeout())
         .layer(glass_node::rpc::cors())
@@ -89,6 +90,86 @@ async fn health(State(payouts): State<Arc<Payouts>>) -> Response {
             format!("payouts and refunds are held: {reason}"),
         )
             .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct QuoteRequest {
+    to: String,
+    sats: u64,
+}
+
+/// The routing fee cap a payment of `sats` to `to` (an invoice, or a
+/// Lightning address, whose invoice for the amount is fetched) is sent
+/// under: the cheapest of the node's read-only graph estimates to the payee
+/// and to each route hint's entry, plus that hint's fees
+/// ([`quote::route_fee_cap`]); no payment or probe is sent. Refused outside
+/// the payout limits, for an amount other than a fixed invoice's, for a cap
+/// over the service's fee limit, or when no candidate has a route.
+async fn fee_quote(State(s): State<Arc<Payouts>>, Json(q): Json<QuoteRequest>) -> Response {
+    let Ok(_permit) = s.lookups.try_acquire() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "Try again shortly").into_response();
+    };
+    let quote = async {
+        let net = s.payments.network();
+        let now = s.now();
+        anyhow::ensure!(
+            q.sats > 0
+                && q.sats
+                    <= s.policy
+                        .max_sats
+                        .saturating_add(s.payments.fee_limit_sats()),
+            "Amount outside payout limits"
+        );
+        let address = lnurl::parse_address(&q.to).is_some();
+        let mut probe = q.sats.min(s.policy.max_sats);
+        let mut limits = s.policy.min_sats..=s.policy.max_sats;
+        let invoice = if address {
+            let terms = s.addresses.terms(&q.to).await.map_err(anyhow::Error::msg)?;
+            limits = (*limits.start()).max(terms.min_msat.div_ceil(1000))
+                ..=(*limits.end()).min(terms.max_msat / 1000);
+            anyhow::ensure!(!limits.is_empty(), "Address has no supported payout amount");
+            probe = probe.clamp(*limits.start(), *limits.end());
+            s.addresses
+                .invoice(&q.to, probe, net, now)
+                .await
+                .map_err(anyhow::Error::msg)?
+                .invoice
+        } else {
+            q.to
+        };
+        let info = parse_lightning_invoice(&invoice, Some(net), now)?;
+        let fixed = !address && info.amount_msat.is_some();
+        if fixed {
+            info.check_amount(Value(q.sats))?;
+        }
+        let payments = &*s.payments;
+        let cap = quote::route_fee_cap(
+            &info,
+            probe,
+            payments.node_id(),
+            |dest, amount| async move { payments.estimate_fee_msat(&dest, amount).await },
+        )
+        .await?;
+        anyhow::ensure!(
+            cap <= s.payments.fee_limit_sats(),
+            "Estimated routing fee exceeds the service limit"
+        );
+        let recipient = if fixed {
+            q.sats
+        } else {
+            q.sats.saturating_sub(cap)
+        };
+        anyhow::ensure!(
+            limits.contains(&recipient),
+            "Recipient amount outside payout limits after routing fee"
+        );
+        Ok::<_, anyhow::Error>(serde_json::json!({"fee_cap_sats":cap}))
+    }
+    .await;
+    match quote {
+        Ok(answer) => (NO_STORE, Json(answer)).into_response(),
+        Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response(),
     }
 }
 

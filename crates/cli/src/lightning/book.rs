@@ -4,6 +4,19 @@
 use super::*;
 
 impl Coin {
+    pub(super) fn recipient_amount(&self) -> u64 {
+        self.amount.saturating_sub(self.fee_cap_sats)
+    }
+
+    pub(super) fn refund_amount(&self) -> u64 {
+        match &self.paid {
+            Some(paid) => self
+                .fee_cap_sats
+                .saturating_sub(paid.fee_msat.div_ceil(1000)),
+            None => self.amount,
+        }
+    }
+
     /// Whether it pays its withdrawal over Lightning.
     pub(super) fn pays(&self) -> bool {
         self.returned.is_none()
@@ -33,11 +46,11 @@ impl Coin {
     /// payment it is logged as after ([`Payouts::authorise`]).
     pub(super) fn refund_due_as(&self, now: u64, retry_secs: u64, payment: Option<u64>) -> bool {
         self.refund.is_some()
-            && self.paid.is_none()
+            && self.refund_amount() > 0
             && self.sending.is_none()
             && !self.busy
             && self.refund_payment == payment
-            && now >= self.deadline(retry_secs)
+            && (self.paid.is_some() || now >= self.deadline(retry_secs))
     }
 
     /// An attempt is due: a payment to look up, or, for a coin still held
@@ -69,7 +82,7 @@ impl Coin {
     pub(super) fn counts_on(&self, today: u64, present: bool) -> bool {
         self.pays()
             && self.at / 86_400 == today
-            && self.refund_payment.is_none()
+            && (self.paid.is_some() || self.refund_payment.is_none())
             && self.stands(present)
     }
 
@@ -361,12 +374,17 @@ impl Book {
     /// The hashes LND is asked about before `coin` goes back: every one it
     /// was attempted at ([`Self::attempted`]) and a pasted invoice's own.
     pub(super) fn refund_lookups(&self, coin: &Coin) -> Vec<Digest> {
+        // A paid coin returns only unused fees. Its successful hash is
+        // expected to carry its tag; check the other attempts as usual.
         let mut hashes = self.attempted(&coin.coin);
         if let Some(Destination::Invoice { payment_hash, .. }) = &coin.destination
             && let Ok(hash) = digest(payment_hash)
             && !hashes.contains(&hash)
         {
             hashes.push(hash);
+        }
+        if let Some(paid) = &coin.paid {
+            hashes.retain(|hash| *hash != paid.hash);
         }
         hashes
     }
@@ -416,6 +434,7 @@ impl Book {
                 anyhow::bail!("the log's format is named only on its first line")
             }
             Entry::Received {
+                fee_cap_sats,
                 coin,
                 at,
                 amount,
@@ -447,6 +466,7 @@ impl Book {
                 }
                 self.by_coin.insert(coin, index);
                 self.coins.push(Coin {
+                    fee_cap_sats,
                     coin,
                     at,
                     amount,
@@ -516,6 +536,7 @@ impl Book {
                     .take()
                     .context("a payment settled with no attempt")?;
                 coin.paid = Some(Settled {
+                    hash: attempt.hash,
                     invoice: attempt.invoice,
                     preimage,
                     fee_msat,

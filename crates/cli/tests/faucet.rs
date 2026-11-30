@@ -1374,7 +1374,7 @@ async fn an_older_keyfile_is_set_aside_and_the_faucet_starts_afresh() {
     // Older: `wallet/` moves to a `wallet.bak-` sibling inside `data_dir`
     // and a new wallet is created and minted in a fresh one.
     let mut older = saved.clone();
-    older[0] -= 1;
+    older[0] = 41; // Last incompatible format for a wallet without Lightning history.
     std::fs::write(&keyfile, &older).unwrap();
     let faucet = Arc::new(Faucet::open(nodes.network.clone(), &section).await.unwrap());
     let url = spawn_router(glass_cli::faucet::router(faucet.clone())).await;

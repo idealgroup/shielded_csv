@@ -1,0 +1,33 @@
+gift-preview.2-29-129-43.sslip.io {
+    header X-Robots-Tag noindex
+    handle_path /publisher/* {
+        reverse_proxy 127.0.0.1:17680
+    }
+    handle_path /vrpc/* {
+        reverse_proxy 127.0.0.1:17681
+    }
+    handle_path /archive/* {
+        reverse_proxy 127.0.0.1:17682
+    }
+    handle_path /validator/* {
+        reverse_proxy 127.0.0.1:17683
+    }
+    handle_path /courier/* {
+        reverse_proxy 127.0.0.1:17691
+    }
+    handle_path /explorer-api/* {
+        reverse_proxy 127.0.0.1:17685
+    }
+    handle_path /bridge/* {
+        reverse_proxy 127.0.0.1:17686
+    }
+    handle_path /lightning/* {
+        reverse_proxy 127.0.0.1:17687
+    }
+    handle_path /faucet/* {
+        reverse_proxy 127.0.0.1:17688
+    }
+    handle {
+        reverse_proxy 127.0.0.1:17690
+    }
+}

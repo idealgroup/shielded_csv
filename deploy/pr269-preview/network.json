@@ -1,0 +1,20 @@
+{
+  "publisher": "https://gift-preview.2-29-129-43.sslip.io/publisher",
+  "vrpc": "https://gift-preview.2-29-129-43.sslip.io/vrpc",
+  "archive": "https://gift-preview.2-29-129-43.sslip.io/archive",
+  "courier": "https://gift-preview.2-29-129-43.sslip.io/courier",
+  "validator_url": "https://gift-preview.2-29-129-43.sslip.io/validator",
+  "explorer_api": "https://gift-preview.2-29-129-43.sslip.io/explorer-api",
+  "chain": "local",
+  "validator": "be3f63e2f659fb632a0f8a054a9ac891be03144b6a2e356a8c6f849543e82118",
+  "publisher_key": "be3f63e2f659fb632a0f8a054a9ac891be03144b6a2e356a8c6f849543e82118",
+  "uniqueness_window": 200,
+  "max_anchor_age": 100,
+  "marker": "d3da",
+  "sequencing": "validator",
+  "lightning": "https://gift-preview.2-29-129-43.sslip.io/lightning",
+  "bridge": "https://gift-preview.2-29-129-43.sslip.io/bridge",
+  "bridge_key": "3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1",
+  "faucet": "https://gift-preview.2-29-129-43.sslip.io/faucet",
+  "captcha": "https://gift-preview.2-29-129-43.sslip.io/create"
+}

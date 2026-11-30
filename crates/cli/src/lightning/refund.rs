@@ -130,9 +130,9 @@ impl Payouts {
                     .is_ok()
                 })
                 .filter(|coin| {
-                    let fits = coin.amount <= left;
+                    let fits = coin.refund_amount() <= left;
                     if fits {
-                        left -= coin.amount;
+                        left -= coin.refund_amount();
                     }
                     fits
                 })
@@ -144,7 +144,7 @@ impl Payouts {
                                 .refund
                                 .clone()
                                 .expect("a refund due has a refund request"),
-                            amount: Some(Value(coin.amount)),
+                            amount: Some(Value(coin.refund_amount())),
                             destination: None,
                             tell_sender: false,
                             intent: None,
@@ -316,7 +316,7 @@ impl Payouts {
     pub(super) fn check_refunds(&self, wallet: &WalletService) {
         let history = wallet.history();
         let mut book = self.book.lock().unwrap();
-        let pending: Vec<(Digest, u64, Digest)> = book
+        let pending: Vec<_> = book
             .coins
             .iter()
             .filter(|coin| !coin.refunded)
@@ -324,13 +324,18 @@ impl Payouts {
                 Some((
                     coin.coin,
                     coin.refund_payment?,
+                    coin.refund_amount(),
                     coin.refund.as_ref()?.opening.address().0,
                 ))
             })
             .collect();
-        for (coin, payment, address) in pending {
+        for (coin, payment, amount, address) in pending {
             match history.get(payment as usize) {
-                Some(t) if t.direction == Direction::Sent && t.counterparty.0 == address => {
+                Some(t)
+                    if t.direction == Direction::Sent
+                        && t.counterparty.0 == address
+                        && t.amount == Value(amount) =>
+                {
                     if t.handoff_delivered {
                         let index = book.by_coin[&coin];
                         book.coins[index].refunded = true;

@@ -224,6 +224,13 @@ impl Payer {
         Self::minimum_value(&Self::script_of(kind))
     }
 
+    /// [`Self::minimum_fee`] of every script of type `kind`: a standard
+    /// type's scripts share one length. What `GET /status` reports as the
+    /// fee a payout to that type pays when one input covers it.
+    pub fn minimum_fee_of(kind: ScriptType) -> u64 {
+        Self::minimum_fee(&Self::script_of(kind))
+    }
+
     /// A script of type `kind`, over zeroes.
     fn script_of(kind: ScriptType) -> Vec<u8> {
         match kind {

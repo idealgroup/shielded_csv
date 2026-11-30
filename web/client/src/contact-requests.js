@@ -85,7 +85,7 @@ export function contactRequestRows({ sent = [], received = [], requested = [], t
   for (const r of sent) {
     const name = r.contact_name ?? "a contact";
     const row = {
-      id: `to-${r.hash}`, kind: "sent", hash: r.hash, marker: r.hash, contact: r.contact, name, state: r.state,
+      id: `to-${r.hash}`, kind: "sent", request: r.request, hash: r.hash, marker: r.hash, contact: r.contact, name, state: r.state,
       amount: r.amount ?? null, memo: r.memo ?? "", created: isoTime(r.created) ?? isoTime(r.changed_at) ?? new Date(0).toISOString(),
     };
     const payment = r.state === "paid" ? byAddress.get(r.address) : undefined;

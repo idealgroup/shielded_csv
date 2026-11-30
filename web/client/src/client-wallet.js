@@ -925,7 +925,7 @@ const INCOMPLETE_BACKUP = {
   carried: "backed up, but gift records this browser could not save yet fill the backup, so some unclaimed gift links are left out: free some browser storage so this wallet's gift records can finish restoring",
   both: "backed up, but gift records this browser could not save yet, and more unclaimed gift links than a backup holds, leave some links out: free some browser storage so this wallet's gift records can finish restoring, and send unclaimed links or paste one into Send to take its coins back",
   storage: "backed up, but the backup may not hold the newest gift links and labels: free some browser storage",
-  budget: "backed up, but this wallet has more unclaimed gift links than a backup holds, so some are left out: send them, paste one into Send to take its coins back, or remove from Activity those no longer needed",
+  budget: "backed up, but this wallet has more unclaimed gift links than a backup holds, so some are left out: send them, or take back those no longer needed (Take back in Activity, or paste one into Send)",
 };
 async function backUp() {
   const failure = await serialized(async () => {
@@ -1841,7 +1841,7 @@ const withdrawals = createWithdrawals({ serialized, bound, attempt, requireWalle
 // docs/wallet.md, Lightning payments): available wherever network.json
 // names one (`lightning`), with or without a bridge. Each payment is bound to
 // the wallet view it was begun for, as withdrawals are.
-const lightning = createLightning({ serialized, bound, attempt, requireWallet, viewOf, available: !!network.lightning, journal: (change) => metadata.bind().held(change) });
+const lightning = createLightning({ endpoint: network.lightning, serialized, bound, attempt, requireWallet, viewOf, available: !!network.lightning, journal: (change) => metadata.bind().held(change) });
 
 // The courier new requests name (`null`: none), the network's own, and
 // every courier chosen in this browser.

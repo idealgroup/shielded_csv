@@ -857,6 +857,7 @@ async fn withdrawals_fails_when_the_lightning_refresh_does() {
     // A Lightning payment made through a service nothing answers at.
     let mut alice = load(&alice_key);
     alice.add_lightning_payment(LightningPayment {
+        fee_cap_sats: 0,
         payout: "0a1b2c3d4e5f60718293a4b5c6d7e8f9".into(),
         to: LightningDestination::Invoice {
             invoice: "lntbs1invoice".into(),

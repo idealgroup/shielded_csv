@@ -105,7 +105,7 @@ use glass_core::relations::prepare::PrepareStatement;
 use glass_core::relations::{AccountProver, Mock};
 use glass_core::resource::id::PublicKey;
 use glass_core::vrpc::{self, InclusionStart, VrpcService};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// Basename of the JSON-lines log the bridge persists to.
 pub const LOG_FILE: &str = "withdrawals.jsonl";
@@ -1708,6 +1708,9 @@ struct StatusResponse {
     depth: u32,
     scripts: Vec<&'static str>,
     min_value: u64,
+    /// Each paid script type's payout fee with one input and no change
+    /// ([`Payer::minimum_fee_of`]), in sats, by the names in `scripts`.
+    fees: BTreeMap<&'static str, u64>,
     /// The most one withdrawal may be, when there is a ceiling.
     #[serde(skip_serializing_if = "Option::is_none")]
     max_value: Option<u64>,
@@ -2000,6 +2003,12 @@ where
             .map(|s| ScriptType::name(*s))
             .collect(),
         min_value: config.policy.min_value.0,
+        fees: config
+            .policy
+            .scripts
+            .iter()
+            .map(|s| (ScriptType::name(*s), Payer::minimum_fee_of(*s)))
+            .collect(),
         max_value: config.policy.max_value.map(|max| max.0),
         gate: bridge.gate.as_ref().map(|gate| GateResponse {
             issuer: gate.config().issuer.clone(),
@@ -4751,6 +4760,15 @@ mod tests {
         assert_eq!(
             status["scripts"],
             serde_json::json!(["p2wpkh", "p2wsh", "p2tr"])
+        );
+        // Each paid type's one-input, no-change fee, and no other type's.
+        assert_eq!(
+            status["fees"],
+            serde_json::json!({
+                "p2wpkh": Payer::minimum_fee_of(ScriptType::P2wpkh),
+                "p2wsh": Payer::minimum_fee_of(ScriptType::P2wsh),
+                "p2tr": Payer::minimum_fee_of(ScriptType::P2tr),
+            })
         );
         assert_eq!(
             status["bridge"],

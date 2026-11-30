@@ -1,0 +1,50 @@
+da = "memory"
+marker = "d3da"
+sequencing = "validator"
+max_anchor_age = 100
+uniqueness_window = 200
+
+[publisher]
+enable = true
+addr = "127.0.0.1:17680"
+interval = 1
+data_dir = "/var/lib/glass-pr269-node/publisher"
+
+[vrpc]
+enable = true
+addr = "127.0.0.1:17681"
+data_dir = "/var/lib/glass-pr269-node/vrpc"
+
+[archive]
+enable = true
+addr = "127.0.0.1:17682"
+data_dir = "/var/lib/glass-pr269-node/archive"
+
+[validator]
+enable = true
+addr = "127.0.0.1:17683"
+pubkey = "@PUBLISHER@"
+block_time_ms = 1000
+
+[explorer]
+enable = true
+addr = "127.0.0.1:17685"
+
+[bridge]
+enable = true
+addr = "127.0.0.1:17686"
+data_dir = "/var/lib/glass-pr269-node/bridge"
+pubkey = "3c72addb4fdf09af94f0c94d7fe92a386a7e70cf8a1d85916386bb2535c7b1b1"
+max_value = 20000
+
+[wallet]
+courier = "@COURIER_URL@"
+[faucet]
+addr = "127.0.0.1:17688"
+welcome_addr = "127.0.0.1:17689"
+welcome_amount = 2000
+welcome_budget = 210000
+total = 210000
+data_dir = "/var/lib/glass-pr269-faucet"
+url = "https://gift-preview.2-29-129-43.sslip.io/faucet"
+app = "https://gift-preview.2-29-129-43.sslip.io/faucet-page"
