@@ -127,11 +127,12 @@ mod tests {
             recipient,
             amount: Value(amount),
         };
-        let ledger = Ledger::<Archival>::new(LedgerConfig {
+        let mut ledger = Ledger::<Archival>::new(LedgerConfig {
             genesis_deposit: Some(deposit),
-            scan_start_height: Some(5),
             ..LedgerConfig::new(UNIQUENESS_WINDOW)
         });
+        // Block 1 is the first DA block scanned.
+        ledger.ingest_block(5, std::iter::empty::<Vec<u8>>());
         let network = ledger.network();
         let at = LedgerRef::genesis_of(&network);
         let (deposits, opening) = deposit.tree(&network);

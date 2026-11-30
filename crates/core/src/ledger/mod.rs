@@ -134,11 +134,9 @@ pub struct LedgerConfig {
     /// sigil to it. Unused under L1 sequencing.
     pub validator: Option<XOnlyPublicKey>,
     /// The network's genesis deposit, if it has one: the deposit sigil that
-    /// leads block 1, built when the history is seeded
-    /// ([`Ledger::seed_genesis`]). Consensus configuration outside the
-    /// network identity ([`GenesisDeposit`]); every node of a network
-    /// configures the same one. Under L1 sequencing block 1 is at DA height
-    /// [`Self::scan_start_height`], which must then be set.
+    /// leads block 1 ([`Ledger::block_one_deposit`]). Consensus
+    /// configuration outside the network identity ([`GenesisDeposit`]);
+    /// every node of a network configures the same one.
     pub genesis_deposit: Option<GenesisDeposit>,
 }
 
@@ -207,17 +205,6 @@ impl LedgerConfig {
         }
     }
 
-    /// The height block 1 has in the history: its ordinal under validator
-    /// sequencing, and the scan start height under L1 sequencing, where a
-    /// ledger with a genesis deposit builds block 1 at the DA block it scans
-    /// first. `None` under L1 sequencing without a scan start height.
-    fn block_one_height(&self) -> Option<u32> {
-        match self.consensus.sequencing {
-            Sequencing::L1 => self.scan_start_height,
-            Sequencing::Validator => Some(1),
-        }
-    }
-
     /// Derive the network identity from the consensus, DA marker and pinned
     /// keys. In-process fixtures can use the unbound identity.
     pub fn network(&self) -> NetworkId {
@@ -236,13 +223,8 @@ impl LedgerConfig {
     /// Require `1 <= A <= B <= retention`: the consensus pair's bounds
     /// ([`Consensus::check_bounds`]) and a retention covering the window,
     /// since expiry reads each block leaving the window back from the
-    /// retained blocks. Retention is local to a node, not consensus. Under
-    /// L1 sequencing a genesis deposit also needs a scan start height, the
-    /// DA height of block 1.
+    /// retained blocks. Retention is local to a node, not consensus.
     pub fn check_bounds(&self) -> Result<(), InvalidLedgerBounds> {
-        if self.genesis_deposit.is_some() && self.block_one_height().is_none() {
-            return Err(InvalidLedgerBounds::GenesisDepositUnplaced);
-        }
         self.consensus
             .check_bounds()
             .map_err(InvalidLedgerBounds::Window)?;
@@ -266,9 +248,6 @@ pub enum InvalidLedgerBounds {
         retention: u32,
         uniqueness_window: u32,
     },
-    /// A genesis deposit under L1 sequencing without a scan start height,
-    /// so block 1 has no DA height every node agrees on.
-    GenesisDepositUnplaced,
 }
 
 impl std::fmt::Display for InvalidLedgerBounds {
@@ -282,10 +261,6 @@ impl std::fmt::Display for InvalidLedgerBounds {
                 f,
                 "retention {retention} is below the uniqueness window {uniqueness_window}: a \
                  ledger reads each block leaving the window back from the retained blocks"
-            ),
-            Self::GenesisDepositUnplaced => f.write_str(
-                "a genesis deposit under L1 sequencing needs scan_start_height: block 1, which \
-                 carries it, is built at that DA height",
             ),
         }
     }
@@ -970,10 +945,10 @@ impl<I: SigilStore> Ledger<I> {
     /// commitment under the genesis root can be served, and logged like any
     /// block, so an archival log stays one block per history leaf.
     ///
-    /// With a genesis deposit, block 1 follows at once: the deposit sigil
-    /// alone, anchored at the genesis ledger ([`GenesisDeposit::record`]),
-    /// at [`LedgerConfig::block_one_height`]. Every node builds it from its
-    /// configuration, so no block carries it (`docs/consensus.md`).
+    /// Under validator sequencing a genesis deposit's block 1 follows at
+    /// once, the deposit alone, at ordinal and height 1; under L1
+    /// sequencing it leads the first DA block scanned
+    /// ([`Self::block_one_deposit`]).
     fn seed_genesis(&mut self) {
         if self.window.history().leaf_count() > 0 {
             return;
@@ -990,15 +965,25 @@ impl<I: SigilStore> Ledger<I> {
         self.window.record_history(0, &smt_root, &sigil_root);
         self.sigils.append_block(0, &smt_root, &[]);
         debug_assert_eq!(self.root(), StateRoot::genesis_of(&self.network));
-        if let Some(deposit) = self.config.genesis_deposit {
-            let height = self
-                .config
-                .block_one_height()
-                .expect("a genesis deposit's ledger has passed its bounds check");
-            let records = vec![deposit.record(&self.network)];
+        if self.config.consensus.sequencing == Sequencing::Validator
+            && let Some(record) = self.block_one_deposit()
+        {
+            let records = vec![record];
             let built = self.build_block(&records);
-            self.append_block(height, built, records);
+            self.append_block(1, built, records);
         }
+    }
+
+    /// The genesis deposit's sigil, anchored at the genesis ledger
+    /// ([`GenesisDeposit::record`]), while the next block is block 1: every
+    /// node builds it from its configuration, so no block carries it
+    /// (`docs/consensus.md`). Under L1 sequencing it leads the first DA
+    /// block the ledger scans, sigils or none, so block 1 is wherever the
+    /// network started: at the tip a node first scanned from, or at the
+    /// `scan_start_height` a node joining the network is given.
+    fn block_one_deposit(&self) -> Option<SigilRecord> {
+        let deposit = self.config.genesis_deposit?;
+        (self.history_leaf_count() == 1).then(|| deposit.record(&self.network))
     }
 
     /// Open a disk-backed node under `dir`, reloading persisted state (the
@@ -1814,9 +1799,14 @@ impl<I: SigilStore> Ledger<I> {
         }
         let accepted = self.accept(&candidates, |sigil| *sigil);
         let accepted_count = accepted.records.len();
-        if accepted_count > 0 {
-            let built = self.build_block(&accepted.records);
-            self.append_block(height, built, accepted.records);
+        let records: Vec<_> = self
+            .block_one_deposit()
+            .into_iter()
+            .chain(accepted.records)
+            .collect();
+        if !records.is_empty() {
+            let built = self.build_block(&records);
+            self.append_block(height, built, records);
         }
         self.last_height = Some(height);
 
@@ -1843,8 +1833,11 @@ impl<I: SigilStore> Ledger<I> {
     ) -> Accepted<S> {
         let fresh_anchors = self.fresh_anchors();
         let leaving = self.leaving_window();
-        let room = self.room(leaving.len());
-        let mut seen: HashSet<Nullifier> = HashSet::new();
+        // Block 1's deposit leads the block: its nullifier is taken and its
+        // leaf filled.
+        let deposit = self.block_one_deposit().map(|record| record.nullifier);
+        let room = self.room(leaving.len()).saturating_sub(usize::from(deposit.is_some()));
+        let mut seen: HashSet<Nullifier> = deposit.into_iter().collect();
         let mut accepted = Accepted {
             records: Vec::new(),
             sigils: Vec::new(),
@@ -5957,20 +5950,26 @@ mod tests {
         }
     }
 
-    /// A configured genesis deposit is block 1, its sigil alone, anchored
-    /// at the genesis ledger, at the scan start height under L1
-    /// sequencing; inclusion lookups serve it by its nullifier. Without
-    /// one, the history is the genesis block alone.
+    /// Under L1 sequencing a configured genesis deposit leads block 1, the
+    /// first DA block scanned, sigils or none, anchored at the genesis
+    /// ledger; inclusion lookups serve it by its nullifier. Without one,
+    /// the history is the genesis block alone until a block has sigils.
     #[test]
     fn a_genesis_deposit_is_block_one() {
-        let plain = archival_test_node(4);
+        let mut plain = archival_test_node(4);
+        plain.ingest_block(9, std::iter::empty::<Vec<u8>>());
         assert_eq!(plain.history_leaf_count(), 1);
         let config = LedgerConfig {
             genesis_deposit: Some(genesis_deposit(70)),
-            scan_start_height: Some(9),
             ..LedgerConfig::new(4)
         };
-        let node = Ledger::<Archival>::new_for_testing(config);
+        let empty = |config| {
+            let mut node = Ledger::<Archival>::new_for_testing(config);
+            assert_eq!(node.history_leaf_count(), 1);
+            node.ingest_block(9, std::iter::empty::<Vec<u8>>());
+            node
+        };
+        let node = empty(config);
         assert_eq!(node.history_leaf_count(), 2);
         let genesis = LedgerRef::genesis_of(&node.network());
         let nullifier = crate::claim::deposit::nullifier(&genesis);
@@ -5987,34 +5986,40 @@ mod tests {
         let mut node = node;
         assert_eq!(node.ingest_block(10, [block(&[1])]).accepted, 1);
         // Another deposit, or none, is another block 1.
-        let other = Ledger::<Archival>::new_for_testing(LedgerConfig {
+        let other = empty(LedgerConfig {
             genesis_deposit: Some(genesis_deposit(71)),
             ..config
         });
-        assert_ne!(
-            other.root(),
-            Ledger::<Archival>::new_for_testing(config).root()
-        );
+        assert_ne!(other.root(), empty(config).root());
         assert_eq!(other.network(), plain.network());
     }
 
-    /// Under L1 sequencing block 1 is at the scan start height, so a
-    /// genesis deposit without one is refused.
+    /// Block 1 is wherever the network started, the first DA block a node
+    /// scans: one with sigils holds the deposit first and them after it. A
+    /// node given that height as `scan_start_height` builds the same block
+    /// 1 as the node that first scanned there from the tip, whose
+    /// configuration names no height.
     #[test]
-    fn a_genesis_deposit_under_l1_needs_a_scan_start_height() {
+    fn block_one_is_the_first_block_scanned_and_leads_with_the_deposit() {
         let config = LedgerConfig {
             genesis_deposit: Some(genesis_deposit(70)),
             ..LedgerConfig::new(4)
         };
-        assert_eq!(
-            config.check_bounds(),
-            Err(InvalidLedgerBounds::GenesisDepositUnplaced)
-        );
-        let sequenced = LedgerConfig {
-            genesis_deposit: Some(genesis_deposit(70)),
-            ..sequenced_config(4)
-        };
-        assert_eq!(sequenced.check_bounds(), Ok(()));
+        let mut launched = Ledger::<Archival>::new_for_testing(config);
+        assert_eq!(launched.ingest_block(12, [block(&[1, 2])]).accepted, 2);
+        let mut joined = Ledger::<Archival>::new_for_testing(LedgerConfig {
+            scan_start_height: Some(12),
+            ..config
+        });
+        joined.ingest_block(12, [block(&[1, 2])]);
+        assert_eq!(joined.root(), launched.root());
+        assert_eq!(launched.history_leaf_count(), 2);
+        let genesis = LedgerRef::genesis_of(&launched.network());
+        let inclusion = launched
+            .prove_nullifier_inclusion(&crate::claim::deposit::nullifier(&genesis))
+            .unwrap();
+        assert_eq!((inclusion.block.ordinal, inclusion.block.height), (1, 12));
+        assert_eq!(BlockSigils::proven_index(&inclusion.block_proof), 0, "the deposit leads block 1");
     }
 
     /// Under validator sequencing every node builds block 1 from its own

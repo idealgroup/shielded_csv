@@ -142,8 +142,6 @@ impl Nodes {
     async fn spawn(dir: &std::path::Path, genesis_deposit: Option<GenesisDeposit>) -> Self {
         let da = MemoryDa::default();
         let validator = validator_key();
-        // Block 1, which carries the genesis deposit, is at the first DA
-        // height scanned.
         let deposited = |config: LedgerConfig| LedgerConfig {
             genesis_deposit,
             scan_start_height: Some(0),
@@ -204,7 +202,7 @@ impl Nodes {
             bridge_key: None,
             lightning: None,
         };
-        Self {
+        let mut nodes = Self {
             da,
             publisher,
             vrpc,
@@ -212,7 +210,12 @@ impl Nodes {
             courier_dir,
             courier,
             scanned: 0,
-        }
+        };
+        // Block 1, which carries the genesis deposit, leads the first DA
+        // block scanned: the nodes scan one before any faucet starts.
+        nodes.da.mine(Vec::new());
+        nodes.flush_and_scan().await;
+        nodes
     }
 
     async fn flush_and_scan(&mut self) {

@@ -17,13 +17,11 @@ nonce = "d58232e78c0c7d6cf9a8aaf097da9c45399219b6e38c7170a9fde2847af02a77"
 # Bundles ride in a commit-reveal script-path witness, which Bitcoin Core relays
 # under default policy; the annex does not.
 da_publish = "witness"
-# Where the network starts on Mutinynet: block 1 is the DA block at this
-# height, led by the genesis deposit. Every node of the network is given the
-# same height. .github/workflows/deploy.yml puts the repository's
-# MAIN_SCAN_START_HEIGHT variable in place of the 0, and refuses to deploy
-# without it. A data directory keeps the height it was made with, so a new
-# height needs new directories.
-scan_start_height = 0
+# No scan_start_height: the network starts at the Mutinynet tip this node
+# first scans from, and block 1, led by the genesis deposit, is the first DA
+# block after it. The data directory keeps where it started. A node joining
+# the network is given that height (block 1's DA height) as its
+# scan_start_height.
 
 # The genesis deposit, which funds the faucet: block 1 pays it to the
 # faucet's address (docs/wallet.md, Faucet). The deploy puts the address in

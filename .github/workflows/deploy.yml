@@ -107,17 +107,6 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      # Where the network starts on Mutinynet, the one input every node of it
-      # shares (deploy/glass_coins.toml): the MAIN_SCAN_START_HEIGHT variable,
-      # set once when the network is launched. No height, no deploy.
-      - name: Set the network's start height
-        env:
-          HEIGHT: ${{ vars.MAIN_SCAN_START_HEIGHT }}
-        run: |
-          [[ "$HEIGHT" =~ ^(0|[1-9][0-9]*)$ ]] && [ "${#HEIGHT}" -le 10 ] && [ "$HEIGHT" -le 4294967295 ] || { echo "set MAIN_SCAN_START_HEIGHT to the network's Mutinynet start height"; exit 1; }
-          sed -i "s#^scan_start_height = 0\$#scan_start_height = $HEIGHT#" deploy/glass_coins.toml
-          grep -q "^scan_start_height = $HEIGHT\$" deploy/glass_coins.toml || { echo "deploy/glass_coins.toml has no scan_start_height = 0 line to set" >&2; exit 1; }
-
       - name: Build the web app
         working-directory: web
         env:

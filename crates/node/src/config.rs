@@ -109,7 +109,7 @@ pub struct BitcoindSection {
 /// `[genesis_deposit]`: the coin block 1 pays, `amount` to the address
 /// `recipient` (hex, 32 bytes), which `glass faucet address` prints for the
 /// faucet's wallet. Consensus configuration outside the network identity
-/// (`docs/consensus.md`); under L1 sequencing it needs `scan_start_height`.
+/// (`docs/consensus.md`).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GenesisDepositSection {

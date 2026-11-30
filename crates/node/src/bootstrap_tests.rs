@@ -109,9 +109,12 @@ impl NullifierDa for HighTipDa {
 }
 
 #[tokio::test]
-async fn unset_origin_seeds_a_high_tip_without_historical_requests() {
+async fn shipped_unset_origin_seeds_a_high_tip_without_historical_requests() {
+    let deployed: Config =
+        toml::from_str(include_str!("../../../deploy/glass_coins.toml")).unwrap();
     let mut cfg = settings(0, None);
-    cfg.scan_start_height = None;
+    cfg.scan_start_height = deployed.scan_start_height;
+    assert_eq!(cfg.scan_start_height, None);
     let da = HighTipDa {
         height: 2_000_000,
         hash_calls: Arc::new(AtomicUsize::new(0)),

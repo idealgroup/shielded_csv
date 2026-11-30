@@ -135,14 +135,20 @@ as the "untimed" sentinel on a coin that has not been finalised.
 
 A ledger configured with a **genesis deposit** (`LedgerConfig::genesis_deposit`,
 `[genesis_deposit] recipient, amount`; the spec's
-[genesis deposit](spec.md#genesis-deposit)) seeds block 1 right after the
-genesis leaf (`Ledger::seed_genesis`): the deposit sigil alone
-(`GenesisDeposit::record`), anchored at the genesis ledger, its nullifier
-`nf_dep(ℓ₀)` entering the window like any other. Its height is the scan start
-height under L1 sequencing, which such a ledger must set
-(`InvalidLedgerBounds::GenesisDepositUnplaced`), and 1 under validator
-sequencing. Every node builds it from its own configuration, so no DA payload
-or carried block holds it, and published sigils start in block 2. The deposit
+[genesis deposit](spec.md#genesis-deposit)) leads block 1 with the deposit
+sigil (`GenesisDeposit::record`, `Ledger::block_one_deposit`), anchored at
+the genesis ledger, its nullifier `nf_dep(ℓ₀)` entering the window like any
+other. Under validator sequencing block 1 is the deposit alone, at ordinal
+and height 1, seeded right after the genesis leaf (`Ledger::seed_genesis`),
+and published sigils start in block 2. Under L1 sequencing block 1 is the
+first DA block the ledger scans, sigils or none: the deposit first, then
+that block's accepted sigils. So it is where the network started, which is
+the network's to fix once, like `B`: a node launching the network with no
+`scan_start_height` starts at the DA tip, and its first scanned block is
+block 1; a node joining it is given block 1's DA height as its
+`scan_start_height` and builds the same block. Every node builds the
+deposit from its own configuration, so no DA payload or carried block holds
+it. The deposit
 is not in the [network identity](#network-identity); a node configured with
 another computes another block 1 and so other roots, refuses the validator's
 blocks (their signed roots do not match), and refuses a data directory

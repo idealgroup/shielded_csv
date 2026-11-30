@@ -2925,8 +2925,9 @@ the genesis ledger, which the network identity fixes, so a network with a
 faucet is set up in this order:
 
 1. Write the network's config (its consensus, marker, keys and a random
-   `nonce`), and,
-   under L1 sequencing, its `scan_start_height`, where block 1 is.
+   `nonce`). Under L1 sequencing the launching node needs no
+   `scan_start_height`: block 1 is the first DA block it scans after the
+   tip it starts at, and a node joining later is given block 1's DA height.
 2. Make the faucet's wallet: `glass faucet --config glass_coins.toml address`
    makes `<data_dir>/wallet/wallet.bin` if there is none, offline and bound to
    the genesis ledger, and prints its address (hex).
