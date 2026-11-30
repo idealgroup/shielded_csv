@@ -3150,7 +3150,9 @@ impl<P: AccountProver> WalletService<P> {
         S: FnMut(Duration) -> F,
         F: Future<Output = ()>,
     {
-        self.sweep_with(Some(to), timeout, sleep).await
+        // Boxed: a sweep's state is large, and a caller holds its future on
+        // its own stack, as a test's thread does.
+        Box::pin(self.sweep_with(Some(to), timeout, sleep)).await
     }
 
     /// Finish a sweep whose signature is saved, as [`Self::sweep`] does,
