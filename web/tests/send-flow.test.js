@@ -1,4 +1,4 @@
-import { typeAmount } from "./native-amount.js";
+import { typeAmount } from "./pad-amount.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { webcrypto } from "node:crypto";
@@ -84,6 +84,10 @@ async function harness({ props = {}, book = defaultBook, requested = [], shareCa
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
   const sent = [], gifts = [], shares = [], navigationTimers = new Map(), quoteTimers = new Map();
   let scanner, done = 0;
+  // Paste reads the clipboard as it opens the request field; a test that
+  // types a request itself (`type`) opens the field with the clipboard
+  // left alone.
+  let quiet = false;
   // Each render's onUnlocked, so a check can answer after Back.
   const checks = [];
   const wallet = {
@@ -110,7 +114,7 @@ async function harness({ props = {}, book = defaultBook, requested = [], shareCa
   const context = {
     module: { exports: {} }, h: React.createElement, React,
     window, document, crypto: webcrypto, btoa: window.btoa.bind(window), location: window.location, history: window.history,
-    navigator: { userAgent: "Test", clipboard: { readText: clipboard }, mediaDevices: { getUserMedia } }, localStorage: storage, AbortController, URL, URLSearchParams,
+    navigator: { userAgent: "Test", clipboard: { readText: () => (quiet ? Promise.reject(new Error("Clipboard unavailable")) : clipboard()) }, mediaDevices: { getUserMedia } }, localStorage: storage, AbortController, URL, URLSearchParams,
     testCamera: !!getUserMedia,
     matchMedia: () => ({ matches: false }),
     addEventListener() {}, removeEventListener() {},
@@ -182,23 +186,33 @@ async function harness({ props = {}, book = defaultBook, requested = [], shareCa
     checkAnswers() { assert.ok(checks.length, "unlock step shown"); checks.at(-1)(); },
     lastCheck() { assert.ok(checks.length, "unlock step shown"); return checks.at(-1); },
     buttons(label) { return [...host.querySelectorAll("button")].filter(button => button.getAttribute("aria-label") === label || button.textContent === label); },
-    // A kept payment's row opens its Edit ("Change the payment to …") and
-    // Remove ("Remove the payment to …"): until it is opened, the row stands
-    // for them, and clicking one opens the row first.
+    // A kept payment's row ("Payment to …") puts it on the pad: "Change the
+    // payment to …" stands for it. Its × is "Remove the payment to …" (with
+    // one payee, "Cancel the payment").
     // Choosing the first payee, a contact's row opens its Send ("Send to …"),
     // Request and Edit; choosing another, a tap ("Pay …") picks it at once.
-    // "Pay …" stands for either.
+    // "Pay …" stands for either. The picker opens from To ("Choose who to
+    // pay"), which "Contact" stands for; Back closes it ("Close contact
+    // picker"), and + on the pad is "Add another payment" ("Add another payee").
     button(label) {
+      if (label === "Contact") label = "Choose who to pay";
+      if (label === "Close contact picker") label = "Back to the payment";
+      if (label === "Add another payee") label = "Add another payment";
       const pay = typeof label === "string" && label.match(PAY);
+      const change = typeof label === "string" && label.match(/^Change the payment to (.*)$/);
       return this.buttons(label)[0]
-        ?? (PAYEE_ACTION.test(label) ? this.buttons(`Payment to ${label.match(PAYEE_ACTION)[1]}`)[0] : undefined)
+        ?? (change ? this.buttons(`Payment to ${change[1]}`)[0] : undefined)
         ?? (pay ? this.buttons(`Send to ${pay[1]}`)[0] ?? this.buttons(pay[1]).find(button => button.hasAttribute("aria-expanded")) : undefined);
     },
     async pay(name) { await this.click(`Pay ${name}`); },
+    // The payees' rows, each with its amount at its end.
+    rows() { return [...host.querySelectorAll('button[aria-label^="Payment to "]')]; },
+    // The amount on the pad, in ₿, as its figure reads to a screen reader.
+    shownAmount() { return host.querySelector(".sr-only")?.textContent.replace(/^₿ /, ""); },
     amountKey(key) { return typeAmount(host, key); },
     async click(label) {
-      if (typeof label === "string" && PAY.test(label) && this.button("Contact") && !this.button("Close contact picker")) await this.click("Contact");
-      if (typeof label === "string" && PAYEE_ACTION.test(label) && !this.buttons(label)[0]) await this.click(`Payment to ${label.match(PAYEE_ACTION)[1]}`);
+      // What the picker holds (contacts, Scan, Paste, Gift) needs it open.
+      if (typeof label === "string" && (PAY.test(label) || ["Scan", "Paste", "Gift"].includes(label)) && !this.button(label) && this.button("Choose who to pay")) await this.click("Choose who to pay");
       if (typeof label === "string" && PAY.test(label) && this.button(label)?.hasAttribute("aria-expanded")) await this.click(this.button(label));
       const button = typeof label === "string" ? this.button(label) : label; assert.ok(button, `button ${label}`); await act(async () => { button.click(); await tick(); }); },
     async settle(fn) { await act(async () => { fn(); await tick(); }); },
@@ -216,11 +230,16 @@ async function harness({ props = {}, book = defaultBook, requested = [], shareCa
       });
     },
     async openEditor() {
-      if (!this.button("Enter payment request") && !this.button("Scan") && this.button("Close contact picker")) await this.click("Close contact picker");
-      if (!start.withdraw && !this.button("Enter payment request")) await this.click("Scan");
-      await this.click(start.withdraw ? "Enter address or invoice" : "Enter payment request");
+      if (start.withdraw) return this.click("Enter address or invoice");
+      if (this.button("Enter payment request")) return this.click("Enter payment request");
+      quiet = true;
+      try { await this.click("Paste"); } finally { quiet = false; }
     },
-    async pasteFromClipboard() { await this.type(await clipboard()); },
+    // Paste: the request field opens and takes what the clipboard holds.
+    async pasteFromClipboard() {
+      if (start.withdraw) return this.type(await clipboard());
+      await this.click("Paste");
+    },
     async type(value) { await this.openEditor(); await this.fill(value); await this.click("Done"); },
     // Whether a typed amount's routing fee quote is still waited out.
     quoteWaiting() { return quoteTimers.size; },
@@ -241,7 +260,7 @@ test("Send: pasted ordinary requests are reviewed in order with fixed and open a
   try {
     await app.pasteFromClipboard();
     assert.match(app.host.textContent, /Lunch/);
-    assert.equal([...app.host.querySelectorAll('input[aria-label^="Amount for"]')].filter(input => !input.value).length, 2);
+    assert.equal(app.rows().filter(row => /₿ 0$/.test(row.textContent)).length, 2, "two rows have no amount yet");
     await app.click("Change the payment to Alice");
     await app.amountKey("9");
     await app.click("Slide to send 3 payments");
@@ -266,17 +285,12 @@ test("Send: receiver fields edit a batch independently and the slider confirms t
   });
   try {
     await app.pasteFromClipboard();
-    const fields = [...app.host.querySelectorAll('input[aria-label^="Amount for"]')];
-    assert.equal(fields.length, 3);
-    assert.ok(fields[0].readOnly);
-    const replace = (field, value) => app.settle(() => {
-      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(field, value);
-      field.dispatchEvent(new window.Event("input", { bubbles: true }));
-    });
-    await replace(fields[1], "21");
-    await replace(fields[2], "16");
-    await replace(fields[2], "99");
-    assert.equal(fields[2].value, "16", "the other receivers count toward the balance limit");
+    assert.equal(app.rows().length, 3);
+    await app.click(app.rows()[0]);
+    assert.equal(app.button("Delete"), undefined, "a request that names its amount takes no keys");
+    await app.click(app.rows()[1]); await app.amountKey("21");
+    await app.click(app.rows()[2]); await app.amountKey("16"); await app.amountKey("9");
+    assert.match(app.rows()[2].textContent, /₿ 16$/, "the other receivers count toward the balance limit");
     assert.match(app.host.textContent, /Total₿ 44/);
     await app.click("Slide to send 3 payments");
     assert.deepEqual(Array.from(app.sent[0].batch, p => p.amount), [7, 21, 16]);
@@ -678,21 +692,29 @@ for (const isBitcoin of [false, true]) {
   });
 }
 
-test("Send: manual entry is under Scan and leaves the clipboard alone", async () => {
+test("Send: To opens Scan, Paste and Gift over the contacts, and Paste takes what the clipboard holds", async () => {
   let reads = 0;
   const app = await harness({ clipboard: async () => { reads++; return "alice"; } });
   try {
-    for (const label of ["Contact", "Scan", "Gift"]) assert.ok(app.button(label), label);
-    assert.equal(app.button("Paste"), undefined);
+    assert.ok(app.button("Choose who to pay"));
+    for (const label of ["Scan", "Paste", "Gift"]) assert.equal(app.buttons(label)[0], undefined, `${label} is in the picker`);
     await app.amountKey("5");
-    await app.click("Contact");
-    assert.equal(app.button("Enter payment request"), undefined);
-    for (const label of ["Contact", "Scan", "Gift"]) assert.ok(app.button(label));
-    await app.openEditor();
-    assert.equal(document.activeElement, app.host.querySelector("textarea"));
-    assert.equal(reads, 0);
-    await app.fill("alice"); await app.click("Done"); await app.click("Slide to send");
+    await app.click("Choose who to pay");
+    for (const label of ["Scan", "Paste", "Gift"]) assert.ok(app.button(label), label);
+    await app.click("Paste");
+    assert.equal(reads, 1, "Paste reads the clipboard");
+    await app.click("Slide to send");
     assert.equal(app.sent[0].amount, 5);
+  } finally { await app.close(); }
+});
+
+test("Send: where the clipboard is not handed over, Paste leaves the request field focused", async () => {
+  const app = await harness();
+  try {
+    await app.click("Paste");
+    assert.equal(document.activeElement, app.host.querySelector("textarea"));
+    await app.fill("alice"); await app.click("Done");
+    assert.ok(app.button("Change the payment to Alice"));
   } finally { await app.close(); }
 });
 
@@ -983,8 +1005,7 @@ for (const delayed of [false, true]) {
         await app.finishNavigation();
         assert.equal(app.done(), 0, "a refused batch stays available to correct");
         if (selected === "all removed") {
-          assert.ok(app.button("Scan"));
-          assert.ok(app.button("Contact"));
+          assert.ok(app.button("Choose who to pay"), "Send asks who to pay again");
           assert.equal(Boolean(app.button("Slide to send")), false);
           assert.equal(app.draft.current, null);
         } else {
@@ -1063,30 +1084,22 @@ test("Send: retrying or reopening Scan after a denial makes a fresh camera reque
   } finally { await app.close(); }
 });
 
-test("Send: Gift swaps the action row and only opens the QR when funding succeeds", async () => {
+test("Send: Gift makes a gift link the payee, for the amount on the pad, and opens the QR only when funding succeeds", async () => {
   const funding = deferred();
   const app = await harness({ onGift: () => funding.promise });
   try {
     const topVisibleOnKeypad = app.topVisible();
     await app.click("Gift");
-    const alert = app.host.querySelector('[role="alert"]');
-    assert.match(alert.textContent, /Choose an amount/);
-    assert.ok(alert.nextElementSibling.contains(app.host.querySelector('output[aria-label="Amount"]')));
-    assert.deepEqual(app.gifts, []);
+    assert.ok(app.button("Close gift"), "the gift link is the payee");
+    assert.equal(app.button("Slide to fund gift").disabled, true, "nothing to fund at ₿ 0");
     await app.amountKey("5");
-    await app.click("Gift");
-    assert.deepEqual(app.gifts, []);
     const canceled = app.button("Slide to fund gift");
-    assert.equal(document.activeElement, canceled);
-    assert.equal(app.button("Close gift").closest("footer"), null);
+    assert.equal(canceled.disabled, false);
     assert.ok(app.button("Send settings").closest("footer"));
-    assert.ok(app.host.querySelector('output[aria-label="Amount"]'));
-    assert.equal(app.host.querySelector('output[aria-label="Amount"]').value,"5");
-    for (const label of ["Contact", "Scan", "Gift", "Back"]) assert.equal(app.button(label), undefined, label);
     await app.click("Close gift");
-    assert.equal(document.activeElement, app.button("Gift"));
+    assert.ok(app.button("Choose who to pay"), "To again");
     await app.settle(() => canceled.release());
-    assert.deepEqual(app.gifts, []);
+    assert.deepEqual(app.gifts, [], "a slide begun before Close funds nothing");
     await app.click("Gift");
     const slide = app.button("Slide to fund gift");
     await app.settle(() => {
@@ -1094,7 +1107,6 @@ test("Send: Gift swaps the action row and only opens the QR when funding succeed
       slide.click();
     });
     assert.deepEqual(app.gifts, [5]);
-    assert.ok(app.host.querySelector('output[aria-label="Amount"]'));
     assert.equal(app.button("Close gift").disabled, true);
     assert.doesNotMatch(app.host.textContent, /Gift QR/);
     await app.settle(() => funding.resolve("https://wallet.test/#gift=test"));
@@ -1111,19 +1123,7 @@ test("Send: Gift swaps the action row and only opens the QR when funding succeed
   } finally { await app.close(); }
 });
 
-test("Send: a missing amount appears above the field on short screens", async () => {
-  const app = await harness({ compact: true });
-  try {
-    await app.click("Gift");
-    assert.equal(app.host.querySelector('[role="alert"]').textContent, "Choose an amount");
-    assert.ok(app.button("Send settings"));
-    await app.amountKey("5");
-    assert.equal(app.host.querySelector('[role="alert"]'), null);
-    assert.ok(app.button("Gift"));
-  } finally { await app.close(); }
-});
-
-test("Send: editing the amount retires the gift slide and funding errors stay on Send", async () => {
+test("Send: a gift follows the amount typed, a slide begun on the old amount funds nothing, and funding errors stay on Send", async () => {
   const funding = deferred();
   const app = await harness({ onGift: () => funding.promise });
   try {
@@ -1131,8 +1131,6 @@ test("Send: editing the amount retires the gift slide and funding errors stay on
     await app.click("Gift");
     const edited = app.button("Slide to fund gift");
     await app.amountKey("2");
-    assert.ok(app.button("Gift"), "editing restores the original actions");
-    await app.click("Gift");
     await app.settle(() => edited.release());
     assert.deepEqual(app.gifts, []);
     await app.click("Slide to fund gift");
@@ -1140,9 +1138,10 @@ test("Send: editing the amount retires the gift slide and funding errors stay on
     await app.settle(() => funding.reject(new Error("Publisher unavailable")));
     assert.match(app.host.textContent, /Check Activity before trying again/);
     assert.doesNotMatch(app.host.textContent, /Gift QR/);
-    assert.ok(app.button("Gift"));
+    assert.ok(app.button("Choose who to pay"), "the failed gift is no longer the payee");
     await app.click("Gift");
-    assert.deepEqual(app.gifts, [52], "a failed attempt does not keep a possibly committed amount ready to send again");
+    assert.equal(app.button("Slide to fund gift").disabled, true, "a failed attempt does not keep a possibly committed amount ready to send again");
+    assert.deepEqual(app.gifts, [52]);
   } finally { await app.close(); }
 });
 
@@ -1997,7 +1996,7 @@ test("Send: a pasted payment whose pad was never opened goes anonymously with no
   } finally { await app.close(); }
 });
 
-test("Send: + under the payees adds another, a picked payee's review row opens Edit and Remove, and Cancel starts over", async () => {
+test("Send: + on the pad adds another payee, a payee's row puts it on the pad, × removes it, and Cancel starts over", async () => {
   const app = await harness({ parseRequest: async value => invoice(value) });
   try {
     assert.equal(app.buttons("Pay Alice").length, 0, "the first payee: a contact's row opens its actions");
@@ -2005,20 +2004,19 @@ test("Send: + under the payees adds another, a picked payee's review row opens E
     await app.click("Pay Alice"); await app.amountKey("2");
     await app.click("Add another payee");
     assert.ok(app.button("Close contact picker"), "choosing the next payee");
-    assert.equal(app.button("Scan"), undefined);
-    assert.ok(app.host.querySelector('input[aria-label="Find a contact"]'));
+    assert.equal(app.button("Gift"), undefined, "a gift is made on its own, not among payments kept");
     assert.ok(app.buttons("Pay Alice")[0], "another payee: a tap picks the contact at once");
     assert.equal(app.buttons("Send to Alice").length, 0);
     assert.equal(app.button("Payment to Alice"), undefined, "the payees kept wait on the pad, unseen");
     await app.type("bob"); await app.amountKey("3");
-    assert.equal(app.buttons("Remove the payment to Alice").length, 0, "no × on a row: its actions open with it");
+    assert.equal(app.button("Payment to bob…bob").getAttribute("aria-current"), "true", "the new payee is on the pad");
     await app.click("Payment to Alice");
-    assert.ok(app.buttons("Change the payment to Alice")[0] && app.buttons("Remove the payment to Alice")[0]);
+    assert.equal(app.button("Payment to Alice").getAttribute("aria-current"), "true", "a tap puts a payee on the pad");
     await app.click("Remove the payment to Alice");
     assert.equal(app.button("Payment to Alice"), undefined);
     await app.click("Cancel the payment");
     assert.equal(app.button("Payment to bob…bob"), undefined, "every payment kept is dropped");
-    assert.ok(app.button("Contact"), "back to the amount keypad");
+    assert.ok(app.button("Choose who to pay"), "back to To");
     assert.equal(app.sent.length, 0);
   } finally { await app.close(); }
 });
@@ -2290,7 +2288,7 @@ test("Send: @handle with no wallet says where the tip waits, and pays escrow", a
     assert.deepEqual(names.calls, [["resolve", "dave"]], "the handle is checked as Send opens");
     assert.match(app.host.textContent, /They can claim this by signing in with X\. Until they do, you can take it back\./);
     assert.match(app.host.textContent, /No wallet yet · held by the tip service/, "the row says who holds the tip before the slide");
-    assert.equal(app.host.querySelector('output[aria-label="Amount"]')?.value, "3", "the amount it was opened with");
+    assert.equal(app.shownAmount(), "3", "the amount it was opened with");
     assert.equal(app.sent.length, 0, "nothing is tipped until Tip is pressed");
     await app.click("Tip");
     assert.equal(JSON.stringify(app.sent), JSON.stringify([{ tip: { handle: "dave", amount: 3, registered: false, address: null, view: SEND_VIEW } }]));
@@ -2556,9 +2554,9 @@ test("Send: without a names service there is no Tip on X", async () => {
     assert.equal(app.button("Tip on X"), undefined);
     assert.equal(handleField(app), null);
     assert.ok(app.button("Slide to fund gift"));
-    assert.equal(app.button("Close gift").closest('[aria-label="Gift type"], div:has(> [aria-label="Gift type"])'), null, "Gift's close stays over the amount");
+    assert.equal(app.button("Close gift").closest('[aria-label="Gift type"], div:has(> [aria-label="Gift type"])'), null, "Gift's close stays on its To row");
     await app.click("Close gift");
-    assert.ok(app.button("Gift"));
+    assert.ok(app.button("Choose who to pay"));
   } finally { await app.close(); }
 });
 
@@ -2578,9 +2576,9 @@ test("Send: Gift's switch turns its row between a gift link and Tip on X", async
     assert.ok(handleField(app));
     assert.equal(app.button("Slide to fund gift"), undefined, "Tip on X has no slide");
     assert.equal(app.button("Tip").disabled, true, "nothing typed");
-    assert.equal(app.host.querySelector('output[aria-label="Amount"]')?.value, "4", "the amount and keypad stay");
+    assert.equal(app.shownAmount(), "4", "the amount and keypad stay");
     await app.amountKey("1");
-    assert.equal(app.host.querySelector('output[aria-label="Amount"]')?.value, "41", "the keypad still sets the amount on Tip on X");
+    assert.equal(app.shownAmount(), "41", "the keypad still sets the amount on Tip on X");
     assert.ok(handleField(app));
     await app.click("Gift link");
     assert.deepEqual(tipSwitch(app), ["true", "false"]);
@@ -2608,7 +2606,7 @@ test("Send: Tip on X offers Paste a list until a handle is checked", async () =>
   } finally { await app.close(); }
 });
 
-test("Send: closing Tip on X restores Contact, Scan and Gift, and Gift opens on Gift link again", async () => {
+test("Send: closing Tip on X restores To, and Gift opens on Gift link again", async () => {
   const names = tipNames({ carol: { registered: true, handle: "carol", address: "a".repeat(64) } });
   const app = await harness({ names, props: { tipped: ["carol"] } });
   try {
@@ -2618,8 +2616,7 @@ test("Send: closing Tip on X restores Contact, Scan and Gift, and Gift opens on 
     await app.click("Tip @carol");
     assert.match(app.host.textContent, /Their wallet/);
     await app.click("Close gift");
-    assert.ok(app.button("Contact"));
-    assert.ok(app.button("Scan"));
+    assert.ok(app.button("Choose who to pay"), "To again");
     assert.equal(handleField(app), null);
     await app.click("Gift");
     assert.deepEqual(tipSwitch(app), ["true", "false"]);
@@ -2655,7 +2652,7 @@ test("Send: Tip with no amount asks the tip service nothing", async () => {
     await app.click("Gift");
     await app.click("Tip on X");
     await app.click("Delete");
-    assert.equal(app.host.querySelector('output[aria-label="Amount"]')?.value, "0");
+    assert.equal(app.shownAmount(), "0");
     await typeHandle(app, "carol");
     await app.click("Tip");
     assert.match(app.host.textContent, /Choose an amount/);
@@ -2708,7 +2705,7 @@ for (const how of ["edited", "switched", "closed"]) {
     const calls = [];
     const names = { resolve: async (handle) => { calls.push(["resolve", handle]); return reading.promise; } };
     const app = await harness({ names });
-    const shown = () => app.host.querySelector('output[aria-label="Amount"]')?.value;
+    const shown = () => app.shownAmount();
     try {
       await app.amountKey("5");
       await app.click("Gift");
@@ -2765,20 +2762,20 @@ test("Send: a tip refused because its route changed shows the new route and wait
   } finally { await app.close(); }
 });
 
-// Where there is a names service, Gift's close is in its action row at the
-// end of the switch's line.
-test("Send: with a names service Gift's close sits beside its switch", async () => {
+// Where there is a names service, Gift's close is on its To row, over the
+// card, and its switch in the card's action row.
+test("Send: with a names service Gift's close is on its To row and its switch in the card", async () => {
   const app = await harness({ names: tipNames({}) });
   try {
     await app.amountKey("4");
     await app.click("Gift");
     const close = app.button("Close gift");
-    assert.ok(close.parentElement.querySelector('[aria-label="Gift type"]'), "on the switch's line");
-    assert.equal(document.activeElement, app.button("Slide to fund gift"), "the slide is focused, not the close");
+    assert.ok(close.closest("header"), "on the To row");
+    assert.ok(app.host.querySelector('[aria-label="Gift type"]'), "the switch is in the card");
     await app.click("Tip on X");
-    assert.ok(app.button("Close gift").parentElement.querySelector('[aria-label="Gift type"]'));
+    assert.ok(app.button("Close gift").closest("header"));
     await app.click("Close gift");
-    assert.ok(app.button("Gift"));
+    assert.ok(app.button("Choose who to pay"));
     assert.equal(app.button("Tip on X"), undefined);
   } finally { await app.close(); }
 });
