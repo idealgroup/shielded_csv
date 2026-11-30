@@ -22,7 +22,7 @@ import { keptView, ownerOf, sameView } from "./wallet-view.js";
 import { intentFor, keptIntent, makeIntent } from "./payment-intent.js";
 import { contactAddresses } from "./contact-book.js";
 import { createRequestActions, createRequestHistory } from "./request-history.js";
-import { FAUCET_WELCOME_KEY, removeSavedRequest } from "./wallet-metadata.js";
+import { FAUCET_WELCOME_KEY } from "./wallet-metadata.js";
 import { createGivenGiftStore } from "./given-gifts.js";
 import { milestone } from "./metrics.js";
 import { QR_QUIET, drawQr, drawn, qrShield } from "./qr-draw.js";
@@ -39,7 +39,7 @@ import { Login } from "./login.jsx";
 import { GATED, WELCOME_RETRY, askCreate, solve } from "./captcha.js";
 import { faucetLine, faucetPays, useFaucetOffers, useFaucetStalled } from "./faucet.jsx";
 import { createFaucetHistory } from "./faucet-history.js";
-import { faucetAskStalled, sameFaucetAsk } from "./faucet-asks.js";
+import { faucetAskStalled } from "./faucet-asks.js";
 import { useFaucetAsks } from "./use-faucet-asks.js";
 import { useFaucetTab } from "./use-faucet-tab.js";
 import { isoTime, timeAgo, timeAgoAt } from "./time-ago.js";
@@ -85,19 +85,19 @@ const SHOWN_REQUEST_KEY = "glass_shown_request";
 // contacts themselves are the wallet's.
 const PAYEES_KEY = "glass_payees";
 const PAYEES_KEPT = 200;
-// Settled requests between contacts removed from Activity (their hashes):
-// local, the wallet keeps their outcome.
+// Settled requests between contacts kept out of Activity (their markers):
+// local, the wallet keeps their outcome. Nothing here adds one; a list
+// restored with the app data (`app-data.js`) still hides the rows it names.
 const HIDDEN_REQUESTS_KEY = "glass_hidden_requests";
 const ACCEPT_CARDS_KEY = "glass_accept_cards";
-const REMOVED_GIFTS_KEY = "glass_removed_gifts";
 // Payments to send again later: `[{ id, address, amount, created }]`.
 const QUEUED_KEY = "glass_queued";
 // Each giver gift and its status have independent storage entries, so no
 // tab writes another gift's secret from its cached Activity state.
 const givenGiftStore = createGivenGiftStore(localStorage);
 // How long the courier keeps a gift's proof, and so how long a claimed gift
-// stays listed. One not claimed stays, whatever its age, until it is claimed
-// or removed: its secret is still in the backup, which counts it.
+// stays listed. One not claimed stays, whatever its age, until it is
+// claimed: its secret is still in the backup, which counts it.
 const GIFT_KEPT_MS = 7 * 24 * 3600 * 1000;
 const giftOld = (g) => Date.now() - Date.parse(g.created) >= GIFT_KEPT_MS;
 // A status the backup knows and this browser could not write yet (the
@@ -201,21 +201,11 @@ function usePayees() {
 }
 
 // The markers of the request rows hidden from Activity
-// (`HIDDEN_REQUESTS_KEY`: a sent request's hash, a received one's id), and
-// `hide` to add one.
+// (`HIDDEN_REQUESTS_KEY`: a sent request's hash, a received one's id).
 function useHiddenRequests() {
   const [hidden, setHidden] = useState(() => readJson(HIDDEN_REQUESTS_KEY, []));
-  const hide = useCallback((marker) => {
-    if (!metadata.identity) return;
-    setHidden((list) => (list.includes(marker) ? list : [...list, marker]));
-    metadata.bind().transact((view) => {
-      const saved = JSON.parse(view.getItem(HIDDEN_REQUESTS_KEY) ?? "[]");
-      if (saved.includes(marker)) return;
-      view.setItem(HIDDEN_REQUESTS_KEY, JSON.stringify([...saved, marker].slice(-PAYEES_KEPT)));
-    }).catch(() => {});
-  }, []);
   useStoredBy(HIDDEN_REQUESTS_KEY, setHidden, []);
-  return [hidden, hide];
+  return hidden;
 }
 
 // Whether Activity offers the card a payer attached to a received payment
@@ -4861,7 +4851,7 @@ function BackupWords() {
       const { handed, stale } = await wallet.saveKeyfile(held);
       if (handed && stale === "both") setFileNote("Gift records this browser could not save yet, and more unclaimed gift links than a file holds, leave some links out of it. Free some browser storage so this wallet's gift records can finish restoring, send unclaimed links or paste one into Send to take its coins back, then save it again.");
       else if (handed && stale === "carried") setFileNote("Gift records this browser could not save yet fill this file, so some unclaimed gift links are left out of it. Free some browser storage so this wallet's gift records can finish restoring, then save it again.");
-      else if (handed && stale === "budget") setFileNote("This wallet has more unclaimed gift links than a file holds, so some are left out of it. Send them, paste one into Send to take its coins back, or remove from Activity those no longer needed, then save it again.");
+      else if (handed && stale === "budget") setFileNote("This wallet has more unclaimed gift links than a file holds, so some are left out of it. Send them, or take back those no longer needed (Take back in Activity, or paste one into Send), then save it again.");
       else if (handed && stale) setFileNote("This file may not hold your newest gift links and labels. Free some browser storage, then save it again.");
     } catch (e) {
       setFileNote(uiError(e, "Could not save the wallet file"));
@@ -4904,7 +4894,7 @@ function BarAction({ icon, label, name, onClick, disabled, primary }) {
       wrapperClassName="min-w-0 flex-1"
       className={`h-auto! w-full flex-col! gap-1! px-1! py-2! text-[12px]! font-normal! ${primary ? "bg-black! text-white! dark:bg-white! dark:text-black!" : ""}`}
     >
-      <Icon path={icon} className="size-[20px]" />
+      <Icon path={icon} className="size-[16px]" />
       <span className="w-full truncate text-center">{label}</span>
     </PressDepth>
   );
@@ -4974,7 +4964,8 @@ function HistoryRow({ ref, title, meta, right, label, current, muted, open, onTo
     if (typeof ref === "function") ref(el);
     else if (ref) ref.current = el;
   };
-  const expandable = Boolean(actions || sideActions);
+  // A row with something to say but nothing to do still opens, to say it.
+  const expandable = Boolean(actions || sideActions || notes);
   const content = (
     <>
       <div className="min-w-0 flex-1">
@@ -5033,7 +5024,7 @@ function HistoryRow({ ref, title, meta, right, label, current, muted, open, onTo
       {!open && sideActions && right}
       {open && sideActions && <div className="flex w-24 shrink-0 gap-1 pr-1">{sideActions}</div>}
       <AnimatePresence initial={false}>
-        {actions && open && (
+        {(actions || notes) && open && (
           <motion.div
             initial={{ height: 0, opacity: 0 }}
             animate={{ height: "auto", opacity: 1, transition: { height: SPRING, opacity: IN } }}
@@ -5059,7 +5050,7 @@ function HistoryRow({ ref, title, meta, right, label, current, muted, open, onTo
                   </motion.div>
                 )}
               </AnimatePresence>
-              <div className="flex gap-2">{actions}</div>
+              {actions && <div className="flex gap-2">{actions}</div>}
               {slide}
             </div>
           </motion.div>
@@ -5075,9 +5066,9 @@ const UNLOCK_ICON = "M240-640h360v-80q0-50-35-85t-85-35q-50 0-85 35t-35 85h-80q0
 const amountOf = (text, tone = "") => <div className={`text-[14px] font-medium ${tone}`}>{text}</div>;
 const subOf = (text, tone = "") => <div className={`text-[12px] ${tone}`}>{text}</div>;
 
-// A request asked: Show QR opens it on Request, and Remove takes it off the
-// list (a payment to it still arrives).
-function requestRow(entry, { status, onShow, onRemove }) {
+// A request asked: Show QR opens it on Request. It stays in the history, as
+// a payment to it can still arrive.
+function requestRow(entry, { status, onShow }) {
   const state = requestState(status);
   return {
     title: state === "Paid" ? "Request paid" : "You requested",
@@ -5088,12 +5079,7 @@ function requestRow(entry, { status, onShow, onRemove }) {
         {subOf(<Swap id={state}>{state}</Swap>)}
       </>
     ),
-    actions: (
-      <>
-        <BarAction icon={QR_ICON} label="Show QR" name="Show this request" onClick={onShow} />
-        <BarAction icon={DELETE_ICON} label="Remove" name="Remove this request" onClick={onRemove} />
-      </>
-    ),
+    actions: <BarAction icon={QR_ICON} label="Show QR" name="Show this request" onClick={onShow} />,
   };
 }
 
@@ -5103,9 +5089,10 @@ function requestRow(entry, { status, onShow, onRemove }) {
 // retryable: the faucet can lose an unpaid queue or stop proof delivery.
 // A queued ask whose payment has not arrived after a few minutes reads
 // No payment yet rather than Queued, so a stalled ask does not look fine.
-// Remove drops the row; a payment to it still arrives. What the state means
-// is in the expansion, above its actions.
-function useFaucetRow(entry, { busy, welcomeAvailable, coordinationAvailable, onRetry, onRemove }) {
+// What the state means is in the expansion, above Retry. A row with nothing
+// to retry opens only where it has something to say that its state on the
+// right does not: why it failed, or why this browser cannot submit.
+function useFaucetRow(entry, { busy, welcomeAvailable, coordinationAvailable, onRetry }) {
   const failed = entry.state === "failed";
   const recovering = entry.state === "recovering";
   const queued = entry.state === "queued";
@@ -5116,6 +5103,7 @@ function useFaucetRow(entry, { busy, welcomeAvailable, coordinationAvailable, on
   const restart = uncertain && entry.provider;
   const state = !coordinationAvailable && entry.state === "asked" ? "Submission unavailable" : restart ? (entry.claim ? "Claim not finished" : "Sign-in not finished") : interrupted ? "Check request" : failed ? "Not queued" : recovering ? "Recovery requested" : stalled ? "No payment yet" : entry.state === "queued" ? "Queued" : "Asking…";
   const note = "text-[12px] leading-snug";
+  const retryable = coordinationAvailable && (failed || recovering || queued || interrupted || restart) && (!entry.unavailable || welcomeAvailable);
   return {
     title: "Asked Faucet",
     meta: timeAgo(entry.created),
@@ -5125,7 +5113,7 @@ function useFaucetRow(entry, { busy, welcomeAvailable, coordinationAvailable, on
         {subOf(<Swap id={state}>{state}</Swap>, failed ? "text-red-600 dark:text-red-400" : "")}
       </>
     ),
-    notes: (
+    notes: (retryable || !coordinationAvailable || (failed && entry.note)) && (
       <>
         {!coordinationAvailable && <span className={note}>Use HTTPS and an up-to-date browser to submit faucet requests.</span>}
         {failed && entry.note && <span className={`${note} text-red-600 dark:text-red-400`}>{entry.note}</span>}
@@ -5134,14 +5122,7 @@ function useFaucetRow(entry, { busy, welcomeAvailable, coordinationAvailable, on
         {queued && <span className={note}>{stalled ? "The payment hasn't arrived yet. Retry to ask the faucet again." : "Retry if the payment does not arrive; an earlier payment may still arrive."}</span>}
       </>
     ),
-    actions: (
-      <>
-        {coordinationAvailable && (failed || recovering || queued || interrupted || restart) && (!entry.unavailable || welcomeAvailable) && (
-          <BarAction icon={RESEND_ICON} label={restart ? "Ask again" : "Retry"} onClick={onRetry} disabled={busy} />
-        )}
-        <BarAction icon={DELETE_ICON} label="Remove" name="Remove this ask" onClick={onRemove} />
-      </>
-    ),
+    actions: retryable ? <BarAction icon={RESEND_ICON} label={restart ? "Ask again" : "Retry"} onClick={onRetry} disabled={busy} /> : null,
   };
 }
 
@@ -5149,18 +5130,16 @@ function useFaucetRow(entry, { busy, welcomeAvailable, coordinationAvailable, on
 // ended: a request sent reads "You asked <Name>" (Cancel while open, once the
 // contact has accepted: no `onCancel` while it is pending) and a
 // request received "<Name> requests" (Pay, or Decline, which tells them, while
-// open). One that ended unpaid is greyed, says so, and is expanded for Remove
-// from history, which hides it here only. A sent request that was paid has no
-// row of its own: the payment's row says so.
-function contactRequestRow(row, { payment, onPay, onDecline, onCancel, onHide }) {
+// open). One that ended unpaid is greyed and says so, with nothing to do: it
+// stays in the history as the record of how it ended. A sent request that
+// was paid has no row of its own: the payment's row says so.
+function contactRequestRow(row, { payment, onPay, onDecline, onCancel }) {
   const amount = row.amount ? formatBtc(row.amount) : "Any amount";
   // Being paid from its row (`payment`, see `payFromRow`): nothing to pay
   // again until that payment is known not to have been made.
   const sending = payment === "sending";
   const label = sending ? "Sending" : row.state === "open" && payment?.refused ? "Not sent" : row.label;
-  const actions = row.muted ? (
-    <BarAction icon={DELETE_ICON} label="Remove from history" onClick={onHide} />
-  ) : row.state !== "open" ? null : row.kind === "sent" ? (
+  const actions = row.muted || row.state !== "open" ? null : row.kind === "sent" ? (
     onCancel && <BarAction icon={CLOSE_ICON} label="Cancel request" name={`Cancel the request for ${amount}`} onClick={onCancel} />
   ) : (
     <>
@@ -5183,12 +5162,12 @@ function contactRequestRow(row, { payment, onPay, onDecline, onCancel, onHide })
   };
 }
 
-function SentRequestHistoryRow({ row, onCancel, onHide, ...common }) {
+function SentRequestHistoryRow({ row, onCancel, ...common }) {
   const present = useIsPresent();
   const request = present && row.state === "open" ? row.request : null;
   const offered = useOffered(request);
   const { copy, status } = useCopyToClipboard();
-  const details = contactRequestRow(row, { onCancel, onHide });
+  const details = contactRequestRow(row, { onCancel });
   return (
     <HistoryRow {...common} {...details}
       meta={status === "copied" ? <span role="status">Copied</span> : details.meta}
@@ -5343,7 +5322,7 @@ function FaucetHistoryRow({ ref, entry, context, ...row }) {
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order). A tap opens a row's actions; one row at a time.
-function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), takingBackGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], contacts = [], rowPayments = {}, balance = null, paidRequests, price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onPayNow, onAcceptIntroduction, onDismissIntroduction, onResend, onRemove, onRemoveGift, onTakeBackGift, onShowRequest, onRemoveRequest, onDismissRequested, onCancelRequested, onHideRequested, onRetryFaucet, onUnlockWithdrawals, onName }) {
+function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), takingBackGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], contacts = [], rowPayments = {}, balance = null, paidRequests, price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onPayNow, onAcceptIntroduction, onDismissIntroduction, onResend, onTakeBackGift, onShowRequest, onDismissRequested, onCancelRequested, onRetryFaucet, onUnlockWithdrawals, onName }) {
   const [openId, setOpenId] = useState(null);
   const [naming, setNaming] = useState(null);
   // A name form's field, focused in the tap that opens it, keyboard and all
@@ -5353,7 +5332,7 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
     flushSync(() => setNaming(id));
     if (id) nameField.current?.focus({ preventScroll: true });
   };
-  // A gift row asks before moving its coins or removing its saved link.
+  // A gift row asks before moving its coins.
   const [confirming, setConfirming] = useState(null);
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
@@ -5364,12 +5343,11 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
     queued: q,
   }));
   // A gift made on another network (before a restart of this one) keeps its
-  // row, to be removed, but its link is not offered: opened here it names
-  // another address than the one the gift was paid to.
+  // row, but its link is not offered: opened here it names another address
+  // than the one the gift was paid to.
   // Before the wasm is in, where a gift was made cannot be told
-  // (`undefined`): its row offers neither its link, which on another network
-  // names an address nothing was paid to, nor Remove, which would delete
-  // the secret of a gift that may be this network's.
+  // (`undefined`): its row offers its link greyed, since on another network
+  // it names an address nothing was paid to.
   const given = [...gifts].reverse().map((g) => {
     const here = wallet.givenHere(g);
     const funding = paying.find((t) => t.direction === "OUTGOING" && t.counterparty === g.address);
@@ -5379,7 +5357,7 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
     // holds the proof of one that was (`ready`, `claimed`). The browser
     // keeps no mark of its own: a gift is saved before it is paid, and only
     // the wallet knows whether it then was. Its link is offered only once
-    // it was; its record and secret stay until the user removes it.
+    // it was; its record and secret stay in this browser and its backup.
     const said = giftFunding[g.address];
     const giving = givingGifts.has(g.address);
     const takingBack = takingBackGifts.has(g.id);
@@ -5403,7 +5381,7 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
       created: g.created,
       // Past the courier's 7 days its status may not be told any more: the
       // row stands as last known, and says the link may not work.
-      memo: g.status === "claimed" ? "" : here === false ? "Its link no longer works here" : takingBack ? "Taking back the gift…" : giving ? "Sending the gift's payment." : refused ? "Not funded: the wallet sent nothing. Remove it." : elsewhere ? "Not paid from this wallet: it may be another's. Its link waits for that." : !funded ? (said === null ? "Its payment could not be checked: the link is offered once it is." : "Checking its payment.") : giftOld(g) ? "Not claimed in 7 days: its link may no longer work." : "Not claimed yet. Copy the link to share it.",
+      memo: g.status === "claimed" ? "" : here === false ? "Its link no longer works here" : takingBack ? "Taking back the gift…" : giving ? "Sending the gift's payment." : refused ? "Not funded: the wallet sent nothing." : elsewhere ? "Not paid from this wallet: it may be another's. Its link waits for that." : !funded ? (said === null ? "Its payment could not be checked: the link is offered once it is." : "Checking its payment.") : giftOld(g) ? "Not claimed in 7 days: its link may no longer work." : "Not claimed yet. Copy the link to share it.",
       gift: g,
       giftHere: here,
       giftFunded: funded,
@@ -5448,15 +5426,15 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
           {[...waiting, ...rows].map((tx) => {
             const common = { open: openId === tx.id, onToggle: toggle(tx.id) };
             if (tx.asked?.faucet) {
-              const context = { busy: faucetBusy, welcomeAvailable, coordinationAvailable, onRetry: () => onRetryFaucet(tx.asked), onRemove: () => onRemoveRequest(tx.asked) };
+              const context = { busy: faucetBusy, welcomeAvailable, coordinationAvailable, onRetry: () => onRetryFaucet(tx.asked) };
               return <FaucetHistoryRow key={tx.id} {...common} entry={tx.asked} context={context} />;
             }
-            if (tx.asked) return <HistoryRow key={tx.id} {...common} {...requestRow(tx.asked, { status: requestStatus[tx.asked.request], onShow: () => onShowRequest(tx.asked), onRemove: () => onRemoveRequest(tx.asked) })} />;
+            if (tx.asked) return <HistoryRow key={tx.id} {...common} {...requestRow(tx.asked, { status: requestStatus[tx.asked.request], onShow: () => onShowRequest(tx.asked) })} />;
             if (tx.contactRequest) {
               const entry = tx.contactRequest;
               if (entry.kind === "sent") return <SentRequestHistoryRow key={tx.id} {...common} row={entry}
-                onCancel={pendingContacts.has(entry.contact) ? null : () => onCancelRequested(entry)} onHide={() => onHideRequested(entry)} />;
-              return <HistoryRow key={tx.id} {...common} {...contactRequestRow(entry, { payment: rowPayments[entry.request], onPay: () => onPay(entry.request, { requireUnpaid: true, listed: { received: { contact: entry.contact, hash: entry.hash } } }), onDecline: () => onDismissRequested(entry), onHide: () => onHideRequested(entry) })} />;
+                onCancel={pendingContacts.has(entry.contact) ? null : () => onCancelRequested(entry)} />;
+              return <HistoryRow key={tx.id} {...common} {...contactRequestRow(entry, { payment: rowPayments[entry.request], onPay: () => onPay(entry.request, { requireUnpaid: true, listed: { received: { contact: entry.contact, hash: entry.hash } } }), onDecline: () => onDismissRequested(entry) })} />;
             }
             if (tx.introduced) {
               const { introduction, request } = tx.introduced;
@@ -5488,20 +5466,13 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
             const confirmingGift = confirming?.id === tx.id ? confirming.action : null;
             let actions = null;
             if (tx.queued) {
-              actions = (
-                <>
-                  <BarAction icon={RESEND_ICON} label="Send again" onClick={() => onResend(tx.queued)} disabled={landing} />
-                  <BarAction icon={DELETE_ICON} label="Remove" onClick={() => onRemove(tx.queued)} />
-                </>
-              );
+              actions = <BarAction icon={RESEND_ICON} label="Send again" onClick={() => onResend(tx.queued)} disabled={landing} />;
             } else if (tx.gift) {
-              // One the wallet never funded has no link to share, and goes
-              // without the warning a funded one gets.
-              // Removing one not claimed asks first, refused or not: the
-              // record holds its secret, and it may be this browser's only
-              // copy of a gift another wallet paid.
+              // One the wallet never funded has no link to share. One with
+              // neither its link nor Take back to offer has nothing to open.
               const received = tx.gift.status === "claimed" || tx.giftHere === false;
               const unverified = tx.giftHere === undefined && !tx.giftRefused;
+              const linked = !received && !tx.giftRefused && tx.giftFunded;
               actions = confirmingGift === "takeBack" && tx.canTakeBack ? (
                 <>
                   <BarAction icon={CLOSE_ICON} label="Cancel" onClick={() => setConfirming(null)} />
@@ -5510,23 +5481,14 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
                     onTakeBackGift(tx.gift);
                   }} />
                 </>
-              ) : (
+              ) : linked || tx.canTakeBack ? (
                 <>
-                  {!received && !tx.giftRefused && tx.giftFunded && <CopyLinkAction value={giftUrl(tx.gift.secret)} disabled={unverified || tx.giftTakingBack} />}
+                  {linked && <CopyLinkAction value={giftUrl(tx.gift.secret)} disabled={unverified || tx.giftTakingBack} />}
                   {tx.canTakeBack && (
                     <BarAction icon={RESEND_ICON} label="Take back" disabled={tx.giftTakingBack} onClick={() => setConfirming({ id: tx.id, action: "takeBack" })} />
                   )}
-                  {!(unverified && !received) && (
-                    <BarAction
-                      icon={DELETE_ICON}
-                      label={confirmingGift === "remove" ? "Remove anyway" : "Remove"}
-                      primary={confirmingGift === "remove"}
-                      disabled={tx.giftTakingBack}
-                      onClick={() => (received || confirmingGift === "remove" ? (setOpenId(null), onRemoveGift(tx.gift)) : setConfirming({ id: tx.id, action: "remove" }))}
-                    />
-                  )}
                 </>
-              );
+              ) : null;
             } else {
               const explorer = tx.nullifier && <BarAction key="explorer" icon={EXPLORE_ICON} label="Explorer" name="This payment's sigil in the explorer" onClick={() => location.assign(`/explorer#${tx.nullifier}`)} />;
               if (incoming) {
@@ -5580,7 +5542,6 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
                 notes={
                   tx.queued && landing ? <p className="text-[12px] leading-snug">The last payment is still landing</p>
                     : confirmingGift === "takeBack" && tx.canTakeBack ? <p className="text-[12px] leading-snug">Move this gift back to your wallet if it is still unclaimed.</p>
-                    : confirmingGift === "remove" ? <p role="alert" className="text-[12px] leading-snug">Removing hides this gift here and in future restores, and this browser stops showing its link. A link already shared still works until the gift is claimed or its coins are taken back.</p>
                     : null
                 }
                 actions={actions}
@@ -5684,8 +5645,8 @@ export function App() {
   // holder, so their late effects cannot restore the replaced wallet's draft.
   const sendDraft = useRef({ current: null });
   const [queued, setQueued] = useState(() => readJson(QUEUED_KEY, []));
-  // Paid or successfully removed rows must not become sendable again from
-  // stale hydration or an earlier queued-add retry during this wallet session.
+  // Rows paid here must not become sendable again from stale hydration or an
+  // earlier queued-add retry during this wallet session.
   const removedQueued = useRef(new Set());
   const shownQueued = shownList(QUEUED_KEY, queued).filter((entry) => !removedQueued.current.has(entry.id));
   // Written only on a change: each write wakes every other tab.
@@ -5706,50 +5667,6 @@ export function App() {
   };
   const [gifts, setGifts] = useState(readGifts);
   const syncGifts = () => setGifts(readGifts());
-  // A removed gift's address is kept with the wallet's app data, so the
-  // backup that still holds the gift does not bring it back: saved first, and
-  // the gift is removed here only once it is, else kept, and the user told.
-  // A record from before records carried an address is marked at the
-  // address its secret names here, as the app data judges it. The marker,
-  // the gift store's removal and, where that fails, putting the list back as
-  // it was (the marker the cap pushed out included) are one change under the
-  // wallet lock, so no other tab's removal comes between them; where even
-  // putting it back fails, the notice says a restore may leave the gift out.
-  // A removal tapped while the wallet is still opening waits for it: the
-  // marker belongs to the wallet's metadata, bound once it is open, and a
-  // gift removed without it would come back from an older backup. One that
-  // still has no wallet to mark it in is not removed.
-  const forgetGift = async (g) => {
-    let restored = true;
-    try {
-      if (!metadata.identity) await Promise.resolve(opened).catch(() => {});
-      if (!metadata.identity) throw new Error("The wallet is not open yet. Try again once it is.");
-      const address = g.address ?? wallet.giftAddress(g.secret);
-      await metadata.bind().transact((view) => {
-        const before = view.getItem(REMOVED_GIFTS_KEY);
-        const saved = JSON.parse(before ?? "[]");
-        const added = !saved.includes(address);
-        if (added) view.setItem(REMOVED_GIFTS_KEY, JSON.stringify([...saved, address].slice(-PAYEES_KEPT)));
-        try {
-          givenGiftStore.remove(g.id);
-        } catch (e) {
-          if (added) {
-            try {
-              if (before === null) view.removeItem(REMOVED_GIFTS_KEY);
-              else view.setItem(REMOVED_GIFTS_KEY, before);
-            } catch {
-              restored = false;
-            }
-          }
-          throw e;
-        }
-      });
-    } catch (e) {
-      const detail = uiError(e, "Browser storage is unavailable");
-      setFailure({ key: Date.now(), title: "Could not remove the gift", detail: restored ? detail : `${detail}. A restore from the backup may leave this gift out.` });
-    }
-    syncGifts();
-  };
   // Which network a gift was made on is known once the wasm has loaded: its
   // row is drawn again then.
   useEffect(() => {
@@ -5898,7 +5815,7 @@ export function App() {
   // for by a request, which says who asked, not whose mailbox it is.
   const payAgainOf = (tx) => (tx.direction === "OUTGOING" && tx.payAgainTo != null ? book.contacts.find((c) => c.id === tx.payAgainTo) : undefined);
   const shownRequested = book.requested;
-  const [hiddenRequests, hideRequest] = useHiddenRequests();
+  const hiddenRequests = useHiddenRequests();
   const [savedRequests, setRequests] = useState(() => readJson(REQUESTS_KEY, []));
   const requests = shownList(REQUESTS_KEY, savedRequests);
   useStoredBy(REQUESTS_KEY, setRequests, []);
@@ -6699,7 +6616,7 @@ export function App() {
     const rejectRemoved = (ids = removed(), notify = true) => report({
       key: Date.now(),
       title: "Scheduled payment changed",
-      detail: "A queued payment was removed or already sent. Nothing was sent.",
+      detail: "A queued payment was already sent. Nothing was sent.",
       actionLabel: "Review payments",
       action: () => {
         if (!current()) return;
@@ -6867,7 +6784,7 @@ export function App() {
         return [...updated, ...edits.filter((edit) => owns(edit) && edit.create && !list.some((p) => p.id === edit.id)).map((edit) => edit.value)];
       }, () => {
         // Once saved, the durable row is the only record of these terms.
-        // A row another tab then pays or removes is not created again by a
+        // A row another tab then pays is not created again by a
         // later Queue that still carries its ID.
         for (const edit of edits) if (owns(edit)) owners.delete(edit.id);
       }, view);
@@ -7215,7 +7132,7 @@ export function App() {
     // otherwise strand the coins.
     // Keep the saved entry on any error: the payment may already be signed
     // or submitted, and a failed recovery read cannot establish otherwise.
-    // Unfunded attempts can be removed explicitly from Activity.
+    // An unfunded attempt stays listed in Activity as Not funded.
     // Whether it was then paid is the wallet's to say: Activity asks it on
     // the refresh that follows, made or not (`readGiftFunding`).
     let giving = null;
@@ -7272,32 +7189,6 @@ export function App() {
   useEffect(() => {
     if (metadataIdentity) forget();
   }, [metadataIdentity]);
-
-  const removeRequest = (entry) => {
-    const owner = metadataIdentity;
-    const generation = renderedGeneration;
-    const current = () => generation === walletGeneration.current && metadata.isCurrent(owner);
-    if (!current()) return;
-    const failed = (error) => {
-      if (!current()) return;
-      setFailure({
-        key: Date.now(),
-        title: "Could not remove request",
-        detail: uiError(error, "Browser storage is unavailable"),
-        actionLabel: "Retry removing",
-        action: () => { if (current()) { setFailure(null); removeRequest(entry); } },
-      });
-    };
-    // Welcome retries share one request. Removing an older attempt must not
-    // hide or delete a newer ask while the durable removal waits its turn.
-    const remove = (list) => list.filter((saved) => entry.faucet ? !sameFaucetAsk(saved, entry) : saved.request !== entry.request);
-    const operation = entry.faucet ? JSON.stringify(["faucet", entry.attempt ?? null, entry.request, entry.created]) : entry.request;
-    const save = entry.faucet ? async () => {
-      try { await faucetContext.update((list) => ({ rows: remove(list) })); return true; }
-      catch (error) { failed(error); return false; }
-    } : () => removeSavedRequest(requestHistory, entry.request, failed);
-    return changeLocally(REQUESTS_KEY, operation, remove, save);
-  };
 
   // A wallet Create takes starts afresh once it is known to be the unused
   // one made here: another tab may have taken this browser's wallet first
@@ -7743,15 +7634,11 @@ export function App() {
                                   }}
                                   onDismissIntroduction={(introduction) => contactActions.dismissIntroduction(introduction.mailbox, introduction.requests.map((r) => r.hash)).catch(() => refreshRef.current?.())}
                                   onResend={(q) => openSend(q.address, q.amount, q.id, false, false, choicesOf(q))}
-                                  onRemove={(q) => removeQueued(q.id)}
-                                  onRemoveGift={forgetGift}
                                   onTakeBackGift={(gift) => takeBackGift(gift, walletView)}
                                   onShowRequest={(entry) => {
                                     showRequest(entry.request);
                                     openRequest("qr");
                                   }}
-                                  // The one on show gives way to the any-amount request.
-                                  onRemoveRequest={removeRequest}
                                   onDismissRequested={(entry) => {
                                     // Every contact's open request of that hash is dismissed.
                                     setBook((previous) => ({ ...previous, requested: previous.requested.filter((r) => r.hash !== entry.hash), received: previous.received.map((r) => (r.hash === entry.hash && r.state === "open" ? { ...r, state: "dismissed" } : r)) }));
@@ -7764,7 +7651,6 @@ export function App() {
                                       refreshRef.current?.();
                                     });
                                   }}
-                                  onHideRequested={(entry) => hideRequest(entry.marker)}
                                   faucetBusy={faucetBusy}
                                   welcomeAvailable={offers.welcome}
                                   coordinationAvailable={canCoordinateFaucet}

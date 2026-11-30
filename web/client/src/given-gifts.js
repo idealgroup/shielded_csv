@@ -69,8 +69,9 @@ export function createGivenGiftStore(storage) {
     list() {
       try {
         const all = new Map();
-        // Read the old array without rewriting it. A removal marker keeps
-        // an explicitly removed older gift from reappearing on reload.
+        // Read the old array without rewriting it. A gift with a removal
+        // marker (`<id>:removed`) stays out of the list, whichever array or
+        // record still holds it.
         const legacy = read(LEGACY_KEY);
         for (const gift of Array.isArray(legacy) ? legacy : []) {
           if (!SECRET.test(gift?.secret)) continue;
@@ -110,8 +111,8 @@ export function createGivenGiftStore(storage) {
     add(gift) {
       // Strict, synchronous save: the caller must not pay if this fails.
       if (!SECRET.test(gift.secret)) throw new Error("Invalid gift secret");
-      // The public record id does not contain the cash secret, so removal
-      // and status markers need not retain that secret after deletion.
+      // The public record id does not contain the cash secret, so the
+      // markers kept beside the record never hold that secret.
       const id = crypto.randomUUID();
       storage.setItem(keyFor(id), JSON.stringify(gift));
       return { ...gift, id };
@@ -120,7 +121,7 @@ export function createGivenGiftStore(storage) {
     advance(id, status) {
       if (!STATUSES.includes(status)) return;
       // This never rewrites the gift record or another gift's secret. A
-      // late result after Remove can leave only an invisible status marker.
+      // status for a gift that is not listed leaves only an invisible marker.
       storage.setItem(`${keyFor(id)}:${status}`, "1");
     },
 
@@ -130,19 +131,6 @@ export function createGivenGiftStore(storage) {
     locate(id, address) {
       if (typeof address !== "string" || !address) return;
       storage.setItem(`${keyFor(id)}:address`, address);
-    },
-
-    // Removed once its marker is written (`list` hides it from then on):
-    // only that write failing throws. Clearing the record and its markers
-    // after is best effort.
-    remove(id) {
-      const key = keyFor(id);
-      storage.setItem(`${key}:removed`, "1");
-      try {
-        storage.removeItem(key);
-        for (const status of STATUSES) storage.removeItem(`${key}:${status}`);
-        storage.removeItem(`${key}:address`);
-      } catch {}
     },
 
     handlesStorageEvent(event) {

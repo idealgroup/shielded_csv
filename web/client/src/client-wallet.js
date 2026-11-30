@@ -925,7 +925,7 @@ const INCOMPLETE_BACKUP = {
   carried: "backed up, but gift records this browser could not save yet fill the backup, so some unclaimed gift links are left out: free some browser storage so this wallet's gift records can finish restoring",
   both: "backed up, but gift records this browser could not save yet, and more unclaimed gift links than a backup holds, leave some links out: free some browser storage so this wallet's gift records can finish restoring, and send unclaimed links or paste one into Send to take its coins back",
   storage: "backed up, but the backup may not hold the newest gift links and labels: free some browser storage",
-  budget: "backed up, but this wallet has more unclaimed gift links than a backup holds, so some are left out: send them, paste one into Send to take its coins back, or remove from Activity those no longer needed",
+  budget: "backed up, but this wallet has more unclaimed gift links than a backup holds, so some are left out: send them, or take back those no longer needed (Take back in Activity, or paste one into Send)",
 };
 async function backUp() {
   const failure = await serialized(async () => {

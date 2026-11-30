@@ -13,8 +13,9 @@ export const PAYEES = "glass_payees";
 export const HIDDEN = "glass_hidden_requests";
 export const COURIERS = "glass_couriers";
 export const GIFTS = "glass_given_gifts";
-// The addresses of gifts removed here, so a blob that still holds one does
-// not bring it back.
+// The addresses of gifts marked removed, so a blob that still holds one does
+// not bring it back. The app writes none; the list travels and merges as it
+// is.
 export const REMOVED_GIFTS = "glass_removed_gifts";
 // Wallet-scoped metadata among them; the rest live in plain `localStorage`.
 export const APP_DATA_METADATA_KEYS = Object.freeze([REQUESTS, PAYEES, HIDDEN, REMOVED_GIFTS]);

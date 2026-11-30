@@ -169,7 +169,7 @@ test("a removed gift is not brought back by a blob that still holds it", async (
   const a = browser();
   const gift = a.gifts.add({ secret: SECRET, created: "2026-11-20T10:00:00.000Z", amount: 100 });
   const blob = a.appData.encode(mine);
-  a.gifts.remove(gift.id);
+  a.local.setItem(`glass_given_gift:${gift.id}:removed`, "1");
   await a.metadata.bind().transact((view) => view.setItem("glass_removed_gifts", JSON.stringify([`addr-${SECRET}`])));
   assert.equal(await a.restore(blob), false);
   assert.equal(a.gifts.list().length, 0);

@@ -76,13 +76,13 @@ test("concurrent creates and out-of-order status updates preserve every gift", (
   assert.equal(recovered.find((g) => g.secret === B.secret).amount, B.amount);
 });
 
-test("Remove affects only its gift and a late status result cannot resurrect it", () => {
+test("a removal marker hides only its gift and a late status result cannot bring it back", () => {
   const storage = memoryStorage();
   storage.setItem("glass_gifts", JSON.stringify([A]));
   const first = createGivenGiftStore(storage), second = createGivenGiftStore(storage);
   const b = second.add(B);
   const a = first.list().find((gift) => gift.secret === A.secret);
-  first.remove(a.id); second.advance(a.id, "ready");
+  storage.setItem(`glass_given_gift:${a.id}:removed`, "1"); second.advance(a.id, "ready");
   assert.deepEqual(createGivenGiftStore(storage).list(), [b]);
 });
 
@@ -90,21 +90,6 @@ test("creating a gift surfaces storage failure before a payment can start", () =
   const storage = memoryStorage();
   storage.setItem = () => { throw new Error("storage full"); };
   assert.throws(() => createGivenGiftStore(storage).add(A), /storage full/);
-});
-
-
-test("removing a new giver gift leaves no cash secret in its storage markers", () => {
-  const storage = memoryStorage();
-  const store = createGivenGiftStore(storage);
-  const gift = store.add(A);
-  store.advance(gift.id, "ready");
-  store.remove(gift.id);
-  for (let i = 0; i < storage.length; i++) {
-    const key = storage.key(i);
-    assert.equal(key.includes(A.secret), false);
-    assert.equal(storage.getItem(key).includes(A.secret), false);
-  }
-  assert.deepEqual(store.list(), []);
 });
 
 test("giver storage events include record, status, removal and older-array changes", () => {
@@ -125,7 +110,7 @@ test("legacy removal stays attached to its gift when an older tab compacts the a
   const store = createGivenGiftStore(storage);
   const a = store.list().find((gift) => gift.secret === A.secret);
   const b = store.list().find((gift) => gift.secret === B.secret);
-  store.remove(a.id);
+  storage.setItem(`glass_given_gift:${a.id}:removed`, "1");
   // An already-open older app removes A and rewrites the shared old array.
   storage.setItem("glass_gifts", JSON.stringify([B]));
   const recovered = createGivenGiftStore(storage).list();
@@ -159,7 +144,6 @@ test("stable legacy ids match SHA-256 and keep cash secrets out of markers", () 
     const expected = createHash("sha256").update(`glass gift id:${secret}`).digest("hex");
     assert.equal(gift.id, `legacy-${expected}`);
     store.advance(gift.id, "ready");
-    store.remove(gift.id);
     for (let i = 0; i < storage.length; i++) {
       const key = storage.key(i);
       if (key === "glass_gifts") continue; // The untouched legacy array owns the secret.
@@ -217,9 +201,6 @@ test("a record saved without its address is offered again once this network show
   // The other is not offered, nor asked for its status.
   assert.equal(listed.find((g) => g.id === kept.id).address, undefined);
   assert.deepEqual(asked, [A.secret]);
-  // Removed, it leaves nothing behind.
-  store.remove(found.id);
-  assert.equal([...Array(storage.length).keys()].map((i) => storage.key(i)).some((key) => key.endsWith(":address")), false);
 });
 
 test("a gift not claimed stays listed and asked about whatever its age; a claimed one goes after 7 days", async () => {
@@ -272,21 +253,4 @@ test("a refresh during a slow look at the gifts does not start a second one", as
   now += 60_000;
   await checker.check();
   assert.equal(asked.length, 4);
-});
-
-test("a removal whose marker is written counts though clearing the record fails; only the marker failing throws", () => {
-  const storage = memoryStorage();
-  const store = createGivenGiftStore(storage);
-  const gift = store.add(A);
-  const removeItem = storage.removeItem;
-  storage.removeItem = () => { throw new DOMException("The operation is insecure", "SecurityError"); };
-  store.remove(gift.id);
-  assert.deepEqual(store.list(), [], "hidden once its marker is written");
-  storage.removeItem = removeItem;
-  const other = store.add(B);
-  const setItem = storage.setItem;
-  storage.setItem = () => { throw new DOMException("Local storage is full", "QuotaExceededError"); };
-  assert.throws(() => store.remove(other.id), /full/);
-  storage.setItem = setItem;
-  assert.deepEqual(store.list().map((g) => g.id), [other.id]);
 });
