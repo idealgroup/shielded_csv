@@ -293,7 +293,7 @@ test("Send: receiver fields edit a batch independently and the slider confirms t
     await app.click(app.rows()[1]); await app.amountKey("21");
     await app.click(app.rows()[2]); await app.amountKey("16"); await app.amountKey("9");
     assert.match(app.rows()[2].textContent, /₿ 16$/, "the other receivers count toward the balance limit");
-    assert.match(app.host.textContent, /Total₿ 44/);
+    assert.match(app.host.textContent, /Total ₿ 44/);
     await app.click("Slide to send 3 payments");
     assert.deepEqual(Array.from(app.sent[0].batch, p => p.amount), [7, 21, 16]);
   } finally { await app.close(); }
@@ -357,7 +357,6 @@ test("Send: a late pasted list cannot replace recipient selection after leaving 
   const app = await harness({ clipboard: async () => "alice\nbob", parseRequest: () => parsing.promise });
   try {
     await app.pasteFromClipboard();
-    await app.click("Contact list");
     await app.click("Close contact picker");
     await app.click("Scan");
     await app.settle(() => parsing.resolve(invoice("alice")));
@@ -474,8 +473,9 @@ test("Send: a Bitcoin URI keeps a comma in its label", async () => {
 });
 
 test("Send: a Bitcoin address already withdrawn to is warned of, and used only when asked for", async () => {
+  let copied = "bc1-used";
   const options = {
-    clipboard: async () => "bc1-used",
+    clipboard: async () => copied,
     withdrawals: {
       available: true,
       isAddress: async value => value.startsWith("bc1-"),
@@ -492,13 +492,15 @@ test("Send: a Bitcoin address already withdrawn to is warned of, and used only w
     await app.click("Use a new address");
     assert.doesNotMatch(app.host.textContent, /You already withdrew/);
     assert.equal(app.button("Use anyway"), undefined);
-    // The field it was pasted into stays open for the new one.
-    await app.fill("bc1-fresh"); await app.click("Done"); await app.amountKey("5");
+    // The picker stays, to paste or scan the new one.
+    copied = "bc1-fresh";
+    await app.click("Paste"); await app.amountKey("5");
     await app.click("Slide to withdraw");
     assert.equal(app.sent[0]?.withdraw?.to, "bc1-fresh");
     assert.equal(app.sent[0].withdraw.reuse, undefined);
   } finally { await app.close(); }
   // Use anyway: on to the amount, and the withdrawal says so.
+  copied = "bc1-used";
   app = await harness(options);
   try {
     await app.pasteFromClipboard();
@@ -1162,14 +1164,13 @@ test("Send: opening manual entry clears an earlier request error", async () => {
   } finally { await app.close(); }
 });
 
-test("Send: an invalid submitted request keeps its text and error for correction", async () => {
+test("Send: a pasted request that does not read is said in the picker, with no field opened", async () => {
   const app = await harness({ clipboard: async () => "invalid-request" });
   try {
     await app.pasteFromClipboard();
-    assert.equal(app.host.querySelector("textarea")?.value, "invalid-request");
-    assert.match(app.host.textContent, /Not a payment request/, "the field preserves the reason for the failed request");
-    await app.fill("alice");
-    assert.doesNotMatch(app.host.textContent, /Not a payment request/, "editing the request retires the error for its old value");
+    assert.equal(app.host.querySelector("textarea"), null, "Paste opens no field");
+    assert.match(app.host.textContent, /Not a payment request/);
+    assert.ok(app.button("Paste"), "the picker stays, to paste or scan again");
   } finally { await app.close(); }
 });
 

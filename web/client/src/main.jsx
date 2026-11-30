@@ -2617,17 +2617,19 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     });
     typedField.current?.focus({ preventScroll: true });
   };
-  // Paste: the field opens focused in the tap, and what the clipboard holds
-  // goes in and is taken as Done takes it; where the browser will not hand
-  // it over, the field waits for it to be pasted or typed. Nothing is taken
-  // once the field was typed in or closed.
-  const paste = () => {
-    openEditor();
-    navigator.clipboard?.readText?.().then((text) => {
-      if (!text.trim() || !typedField.current || typedField.current.value !== "") return;
-      setTyped(text);
-      submitRequests(text);
-    }, () => {});
+  // Paste: what the clipboard holds is read as a payee at once, no field
+  // opened (a list whose entries need correcting opens one); only where the
+  // browser will not hand the clipboard over, or it is empty, the field
+  // opens, focused, for it to be pasted or typed.
+  const paste = async () => {
+    cancelRead();
+    setRecipientError("");
+    setSendError("");
+    let text = "";
+    try { text = (await navigator.clipboard.readText()).trim(); } catch {}
+    if (!text) return openEditor();
+    setTyped(text);
+    submitRequests(text, { pasted: true });
   };
 
   // Check the payee on the pad: false, with the reason shown, when it
@@ -2829,7 +2831,10 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     }
   };
 
-  const submitRequests = async (text, { editingList = false } = {}) => {
+  // `pasted`: taken from the clipboard by Paste, with no field open; a
+  // single request that does not read is said in the picker, not put in a
+  // field to correct.
+  const submitRequests = async (text, { editingList = false, pasted = false } = {}) => {
     const read = ++reads.current;
     // One request to an entry, numbered as the editor lists them.
     const entries = (source) => {
@@ -2856,7 +2861,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       setTyping(false);
       // The entry itself: a comma or line break typed after it is no part of it.
       const resolved = await resolve(lines[0]?.value ?? "", { read });
-      if (resolved === false && read === reads.current) {
+      if (resolved === false && read === reads.current && !pasted) {
         setListErrors(editingList ? [] : null);
         setTyping(true);
       }
@@ -3582,7 +3587,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         <button type="button" onClick={() => setQuoteAttempt(n => n + 1)}>{quote.error} · Retry</button>
       ) : sats > 0 ? (feeCap != null ? "Amount must cover the routing fee" : "Checking routing fee…") : "Enter an amount to estimate the fee"}
     </div>
-  ) : many ? <div className="flex justify-between px-2 py-1 font-semibold"><span>Total</span><span>{formatBtc(sats + others)}</span></div> : null;
+  ) : null;
   const sendSlider = (
     <SlideToConfirm
       key={slideTerms}
@@ -3676,7 +3681,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // (`padFolded`), which a tap on it or on a row opens again.
   const padKeys = requested === null && !reading;
   const amountPad = padFolded && mode === "pad" ? (
-    <button type="button" onClick={() => setPadFolded(false)} aria-label="Show the number pad" className={`${rowButton} shrink-0 justify-between border-t border-black px-3.5 py-3 text-[14px] dark:border-white`} style={tapStyle}>
+    <button type="button" onClick={() => setPadFolded(false)} aria-label="Show the number pad" className={`${rowButton} shrink-0 justify-between px-3.5 py-3 text-[14px]`} style={tapStyle}>
       <span className="min-w-0 truncate"><span className="font-semibold tabular-nums">{formatBtc(sats)}</span>{standing[at] && ` for ${label(standing[at])}`}</span>
       <span className="flex shrink-0 items-center gap-1 text-[12px]">Show pad <Icon path={CHEVRON_UP_ICON} className="size-[16px]" /></span>
     </button>
@@ -3721,9 +3726,10 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     </div>
   );
 
-  // The picker (the contacts) and the settings take the top section's room
-  // as well (`onFull`).
-  const full = !start.withdraw && (mode === "to" || settings);
+  // The card takes the top section's room as well (`onFull`): the pad, the
+  // picker (the contacts) and the settings; the balance is the card's line
+  // between the payees and the pad.
+  const full = !start.withdraw && (mode === "to" || mode === "amount" || mode === "pad" || settings);
   useLayoutEffect(() => { onFull?.(full); }, [onFull, full]);
   const top =
     mode === "amount" || mode === "pad" || mode === "link" || mode === "scan" || (mode === "to" && !start.withdraw) ? (
@@ -3755,6 +3761,52 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         </div>
       </Slide>
     );
+
+  // The picker, at the top of Send's card while a payee is chosen: Scan,
+  // Paste and, for the first payee, Gift as small buttons over the
+  // contacts, a tap on a contact paying it.
+  const picker = (
+    <>
+                    {/* Scan, Paste and, for the first payee, Gift, over the
+                        contacts: a tap on a contact pays it. */}
+                    <div className={`grid shrink-0 gap-2 border-b border-black p-2 dark:border-white ${listed.length ? "grid-cols-2" : "grid-cols-3"}`}>
+                      <PressDepth onClick={() => go("scan")} wrapperClassName="w-full" className="h-9! w-full gap-1.5! text-[13px]!">
+                        <Icon path={SCAN_ICON} className="size-[18px]" />
+                        Scan
+                      </PressDepth>
+                      <PressDepth onClick={paste} wrapperClassName="w-full" className="h-9! w-full gap-1.5! text-[13px]!">
+                        <Icon path={PASTE_ICON} className="size-[18px]" />
+                        Paste
+                      </PressDepth>
+                      {/* A gift is made on its own, not among payments kept. */}
+                      {!listed.length && (
+                        <PressDepth onClick={() => { go("amount"); openGift(); }} disabled={replaced} wrapperClassName="w-full" className="h-9! w-full gap-1.5! text-[13px]!">
+                          <Icon path={REDEEM_ICON} className="size-[18px]" />
+                          Gift
+                        </PressDepth>
+                      )}
+                    </div>
+                    {recipientTools}
+                    <ContactRows
+                      inline
+                      bottomDivider
+                      contacts={contacts}
+                      introductions={book.introductions}
+                      sent={book.sent}
+                      empty={contacts.length === 0}
+                      faucet={faucet && { ...faucet, onSend: faucet.request ? () => resolve(faucet.request) : null }}
+                      allContacts={book.contacts}
+                      panel={panel}
+                      onPanel={setContactPanel}
+                      nameField={nameField}
+                      actions={actions}
+                      onSend={(c) => resolve(c.card)}
+                      onRequest={onRequest}
+                      onPick={listed.length ? (c) => resolve(c.card) : undefined}
+                      cover={typing ? typedForm : null}
+                    />
+    </>
+  );
 
   return (
     <>
@@ -3827,20 +3879,48 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
             <BoxFrame view="contacts">{chooseContact("", false)}</BoxFrame>
           </Slide>
         )}
-        {(mode === "amount" || (mode === "pad" && !inActivity)) && !settings && !contactFormOpen && (
-          <Slide key={mode} dir={side} className="flex min-h-0 flex-1 flex-col">
+        {(mode === "amount" || (mode === "pad" && !inActivity) || (mode === "to" && !start.withdraw)) && !settings && !contactFormOpen && (
+          <Slide key={mode === "to" ? "to" : mode} dir={side} className="flex min-h-0 flex-1 flex-col">
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
-              {mode === "pad" ? paymentError : <CardError message={sendError} />}
-              {/* The list scrolls in the room the pad leaves; a scroll by
-                  hand folds the pad, so the list gets the card. */}
-              <div data-payees onWheel={() => many && setPadFolded(true)} onTouchMove={() => many && setPadFolded(true)}
-                className={`no-scrollbar overflow-y-auto ${padFolded && mode === "pad" ? "min-h-0 flex-1" : "max-h-[124px] min-h-12 shrink-0"}`}>
-                {payees}
+              {mode === "pad" ? paymentError : mode === "to" ? (
+                // Why the payee did not read, with its choices (a Bitcoin
+                // address used before, a destination of the other rail).
+                !typing && (recipientError || sendError) && (
+                  <div className="flex shrink-0 flex-wrap items-center gap-x-2 border-b border-black px-3 py-2 dark:border-white">
+                    <p role="alert" className="min-w-0 flex-1 text-[12px] text-red-600 dark:text-red-400">{sentence(recipientError || sendError)}</p>
+                    <PressDepth depth={0} aria-label="Dismiss" onClick={() => { setRecipientError(""); setSendError(""); }} className="h-8! w-8! shrink-0 border-0! px-0!">
+                      <Icon path={CLOSE_ICON} className="size-[12px]" />
+                    </PressDepth>
+                    {(reuseChoice || crossChoice) && <div className="basis-full">{reuseChoice}{crossChoice}</div>}
+                  </div>
+                )
+              ) : <CardError message={sendError} />}
+              {mode === "to" ? (
+                <div className="flex min-h-0 flex-1 flex-col overflow-hidden">{picker}</div>
+              ) : (
+                // The list scrolls in the room the pad leaves; a scroll by
+                // hand folds the pad, so the list gets the card.
+                <div data-payees onWheel={() => many && setPadFolded(true)} onTouchMove={() => many && setPadFolded(true)}
+                  className={`no-scrollbar overflow-y-auto ${padFolded && mode === "pad" ? "min-h-0 flex-1" : "max-h-[150px] min-h-12 shrink-0"}`}>
+                  {payees}
+                </div>
+              )}
+              {/* The line between the payees and the pad: the balance, and
+                  the Total the slide pays where it pays several. */}
+              <div className="flex shrink-0 items-center justify-between gap-3 border-b border-black px-3.5 py-1.5 text-[12px] tabular-nums dark:border-white">
+                <span>Balance {balance === null ? "…" : formatBtc(balance)}</span>
+                {mode === "pad" && many && <span className="font-semibold">Total {formatBtc(sats + others)}</span>}
               </div>
               {reading && <p role="status" className="shrink-0 px-3.5 pt-2 text-[12px]">Reading request…</p>}
-              {amountPad}
+              {mode === "to" ? (
+                // While a payee is chosen the pad is one line, back to it.
+                <button type="button" onClick={() => (listed.length ? pick(listed[listed.length - 1].i) : go("amount"))} aria-label="Back to the pad" className={`${rowButton} shrink-0 justify-between px-3.5 py-3 text-[14px]`} style={tapStyle}>
+                  <span className="font-semibold tabular-nums">{formatBtc(entryAmount.current)}</span>
+                  <span className="flex shrink-0 items-center gap-1 text-[12px]">Show pad <Icon path={CHEVRON_UP_ICON} className="size-[16px]" /></span>
+                </button>
+              ) : amountPad}
               <div className="flex shrink-0 flex-col gap-1 p-2" inert={submitting || undefined}>
-                {mode === "pad" ? (
+                {mode === "to" ? null : mode === "pad" ? (
                   <>
                     {/* What a Lightning address's service says the payment is
                         for, in full: the slide confirms it, and the Lightning payout service
@@ -3912,7 +3992,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
             ))}
           </Slide>
         )}
-        {mode === "to" && (!contactFormOpen || settings) && (
+        {mode === "to" && (start.withdraw || settings) && (
           <Slide key="to" dir={side} className="relative flex min-h-0 flex-1 flex-col">
             {start.withdraw && !inActivity && <div className="px-2 pt-2">{recipientTools}</div>}
             <AnimatePresence initial={false}>
@@ -3954,50 +4034,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
                 {typedForm}
               </div>
             ) : !start.withdraw && (
-              <BoxFrame view={settings ? "settings" : "contacts"}>
-                {settings ? (
-                  <WalletSettings actions={actions} acceptCards={acceptCards} onCourierChanged={onCourierChanged} />
-                ) : (
-                  <>
-                    {/* Scan, Paste and, for the first payee, Gift, over the
-                        contacts: a tap on a contact pays it. */}
-                    <div className={`grid shrink-0 gap-2 border-b border-black p-2 dark:border-white ${listed.length ? "grid-cols-2" : "grid-cols-3"}`}>
-                      <PressDepth onClick={() => go("scan")} wrapperClassName="w-full" className="h-16! w-full flex-col! gap-1! text-[13px]!">
-                        <Icon path={SCAN_ICON} className="size-[22px]" />
-                        Scan
-                      </PressDepth>
-                      <PressDepth onClick={paste} wrapperClassName="w-full" className="h-16! w-full flex-col! gap-1! text-[13px]!">
-                        <Icon path={PASTE_ICON} className="size-[22px]" />
-                        Paste
-                      </PressDepth>
-                      {/* A gift is made on its own, not among payments kept. */}
-                      {!listed.length && (
-                        <PressDepth onClick={() => { go("amount"); openGift(); }} disabled={replaced} wrapperClassName="w-full" className="h-16! w-full flex-col! gap-1! text-[13px]!">
-                          <Icon path={REDEEM_ICON} className="size-[22px]" />
-                          Gift
-                        </PressDepth>
-                      )}
-                    </div>
-                    {recipientTools}
-                    <ContactRows
-                      bottomDivider
-                      contacts={contacts}
-                      introductions={book.introductions}
-                      sent={book.sent}
-                      empty={contacts.length === 0}
-                      faucet={faucet && { ...faucet, onSend: faucet.request ? () => resolve(faucet.request) : null }}
-                      allContacts={book.contacts}
-                      panel={panel}
-                      onPanel={setContactPanel}
-                      nameField={nameField}
-                      actions={actions}
-                      onSend={(c) => resolve(c.card)}
-                      onRequest={onRequest}
-                      onPick={listed.length ? (c) => resolve(c.card) : undefined}
-                      cover={typing ? typedForm : null}
-                    />
-                  </>
-                )}
+              <BoxFrame view="settings">
+                <WalletSettings actions={actions} acceptCards={acceptCards} onCourierChanged={onCourierChanged} />
               </BoxFrame>
             )}
           </Slide>
