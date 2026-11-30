@@ -3624,7 +3624,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const top =
     // The payees kept stay in view while the picker chooses the next.
     mode === "amount" || mode === "pad" || (mode === "to" && !start.withdraw && listed.length > 0) ? (
-      <Slide key="payees" dir={side} className="absolute inset-0 flex flex-col justify-end pb-2 pr-[var(--action-room,0px)]">
+      <Slide key="payees" dir={side} className="absolute inset-0 flex flex-col justify-end pb-2">
         {payees}
       </Slide>
     ) : mode === "link" || mode === "scan" || (mode === "to" && !start.withdraw) ? (
@@ -4756,7 +4756,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
       </PressDepth>
     ) : (
       <div className="absolute inset-0">
-        <div className="flex items-start gap-2 pr-[var(--action-room,0px)]">{field}</div>
+        <div className="flex items-start gap-2">{field}</div>
       </div>
     );
   return (
@@ -9132,13 +9132,10 @@ export function App() {
   // Notices take space in the frame above the card. A tall stack scrolls
   // there so the Activity rows and footer still have room.
   const cardOpen = !!cardOwner && sameShown(cardOwner.view, walletView);
-  // My contact, at the top right of every tab: its card, fullscreen.
+  // My contact, beside the tab bar on every tab: its card, fullscreen.
   const myContactButton = (
-    <PressDepth depth={0} aria-label="My contact" title="My contact" className="h-auto! border-0! flex-col gap-0.5! px-1! text-[12px]! leading-4! font-semibold!" aria-haspopup="dialog" aria-expanded={cardOpen} onClick={() => setCardOwner({ view: walletView })}>
-      <svg aria-hidden="true" viewBox="0 -960 960 960" fill="currentColor" className="size-7">
-        <path d={QR_ICON} />
-      </svg>
-      My contact
+    <PressDepth aria-label="My contact" title="My contact" wrapperClassName="flex shrink-0" className="h-full! w-11! px-0!" aria-haspopup="dialog" aria-expanded={cardOpen} onClick={() => setCardOwner({ view: walletView })}>
+      <Icon path={QR_ICON} className="size-[24px]" />
     </PressDepth>
   );
 

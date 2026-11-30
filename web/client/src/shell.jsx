@@ -85,11 +85,8 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, action, foot, inert =
       <div ref={frame} style={{ maxWidth }} className="mx-auto flex h-full w-full max-h-[620px] min-h-0 flex-col">
         {/* Clipped at the sides only, where the top sections slide in and out:
             a digit rolling above or below the line must not be cut. */}
-        {/* `--action-room`: what the top section leaves free at its right for
-            `action`, at the top right of every tab. */}
-        <div className={`relative h-[92px] shrink-0 overflow-x-clip ${action ? "[--action-room:72px]" : ""}`}>
+        <div className="relative h-[92px] shrink-0 overflow-x-clip">
           {top}
-          {action && <div className="absolute right-0 top-0 z-10">{action}</div>}
         </div>
         <div className="h-2 shrink-0" />
         {children}
@@ -104,8 +101,10 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, action, foot, inert =
             )}
           </AnimatePresence>
         </motion.div>
-        <div className="pt-1">
-          <SegmentedControl label="Wallet" options={TABS} value={tab} onValueChange={onSelect} className="w-full" />
+        {/* `action` (My contact) at the tab bar's right end, on every tab. */}
+        <div className="flex items-stretch gap-2 pt-1">
+          <SegmentedControl label="Wallet" options={TABS} value={tab} onValueChange={onSelect} className="min-w-0 flex-1" />
+          {action}
         </div>
         <ExplorerLink />
       </div>
@@ -155,7 +154,7 @@ export function useFit(max, bound = (el) => el.parentElement, inset = 0) {
 export function Balance({ balance, usd, text, label = "Balance in ₿" }) {
   const figure = useFit(44);
   return (
-    <section className="flex h-full w-full flex-col items-center justify-center gap-1 px-[var(--action-room,0px)] pb-4">
+    <section className="flex h-full w-full flex-col items-center justify-center gap-1 pb-4">
       {/* Hidden only until a wallet without a cached balance first opens. */}
       {/* The ₿ and the digits are one unit, centred over the fiat value:
           ValueFlash's arrow slot on the right is taken out of the unit's
@@ -374,6 +373,8 @@ export function NewWalletShell({ balance, withdraw = false }) {
     <WalletFrame
       tab="activity"
       onSelect={() => {}}
+      // My contact's place, kept so the tabs keep their width when the app takes over.
+      action={<span aria-hidden className="w-11 shrink-0" />}
       top={<Balance balance={balance} usd="" />}
       foot={<PeopleToggles contacts={false} back={{ icon: HISTORY_ICON, label: "History", aria: "Show the history" }} settingsOn={false} onContacts={nothing} onSettings={nothing} />}
     >
