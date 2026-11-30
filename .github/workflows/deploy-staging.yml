@@ -13,8 +13,8 @@
 # The job installs the binary, the config, the units, the app and the Caddy
 # site from deploy/staging, in this order: it restarts the node, then the app
 # and the Caddy site that go with it, then the faucet, the stand-in for X and
-# the Lightning payout service. A node and an app of different builds may
-# not work together (another consensus version, say), so nothing is waited
+# the Lightning payout service. A node and an app of different deploys do
+# not work together (each deploy's network is another), so nothing is waited
 # on between the two that could fail the job and leave them apart. The
 # Lightning payout service keeps its wallet
 # and payout log under /var/lib, since refunds are owed from them. The
@@ -29,21 +29,35 @@
 # `glass-faucet-test` user, Node.js, and a Caddy whose Caddyfile imports
 # /etc/caddy/conf.d/*.caddy, and fails before installing anything otherwise.
 #
-# If the restarted node exits with status 65 (its data directory cannot be
-# resumed, say an older on-disk format), the job moves the ledger files to a
-# dated backup, keeping the signed-block log, the pending queue, the
-# courier's data and the bridge's claim log in place, and starts the node
-# again to replay the network from its first height. If it exits with status
-# 66 (the signed-block log is of another consensus version, so main changed
-# the consensus rules and no replay of that log can succeed), the log and
-# the queue go to the dated backup too and the node starts a new network
-# from the same first height: every coin of the old one is gone, and the
-# faucet, which starts over on each deploy anyway, pays from the new one.
-# The courier's data and the bridge's claim log stay in both cases. A
-# consensus change shows as 65 and then 66, so each is handled at most once.
-# Any other failure, a damaged log among them, fails the job and leaves the
-# data alone. A new network is reported as a warning on the job page
-# (deploy/staging/restart-node.sh).
+# Every deploy starts a new network. Nothing on staging is worth a replay of
+# the network before it, which takes hours once that network is some days
+# old, during which the node serves nothing. So the job gives the config a DA
+# marker no staging network has had and a scan start height just below the
+# DA chain's tip (deploy/staging/fresh-network.py) before it builds the app,
+# which pins that marker. The marker is two bytes, few enough for two
+# deploys to share one, and a wallet of a network that had the same marker
+# would open on this one as if its coins were there; so the host keeps a
+# record of every marker, in a directory of root's own
+# (/var/lib/glass-faucet-test-deploy/network-markers). The job chooses
+# against it, and before it installs anything the host adds the new marker
+# there, or stops the deploy over a repeat
+# (deploy/staging/reserve-marker.sh): the node unit is enabled, so a config
+# on the host can start its network at any reboot, and its marker has to be
+# on the record first. On the host it then
+# moves the state of the network before to
+# /var/lib/glass-faucet-test/previous-network, in place of the one before
+# that, before it starts the node (deploy/staging/restart-node.sh): the
+# ledger with its signed-block log and queue, the courier's mailboxes and
+# backups, the bridge's claim log and gate, and the names registries. Every
+# coin of the network before is gone. A browser wallet made on it is refused
+# as another network's and offers to save itself or start anew. The faucet,
+# whose unit empties its directory before every start, pays from a wallet
+# made on the new network. The Lightning payout service's wallet and payout
+# log are set aside on the host, in the way that service sets its own
+# aside, so that it makes a new wallet and takes up LND's history from the
+# latest payment: neither service is left to read a keyfile another build
+# may have written in a form this one refuses. The node
+# finds no data, so any exit of its own fails the job.
 #
 # Settings, all on the `staging` Environment so that this job can reach no
 # other host: the DEPLOY_HOST variable (the site's host name), DEPLOY_HOST_KEY
@@ -106,23 +120,6 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      # The app for this network: its network.json names the staging origin
-      # and pins the keys, consensus windows, sequencing mode and DA marker
-      # from the node config it deploys.
-      - name: Build the web app
-        env:
-          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
-        run: |
-          python3 deploy/staging/network-json.py "$DEPLOY_HOST" "$FAUCET_HOST" deploy/staging/glass_coins.toml web/client/network.json
-          cat web/client/network.json
-          cd web
-          npm ci
-          npm run build
-          npm prune --omit=dev
-          tar czf ../app-staging.tar.gz dist server.js create-handler.js package.json package-lock.json node_modules
-          sed -i -e "s#DEPLOY_HOST#$DEPLOY_HOST#g" -e "s#FAUCET_HOST#$FAUCET_HOST#g" \
-            ../deploy/staging/glass_coins.toml ../deploy/staging/site.caddy
-
       # The key, the host's key and the `deploy` alias live in this job's own
       # temporary directory, and every ssh and scp below reads only that
       # config (-F), so nothing in the runner's ~/.ssh can send the job to
@@ -150,6 +147,36 @@ jobs:
             StrictHostKeyChecking yes
           CFG
 
+      # This deploy's network: a marker no staging network has had, by the
+      # record the host keeps of them, and a scan start just below the DA
+      # chain's tip as the node's own backend reports it.
+      - name: Choose this deploy's network
+        run: |
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy \
+            '[ ! -e /var/lib/glass-faucet-test-deploy/network-markers ] || cat /var/lib/glass-faucet-test-deploy/network-markers' \
+            > "$RUNNER_TEMP/staging-markers"
+          tip=$(curl -fsS --retry 5 --retry-delay 3 --retry-all-errors --max-time 20 https://mutinynet.com/api/blocks/tip/height)
+          python3 deploy/staging/fresh-network.py deploy/staging/glass_coins.toml \
+            "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$tip" "$RUNNER_TEMP/staging-markers" \
+            deploy/glass_coins.toml deploy/glass_coins_l2.toml
+
+      # The app for this network: its network.json names the staging origin
+      # and pins the keys, consensus windows, sequencing mode and DA marker
+      # from the node config it deploys.
+      - name: Build the web app
+        env:
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+        run: |
+          python3 deploy/staging/network-json.py "$DEPLOY_HOST" "$FAUCET_HOST" deploy/staging/glass_coins.toml web/client/network.json
+          cat web/client/network.json
+          cd web
+          npm ci
+          npm run build
+          npm prune --omit=dev
+          tar czf ../app-staging.tar.gz dist server.js create-handler.js package.json package-lock.json node_modules
+          sed -i -e "s#DEPLOY_HOST#$DEPLOY_HOST#g" -e "s#FAUCET_HOST#$FAUCET_HOST#g" \
+            ../deploy/staging/glass_coins.toml ../deploy/staging/site.caddy
+
       # Everything the host installs is copied into a directory `mktemp -d`
       # makes there (0700, root's), so that no other account on the host can
       # place or swap a file between the copy and the install.
@@ -163,7 +190,7 @@ jobs:
             deploy/staging/glass-faucet-test-node.service deploy/staging/glass-faucet-test-faucet.service \
             deploy/staging/glass-faucet-test-app.service deploy/staging/glass-faucet-test-xstandin.service \
             deploy/staging/glass-faucet-test-lightning.service \
-            deploy/rebuild-l2-ledger.sh deploy/staging/restart-node.sh \
+            deploy/staging/reserve-marker.sh deploy/staging/restart-node.sh \
             "deploy:$stage/"
 
       # Remote shell payloads travel over literal stdin, so nothing in them
@@ -180,6 +207,9 @@ jobs:
               runuser -u glass-faucet-test -- test -r "/etc/glass-faucet-test/lightning/$file" || { echo "missing readable staging Lightning $file"; exit 1; }
             done
             grep -q "^import /etc/caddy/conf.d/" /etc/caddy/Caddyfile || { echo "the Caddyfile on the host does not import /etc/caddy/conf.d"; exit 1; }
+            # The marker goes on the record before the config that carries
+            # it is installed, as the comment at the top of this file says.
+            bash "$stage/reserve-marker.sh" "$stage/glass_coins.toml"
             install -d /opt/glass-faucet-test
             install -m 755 "$stage/glass" /opt/glass-faucet-test/glass
             install -m 644 "$stage/glass_coins.toml" /opt/glass-faucet-test/glass_coins.toml
@@ -192,8 +222,8 @@ jobs:
             systemctl daemon-reload
             systemctl reset-failed "$unit" 2>/dev/null || true
             systemctl enable "$unit"
-            # Restart it and wait until it serves; statuses 65 and 66 are
-            # handled there, as the comment at the top of this file says.
+            # Set the network before aside and start the node on the new
+            # one, as the comment at the top of this file says.
             bash "$stage/restart-node.sh" "$stage"
           REMOTE
 

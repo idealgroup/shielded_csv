@@ -19,18 +19,18 @@
 # hand and no deploy reads or writes them.
 
 da = "mutinynet"
-# The height this network began at: a fresh ledger replays from here, and
-# nothing published before it is scanned. Never raise it for this network:
-# its blocks need their predecessors.
+# Every deploy starts a new network, and deploy/staging/fresh-network.py
+# writes the next two settings for it before the app is built and the node
+# installed; the values here are what the tests and a local run read.
+# The height the node starts scanning at: a little below the DA chain's tip
+# at the deploy, so there is nothing to replay.
 scan_start_height = 3599933
 uniqueness_window = 200
 max_anchor_age = 100
-# The v12 staging network uses its own marker, separate from the previous
-# staging network (d3a7) and the demo networks (5c07, 5c06).
-# To start a fresh staging history, choose a new prefix that cannot match
-# any txid selected by the old prefix. Before deploying the new marker,
-# stop the node and move the old archive directory (including the signed
-# block log and queue) aside. The app build reads the marker from this file.
+# The DA marker, part of the network identity: each deploy takes two bytes
+# that no demo network uses (5c07, 5c06) and no staging network has had, by
+# the record the host keeps, so a wallet of any deploy before is refused as
+# another network's. The app build reads the marker from this file.
 marker = "d3b6"
 # The validator orders sigils into ledger blocks every [validator]
 # block_time_ms, signs each root and receipts, and posts the blocks to
@@ -121,8 +121,9 @@ oembed = "http://127.0.0.1:9570/oembed"
 # takes coins paid to its quotes and the funded Mutinynet LND on the staging
 # host pays them on, or the coins are paid back. Its wallet and payout log are
 # kept under /var/lib (the unit's StateDirectory), since a refund is owed
-# from them across restarts. The operator installs the restricted macaroon
-# and CA certificate locally.
+# from them across restarts. A deploy, which starts a new network, sets
+# both aside (deploy/staging/restart-node.sh). The operator installs the
+# restricted macaroon and CA certificate locally.
 [lightning]
 addr = "127.0.0.1:9575"
 data_dir = "/var/lib/glass-faucet-test/lightning"
@@ -139,9 +140,10 @@ macaroon_file = "/etc/glass-faucet-test/lightning/bridge.macaroon"
 tls_cert = "/etc/glass-faucet-test/lightning/ca.cert"
 fee_limit_sats = 10
 
-# The faucet's own wallet. It lives under /run with the faucet's records, so
-# every restart of the faucet starts it with a new wallet and no sign-ins:
-# each deploy frees the accounts that enrolled before it.
+# The faucet's own wallet. It lives under /run with the faucet's records,
+# and the faucet's unit empties that directory before every start, so the
+# faucet starts with a new wallet and no sign-ins: each deploy frees the
+# accounts that enrolled before it.
 [wallet]
 keyfile = "/run/glass-faucet-test-faucet/cli-wallet.bin"
 courier = "https://DEPLOY_HOST/courier"
@@ -185,7 +187,7 @@ client_id = "Mm9lNmd3alZEcXFvenZ6T29TcGk6MTpjaQ"
 # sign-in goes through [faucet.x] and the callback the X app already allows,
 # https://FAUCET_HOST/faucet/callback/x, and comes back to the wallet with
 # the one-time code in the fragment. The registry and the escrowed tips'
-# accounts must outlive a deploy, unlike the faucet's own records under
+# accounts must outlive a restart, unlike the faucet's own records under
 # /run: the faucet's unit keeps this directory (StateDirectory). A registry
 # in another format than this service's is refused at start, so the
 # faucet does not start until that directory is moved aside. So is a
@@ -197,15 +199,11 @@ client_id = "Mm9lNmd3alZEcXFvenZ6T29TcGk6MTpjaQ"
 # afresh (the escrowed tips' senders take them back). Each network's
 # registry is kept in a directory of its own under this one, named by the
 # network's id (hex): a new marker, consensus version or pinned key is
-# another network, as is the new network the node starts when its
-# signed-block log is of another consensus version (restart-node.sh, status
-# 66), and the faucet then starts that network's registry afresh beside
-# the old one by itself, on the reset's deploy or any retry of it; the
-# deploy moves nothing here. The old network's directory stays as it was:
-# its escrowed tips go back to their senders, whose wallets take them back
-# with their own copies, so nothing in it needs serving. Keep it while
-# those tips may still be outstanding (escrow_days), then archive or
-# remove it by hand. A registry found where this network's is kept but
+# another network, and the faucet starts each network's registry afresh by
+# itself. On staging every deploy is a new network, and the deploy empties
+# this directory with the rest of the old network's state
+# (deploy/staging/restart-node.sh): the tips escrowed on that network are
+# coins of it, gone with it. A registry found where this network's is kept but
 # written for another network is refused at start, as above. It must stay
 # outside
 # /run and every other service's data directory. The service
