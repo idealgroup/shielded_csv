@@ -107,6 +107,17 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
+      # Where the network starts on Mutinynet, the one input every node of it
+      # shares (deploy/glass_coins.toml): the MAIN_SCAN_START_HEIGHT variable,
+      # set once when the network is launched. No height, no deploy.
+      - name: Set the network's start height
+        env:
+          HEIGHT: ${{ vars.MAIN_SCAN_START_HEIGHT }}
+        run: |
+          [[ "$HEIGHT" =~ ^(0|[1-9][0-9]*)$ ]] && [ "${#HEIGHT}" -le 10 ] && [ "$HEIGHT" -le 4294967295 ] || { echo "set MAIN_SCAN_START_HEIGHT to the network's Mutinynet start height"; exit 1; }
+          sed -i "s#^scan_start_height = 0\$#scan_start_height = $HEIGHT#" deploy/glass_coins.toml
+          grep -q "^scan_start_height = $HEIGHT\$" deploy/glass_coins.toml || { echo "deploy/glass_coins.toml has no scan_start_height = 0 line to set" >&2; exit 1; }
+
       - name: Build the web app
         working-directory: web
         env:
@@ -236,7 +247,20 @@ jobs:
             install -m 755 "$stage/glass" /usr/local/bin/glass
             install -d -o glasscoins -g glasscoins /var/lib/glasscoins/node
             install -d /etc/glasscoins
-            install -m 644 "$stage/glass_coins.toml" /etc/glasscoins/glass_coins.toml
+            # The config, with the faucet address in place of
+            # FAUCET_ADDRESS: the genesis deposit pays the faucet wallet,
+            # which must exist before the network first starts. It is made
+            # once under the faucet data directory and kept; the faucet is
+            # stopped first, as it holds the wallet lock.
+            install_config() {
+              install -m 644 "$stage/glass_coins.toml" /etc/glasscoins/glass_coins.toml
+              systemctl stop glasscoins-faucet 2>/dev/null || true
+              install -d -o glasscoins -g glasscoins /var/lib/glasscoins/faucet
+              address=$(runuser -u glasscoins -- /usr/local/bin/glass faucet --config /etc/glasscoins/glass_coins.toml address)
+              printf %s "$address" | grep -Eqx "[0-9a-f]{64}" || { echo "glass faucet address printed no address"; exit 1; }
+              sed -i "s#FAUCET_ADDRESS#$address#" /etc/glasscoins/glass_coins.toml
+            }
+            install_config
             install -m 640 -o root -g glasscoins "$stage/node.env" /etc/glasscoins/node.env
             install -m 644 "$stage/glasscoins-node.service" /etc/systemd/system/glasscoins-node.service
             install -m 644 "$stage/glasscoins-faucet.service" /etc/systemd/system/glasscoins-faucet.service
@@ -267,9 +291,11 @@ jobs:
               echo "node cannot resume its data; moving it to $backup and starting fresh"
               systemctl stop glasscoins-node
               mv /var/lib/glasscoins/node "$backup"
-              # The coins of the faucet are on the old ledger: it starts over too.
+              # The coins of the faucet are on the old ledger: it starts over
+              # too, with a new wallet, which the new block 1 pays.
               systemctl stop glasscoins-faucet 2>/dev/null || true
               [ ! -d /var/lib/glasscoins/faucet ] || mv /var/lib/glasscoins/faucet "/var/lib/glasscoins/faucet.bak-${backup#*.bak-}"
+              install_config
               install -d -o glasscoins -g glasscoins /var/lib/glasscoins/node
               if [ -d "$backup/courier" ]; then
                 mv "$backup/courier" /var/lib/glasscoins/node/courier
@@ -280,8 +306,9 @@ jobs:
             fi
           '
 
-      # The faucet pays welcomes, and the sign-ins configured above, from a
-      # wallet it mints itself the first time it starts.
+      # The faucet pays welcomes, and the sign-ins configured above, from its
+      # wallet, which the genesis deposit funds: it credits block 1's deposit
+      # the first time it starts.
       - name: Install and restart the faucet
         run: |
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy '

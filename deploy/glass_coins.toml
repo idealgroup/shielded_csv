@@ -13,12 +13,25 @@ marker = "5c07"
 # draws one at random (`openssl rand -hex 32`) when its config is written, so
 # two chains of the same rules, marker and keys are two networks. Changing it
 # makes a new network.
-nonce = "20d539653a0f450e8ffd456abf9af68c1acc3b9b50b1adbfc7888f008ec25611"
+nonce = "d58232e78c0c7d6cf9a8aaf097da9c45399219b6e38c7170a9fde2847af02a77"
 # Bundles ride in a commit-reveal script-path witness, which Bitcoin Core relays
 # under default policy; the annex does not.
 da_publish = "witness"
-# Historical replay is opt-in. Leave scan_start_height unset for tip-seeded
-# demo startup; reconstructing prior history requires a verified network origin.
+# Where the network starts on Mutinynet: block 1 is the DA block at this
+# height, led by the genesis deposit. Every node of the network is given the
+# same height. .github/workflows/deploy.yml puts the repository's
+# MAIN_SCAN_START_HEIGHT variable in place of the 0, and refuses to deploy
+# without it. A data directory keeps the height it was made with, so a new
+# height needs new directories.
+scan_start_height = 0
+
+# The genesis deposit, which funds the faucet: block 1 pays it to the
+# faucet's address (docs/wallet.md, Faucet). The deploy puts the address in
+# place of FAUCET_ADDRESS, from `glass faucet address` over the faucet's
+# wallet under /var/lib/glasscoins/faucet.
+[genesis_deposit]
+recipient = "FAUCET_ADDRESS"
+amount = 2100000000000000
 
 [publisher]
 enable = true
