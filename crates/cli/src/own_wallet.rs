@@ -1,6 +1,12 @@
 //! The wallet a service runs as its own (`glass faucet`, `glass lightning`):
 //! a keyfile in `<data_dir>/wallet/`, beside whatever the service keeps
 //! with it there, opened under a lock on `<data_dir>/<service>.lock`.
+//!
+//! A running service sets aside a keyfile it cannot open as this network's
+//! current-format wallet and makes another ([`open`]). Where the wallet's
+//! address is configuration elsewhere, as the faucet's is the network's
+//! genesis deposit recipient, [`open_keeping`] makes one only where there is
+//! no keyfile and otherwise refuses, changing nothing on disk.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -49,7 +55,23 @@ pub struct OwnWallet {
 /// corruption that leaves it intact stops the service, corruption of that
 /// one integer cannot be told apart, and either way nothing is deleted.
 pub async fn open(network: Network, data_dir: &Path, service: &str) -> anyhow::Result<OwnWallet> {
-    open_with(network, data_dir, service, false).await
+    open_with(network, data_dir, service, Unreadable::SetAside).await
+}
+
+/// [`open`], except that a keyfile it would set aside (an older format, or
+/// another network's) is kept where it is and refused, with `kept` saying
+/// why it must be kept, and nothing on disk changes: a wallet is made only
+/// where there is no keyfile. For a wallet whose address is configured
+/// elsewhere, so that a new one in its place would silently change what that
+/// configuration names (the faucet's, which the genesis deposit pays). The
+/// same lock is taken, so it fails while the service runs.
+pub async fn open_keeping(
+    network: Network,
+    data_dir: &Path,
+    service: &str,
+    kept: &'static str,
+) -> anyhow::Result<OwnWallet> {
+    open_with(network, data_dir, service, Unreadable::Keep(kept)).await
 }
 
 /// [`open`], for a service that takes what an earlier wallet paid outside its
@@ -68,7 +90,20 @@ pub async fn open_recording_set_aside(
     data_dir: &Path,
     service: &str,
 ) -> anyhow::Result<OwnWallet> {
-    open_with(network, data_dir, service, true).await
+    open_with(network, data_dir, service, Unreadable::SetAsideRecorded).await
+}
+
+/// What [`open_with`] does with a keyfile it cannot open as this network's
+/// current-format wallet: one of an older format or of another network.
+#[derive(Clone, Copy)]
+enum Unreadable {
+    /// Set `wallet/` aside and make a wallet afresh ([`open`]).
+    SetAside,
+    /// The same, recording the setting aside ([`open_recording_set_aside`]).
+    SetAsideRecorded,
+    /// Refuse, saying why the wallet is kept, and change nothing
+    /// ([`open_keeping`]).
+    Keep(&'static str),
 }
 
 /// Remove the record [`open_recording_set_aside`] keeps of a setting aside,
@@ -89,23 +124,29 @@ async fn open_with(
     network: Network,
     data_dir: &Path,
     service: &str,
-    record: bool,
+    unreadable: Unreadable,
 ) -> anyhow::Result<OwnWallet> {
     let dir = data_dir.join("wallet");
     let keyfile = dir.join("wallet.bin");
     let dir_lock = lock_data_dir(data_dir, service)?;
-    let record = record.then(|| data_dir.join(format!("{service}.set-aside")));
+    let record = matches!(unreadable, Unreadable::SetAsideRecorded)
+        .then(|| data_dir.join(format!("{service}.set-aside")));
     let record = record.as_deref();
+    // Sets `dir` aside, or refuses to with `kept`.
+    let set_aside_or_keep = |why: &str| match unreadable {
+        Unreadable::Keep(kept) => Err(anyhow::anyhow!(
+            "the {service}'s wallet in {} {why}; {kept}",
+            dir.display()
+        )),
+        Unreadable::SetAside | Unreadable::SetAsideRecorded => {
+            set_aside_wallet(&dir, service, why, record)
+        }
+    };
     let mut set_aside = None;
     let opened = if !keyfile.exists() {
         None
     } else if Wallet::keyfile_is_older(&std::fs::read(&keyfile)?) {
-        set_aside = Some(set_aside_wallet(
-            &dir,
-            service,
-            "was saved by an older version",
-            record,
-        )?);
+        set_aside = Some(set_aside_or_keep("was saved by an older version")?);
         None
     } else {
         match WalletService::open(
@@ -119,12 +160,7 @@ async fn open_with(
             // A network started anew (a consensus change) cannot resume a
             // wallet made on the one before: set aside like an older one.
             Err(glass_wallet::service::Error::OtherNetwork { .. }) => {
-                set_aside = Some(set_aside_wallet(
-                    &dir,
-                    service,
-                    "was made on another network",
-                    record,
-                )?);
+                set_aside = Some(set_aside_or_keep("was made on another network")?);
                 None
             }
             Err(e) => return Err(e.into()),
@@ -268,4 +304,95 @@ fn lock_data_dir(data_dir: &Path, service: &str) -> anyhow::Result<std::fs::File
         std::fs::TryLockError::Error(e) => e.into(),
     })?;
     Ok(lock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glass_core::claim::sigil::PublisherKey;
+    use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
+    use glass_wallet::request::Chain;
+
+    /// A bound network with no service to reach, under `marker`.
+    fn network(marker: &str) -> Network {
+        let key = PublisherKey::new(secp256k1::SecretKey::from_slice(&[9u8; 32]).unwrap());
+        Network {
+            publisher: "http://127.0.0.1:1".into(),
+            vrpc: None,
+            archive: None,
+            backup: None,
+            courier: None,
+            chain: Chain::Local,
+            validator: None,
+            publisher_key: Some(key.public().0),
+            validator_url: None,
+            consensus: Consensus::new(MAX_ANCHOR_AGE, MAX_ANCHOR_AGE),
+            marker: marker.into(),
+            unbound_for_testing: false,
+            explorer: None,
+            withdraw: None,
+            names: None,
+        }
+    }
+
+    /// The names in `dir`, sorted.
+    fn entries(dir: &Path) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// [`open`] sets aside an older keyfile and another network's and makes
+    /// a wallet afresh; [`open_keeping`] refuses both, changing nothing.
+    #[tokio::test]
+    async fn only_open_sets_an_unreadable_wallet_aside() {
+        let dir = std::env::temp_dir().join(format!("glass-own-wallet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let keyfile = dir.join("wallet").join("wallet.bin");
+        let made = open_keeping(network(""), &dir, "test", "kept")
+            .await
+            .unwrap()
+            .wallet
+            .address();
+        let saved = std::fs::read(&keyfile).unwrap();
+        let mut older = saved.clone();
+        older[0] = 41; // Last incompatible format for a wallet without Lightning history.
+        for (unreadable, marker, why) in [
+            (&saved, "5c06", "was made on another network"),
+            (&older, "", "was saved by an older version"),
+        ] {
+            std::fs::write(&keyfile, unreadable).unwrap();
+            let before = entries(&dir);
+            let refused = open_keeping(network(marker), &dir, "test", "kept").await;
+            let message = format!("{:#}", refused.err().expect("refused"));
+            assert!(
+                message.contains(why) && message.ends_with("; kept"),
+                "{message}"
+            );
+            assert_eq!(&std::fs::read(&keyfile).unwrap(), unreadable);
+            assert_eq!(entries(&dir), before);
+
+            let opened = open(network(marker), &dir, "test").await.unwrap();
+            let aside = opened.set_aside.clone().expect("set aside");
+            assert_eq!(
+                &std::fs::read(aside.join("wallet.bin")).unwrap(),
+                unreadable
+            );
+            assert_ne!(opened.wallet.address(), made);
+            drop(opened);
+            std::fs::remove_dir_all(&aside).unwrap();
+            std::fs::write(&keyfile, &saved).unwrap();
+        }
+        // Readable again, it is opened, not made: the same address.
+        let opened = open_keeping(network(""), &dir, "test", "kept")
+            .await
+            .unwrap();
+        assert_eq!(opened.wallet.address(), made);
+        assert!(opened.set_aside.is_none());
+        drop(opened);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

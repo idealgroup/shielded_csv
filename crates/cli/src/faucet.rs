@@ -135,7 +135,9 @@ enum FaucetCommand {
     /// Make the faucet's wallet in `[faucet] data_dir` if it has none, and
     /// print its address (hex), the `[genesis_deposit] recipient` of the
     /// network it is made for. Run it before that network first starts: the
-    /// wallet binds the genesis ledger.
+    /// wallet binds the genesis ledger. A keyfile there that cannot be opened
+    /// as this network's current-format wallet is refused and left as it is,
+    /// never set aside: it is the wallet the deposit pays.
     Address,
 }
 
@@ -1041,6 +1043,14 @@ fn data_dir(section: &FaucetSection) -> PathBuf {
 /// it has none: what the network's genesis deposit pays (`glass faucet
 /// address`). A wallet made here asks no service for a root, so it binds
 /// the genesis ledger: the network it is made for need not exist yet.
+///
+/// Unlike the faucet's own start, this never sets a wallet aside: a keyfile
+/// saved by an older version or made on another network is refused and left
+/// untouched. The answer is consensus configuration (`[genesis_deposit]
+/// recipient`), so a deploy asking it must get the address the deposit
+/// pays, or an error, never a new wallet's; moving the old wallet aside for
+/// a new network is a deliberate step of its own. It takes the faucet's
+/// data-directory lock, so it fails while the faucet runs.
 pub async fn address(network: Network, section: &FaucetSection) -> anyhow::Result<Address> {
     let offline = Network {
         vrpc: None,
@@ -1048,7 +1058,15 @@ pub async fn address(network: Network, section: &FaucetSection) -> anyhow::Resul
         validator_url: None,
         ..network
     };
-    let wallet = crate::own_wallet::open(offline, &data_dir(section), "faucet").await?;
+    let wallet = crate::own_wallet::open_keeping(
+        offline,
+        &data_dir(section),
+        "faucet",
+        "it is the wallet this network's genesis deposit pays (`[genesis_deposit] recipient`), \
+         so `glass faucet address` neither sets it aside nor makes another; for a new network, \
+         move the directory aside deliberately and run this again",
+    )
+    .await?;
     Ok(wallet.wallet.address())
 }
 

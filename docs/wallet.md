@@ -4178,7 +4178,12 @@ faucet is set up in this order:
    tip it starts at, and a node joining later is given block 1's DA height.
 2. Make the faucet's wallet: `glass faucet --config glass_coins.toml address`
    makes `<data_dir>/wallet/wallet.bin` if there is none, offline and bound to
-   the genesis ledger, and prints its address (hex).
+   the genesis ledger, and prints its address (hex). Run again, it prints the
+   same address. It never sets a wallet aside: a keyfile there saved by an
+   older version or made on another network is refused and left untouched,
+   since it is the wallet a deposit already pays; for a new network, move
+   `<data_dir>/wallet` aside deliberately first. It takes the faucet's lock,
+   so it fails while the faucet runs.
 3. Put that address and the amount in `[genesis_deposit]`, the same for
    every node and the faucet.
 4. Start the network; then start the faucet, which credits block 1.
@@ -4188,7 +4193,8 @@ network: its nodes need new data directories. A faucet that finds its
 wallet set aside (below) starts empty, since the deposit pays the old one.
 
 A keyfile format bump leaves that keyfile unreadable like every other wallet's;
-since it held demo coins only, the faucet then moves `<data_dir>/wallet` (the
+since it held demo coins only, the faucet's start (not `glass faucet address`,
+above) then moves `<data_dir>/wallet` (the
 token secret and its records with it, so tokens issued before no longer
 verify and every account may sign in again) to `<data_dir>/wallet.bak-<unix seconds>` and starts afresh,
 as the node does with a data directory it cannot resume (`Wallet::keyfile_is_older`),

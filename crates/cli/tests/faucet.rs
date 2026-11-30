@@ -1399,6 +1399,93 @@ async fn welcomes_queue_on_loopback_and_go_out_together() {
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
 }
 
+/// `glass faucet address` makes the faucet's wallet only where there is no
+/// keyfile, and prints the same address on every run. A keyfile it cannot
+/// open as this network's current-format wallet (an older format, another
+/// network's) is refused and left as it is: the deposit pays that wallet, so
+/// nothing is set aside and no other wallet made in its place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn faucet_address_never_sets_a_wallet_aside() {
+    let dir = std::env::temp_dir().join(format!("glass-faucet-address-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data_dir = dir.join("faucet");
+    // Bound, as a deployed network is, so that the marker is part of its
+    // identity.
+    let network = |marker: &str| Network {
+        marker: marker.into(),
+        unbound_for_testing: false,
+        ..offline_network()
+    };
+    let section = FaucetSection {
+        data_dir: Some(data_dir.clone()),
+        ..Default::default()
+    };
+    let made = glass_cli::faucet::address(network(""), &section)
+        .await
+        .unwrap();
+    let again = glass_cli::faucet::address(network(""), &section)
+        .await
+        .unwrap();
+    assert_eq!(made, again);
+    let keyfile = data_dir.join("wallet").join("wallet.bin");
+    let saved = std::fs::read(&keyfile).unwrap();
+    let entries = || -> Vec<_> {
+        let mut names: Vec<_> = std::fs::read_dir(&data_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = entries();
+
+    // Another network's: the same keys and settings under another marker.
+    let refused = glass_cli::faucet::address(network("5c06"), &section).await;
+    let message = format!("{:#}", refused.expect_err("another network's wallet"));
+    assert!(message.contains("was made on another network"), "{message}");
+    assert!(message.contains("genesis deposit pays"), "{message}");
+    assert_eq!(std::fs::read(&keyfile).unwrap(), saved);
+    assert_eq!(entries(), before);
+
+    // Any other error opening it (here a newer format) is refused just the
+    // same, changing nothing.
+    let mut newer = saved.clone();
+    newer[0] += 1;
+    std::fs::write(&keyfile, &newer).unwrap();
+    let refused = glass_cli::faucet::address(network(""), &section).await;
+    let message = format!("{:#}", refused.expect_err("a newer wallet"));
+    assert!(
+        message.contains("keyfile is not a valid wallet"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(&keyfile).unwrap(), newer);
+    assert_eq!(entries(), before);
+
+    // An older format's.
+    let mut older = saved.clone();
+    older[0] = 41; // Last incompatible format for a wallet without Lightning history.
+    std::fs::write(&keyfile, &older).unwrap();
+    let refused = glass_cli::faucet::address(network(""), &section).await;
+    let message = format!("{:#}", refused.expect_err("an older wallet"));
+    assert!(
+        message.contains("was saved by an older version"),
+        "{message}"
+    );
+    assert!(message.contains("genesis deposit pays"), "{message}");
+    assert_eq!(std::fs::read(&keyfile).unwrap(), older);
+    assert_eq!(entries(), before);
+
+    // Restored, it is read again: the same address.
+    std::fs::write(&keyfile, &saved).unwrap();
+    assert_eq!(
+        glass_cli::faucet::address(network(""), &section)
+            .await
+            .unwrap(),
+        made
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A keyfile format bump leaves the faucet's wallet unreadable. One saved by
 /// an older version is set aside, claims and all, and the faucet starts a
 /// fresh wallet, which the genesis deposit does not pay; one that is merely corrupt still stops it. All of it
