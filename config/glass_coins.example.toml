@@ -61,6 +61,19 @@ marker = "5c07"
 # block 1 is at scan_start_height, which must then be set.
 #genesis_deposit = { recipient = "<64 hex digits from glass faucet address>", amount = 2100000000000000 }
 
+# A file the node needs to start a new ledger. Unset, a node whose ledger
+# directory has no checkpoint starts a new ledger at the DA tip (or at
+# scan_start_height). That is right for a new network and wrong for a started
+# one: the new ledger passes every wallet's network check, since the genesis
+# deposit and block 1's DA height are not in the network identity, while it
+# holds none of their coins. Set, such a node starts only if this file holds
+# the network's nonce (64 lower-case hex digits, `nonce` above), and removes
+# it once the new ledger's first checkpoint is written, before serving. Any
+# other start without a checkpoint is refused (exit 65): a started network is
+# never started over, and a new one gets a new nonce. A stale file beside a
+# checkpointed ledger is removed at start-up. Needs a data_dir for the ledger.
+#ledger_start_permit = "/var/lib/glass-coins/ledger-start-permit"
+
 # Where the publisher puts its bundles on a Bitcoin DA (da = "mutinynet" or
 # "regtest"):
 # annex | witness. "annex" writes each bundle into the Taproot annex of one

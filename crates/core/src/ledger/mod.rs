@@ -798,6 +798,58 @@ impl Sidecar {
     }
 }
 
+/// Whether `dir` holds a ledger checkpoint: whether [`Ledger::open`] on it
+/// would resume a ledger ([`Ledger::has_checkpoint`]) rather than start a
+/// new one. It reads the sidecar alone and writes nothing, so a caller can
+/// decide before opening, which creates the directory and its files. A
+/// sidecar of another format is refused as [`Ledger::open`] refuses it.
+///
+/// The answer can be out of date by the time the caller opens: a caller
+/// that decided to resume opens with [`Ledger::open_resuming`], which
+/// requires the checkpoint from its own read of the sidecar.
+pub fn checkpoint_exists(dir: &Path) -> io::Result<bool> {
+    Ok(Sidecar::load(dir)?.consensus.is_some())
+}
+
+/// The error inside the [`io::ErrorKind::NotFound`] that
+/// [`Ledger::open_resuming`] (and [`crate::archive::Archive::open_resuming`])
+/// fails with when the directory holds no checkpoint: no sidecar, or one
+/// never checkpointed. Nothing was created or written.
+#[derive(Debug)]
+pub struct MissingCheckpoint {
+    /// The ledger directory.
+    pub dir: PathBuf,
+}
+
+impl std::fmt::Display for MissingCheckpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ledger at {} has no checkpoint to resume; nothing was created",
+            self.dir.display()
+        )
+    }
+}
+
+impl std::error::Error for MissingCheckpoint {}
+
+impl MissingCheckpoint {
+    /// Whether `error` is a [`Ledger::open_resuming`] that found no
+    /// checkpoint.
+    pub fn is(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
+}
+
+/// Whether an open may start a new ledger in a directory without a
+/// checkpoint ([`Ledger::open`]) or must resume one
+/// ([`Ledger::open_resuming`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenMode {
+    MayStart,
+    Resume,
+}
+
 /// Sync a directory, so a file renamed into it survives a crash: syncing the
 /// file alone persists its contents, not the directory entry pointing at it.
 /// Unix only; elsewhere a directory cannot be opened as a file.
@@ -995,25 +1047,50 @@ impl<I: SigilStore> Ledger<I> {
     ///
     /// A `config` outside `1 <= A <= B <= retention` is refused with
     /// `InvalidInput` before `dir` is read.
+    ///
+    /// A directory without a checkpoint starts a new ledger, at the genesis
+    /// root; [`Self::open_resuming`] refuses one instead.
     pub fn open(config: LedgerConfig, dir: PathBuf) -> io::Result<Self> {
+        Self::open_checked(config, dir, OpenMode::MayStart)
+    }
+
+    /// [`Self::open`] for a caller that decided to resume the ledger in
+    /// `dir`: the checkpoint is required by the same read of the sidecar the
+    /// ledger resumes from, so a directory that lost it after the decision
+    /// (or never had one) cannot start a new ledger instead. Without one it
+    /// fails, before creating or writing anything, with
+    /// [`io::ErrorKind::NotFound`] around a [`MissingCheckpoint`].
+    pub fn open_resuming(config: LedgerConfig, dir: PathBuf) -> io::Result<Self> {
+        Self::open_checked(config, dir, OpenMode::Resume)
+    }
+
+    fn open_checked(config: LedgerConfig, dir: PathBuf, mode: OpenMode) -> io::Result<Self> {
         config
             .check_bounds()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        Self::open_unchecked(config, dir)
+        Self::open_unchecked(config, dir, mode)
     }
 
     /// Disk-backed counterpart of [`Self::new_for_testing`].
     #[cfg(any(test, feature = "testing"))]
     pub fn open_for_testing(config: LedgerConfig, dir: PathBuf) -> io::Result<Self> {
-        Self::open_unchecked(config, dir)
+        Self::open_unchecked(config, dir, OpenMode::MayStart)
     }
 
-    fn open_unchecked(config: LedgerConfig, dir: PathBuf) -> io::Result<Self> {
+    fn open_unchecked(config: LedgerConfig, dir: PathBuf, mode: OpenMode) -> io::Result<Self> {
         assert!(
             config.retention >= config.consensus.uniqueness_window,
             "retention must cover at least the consensus window"
         );
         let mut sidecar = Sidecar::load(&dir)?;
+        // The one read that decides whether this open resumes: `checkpointed`
+        // below is the same fact. Nothing has been created or written yet.
+        if mode == OpenMode::Resume && sidecar.consensus.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                MissingCheckpoint { dir },
+            ));
+        }
         if let Some(saved) = sidecar.consensus
             && let Err(mismatch) = config.consensus.same_as(&saved)
         {
@@ -6115,6 +6192,64 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         let reopened = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
         assert_eq!(reopened.history_leaf_count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `open_resuming` opens a checkpointed directory as `open` does, and
+    /// refuses one without a checkpoint (missing, empty, or holding a
+    /// ledger's files but no sidecar) before creating or writing anything.
+    #[test]
+    fn opening_to_resume_requires_the_checkpoint_and_creates_nothing_without_it() {
+        let dir = std::env::temp_dir().join(format!("scsv_open_resuming_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = sequenced_config(8);
+        let refused = |dir: &Path| {
+            let Err(error) = Ledger::<Archival>::open_resuming(config, dir.to_path_buf()) else {
+                panic!("resuming a directory without a checkpoint must fail");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            assert!(MissingCheckpoint::is(&error), "{error}");
+            let Err(error) = crate::archive::Archive::open_resuming(
+                LedgerConfig {
+                    retention: u32::MAX,
+                    ..config
+                },
+                dir.to_path_buf(),
+            ) else {
+                panic!("resuming an archive without a checkpoint must fail");
+            };
+            assert!(MissingCheckpoint::is(&error), "{error}");
+        };
+        let entries = |dir: &Path| {
+            let mut names = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+
+        refused(&dir);
+        assert!(!dir.exists());
+        std::fs::create_dir_all(&dir).unwrap();
+        refused(&dir);
+        assert!(entries(&dir).is_empty());
+        // A ledger opened but never checkpointed: its files, no sidecar.
+        drop(Ledger::<Archival>::open(config, dir.clone()).unwrap());
+        let files = entries(&dir);
+        assert!(!dir.join(SIDECAR_FILE).exists());
+        refused(&dir);
+        assert_eq!(entries(&dir), files);
+
+        let mut ledger = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        ledger.checkpoint().unwrap();
+        drop(ledger);
+        let resumed = Ledger::<Archival>::open_resuming(config, dir.clone()).unwrap();
+        assert!(resumed.has_checkpoint());
+        let (root, leaves) = (resumed.root(), resumed.history_leaf_count());
+        drop(resumed);
+        let opened = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        assert_eq!((opened.root(), opened.history_leaf_count()), (root, leaves));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

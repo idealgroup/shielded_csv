@@ -180,6 +180,40 @@ or an incompatible version. `glass node` exits with status 65 when it refuses
 its data directory this way, so a supervisor can tell "re-sync into a fresh
 directory" from other startup failures; the demo deploy does exactly that.
 
+A directory with no checkpoint (no `state.bin`) is the other case: `glass
+node` starts a new ledger there, at the DA tip or at `scan_start_height`.
+For a network wallets already hold coins on, that is wrong. The new ledger
+passes their network check, since the genesis deposit and block 1's DA
+height are not in the [network identity](#network-identity), yet holds none
+of their coins. A node configured with `ledger_start_permit = "<file>"`
+therefore starts a new ledger only when that file holds the network's
+nonce (64 lower-case hex digits). The check runs before anything is written
+into the data directory, against the one directory the node opens its
+ledger in (the first `data_dir` of `[archive]`, `[vrpc]`, `[publisher]`),
+and reads the sidecar as `Ledger::open` would (`ledger::checkpoint_exists`).
+Without the file, or with another nonce or none in it, the node exits 65
+and writes nothing. That read only decides; the open enforces. A node that
+found a checkpoint opens its ledger with `Ledger::open_resuming` (or
+`Archive::open_resuming`), which requires the checkpoint from the one read
+of the sidecar it resumes from, before it creates or writes anything, and
+the node opens its ledger before any other file of its own in the
+directory. So a ledger lost between the decision and the open (its
+directory or its `state.bin` removed) exits 65 too, leaving no `state.bin`,
+and the next start finds no checkpoint and needs a permit. A publisher on a
+Bitcoin DA creates its empty `da-publications.json` before the ledger is
+opened; it holds no checkpoint, so that start is refused the same way. With it, the node writes the new ledger's first
+checkpoint, then removes the file and syncs its directory, all before it
+publishes or serves. A permit is used once, so a later loss of the ledger is
+refused instead of started over: a new network is started by its deploy
+under a new nonce. A permit found beside a checkpointed ledger, left by a
+crash between the checkpoint and its removal, is removed at start-up. A
+permit that cannot be removed stops the node (status 1), so none stays
+valid under a serving node. The key needs a `data_dir`; unset, as on
+development, test and staging nodes, a directory without a checkpoint
+starts a new ledger as before. A node whose directory is set aside after a
+status-65 refusal also starts with no checkpoint, so under the key that
+re-sync needs a permit too.
+
 A disk-backed ledger keeps the history tree's complete nodes in completion
 order (`history/`), the archival sigil
 log (`sigils`, `sigil_blocks`), and the retained blocks (`blocks.<n>.log`,

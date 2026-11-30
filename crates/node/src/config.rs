@@ -66,6 +66,12 @@ pub struct Config {
     /// The network's genesis deposit, a consensus setting like `A` and `B`
     /// that every node and the faucet read ([`Config::genesis_deposit`]).
     pub genesis_deposit: Option<GenesisDepositSection>,
+    /// A file the node needs to start a new ledger: with it set, a node
+    /// whose ledger directory has no checkpoint starts only if the file
+    /// holds this network's nonce (64 lower-case hex digits), and removes it
+    /// once the new ledger's first checkpoint is written. Unset, a node
+    /// starts a new ledger whenever its directory has none.
+    pub ledger_start_permit: Option<PathBuf>,
     #[serde(default)]
     pub publisher: PublisherSection,
     #[serde(default)]
@@ -884,6 +890,8 @@ mod tests {
         assert_eq!(shipped.da.as_deref(), Some("memory"));
         assert_eq!(shipped.marker.as_deref(), Some("5c07"));
         assert_eq!(shipped.scan_start_height, None);
+        // A development node starts a new ledger without a permit.
+        assert!(shipped.ledger_start_permit.is_none());
         // The default node runs all five services, verified (the pinned
         // demo validator is active — one in-process node can serve its own
         // proofs).
@@ -1008,6 +1016,7 @@ mod tests {
         assert!(full.faucet.data_dir.is_some());
         assert!(full.genesis_deposit.is_some());
         assert!(full.nonce.is_some());
+        assert!(full.ledger_start_permit.is_some());
         assert!(full.faucet.amount.is_some());
         assert!(full.faucet.courier.is_some());
         assert!(full.faucet.campaign_start.is_some());
