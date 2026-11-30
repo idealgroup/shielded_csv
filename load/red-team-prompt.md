@@ -79,6 +79,19 @@ availability:
   1,000; the web server verifies ALTCHA proof-of-work on Node's one thread;
   `/welcome-status` 100 lookups per IP per 10 minutes, a 10,000-entry
   replay cache shared by all.
+- **Names service** (`crates/cli/src/names.rs`, served by `glass faucet`
+  under `/names` when its config has `[names]`). It binds X handles to
+  wallets and escrows tips to handles no wallet has registered. A
+  registered handle holds at most `max_bundles` (50) payment addresses
+  uploaded by its owner's wallet. `POST /names/lookup {handle, network}` is
+  unauthenticated and hands one of them out for good, durably (an append to
+  `used.bin` and a registry write); with none left it answers `503
+  exhausted`. The owner's wallet tops the handle up only while it is open,
+  on its tip checks (every 20 s in the web app). A sender that already
+  holds an address for the handle tips without a lookup. `/names/key` takes
+  no address. The per-address limits charge a lookup as a write (2/s,
+  burst 30) and a key as a read. Escrows: at most 100 per handle and
+  10,000 in all, then `429 full`; each needs a credited coin.
 
 Known and accepted (measure them, mark them known, do not rediscover them as
 new): courier posts and backup uploads are unpriced, so many addresses can
@@ -141,11 +154,23 @@ Each entry is a hypothesis to confirm or refute with numbers. Add your own.
 17. Web app: CPU of ALTCHA verification and `/create` on Node's single
     thread; whether a spoofed `X-Forwarded-For` counts when the server is
     reached without Caddy.
+18. Names: drain a handle's addresses. 50 lookups take all of a registered
+    handle's addresses, so every new tipper gets `503 exhausted` ("has no
+    unique address available for your tip"). How fast from one address
+    (the burst covers 30 at once) and from a few? How fast does an online
+    owner's top-up refill it, and can a drainer keep up with it? What does
+    each refill cost the owner: addresses issued for good, which its wallet
+    then collects from (`POST /list` batches growing)? Lookups of
+    unregistered handles answer `404`: can registered handles be
+    enumerated and all drained? Also fill a handle's 100 escrows, or the
+    10,000 in all, with the smallest coins the faucet hands out, so that
+    tips to unregistered handles are refused. Test against a local faucet
+    with `[names]` and a stubbed X sign-in, never the real X.
 
 **Host and chain (reason, do not execute against real networks)**
-18. Disk: courier store, backups, `bundles.jsonl`, logs; what fills first
+19. Disk: courier store, backups, `bundles.jsonl`, logs; what fills first
     and what happens to the ledger's fsyncs when the disk is full.
-19. DA: a Bitcoin backend that is slow or rate-limits the scanner; fee
+20. DA: a Bitcoin backend that is slow or rate-limits the scanner; fee
     spikes that delay bundle confirmation; anyone copying bundles into
     later blocks.
 
