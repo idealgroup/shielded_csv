@@ -1778,7 +1778,7 @@ for (const replacement of ["identity", "generation"]) {
         await app.click("Send");
         assert.equal(Boolean(app.button("Change the payment to old-payee…old-payee")), false, "the previous wallet lifetime's payment must not be restored");
         assert.ok(app.button("Contact"));
-        assert.ok(app.button("Latest sends"), "the replacement starts on the landing");
+        assert.ok(app.button("Recently Sent"), "the replacement starts on the landing");
       } finally { await app.close(); }
     });
   }
@@ -2256,7 +2256,7 @@ test("real App: replacing a queued payee in Send preserves the original queue it
     await app.activate("wallet-a");
     await app.click("Queued payment"); await app.click("Send again");
     await app.click("Remove the payment to payee…payee");
-    assert.ok(app.button("Latest sends"), "the landing");
+    assert.ok(app.button("Recently Sent"), "the landing");
     await app.payTo("other-payee"); await app.amountKey("3");
     await app.click("Slide to send"); await app.click("Activity");
     assert.deepEqual(paid, [{ to: "other-payee", amount: 3 }]);
@@ -2287,7 +2287,7 @@ for (const batch of [false, true]) {
       assert.equal(Boolean(app.button("Change the payment to alice…alice")), false,
         "a saved queue intent cannot also remain as an independently sendable draft");
       assert.ok(app.button("Contact"));
-      assert.ok(app.button("Latest sends"), "back to the landing, with no payee");
+      assert.ok(app.button("Recently Sent"), "back to the landing, with no payee");
       refusing = false;
       for (const _ of saved) {
         await app.click("Activity"); await app.click("Queued payment"); await app.click("Send again");
@@ -2329,7 +2329,7 @@ test("real App: Queue takes a refused payment at the amount its draft was change
     await app.click("Send");
     assert.equal(Boolean(app.button("Change the payment to alice…alice")), false,
       "an edited draft entry cannot stay behind as a second payment of the same intent");
-    assert.ok(app.button("Latest sends"), "back to the landing, with no payee");
+    assert.ok(app.button("Recently Sent"), "back to the landing, with no payee");
   } finally { await app.close(); }
 });
 
@@ -2378,7 +2378,7 @@ for (const replacement of [{ address: "carol", amount: 3 }, { address: "alice", 
           await app.click("Send");
           assert.equal(Boolean(app.button("Change the payment to alice…alice")), false,
             "even a failed durable save transfers the intent out of its source draft");
-          assert.ok(app.button("Latest sends"), "back to the landing, with no payee");
+          assert.ok(app.button("Recently Sent"), "back to the landing, with no payee");
         } else {
           await app.click("Send");
           await app.click("Remove the payment to alice…alice");
@@ -2516,7 +2516,7 @@ test("real App: an unreadable Queue baseline preserves a newer draft until a fre
     assert.deepEqual(saved.map(({ address, amount }) => ({ address, amount })).sort((a, b) => a.address.localeCompare(b.address)),
       [{ address: "alice", amount: 4 }, { address: "bob", amount: 1 }, { address: "carol", amount: 1 }], "retry uses the fresh revision while retaining the predecessor's independent payee");
     await app.click("Send");
-    assert.ok(app.button("Latest sends"), "back to the landing, with no payee");
+    assert.ok(app.button("Recently Sent"), "back to the landing, with no payee");
     assert.equal(app.button("Payment to alice…alice"), undefined, "successful queueing consumes the source only once");
   } finally { app.recover(); await app.settle(() => { finishSave?.(); releaseSecond(); }); await app.close(); }
 });
@@ -3271,12 +3271,12 @@ test("real App: My contact shows the wallet's public card, and a new card needs 
     }
     await app.click("My contact");
     assert.ok(app.host.querySelector('[role="dialog"][aria-label="My contact"]'));
-    assert.ok(app.button("Latest sends"), "Send stays mounted behind it");
+    assert.ok(app.button("Recently Sent"), "Send stays mounted behind it");
     assert.ok(app.button("Copy"), "the card's Copy is under its code");
     assert.equal(JSON.stringify(app.contactCalls.map(c => c.name)), '["publicCard"]');
     await app.click("Close my contact");
     assert.equal(app.host.querySelector('[role="dialog"]'), null, "Escape closes it");
-    assert.ok(app.button("Latest sends"), "returns to Send");
+    assert.ok(app.button("Recently Sent"), "returns to Send");
     await app.click("My contact");
     await app.click("New card");
     assert.equal(app.contactCalls.some(c => c.name === "rotatePublicCard"), false, "replacing a card the world holds asks first");
@@ -3286,7 +3286,7 @@ test("real App: My contact shows the wallet's public card, and a new card needs 
     assert.ok(app.host.querySelector('[role="dialog"]'), "its buttons leave it open");
     await app.settle(() => app.host.querySelector('[role="dialog"]').click());
     assert.equal(app.host.querySelector('[role="dialog"]'), null, "a tap outside the code and its buttons closes it");
-    assert.ok(app.button("Latest sends"));
+    assert.ok(app.button("Recently Sent"));
   } finally { await app.close(); }
 });
 
@@ -5071,7 +5071,7 @@ test("real App: Gift QR opens with Copy and Share after funding returns the link
     assert.deepEqual([...page.querySelectorAll("button")].map((b) => b.textContent).filter((t) => ["Copy", "Share", "Take back"].includes(t)), ["Copy", "Share", "Take back"], "Copy, Share and Take back under it");
     await app.settle(() => page.click());
     assert.ok(!app.giftCard(), "a tap outside its actions closes it");
-    assert.ok(app.button("Latest sends"), "back to Send's landing");
+    assert.ok(app.button("Recently Sent"), "back to Send's landing");
     app.wallet.fundedGifts = [`addr-${secret}`];
     await app.emit();
     await app.click("Show the gift of ₿ 5");

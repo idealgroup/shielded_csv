@@ -782,7 +782,7 @@ test("Send: the landing lists the latest sends as given, newest first, each with
     assert.match(rows[1].textContent, /^Gift link1 hr ago₿ 6/, "a gift: its amount with no sign");
     assert.ok(!rows[1].querySelector(".text-red-600"), "nor red");
     assert.ok(app.button("Gift").compareDocumentPosition(box) & window.Node.DOCUMENT_POSITION_FOLLOWING, "under the four buttons");
-    assert.equal(app.button("Latest sends").disabled, false);
+    assert.equal(app.button("Recently Sent").disabled, false);
   } finally { await app.close(); }
 });
 
@@ -790,7 +790,7 @@ test("Send: with no sends yet the latest sends say so and do not open", async ()
   const app = await harness();
   try {
     assert.match(app.landing().textContent, /No payments yet/);
-    assert.equal(app.button("Latest sends").disabled, true);
+    assert.equal(app.button("Recently Sent").disabled, true);
   } finally { await app.close(); }
 });
 
@@ -813,7 +813,7 @@ test("Send: a latest payment's tap opens Send again for it, and a gift's opens i
 test("Send: the latest sends open over the whole card, as Request's open requests do, with Back under them", async () => {
   const app = await harness({ props: { recent: LATEST } });
   try {
-    await app.click("Latest sends");
+    await app.click("Recently Sent");
     assert.ok(!app.landing(), "the landing makes way");
     for (const label of ["Gift", "Paste", "Scan", "Contact"]) assert.ok(!app.button(label), `no ${label}`);
     assert.ok(!app.button("Send settings"), "nor the gear");
@@ -821,7 +821,7 @@ test("Send: the latest sends open over the whole card, as Request's open request
     await app.click("Show the gift of ₿ 6");
     assert.ok(document.body.querySelector("[data-gift-qr]"), "a gift's code opens from there too");
     await app.click("Close gift");
-    await app.click("Back to Send");
+    await app.click("Close extended view");
     assert.ok(app.landing(), "Back to the landing");
   } finally { await app.close(); }
 });
@@ -1329,7 +1329,7 @@ test("Send: a paste's message on the landing is the latest sends' first row, the
     const alert = app.host.querySelector('[role="alert"]');
     assert.equal(alert.textContent, "Nothing to paste: copy a payment request first");
     assert.ok(app.landing().contains(alert), "in the latest sends' box");
-    assert.ok(alert.compareDocumentPosition(app.button("Latest sends")) & window.Node.DOCUMENT_POSITION_FOLLOWING, "its first row, over its heading");
+    assert.ok(alert.compareDocumentPosition(app.button("Recently Sent")) & window.Node.DOCUMENT_POSITION_FOLLOWING, "its first row, over its heading");
     assert.equal(app.host.querySelectorAll('[role="alert"]').length, 1, "and nowhere else");
     assert.ok(landing.firstElementChild === tiles, "no message box over the buttons");
     assert.equal(landing.children.length, children, "nothing added beside the box");

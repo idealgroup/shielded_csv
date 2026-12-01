@@ -3684,8 +3684,9 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         {choiceRows}
         <button type="button" onClick={() => setLatestOpen(true)} disabled={!recent.length}
           className={`${rowButton} h-10 shrink-0 justify-between border-b border-black px-3.5 dark:border-white`} style={tapStyle}>
-          <span className="truncate text-[14px] font-semibold">Latest sends</span>
-          {recent.length > 0 && <Icon path={CHEVRON_RIGHT_ICON} className="size-[20px] shrink-0" />}
+          <span className="truncate text-[14px] font-semibold">Recently Sent</span>
+          {/* The box opens upward over the card: chevrons up. */}
+          {recent.length > 0 && <Icon path={EXPAND_ICON} className="size-[20px] shrink-0 rotate-180" />}
         </button>
         {latestRows}
       </div>
@@ -3896,7 +3897,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         {shown === "amount" && !giftReview && latestOpen && !settings && (
           <Slide key="latest" dir={side} className="flex min-h-0 flex-1 flex-col gap-2">
             <BoxFrame view="latest">{latestRows}</BoxFrame>
-            <FootButton icon={CHEVRON_LEFT_ICON} label="Back to Send" onClick={() => setLatestOpen(false)}>Back</FootButton>
+            <FootButton icon={EXPAND_ICON} label="Close extended view" onClick={() => setLatestOpen(false)}>Close extended view</FootButton>
           </Slide>
         )}
         {shown === "amount" && !giftReview && !latestOpen && !settings && (
