@@ -4569,6 +4569,7 @@ function MessageBox({ value, onChange }) {
 // settings in the card. Copy, Share and the code give a link that opens Send
 // with the request.
 // `shown`: the request asked on show, or null for the any-amount one.
+// `onCloseCode`: where closing the code goes instead of back to the pad.
 // Whether Request offers a message with a request (the pad's message box).
 // Off for now: a new request carries none, while one made with a message
 // keeps it, and the rest of the wallet reads it as before.
@@ -4577,7 +4578,7 @@ const REQUEST_MESSAGES = false;
 // Share or Copy sits in the bottom one.
 const CARD_PAD = 36;
 
-export function RequestPanel({ request, shown, checked = null, book, price, balance = null, header, onToggles, onFull, initialMode, contact = null, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, acceptCards, actions, onAsk, faucet, viewRef, name = null }) {
+export function RequestPanel({ request, shown, checked = null, book, price, balance = null, header, onToggles, onFull, initialMode, onCloseCode, contact = null, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, acceptCards, actions, onAsk, faucet, viewRef, name = null }) {
   // A tab that has started to leave names no request on show.
   const present = useIsPresent();
   const active = useRef(false);
@@ -4889,7 +4890,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
       {createPortal(
         <AnimatePresence>
           {present && view === "show" && mode === "qr" && (
-            <FullscreenCard key="request-code" label="Request QR code" onClose={() => setView("pad")}>
+            <FullscreenCard key="request-code" label="Request QR code" onClose={onCloseCode ?? (() => setView("pad"))}>
               <div className="flex shrink-0 flex-col items-center gap-1 pb-4">
                 <span className="text-[44px] font-semibold leading-none tracking-tight">{askedAmount ? formatBtc(askedAmount) : "Any amount"}</span>
                 <span className="h-5 text-[14px]">{askedAmount ? formatUsd(askedAmount, price) || "" : ""}</span>
@@ -9420,6 +9421,8 @@ export function App() {
                         book={book}
                         price={price}
                         initialMode={requestInitialMode}
+                        // A request's code opened from Activity's row closes back to Activity.
+                        onCloseCode={requestInitialMode === "qr" ? () => showTab("activity") : undefined}
                         contact={requestContact}
                         header={requestTop}
                         onFull={setRequestFull}
