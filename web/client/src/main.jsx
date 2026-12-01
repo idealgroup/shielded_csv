@@ -1733,6 +1733,17 @@ function ContactsButton({ on, disabled, onClick }) {
   return <FrameButton icon={CONTACTS_ICON} label="Contacts" hintText={on ? "Close your contacts" : "Show your contacts"} hintId="contacts-hint" pressed={on} disabled={disabled} onClick={onClick} />;
 }
 
+// What Send's or Request's contacts and settings toggles show and do, told
+// to the App (`report`), which renders the one ContactsButton and the one
+// SettingsToggle of the frame for whichever tab is on show.
+function useFrameToggles(report, { contactsOn, contactsDisabled = false, settingsOn, settingsDisabled = false }, onContacts, onSettings) {
+  const handlers = useRef(null);
+  handlers.current = { onContacts, onSettings };
+  useLayoutEffect(() => {
+    report?.({ contactsOn, contactsDisabled, settingsOn, settingsDisabled, contacts: () => handlers.current.onContacts(), settings: () => handlers.current.onSettings() });
+  }, [report, contactsOn, contactsDisabled, settingsOn, settingsDisabled]);
+}
+
 // My contact, over the whole screen: the card's code with Copy and New card,
 // nothing else. A tap anywhere but those three, or Escape, closes it, back to
 // whatever was on show.
@@ -1925,16 +1936,15 @@ function undecideSendDraft(saved) {
 // has a tip service, the
 // row's switch turns it to Tip on X, a tip of the pad's amount to an X
 // handle (`TipRow`). The row above the tab bar (`foot`, asked for with
-// `onFoot`) holds Back in the picker. The contacts toggle beside the tab bar
-// (`contactsSlot`) opens the picker and goes Back from it; the settings
-// toggle beside the Explorer link (`settingsSlot`) puts the settings in the
-// card's place: whether a payment to a payee that is no contact carries
-// this wallet's card.
+// `onFoot`) holds Back in the picker. The frame's contacts toggle (told with
+// `onToggles`) opens the picker and goes Back from it; its settings toggle
+// puts the settings in the card's place: whether a payment to a payee that
+// is no contact carries this wallet's card.
 // The payments scheduled when Send last closed (`draft`, a ref the App
 // keeps) come back, unless Send opens with a request of its own.
 // Send's refusal once the wallet it was opened for is no longer the one open.
 const SEND_WALLET_REPLACED = "This wallet was replaced: close Send and review the payment again";
-function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, draft, balance, price, header, onFull, foot, contactsSlot, settingsSlot, onFoot, book, nameAtMailbox, actions, faucet, onSend, onRequest, onGift, gifts = [], onTakeBackGift, onGiftLink, onDone, onUnlocked, onTipBatch, tipped = [], profiles = {} }) {
+function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, draft, balance, price, header, onFull, foot, onToggles, onFoot, book, nameAtMailbox, actions, faucet, onSend, onRequest, onGift, gifts = [], onTakeBackGift, onGiftLink, onDone, onUnlocked, onTipBatch, tipped = [], profiles = {} }) {
   const reduced = useReducedMotion();
   // The wallet the screen shows.
   const walletView = useWalletView();
@@ -3724,6 +3734,24 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const toggles = (mode === "amount" || mode === "to" || mode === "link") && !start.withdraw;
   const picking = mode === "to" && !start.withdraw && !settings;
   const back = () => (listed.length ? pick(listed[listed.length - 1].i) : go("amount"));
+  useFrameToggles(
+    onToggles,
+    { contactsOn: picking, contactsDisabled: !toggles, settingsOn: settings, settingsDisabled: !toggles || giftFunding },
+    () => {
+      if (picking) return back();
+      setPanel({ view: "list" });
+      setTyping(false);
+      setSettings(false);
+      if (mode !== "to") go("to");
+    },
+    () => {
+      cancelRead();
+      cancelGift();
+      setPanel({ view: "list" });
+      setTyping(false);
+      setSettings(!settings);
+    },
+  );
   const chooseContact = (filter, inline = true) => (
     <ContactRows inline={inline} bottomDivider contacts={contacts.filter(c => c.name.toLowerCase().includes(filter))}
       allContacts={contacts} introductions={filter ? [] : book.introductions} sent={book.sent}
@@ -3869,37 +3897,6 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
             )}
           </AnimatePresence>,
           foot,
-        )}
-      {contactsSlot &&
-        createPortal(
-          <ContactsButton
-            on={picking}
-            disabled={!toggles}
-            onClick={() => {
-              if (picking) return back();
-              setPanel({ view: "list" });
-              setTyping(false);
-              setSettings(false);
-              if (mode !== "to") go("to");
-            }}
-          />,
-          contactsSlot,
-        )}
-      {settingsSlot &&
-        createPortal(
-          <SettingsToggle
-            on={settings}
-            label="Send settings"
-            disabled={!toggles || giftFunding}
-            onClick={() => {
-              cancelRead();
-              cancelGift();
-              setPanel({ view: "list" });
-              setTyping(false);
-              setSettings(!settings);
-            }}
-          />,
-          settingsSlot,
         )}
       <AnimatePresence initial={false} mode="popLayout" custom={side}>
         {(mode === "amount" || mode === "link") && settings && (
@@ -4607,7 +4604,7 @@ const REQUEST_MESSAGES = false;
 // Share or Copy sits in the bottom one.
 const CARD_PAD = 36;
 
-export function RequestPanel({ request, shown, checked = null, book, price, balance = null, header, contactsSlot, settingsSlot, onFull, initialMode, contact = null, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, acceptCards, actions, onAsk, onPay, faucet, viewRef, name = null }) {
+export function RequestPanel({ request, shown, checked = null, book, price, balance = null, header, onToggles, onFull, initialMode, contact = null, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, acceptCards, actions, onAsk, onPay, faucet, viewRef, name = null }) {
   // A tab that has started to leave names no request on show.
   const present = useIsPresent();
   const active = useRef(false);
@@ -4807,10 +4804,9 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
   const welcomedAgo = faucet?.welcomed ? timeAgo(faucet.welcomed) : "";
   const faucetRow = faucet ? { first: faucetPays(faucet), line: faucetLine({ ...faucet, welcomedAgo }) } : null;
 
-  // The contacts toggle beside the tab bar (`contactsSlot`): contacts mode,
-  // or back to QR mode's pad; the settings toggle beside the Explorer link
-  // (`settingsSlot`). `onFoot` says whether Request is off the pad of a
-  // contact asked, where a notice may show.
+  // The frame's contacts toggle (told with `onToggles`): contacts mode, or
+  // back to QR mode's pad; and its settings toggle. `onFoot` says whether
+  // Request is off the pad of a contact asked, where a notice may show.
   const settingsOn = view === "settings";
   const inContacts = mode === "contacts";
   const toggleContacts = () => {
@@ -4821,6 +4817,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
     // Back to QR mode is back to its pad, not the code.
     setView(inContacts ? "pad" : "show");
   };
+  useFrameToggles(onToggles, { contactsOn: inContacts, settingsOn }, toggleContacts, gear);
   const offPad = !(view === "pad" && picked);
   useEffect(() => onFoot(offPad), [offPad]);
   // The contacts and the settings take the top section's room as well.
@@ -4880,8 +4877,6 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
           </AnimatePresence>,
           header,
         )}
-      {contactsSlot && createPortal(<ContactsButton on={inContacts} onClick={toggleContacts} />, contactsSlot)}
-      {settingsSlot && createPortal(<SettingsToggle on={settingsOn} onClick={gear} />, settingsSlot)}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden">
         {error && view !== "pad" && view !== "show" && <p role="alert" className="shrink-0 px-3 py-2 text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
         <AnimatePresence initial={false} mode="popLayout" custom={turn}>
@@ -6840,10 +6835,12 @@ export function App() {
   // Whether Send or Request is off its pad, where a notice may show.
   const sendHasFoot = sendFooterMode === "actions" || sendFooterMode === "picker" || sendFooterMode === "scan";
   const sendFootRow = sendFooterMode === "picker" || sendFooterMode === "scan";
-  // Where Send and Request put their contacts toggle (beside the tab bar)
-  // and their settings toggle (beside the Explorer link).
-  const [contactsSlot, setContactsSlot] = useState(null);
-  const [settingsSlot, setSettingsSlot] = useState(null);
+  // What Send's and Request's contacts and settings toggles show and do
+  // (`useFrameToggles`), for the frame's one ContactsButton and one
+  // SettingsToggle.
+  const [frameToggles, setFrameToggles] = useState({});
+  const sendToggles = useCallback((t) => setFrameToggles((all) => ({ ...all, send: t })), []);
+  const requestToggles = useCallback((t) => setFrameToggles((all) => ({ ...all, request: t })), []);
   const [requestHasFoot, setRequestHasFoot] = useState(true);
   const [failure, setFailure] = useState(null);
   const [metadataFailures, setMetadataFailures] = useState({});
@@ -9220,6 +9217,20 @@ export function App() {
   // My contact, beside the tab bar on every tab and in its style: its
   // card, fullscreen.
   const myContactButton = <MyContactButton onOpen={() => setCardOwner({ view: walletView })} />;
+  // The frame's contacts and settings toggles, the same two on every tab:
+  // Activity's own, or what Send or Request told (`frameToggles`).
+  const shownToggles =
+    tab === "activity"
+      ? {
+          contactsOn: activityView === "contacts",
+          settingsOn: activitySettings,
+          contacts: () => {
+            setActivityView(activityView === "contacts" ? "history" : "contacts");
+            people.setPanel({ view: "list" });
+          },
+          settings: () => setActivityView(activitySettings ? "history" : "settings"),
+        }
+      : frameToggles[tab];
 
   const renderSend = (inActivity) => (
     <SendFlow
@@ -9231,8 +9242,7 @@ export function App() {
       header={sendTop}
       onFull={inActivity ? undefined : setSendFull}
       foot={!inActivity && sendFootRow ? sendFoot : null}
-      contactsSlot={inActivity ? null : contactsSlot}
-      settingsSlot={inActivity ? null : settingsSlot}
+      onToggles={inActivity ? undefined : sendToggles}
       onFoot={inActivity ? undefined : setSendFooterMode}
       book={book}
       nameAtMailbox={nameAtMailbox}
@@ -9316,25 +9326,14 @@ export function App() {
               dir={shift}
               onSelect={selectTab}
               action={myContactButton}
-              contacts={
-                tab === "activity" ? (
-                  <ContactsButton
-                    on={activityView === "contacts"}
-                    onClick={() => {
-                      setActivityView(activityView === "contacts" ? "history" : "contacts");
-                      people.setPanel({ view: "list" });
-                    }}
-                  />
-                ) : (
-                  <div ref={(el) => el && setContactsSlot(el)} className="contents" />
-                )
-              }
+              contacts={<ContactsButton on={!!shownToggles?.contactsOn} disabled={!shownToggles || shownToggles.contactsDisabled} onClick={() => shownToggles.contacts()} />}
               settings={
-                tab === "activity" ? (
-                  <SettingsToggle on={activitySettings} onClick={() => setActivityView(activitySettings ? "history" : "settings")} />
-                ) : (
-                  <div ref={(el) => el && setSettingsSlot(el)} className="contents" />
-                )
+                <SettingsToggle
+                  on={!!shownToggles?.settingsOn}
+                  label={tab === "send" ? "Send settings" : "Request settings"}
+                  disabled={!shownToggles || shownToggles.settingsDisabled}
+                  onClick={() => shownToggles.settings()}
+                />
               }
               full={tab === "activity" ? activityView === "contacts" || activitySettings : tab === "request" ? requestFull : sendFull}
               foot={tab === "send" && sendFootRow ? <div ref={(el) => el && setSendFoot(el)} className="contents" /> : null}
@@ -9501,8 +9500,7 @@ export function App() {
                         contact={requestContact}
                         header={requestTop}
                         onFull={setRequestFull}
-                        contactsSlot={contactsSlot}
-                        settingsSlot={settingsSlot}
+                        onToggles={requestToggles}
                         onFoot={setRequestHasFoot}
                         onCreate={createRequest}
                         onReveal={revealHeld}
