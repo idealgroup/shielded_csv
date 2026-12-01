@@ -523,27 +523,21 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     faucetNavigate: url => { faucetNavigations.push(url); }, faucetPage: () => faucetPage, session: tabSession, faucetState: () => faucetHook,
     // The faucet's status, read once the page is up.
     async faucetStatus(status) { await act(async () => { showOffers(offers => ({ ...offers, status })); await tick(); }); },
-    // A kept payment's row opens its Edit ("Change the payment to …") and
-    // Remove ("Remove the payment to …"): until it is opened, the row stands
-    // for them, and clicking one opens the row first.
-    // Send's first payee: a contact's row opens its Send ("Send to …"),
-    // Request and Edit; another payee: a tap ("Pay …") picks it at once.
-    // "Pay …" stands for either.
-    // Send's picker opens from To ("Choose who to pay"), which "Contact"
-    // stands for; Back closes it ("Close contact picker"); + on the pad is
-    // "Add another payment" ("Add another payee"). Request's code is copied
-    // by Copy ("Copy link"), and a tap on the requested amount over it opens
-    // the pad ("Add amount", "Edit amount").
+    // A kept payment's row puts it on the pad ("Change the payment to …"
+    // stands for it); its bin is "Remove the payment to …".
+    // Send's Contact, on its landing, lists the contacts, a tap ("Pay …")
+    // picking one at once, as + at the foot of the payments ("Add another
+    // payee") does; Back under the list is "Close contact picker". In the
+    // contact book a contact's row opens its Send ("Send to …"), which "Pay
+    // …" stands for there. Request's code is copied by Copy ("Copy link"),
+    // and a tap on the requested amount over it opens the pad ("Add amount",
+    // "Edit amount").
     button(label) {
       // Request's code is over the whole screen, portalled out of the host.
       const code = this.card();
       const find = (name) => [...host.querySelectorAll("button"), ...(code?.querySelectorAll("button") ?? [])].find(button => button.getAttribute("aria-label") === name || button.textContent === name);
-      const alias = { Contact: "Choose who to pay", "Close contact picker": "Back to the payment" }[label];
-      if (alias) return find(alias);
+      if (label === "Close contact picker") return find("Back to the payment");
       if (label === "Copy link") return find("Copy link") ?? find("Copy");
-      // With one payee its × cancels the payment.
-      const remove = typeof label === "string" && label.match(/^Remove the payment to (.*)$/);
-      if (remove && !find(label) && host.querySelectorAll('button[aria-label^="Payment to "]').length === 1 && find(`Payment to ${remove[1]}`)) return find("Cancel the payment");
       // Back from the code to the pad: a tap on the code's page outside its buttons.
       if (label === "Add amount" || label === "Edit amount") return code ?? undefined;
       const pay = typeof label === "string" && label.match(PAY);
@@ -588,8 +582,8 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
       if (label === "Close my contact") { await act(async () => { window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" })); await tick(); }); return; }
       // Request's pad shows its code with Show QR ("Done").
       if (label === "Done" && !this.button("Done") && this.button("Show QR")) label = "Show QR";
-      // What Send's picker holds (contacts, Scan, Paste, Gift) needs it open.
-      if (typeof label === "string" && (PAY.test(label) || ["Scan", "Paste", "Gift"].includes(label)) && !this.button(label) && this.button("Contact")) await this.click("Contact");
+      // Send's contacts are a tap away on its landing.
+      if (typeof label === "string" && PAY.test(label) && !this.button(label) && this.button("Contact")) await this.click("Contact");
       if (typeof label === "string" && PAYEE_ACTION.test(label) && this.button(label)?.getAttribute("aria-label") !== label) await this.click(`Payment to ${label.match(PAYEE_ACTION)[1]}`);
       if (typeof label === "string" && PAY.test(label) && this.button(label)?.hasAttribute("aria-expanded")) await this.click(this.button(label));
       const button = typeof label === "string" ? this.button(label) : label; assert.ok(button, `button ${label}`); await act(async () => { button.click(); await tick(); });
@@ -607,9 +601,9 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
       });
     },
     // Manual entry is available alongside the contact list.
-    // The request field: Paste in Send's picker opens it (where the browser
-    // hands over no clipboard, empty), or Enter payment request on Scan.
-    async openEditor() { await this.click(this.button("Enter payment request") ? "Enter payment request" : "Paste"); },
+    // The request field: Paste in Send opens it where the browser hands over
+    // no clipboard (or it is empty).
+    async openEditor() { await this.click("Paste"); },
     async payTo(value) { await this.openEditor(); await this.fill(host.querySelector("form textarea")?.getAttribute("aria-label"), value); await this.click("Done"); },
     pendingSendTransitions: () => sendTransitions.size,
     async finishSendTransition() {
@@ -1472,7 +1466,7 @@ test("real App: entering a pasted list preserves review across tabs and sends on
     await app.payTo("scsv:alice\nbob");
     await app.click("Activity");
     await app.click("Send");
-    assert.ok(app.rows().some(row => /₿ 0$/.test(row.textContent)), "a payee waits for its amount");
+    assert.ok(app.rows().some(row => /-₿ 0(?!\d)/.test(row.textContent)), "a payee waits for its amount");
     assert.equal(paid.length, 0);
     await app.amountKey("3");
     await app.click("Slide to send 2 payments");
@@ -2228,6 +2222,8 @@ test("real App: replacing a queued payee in Send preserves the original queue it
     await app.activate("wallet-a");
     await app.click("Queued payment"); await app.click("Send again");
     await app.click("Remove the payment to payee…payee");
+    assert.equal(app.shownAmount(), "5", "the landing keeps the pad's amount");
+    await app.amountKey("Delete");
     await app.payTo("other-payee"); await app.amountKey("3");
     await app.click("Slide to send"); await app.click("Activity");
     assert.deepEqual(paid, [{ to: "other-payee", amount: 3 }]);
@@ -2480,7 +2476,7 @@ test("real App: an unreadable Queue baseline preserves a newer draft until a fre
     assert.ok(app.button("Retry queueing"));
     assert.equal(Boolean(queuedWithAmount(app, 4)), false, "a failed baseline read does not install an optimistic edit");
     await app.click("Send");
-    assert.match(app.button("Payment to alice…alice").textContent, /₿ 4$/, "the newer amount remains in its source draft");
+    assert.match(app.button("Payment to alice…alice").textContent, /-₿ 4(?!\d)/, "the newer amount remains in its source draft");
     assert.ok(app.button("Change the payment to carol…carol"), "the other source payment is preserved too");
     await app.click("Activity"); app.recover(); await app.click("Retry queueing");
     const saved = JSON.parse(app.metadata.getItem("glass_queued"));
@@ -2901,7 +2897,7 @@ test("real App faucet: Send's Faucet row pays the faucet's own request, which re
     await app.activate("wallet-a");
     await app.click("Send");
     await app.click("Pay Faucet");
-    assert.ok(app.button("Slide to send"), "the pad opens for the faucet's request");
+    assert.ok(app.button("Payment to Faucet"), "the pad opens for the faucet's request");
     assert.equal(JSON.parse(app.metadata.getItem("glass_payees"))["mailbox:mailbox-of-faucet-pays"], "faucet");
   } finally { await app.close(); }
 });
@@ -3012,8 +3008,8 @@ test("real App faucet: a delayed welcome keeps its label and ownership after a c
     const labels = JSON.parse(app.metadata.getItem("glass_payees"));
     assert.equal(labels[welcome.address], "faucet");
     assert.equal(labels[claim.address], "faucet", "the separate claim address retains its Activity label");
-    await app.click("Send"); await app.click("Contact"); await app.click("Faucet");
-    assert.equal(app.button("Send to Faucet").disabled, true, "the Faucet labels this wallet's own addresses; with no request of its own it cannot be paid");
+    await app.click("Send"); await app.click("Contact");
+    assert.equal(app.button("Pay Faucet").disabled, true, "the Faucet labels this wallet's own addresses; with no request of its own it cannot be paid");
     assert.doesNotMatch(app.host.textContent, new RegExp(claim.address));
   } finally { globalThis.fetch = priorFetch; await app.close(); }
 });
