@@ -4415,10 +4415,15 @@ function useAmount({ price, initial = 0, limit = () => false, fixed = false }) {
     setAmountStr(value);
     setSats(next);
   };
+  // An amount that rounds to $0.00 is 0 in dollars, not the satoshis typed
+  // before: the pad never shows $0.00 over ₿ 1.
   const setCurrency = (usd) => {
     if (!price || usd === inUsd) return;
     setInUsd(usd);
-    setAmountStr(usd ? formatUsdCentsEntryFromSats(sats, price) : sats ? String(sats) : "");
+    if (!usd) return setAmountStr(sats ? String(sats) : "");
+    const entry = formatUsdCentsEntryFromSats(sats, price);
+    setAmountStr(entry);
+    if (!entry) setSats(0);
   };
   // Put an amount in ₿ on the pad, or clear it with 0; `keepCurrency`
   // shows it in dollars where the pad is in dollars.
