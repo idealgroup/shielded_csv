@@ -107,7 +107,8 @@ export function WalletFrame({ tab, onSelect, top, action, contacts, settings, fu
           {contacts}
           {action}
         </div>
-        <div className="mt-3 flex shrink-0 justify-center">
+        {/* Not on a phone or tablet. */}
+        <div className="mt-3 flex shrink-0 justify-center pointer-coarse:hidden">
           <ExplorerLink />
         </div>
       </div>

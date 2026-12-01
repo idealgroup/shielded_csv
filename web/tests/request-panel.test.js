@@ -82,6 +82,9 @@ async function harness({ initialMode, askAlice = false, shown = { request: "orig
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
       if (name === "./lightning.js") return require("../client/src/lightning.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
+      if (name === "./theme.js") return { readTheme: () => "system", saveTheme: () => {}, watchSystemTheme: () => () => {} };
+      if (name.includes("segmented-control")) return { SegmentedControl: ({ label, options, value, onValueChange }) => React.createElement("div", { role: "group", "aria-label": label },
+        options.map((option) => React.createElement("button", { key: option.value, type: "button", "aria-label": `${label}: ${option.label}`, "aria-pressed": option.value === value, onClick: () => onValueChange?.(option.value) }, option.label))) };
       if (name.includes("request-history")) return require("../client/src/request-history.js");
       if (name.includes("contact-book")) return require("../client/src/contact-book.js");
       if (name === "./wallet-view.js") return require("../client/src/wallet-view.js");

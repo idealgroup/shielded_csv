@@ -489,6 +489,7 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
       if (name === "./tip-batch.js") return require("../client/src/tip-batch.js");
       if (name === "./tips.js") return require("../client/src/tips.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
+      if (name === "./theme.js") return { readTheme: () => "system", saveTheme: () => {}, watchSystemTheme: () => () => {} };
       if (name === "./request-history.js") return require("../client/src/request-history.js");
       if (name === "./faucet-history.js") return require("../client/src/faucet-history.js");
       if (name === "./faucet-asks.js") return require("../client/src/faucet-asks.js");

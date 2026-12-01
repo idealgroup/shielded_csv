@@ -34,6 +34,7 @@ import { TipBatch } from "./tip-batch.jsx";
 import { Popover } from "./components/interior/popover";
 import { PRESS, PressDepth, usePressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
+import { readTheme, saveTheme, watchSystemTheme } from "./theme.js";
 import { SlideToConfirm } from "./components/interior/slide-to-confirm";
 import { MnemonicInput } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
@@ -5265,6 +5266,27 @@ function SettingsList({ courier, onCourier, acceptCards, onBackup, shareCard, on
         <Switch on={shareCard === true} onClick={onShareCard} label="Attach my card by default">Attach my card by default</Switch>
         <p className="pl-[calc(0.5rem+1px)] text-[12px] leading-snug">Include your contact card by default when paying someone outside your contacts.</p>
       </div>
+      <ThemeSetting />
+    </div>
+  );
+}
+
+// Light, Dark, or the device's (System): this browser's choice (theme.js).
+function ThemeSetting() {
+  const [theme, setTheme] = useState(readTheme);
+  return (
+    <div className="flex items-center justify-between gap-3 border-b border-black py-2.5 pl-3.5 pr-2.5 dark:border-white">
+      <span className="text-[14px] font-medium">Appearance</span>
+      <SegmentedControl
+        label="Appearance"
+        options={[{ value: "system", label: "System" }, { value: "light", label: "Light" }, { value: "dark", label: "Dark" }]}
+        value={theme}
+        onValueChange={(next) => {
+          setTheme(next);
+          saveTheme(next);
+        }}
+        className="w-52 shrink-0"
+      />
     </div>
   );
 }
@@ -9596,6 +9618,7 @@ export function App() {
 }
 
 // Reduced motion keeps the fades and drops the movement.
+watchSystemTheme();
 createRoot(document.getElementById("root")).render(
   <MotionConfig reducedMotion="user">
     <App />

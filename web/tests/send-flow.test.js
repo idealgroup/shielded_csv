@@ -168,6 +168,7 @@ async function harness({ props = {}, book = defaultBook, requested = [], shareCa
       if (name === "./lightning.js") return require("../client/src/lightning.js");
       if (name === "./tips.js") return require("../client/src/tips.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
+      if (name === "./theme.js") return { readTheme: () => "system", saveTheme: () => {}, watchSystemTheme: () => () => {} };
       return {};
     },
   };
