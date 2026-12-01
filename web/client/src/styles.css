@@ -196,21 +196,34 @@ body {
     }
 }
 
-/* An inline contact picker (Send's, and Request's Ask a contact) takes the
-   balance's spare room on a short screen, so at least one whole contact row
-   shows between its field and its +. */
+/* Send's inline contact picker takes the balance's spare room on a short
+   screen, so at least one whole contact row shows between its field and
+   its +. */
 @media (max-height: 500px) {
-    main:has(.wallet-send-input-slot > .wallet-contact-picker, [data-request-card] .wallet-contact-picker) .wallet-frame-top { max-height: 42px; }
-    main:has(.wallet-send-input-slot > .wallet-contact-picker, [data-request-card] .wallet-contact-picker) .wallet-balance { flex-direction: row; gap: 8px; }
-    main:has(.wallet-send-input-slot > .wallet-contact-picker, [data-request-card] .wallet-contact-picker) .wallet-balance > :first-child { --fit-max: 32; }
+    main:has(.wallet-send-input-slot > .wallet-contact-picker) .wallet-frame-top { max-height: 42px; }
+    main:has(.wallet-send-input-slot > .wallet-contact-picker) .wallet-balance { flex-direction: row; gap: 8px; }
+    main:has(.wallet-send-input-slot > .wallet-contact-picker) .wallet-balance > :first-child { --fit-max: 32; }
+}
 
-    /* Request's picker also takes the QR's margins. */
+/* Request's card takes it sooner: its code is only drawn at a size a camera
+   can read (`QR_MIN`), with room left for a saved request's memo, and its
+   picker takes the code's margins. A funded gift's card takes it too. */
+@media (max-height: 600px) {
+    main:has(.gift-qr) .wallet-frame-top { max-height: 42px; }
+    main:has(.gift-qr) .wallet-balance { flex-direction: row; gap: 8px; }
+    main:has(.gift-qr) .wallet-balance > :first-child { --fit-max: 32; }
+    /* The memo keeps to one short line. */
+    [data-request-card] > .request-memo { padding-block: 2px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    main:has([data-request-card]) .wallet-frame-top { max-height: 42px; }
+    main:has([data-request-card]) .wallet-balance { flex-direction: row; gap: 8px; }
+    main:has([data-request-card]) .wallet-balance > :first-child { --fit-max: 32; }
     [data-request-card] > :has(> .wallet-contact-picker) { padding-block: 4px !important; }
+    [data-request-card] > .wallet-qr-panel:not(:has(> .wallet-contact-picker, > .wallet-keypad-slot)) { padding-block: 8px 4px !important; }
 }
 
 @media (max-height: 445px) {
-    .wallet-amount-top:has(.wallet-contact-picker) .wallet-amount-sub,
-    [data-request-card]:has(.wallet-contact-picker) .wallet-amount-sub { display: none; }
+    .wallet-amount-top:has(.wallet-contact-picker) .wallet-amount-sub { display: none; }
 }
 
 /* Shorter still, the picker takes the amount's room too: the pane is the
@@ -218,6 +231,23 @@ body {
 @media (max-height: 419px) {
     .wallet-amount-top:has(.wallet-contact-picker) .wallet-send-amount,
     [data-request-card]:has(.wallet-contact-picker) > .wallet-amount-top { display: none; }
+}
+
+/* Shorter, the code also takes the line under the amount, the rest of its
+   margins and part of the actions' row; a gift's amount goes on one line
+   with its title, and its hint, which says anyone with the link can claim
+   it, stays over the code with less room around it. */
+@media (max-height: 500px) {
+    .gift-hint { padding-top: 2px; }
+    .gift-heading { padding-top: 4px; }
+    .gift-heading h2 { display: flex; align-items: baseline; justify-content: center; gap: 6px; }
+    .gift-heading h2 > :last-child { --fit-max: 20; }
+    .gift-qr { padding-block: 2px; }
+
+    [data-request-card] .wallet-amount-sub { display: none; }
+    [data-request-card] > .wallet-amount-top { padding-top: 4px; }
+    [data-request-card] > .wallet-qr-panel:not(:has(> .wallet-contact-picker, > .wallet-keypad-slot)) { padding-block: 2px !important; }
+    [data-request-card] > .wallet-qr-panel:not(:has(> .wallet-contact-picker, > .wallet-keypad-slot)) > :last-child { height: 24px !important; }
 }
 
 /* A withdrawal's review, in Activity's card under its heading, has the
@@ -261,6 +291,17 @@ body {
     .wallet-frame-top ~ :last-child { margin-top: 4px; }
     main:has(.withdraw-review) .wallet-frame-top { max-height: 30px; }
     main:has(.withdraw-review) .wallet-balance > :first-child { --fit-max: 24; }
+}
+
+/* Request's card and a gift's take the smaller balance sooner, and under
+   about 405px the memo makes way for the code. */
+@media (max-height: 445px) {
+    main:has([data-request-card], .gift-qr) .wallet-frame-top { max-height: 30px; }
+    main:has([data-request-card], .gift-qr) .wallet-balance > :first-child { --fit-max: 24; }
+}
+
+@media (max-height: 405px) {
+    [data-request-card] > .request-memo { display: none; }
 }
 
 /* Two rows of six once four rows would leave the keys under about 24px,

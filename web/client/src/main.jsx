@@ -1208,7 +1208,14 @@ function QrImage({ text, size: side = QR_SIZE, className = "" }) {
 // button that leans under the finger. It fills its box, so whoever places it
 // sets its room, and shows nothing while the room is too small for a code.
 const QR_MARGIN = 12;
-function QrTile({ text, label, disabled, onClick }) {
+// The smallest code drawn (`min`): 64 px for a short one, a gift's link. A
+// payment request's code has about 79 modules a side with its quiet zone,
+// drawn as dots around the shield, and under about 3 device pixels a module
+// the wallet's own fallback scanner (jsQR) stops reading it reliably: on a
+// 2x screen, read from the pixels drawn, it read every size from 116 px up
+// and missed 104 and 112, so Request draws none smaller (`QR_MIN`).
+const QR_MIN = 116;
+function QrTile({ text, label, disabled, onClick, min = 64 }) {
   const [size, setSize] = useState(0);
   const box = useRef(null);
   useLayoutEffect(() => {
@@ -1224,7 +1231,7 @@ function QrTile({ text, label, disabled, onClick }) {
   }, []);
   return (
     <div ref={box} className="flex min-h-0 w-full min-w-0 flex-1 items-center justify-center">
-      {size >= 64 && (
+      {size >= min && (
         <PressDepth depth={0} tilt={4} onClick={onClick} disabled={disabled} aria-label={label} className="h-auto! rounded-[10px]! border-0! bg-white! p-3! ring-1 ring-black/15 dark:bg-white! dark:ring-0">
           <QrImage text={text} size={size} />
         </PressDepth>
@@ -1235,12 +1242,12 @@ function QrTile({ text, label, disabled, onClick }) {
 
 // The bottom inset uses part of the top padding so the code and its
 // actions can sit higher without changing the room available to the code.
-function QrPanel({ text, label, disabled, onClick, children, bottomInset = 0, picker, keypad }) {
+function QrPanel({ text, label, disabled, onClick, children, bottomInset = 0, picker, keypad, min }) {
   return (
-    <div className="flex min-h-0 flex-1 flex-col" style={{ padding: `${keypad ? 4 : CARD_PAD - bottomInset}px ${CARD_PAD}px ${keypad ? 4 : bottomInset}px` }}>
+    <div className="wallet-qr-panel flex min-h-0 flex-1 flex-col" style={{ padding: `${keypad ? 4 : CARD_PAD - bottomInset}px ${CARD_PAD}px ${keypad ? 4 : bottomInset}px` }}>
       {picker || (keypad
         ? <div className="wallet-keypad-slot">{keypad}</div>
-        : <QrTile text={text} label={label} disabled={disabled} onClick={onClick} />)}
+        : <QrTile text={text} label={label} disabled={disabled} onClick={onClick} min={min} />)}
       <div className="flex shrink-0 items-center justify-center gap-3 whitespace-nowrap text-[12px]" style={{ height: CARD_PAD }}>
         {children}
       </div>
@@ -1949,7 +1956,7 @@ function QrCard({ uri: current, memo, message, heading, editor, pad, canShare, c
       {heading}
       {message}
       <QrPanel text={uri} label={canShare ? "Share the request" : "Copy the request"}
-        disabled={!uri || !!editor} onClick={onHandOut} bottomInset={16}
+        disabled={!uri || !!editor} onClick={onHandOut} bottomInset={16} min={QR_MIN}
         picker={choosing && <InlineContactPicker onClose={onCancel}>{filter => renderContacts(filter, onPick)}</InlineContactPicker>}
         keypad={pad}>
         {editor || <>
@@ -1959,7 +1966,7 @@ function QrCard({ uri: current, memo, message, heading, editor, pad, canShare, c
           <TextAction icon={PERSON_ICON} onClick={choosing ? onCancel : onChoose}>Ask a contact</TextAction>
         </>}
       </QrPanel>
-      {memo && <p className="shrink-0 border-t border-black px-3 py-2 text-[13px] dark:border-white">{memo}</p>}
+      {memo && <p className="request-memo shrink-0 border-t border-black px-3 py-2 text-[13px] dark:border-white">{memo}</p>}
     </div>
   );
 }
@@ -5469,18 +5476,18 @@ function GiftQr({ link, amount, claimed, onTakeBack, onClose }) {
   const copyLink = () => copy(link);
   return (
     <BoxFrame view="gift">
-      <div className="relative shrink-0 px-12 pt-3 text-center tabular-nums">
+      <div className="gift-heading relative shrink-0 px-12 pt-3 text-center tabular-nums">
         <div className="absolute right-1 top-1"><CardClose label="Close gift" onClick={onClose} /></div>
         <h2>
         <span className="text-[13px]">Gift of </span>
         <span ref={figure} className="block whitespace-nowrap text-[32px] font-semibold leading-none tracking-tight">{formatBtc(amount)}</span>
         </h2>
       </div>
-      <p role={status ? "alert" : "status"} className="shrink-0 px-2 pt-2 text-center text-[12px] leading-tight">
+      <p role={status ? "alert" : "status"} className={`shrink-0 px-2 pt-2 text-center text-[12px] leading-tight ${claimed || status ? "" : "gift-hint"}`}>
         {claimed ? "This gift was already received." : status || "Anyone with this link can claim the gift."}
       </p>
       {!claimed && <>
-        <div className="flex min-h-0 flex-1 justify-center px-4 py-2">
+        <div className="gift-qr flex min-h-0 flex-1 justify-center px-4 py-2">
           <QrTile text={link} label="Copy gift QR link" onClick={copyLink} />
         </div>
         <div className="flex shrink-0 flex-wrap items-center justify-evenly border-t border-current px-1 py-1 text-[12px]">
