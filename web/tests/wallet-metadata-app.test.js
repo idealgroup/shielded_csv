@@ -3160,7 +3160,7 @@ test("real App: Faucet alone counts as a contact", async () => {
   } finally { await app.close(); }
 });
 
-test("real App: a contact's actions are the same on every tab, and Activity's Request opens Request's pad for them", async () => {
+test("real App: a contact's actions are the contact book's on every tab, and its Request opens Request's pad for them", async () => {
   const app = await harness({ initiallyActive: "wallet-a", faucet: { status: { request: "faucet-pays" } } });
   app.book.contacts = [alice];
   try {
@@ -3181,14 +3181,14 @@ test("real App: a contact's actions are the same on every tab, and Activity's Re
   } finally { await app.close(); }
 });
 
-test("real App: Activity's Contacts and Settings toggles show the contacts card and the settings, and go back", async () => {
+test("real App: on Activity the Contacts toggle shows the contact book and Settings the settings, and each goes back", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   try {
     await app.click("Activity");
     assert.equal(app.button("Contacts").getAttribute("aria-pressed"), "false", "the toggle beside My contact");
     assert.ok(app.button("Request settings"), "the toggle beside Explorer");
     await app.click("Contacts");
-    assert.ok(app.button("My contact") && app.button("Add contact"), "the shared contacts card");
+    assert.ok(app.button("My contact") && app.button("Add contact"), "the contact book");
     assert.equal(app.button("Contacts").getAttribute("aria-pressed"), "true", "the toggle is pressed while they show");
     await app.click("Contacts");
     assert.equal(app.button("Contacts").getAttribute("aria-pressed"), "false", "a second tap goes back to the history");
@@ -3198,6 +3198,32 @@ test("real App: Activity's Contacts and Settings toggles show the contacts card 
     assert.match(app.host.textContent, /Courier/);
     await app.click("Close settings");
     assert.doesNotMatch(app.host.textContent, /Courier/);
+  } finally { await app.close(); }
+});
+
+test("real App: the contact book is the same over Request and Send, Settings over it opens the tab's settings, and a move to a tab closes it", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice];
+  // The contact book, the last card, over the tab's pane.
+  const contactBook = () => [...app.host.querySelectorAll("[data-card]")].at(-1);
+  const pressed = () => app.button("Contacts").getAttribute("aria-pressed");
+  try {
+    await app.activate("wallet-a");
+    for (const [tab, settings] of [["Request", "Request settings"], ["Send", "Send settings"]]) {
+      await app.click(tab);
+      await app.click("Contacts");
+      assert.equal(pressed(), "true", `${tab}: the book shows`);
+      const rows = [...contactBook().querySelectorAll("button")].map(button => button.getAttribute("aria-label") ?? button.textContent);
+      assert.ok(rows.includes("Alice") && rows.includes("Add contact"), `${tab}: its contacts and +`);
+      assert.ok(!rows.includes("Scan") && !rows.includes("Show QR"), `${tab}: and nothing of the tab`);
+      await app.click(settings);
+      assert.equal(pressed(), "false", `${tab}: Settings closes the book`);
+      assert.ok(app.button("Close settings"), `${tab}: and opens the tab's settings`);
+      await app.click("Close settings");
+    }
+    await app.click("Contacts");
+    await app.click("Activity");
+    assert.equal(pressed(), "false", "a move to a tab closes the book");
   } finally { await app.close(); }
 });
 
@@ -3316,7 +3342,8 @@ test("real App: a request an introduction carried is Activity's: paid as is, add
     app.wallet.pay = async (to, amount, options = {}) => { paid.push({ to, amount, tell: !!options.tellSender }); };
     try {
       await contactsMode(app);
-      assert.doesNotMatch(app.host.textContent, /Someone/, "not among the contacts");
+      // The contact book, the last card, over Activity's history.
+      assert.doesNotMatch([...app.host.querySelectorAll("[data-card]")].at(-1).textContent, /Someone/, "not among the contacts");
       await app.click("Contacts");
       assert.match(app.host.textContent, /Someone requests/);
       assert.match(app.host.textContent, /lunch/);

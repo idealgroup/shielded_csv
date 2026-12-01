@@ -10,8 +10,7 @@ export const shellActions = (React) => ({
   SettingsToggle: ({ on, label = "Request settings", disabled, onClick }) => React.createElement("button", { type: "button", onClick, disabled, "aria-label": on ? "Close settings" : label, "aria-pressed": on }, on ? "Close" : "Settings"),
 });
 
-// The App's one contacts toggle and one settings toggle, for a panel tested
-// without the App: drawn from the panel's last `onToggles` report.
-export const frameToggles = (React, toggles, label) => toggles && React.createElement(React.Fragment, null,
-  React.createElement("button", { type: "button", "aria-label": "Contacts", "aria-pressed": toggles.contactsOn, disabled: toggles.contactsDisabled, onClick: () => toggles.contacts() }),
-  shellActions(React).SettingsToggle({ on: toggles.settingsOn, label, disabled: toggles.settingsDisabled, onClick: () => toggles.settings() }));
+// The App's one settings toggle, for a panel tested without the App: drawn
+// from the panel's last `onToggles` report.
+export const frameToggles = (React, toggles, label) => toggles &&
+  shellActions(React).SettingsToggle({ on: toggles.settingsOn, label, disabled: toggles.settingsDisabled, onClick: () => toggles.settings() });

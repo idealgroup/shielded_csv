@@ -27,15 +27,14 @@ const element = tag => ({ children, initial, animate, exit, transition, custom, 
 const wrapper = ({ children }) => React.createElement(React.Fragment, null, children);
 const motion = new Proxy({}, { get: (_, tag) => element(tag) });
 
-async function harness({ initialMode, preferredMode = "qr", shown = { request: "original", amount: 5, memo: "existing message" }, create, faucet, checkCourier = async () => {} } = {}) {
-  const stored = new Map([["glass_request_mode", JSON.stringify(preferredMode)]]);
+async function harness({ initialMode, askAlice = false, shown = { request: "original", amount: 5, memo: "existing message" }, create, faucet, checkCourier = async () => {} } = {}) {
+  const stored = new Map();
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
   const metadata = createWalletMetadata({ storage, scope: ["test"] });
   metadata.activate("test-wallet");
   const alice = { id: 1, name: "Alice", card: "alice-card", pending: false, courier: null, card_courier: "https://courier.test", applied_at: 0, sent_at: 0, requests: [] };
   const book = { contacts: [alice], introductions: [], requested: [], sent: [], received: [], addresses: {} };
   let couriers = { current: "https://courier.test", standard: "https://courier.test", known: [] };
-  const paid = [];
   const wallet = {
     subscribeEvents: () => () => {},
     handOutRequest: async (request, start) => { start(); },
@@ -99,7 +98,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
     rerender = React.useReducer(n => n + 1, 0)[1];
     return React.createElement(React.Fragment, null, frameToggles(React, toggles, "Request settings"), React.createElement(context.module.exports.RequestPanel, {
       request: "any-amount", shown: entry, book, price: 0,
-      header, onToggles: setToggles, initialMode, onFoot() {}, faucet, actions: { shareCard: async () => false, setShareCard: async () => {} }, acceptCards: { on: true, toggle() {} }, onCourier() {}, onAsk: async () => {}, onPay: request => paid.push(request),
+      header, onToggles: setToggles, initialMode, contact: askAlice ? alice : null, onFoot() {}, faucet, actions: { shareCard: async () => false, setShareCard: async () => {} }, acceptCards: { on: true, toggle() {} }, onCourier() {}, onAsk: async () => {},
       onCreate: async (...args) => {
         requests.push(args);
         return create ? create(...args) : { request: `new-${requests.length}`, amount: args[0], memo: args[1] };
@@ -109,7 +108,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
   }
   await act(async () => { root.render(React.createElement(App)); await tick(); });
   return {
-    host, stored, requests, paid,
+    host, stored, requests,
     async fill(label, value) {
       const input = host.querySelector(`input[aria-label="${label}"]`); assert.ok(input, `input ${label}`);
       await act(async () => {
@@ -189,26 +188,27 @@ test("real RequestPanel: an older QR save result cannot replace a newer pending 
   }
 });
 
-test("real RequestPanel: a one-visit QR override leaves the stored contacts preference intact", async () => {
-  const app = await harness({ initialMode: "qr", preferredMode: "contacts" });
+test("real RequestPanel: Activity's Show QR opens the code at once, and Request opened on its own opens on the pad", async () => {
+  const app = await harness({ initialMode: "qr" });
   try {
     assert.ok(app.code(), "Activity's Show QR opens the code at once");
     assert.match(app.code().textContent, /₿ 5/);
-    assert.equal(app.stored.get("glass_request_mode"), '"contacts"');
+    assert.ok(!app.stored.has("glass_request_mode"), "no mode is kept for the next visit");
   } finally { await app.close(); }
-  const nextVisit = await harness({ preferredMode: "contacts" });
-  try { assert.ok(nextVisit.button("Alice")); assert.ok(!nextVisit.code()); }
+  const nextVisit = await harness();
+  try { assert.ok(nextVisit.button("Show QR")); assert.ok(!nextVisit.code()); }
   finally { await nextVisit.close(); }
 });
 
-test("real RequestPanel: a contact's page opens in the contacts card, and Contact list returns to the rows", async () => {
-  const app = await harness({ preferredMode: "contacts" });
+test("real RequestPanel: a contact's Request opens the pad to ask them, and clearing the contact goes to QR mode's pad", async () => {
+  const app = await harness({ initialMode: "contacts", askAlice: true });
   try {
-    await app.click("Alice");
-    await app.click("Edit Alice");
-    assert.equal(app.host.querySelector('input[aria-label="Name"]').value, "Alice");
-    await app.click("Contact list");
-    assert.ok(app.button("Alice"), "the rows again");
+    assert.equal(app.host.querySelector('input[aria-label="Request from"]').value, "Alice");
+    assert.ok(app.button("Ask Alice"));
+    await app.click("Clear the contact");
+    assert.ok(!app.host.querySelector('input[aria-label="Request from"]'), "no contact asked");
+    assert.ok(app.button("Show QR"), "QR mode's pad");
+    assert.ok(!app.button("Alice") && !app.code(), "no list, and no code");
   } finally { await app.close(); }
 });
 
@@ -231,46 +231,25 @@ test("real RequestPanel: a QR save failure returns to the pad with its draft and
   } finally { await app.close(); }
 });
 
-for (const destination of ["Contacts", "Request settings"]) {
-  test(`real RequestPanel: a delayed QR save failure preserves navigation to ${destination}`, async () => {
-    let failSave;
-    const save = new Promise((resolve, reject) => { failSave = reject; });
-    const app = await harness({ create: async () => save });
-    try {
-      await app.click("Delete"); await app.click("7"); await app.click("Show QR");
-      assert.ok(app.code());
-      await app.closeCode();
-      await app.click(destination);
-      await app.settle(() => failSave(new DOMException("Storage full", "QuotaExceededError")));
-      assert.equal(app.button("Show QR"), undefined, "a late failure must not force the pad back on screen");
-      assert.match(app.host.querySelector('[role="alert"]').textContent, /Storage full/);
-      if (destination === "Contacts") assert.ok(app.button("Alice"));
-      else assert.equal(app.button("Close settings").getAttribute("aria-pressed"), "true", "the settings stay open");
-    } finally { await app.close(); }
-  });
-}
+test("real RequestPanel: a delayed QR save failure preserves navigation to the settings", async () => {
+  let failSave;
+  const save = new Promise((resolve, reject) => { failSave = reject; });
+  const app = await harness({ create: async () => save });
+  try {
+    await app.click("Delete"); await app.click("7"); await app.click("Show QR");
+    assert.ok(app.code());
+    await app.closeCode();
+    await app.click("Request settings");
+    await app.settle(() => failSave(new DOMException("Storage full", "QuotaExceededError")));
+    assert.equal(app.button("Show QR"), undefined, "a late failure must not force the pad back on screen");
+    assert.match(app.host.querySelector('[role="alert"]').textContent, /Storage full/);
+    assert.equal(app.button("Close settings").getAttribute("aria-pressed"), "true", "the settings stay open");
+  } finally { await app.close(); }
+});
 
 test("real RequestPanel: Get coins is not on the code or beside the tab bar (it is in Activity's card)", async () => {
   const app = await harness({ faucet: { onOpen: () => {} } });
   try { assert.equal(app.button("Get coins"), undefined); } finally { await app.close(); }
-});
-
-test("real RequestPanel: the Faucet is a contact with no Edit, whose Request opens its page and whose Send needs its request", async () => {
-  for (const request of [null, "faucet-request"]) {
-    let opened = 0;
-    const app = await harness({ preferredMode: "contacts", faucet: { request, onOpen: () => { opened++; } } });
-    try {
-      await app.click("Faucet");
-      assert.equal(app.button("Edit Faucet"), undefined, "no page to edit");
-      assert.equal(app.button("Send to Faucet").disabled, !request, "Send is greyed while the faucet names no request");
-      await app.click("Request from Faucet");
-      assert.equal(opened, 1, "Request opens the faucet's page");
-      if (request) {
-        await app.click("Send to Faucet");
-        assert.deepEqual(app.paid, ["faucet-request"]);
-      }
-    } finally { await app.close(); }
-  }
 });
 
 test("real RequestPanel: + puts the courier form in the courier box, × closes it, and a courier added returns to the list", async () => {
