@@ -196,6 +196,16 @@ test("real RequestPanel: find a contact on the QR and review the same amount", a
     assert.ok(app.button("Copy link"));
     await app.click("Ask a contact");
     await app.fill("Find a contact", "LiC");
+    const search = app.host.querySelector('input[aria-label="Find a contact"]');
+    assert.equal(search.getAttribute("enterkeyhint"), "done");
+    await act(async () => {
+      search.focus();
+      search.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, isComposing: true }));
+      assert.equal(document.activeElement, search, "Enter used to compose text keeps focus");
+      search.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    assert.notEqual(document.activeElement, search);
+    assert.equal(search.value, "LiC", "Done keeps the search query");
     assert.ok(app.button("Add contact"), "the list ends in +");
     await app.click("Alice");
     assert.ok(app.button("Ask Alice"));

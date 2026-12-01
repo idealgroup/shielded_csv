@@ -2052,9 +2052,16 @@ function InlineContactPicker({ onClose, children }) {
   return (
     <div className="wallet-contact-picker my-2 flex min-h-0 w-full flex-col overflow-hidden rounded-lg border border-current">
       <div className="flex shrink-0 items-center gap-2 border-b border-current px-2">
-        <input type="text" aria-label="Find a contact" placeholder="Find a contact" autoComplete="off"
+        <input type="text" aria-label="Find a contact" placeholder="Find a contact" autoComplete="off" enterKeyHint="done"
           value={query} onChange={event => setQuery(event.target.value)}
-          onKeyDown={event => { if (event.key === "Escape") onClose(); }}
+          onKeyDown={event => {
+            if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              event.preventDefault();
+              event.currentTarget.blur();
+            } else if (event.key === "Escape") {
+              onClose();
+            }
+          }}
           className="h-8 min-w-0 flex-1 bg-transparent text-[13px]" />
         <CardClose label="Close contact picker" onClick={onClose} />
       </div>
