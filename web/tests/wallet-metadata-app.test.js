@@ -4002,8 +4002,11 @@ test("real App: a backup warning raised after a paused publication leaves Retry 
     // The other stays a tap away, and a second tap comes back round.
     assert.match(app.host.textContent, /1 of 2/);
     const next = app.button("Show the next notice");
+    const bannerBody = app.host.querySelector('[role="alert"]').closest(".overflow-y-auto");
+    bannerBody.scrollTop = 80;
     next.focus();
     await app.click(next);
+    assert.equal(bannerBody.scrollTop, 0, "Next starts the new notice at the top");
     assert.equal(document.activeElement, next, "Next keeps focus when the banner changes");
     assert.equal(next.closest(".overflow-y-auto"), null, "Next stays outside the scrolling banner");
     assert.match(app.host.textContent, /Not backed up/);
@@ -4020,8 +4023,10 @@ test("real App: a backup warning raised after a paused publication leaves Retry 
     publicationFailure = null;
     await app.emit();
     assert.equal(Boolean(app.button("Retry publication")), false);
+    bannerBody.scrollTop = 80;
     publicationFailure = "The publisher refused the payment";
     await app.emit();
+    assert.equal(bannerBody.scrollTop, 0, "a newly prioritized notice starts at the top");
     assert.equal(Boolean(app.button("Retry publication")), true, "the failure raised again shows over the warning picked earlier");
     publicationFailure = null;
     await app.emit();

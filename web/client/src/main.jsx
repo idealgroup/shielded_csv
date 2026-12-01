@@ -9210,6 +9210,11 @@ export function App() {
   const turns = [...banners].sort((a, b) => rank(a) - rank(b) || age(a) - age(b));
   const picked = bannerPick && bannerPick.raises === bannerRaises.current ? turns.find((b) => String(b.key) === bannerPick.key) : null;
   const banner = picked ?? turns[0] ?? null;
+  const bannerBody = useRef(null);
+  const visibleBannerKey = tab === "activity" && activityView === "history" ? banner?.key : null;
+  useLayoutEffect(() => {
+    if (bannerBody.current) bannerBody.current.scrollTop = 0;
+  }, [visibleBannerKey]);
   const bannerTurn = turns.length > 1 && {
     at: turns.indexOf(banner) + 1,
     of: turns.length,
@@ -9370,7 +9375,7 @@ export function App() {
                           history keeps its room. Only the body scrolls and
                           animates, so Next stays visible and keeps focus. */}
                       <div className="flex max-h-[min(200px,32dvh)] shrink-0 flex-col">
-                        <div className="no-scrollbar min-h-0 overflow-y-auto">
+                        <div ref={bannerBody} className="no-scrollbar min-h-0 overflow-y-auto [overflow-anchor:none]">
                           <AnimatePresence initial={false}>
                             {activityView === "history" && banner && (
                               <Collapse key={banner.key}>
