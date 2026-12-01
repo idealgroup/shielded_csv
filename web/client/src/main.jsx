@@ -1727,21 +1727,21 @@ function MyContactButton({ onOpen }) {
   return <FrameButton icon={QR_ICON} label="My contact" hintText="Display your contact card QR code" hintId="my-contact-hint" popup="dialog" onClick={onOpen} />;
 }
 
-// A tab's contacts toggle, left of My contact: the contacts in the pane, or
-// back to what was there.
+// The contact book's toggle, left of My contact on every tab: the book over
+// the tab's pane, or back to the tab.
 function ContactsButton({ on, disabled, onClick }) {
   return <FrameButton icon={CONTACTS_ICON} label="Contacts" hintText={on ? "Close your contacts" : "Show your contacts"} hintId="contacts-hint" pressed={on} disabled={disabled} onClick={onClick} />;
 }
 
-// What Send's or Request's contacts and settings toggles show and do, told
-// to the App (`report`), which renders the one ContactsButton and the one
-// SettingsToggle of the frame for whichever tab is on show.
-function useFrameToggles(report, { contactsOn, contactsDisabled = false, settingsOn, settingsDisabled = false }, onContacts, onSettings) {
-  const handlers = useRef(null);
-  handlers.current = { onContacts, onSettings };
+// What Send's or Request's settings toggle shows and does, told to the App
+// (`report`), which renders the frame's one SettingsToggle for whichever tab
+// is on show.
+function useFrameToggles(report, { settingsOn, settingsDisabled = false }, onSettings) {
+  const handler = useRef(null);
+  handler.current = onSettings;
   useLayoutEffect(() => {
-    report?.({ contactsOn, contactsDisabled, settingsOn, settingsDisabled, contacts: () => handlers.current.onContacts(), settings: () => handlers.current.onSettings() });
-  }, [report, contactsOn, contactsDisabled, settingsOn, settingsDisabled]);
+    report?.({ settingsOn, settingsDisabled, settings: () => handler.current() });
+  }, [report, settingsOn, settingsDisabled]);
 }
 
 // My contact, over the whole screen: the card's code with Copy and New card,
@@ -1936,10 +1936,9 @@ function undecideSendDraft(saved) {
 // has a tip service, the
 // row's switch turns it to Tip on X, a tip of the pad's amount to an X
 // handle (`TipRow`). The row above the tab bar (`foot`, asked for with
-// `onFoot`) holds Back in the picker. The frame's contacts toggle (told with
-// `onToggles`) opens the picker and goes Back from it; its settings toggle
-// puts the settings in the card's place: whether a payment to a payee that
-// is no contact carries this wallet's card.
+// `onFoot`) holds Back in the picker. The frame's settings toggle (told with
+// `onToggles`) puts the settings in the card's place: whether a payment to a
+// payee that is no contact carries this wallet's card.
 // The payments scheduled when Send last closed (`draft`, a ref the App
 // keeps) come back, unless Send opens with a request of its own.
 // Send's refusal once the wallet it was opened for is no longer the one open.
@@ -3730,20 +3729,12 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const footerMode = contactReview ? "hidden" : mode === "to" && !start.withdraw ? (settings ? "actions" : "picker") : mode === "scan" ? "scan" : hasFootActions ? "actions" : "contacts";
   useLayoutEffect(() => { onFoot?.(footerMode); }, [footerMode, onFoot]);
   const contactFormOpen = !start.withdraw && mode === "to" && NAMED_VIEWS.includes(panel.view);
-  // The frame's toggles work where the To row or the picker shows.
+  // The frame's settings toggle works where the To row or the picker shows.
   const toggles = (mode === "amount" || mode === "to" || mode === "link") && !start.withdraw;
-  const picking = mode === "to" && !start.withdraw && !settings;
   const back = () => (listed.length ? pick(listed[listed.length - 1].i) : go("amount"));
   useFrameToggles(
     onToggles,
-    { contactsOn: picking, contactsDisabled: !toggles, settingsOn: settings, settingsDisabled: !toggles || giftFunding },
-    () => {
-      if (picking) return back();
-      setPanel({ view: "list" });
-      setTyping(false);
-      setSettings(false);
-      if (mode !== "to") go("to");
-    },
+    { settingsOn: settings, settingsDisabled: !toggles || giftFunding },
     () => {
       cancelRead();
       cancelGift();
@@ -4583,19 +4574,17 @@ function MessageBox({ value, onChange }) {
   );
 }
 
-// Request: two modes, remembered in this browser (`REQUEST_MODE_KEY`). QR
-// mode is for whoever is in front of you: the balance in the top section,
-// and the pad, the amount over the number pad with Show QR under it, which
-// shows the request's code over the whole screen, the amount above it and
-// Share (a phone or tablet) or Copy under it; a tap anywhere else closes it
-// back to the pad. Contacts mode is for someone elsewhere: the contacts
-// card, the whole pane. Above the tab bar, the foot holds two toggles,
-// Contacts (QR code in contacts mode) at its left and Settings (Close
-// while they show) at its right. A contact's Request opens the pad with Ask
-// Alice in place of Show QR. Settings are the wallet's, in the card. Copy,
-// Share and the code give a link that opens Send with the request.
+// Request: QR mode is for whoever is in front of you: the balance in the
+// top section, and the pad, the amount over the number pad with Show QR
+// under it, which shows the request's code over the whole screen, the
+// amount above it and Share (a phone or tablet) or Copy under it; a tap
+// anywhere else closes it back to the pad. Contacts mode is for someone
+// elsewhere: a contact's Request (from the contact book) opens the pad with
+// Ask Alice in place of Show QR, and clearing the contact goes back to QR
+// mode's pad. The frame's Settings (Close while they show) put the wallet's
+// settings in the card. Copy, Share and the code give a link that opens Send
+// with the request.
 // `shown`: the request asked on show, or null for the any-amount one.
-const REQUEST_MODE_KEY = "glass_request_mode";
 // Whether Request offers a message with a request (the pad's message box).
 // Off for now: a new request carries none, while one made with a message
 // keeps it, and the rest of the wallet reads it as before.
@@ -4604,7 +4593,7 @@ const REQUEST_MESSAGES = false;
 // Share or Copy sits in the bottom one.
 const CARD_PAD = 36;
 
-export function RequestPanel({ request, shown, checked = null, book, price, balance = null, header, onToggles, onFull, initialMode, contact = null, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, acceptCards, actions, onAsk, onPay, faucet, viewRef, name = null }) {
+export function RequestPanel({ request, shown, checked = null, book, price, balance = null, header, onToggles, onFull, initialMode, contact = null, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, acceptCards, actions, onAsk, faucet, viewRef, name = null }) {
   // A tab that has started to leave names no request on show.
   const present = useIsPresent();
   const active = useRef(false);
@@ -4615,15 +4604,14 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
   const setShown = (entry) => {
     if (active.current) onShow(entry?.request ?? null);
   };
-  const [mode, setModeState] = useState(() => initialMode ?? (readJson(REQUEST_MODE_KEY, "qr") === "contacts" ? "contacts" : "qr"));
+  const [mode, setModeState] = useState(() => (initialMode === "contacts" ? "contacts" : "qr"));
   // QR mode opens on the pad; its code shows over the whole screen once
   // asked for (`view` "show"), or at once for a request Activity opened
   // (`initialMode` "qr"), its placeholder until the wallet has checked it.
-  const firstView = contact ? "pad" : mode === "contacts" || initialMode === "qr" ? "show" : "pad";
+  const firstView = contact ? "pad" : initialMode === "qr" ? "show" : "pad";
   const page = useRef({ mode, view: firstView });
   const setMode = (next) => {
     page.current.mode = next;
-    writeJson(REQUEST_MODE_KEY, next);
     setModeState(next);
   };
   // "show" (the code over the whole screen, or the list), "pad" or
@@ -4781,10 +4769,10 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
     }
     setBusy(false);
   };
+  // Clearing the contact: QR mode's pad, with the request on show.
   const back = () => {
-    setPicked(null);
-    setError("");
-    setView("show");
+    setMode("qr");
+    openPad();
   };
   // The gear opens the settings over whatever is on show, and closing them
   // goes back to it: the pad keeps what was typed.
@@ -4796,32 +4784,15 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
     setView("settings");
   };
 
-  // The contacts card's view and the courier, shared with Activity.
-  const people = usePeople(book.view);
-  // Where the network has a faucet it is a row of its own, not the contact
-  // kept for the address it pays: first while it has something to pay.
-  const named = book.contacts;
-  const welcomedAgo = faucet?.welcomed ? timeAgo(faucet.welcomed) : "";
-  const faucetRow = faucet ? { first: faucetPays(faucet), line: faucetLine({ ...faucet, welcomedAgo }) } : null;
-
-  // The frame's contacts toggle (told with `onToggles`): contacts mode, or
-  // back to QR mode's pad; and its settings toggle. `onFoot` says whether
-  // Request is off the pad of a contact asked, where a notice may show.
+  // The frame's settings toggle (told with `onToggles`). `onFoot` says
+  // whether Request is off the pad of a contact asked, where a notice may
+  // show.
   const settingsOn = view === "settings";
-  const inContacts = mode === "contacts";
-  const toggleContacts = () => {
-    setMode(inContacts ? "qr" : "contacts");
-    people.setPanel({ view: "list" });
-    setPicked(null);
-    setError("");
-    // Back to QR mode is back to its pad, not the code.
-    setView(inContacts ? "pad" : "show");
-  };
-  useFrameToggles(onToggles, { contactsOn: inContacts, settingsOn }, toggleContacts, gear);
+  useFrameToggles(onToggles, { settingsOn }, gear);
   const offPad = !(view === "pad" && picked);
   useEffect(() => onFoot(offPad), [offPad]);
   // The contacts and the settings take the top section's room as well.
-  const full = view === "settings" || (view === "show" && mode === "contacts");
+  const full = view === "settings";
   useLayoutEffect(() => { onFull?.(full); }, [full]);
 
   // The pad comes in from the right and the code or list back from the
@@ -4836,7 +4807,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
         readOnly
         hintRow={false}
         trailing={
-          <PressDepth depth={2} aria-label="Choose another contact" onClick={back} className="h-6! w-6! px-0!">
+          <PressDepth depth={2} aria-label="Clear the contact" onClick={back} className="h-6! w-6! px-0!">
             <Icon path={CLOSE_ICON} className="size-[12px]" />
           </PressDepth>
         }
@@ -4922,28 +4893,10 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
               </div>
             </Slide>
           ) : (
-            // The contacts and the settings: one card whose content changes.
+            // The settings, in the card.
             <Slide key="card" dir={turn} className="flex min-h-0 flex-1 flex-col">
-            <BoxFrame view={view === "settings" ? view : "contacts"}>
-          {view === "settings" ? (
-            <WalletSettings actions={actions} acceptCards={acceptCards} onCourierChanged={async () => { await onCourier(); showOnly(null); }} handles={name} />
-          ) : (
-              <ContactRows
-                contacts={named}
-                introductions={book.introductions}
-                sent={book.sent}
-                empty={named.length === 0}
-                faucet={faucetRow && { ...faucetRow, onSend: faucet.request ? () => onPay(faucet.request) : null, onRequest: () => faucet.onOpen() }}
-                message={error ? { key: error, text: error, error: true, onDismiss: () => setError("") } : null}
-                allContacts={book.contacts}
-                panel={people.panel}
-                onPanel={people.setPanel}
-                nameField={people.nameField}
-                actions={actions}
-                onSend={(c) => onPay(c.card)}
-                onRequest={(c) => openPad(c)}
-              />
-          )}
+            <BoxFrame view="settings">
+              <WalletSettings actions={actions} acceptCards={acceptCards} onCourierChanged={async () => { await onCourier(); showOnly(null); }} handles={name} />
             </BoxFrame>
             </Slide>
           )}
@@ -6745,6 +6698,9 @@ export function App() {
   const [price, setPrice] = useState(cache.price ?? 0);
   // `dir` is the side the pane comes in from: 1 from the right, -1 from the left.
   const [{ tab, dir }, setView] = useState({ tab: "activity", dir: 1 });
+  // The contact book, the same on every tab: the contacts toggle beside the
+  // tab bar opens it over the tab's pane, and moving to a tab closes it.
+  const [bookOpen, setBookOpen] = useState(false);
   // Reduced motion: panes only fade.
   const shift = useReducedMotion() ? 0 : dir;
   const [sendStart, setSendStart] = useState({ address: "", key: 0 });
@@ -6835,9 +6791,8 @@ export function App() {
   // Whether Send or Request is off its pad, where a notice may show.
   const sendHasFoot = sendFooterMode === "actions" || sendFooterMode === "picker" || sendFooterMode === "scan";
   const sendFootRow = sendFooterMode === "picker" || sendFooterMode === "scan";
-  // What Send's and Request's contacts and settings toggles show and do
-  // (`useFrameToggles`), for the frame's one ContactsButton and one
-  // SettingsToggle.
+  // What Send's and Request's settings toggles show and do
+  // (`useFrameToggles`), for the frame's one SettingsToggle.
   const [frameToggles, setFrameToggles] = useState({});
   const sendToggles = useCallback((t) => setFrameToggles((all) => ({ ...all, send: t })), []);
   const requestToggles = useCallback((t) => setFrameToggles((all) => ({ ...all, request: t })), []);
@@ -8046,6 +8001,7 @@ export function App() {
   // Panes slide in from the side of the tab they belong to.
   const showTab = useCallback((next) => {
     const order = (value) => TABS.findIndex((t) => t.value === value);
+    setBookOpen(false);
     setView((prev) => ({ tab: next, dir: order(next) < order(prev.tab) ? -1 : 1 }));
   }, []);
 
@@ -9217,20 +9173,17 @@ export function App() {
   // My contact, beside the tab bar on every tab and in its style: its
   // card, fullscreen.
   const myContactButton = <MyContactButton onOpen={() => setCardOwner({ view: walletView })} />;
-  // The frame's contacts and settings toggles, the same two on every tab:
-  // Activity's own, or what Send or Request told (`frameToggles`).
-  const shownToggles =
-    tab === "activity"
-      ? {
-          contactsOn: activityView === "contacts",
-          settingsOn: activitySettings,
-          contacts: () => {
-            setActivityView(activityView === "contacts" ? "history" : "contacts");
-            people.setPanel({ view: "list" });
-          },
-          settings: () => setActivityView(activitySettings ? "history" : "settings"),
-        }
-      : frameToggles[tab];
+  // The frame's settings toggle, the same on every tab: Activity's own, or
+  // what Send or Request told (`frameToggles`). Over the contact book it
+  // closes the book, and opens the tab's settings unless they show already.
+  const shownToggles = tab === "activity" ? { settingsOn: activitySettings, settings: () => setActivityView(activitySettings ? "history" : "settings") } : frameToggles[tab];
+  const toggleSettings = () => {
+    if (bookOpen) {
+      setBookOpen(false);
+      if (shownToggles.settingsOn) return;
+    }
+    shownToggles.settings();
+  };
 
   const renderSend = (inActivity) => (
     <SendFlow
@@ -9326,17 +9279,25 @@ export function App() {
               dir={shift}
               onSelect={selectTab}
               action={myContactButton}
-              contacts={<ContactsButton on={!!shownToggles?.contactsOn} disabled={!shownToggles || shownToggles.contactsDisabled} onClick={() => shownToggles.contacts()} />}
-              settings={
-                <SettingsToggle
-                  on={!!shownToggles?.settingsOn}
-                  label={tab === "send" ? "Send settings" : "Request settings"}
-                  disabled={!shownToggles || shownToggles.settingsDisabled}
-                  onClick={() => shownToggles.settings()}
+              contacts={
+                <ContactsButton
+                  on={bookOpen}
+                  onClick={() => {
+                    setBookOpen(!bookOpen);
+                    people.setPanel({ view: "list" });
+                  }}
                 />
               }
-              full={tab === "activity" ? activityView === "contacts" || activitySettings : tab === "request" ? requestFull : sendFull}
-              foot={tab === "send" && sendFootRow ? <div ref={(el) => el && setSendFoot(el)} className="contents" /> : null}
+              settings={
+                <SettingsToggle
+                  on={!bookOpen && !!shownToggles?.settingsOn}
+                  label={tab === "send" ? "Send settings" : "Request settings"}
+                  disabled={!shownToggles || (!bookOpen && shownToggles.settingsDisabled)}
+                  onClick={toggleSettings}
+                />
+              }
+              full={bookOpen || (tab === "activity" ? activitySettings : tab === "request" ? requestFull : sendFull)}
+              foot={!bookOpen && tab === "send" && sendFootRow ? <div ref={(el) => el && setSendFoot(el)} className="contents" /> : null}
               top={
                 <AnimatePresence initial={false} custom={shift}>
                   <Slide
@@ -9370,23 +9331,8 @@ export function App() {
                           </Collapse>
                         ))}
                       </AnimatePresence>
-                      <BoxFrame view={activityView === "contacts" || activitySettings || activityWithdraw ? activityView : "history"}>
-                      {activityWithdraw ? renderSend(true) : activityView === "contacts" ? (
-                          <ContactRows
-                            contacts={book.contacts}
-                            introductions={book.introductions}
-                            sent={book.sent}
-                            empty={book.contacts.length === 0}
-                            faucet={faucetContact}
-                            allContacts={book.contacts}
-                            panel={people.panel}
-                            onPanel={people.setPanel}
-                            nameField={people.nameField}
-                            actions={contactActions}
-                            onSend={(c) => openSend(c.card)}
-                            onRequest={(c) => openRequest("contacts", c)}
-                          />
-                      ) : activitySettings ? (
+                      <BoxFrame view={activitySettings || activityWithdraw ? activityView : "history"}>
+                      {activityWithdraw ? renderSend(true) : activitySettings ? (
                         <WalletSettings actions={contactActions} acceptCards={acceptCards} onCourierChanged={courierChanged} handles={settingsName} />
                       ) : (
                       <ActivityLayout
@@ -9427,7 +9373,7 @@ export function App() {
                                   pendingContacts={new Set(book.contacts.filter((c) => c.pending).map((c) => c.id))}
                                   acceptCards={acceptCards.on}
                                   onAddContact={(card) => {
-                                    setActivityView("contacts");
+                                    setBookOpen(true);
                                     people.setPanel({ view: "add", card });
                                   }}
                                   // A request paid from its row must still be open when the wallet pays it.
@@ -9508,7 +9454,6 @@ export function App() {
                         onCourier={changeCourier}
                         actions={contactActions}
                         onAsk={askContact}
-                        onPay={(request) => openSend(request)}
                         viewRef={requestView}
                         faucet={wallet.FAUCET ? { address: faucetContactAddress, request: faucetPayRequest, offers, asks: faucetAsks, welcomed, busy: faucetBusy, onOpen: openFaucet, notice: faucetNotice, coordinationAvailable: canCoordinateFaucet, claims: faucetClaims } : null}
                         name={NAMES ? { links: tipEntries.links, onOpen: openClaim, full: tipEntries.links.length >= MAX_LINKED_HANDLES } : null}
@@ -9516,6 +9461,29 @@ export function App() {
                     )}
                     {tab === "send" && renderSend(false)}
                   </Pane>
+                </AnimatePresence>
+                {/* The contact book over the tab's pane, which keeps its state under it. */}
+                <AnimatePresence initial={false}>
+                  {bookOpen && (
+                    <motion.div key="book" {...FADE} className="absolute inset-0 z-20 flex flex-col bg-white dark:bg-black">
+                      <BoxFrame view="contacts">
+                        <ContactRows
+                          contacts={book.contacts}
+                          introductions={book.introductions}
+                          sent={book.sent}
+                          empty={book.contacts.length === 0}
+                          faucet={faucetContact}
+                          allContacts={book.contacts}
+                          panel={people.panel}
+                          onPanel={people.setPanel}
+                          nameField={people.nameField}
+                          actions={contactActions}
+                          onSend={(c) => openSend(c.card)}
+                          onRequest={(c) => openRequest("contacts", c)}
+                        />
+                      </BoxFrame>
+                    </motion.div>
+                  )}
                 </AnimatePresence>
               </div>
             </WalletFrame>

@@ -103,8 +103,8 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, action, contacts, foo
             )}
           </AnimatePresence>
         </motion.div>
-        {/* `contacts` (the tab's contacts toggle) and `action` (My contact) at
-            the tab bar's right end, on every tab. */}
+        {/* `contacts` (the contact book's toggle) and `action` (My contact)
+            at the tab bar's right end, on every tab. */}
         <div className="flex items-stretch gap-2 pt-1">
           <SegmentedControl label="Wallet" options={TABS} value={tab} onValueChange={onSelect} className="min-w-0 flex-1" />
           {contacts}
