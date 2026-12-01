@@ -3681,18 +3681,18 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         })}
       </ul>
       {!withdrawing && (
-        <div className={`flex shrink-0 items-stretch border-black dark:border-white ${many ? "h-14 border-t-[1.5px] bg-black/[0.04] dark:bg-white/[0.08]" : "h-11 border-t"}`} inert={submitting || undefined}>
+        <div className={`flex shrink-0 items-stretch border-black dark:border-white h-11 ${many ? "border-t-[1.5px]" : "border-t"}`} inert={submitting || undefined}>
           <button type="button" onClick={addAnother} aria-label="Add another payee"
-            className={`${rowButton} justify-center ${many ? "w-14 shrink-0 border-r border-black dark:border-white" : "flex-1"}`} style={tapStyle}>
+            className={`${rowButton} justify-center ${many ? "w-11 shrink-0 border-r border-black dark:border-white" : "flex-1"}`} style={tapStyle}>
             <Icon path={ADD_ICON} className="size-[22px]" />
           </button>
           {many && (
             <div className="flex min-w-0 flex-1 items-center gap-3 px-3.5">
               <span className="flex min-w-0 flex-1 flex-col">
-                <span className="text-[11px] font-bold uppercase tracking-[0.1em]">Total</span>
-                <span className="text-[12px] font-medium">{payments.length} payments</span>
+                <span className="text-[10.5px] font-bold uppercase leading-tight tracking-[0.1em]">Total</span>
+                <span className="text-[11.5px] font-medium leading-tight">{payments.length} payments</span>
               </span>
-              {paidAmount(sats + others, "text-[17px] font-bold tracking-tight")}
+              {paidAmount(sats + others, "text-[15px] font-bold")}
             </div>
           )}
         </div>
