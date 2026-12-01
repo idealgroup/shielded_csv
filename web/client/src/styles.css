@@ -128,8 +128,10 @@ body {
 }
 
 .wallet-send-input-slot > .wallet-contact-picker {
-    height: 100%;
-    margin-block: 0;
+    width: calc(100% - 16px);
+    height: max(112px, calc(100% - 16px));
+    max-height: 100%;
+    margin: 0 auto;
 }
 
 /* The pad gives up its room before the notes above it do, down to two
@@ -159,11 +161,6 @@ body {
 [data-request-card] .wallet-contact-picker {
     flex: 1;
     margin-block: 0;
-}
-
-.wallet-contact-picker > :last-child,
-.wallet-contact-picker > :last-child > .overflow-y-auto {
-    flex-grow: 1;
 }
 
 .wallet-card-action {
@@ -197,6 +194,30 @@ body {
         padding-inline: 4px;
         font-size: 12px;
     }
+}
+
+/* An inline contact picker (Send's, and Request's Ask a contact) takes the
+   balance's spare room on a short screen, so at least one whole contact row
+   shows between its field and its +. */
+@media (max-height: 500px) {
+    main:has(.wallet-send-input-slot > .wallet-contact-picker, [data-request-card] .wallet-contact-picker) .wallet-frame-top { max-height: 42px; }
+    main:has(.wallet-send-input-slot > .wallet-contact-picker, [data-request-card] .wallet-contact-picker) .wallet-balance { flex-direction: row; gap: 8px; }
+    main:has(.wallet-send-input-slot > .wallet-contact-picker, [data-request-card] .wallet-contact-picker) .wallet-balance > :first-child { --fit-max: 32; }
+
+    /* Request's picker also takes the QR's margins. */
+    [data-request-card] > :has(> .wallet-contact-picker) { padding-block: 4px !important; }
+}
+
+@media (max-height: 445px) {
+    .wallet-amount-top:has(.wallet-contact-picker) .wallet-amount-sub,
+    [data-request-card]:has(.wallet-contact-picker) .wallet-amount-sub { display: none; }
+}
+
+/* Shorter still, the picker takes the amount's room too: the pane is the
+   picker until a contact is chosen or it is closed. */
+@media (max-height: 419px) {
+    .wallet-amount-top:has(.wallet-contact-picker) .wallet-send-amount,
+    [data-request-card]:has(.wallet-contact-picker) > .wallet-amount-top { display: none; }
 }
 
 /* A withdrawal's review, in Activity's card under its heading, has the

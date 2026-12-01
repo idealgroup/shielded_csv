@@ -2096,6 +2096,9 @@ test("Send: Add contact opens from an empty picker", async () => {
   const app = await harness({ book: { contacts: [], introductions: [] } });
   try {
     await app.click("Contact");
+    const add = app.button("Add contact");
+    assert.ok(add.closest(".wallet-contact-picker"));
+    assert.equal(add.closest(".overflow-y-auto"), null, "the add button stays outside the scrolling list");
     await app.click("Add contact");
     assert.ok(app.host.querySelector('textarea[aria-label="Their contact card"]'));
     assert.ok(app.host.querySelector('input[aria-label="Name"]'));

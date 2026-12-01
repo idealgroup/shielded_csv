@@ -3965,7 +3965,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
                 </GiftActions>
               )}
               heading={<>
-              <div className="relative shrink-0">
+              <div className="wallet-send-amount relative shrink-0">
                 {needsAmount && <p role="alert" className="absolute inset-x-0 bottom-full mb-1 text-center text-xs leading-none text-red-600 dark:text-red-400">{sendError}</p>}
                 <AmountField amount={amount} price={price} pad sub={amount.inUsd ? formatBtc(amount.sats) : formatUsd(amount.sats, price)} />
               </div>
@@ -5077,9 +5077,15 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
   // Contact list closes `cover`, as it does a form.
   const away = !!cover || NAMED_VIEWS.includes(view);
   const noMatches = !contacts.length && !introductions.length && !faucet;
-  // The list ends in + (Add contact); a form or a contact's page has a foot
-  // of its own, Contact list, back to the list.
+  // Inline pickers keep Add contact below the scrolling rows.
   const showFooter = away;
+  const addContact = (
+    <button type="button" aria-label="Add contact" onClick={() => onPanel({ view: "add" })}
+      className={`flex shrink-0 select-none items-center justify-center border-black outline-none focus-visible:bg-black/5 active:bg-black/5 dark:border-white dark:focus-visible:bg-white/10 dark:active:bg-white/10 ${inline ? `py-1.5 ${noMatches ? "w-12 self-stretch border-l" : "w-full"}` : `w-full border-b py-3 ${!noMatches && !bottomDivider ? "border-t" : ""}`}`}
+      style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}>
+      <Icon path={ADD_ICON} className="size-[20px]" />
+    </button>
+  );
   const toggle = (id) => () => setOpenId((now) => (now === id ? null : id));
   // Requests sent to a contact stay listed once settled; only open ones are counted.
   const openTo = (c) => sent.filter((r) => r.contact === c.id && r.state === "open").length;
@@ -5117,12 +5123,12 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
     />
   );
   return (
-    <div className={`flex min-h-0 flex-col overflow-hidden ${inline ? "" : `flex-1 ${box}`}`}>
+    <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${inline ? "" : box}`}>
       <CardMessage message={own ?? message} />
       <CardNotice />
-      <div className={inline ? "no-scrollbar min-h-0 overflow-y-auto" : "relative min-h-0 flex-1"}>
+      <div className="relative min-h-0 flex-1">
         <AnimatePresence initial={false}>
-          <Fade key={cover ? "cover" : view} className={inline ? "flex flex-col" : "absolute inset-0 flex flex-col"}>
+          <Fade key={cover ? "cover" : view} className="absolute inset-0 flex flex-col">
             {cover ? (
               <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto p-3">{cover}</div>
             ) : view === "intro" ? (
@@ -5171,6 +5177,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
                 />
               </div>
             ) : (
+              <>
               <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
       {introductions.map((intro) => (
         <div key={intro.mailbox} className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
@@ -5209,17 +5216,20 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
           {faucet && !faucet.first && faucetRow}
         </AnimatePresence>
       </ul>
-      {empty && noMatches ? (
+      {!inline && noMatches && (empty ? (
         <EmptyState icon={PERSON_ICON}>No contacts yet. Add one with their contact card, or share yours so they can add you.</EmptyState>
-      ) : noMatches ? (
+      ) : (
         <EmptyState icon={PERSON_ICON}>No contact by that name</EmptyState>
-      ) : null}
-      <button type="button" aria-label="Add contact" onClick={() => onPanel({ view: "add" })}
-        className={`flex w-full select-none items-center justify-center py-3 outline-none focus-visible:bg-black/5 active:bg-black/5 dark:focus-visible:bg-white/10 dark:active:bg-white/10 border-b border-black dark:border-white ${!noMatches && !bottomDivider ? "border-t" : ""}`}
-        style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}>
-        <Icon path={ADD_ICON} className="size-[20px]" />
-      </button>
+      ))}
+      {!inline && addContact}
               </div>
+              {inline && (
+                <div className="flex shrink-0 items-center border-t border-black dark:border-white">
+                  {noMatches && <p className="flex-1 px-3 text-[12px]">{empty ? "No contacts yet" : "No contact by that name"}</p>}
+                  {addContact}
+                </div>
+              )}
+              </>
             )}
           </Fade>
         </AnimatePresence>
