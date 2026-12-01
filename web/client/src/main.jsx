@@ -4811,13 +4811,14 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
                 <span className="text-[44px] font-semibold leading-none tracking-tight">{askedAmount ? formatBtc(askedAmount) : "Any amount"}</span>
                 <span className="h-5 text-[14px]">{askedAmount ? formatUsd(askedAmount, price) || "" : ""}</span>
               </div>
-              <div className="flex aspect-square w-full flex-col">
-                <QrTile text={uri} label={canShare ? "Share the request" : "Copy the request"} disabled={!uri} onClick={handOutCode} />
+              {/* My contact's card: the code, and its Share or Copy as text under it. */}
+              <div className="flex aspect-[10/11] w-full flex-col">
+                <QrPanel text={uri} label={canShare ? "Share the request" : "Copy the request"} disabled={!uri} onClick={handOutCode}>
+                  <TextAction icon={canShare ? SHARE_ICON : status === "copied" ? CHECK_ICON : COPY_ICON} onClick={handOutCode} disabled={!uri}>
+                    {canShare ? "Share" : status === "copied" ? "Copied" : "Copy"}
+                  </TextAction>
+                </QrPanel>
               </div>
-              <PressDepth onClick={handOutCode} disabled={!uri} wrapperClassName="w-full" className="mt-2 h-12! w-full gap-2! text-[14px]! font-semibold!">
-                <Icon path={canShare ? SHARE_ICON : status === "copied" ? CHECK_ICON : COPY_ICON} className="size-[20px]" />
-                {canShare ? "Share" : status === "copied" ? "Copied" : "Copy"}
-              </PressDepth>
               <p role="alert" className="min-h-10 px-4 pt-2 text-center text-[13px] text-red-600 dark:text-red-400">{error}</p>
             </FullscreenCard>
           )}
