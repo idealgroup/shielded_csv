@@ -430,8 +430,12 @@ function normalizeScannedPayment(value) {
   // A payment link, from this site or another serving the app.
   if (/^https?:\/\//i.test(raw)) {
     try {
-      const pay = linkParam(new URL(raw), "pay");
+      const url = new URL(raw);
+      const pay = linkParam(url, "pay");
       if (pay) return normalizeScannedPayment(pay);
+      // A contact card's link (`cardUrl`): the card itself.
+      const card = linkParam(url, "contact");
+      if (card) return card.trim();
     } catch {}
   }
   if (/^(web\+)?scsv:/i.test(raw)) return raw.replace(/^(web\+)?scsv:/i, "").trim();
@@ -509,9 +513,16 @@ function payUrl(request) {
   return `${location.origin}${location.pathname}#pay=${request}`;
 }
 
+// The link My contact hands out for this wallet's `card`, as Request's for a
+// request: it opens this app with the card in Add contact, in any browser
+// and from a phone's camera.
+function cardUrl(card) {
+  return `${location.origin}${location.pathname}#contact=${card}`;
+}
+
 // Take a link's payload out of the address bar, and so out of the history,
 // once it has been read: a gift's secret or a request (`keys`: which).
-function clearProtocolPayload(keys = ["pay", "gift"]) {
+function clearProtocolPayload(keys = ["pay", "gift", "contact"]) {
   const url = new URL(location.href);
   const fragment = new URLSearchParams(url.hash.slice(1));
   const inFragment = keys.some((key) => fragment.has(key));
@@ -721,14 +732,16 @@ const loadAgain = () => {
   location.reload();
 };
 let pendingProtocolPayment = protocolPayload();
+// A contact card's link (`#contact=…`): Add contact with it, once a wallet is open.
+let pendingProtocolContact = linkParam(new URL(location.href), "contact")?.trim() || null;
 // Kept here until a wallet is open to take them.
-clearProtocolPayload(giftKept ? ["pay", "gift"] : ["pay"]);
+clearProtocolPayload(giftKept ? ["pay", "gift", "contact"] : ["pay", "contact"]);
 // The tip, claim and sign-in fragments, where tips are on.
 if (NAMES) clearProtocolPayload(FRAGMENT_KEYS);
 // A link to this page that differs only in its fragment (`#pay=…`,
 // `#gift=…`) does not load it again by itself: it is read as it loads.
 addEventListener("hashchange", () => {
-  if (protocolPayload() || giftFromLink(location.href)) location.reload();
+  if (protocolPayload() || giftFromLink(location.href) || linkParam(new URL(location.href), "contact")) location.reload();
   else if (NAMES && (isClaimLink(location.hash) || signInReturn(location.hash))) location.reload();
 });
 const earlyTap = globalThis.__earlyTap ?? null;
@@ -1775,7 +1788,9 @@ function MyCardView({ actions, onMessage }) {
   const copier = useCopyToClipboard();
   const { status } = copier;
   const copy = (text) => handOut(card, offered, (checked) => copier.copy(text, offered, checked));
-  const hand = () => copy(card);
+  // Copy and the code hand out the card's link (`cardUrl`), which opens
+  // this app; Add contact and Send read the link as the card.
+  const hand = () => copy(cardUrl(card));
   // Another wallet is stored now: its card is loaded, and this one is not on show.
   useEffect(() => wallet.subscribeEvents((event) => {
     if (event.type === "wallet_changed" || event.type === "wallet_reloaded") {
@@ -1814,7 +1829,7 @@ function MyCardView({ actions, onMessage }) {
     setBusy(false);
   };
   return (
-    <QrPanel text={card} label="Copy contact card" onClick={() => (card ? hand() : error && setAttempt((value) => value + 1))}>
+    <QrPanel text={card ? cardUrl(card) : ""} label="Copy contact card" onClick={() => (card ? hand() : error && setAttempt((value) => value + 1))}>
       <TextAction icon={status === "copied" ? CHECK_ICON : COPY_ICON} disabled={!card} onClick={() => card && hand()}>
         {status === "copied" ? "Copied" : "Copy"}
       </TextAction>
@@ -8144,6 +8159,15 @@ export function App() {
     pendingProtocolPayment = null;
     if (payment) openSend(payment);
   }, [screen, openSend]);
+
+  // A contact card's link: the contact book, its card in Add contact.
+  useEffect(() => {
+    if (screen !== "wallet" || !pendingProtocolContact) return;
+    const card = pendingProtocolContact;
+    pendingProtocolContact = null;
+    setBookOpen(true);
+    people.setPanel({ view: "add", card });
+  }, [screen]);
 
   // Put on Request what one check of the stored wallet allows: `held`, the
   // request it showed before, if the wallet verified is the one that issued
