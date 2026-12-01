@@ -47,9 +47,9 @@
         document.getElementById("root").addEventListener("click", function (event) {
             var button = event.target.closest(".prerendered button");
             if (!button) return;
-            var label = button.textContent.trim();
+            var label = button.getAttribute("aria-label") || button.textContent.trim();
             var network = JSON.parse(document.getElementById("network").textContent);
-            if (button.getAttribute("role") === "radio") {
+            if (button.closest('nav[aria-label="Wallet"]')) {
                 window.__earlyTab = label;
             } else if (!window.__earlyTap) {
                 window.__earlyTap = label;

@@ -255,7 +255,7 @@ export function SlideToConfirm({
       <motion.div
         aria-hidden
         style={{ x: fill, opacity: fillShown }}
-        className="absolute inset-0 rounded-[26px] bg-accent"
+        className="absolute inset-0 rounded-[26px] bg-accent-soft"
       />
 
       <span
@@ -279,7 +279,7 @@ export function SlideToConfirm({
           initial={false}
           animate={{ opacity: confirmed ? 1 : 0 }}
           transition={fade}
-          className="col-start-1 row-start-1 text-[#0c0c0e]"
+          className="col-start-1 row-start-1 text-ink"
         >
           {confirmedLabel}
         </motion.span>
@@ -288,7 +288,7 @@ export function SlideToConfirm({
       <motion.button
         {...knobProps}
         aria-describedby={hintId}
-        className={`relative z-10 grid h-full place-items-center rounded-full bg-accent text-[#0c0c0e] shadow-[0_2px_8px_rgba(0,0,0,0.25)] outline-none ${
+        className={`relative z-10 grid h-full place-items-center rounded-full bg-ink text-canvas shadow-[0_1px_4px_rgba(0,0,0,0.18)] outline-none ${
           disabled || confirmed
             ? "cursor-default"
             : "cursor-grab active:cursor-grabbing"

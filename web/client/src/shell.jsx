@@ -1,5 +1,5 @@
-// The wallet screen's frame: each tab's top section, then the tab bar, then
-// the tab's pane. index.html also carries it prerendered with a new wallet's Activity
+// The wallet screen's frame: each screen's top section, its pane, and on
+// Activity, home, the dock. index.html also carries it prerendered with a new wallet's Activity
 // (build.mjs), so Create on a first visit shows the wallet at once, before
 // any script has run.
 
@@ -7,13 +7,12 @@ import { createContext, useCallback, useContext, useRef, useState } from "react"
 import { AnimatePresence, motion } from "motion/react";
 import { HoldToConfirm } from "./components/interior/hold-to-confirm";
 import { PressDepth } from "./components/interior/press-depth";
-import { SegmentedControl } from "./components/interior/segmented-control";
 import { ValueFlash } from "./components/interior/value-flash";
 import { Fade, IN, SPRING, Slide, Swap } from "./motion.jsx";
 
 export const TABS = [
   { value: "activity", label: "Activity" },
-  { value: "request", label: "Request" },
+  { value: "request", label: "Receive" },
   { value: "send", label: "Send" },
 ];
 
@@ -50,26 +49,27 @@ export function formatBtc(amount) {
 }
 
 // The frame's height on the smallest phone it is made for, and what its width
-// may be at most for the height it gets: one width rules the page (the tab
-// bar, Request's card, the lists, the pads), so on a screen too short for the
+// may be at most for the height it gets: one width rules the page (the dock,
+// Request's card, the lists, the pads), so on a screen too short for the
 // frame it narrows as a whole, Request's code with it, rather than scrolling.
-// A taller screen gives the extra height to the pane. The
-// card takes the frame's height less the buttons' top (20 px), the foot
-// row, the tab bar and the gaps (108 px), and holds its code under a notch
-// of 52 px with 8 px of padding each way: a frame `h` tall fits a code of
-// `h - 178` a side, in a card 18 px wider.
-const FRAME_HEIGHT = 524;
-const widthFor = (height) => Math.min(364, Math.max(260, height - 160));
+// A taller screen gives the extra height to the pane. The card takes the
+// frame's height less the header, the top section, the foot row and the
+// gaps, and holds its code under a notch of 52 px with 8 px of padding each
+// way.
+const FRAME_HEIGHT = 576;
+const widthFor = (height) => Math.min(364, Math.max(260, height - 212));
 
-export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
-  // The page never scrolls: the wallet fills the screen (up to 620 px, centred
+// The wallet's screens. Activity is home: a header with Contacts and
+// Settings at its ends (`corners`), the balance under it, the history, and
+// at the bottom, where the thumb is, the dock: Receive, Scan and Send.
+// Request (Receive) and Send each open over it, their header holding Close,
+// which goes home, and the screen's name; `onSelect` takes the tab to show,
+// `onScan` opens Send's scanner.
+export function WalletFrame({ tab, dir = 1, onSelect, onScan, top, corners, foot, children }) {
+  // The page never scrolls: the wallet fills the screen (up to 860 px, centred
   // beyond that), and what a taller screen adds goes to the pane, not to the
-  // padding above and below; the top section, the foot and the tab bar keep
-  // their sizes. Each tab's top section, its pane, the tab's own two
-  // actions left and right (`foot`: Activity's backup and withdrawal, Request's
-  // share or contacts), and at the bottom, where the thumb is, the tab bar,
-  // with nothing under it. The frame's height keeps the bar in place
-  // whatever the foot takes; a pane scrolls inside if it must.
+  // padding above and below; the header, the top section, the foot and the
+  // dock keep their sizes. A pane scrolls inside if it must.
   // The full frame's width until it is measured, as the prerendered page has it.
   const [maxWidth, setMaxWidth] = useState(widthFor(FRAME_HEIGHT));
   const frame = useCallback((el) => {
@@ -80,19 +80,40 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
     watch.observe(el);
     return () => watch.disconnect();
   }, []);
+  const home = tab === "activity";
+  const title = TABS.find((t) => t.value === tab)?.label;
   return (
-    <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
-      <div ref={frame} style={{ maxWidth }} className="mx-auto flex h-full w-full max-h-[620px] min-h-0 flex-col">
+    <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(8px,env(safe-area-inset-top))]">
+      <div ref={frame} style={{ maxWidth }} className="mx-auto flex h-full w-full max-h-[860px] min-h-0 flex-col">
+        {/* The header: home's Contacts and Settings at its ends, or the
+            screen's name with Close at its right end; a step's Back takes its
+            left end (`HEADER_BACK`, from the top section). Each fades into the
+            other. */}
+        <header className="relative h-11 shrink-0">
+          <AnimatePresence initial={false}>
+            {home ? (
+              corners && (
+                <Fade key="corners" className="absolute inset-0 flex items-center justify-between">
+                  {corners}
+                </Fade>
+              )
+            ) : (
+              <Fade key="close" className="absolute inset-0 grid grid-cols-[72px_1fr_72px] items-center">
+                <h1 className="col-start-2 truncate text-center text-[17px] font-semibold tracking-tight">{title}</h1>
+                <span className="flex justify-end">
+                  <RoundAction icon={CLOSE_ICON} label="Close" onClick={() => onSelect("activity")} />
+                </span>
+              </Fade>
+            )}
+          </AnimatePresence>
+        </header>
         {/* Clipped at the sides only, where the top sections slide in and out:
             a digit rolling above or below the line must not be cut. */}
-        <div className="relative h-[92px] shrink-0 overflow-x-clip">
-          {top}
-        </div>
+        <div className="relative h-[100px] shrink-0 overflow-x-clip">{top}</div>
         <div className="h-2 shrink-0" />
         {children}
-        {/* A tab without links (Send) gives their row to its pane; the frame's
-            height keeps the tab bar where it is either way. */}
-        <motion.div initial={false} animate={{ height: foot ? 36 : 8 }} transition={SPRING} className="relative mt-1 shrink-0 overflow-hidden">
+        {/* A screen without links gives their row to its pane. */}
+        <motion.div initial={false} animate={{ height: foot ? 36 : 4 }} transition={SPRING} className="relative mt-1 shrink-0 overflow-hidden">
           <AnimatePresence initial={false} custom={dir}>
             {foot && (
               <Slide key={tab} dir={dir} className="absolute inset-0 flex items-center justify-between text-[12px]">
@@ -101,14 +122,63 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, foot, children }) {
             )}
           </AnimatePresence>
         </motion.div>
-        <div className="pt-1">
-          <SegmentedControl label="Wallet" options={TABS} value={tab} onValueChange={onSelect} className="w-full" />
-        </div>
-        <ExplorerLink />
+        {/* Home's dock; Receive and Send give its room to their panes. */}
+        <motion.div initial={false} animate={{ height: home ? 64 : 0, opacity: home ? 1 : 0 }} transition={SPRING} className="shrink-0 overflow-hidden">
+          <Dock onSelect={onSelect} onScan={onScan} disabled={!home} />
+        </motion.div>
       </div>
     </main>
   );
 }
+
+// Where a step's Back goes, set in its top section: the header's left end,
+// over the header (the top section follows it), which leaves that end free.
+export const HEADER_BACK = "absolute left-0 -top-11 z-10 flex h-11 items-center";
+
+// A round icon button: the ends of the header.
+export function RoundAction({ icon, label, onClick, pressed }) {
+  return (
+    <PressDepth depth={0} onClick={onClick} aria-label={label} aria-pressed={pressed} wrapperClassName="shrink-0 rounded-full" className="size-10! rounded-full! bg-surface! px-0!">
+      <Swap id={icon}>
+        <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[20px]"><path d={icon} /></svg>
+      </Swap>
+    </PressDepth>
+  );
+}
+
+// Receive, Scan and Send: the three ways money moves, under the thumb. Send
+// leads, filled in ink; Scan opens Send's scanner.
+function Dock({ onSelect, onScan, disabled }) {
+  const pill = "h-14! w-full gap-2! rounded-full! text-[16px]! font-semibold!";
+  return (
+    <nav aria-label="Wallet" inert={disabled || undefined} className="flex items-center gap-2 pt-2">
+      <PressDepth depth={0} onClick={() => onSelect("request")} wrapperClassName="min-w-0 flex-1 rounded-full" className={`${pill} bg-surface!`}>
+        <Icon path={RECEIVE_ICON} />
+        Receive
+      </PressDepth>
+      <PressDepth depth={0} onClick={onScan} aria-label="Scan" wrapperClassName="shrink-0 rounded-full" className="size-14! rounded-full! bg-surface! px-0!">
+        <Icon path={SCAN_ICON} className="size-[22px]" />
+      </PressDepth>
+      <PressDepth depth={0} onClick={() => onSelect("send")} wrapperClassName="min-w-0 flex-1 rounded-full" className={`${pill} bg-ink! text-canvas!`}>
+        <Icon path={SEND_UP_ICON} />
+        Send
+      </PressDepth>
+    </nav>
+  );
+}
+
+function Icon({ path, className = "size-[20px]" }) {
+  return (
+    <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className={className}>
+      <path d={path} />
+    </svg>
+  );
+}
+
+const RECEIVE_ICON = "M440-800v487L216-537l-56 57 320 320 320-320-56-57-224 224v-487h-80Z";
+const SEND_UP_ICON = "M440-160v-487L216-423l-56-57 320-320 320 320-56 57-224-224v487h-80Z";
+export const SCAN_ICON =
+  "M80-680v-200h200v80H160v120H80Zm0 600v-200h80v120h120v80H80Zm600 0v-80h120v-120h80v200H680Zm120-600v-120H680v-80h200v200h-80ZM700-260h60v60h-60v-60Zm0-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm120-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm240-320v240H520v-240h240ZM440-440v240H200v-240h240Zm0-320v240H200v-240h240Zm-60 500v-120H260v120h120Zm0-320v-120H260v120h120Zm320 0v-120H580v120h120Z";
 
 // A ref for an inline box on one line that keeps it at `max` pixels or
 // smaller, as wide as `bound(el)` (its parent by default) allows, less
@@ -148,11 +218,16 @@ export function useFit(max, bound = (el) => el.parentElement, inset = 0) {
 }
 
 // `text` takes the figure's place (Request's "Any amount"); `label` names the
-// digits.
-export function Balance({ balance, usd, text, label = "Balance in ₿" }) {
-  const figure = useFit(44);
-  return (
-    <section className="flex h-full w-full flex-col items-center justify-center gap-1 pb-4">
+// digits. With `onToggle` (home's balance) a tap hides the figures, blurred
+// past reading, and shows them again (`hidden`), as the Bitcoin Design Guide
+// suggests for a balance others may see over a shoulder.
+export function Balance({ balance, usd, text, label = "Balance in ₿", hidden = false, onToggle }) {
+  // Fitted to the section's width: the button around it, when there is
+  // one, is only as wide as what it holds (less its padding).
+  const figure = useFit(52, (el) => el.closest("section"), onToggle ? 40 : 0);
+  const veil = `transition-[filter] duration-200 ${hidden ? "blur-[14px]" : ""}`;
+  const figures = (
+    <>
       {/* Hidden only until a wallet without a cached balance first opens. */}
       {/* The ₿ and the digits are one unit, centred over the fiat value:
           ValueFlash's arrow slot on the right is taken out of the unit's
@@ -161,35 +236,56 @@ export function Balance({ balance, usd, text, label = "Balance in ₿" }) {
         initial={false}
         animate={{ opacity: balance === null ? 0 : 1 }}
         transition={IN}
-        aria-hidden={balance === null}
+        aria-hidden={balance === null || hidden}
         ref={figure}
-        className="inline-flex items-center whitespace-nowrap text-[44px] leading-none"
+        className={`inline-flex items-center whitespace-nowrap text-[52px] leading-none ${veil}`}
       >
         {text ? (
-          <span className="font-semibold tracking-tight">{text}</span>
+          <span className="text-[0.8em] font-semibold tracking-tight">{text}</span>
         ) : (
           <>
-            <span aria-hidden className="pr-[0.18em] text-[0.62em] font-medium text-muted">
+            <span aria-hidden className="pr-[0.16em] text-[0.56em] font-medium text-muted">
               ₿
             </span>
-            <ValueFlash value={balance ?? 0} format={formatDigits} label={label} className="-mr-[calc(1em+0.375rem)] px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
+            <ValueFlash value={balance ?? 0} format={formatDigits} label={label} className="-mr-[calc(1em+0.375rem)] px-0! py-0! text-[1em]! leading-none! font-bold! tracking-[-0.03em]" />
           </>
         )}
       </motion.div>
-      <div className="h-5 text-[14px] text-muted">{usd}</div>
+      <div aria-hidden={hidden || undefined} className={`h-5 text-[15px] font-medium text-muted tabular-nums ${veil}`}>{usd}</div>
+    </>
+  );
+  if (onToggle)
+    return (
+      <section className="flex h-full w-full flex-col items-center justify-center pb-3">
+        <button
+          type="button"
+          onClick={onToggle}
+          aria-pressed={hidden}
+          className="flex select-none flex-col items-center gap-1.5 rounded-2xl px-5 py-1 outline-none focus-visible:ring-2 focus-visible:ring-accent"
+          style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}
+        >
+          {figures}
+          <span className="sr-only">{hidden ? "Balance hidden. Show balance" : "Hide balance"}</span>
+        </button>
+      </section>
+    );
+  return (
+    <section className="flex h-full w-full flex-col items-center justify-center gap-1.5 pb-3">
+      {figures}
     </section>
   );
 }
 
 // A card's frame. Inside a `BoxFrame` the card leaves it to the frame, which
 // stays put while what it holds changes (`view`): the history, the contacts,
-// the settings pages.
+// the settings pages. `bare`: no card, the content on the page itself, as
+// home's history is, so a short list ends where its rows do.
 const BOX = "card rounded-[18px] bg-surface";
 const Framed = createContext(false);
 export const useBox = () => (useContext(Framed) ? "" : BOX);
-export function BoxFrame({ view, children }) {
+export function BoxFrame({ view, bare = false, children }) {
   return (
-    <div className={`relative flex min-h-0 flex-1 flex-col overflow-hidden ${BOX}`}>
+    <div className={`relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-[18px] transition-colors duration-200 ${bare ? "" : "card bg-surface"}`}>
       <Framed.Provider value={true}>
         <AnimatePresence initial={false}>
           <Fade key={view} className="absolute inset-0 flex flex-col">
@@ -202,29 +298,36 @@ export function BoxFrame({ view, children }) {
 }
 
 // The Activity pane's layout: the history in a closed frame filling the
-// space, with `message` above its rows, which scroll inside (no scrollbar),
-// and `foot`, a menu bar under the rows behind a line.
+// space, under its heading (Activity, with `foot`, Get coins where the
+// network has a faucet, at its right), with `message` above its rows, which
+// scroll inside (no scrollbar).
 export function ActivityLayout({ message, history, foot }) {
   const box = useBox();
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${box}`}>
+        <div className="flex h-11 shrink-0 items-center justify-between pl-3 pr-1">
+          <h2 className="text-[17px] font-bold tracking-tight">Activity</h2>
+          {foot}
+        </div>
         {message}
         <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">{history}</div>
-        {foot && <div className="flex shrink-0 items-center justify-end border-t border-hair px-1.5 py-1">{foot}</div>}
       </div>
     </div>
   );
 }
 
-// An empty list: an icon, one line and, if there is something to do, an action.
+// An empty list: its icon in a round chip, one line and, if there is
+// something to do, an action; centred in what room the list has.
 export function EmptyState({ icon, children, action }) {
   return (
-    <div className="flex flex-col items-center gap-3 px-6 py-10 text-center text-[14px] text-ink">
-      <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-7">
-        <path d={icon} />
-      </svg>
-      <p>{children}</p>
+    <div className="flex min-h-full flex-1 flex-col items-center justify-center gap-3 px-8 pb-6 pt-8 text-center">
+      <span className="flex size-14 items-center justify-center rounded-full bg-surface">
+        <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-6">
+          <path d={icon} />
+        </svg>
+      </span>
+      <p className="max-w-[260px] text-[14px] leading-snug text-muted">{children}</p>
       {action}
     </div>
   );
@@ -237,7 +340,12 @@ export const HISTORY_ICON =
   "M480-120q-138 0-240.5-91.5T122-440h82q14 104 92.5 172T480-200q117 0 198.5-81.5T760-480q0-117-81.5-198.5T480-760q-69 0-129 32t-101 88h110v80H120v-240h80v94q51-64 124.5-99T480-840q75 0 140.5 28.5t114 77q48.5 48.5 77 114T840-480q0 75-28.5 140.5t-77 114q-48.5 48.5-114 77T480-120Zm112-192L440-464v-216h80v184l128 128-56 56Z";
 
 export function NoTransactions() {
-  return <EmptyState icon={HISTORY_ICON}>No transactions yet</EmptyState>;
+  return (
+    <EmptyState icon={HISTORY_ICON}>
+      <span className="block text-[15px] font-semibold text-ink">No transactions yet</span>
+      What you send and receive shows here.
+    </EmptyState>
+  );
 }
 
 // A PressDepth without its border or depth, so an action reads as text and
@@ -261,11 +369,20 @@ export function TextAction({ icon, onClick, disabled, children, label, pressed }
   );
 }
 
-// The two toggles of the foot row above the tab bar, Request's and
-// Activity's: Contacts at the left (`back`, an icon and a label, once the
-// contacts show, to go back to what was there) and Settings at the right
-// (Close while they show). They say by their text and icon what a tap does.
-export function PeopleToggles({ contacts, back, settingsOn, onContacts, onSettings }) {
+// Contacts and Settings: on Activity, home, the round buttons in its top
+// corners (`round`); on Request, Contacts alone as a text action in the foot
+// (no `onSettings`: the settings are home's). Contacts at the left (`back`,
+// an icon and a label, once the contacts show, to go back to what was
+// there) and Settings at the right (Close while they show). They say by
+// their icon and label what a tap does.
+export function PeopleToggles({ contacts, back, settingsOn, onContacts, onSettings, round = false }) {
+  if (round)
+    return (
+      <>
+        <RoundAction icon={contacts ? back.icon : PERSON_ICON} label={contacts ? back.aria : "Contacts"} pressed={contacts} onClick={onContacts} />
+        <RoundAction icon={settingsOn ? CLOSE_ICON : SETTINGS_ICON} label={settingsOn ? "Close settings" : "Request settings"} pressed={settingsOn} onClick={onSettings} />
+      </>
+    );
   return (
     <>
       <span className="flex min-w-0 flex-1 justify-start">
@@ -273,30 +390,26 @@ export function PeopleToggles({ contacts, back, settingsOn, onContacts, onSettin
           {contacts ? back.label : "Contacts"}
         </TextAction>
       </span>
-      <span className="flex min-w-0 flex-1 justify-end">
-        <TextAction icon={settingsOn ? CLOSE_ICON : SETTINGS_ICON} label={settingsOn ? "Close settings" : "Request settings"} pressed={settingsOn} onClick={onSettings}>
-          {settingsOn ? "Close" : "Settings"}
-        </TextAction>
-      </span>
+      {onSettings && (
+        <span className="flex min-w-0 flex-1 justify-end">
+          <TextAction icon={settingsOn ? CLOSE_ICON : SETTINGS_ICON} label={settingsOn ? "Close settings" : "Request settings"} pressed={settingsOn} onClick={onSettings}>
+            {settingsOn ? "Close" : "Settings"}
+          </TextAction>
+        </span>
+      )}
     </>
   );
 }
 
 
-// The history card's foot, its bottom row: the backup on the left, and on the
-// right the withdrawal where the network has a bridge, then `more` (Get coins
-// where the network has a faucet).
-export function ActivityFoot({ backup, withdraw, more }) {
-  return (
-    <>
-      <span className="mr-auto">{backup}</span>
-      {withdraw}
-      {more}
-    </>
-  );
+// What the history's heading holds at its right: `more`, Get coins where the
+// network has a faucet. Backing up is in the settings, and a Bitcoin address
+// or Lightning invoice is paid from Send like any other recipient.
+export function ActivityFoot({ more }) {
+  return <>{more}</>;
 }
 
-// Get coins, in the history card's foot: the faucet's page.
+// Get coins, by the history's heading: the faucet's page.
 export function GetCoinsLink({ onClick }) {
   return (
     <PressDepth depth={0} onClick={onClick} className={TEXT_ACTION}>
@@ -308,49 +421,15 @@ export function GetCoinsLink({ onClick }) {
   );
 }
 
-// The block explorer, a text link centred at the very bottom of every tab,
-// under the tab bar, as the explorer's own "To Wallet" is under its card.
-export function ExplorerLink() {
-  return (
-    <div className="mt-3 flex shrink-0 justify-center">
-      <PressDepth depth={0} onClick={() => location.assign("/explorer")} className={TEXT_ACTION}>
-        <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
-          <path d={EXPLORE_ICON} />
-        </svg>
-        Explorer
-      </PressDepth>
-    </div>
-  );
-}
-
-// Withdraw to Bitcoin: opens Send for a Bitcoin address.
-export function WithdrawButton({ onClick }) {
-  return (
-    <PressDepth depth={0} onClick={onClick} className={TEXT_ACTION}>
-      <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[20px]">
-        <path d={WITHDRAW_ICON} />
-      </svg>
-      Withdraw
-    </PressDepth>
-  );
-}
-
-const WITHDRAW_ICON = "m216-160-56-56 464-464H360v-80h400v400h-80v-264L216-160Z";
-
 export const EXPLORE_ICON =
   "m300-300 280-80 80-280-280 80-80 280Zm180-120q-25 0-42.5-17.5T420-480q0-25 17.5-42.5T480-540q25 0 42.5 17.5T540-480q0 25-17.5 42.5T480-420Zm0 340q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Zm0-80q133 0 226.5-93.5T800-480q0-133-93.5-226.5T480-800q-133 0-226.5 93.5T160-480q0 133 93.5 226.5T480-160Zm0-320Z";
 
-// At the foot, behind a hold: backing up is rare, and holding guards the
-// 12 words against an accidental tap.
+// In the settings, behind a hold: backing up is rare, and holding guards
+// the 12 words against an accidental tap. The sweep is the accent's wash,
+// as a held control's is.
 export function BackupWordsButton({ onClick }) {
   return (
-    <HoldToConfirm
-      onConfirm={onClick}
-      duration={1000}
-      resetAfter={600}
-      confirmLabel="Backup"
-      className="h-7! bg-transparent! px-2.5! text-[12px]! font-semibold! dark:bg-transparent!"
-    >
+    <HoldToConfirm onConfirm={onClick} duration={1000} resetAfter={600} confirmLabel="Backup" className="h-11! w-full rounded-full! text-[14px]!">
       <span className="flex items-center gap-2">
         <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[20px]">
           <path d={KEY_ICON} />
@@ -364,19 +443,21 @@ export function BackupWordsButton({ onClick }) {
 const KEY_ICON =
   "M280-400q-33 0-56.5-23.5T200-480q0-33 23.5-56.5T280-560q33 0 56.5 23.5T360-480q0 33-23.5 56.5T280-400Zm0 160q-100 0-170-70T40-480q0-100 70-170t170-70q67 0 121.5 33t86.5 87h352l120 120-180 180-80-60-80 60-85-60h-47q-32 54-86.5 87T280-240Zm0-80q56 0 98.5-34t56.5-86h125l58 41 82-61 71 55 75-75-40-40H435q-14-52-56.5-86T280-640q-66 0-113 47t-47 113q0 66 47 113t113 47Z";
 
-// A new wallet's Activity, as the prerendered shell shows it. `withdraw`:
-// the network has a bridge, so the foot offers Withdraw.
-export function NewWalletShell({ balance, withdraw = false }) {
+// A new wallet's Activity, as the prerendered shell shows it.
+export function NewWalletShell({ balance }) {
   const nothing = () => {};
   return (
     <WalletFrame
       tab="activity"
-      onSelect={() => {}}
+      onSelect={nothing}
+      onScan={nothing}
       top={<Balance balance={balance} usd="" />}
-      foot={<PeopleToggles contacts={false} back={{ icon: HISTORY_ICON, label: "History", aria: "Show the history" }} settingsOn={false} onContacts={nothing} onSettings={nothing} />}
+      corners={<PeopleToggles round contacts={false} back={{ icon: HISTORY_ICON, label: "History", aria: "Show the history" }} settingsOn={false} onContacts={nothing} onSettings={nothing} />}
     >
       <div className="flex min-h-0 flex-1 flex-col">
-        <ActivityLayout history={<NoTransactions />} foot={<ActivityFoot backup={<BackupWordsButton onClick={nothing} />} withdraw={withdraw ? <WithdrawButton onClick={nothing} /> : null} />} />
+        <BoxFrame view="history" bare>
+          <ActivityLayout history={<NoTransactions />} />
+        </BoxFrame>
       </div>
     </WalletFrame>
   );

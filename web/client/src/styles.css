@@ -36,9 +36,11 @@
    the page (canvas), the fill of cards, fields and buttons on it (surface),
    a control raised on a surface (raised) or a second fill inside it
    (surface-2), the text (ink), secondary text (muted), lines (hair), and
-   one accent, bitcoin orange, kept for what is being acted on: the slide's
-   knob, a held control's fill, a switch that is on, focus. `accent-ink` is
-   the accent as text, dark enough to read on the light canvas. */
+   one accent, bitcoin orange. Ink leads (the Send button, the slide's knob,
+   a switch that is on); the orange is kept for an act under way: focus,
+   and as a soft wash (`accent-soft`, the orange laid over the surface) the
+   slide's trail and a held control's sweep. `accent-ink` is the accent as
+   text, dark enough to read on the light canvas. */
 @theme {
     --font-sans: "Glass Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
     --color-canvas: #ffffff;
@@ -50,6 +52,7 @@
     --color-hair: rgb(60 60 67 / 0.18);
     --color-accent: #f7931a;
     --color-accent-ink: #b45f00;
+    --color-accent-soft: #fde3c4;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -62,6 +65,7 @@
         --color-muted: #98989f;
         --color-hair: rgb(255 255 255 / 0.1);
         --color-accent-ink: #f7931a;
+        --color-accent-soft: #4a3219;
     }
 }
 

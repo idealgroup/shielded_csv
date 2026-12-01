@@ -218,7 +218,8 @@ test("real RequestPanel: a QR save failure returns to the pad with its draft and
   } finally { await app.close(); }
 });
 
-for (const destination of ["Contacts", "Request settings"]) {
+// Request's foot has Contacts alone: the settings are home's.
+for (const destination of ["Contacts"]) {
   test(`real RequestPanel: a delayed QR save failure preserves navigation to ${destination}`, async () => {
     let failSave;
     const save = new Promise((resolve, reject) => { failSave = reject; });
@@ -229,8 +230,7 @@ for (const destination of ["Contacts", "Request settings"]) {
       await app.settle(() => failSave(new DOMException("Storage full", "QuotaExceededError")));
       assert.equal(app.button("Show QR"), undefined, "a late failure must not force the pad back on screen");
       assert.match(app.host.querySelector('[role="alert"]').textContent, /Storage full/);
-      if (destination === "Contacts") assert.ok(app.button("Alice"));
-      else assert.equal(app.host.querySelector('input[aria-label="Request"]').value, "Settings");
+      assert.ok(app.button("Alice"));
     } finally { await app.close(); }
   });
 }
@@ -258,27 +258,10 @@ test("real RequestPanel: the Faucet is a contact with no Edit, whose Request ope
   }
 });
 
-test("real RequestPanel: + puts the courier form in the courier box, × closes it, and a courier added returns to the list", async () => {
-  const app = await harness({ checkCourier: async url => { if (url.includes("down")) throw new Error("That courier did not answer"); } });
-  const row = text => [...app.host.querySelectorAll("button")].find(button => button.textContent.includes(text));
+test("real RequestPanel: the settings are not Request's (they are home's)", async () => {
+  const app = await harness();
   try {
-    await app.click("Request settings");
-    await app.click(row("Courier"));
-    assert.ok(row("No courier"), "the couriers are listed");
-    await app.click("Add a courier");
-    const field = app.host.querySelector('input[aria-label="Courier URL"]');
-    assert.ok(field, "the form is in the box");
-    assert.equal(document.activeElement, field, "focused in the tap that opened it");
-    assert.equal(row("No courier"), undefined, "in place of the list");
-    assert.equal(app.button("Add a courier"), undefined, "+ reads × while the form shows");
-    await app.click("Close the courier form");
-    assert.equal(app.host.querySelector('input[aria-label="Courier URL"]'), null);
-    assert.ok(row("No courier") && app.button("Add a courier"), "the list again");
-    await app.click("Add a courier");
-    await app.fill("Courier URL", "https://down.test"); await app.click("Add");
-    assert.ok(app.host.querySelector('input[aria-label="Courier URL"]'), "a courier that does not answer keeps the form");
-    await app.fill("Courier URL", "https://other.test/"); await app.click("Add");
-    assert.equal(app.host.querySelector('input[aria-label="Courier URL"]'), null, "added: the list again");
-    assert.equal(row("other.test")?.getAttribute("aria-pressed"), "true", "and it is the courier now");
+    assert.equal(app.button("Request settings"), undefined);
+    assert.ok(app.button("Contacts"), "the foot keeps Contacts");
   } finally { await app.close(); }
 });

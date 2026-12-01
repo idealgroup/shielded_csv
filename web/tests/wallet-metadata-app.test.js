@@ -181,6 +181,8 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
     pay: async () => {}, payMany: async () => {}, deliverPending: async () => {},
     subscribeEvents(listener) { subscriptions.add(listener); return () => subscriptions.delete(listener); },
     courier: () => ({ current: "https://courier.test", standard: "https://courier.test", known: [] }),
+    // The settings' courier list; a test puts its own in place.
+    checkCourier: async () => {}, setCourier: async () => {}, nameCourier: async request => request,
     createRequest: async (amount, memo) => `request-${metadata.identity}-${++issued}`,
     parseRequest: async request => ({ address: request, mailbox: `mailbox-of-${request}`, courier: "https://courier.test", card: !String(request).includes("anyamountrequest") }),
     takeIssuedRequest: async () => (await wallet.checkStored()).take(),
@@ -418,15 +420,16 @@ async function harness({ initiallyActive = null, seed = () => {}, blockReads = f
       if (name === "./motion.jsx") return { FADE: { exit: {} }, Fade: element("div"), Slide: element("div"), Swap: element("span"), Collapse: wrapper, Pane: element("div") };
       if (name === "./shell.jsx") return {
         ...shellActions(React), TABS: tabs, formatBtc: amount => `₿ ${amount}`, useFit: () => () => {},
-        WalletFrame: ({ top, foot, children, onSelect }) => React.createElement("main", null, top, children, foot,
+        // Home's corners show on Activity only, as the real frame has them.
+        WalletFrame: ({ tab, top, corners, foot, children, onSelect }) => React.createElement("main", null, top, tab === "activity" ? corners : null, children, foot,
           React.createElement("nav", null, tabs.map(tab => React.createElement("button", { key: tab.value, onClick: () => onSelect(tab.value) }, tab.label)))),
         ActivityLayout: ({ history, foot }) => React.createElement("section", null, history, foot),
         GetCoinsLink: ({ onClick }) => React.createElement("button", { onClick }, "Get coins"),
         Balance: ({ balance }) => React.createElement("p", null, `Balance ${balance}`),
         NoTransactions: () => React.createElement("p", null, "No transactions yet"),
         EmptyState: ({ children }) => React.createElement("p", null, children),
-        ActivityFoot: ({ backup, more }) => React.createElement(React.Fragment, null, backup, more), HISTORY_ICON: "", ExplorerLink: () => null, EXPLORE_ICON: "",
-        BackupWordsButton: ({ onClick }) => React.createElement("button", { onClick }, "Hold for backup"), WithdrawButton: () => null,
+        ActivityFoot: ({ more }) => React.createElement(React.Fragment, null, more), HISTORY_ICON: "", EXPLORE_ICON: "",
+        BackupWordsButton: ({ onClick }) => React.createElement("button", { onClick }, "Hold for backup"),
       };
       if (name === "./mnemonic-input.jsx") return { MnemonicInput: ({ words }) => React.createElement("ol", null, words.map((word, i) => React.createElement("li", { key: i }, word))) };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
@@ -2971,8 +2974,8 @@ test("real App: Activity's Contacts and Settings toggles show the contacts card 
   const app = await harness({ initiallyActive: "wallet-a" });
   try {
     await app.click("Activity");
-    assert.ok(app.button("Contacts"), "the foot's left toggle");
-    assert.ok(app.button("Request settings"), "the foot's right toggle");
+    assert.ok(app.button("Contacts"), "home's left corner");
+    assert.ok(app.button("Request settings"), "home's right corner");
     await app.click("Contacts");
     assert.ok(app.button("My card") && app.button("Add contact"), "the shared contacts card");
     assert.ok(app.button("Show the history"), "the toggle now says how to go back");
@@ -2983,6 +2986,60 @@ test("real App: Activity's Contacts and Settings toggles show the contacts card 
     assert.match(app.host.textContent, /Courier/);
     await app.click("Close settings");
     assert.doesNotMatch(app.host.textContent, /Courier/);
+  } finally { await app.close(); }
+});
+
+test("real App: home's settings hold the courier list, whose + puts the form in the box, × closes it, and a courier added returns to the list", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  let couriers = { current: "https://courier.test", standard: "https://courier.test", known: [] };
+  app.wallet.courier = () => couriers;
+  app.wallet.checkCourier = async url => { if (url.includes("down")) throw new Error("That courier did not answer"); };
+  app.wallet.setCourier = async (url) => { couriers = { ...couriers, current: url, known: [...new Set([...couriers.known, url])] }; };
+  app.wallet.nameCourier = async request => request;
+  const row = text => [...app.host.querySelectorAll("button")].find(button => button.textContent.includes(text));
+  try {
+    await app.activate("wallet-a");
+    await app.click("Request settings");
+    await app.click(row("Courier"));
+    assert.ok(row("No courier"), "the couriers are listed");
+    await app.click("Add a courier");
+    const field = app.host.querySelector('input[aria-label="Courier URL"]');
+    assert.ok(field, "the form is in the box");
+    assert.equal(row("No courier"), undefined, "in place of the list");
+    assert.equal(app.button("Add a courier"), undefined, "+ reads × while the form shows");
+    await app.click("Close the courier form");
+    assert.equal(app.host.querySelector('input[aria-label="Courier URL"]'), null);
+    assert.ok(row("No courier") && app.button("Add a courier"), "the list again");
+    await app.click("Add a courier");
+    await app.fill("Courier URL", "https://down.test"); await app.click("Add");
+    assert.ok(app.host.querySelector('input[aria-label="Courier URL"]'), "a courier that does not answer keeps the form");
+    await app.fill("Courier URL", "https://other.test/"); await app.click("Add");
+    assert.equal(app.host.querySelector('input[aria-label="Courier URL"]'), null, "added: the list again");
+    assert.equal(row("other.test")?.getAttribute("aria-pressed"), "true", "and it is the courier now");
+    await app.click("Back to settings");
+    assert.ok(app.button("Hold for backup"), "the settings again");
+  } finally { await app.close(); }
+});
+
+test("real App: home's settings hold the attach-by-default switch, a wallet setting read first, so the first tap turns it the other way", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  let setting = true;
+  const shares = [];
+  app.wallet.contactBook.shareCard = async () => setting;
+  app.wallet.contactBook.setShareCard = async on => { shares.push(on); setting = on; };
+  try {
+    await app.activate("wallet-a");
+    await app.click("Send");
+    assert.equal(app.button("Send settings"), undefined, "not Send's");
+    await app.click("Activity");
+    await app.click("Request settings");
+    await app.settle(() => {});
+    assert.equal(app.button("Attach my card by default").getAttribute("aria-pressed"), "true", "read when the settings open");
+    await app.click("Attach my card by default");
+    assert.deepEqual(shares, [false]);
+    await app.click("Attach my card by default");
+    assert.deepEqual(shares, [false, true]);
+    assert.ok([...app.host.querySelectorAll("button")].some(button => button.textContent.startsWith("Explorer")), "the explorer is in the settings too");
   } finally { await app.close(); }
 });
 
@@ -3280,18 +3337,21 @@ test("real App: a name form in the history is focused in the tap that opens it",
   } finally { await app.close(); }
 });
 
-test("real App: Hold for backup shows the words in the history card until Close, or says they cannot be read", async () => {
+test("real App: Hold for backup, in the settings, shows the words in their place until Settings, or says they cannot be read", async () => {
   for (const readable of [true, false]) {
     const app = await harness({ initiallyActive: "wallet-a" });
     app.wallet.backupWords = async () => { if (!readable) throw new Error("keyfile unreadable"); return "alpha beta gamma"; };
     try {
       await app.activate("wallet-a");
+      assert.equal(app.button("Hold for backup"), undefined, "not on the history: in the settings");
+      await app.click("Request settings");
       await app.click("Hold for backup");
       await app.settle(() => {});
       const words = app.host.querySelector('section[aria-label="Your 12 backup words"]');
       assert.ok(words, "in the card");
       assert.equal(document.activeElement, words, "focus starts on the words");
-      assert.equal(app.button("Hold for backup"), undefined, "Hold for backup reads Close");
+      assert.equal(app.button("Hold for backup"), undefined, "the words take the settings' place");
+      assert.ok(app.button("Close settings"), "Close in the corner still closes it all");
       if (readable) assert.equal([...words.querySelectorAll("li")].map(li => li.textContent).join(" "), "alpha beta gamma");
       else {
         assert.equal(words.querySelector('[role="alert"]').textContent, "Could not read the backup words");
@@ -3299,7 +3359,12 @@ test("real App: Hold for backup shows the words in the history card until Close,
       }
       await app.click("Close the backup words");
       assert.equal(app.host.querySelector('section[aria-label="Your 12 backup words"]'), null);
-      assert.ok(app.button("Hold for backup"));
+      assert.ok(app.button("Hold for backup"), "back to the settings");
+      await app.click("Hold for backup");
+      await app.settle(() => {});
+      await app.click("Close settings");
+      assert.equal(app.host.querySelector('section[aria-label="Your 12 backup words"]'), null, "Close from the words goes home");
+      assert.equal(app.button("Hold for backup"), undefined);
     } finally { await app.close(); }
   }
 });
@@ -3687,6 +3752,7 @@ test("real App: the backup words and wallet file are the hold's wallet's, and th
   app.wallet.saveKeyfile = async () => { saved.push(true); return { handed: true, stale: false }; };
   try {
     await app.activate("wallet-a");
+    await app.click("Request settings");
     await app.click("Hold for backup");
     await app.settle(() => {});
     assert.equal(Boolean(app.host.querySelector('section[aria-label="Your 12 backup words"]')), true);
@@ -3699,6 +3765,7 @@ test("real App: the backup words and wallet file are the hold's wallet's, and th
     // hold reads that copy's.
     await app.emit();
     assert.equal(Boolean(app.host.querySelector('section[aria-label="Your 12 backup words"]')), false, "the backup view closed");
+    await app.click("Request settings");
     assert.equal(Boolean(app.button("Hold for backup")), true);
     await app.click("Hold for backup");
     await app.settle(() => {});

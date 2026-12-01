@@ -1489,19 +1489,11 @@ test("Send: an answer for a request replaced since names no pasted payment", asy
   } finally { await app.close(); }
 });
 
-test("Send: Settings, in the foot of the contacts, hold the attach-by-default switch, a wallet setting", async () => {
+test("Send: the attach-by-default switch is not Send's: it is in home's settings", async () => {
   const app = await harness({ parseRequest: async value => invoice(value) });
   try {
+    assert.equal(app.button("Send settings"), undefined, "Send has no settings of its own");
     assert.equal(app.button("Attach my card by default"), undefined, "the contacts card does not have it");
-    await app.click("Send settings");
-    assert.ok(app.button("Close settings"));
-    assert.equal(app.button("Pay Alice"), undefined, "the settings take the contacts card's place");
-    await app.click("Attach my card by default");
-    assert.equal(JSON.stringify(app.shares), "[true]");
-    await app.click("Attach my card by default");
-    assert.equal(JSON.stringify(app.shares), "[true,false]");
-    await app.click("Close settings");
-    assert.ok(app.button("Pay Alice"));
   } finally { await app.close(); }
   const stranger = await harness({ parseRequest: async value => invoice(value) });
   try {
@@ -1533,16 +1525,6 @@ test("Send: a payee that is no accepted contact gets the attach switch, starting
     await pending.click("Slide to send");
     assert.equal(pending.sent[0].attach, true, "a contact that has not accepted yet is no different");
   } finally { await pending.close(); }
-});
-
-test("Send: Settings opened directly read the setting first, so the first tap turns it the other way", async () => {
-  const app = await harness({ shareCard: true, parseRequest: async value => invoice(value) });
-  try {
-    await app.click("Send settings");
-    assert.equal(app.button("Attach my card by default").getAttribute("aria-pressed"), "true");
-    await app.click("Attach my card by default");
-    assert.equal(JSON.stringify(app.shares), "[false]");
-  } finally { await app.close(); }
 });
 
 test("Send: a contact whose acceptance is not confirmed yet is neither told nor offered a card", async () => {
