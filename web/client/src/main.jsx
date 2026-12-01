@@ -1217,7 +1217,7 @@ function QrTile({ text, label, disabled, onClick }) {
   return (
     <div ref={box} className="flex min-h-0 w-full min-w-0 flex-1 items-center justify-center">
       {size >= 64 && (
-        <PressDepth depth={0} tilt={4} onClick={onClick} disabled={disabled} aria-label={label} className="h-auto! rounded-[10px]! border-0! bg-white! p-3! ring-1 ring-black/15 dark:bg-white! dark:ring-0">
+        <PressDepth depth={0} tilt={4} onClick={onClick} disabled={disabled} aria-label={label} className="h-auto! rounded-[10px]! border-0! bg-white! p-3! ring-1 ring-black dark:bg-white! dark:ring-0">
           <QrImage text={text} size={size} />
         </PressDepth>
       )}
