@@ -891,6 +891,9 @@ function TipAvatar({ src, size = 36, badge = false }) {
   );
 }
 
+// Material Symbols' "qr_code_2": a code shown (Show QR), apart from My
+// contact's QR_ICON.
+const SHOW_QR_ICON = "M520-120v-80h80v80h-80Zm-80-80v-200h80v200h-80Zm320-120v-160h80v160h-80Zm-80-160v-80h80v80h-80Zm-480 80v-80h80v80h-80Zm-80-80v-80h80v80h-80Zm360-280v-80h80v80h-80ZM180-660h120v-120H180v120Zm-60 60v-240h240v240H120Zm60 420h120v-120H180v120Zm-60 60v-240h240v240H120Zm540-540h120v-120H660v120Zm-60 60v-240h240v240H600Zm80 480v-120h-80v-80h160v120h80v80H680ZM520-400v-80h160v80H520Zm-160 0v-80h-80v-80h240v80h-80v80h-80Zm40-200v-160h80v80h80v80H400Zm-190-90v-60h60v60h-60Zm0 480v-60h60v60h-60Zm480-480v-60h60v60h-60Z";
 const QR_ICON = "M200-400v-80h80v80h-80Zm-80-80v-80h80v80h-80Zm360-280v-80h80v80h-80ZM180-660h120v-120H180v120Zm-60 60v-240h240v240H120Zm60 420h120v-120H180v120Zm-60 60v-240h240v240H120Zm540-540h120v-120H660v120Zm-60 60v-240h240v240H600ZM360-400v-80h-80v-80h160v160h-80Zm40-200v-160h80v80h80v80H400Zm-190-90v-60h60v60h-60Zm0 480v-60h60v60h-60Zm480-480v-60h60v60h-60Zm-50 570v-120H520v-80h120v-120h80v120h120v80H720v120h-80Z";
 const SHARE_ICON = "M240-80q-33 0-56.5-23.5T160-160v-400q0-33 23.5-56.5T240-640h120v80H240v400h480v-400H600v-80h120q33 0 56.5 23.5T800-560v400q0 33-23.5 56.5T720-80H240Zm200-240v-447l-64 64-56-57 160-160 160 160-56 57-64-64v447h-80Z";
 const SCAN_ICON = "M80-680v-200h200v80H160v120H80Zm0 600v-200h80v120h120v80H80Zm600 0v-80h120v-120h80v200H680Zm120-600v-120H680v-80h200v200h-80ZM700-260h60v60h-60v-60Zm0-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm120-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm240-320v240H520v-240h240ZM440-440v240H200v-240h240Zm0-320v240H200v-240h240Zm-60 500v-120H260v120h120Zm0-320v-120H260v120h120Zm320 0v-120H580v120h120Z";
@@ -4340,10 +4343,16 @@ function requestState(status) {
 // The amount typed on the number pad, in ₿ or, at `price`, in dollar cents.
 // A key that would take it over `limit` (Send's balance) or a pad that is
 // `fixed` (a request that names its amount) shakes the figure instead.
-function useAmount({ price, initial = 0, limit = () => false, fixed = false }) {
-  const [amountStr, setAmountStr] = useState(initial ? String(initial) : "");
-  const [inUsd, setInUsd] = useState(false);
-  const [sats, setSats] = useState(initial || 0);
+// The ₿ or $ last chosen on any pad, which every pad opens in: this
+// browser's, kept across sessions, and no part of the wallet's backup.
+const CURRENCY_KEY = "glass_currency";
+
+// `restored`: the pad as it was left ({ amountStr, inUsd, sats }), in place
+// of `initial`.
+function useAmount({ price, initial = 0, restored = null, limit = () => false, fixed = false }) {
+  const [amountStr, setAmountStr] = useState(() => restored?.amountStr ?? (initial ? String(initial) : ""));
+  const [inUsd, setInUsd] = useState(() => restored?.inUsd ?? false);
+  const [sats, setSats] = useState(() => restored?.sats ?? (initial || 0));
   const [scope, animate] = useAnimate();
   // The figure sits on the pane's clipped left edge, so it shakes to the
   // right of where it rests and back, never past that edge.
@@ -4378,14 +4387,23 @@ function useAmount({ price, initial = 0, limit = () => false, fixed = false }) {
   };
   // An amount that rounds to $0.00 is 0 in dollars, not the satoshis typed
   // before: the pad never shows $0.00 over ₿ 1.
-  const setCurrency = (usd) => {
+  const setCurrency = (usd, remember = true) => {
     if (!price || usd === inUsd) return;
+    if (remember) writeJson(CURRENCY_KEY, usd ? "usd" : "btc");
     setInUsd(usd);
     if (!usd) return setAmountStr(sats ? String(sats) : "");
     const entry = formatUsdCentsEntryFromSats(sats, price);
     setAmountStr(entry);
     if (!entry) setSats(0);
   };
+  // A pad opens in the currency last chosen on any pad (a restored one too),
+  // once there is a price to show dollars by.
+  const applied = useRef(false);
+  useEffect(() => {
+    if (applied.current || !price) return;
+    applied.current = true;
+    setCurrency(readJson(CURRENCY_KEY, "btc") === "usd", false);
+  }, [price]);
   // Put an amount in ₿ on the pad, or clear it with 0; `keepCurrency`
   // shows it in dollars where the pad is in dollars.
   const set = (value, keepCurrency = false) => {
@@ -4498,7 +4516,7 @@ function openRequestsLabel(count) {
   return `${COUNT_WORDS[count - 1] ?? count} open request${count === 1 ? "" : "s"}`;
 }
 
-export function RequestPanel({ request, shown, checked = null, book, price, header, onToggles, onFull, initialMode, onCloseCode, contact = null, onCreate, onReveal = async () => {}, onShow, onCourier, acceptCards, actions, onAsk, viewRef, name = null, claim = null, open = [], onOpenRequest }) {
+export function RequestPanel({ request, shown, checked = null, book, price, draft = null, header, onToggles, onFull, initialMode, onCloseCode, contact = null, onCreate, onReveal = async () => {}, onShow, onCourier, acceptCards, actions, onAsk, viewRef, name = null, claim = null, open = [], onOpenRequest }) {
   // A tab that has started to leave names no request on show.
   const present = useIsPresent();
   const active = useRef(false);
@@ -4557,10 +4575,15 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
     asking.current = run.catch(() => {});
     return run;
   };
-  // The amount on the pad. The request on show can be checked after the pad
-  // opened: until a key is pressed, the pad follows it.
-  const amount = useAmount({ price, initial: contact ? 0 : shown?.amount ?? 0 });
-  const edited = useRef(!!contact);
+  // The amount on the pad, and its currency, as Request was left (`draft`,
+  // a holder the App keeps): another view or tab and back keeps them. Left
+  // untouched, the request on show can be checked after the pad opened, and
+  // the pad follows it until a key is pressed.
+  const amount = useAmount({ price, initial: contact ? 0 : shown?.amount ?? 0, restored: draft?.current });
+  const edited = useRef(!!contact || !!draft?.current);
+  useEffect(() => {
+    if (draft && (edited.current || amount.inUsd)) draft.current = { amountStr: amount.amountStr, inUsd: amount.inUsd, sats: amount.sats };
+  }, [amount.amountStr, amount.inUsd, amount.sats]);
   useLayoutEffect(() => {
     if (edited.current) return;
     if (amount.sats !== (shown?.amount ?? 0)) amount.set(shown?.amount ?? 0, true);
@@ -4743,7 +4766,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
               ) : (
                 <div className="grid shrink-0 grid-cols-3 gap-2">
                   <PressDepth depth={0} onClick={showCode} wrapperClassName="w-full" className={ASK_BUTTON}>
-                    <Icon path={QR_ICON} className="size-[20px]" />
+                    <Icon path={SHOW_QR_ICON} className="size-[26px]" />
                     Show QR
                   </PressDepth>
                   <PressDepth depth={0} onClick={handOutPad} disabled={!present} aria-label={canShare ? "Share the request link" : "Copy the request link"} wrapperClassName="w-full" className={ASK_BUTTON}>
@@ -5996,7 +6019,7 @@ function requestRow(entry, { status, onShow }) {
         {subOf(<Swap id={state}>{state}</Swap>)}
       </>
     ),
-    actions: <BarAction icon={QR_ICON} label="Show QR" name="Show this request" onClick={onShow} />,
+    actions: <BarAction icon={SHOW_QR_ICON} label="Show QR" name="Show this request" onClick={onShow} />,
   };
 }
 
@@ -6524,7 +6547,7 @@ function History({ initialOpen = null, transfers: paying, queued, gifts, giftFun
                 </>
               ) : linked || tx.canTakeBack ? (
                 <>
-                  {linked && <BarAction icon={QR_ICON} label="Show QR" name="Show the gift's QR code" onClick={() => setQrGift(tx.gift.id)} disabled={unverified || tx.giftTakingBack} />}
+                  {linked && <BarAction icon={SHOW_QR_ICON} label="Show QR" name="Show the gift's QR code" onClick={() => setQrGift(tx.gift.id)} disabled={unverified || tx.giftTakingBack} />}
                   {linked && <CopyLinkAction value={giftUrl(tx.gift.secret)} disabled={unverified || tx.giftTakingBack} />}
                   {tx.canTakeBack && (
                     <BarAction icon={RESEND_ICON} label="Take back" disabled={tx.giftTakingBack} onClick={() => setConfirming({ id: tx.id, action: "takeBack" })} />
@@ -6711,6 +6734,8 @@ export function App() {
   // Each wallet session owns a draft holder. Exiting panes retain the old
   // holder, so their late effects cannot restore the replaced wallet's draft.
   const sendDraft = useRef({ current: null });
+  // Request's pad as it was left (its amount and currency), for the wallet open.
+  const requestDraft = useRef({ current: null });
   const [queued, setQueued] = useState(() => readJson(QUEUED_KEY, []));
   // Rows paid here must not become sendable again from stale hydration or an
   // earlier queued-add retry during this wallet session.
@@ -7066,6 +7091,7 @@ export function App() {
     walletGeneration.current++;
     seen.current = null;
     sendDraft.current = { current: null };
+    requestDraft.current = { current: null };
     removedQueued.current.clear();
     localChanges.current.clear();
     setPendingChanges(new Map());
@@ -9484,6 +9510,7 @@ export function App() {
                     )}
                     {tab === "request" && (
                       <RequestPanel
+                        draft={requestDraft.current}
                         request={requestCheck ? request : ""}
                         acceptCards={acceptCards}
                         checked={requestCheck}
