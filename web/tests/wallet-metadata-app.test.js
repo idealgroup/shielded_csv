@@ -1249,9 +1249,13 @@ for (const blockedReads of [false, true]) {
       if (blockedReads) app.block();
       await app.activate("new-wallet");
       assert.doesNotMatch(app.host.textContent, /OLD WALLET REQUEST|LEGACY OLD REQUEST/);
-      assert.match(app.host.textContent, /Could not clear previous wallet data/);
+      // One banner at a time: data that did not load shows first, and the
+      // failed clearing once it has loaded.
+      assert.match(app.host.textContent, blockedReads ? /Wallet data not loaded/ : /Could not clear previous wallet data/);
+      assert.equal(app.host.querySelectorAll('[role="alert"]').length <= 1, true, "never two banners");
       app.recover();
       await app.emit(); // The next SDK call retries activation under its lock.
+      assert.match(app.host.textContent, /Could not clear previous wallet data/);
       assert.equal(app.metadata.getItem("glass_payees"), null);
       await app.click("Request");
       await app.click("Add amount"); await app.amountKey("5");
@@ -3974,6 +3978,56 @@ test("real App: Retry publication is asked of the wallet whose banner offered it
     await app.click("Retry publication");
     assert.equal(retried, 0, "the copy put in place publishes nothing");
     assert.deepEqual(refusedCalls(app), ["retryPublication"]);
+  } finally { await app.close(); }
+});
+
+test("real App: a backup warning raised after a paused publication leaves Retry publication on show", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  const history = app.wallet.getHistory;
+  let publicationFailure = "The publisher refused the payment";
+  app.wallet.getHistory = async (...args) => ({ ...(await history(...args)), publicationFailure });
+  let backupError = "";
+  app.wallet.backupError = () => backupError;
+  try {
+    await app.activate("wallet-a");
+    await app.emit();
+    assert.equal(Boolean(app.button("Retry publication")), true);
+    // The backup's warning offers nothing to do and cannot be dismissed: it
+    // must not take the place of the one recovery action.
+    backupError = "the courier could not be reached";
+    await app.emit();
+    assert.equal(Boolean(app.button("Retry publication")), true, "the newer backup warning does not cover it");
+    assert.doesNotMatch(app.host.textContent, /Not backed up/);
+    assert.equal(app.host.querySelectorAll('[role="alert"]').length, 1, "one banner");
+    // The other stays a tap away, and a second tap comes back round.
+    assert.match(app.host.textContent, /1 of 2/);
+    const next = app.button("Show the next notice");
+    next.focus();
+    await app.click(next);
+    assert.equal(document.activeElement, next, "Next keeps focus when the banner changes");
+    assert.equal(next.closest(".overflow-y-auto"), null, "Next stays outside the scrolling banner");
+    assert.match(app.host.textContent, /Not backed up/);
+    assert.match(app.host.textContent, /2 of 2/);
+    assert.equal(Boolean(app.button("Retry publication")), false);
+    assert.equal(app.host.querySelectorAll('[role="alert"]').length, 1, "still one banner");
+    await app.click(next);
+    assert.equal(document.activeElement, next, "Next keeps focus when cycling back");
+    assert.equal(Boolean(app.button("Retry publication")), true);
+    // A failure that goes and comes back is raised anew: it shows, though
+    // the warning was the one picked before.
+    await app.click("Show the next notice");
+    assert.match(app.host.textContent, /Not backed up/);
+    publicationFailure = null;
+    await app.emit();
+    assert.equal(Boolean(app.button("Retry publication")), false);
+    publicationFailure = "The publisher refused the payment";
+    await app.emit();
+    assert.equal(Boolean(app.button("Retry publication")), true, "the failure raised again shows over the warning picked earlier");
+    publicationFailure = null;
+    await app.emit();
+    assert.equal(Boolean(app.button("Retry publication")), false);
+    assert.match(app.host.textContent, /Not backed up/, "the warning shows once nothing else is raised");
+    assert.equal(app.button("Show the next notice"), undefined, "nothing to switch to with one banner");
   } finally { await app.close(); }
 });
 

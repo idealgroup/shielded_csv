@@ -9064,6 +9064,13 @@ export function App() {
     else showTab(next);
   };
 
+  // Activity shows one banner at a time: the newest raised takes the place
+  // of the one on show, which shows again once the newer one is gone, so no
+  // recovery action is lost behind another notice. Of several raised in one
+  // go, the first listed here shows first.
+  const bannerOrder = useRef([]);
+  const bannerRaises = useRef(0);
+  const [bannerPick, setBannerPick] = useState(null);
   const banners = [
     faucetTab.error && (
       <CollapsibleBanner key="faucet-tab" title={faucetTab.title} description={faucetTab.error}
@@ -9168,14 +9175,38 @@ export function App() {
       />
     ),
   ].filter(Boolean);
+  const raised = banners.map((b) => String(b.key));
+  // One that went and came back is raised anew, as one never seen is.
+  if (raised.some((key) => !bannerOrder.current.includes(key))) bannerRaises.current += 1;
+  bannerOrder.current = [...bannerOrder.current.filter((key) => raised.includes(key)), ...raised.filter((key) => !bannerOrder.current.includes(key)).reverse()];
+  // Wallet data that did not load comes before any other: its Retry loading
+  // must be within reach before whatever else failed is tried again. And a
+  // banner that offers nothing to do and cannot be dismissed (the backup's
+  // warning) never takes the place of one that does: it would hold a
+  // recovery action, a paused publication's Retry, out of reach until it
+  // went by itself. It shows once nothing else is raised.
+  // The others stay one tap away (`bannerTurn`, the Next under the banner),
+  // so a recovery action is never out of reach behind one that cannot be
+  // settled yet; a banner raised since the tap shows first again.
+  const passive = (b) => !b.props.action && b.props.dismissible === false;
+  const age = (b) => -bannerOrder.current.indexOf(String(b.key));
+  const rank = (b) => (b.key === "wallet-data" ? 0 : passive(b) ? 2 : 1);
+  const turns = [...banners].sort((a, b) => rank(a) - rank(b) || age(a) - age(b));
+  const picked = bannerPick && bannerPick.raises === bannerRaises.current ? turns.find((b) => String(b.key) === bannerPick.key) : null;
+  const banner = picked ?? turns[0] ?? null;
+  const bannerTurn = turns.length > 1 && {
+    at: turns.indexOf(banner) + 1,
+    of: turns.length,
+    next: () => setBannerPick({ key: String(turns[(turns.indexOf(banner) + 1) % turns.length].key), raises: bannerRaises.current }),
+  };
 
   // A pad's foot is its slide or Ask button, which a notice must not cover:
   // there the notice waits, as Send and Request have a foot row only off
   // their pads.
   const shownNotice = notice && (tab === "activity" ? notice.anywhere : tab === "send" ? sendHasFoot : requestHasFoot) ? notice : null;
   const noticeMessage = shownNotice && { key: shownNotice.key, text: shownNotice.text, onOpen: shownNotice.plain ? undefined : () => { setNotice(null); setActivityView("history"); showTab("activity"); }, onDismiss: () => setNotice(null) };
-  // Notices take space in the frame above the card. A tall stack scrolls
-  // there so the Activity rows and footer still have room.
+  // The banner takes space in the frame above the card; one opened tall
+  // scrolls there so the Activity rows and footer still have room.
   const cardOpen = !!cardOwner && sameShown(cardOwner.view, walletView);
   // My contact, beside the tab bar on every tab and in its style: its
   // card, fullscreen.
@@ -9317,15 +9348,28 @@ export function App() {
                   <Pane key={tab === "send" ? `send-${sendStart.key}` : tab} dir={shift}>
                     {tab === "activity" && (
                       <div className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden">
-                      {/* The banners stand over the history; the contacts, the
-                          settings and Withdraw take the card without them. */}
-                      <AnimatePresence initial={false}>
-                        {activityView === "history" && banners.map((banner) => (
-                          <Collapse key={banner.key}>
-                            <div className="pb-3">{banner}</div>
-                          </Collapse>
-                        ))}
-                      </AnimatePresence>
+                      {/* The banner stands over the history; the contacts, the
+                          settings and Withdraw take the card without it. */}
+                      {/* The body and pager share the height limit so the
+                          history keeps its room. Only the body scrolls and
+                          animates, so Next stays visible and keeps focus. */}
+                      <div className="flex max-h-[min(200px,32dvh)] shrink-0 flex-col">
+                        <div className="no-scrollbar min-h-0 overflow-y-auto">
+                          <AnimatePresence initial={false}>
+                            {activityView === "history" && banner && (
+                              <Collapse key={banner.key}>
+                                <div className={bannerTurn ? "pb-1" : "pb-3"}>{banner}</div>
+                              </Collapse>
+                            )}
+                          </AnimatePresence>
+                        </div>
+                        {activityView === "history" && banner && bannerTurn && (
+                          <div className="flex shrink-0 items-center justify-end gap-1 pb-2 text-[12px]">
+                            <span aria-live="polite">{bannerTurn.at} of {bannerTurn.of}</span>
+                            <TextAction icon={CHEVRON_RIGHT_ICON} label="Show the next notice" onClick={bannerTurn.next}>Next</TextAction>
+                          </div>
+                        )}
+                      </div>
                       <BoxFrame view={activityView === "contacts" || activitySettings || activityWithdraw ? activityView : "history"}>
                       {activityWithdraw ? renderSend(true) : activityView === "contacts" ? (
                           <ContactRows
