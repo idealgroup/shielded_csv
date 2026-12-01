@@ -102,7 +102,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
     rerender = React.useReducer(n => n + 1, 0)[1];
     return React.createElement(context.module.exports.RequestPanel, {
       request: "any-amount", shown: entry, book, price,
-      header, foot, initialMode, onFoot() {}, faucet, actions: { shareCard: async () => false }, acceptCards: { on: true, toggle() {} }, onCourier() {}, onAsk: async () => {}, onPay: request => paid.push(request),
+      header, foot, initialMode, faucet, actions: { shareCard: async () => false }, acceptCards: { on: true, toggle() {} }, onCourier() {}, onAsk: async () => {}, onPay: request => paid.push(request),
       onCreate: async (...args) => {
         requests.push(args);
         return create ? create(...args) : { request: `new-${requests.length}`, amount: args[0], memo: args[1] };
@@ -276,7 +276,7 @@ test("real RequestPanel: Activity can open a QR directly and a normal visit open
   finally { await nextVisit.close(); }
 });
 
-test("real RequestPanel: a contact's page opens in the contacts card, and Contact list returns to the rows", async () => {
+test("real RequestPanel: a contact's page opens in the contacts card, and its × returns to the rows", async () => {
   const app = await harness({ preferredMode: "contacts", shown: null, price: 1_000_000 });
   try {
     await app.click("Add amount");
@@ -287,7 +287,8 @@ test("real RequestPanel: a contact's page opens in the contacts card, and Contac
     await app.click("Done");
     await app.click("Ask a contact");
     await app.click("Alice");
-    await app.click("Choose another contact");
+    await app.click("Close contact pad");
+    await app.click("Contacts");
     const currency = app.button("$");
     const heading = currency.closest(".wallet-card-input");
     const card = app.button("Alice").closest("[data-card]");
@@ -298,7 +299,8 @@ test("real RequestPanel: a contact's page opens in the contacts card, and Contac
     await app.click("Alice");
     await app.click("Edit Alice");
     assert.equal(app.host.querySelector('input[aria-label="Name"]').value, "Alice");
-    await app.click("Contact list");
+    assert.ok(!app.button("Close contacts"), "one × on the card: the page's");
+    await app.click("Close contact page");
     assert.ok(app.button("Alice"), "the rows again");
     await app.click("Alice");
     await app.click("Request from Alice");
@@ -399,5 +401,66 @@ test("real RequestPanel: + puts the courier form in the courier box, × closes i
     await app.fill("Courier URL", "https://other.test/"); await app.click("Add");
     assert.ok(!app.host.querySelector('input[aria-label="Courier URL"]'), "added: the list again");
     assert.equal(row("other.test")?.getAttribute("aria-pressed"), "true", "and it is the courier now");
+  } finally { await app.close(); }
+});
+
+test("real RequestPanel: Contacts and Settings are under the tab bar on every screen, with no Back there", async () => {
+  const app = await harness({ shown: null });
+  const foot = app.host.querySelector("footer");
+  // The contacts list's row, which opens to Send, Request and Edit.
+  const listed = () => app.button("Alice")?.hasAttribute("aria-expanded");
+  const toggles = () => [...foot.querySelectorAll("button")].map(button => button.getAttribute("aria-label"));
+  try {
+    assert.deepEqual(toggles(), ["Contacts", "Request settings"], "on the code");
+    await app.click("Add amount");
+    await app.amountKey("7");
+    assert.deepEqual(toggles(), ["Contacts", "Request settings"], "on the amount pad");
+    await app.click("Contacts");
+    assert.ok(listed(), "the contacts list, from the pad");
+    assert.equal(app.host.querySelector('.wallet-card-input output[aria-label="Amount"]').value, "7", "with the amount typed");
+    assert.deepEqual(toggles(), ["Back to Request", "Request settings"]);
+    await app.click("Request settings");
+    assert.ok(app.button("Close settings"));
+    assert.deepEqual(toggles(), ["Contacts", "Close settings"], "Contacts stays offered while the settings show");
+    await app.click("Close settings");
+    assert.ok(listed(), "the settings close back to the contacts");
+    await app.click("Back to Request");
+    assert.ok(app.card(), "the code again");
+    await app.click("Contacts");
+    await app.click("Close contacts");
+    assert.ok(app.card(), "the list's × shows the code too");
+
+    await app.click("Ask a contact");
+    await app.click("Alice");
+    assert.ok(app.button("Ask Alice"), "the contact pad");
+    assert.deepEqual(toggles(), ["Contacts", "Request settings"], "on the contact pad, with no Back");
+    await app.click("Close contact pad");
+    assert.ok(app.button("Alice") && app.button("Close contact picker"), "back to the code's picker it was opened from");
+    await app.click("Close contact picker");
+    await app.click("Contacts");
+    await app.click("Alice"); await app.click("Request from Alice");
+    await app.click("Close contact pad");
+    assert.ok(listed(), "back to the contacts list it was opened from");
+    await app.click("Alice"); await app.click("Request from Alice");
+    assert.ok(app.button("Ask Alice"));
+    await app.click("Contacts");
+    assert.ok(listed() && !app.button("Ask Alice"), "Contacts from the contact pad shows the list");
+  } finally { await app.close(); }
+});
+
+test("real RequestPanel: a form in the contacts card or the code's picker has one × that returns to the rows", async () => {
+  const app = await harness({ shown: null });
+  try {
+    await app.click("Contacts");
+    await app.click("Add contact");
+    assert.ok(!app.button("Close contacts"), "no second ×");
+    await app.click("Close add contact");
+    assert.ok(app.button("Alice")?.hasAttribute("aria-expanded") && app.button("Close contacts"), "the rows again");
+    await app.click("Close contacts");
+    await app.click("Ask a contact");
+    await app.click("Add contact");
+    assert.ok(!app.button("Close contact picker") && !app.host.querySelector('input[aria-label="Find a contact"]'), "the search makes way");
+    await app.click("Close add contact");
+    assert.ok(app.button("Alice") && app.button("Close contact picker"), "the picker's rows again");
   } finally { await app.close(); }
 });

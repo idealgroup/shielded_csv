@@ -124,7 +124,7 @@ async function harness({ props = {}, book = defaultBook, requested = [], shareCa
     setInterval, clearInterval,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
     ResizeObserver: class { observe() {} disconnect() {} },
-    TestScanner: props => { scanner = props; return React.createElement("section", { "data-scanning": true }, props.close, "Scanning"); },
+    TestScanner: props => { scanner = props; return React.createElement("section", { "data-scanning": true }, props.close, "Scanning", props.foot); },
     TestGiftQr: ({ link, amount, onClose }) => React.createElement("section", null, link && `Gift QR for ${amount}`, React.createElement("button", { onClick: onClose }, "Close gift")),
     TestUnlock: ({ onUnlocked }) => { checks.push(onUnlocked); return React.createElement("section", null, "Unlock form", React.createElement("button", { onClick: onUnlocked }, "Post checked")); },
     require(name) {
@@ -169,7 +169,7 @@ async function harness({ props = {}, book = defaultBook, requested = [], shareCa
   await act(async () => {
     // Shown for the wallet the tests send from, as the App shows Send.
     root.render(React.createElement(context.module.exports.WalletViewContext.Provider, { value: SEND_VIEW }, React.createElement(context.module.exports.SendFlow, {
-      start: { address: "", amount: 0, ...start }, draft, balance: 100, price: 0, header, foot, compact, onFoot() {}, onTop: visible => { topVisible = visible; },
+      start: { address: "", amount: 0, ...start }, draft, balance: 100, price: 0, header, foot, compact, onTop: visible => { topVisible = visible; },
       book, nameAtMailbox, faucet, acceptCards: { on: true, toggle() {} }, actions: { shareCard: readShareCard, setShareCard: async on => { shares.push(on); }, recipient },
       onSend: (payment, onRejected) => { sent.push(payment); return onSend(payment, onRejected); }, onGift: (...args) => { gifts.push(args[0]); return onGift(...args); },
       onGiftLink() {}, onDone: () => { done++; }, ...props,
@@ -338,7 +338,6 @@ test("Send: a late pasted list cannot replace recipient selection after leaving 
   const app = await harness({ clipboard: async () => "alice\nbob", parseRequest: () => parsing.promise });
   try {
     await app.pasteFromClipboard();
-    await app.click("Contact list");
     await app.click("Close contact picker");
     await app.click("Scan");
     await app.settle(() => parsing.resolve(invoice("alice")));
@@ -1204,7 +1203,7 @@ test("Send: opening Unlock waits for its bridge without offering recipient selec
     assert.equal(Boolean(app.button("Scan")), false);
     assert.equal(Boolean(app.button("Paste")), false);
     assert.match(app.host.textContent, /checking|loading/i);
-    assert.ok(app.button("Back"));
+    assert.ok(app.button("Close unlock"));
     await app.settle(() => status.reject(new Error("Bridge offline")));
     assert.match(app.host.textContent, /Bridge offline/);
     assert.ok(app.button("Retry"));
@@ -1212,7 +1211,7 @@ test("Send: opening Unlock waits for its bridge without offering recipient selec
     await app.click("Retry");
     assert.match(app.host.textContent, /Unlock form/);
     assert.equal(Boolean(app.button("Scan")), false);
-    await app.click("Back");
+    await app.click("Close unlock");
     assert.equal(app.done(), 1);
   } finally { await app.close(); }
 });
@@ -1240,14 +1239,14 @@ test("Send: a withdrawal waiting on the post goes out once the post is checked",
   } finally { await app.close(); }
 });
 
-test("Send: Back from the post step drops the withdrawal its check would send", async () => {
+test("Send: × on the post step drops the withdrawal its check would send", async () => {
   const app = await gatedWithdrawal();
   try {
     await app.click("Slide to withdraw");
-    await app.click("Back");
+    await app.click("Close unlock");
     await app.amountKey("1");
     await app.postChecked();
-    assert.equal(app.sent.length, 0, "the check answering after Back sends nothing");
+    assert.equal(app.sent.length, 0, "the check answering after × sends nothing");
     assert.ok(app.button("Slide to withdraw"), "the pad stays, with its new amount to slide");
   } finally { await app.close(); }
 });
@@ -1274,7 +1273,7 @@ test("Send: a check from an abandoned post step does not send the next slide's w
   try {
     await app.click("Slide to withdraw");
     const abandoned = app.lastCheck();
-    await app.click("Back");
+    await app.click("Close unlock");
     await app.amountKey("1");
     await app.click("Slide to withdraw");
     assert.match(app.host.textContent, /Unlock form/);
@@ -2796,5 +2795,139 @@ test("Send: with a names service Gift's close sits beside its switch", async () 
     await app.click("Close gift");
     assert.ok(app.button("Gift"));
     assert.ok(!app.button("Tip on X"));
+  } finally { await app.close(); }
+});
+
+test("Send: Contacts and Settings, under the tab bar on the review, open in place and close back to the payee and amount", async () => {
+  const app = await harness({ parseRequest: async value => invoice(value) });
+  const foot = app.host.querySelector("footer");
+  const payees = () => [...app.host.querySelectorAll("button[aria-label^='Payment to']")].map(button => button.getAttribute("aria-label"));
+  try {
+    await app.type("bob"); await app.amountKey("5");
+    assert.ok(app.button("Slide to send"), "the review");
+    assert.deepEqual([...foot.querySelectorAll("button")].map(button => button.getAttribute("aria-label")), ["Contacts", "Send settings"], "the two toggles and no Back");
+    await app.click("Send settings");
+    assert.ok(!app.button("Slide to send"), "the settings take the pane");
+    assert.ok(app.button("Attach my card by default"));
+    assert.equal(app.button("Contacts").getAttribute("aria-pressed"), "false", "Contacts stays offered");
+    await app.click("Contacts");
+    assert.ok(!app.button("Attach my card by default"), "opening one closes the other");
+    assert.ok(app.button("Pay Alice"), "the contact list");
+    assert.equal(app.button("Back to Send").getAttribute("aria-pressed"), "true", "Contacts reads the way back");
+    assert.ok(app.button("Send settings"));
+    await app.click("Back to Send");
+    assert.ok(app.button("Slide to send"), "the review again");
+    assert.deepEqual(payees(), ["Payment to bob…bob"]);
+    assert.equal(app.host.querySelector("output[data-current-amount]").textContent, "5", "with its amount");
+    await app.click("Send settings"); await app.click("Close settings");
+    assert.equal(app.host.querySelector("output[data-current-amount]").textContent, "5");
+    await app.click("Slide to send");
+    assert.equal(app.sent[0].amount, 5);
+  } finally { await app.close(); }
+});
+
+test("Send: a payee still being decided when Contacts or Settings open is decided under them", async () => {
+  const answers = [];
+  const recipient = () => new Promise((resolve) => answers.push(resolve));
+  const app = await harness({ recipient });
+  try {
+    await app.pay("Alice");
+    await app.amountKey("3");
+    assert.equal(app.button("Slide to send").disabled, true, "no slide while the wallet decides the payee");
+    await app.click("Send settings");
+    await app.click("Close settings");
+    await app.click("Contacts");
+    // A form opened within the contacts does not let the answer go either.
+    await app.click("Add contact");
+    await app.click("Close add contact");
+    await act(async () => { answers.forEach((resolve) => resolve({ payee: null, attribution: null, attachable: false, view: SEND_VIEW })); await tick(); });
+    await app.click("Back to Send");
+    assert.equal(app.button("Slide to send").disabled, false, "the answer that came under the cover is taken");
+    await app.click("Slide to send");
+    assert.equal(app.sent.length, 1);
+    assert.equal(app.sent[0].address, "alice");
+  } finally { await app.close(); }
+});
+
+test("Send: a contact tapped in Contacts over the review is paid as another payee", async () => {
+  const app = await harness({ parseRequest: async value => invoice(value) });
+  try {
+    await app.type("bob"); await app.amountKey("5");
+    await app.click("Contacts");
+    await app.click("Pay Alice");
+    assert.ok(!app.button("Back to Send"), "the contacts close once the contact is read");
+    await app.amountKey("2");
+    await app.click("Slide to send 2 payments");
+    assert.deepEqual(Array.from(app.sent[0].batch, ({ address, amount }) => [address, amount]), [["bob", 5], ["alice", 2]]);
+  } finally { await app.close(); }
+});
+
+test("Send: a slide held when Contacts or Settings open over the review confirms nothing", async () => {
+  const app = await harness({ parseRequest: async value => invoice(value) });
+  try {
+    await app.type("bob"); await app.amountKey("5");
+    for (const [open, close] of [["Contacts", "Back to Send"], ["Send settings", "Close settings"]]) {
+      const held = app.button("Slide to send");
+      await app.click(open);
+      await app.settle(() => held.release());
+      assert.equal(app.sent.length, 0, `released over ${open}`);
+      await app.click(close);
+      await app.settle(() => held.release());
+      assert.equal(app.sent.length, 0, `released after ${open} closed`);
+    }
+    await app.click("Slide to send");
+    assert.equal(app.sent.length, 1, "a slide begun on the review shown again pays");
+  } finally { await app.close(); }
+});
+
+test("Send: a contact whose card does not read, tapped in Contacts over the recipient screen, shows why there", async () => {
+  const app = await harness({ parseRequest: async value => { if (value === "alice") throw new Error("Not a payment request"); return invoice(value); } });
+  try {
+    await app.amountKey("5"); await app.openEditor();
+    await app.click("Contacts");
+    await app.click("Pay Alice");
+    assert.ok(!app.button("Back to Send"), "the contacts close on the refusal");
+    assert.equal(app.host.querySelector('[role="alert"]')?.textContent, "Not a payment request");
+  } finally { await app.close(); }
+});
+
+test("Send: Contacts or Settings over the post step drop the withdrawal and return to its review", async () => {
+  for (const [open, close] of [["Contacts", "Back to Send"], ["Send settings", "Close settings"]]) {
+    const app = await gatedWithdrawal();
+    try {
+      await app.click("Slide to withdraw");
+      assert.match(app.host.textContent, /Unlock form/);
+      await app.click(open);
+      assert.doesNotMatch(app.host.textContent, /Unlock form/, "the post step is not under them");
+      await app.postChecked();
+      assert.equal(app.sent.length, 0, "a check answering meanwhile sends nothing");
+      await app.click(close);
+      assert.doesNotMatch(app.host.textContent, /Unlock form/);
+      assert.ok(app.button("Slide to withdraw"), "back on the review");
+    } finally { await app.close(); }
+  }
+});
+
+test("Send: Enter payment request is in the scanner's card, and Contacts or Settings over it turn the camera off", async () => {
+  let requests = 0;
+  const stopped = [];
+  const app = await harness({ getUserMedia: async () => { requests++; return { getTracks: () => [{ stop: () => stopped.push(requests) }] }; } });
+  try {
+    await app.click("Scan");
+    const scanner = () => app.host.querySelector('[aria-label="QR scanner"]');
+    assert.ok(scanner().contains(app.button("Enter payment request")), "under the camera, in its card");
+    assert.ok(!app.host.querySelector("footer").contains(app.button("Enter payment request")));
+    assert.ok(app.button("Contacts") && app.button("Send settings"), "the toggles on the scanner");
+    await app.click("Click to scan");
+    assert.equal(requests, 1);
+    for (const [open, close] of [["Contacts", "Back to Send"], ["Send settings", "Close settings"]]) {
+      await app.click(open);
+      assert.equal(scanner(), null, "the scanner is not mounted under them");
+      assert.equal(stopped.length, requests, "its camera stopped");
+      await app.click(close);
+      assert.ok(scanner(), "the scanner again");
+      assert.ok(app.button("Click to scan"), "waiting for Click to scan");
+      assert.equal(requests, 1, "no camera until asked");
+    }
   } finally { await app.close(); }
 });

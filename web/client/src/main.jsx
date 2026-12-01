@@ -925,11 +925,9 @@ const HOURGLASS_ICON = "M320-160h320v-120q0-66-47-113t-113-47q-66 0-113 47t-47 1
 const PASTE_ICON = "M200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h167q11-35 43-57.5t70-22.5q40 0 71.5 22.5T594-840h166q33 0 56.5 23.5T840-760v560q0 33-23.5 56.5T760-120H200Zm0-80h560v-560h-80v120H280v-120h-80v560Zm280-560q17 0 28.5-11.5T520-800q0-17-11.5-28.5T480-840q-17 0-28.5 11.5T440-800q0 17 11.5 28.5T480-760Z";
 const UPLOAD_ICON = "M440-320v-326L336-542l-56-58 200-200 200 200-56 58-104-104v326h-80ZM240-160q-33 0-56.5-23.5T160-240v-120h80v120h480v-120h80v120q0 33-23.5 56.5T720-160H240Z";
 const CHECK_ICON = "M382-240 154-468l57-57 171 171 367-367 57 57-424 424Z";
-const LIST_ICON = "M120-240v-80h720v80H120Zm0-200v-80h720v80H120Zm0-200v-80h720v80H120Z";
 const ADD_ICON = "M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z";
 const MESSAGE_ICON = "M80-80v-720q0-33 23.5-56.5T160-880h640q33 0 56.5 23.5T880-800v480q0 33-23.5 56.5T800-240H240L80-80Zm126-240h594v-480H160v525l46-45Zm-46 0v-480 480Z";
 const COURIER_ICON = "M240-160q-50 0-85-35t-35-85H40v-440q0-33 23.5-56.5T120-800h560v160h120l120 160v200h-80q0 50-35 85t-85 35q-50 0-85-35t-35-85H360q0 50-35 85t-85 35Zm0-80q17 0 28.5-11.5T280-280q0-17-11.5-28.5T240-320q-17 0-28.5 11.5T200-280q0 17 11.5 28.5T240-240ZM120-360h32q17-18 39-29t49-11q27 0 49 11t39 29h272v-360H120v360Zm600 120q17 0 28.5-11.5T760-280q0-17-11.5-28.5T720-320q-17 0-28.5 11.5T680-280q0 17 11.5 28.5T720-240Zm-40-200h170l-90-120h-80v120ZM360-540Z";
-const CHEVRON_LEFT_ICON = "M560-240 320-480l240-240 56 56-184 184 184 184-56 56Z";
 
 function CardClose({ label, onClick, disabled }) {
   return (
@@ -938,10 +936,6 @@ function CardClose({ label, onClick, disabled }) {
       <Icon path={CLOSE_ICON} className="size-5" />
     </PressDepth>
   );
-}
-
-function BackAction({ onClick, label }) {
-  return <TextAction icon={CHEVRON_LEFT_ICON} label={label} onClick={onClick}>Back</TextAction>;
 }
 
 const CHEVRON_RIGHT_ICON = "M504-480 320-664l56-56 240 240-240 240-56-56 184-184Z";
@@ -1954,7 +1948,7 @@ function QrCard({ uri: current, memo, message, heading, editor, pad, canShare, c
       {message}
       <QrPanel text={uri} label={canShare ? "Share the request" : "Copy the request"}
         disabled={!uri || !!editor} onClick={onHandOut} bottomInset={16} min={QR_MIN}
-        picker={choosing && <InlineContactPicker onClose={onCancel}>{filter => renderContacts(filter, onPick)}</InlineContactPicker>}
+        picker={choosing && <InlineContactPicker onClose={onCancel} away={away}>{filter => renderContacts(filter, onPick)}</InlineContactPicker>}
         keypad={pad}>
         {editor || <>
           <TextAction icon={copied ? CHECK_ICON : COPY_ICON} onClick={onCopy} disabled={!uri}>
@@ -2051,12 +2045,15 @@ function PadAction({ icon, onClick, label, disabled, children }) {
   );
 }
 
-function InlineContactPicker({ onClose, children }) {
+// `away`: a form or a contact's page shows in the picker in place of the
+// rows (`{ label, onClose }`): the search makes way, and the picker's ×
+// returns to the rows.
+function InlineContactPicker({ onClose, away = null, children }) {
   const [query, setQuery] = useState("");
   return (
     <div className="wallet-contact-picker my-2 flex min-h-0 w-full flex-col overflow-hidden rounded-lg border border-current">
-      <div className="flex shrink-0 items-center gap-2 border-b border-current px-2">
-        <input type="text" aria-label="Find a contact" placeholder="Find a contact" autoComplete="off" enterKeyHint="done"
+      <div className="flex min-h-8 shrink-0 items-center justify-end gap-2 border-b border-current px-2">
+        {!away && <input type="text" aria-label="Find a contact" placeholder="Find a contact" autoComplete="off" enterKeyHint="done"
           value={query} onChange={event => setQuery(event.target.value)}
           onKeyDown={event => {
             if (event.key === "Enter" && !event.nativeEvent.isComposing) {
@@ -2066,8 +2063,8 @@ function InlineContactPicker({ onClose, children }) {
               onClose();
             }
           }}
-          className="h-8 min-w-0 flex-1 bg-transparent text-[13px]" />
-        <CardClose label="Close contact picker" onClick={onClose} />
+          className="h-8 min-w-0 flex-1 bg-transparent text-[13px]" />}
+        {away ? <CardClose label={away.label} onClick={away.onClose} /> : <CardClose label="Close contact picker" onClick={onClose} />}
       </div>
       {children(query.trim().toLowerCase())}
     </div>
@@ -3909,23 +3906,24 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
           <section className="flex h-full flex-col items-center justify-center gap-1 pb-4">
             <h1 className="text-[24px] font-semibold leading-none">Withdraw</h1>
           </section>
-          <div className="absolute left-0 top-0 z-10">
-            <BackAction onClick={() => { cancelRead(); onDone(); }} />
+          <div className="absolute right-0 top-0 z-10">
+            <CardClose label="Close withdrawal" onClick={() => { cancelRead(); onDone(); }} />
           </div>
         </Slide>
     ) : (
-      // Above the body: on a short screen the steps and Back reach past
-      // the header's box, and the pad below would take Back's presses.
+      // Above the body: on a short screen the steps reach past the
+      // header's box, and the pad below would take the ×'s presses.
       <Slide key={mode} dir={side} className="absolute inset-0 z-10 grid place-items-center pb-4">
         <div className="flex flex-col items-center gap-3">
           <Steps
             items={["Post on X with your code in it", "Paste the post's link below", start.unlock ? "Your waiting withdrawal is claimed" : "Your withdrawal goes out"]}
           />
-          {mode === "unlock" && <BackAction onClick={() => {
-            if (start.unlock) { cancelRead(); onDone(); }
-            else go("pad");
-          }} />}
         </div>
+        {/* Out of the withdrawal unlocked from Activity, or back to its review. */}
+        {mode === "unlock" && <div className="absolute right-0 top-0"><CardClose label="Close unlock" onClick={() => {
+          if (start.unlock) { cancelRead(); onDone(); }
+          else go("pad");
+        }} /></div>}
       </Slide>
     );
 
@@ -4121,6 +4119,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
                 ) : (
                   <>
                     <div className="wallet-card-input relative shrink-0 border-b border-black pl-2 pr-14 pb-0! dark:border-white">
+                      {/* The card's one ×, closing the picker with the typed
+                          request in it too. */}
                       <div className="absolute right-1 top-1">
                         <CardClose label="Close contact picker" onClick={() => listed.length ? pick(listed[listed.length - 1].i) : go("amount")} />
                       </div>
@@ -4143,6 +4143,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
                       onRequest={onRequest}
                       onPick={listed.length ? (c) => resolve(c.card) : undefined}
                       cover={typing ? typedForm : null}
+                      closeOnTop={false}
                     />
                   </>
                 )}
@@ -4871,9 +4872,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
         readOnly
         hintRow={false}
         trailing={
-          <PressDepth depth={2} aria-label="Choose another contact" onClick={showContacts} className="h-6! w-6! px-0!">
-            <Icon path={CLOSE_ICON} className="size-[12px]" />
-          </PressDepth>
+          <CardClose label="Close contact pad" onClick={closePad} />
         }
         className="min-w-0 flex-1"
       />
@@ -4933,7 +4932,12 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
             <WalletSettings actions={actions} acceptCards={acceptCards} onCourierChanged={async () => { await onCourier(); showOnly(null); }} handles={name} />
           ) : mode === "contacts" ? (
             <>
-              <div className="wallet-card-input shrink-0 border-b border-black px-2 pb-0! dark:border-white">
+              <div className="wallet-card-input relative shrink-0 border-b border-black pl-2 pr-14 pb-0! dark:border-white">
+                {/* The card's one ×: back to the rows from a form or a
+                    contact's page, and from the rows to the code. */}
+                <div className="absolute right-1 top-1">{peopleAway
+                  ? <CardClose label={awayLabel(people.panel.view)} onClick={() => people.setPanel({ view: "list" })} />
+                  : <CardClose label="Close contacts" onClick={() => setMode("qr")} />}</div>
                 {amountLine}
               </div>
               <ContactRows
@@ -4944,6 +4948,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
                 empty={book.contacts.length === 0}
                 faucet={faucetRow && { ...faucetRow, onSend: faucet.request ? () => onPay(faucet.request) : null, onRequest: () => faucet.onOpen() }}
                 allContacts={book.contacts}
+                closeOnTop={false}
                 panel={people.panel}
                 onPanel={people.setPanel}
                 nameField={people.nameField}
@@ -4958,6 +4963,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
                 canShare={canShare}
                 copied={status === "copied"}
                 choosing={mode === "pick"}
+                away={peopleAway ? { label: awayLabel(people.panel.view), onClose: () => people.setPanel({ view: "list" }) } : null}
                 onChoose={() => {
                   people.setPanel({ view: "list" });
                   setMode("pick");
@@ -5107,8 +5113,15 @@ function CardMessage({ message }) {
 // introduction, a contact's page (rename, courier, requests sent).
 const NAMED_VIEWS = ["add", "intro", "contact"];
 
+// What the × that returns from one of them to the list says (`cover`:
+// Send's typed request in the card's place).
+const awayLabel = (view, cover = false) => (cover ? "Close payment request" : view === "add" ? "Close add contact" : view === "intro" ? "Close introduction" : "Close contact page");
+
 // Shared contacts card. The balance header opens the public card. Add
-// contact lives below the rows, and Contact list returns from either form.
+// contact lives below the rows, and a × at the top right of a form or page
+// returns to them; a host whose card already has a × at its top right
+// (`closeOnTop` false: an inline picker, Request's contacts, Send's picker)
+// makes that one return instead, by `awayLabel`.
 // The host keeps the current view in panel. A tap on a contact opens
 // its actions in place, one row at a time: Send, Request and Edit (its page, the
 // "contact" view), the same on every tab; one still pending has them too.
@@ -5123,7 +5136,7 @@ const NAMED_VIEWS = ["add", "intro", "contact"];
 // the card's first row; a view's own takes its place while it shows.
 // `allContacts`: every contact, which the form checks a new name against.
 // `cover` (Send's typed request) takes the place of the card's content.
-function ContactRows({ contacts, allContacts, inline = false, bottomDivider = false, introductions: all = [], sent = [], empty, faucet, message, panel, onPanel, nameField, actions, onSend, onRequest, onPick, onRequestPick, cover }) {
+function ContactRows({ contacts, allContacts, inline = false, bottomDivider = false, introductions: all = [], sent = [], empty, faucet, message, panel, onPanel, nameField, actions, onSend, onRequest, onPick, onRequestPick, cover, closeOnTop = !inline }) {
   // An introduction that carries a request is Activity's, among the history.
   const introductions = all.filter((intro) => !intro.requests.length);
   const [own, setOwn] = useState(null);
@@ -5134,11 +5147,9 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
     setOpenId(null);
   }, [panel.view]);
   const view = panel.view;
-  // Contact list closes `cover`, as it does a form.
+  // The × closes `cover`, as it does a form.
   const away = !!cover || NAMED_VIEWS.includes(view);
   const noMatches = !contacts.length && !introductions.length && !faucet;
-  // Inline pickers keep Add contact below the scrolling rows.
-  const showFooter = away;
   const addContact = (
     <button type="button" aria-label="Add contact" onClick={() => onPanel({ view: "add" })}
       className={`flex shrink-0 select-none items-center justify-center border-black outline-none focus-visible:bg-black/5 active:bg-black/5 dark:border-white dark:focus-visible:bg-white/10 dark:active:bg-white/10 ${inline ? `py-1.5 ${noMatches ? "w-12 self-stretch border-l" : "w-full"}` : `w-full border-b py-3 ${!noMatches && !bottomDivider ? "border-t" : ""}`}`}
@@ -5184,6 +5195,11 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
   );
   return (
     <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${inline ? "" : box}`}>
+      {away && closeOnTop && (
+        <div className="flex shrink-0 justify-end px-1 pt-1">
+          <CardClose label={awayLabel(view, !!cover)} onClick={() => onPanel({ view: "list" })} />
+        </div>
+      )}
       <CardMessage message={own ?? message} />
       <CardNotice />
       <div className="relative min-h-0 flex-1">
@@ -5294,11 +5310,6 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
           </Fade>
         </AnimatePresence>
       </div>
-      {showFooter && <div className="flex shrink-0 items-center justify-between border-t border-black px-1.5 py-1 dark:border-white">
-        <div className="ml-auto">
-          <TextAction icon={LIST_ICON} onClick={() => onPanel({ view: "list" })}>Contact list</TextAction>
-        </div>
-      </div>}
     </div>
   );
 }
@@ -5425,9 +5436,11 @@ function CourierList({ courier, onPick, onAdd, onBack }) {
   };
   return (
     <div className={`no-scrollbar min-h-0 flex-1 overflow-y-auto ${box}`}>
+      {/* Back one level, to the settings: their own Close is the toggle
+          under the tab bar. */}
       {onBack && (
-        <div className="border-b border-black p-2 dark:border-white">
-          <BackAction label="Back to settings" onClick={onBack} />
+        <div className="flex justify-end border-b border-black px-1 py-1 dark:border-white">
+          <CardClose label="Close courier" onClick={onBack} />
         </div>
       )}
       {adding ? (
@@ -5664,7 +5677,11 @@ function GiftLanding({ secret, onCreate }) {
     if (status === "claimed") keepLandingGift(null);
   }, [status]);
   return (
-    <main className="mx-auto flex min-h-dvh max-w-[400px] flex-col justify-center gap-3 px-6">
+    <main className="relative mx-auto flex min-h-dvh max-w-[400px] flex-col justify-center gap-3 px-6">
+      {/* I have a wallet's page closes back to the choices. */}
+      {status === "ready" && have && (
+        <div className="absolute right-3 top-[max(12px,env(safe-area-inset-top))]"><CardClose label="Close copy link" onClick={() => setHave(false)} /></div>
+      )}
       <h1 className="mb-3 text-center text-[22px] font-semibold tracking-tight">
         {status === "claimed" ? "This gift was already received" : status === "ready" ? `You've been sent ${formatBtc(gift.amount)}` : "You've been sent a gift"}
       </h1>
@@ -5694,7 +5711,6 @@ function GiftLanding({ secret, onCreate }) {
               <>
                 <p className="text-center text-[12px] leading-snug">Copy the link, then open your wallet in your browser, go to Send and paste it there.</p>
                 <CopyPress value={giftUrl(secret)} label="Copy link" wrapperClassName="w-full" className="h-11! w-full text-[15px]!" />
-                <BackAction onClick={() => setHave(false)} />
               </>
             ) : (
               <>
