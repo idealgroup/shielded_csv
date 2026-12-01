@@ -1235,10 +1235,12 @@ function QrTile({ text, label, disabled, onClick }) {
 
 // The bottom inset uses part of the top padding so the code and its
 // actions can sit higher without changing the room available to the code.
-function QrPanel({ text, label, disabled, onClick, children, bottomInset = 0, picker }) {
+function QrPanel({ text, label, disabled, onClick, children, bottomInset = 0, picker, keypad }) {
   return (
-    <div className="flex min-h-0 flex-1 flex-col" style={{ padding: `${CARD_PAD - bottomInset}px ${CARD_PAD}px ${bottomInset}px` }}>
-      {picker || <QrTile text={text} label={label} disabled={disabled} onClick={onClick} />}
+    <div className="flex min-h-0 flex-1 flex-col" style={{ padding: `${keypad ? 4 : CARD_PAD - bottomInset}px ${CARD_PAD}px ${keypad ? 4 : bottomInset}px` }}>
+      {picker || (keypad
+        ? <div className="wallet-keypad-slot">{keypad}</div>
+        : <QrTile text={text} label={label} disabled={disabled} onClick={onClick} />)}
       <div className="flex shrink-0 items-center justify-center gap-3 whitespace-nowrap text-[12px]" style={{ height: CARD_PAD }}>
         {children}
       </div>
@@ -1948,7 +1950,8 @@ function QrCard({ uri: current, memo, message, heading, editor, pad, canShare, c
       {message}
       <QrPanel text={uri} label={canShare ? "Share the request" : "Copy the request"}
         disabled={!uri || !!editor} onClick={onHandOut} bottomInset={16}
-        picker={choosing ? <InlineContactPicker onClose={onCancel}>{filter => renderContacts(filter, onPick)}</InlineContactPicker> : pad}>
+        picker={choosing && <InlineContactPicker onClose={onCancel}>{filter => renderContacts(filter, onPick)}</InlineContactPicker>}
+        keypad={pad}>
         {editor || <>
           <TextAction icon={copied ? CHECK_ICON : COPY_ICON} onClick={onCopy} disabled={!uri}>
             {copied ? "Copied" : "Copy link"}
@@ -1962,7 +1965,9 @@ function QrCard({ uri: current, memo, message, heading, editor, pad, canShare, c
 }
 
 // The currency button is separate so tapping the value always edits it.
-function AmountField({ amount, price, label = "Amount", compact = false, current = false, sub, onEdit }) {
+// `notice={false}`: the caller shows the pad's refusal itself, where the
+// field sits in a list too short for it.
+function AmountField({ amount, price, label = "Amount", compact = false, current = false, sub, onEdit, notice = true }) {
   const unit = amount.inUsd ? "$" : "₿";
   return (
     <div ref={amount.scope} className={compact ? "w-28 shrink-0 pr-2" : "mx-auto w-full max-w-72"}>
@@ -1977,19 +1982,18 @@ function AmountField({ amount, price, label = "Amount", compact = false, current
       {/* ₿ or $, the sliding toggle, beside a field of its own size. */}
       {price && !compact ? <CurrencyToggle amount={amount} className="shrink-0" /> : null}
       </div>
-      {amount.hit ? <Notice>Not enough balance</Notice> : sub && <div className="mt-1 text-center text-xs">{sub}</div>}
+      {amount.hit && notice ? <Notice>Not enough balance</Notice> : sub && <div className="wallet-amount-sub mt-1 text-center text-xs">{sub}</div>}
     </div>
   );
 }
 
-// The card fills the same pane as the QR and Contacts cards. On short
-// screens the amount and digits scroll while the action bar stays in reach.
+// The amount and action bar reserve their space. The keypad fits between them.
 function AmountCard({ heading, close, confirmation, locked, actionsRef, children }) {
   const box = useBox();
   return (
     <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${box}`}>
       {close && <div className="flex shrink-0 justify-end px-1 pt-1">{close}</div>}
-      <div inert={locked || undefined} className={`wallet-amount-entry flex min-h-0 flex-1 flex-col overflow-y-auto px-3 ${close ? "justify-center" : "wallet-amount-top"}`}>
+      <div inert={locked || undefined} className={`flex min-h-0 flex-1 flex-col px-3 ${close ? "" : "wallet-amount-top"}`}>
         {heading}
       </div>
       {(confirmation || children) && <div ref={actionsRef} className={`shrink-0 gap-2 border-t border-black px-1.5 py-1 dark:border-white ${confirmation ? "flex items-center" : "grid auto-cols-fr grid-flow-col"}`}>
@@ -2013,7 +2017,7 @@ function NumberPad({ amount, onChange = amount.enter }) {
     <div ref={ref} role="group" aria-label="Number pad" className="mt-2 grid w-full grid-cols-3 gap-x-2 gap-y-1">
       {["1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "0", "del"].map(key => (
         <PressDepth key={key} depth={1} aria-label={key === "del" ? "Delete" : key === "." ? "Decimal point" : key}
-          disabled={key === "." && !amount.inUsd} onClick={() => press(key)} className="number-pad-key w-full text-xl!">
+          disabled={key === "." && !amount.inUsd} onClick={() => press(key)} className="number-pad-key w-full">
           {key === "del" ? <Icon path={BACKSPACE_ICON} className="size-5" /> : key}
         </PressDepth>
       ))}
@@ -3749,7 +3753,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
                 open={openPayee === p.id}
                 onToggle={() => setOpenPayee((now) => (now === p.id ? null : p.id))}
                 right={p.i === at
-                  ? <AmountField amount={amount} price={price} compact current label={`Amount for ${label(p)}`} />
+                  ? <AmountField amount={amount} price={price} compact current notice={false} label={`Amount for ${label(p)}`} />
                   : <KeptAmountField payment={p} price={price} label={`Amount for ${label(p)}`}
                       balanceLeft={balance === null ? null : balance - sats - others + p.amount}
                       onChange={value => {
@@ -3774,7 +3778,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         </div>
         {mode === "pad" && !withdrawing && (
           <div className="flex shrink-0 justify-center border-t border-current">
-            <PressDepth depth={0} aria-label="Add another payee" onClick={addAnother} className="h-8! w-12! border-0! px-0!">
+            <PressDepth depth={0} aria-label="Add another payee" onClick={addAnother} className="h-[var(--add-payee-height,32px)]! w-12! border-0! px-0!">
               <Icon path={ADD_ICON} className="size-[24px]" />
             </PressDepth>
           </div>
@@ -3965,7 +3969,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
                 {needsAmount && <p role="alert" className="absolute inset-x-0 bottom-full mb-1 text-center text-xs leading-none text-red-600 dark:text-red-400">{sendError}</p>}
                 <AmountField amount={amount} price={price} pad sub={amount.inUsd ? formatBtc(amount.sats) : formatUsd(amount.sats, price)} />
               </div>
-              <div className="wallet-send-input-slot">
+              <div className="wallet-send-input-slot wallet-keypad-slot">
                 {inlinePicker ? (
                   <InlineContactPicker onClose={toggleContactPicker}>
                     {chooseContact}
@@ -4113,22 +4117,25 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         )}
         {mode === "pad" && inActivity && (
           <Slide key="withdraw-review" dir={side} className="withdraw-review flex min-h-0 flex-1 flex-col gap-1 px-3 pb-3 pt-[clamp(8px,calc(8dvh_-_30px),16px)]">
-            <div className="flex items-center justify-between gap-2" inert={submitting || undefined}>
+            <div className="withdraw-review-payee flex items-center justify-between gap-2" inert={submitting || undefined}>
               <div className="min-w-0">
                 <p className="break-words text-sm font-semibold leading-tight">{label(standing[at])}</p>
                 {(!recipient?.lightning || requested === null) && <p className="text-xs leading-tight">{details(standing[at])}</p>}
               </div>
               <AmountField amount={amount} price={price} compact current pad label={`Amount for ${label(standing[at])}`} />
             </div>
-            {recipient?.lightning?.description && <p aria-label="Payment description" className="break-words text-xs leading-tight">{recipient.lightning.description}</p>}
+            {/* What the Lightning address's service says the payment is for, in
+                full but in three lines' room (two, then one, on short screens): the rest
+                scrolls, so a long one cannot take the pad's and the slide's. */}
+            {recipient?.lightning?.description && <p aria-label="Payment description" tabIndex={0} className="withdraw-review-description max-h-[3.75em] shrink-0 overflow-y-auto break-words text-xs leading-tight">{recipient.lightning.description}</p>}
             {onchainFee && <p className="text-xs leading-tight">{onchainFee}</p>}
             {reading && <p role="status">Reading request…</p>}
             {paymentError}
             {status && <Notice>{status}</Notice>}
-            <div inert={submitting || undefined} className="withdraw-keypad-slot flex min-h-0 flex-1 items-center">
+            <div inert={submitting || undefined} className="wallet-keypad-slot">
               {requested === null && !reading && <NumberPad amount={amount} />}
             </div>
-            <div className="shrink-0" inert={submitting || undefined}>
+            <div className={`shrink-0 ${recipient?.lightning ? "" : "send-review-confirmation"}`} inert={submitting || undefined}>
               {paymentTotal}
               {sendSlider}
             </div>
@@ -4165,16 +4172,22 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         )}
         {mode === "pad" && !inActivity && !fixedScan && (
           <Slide key="pad" dir={side} className="send-review flex min-h-0 flex-1 flex-col gap-1 overflow-hidden">
-            <div className="send-review-receivers min-h-[92px] flex-1">{paymentList}</div>
+            <div className="send-review-receivers min-h-[100px] flex-1">{paymentList}</div>
             {reading && <p role="status">Reading request…</p>}
-            <div className="no-scrollbar min-h-0 overflow-y-auto" inert={submitting || undefined}>
-              {!inActivity && <div className="flex min-h-8 items-center">
+            {/* The pad shrinks to its floor first; then the notes scroll under
+                the switches and Cancel, which stay in view. */}
+            <div className="flex min-h-8 flex-col" inert={submitting || undefined}>
+              {!inActivity && <div className="flex min-h-8 shrink-0 items-center gap-2">
                 {sharingControls}
+                {/* The pad's refusal, over the pad: the payee's row is too
+                    short for it, and here no key moves under the finger. */}
+                {amount.hit && <span className="shrink-0 text-xs"><Notice>Not enough balance</Notice></span>}
                 {/* Cancel drops every payment kept and goes back to choosing a payee. */}
                 <div className="ml-auto shrink-0">
                   <TextAction icon={CLOSE_ICON} label="Cancel the payment" onClick={abort}>Cancel</TextAction>
                 </div>
               </div>}
+              <div className="no-scrollbar min-h-0 overflow-y-auto">
               {/* What a Lightning address's service says the payment is
                   for, in full: the slide confirms it, and the Lightning payout service
                   checks each invoice it fetches against these details. */}
@@ -4190,9 +4203,14 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
               {onchainFee && <p className="pb-2 text-[12px]">{onchainFee}</p>}
               {recipient?.lightning && <p className="pb-2 text-[12px] leading-snug">Paid within seconds. If Lightning fails, your coins come back automatically.</p>}
               {status && <Notice>{status}</Notice>}
-              {requested === null && !reading && <NumberPad amount={amount} onChange={text => { setStatus(""); amount.enter(text); }} />}
+              </div>
             </div>
-            <div className="shrink-0" inert={submitting || undefined}>
+            {requested === null && !reading && (
+              <div className="wallet-keypad-slot send-review-keypad" inert={submitting || undefined}>
+                <NumberPad amount={amount} onChange={text => { setStatus(""); amount.enter(text); }} />
+              </div>
+            )}
+            <div className={`shrink-0 ${recipient?.lightning ? "" : "send-review-confirmation"}`} inert={submitting || undefined}>
               {paymentTotal}
               {sendSlider}
             </div>
@@ -4834,17 +4852,17 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
         <AnimatePresence initial={false} mode="popLayout" custom={turn}>
           {view === "pad" && picked ? (
             <Slide key="pad" dir={turn} className="flex min-h-0 flex-1 flex-col">
-                <div className="no-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto">
-                  <div className="my-auto shrink-0 py-1">
-                    {amountLine}
+                <div className="flex min-h-0 flex-1 flex-col py-1">
+                  <div className="shrink-0">{amountLine}</div>
+                  <div className="wallet-keypad-slot">
                     <NumberPad amount={amount} onChange={enterAmount} />
-                    <PressDepth onClick={askContact} disabled={busy || asked} wrapperClassName="mt-2 w-full" className="h-10! w-full">
-                      <Swap id={asked ? "asked" : "ask"} className="gap-2">
-                        <Icon path={asked ? CHECK_ICON : PERSON_ICON} className="size-[20px]" />
-                        {asked ? "Asked" : `Ask ${picked.name}`}
-                      </Swap>
-                    </PressDepth>
                   </div>
+                  <PressDepth onClick={askContact} disabled={busy || asked} wrapperClassName="mt-1 w-full shrink-0" className="h-10! w-full">
+                    <Swap id={asked ? "asked" : "ask"} className="gap-2">
+                      <Icon path={asked ? CHECK_ICON : PERSON_ICON} className="size-[20px]" />
+                      {asked ? "Asked" : `Ask ${picked.name}`}
+                    </Swap>
+                  </PressDepth>
                 </div>
             </Slide>
           ) : (

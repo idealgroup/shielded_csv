@@ -88,7 +88,7 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, action, foot, full = 
         {/* `full`: the pane takes the top section's room too, as the contacts
             and the settings do, and gives it back when they close. */}
         <motion.div initial={false} animate={{ height: full ? 0 : 92, marginBottom: full ? 0 : 8 }} transition={SPRING}
-          className={`relative shrink-0 ${full ? "overflow-hidden" : "overflow-x-clip"}`}>
+          className={`wallet-frame-top relative shrink-0 ${full ? "overflow-hidden" : "overflow-x-clip"}`}>
           {top}
         </motion.div>
         {children}
@@ -131,9 +131,13 @@ export function useFit(max, bound = (el) => el.parentElement, inset = 0) {
     const fit = () => {
       const { paddingLeft, paddingRight } = getComputedStyle(box);
       const room = box.clientWidth - parseFloat(paddingLeft) - parseFloat(paddingRight) - inset;
-      const size = parseFloat(getComputedStyle(el).fontSize);
-      const natural = (el.scrollWidth * max) / size;
-      const next = room > 0 && natural > room ? Math.floor((max * room * 10) / natural) / 10 : max;
+      const style = getComputedStyle(el);
+      const size = parseFloat(style.fontSize);
+      // A stylesheet can lower the largest size (`--fit-max`, in px) where
+      // the room is short; the fit to the width still applies under it.
+      const cap = parseFloat(style.getPropertyValue("--fit-max")) || max;
+      const natural = (el.scrollWidth * cap) / size;
+      const next = room > 0 && natural > room ? Math.floor((cap * room * 10) / natural) / 10 : cap;
       if (Math.abs(next - size) > 0.05) el.style.fontSize = `${next}px`;
     };
     fit();
@@ -156,7 +160,7 @@ export function useFit(max, bound = (el) => el.parentElement, inset = 0) {
 export function Balance({ balance, usd, text, label = "Balance in ₿" }) {
   const figure = useFit(44);
   return (
-    <section className="flex h-full w-full flex-col items-center justify-center gap-1 pb-4">
+    <section className="wallet-balance flex h-full w-full flex-col items-center justify-center gap-1">
       {/* Hidden only until a wallet without a cached balance first opens. */}
       {/* The ₿ and the digits are one unit, centred over the fiat value:
           ValueFlash's arrow slot on the right is taken out of the unit's

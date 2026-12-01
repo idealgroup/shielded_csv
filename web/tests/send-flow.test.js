@@ -1023,6 +1023,18 @@ test("Send: choosing a replacement payee on the first step detaches the original
   } finally { await app.close(); }
 });
 
+test("Send: a key the balance does not cover is refused beside Cancel, outside the payee list", async () => {
+  const app = await harness();
+  try {
+    await app.pay("Alice");
+    await app.amountKey("9"); await app.amountKey("9"); await app.amountKey("9");
+    const alert = [...app.host.querySelectorAll('[role="alert"]')].find(el => el.textContent === "Not enough balance");
+    assert.ok(alert, "the refusal shows");
+    assert.equal(alert.closest(".send-review-receivers"), null, "outside the payee list, which is too short for it");
+    assert.ok(alert.parentElement.parentElement.contains(app.button("Cancel the payment")), "in the row over the pad");
+  } finally { await app.close(); }
+});
+
 test("Send: a QR with only whitespace leaves a message and a working scan retry", async () => {
   const app = await harness();
   try {
