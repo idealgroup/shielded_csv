@@ -215,15 +215,32 @@ test("real RequestPanel: Activity's Show QR opens the code at once, and Request 
   finally { await nextVisit.close(); }
 });
 
-test("real RequestPanel: a contact's Request opens the pad to ask them, and clearing the contact goes to QR mode's pad", async () => {
-  const app = await harness({ initialMode: "contacts", askAlice: true });
+test("real RequestPanel: a contact's Request opens the pad with Back and Ask Alice, and Back is the ordinary pad with the amount kept", async () => {
+  const app = await harness({ askAlice: true });
   try {
-    assert.equal(app.host.querySelector('input[aria-label="Request from"]').value, "Alice");
-    assert.ok(app.button("Ask Alice"));
-    await app.click("Clear the contact");
-    assert.ok(!app.host.querySelector('input[aria-label="Request from"]'), "no contact asked");
-    assert.ok(app.button("Show QR"), "QR mode's pad");
-    assert.ok(!app.button("Alice") && !app.code(), "no list, and no code");
+    assert.ok(app.button("Ask Alice") && app.button("Back to the request page"), "two buttons under the keys");
+    assert.ok(!app.button("Show QR") && !app.button("Ask a contact"), "in place of the three");
+    assert.ok(!app.host.querySelector('input[aria-label="Request from"]'), "no contact field");
+    assert.ok(!app.gear(), "no gear on a contact's pad");
+    await typeAmount(app.host, "25");
+    await app.click("Back to the request page");
+    assert.ok(app.button("Show QR") && app.button("Copy the request link") && app.button("Ask a contact"), "the ordinary pad");
+    assert.match(app.host.querySelector("header").textContent, /₿ 25/, "the amount kept");
+    assert.ok(!app.button("Ask Alice") && !app.code(), "no contact, and no code");
+    assert.equal(app.asks.length, 0, "Back asks nobody");
+  } finally { await app.close(); }
+});
+
+test("real RequestPanel: Ask Alice asks her for the pad's amount, reads Asked, then Activity", async () => {
+  const app = await harness({ askAlice: true });
+  try {
+    await typeAmount(app.host, "25");
+    await app.click("Ask Alice");
+    assert.equal(app.asks.length, 1);
+    assert.equal(app.asks[0][0].name, "Alice"); assert.equal(app.asks[0][1], 25);
+    assert.ok(app.button("Asked"), "the button says so for a moment");
+    await app.wait(500);
+    assert.equal(app.asks.length, 2); assert.equal(app.asks[1][0], null, "then Activity");
   } finally { await app.close(); }
 });
 
@@ -300,3 +317,140 @@ test("real RequestPanel: + opens the courier form under the couriers, Cancel clo
   } finally { await app.close(); }
 });
 
+test("real RequestPanel: the pad shows no balance, Any amount at ₿ 0, three buttons, and the gear; the settings have Close in its place", async () => {
+  const app = await harness({ shown: null });
+  try {
+    const top = app.host.querySelector("header");
+    assert.match(top.textContent, /₿ 0/); assert.match(top.textContent, /Any amount/);
+    assert.doesNotMatch(app.host.textContent, /Balance/, "Request never shows the balance");
+    for (const label of ["Show QR", "Copy the request link", "Ask a contact"]) assert.ok(app.button(label), label);
+    assert.ok(app.gear(), "the gear beside the amount");
+    await typeAmount(app.host, "7");
+    await app.click("Request settings");
+    assert.ok(!app.gear(), "gone while the settings show");
+    assert.ok(app.button("Close settings"), "Close under the box");
+    assert.doesNotMatch(app.host.textContent, /Received/, "no activity in the settings");
+    await app.click("Close settings");
+    assert.ok(app.button("Show QR") && app.gear(), "back to the pad");
+    assert.match(top.textContent, /₿ 7/, "which kept the amount");
+  } finally { await app.close(); }
+});
+
+test("real RequestPanel: the open requests box counts them in words and lists only them, a tap opening one in Activity", async () => {
+  const none = await harness();
+  try {
+    const box = none.button("No open requests");
+    assert.ok(box, "with none it says so"); assert.equal(box.disabled, true, "greyed, and it opens nothing");
+  } finally { await none.close(); }
+  const now = new Date().toISOString();
+  const open = [
+    { id: "to-a", kind: "sent", state: "open", name: "Alice", amount: 25, created: now },
+    { id: "to-c", kind: "sent", state: "open", name: "Carol", amount: null, created: now },
+  ];
+  const app = await harness({ open });
+  try {
+    assert.ok(!app.button("One open request"));
+    await app.click("Two open requests");
+    assert.ok(!app.gear(), "no gear over the list");
+    const rows = [...app.host.querySelectorAll("li button")].map(button => button.textContent);
+    assert.equal(rows.length, 2, "only the open requests");
+    assert.match(rows[0], /Alice/); assert.match(rows[0], /Asked just now/); assert.match(rows[0], /₿ 25/);
+    assert.match(rows[1], /Carol/); assert.match(rows[1], /Any amount/);
+    await app.click("Back to the request");
+    assert.ok(app.button("Show QR"), "Back: the pad");
+    await app.click("Two open requests");
+    await app.click([...app.host.querySelectorAll("li button")][1]);
+    assert.equal(app.openedRows.length, 1); assert.equal(app.openedRows[0].id, "to-c", "the row tapped opens in Activity");
+  } finally { await app.close(); }
+  const one = await harness({ open: open.slice(0, 1) });
+  try { assert.ok(one.button("One open request")); } finally { await one.close(); }
+});
+
+test("real RequestPanel: Ask contact lists the contacts, the Faucet and + not among them, and a tap asks one for the pad's amount at once", async () => {
+  const app = await harness({ faucet: { onOpen: () => {} } });
+  try {
+    await typeAmount(app.host, "Delete"); await typeAmount(app.host, "25");
+    await app.click("Ask contact");
+    assert.ok(!app.gear(), "no gear over the list");
+    assert.ok(!app.button("Faucet") && !app.button("Ask Faucet"), "no Faucet");
+    assert.ok(!app.button("Add contact"), "and no +");
+    const bob = app.button("Ask Bob");
+    assert.equal(bob.disabled, true, "a contact with no courier is greyed");
+    assert.match(bob.textContent, /Pays directly only: no requests/);
+    assert.doesNotMatch(app.button("Ask Alice").textContent, /courier\.test/, "no courier named");
+    await app.click("Back to the request");
+    assert.ok(app.button("Show QR"), "Back: the pad");
+    assert.match(app.host.querySelector("header").textContent, /₿ 25/, "which kept the amount");
+    assert.equal(app.asks.length, 0, "Back asks nobody");
+    await app.click("Ask contact");
+    await app.click("Ask Alice");
+    assert.equal(app.asks.length, 1, "asked with no step between");
+    assert.equal(app.asks[0][0].name, "Alice"); assert.equal(app.asks[0][0].view, "book-view", "under the book that listed her");
+    assert.equal(app.asks[0][1], 25);
+    assert.match(app.button("Ask Alice").textContent, /Asked/, "her row says so for a moment");
+    await app.wait(500);
+    assert.equal(app.asks[1][0], null, "then Activity");
+  } finally { await app.close(); }
+});
+
+test("real RequestPanel: a failed ask stays on the list with the reason", async () => {
+  const app = await harness({ ask: async () => { throw new Error("Courier unreachable"); } });
+  try {
+    await app.click("Ask contact");
+    await app.click("Ask Alice");
+    assert.match(app.host.textContent, /Courier unreachable/);
+    assert.ok(app.button("Ask Alice"), "still on the list");
+    await app.wait(500);
+    assert.equal(app.asks.length, 1, "and not on to Activity");
+    await app.click("Back to the request");
+    assert.doesNotMatch(app.host.textContent, /Courier unreachable/, "the reason stays with the list");
+  } finally { await app.close(); }
+});
+
+test("real RequestPanel: on a desktop the pad's Copy copies the request at once, or the one made for a new amount", async () => {
+  const app = await harness();
+  try {
+    await app.click("Copy the request link");
+    assert.equal(app.copied.length, 1, "copied at once");
+    assert.match(app.copied[0], /original/, "the request on show, for the amount on the pad");
+    assert.equal(app.requests.length, 0, "and nothing new made");
+    await typeAmount(app.host, "Delete"); await typeAmount(app.host, "9");
+    await app.click("Copy the request link");
+    assert.equal(app.requests.length, 1); assert.equal(app.requests[0][0], 9, "a new amount makes its request");
+    assert.equal(app.copied.length, 2);
+    assert.match(app.copied[1], /new-1/, "which is what is copied");
+    assert.ok(!app.code(), "staying on the pad");
+  } finally { await app.close(); }
+});
+
+test("real RequestPanel: on a phone the pad's middle button is Share, the share sheet with the request link", async () => {
+  const app = await harness({ phone: true });
+  try {
+    assert.ok(!app.button("Copy the request link"));
+    await app.click("Share the request link");
+    assert.equal(app.shared.length, 1);
+    assert.match(app.shared[0].url, /original/);
+    assert.equal(app.copied.length, 0);
+  } finally { await app.close(); }
+});
+
+test("real RequestPanel: Show QR puts the code over the whole screen under Requesting and the amount, with Copy, and Escape goes back to the pad", async () => {
+  const app = await harness();
+  try {
+    await app.click("Show QR");
+    const code = app.code();
+    assert.ok(code);
+    assert.equal(code.querySelector("h2")?.textContent, "Requesting");
+    assert.match(code.textContent, /₿ 5/);
+    assert.doesNotMatch(code.textContent, /original/, "the request itself is not shown");
+    assert.ok(app.button("Copy"), "one action under the code");
+    await app.click("Copy");
+    assert.match(app.copied[0], /original/);
+    await app.escape();
+    assert.ok(!app.code(), "Escape: the pad");
+    assert.match(app.host.querySelector("header").textContent, /₿ 5/, "which kept the amount");
+    await app.click("Show QR");
+    await app.closeCode();
+    assert.ok(!app.code() && app.button("Show QR"), "a tap does the same");
+  } finally { await app.close(); }
+});

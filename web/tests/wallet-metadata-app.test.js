@@ -3906,6 +3906,53 @@ test("real App: a request is sent to a contact and taken back", async () => {
   } finally { await app.close(); }
 });
 
+// Request's tab from the tab bar itself: the harness's "Request" also shows
+// the code.
+const requestTab = app => app.click([...app.host.querySelectorAll("nav button")].find(button => button.textContent === "Request"));
+
+test("real App: Request's Ask contact asks with no step between, Activity shows the ask, and the open requests box lists it", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice];
+  try {
+    await app.activate("wallet-a");
+    await requestTab(app);
+    assert.doesNotMatch(app.host.textContent, /Balance/, "Request shows no balance");
+    assert.equal(app.button("No open requests").disabled, true);
+    await app.amountKey("5");
+    await app.click("Ask contact");
+    assert.ok(!app.button("Ask Faucet") && !app.button("Add contact"), "the contacts alone");
+    await app.click("Ask Alice");
+    assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "sendRequest").args), '[1,5,""]', "asked at once, for the pad's amount");
+    await app.settle(() => {});
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 500)); await tick(); });
+    assert.ok(app.button("Request settings") && !app.button("Ask contact"), "then Activity");
+    assert.match(app.host.textContent, /You asked Alice/);
+    await requestTab(app);
+    await app.click("One open request");
+    const row = [...app.host.querySelectorAll("li button")].find(button => /Alice/.test(button.textContent));
+    assert.ok(row, "the open request is listed");
+    assert.match(row.textContent, /₿ 5/);
+    await app.click(row);
+    assert.ok(app.button("Cancel the request for ₿ 5"), "a tap opens its row in Activity");
+  } finally { await app.close(); }
+});
+
+test("real App: a contact book's Request opens the pad with Back and Ask Alice, Back the ordinary pad with the amount kept", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice];
+  try {
+    await contactsMode(app);
+    await app.click("Alice"); await app.click("Request from Alice");
+    assert.ok(app.button("Ask Alice") && app.button("Back to the request page"));
+    assert.ok(!app.button("Show QR") && !app.button("Request settings"), "two buttons, and no gear");
+    await app.amountKey("7");
+    await app.click("Back to the request page");
+    assert.ok(app.button("Show QR") && app.button("Ask a contact") && app.button("Request settings"), "the ordinary pad, its gear with it");
+    assert.equal(app.shownAmount(), "7", "the amount kept");
+    assert.equal(app.contactCalls.filter(c => c.name === "sendRequest").length, 0, "nobody asked");
+  } finally { await app.close(); }
+});
+
 test("real App: a contact is renamed and given a courier of its own", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   app.book.contacts = [alice];
