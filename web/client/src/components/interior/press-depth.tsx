@@ -154,7 +154,7 @@ export type PressDepthProps = {
 
 export function PressDepth({
   children,
-  depth = 4,
+  depth = 2,
   tilt = 7,
   disabled = false,
   type = "button",
@@ -205,7 +205,7 @@ export function PressDepth({
         }}
         transition={reduced ? { duration: 0 } : PRESS}
         style={{ transformPerspective: 340 }}
-        className={`relative inline-flex h-9 items-center justify-center gap-2 rounded-[9px] border border-black bg-white px-3.5 text-[13px] font-medium text-black group-focus-visible:ring-2 group-focus-visible:ring-black dark:border-white dark:bg-black dark:text-white dark:group-focus-visible:ring-white ${className}`}
+        className={`relative inline-flex h-9 items-center justify-center gap-2 rounded-[9px] border-[1.5px] border-black bg-white px-3.5 text-[13px] font-medium text-black group-focus-visible:ring-2 group-focus-visible:ring-black dark:border-white dark:bg-black dark:text-white dark:group-focus-visible:ring-white ${className}`}
       >
         {depth > 0 && (
           <motion.span

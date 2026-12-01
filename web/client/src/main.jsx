@@ -4433,6 +4433,8 @@ function Keypad({ onPress }) {
         key ? (
           <PressDepth
             key={key}
+            // The keys alone stand this deep; every other button 2 px.
+            depth={4}
             aria-label={key === "del" ? "Delete" : key}
             onClick={() => onPress(key)}
             wrapperClassName="h-full"

@@ -59,7 +59,7 @@ export function formatBtc(amount) {
 // of 52 px with 8 px of padding each way: a frame `h` tall fits a code of
 // `h - 178` a side, in a card 18 px wider.
 const FRAME_HEIGHT = 524;
-const widthFor = (height) => Math.min(364, Math.max(260, height - 160));
+const widthFor = (height) => Math.min(358, Math.max(260, height - 160));
 
 export function WalletFrame({ tab, onSelect, top, action, contacts, settings, full = false, children }) {
   // The page never scrolls: the wallet fills the screen (up to 620 px, centred
