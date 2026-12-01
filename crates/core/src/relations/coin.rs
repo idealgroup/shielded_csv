@@ -187,8 +187,8 @@ pub(crate) mod tests {
                 pay.coin(0)
             )))),
             (
-                6521,
-                "de75e58577be42d07062510ddd97806a59208474b0b6c86a286e94841ed449f9".to_owned()
+                6522,
+                "3f9d9bfeceecaf4f72df1618d91589d67af86051b6ee4d777f2ee0ff96b1e984".to_owned()
             )
         );
         assert_eq!(

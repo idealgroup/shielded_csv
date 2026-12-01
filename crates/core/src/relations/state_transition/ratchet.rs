@@ -196,7 +196,7 @@ mod tests {
         let publication = Publication::new(inclusion.inclusion, prefix);
         let mut rekeyed = pay.prepared.clone();
         if let PrepareStatement::Sigil { nf, .. } = &mut rekeyed.statement {
-            *nf = forged.nullifier().digest();
+            *nf = forged.nullifier().0;
         }
         rekeyed.proof = crate::relations::prepare::PrepareProof(rekeyed.statement.digest());
         assert_eq!(

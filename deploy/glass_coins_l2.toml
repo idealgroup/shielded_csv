@@ -39,6 +39,11 @@ sequencing = "validator"
 # (verify-l2-network.py) and a block signature commits to the consensus version, so
 # ingest rejects an earlier version's batches.
 marker = "5c06"
+# The network's nonce (32 bytes of hex), part of its identity: a new chain
+# draws one at random (`openssl rand -hex 32`) when its config is written, so
+# two chains of the same rules, marker and keys are two networks. Changing it
+# makes a new network.
+nonce = "1ed0d671df4cab0478ffa91d897474cc8c4a6884d2228edc6b0668589bcd49f3"
 
 [publisher]
 enable = true

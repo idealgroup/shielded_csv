@@ -146,7 +146,8 @@ value: the node cannot tell whether a configured height is early enough, so
 the operator has to verify that it is at or before the first batch. A follower
 whose origin is after the batch carrying block 1 starts and keeps scanning,
 but its ledger stays at genesis, and once it sees a later batch it reports
-that it is waiting for block 1. A
+that it is waiting for block 1 (block 2 when a genesis deposit occupies
+block 1). A
 validator publisher whose ledger is rebuilt around its retained signed-block
 log has a checkpoint and no scan cursor, so it scans from DA height 0 and its
 services wait until the scan reaches the tip; the node warns of this at
@@ -185,7 +186,9 @@ Consensus version 19 introduces deployment-bound requests and sealed detached
 handoffs. The new consensus version derives a new network identity and genesis
 while retaining version 17's DA, Merkle and proof encodings. Use a fresh
 history and wallets, drain pending activity on the earlier demo deployment, and
-reissue requests and contact cards. Version 19 used keyfile format 33. Version 20 uses keyfile format 34. Version 21 removes the finalised count from the account commitment and uses keyfile format 35 (and 36). Version 22 removes the Lightning withdrawal opening and uses keyfile format 42. Version 23 moves every proven object onto MORPS's layouts: one tagged hash in two families, fixed-depth 4-ary trees (the history, the window of depth 15, the sigil tree, the account's pending, finalisations and received trees), ledgers as `(root, N)` pairs, the account's keys, ledger and coins records, coin IDs `H_SEND(seed)`, Sends of sixteen slots, and the account and prepare proofs. It changes every hash, root, proof and handoff encoding, and uses keyfile format 43, ledger sidecar format 24, bridge store format 5 and publisher index format 10. Wallet format 44 adds payer-approved Lightning fee caps, and format 45 tips to X handles, neither changing consensus. Keyfile format 46, under the same consensus version, keeps with each withdrawal the address and key of the bridge it was made for. Start a fresh network history and wallet for version 23.
+reissue requests and contact cards. Version 19 used keyfile format 33. Version 20 uses keyfile format 34. Version 21 removes the finalised count from the account commitment and uses keyfile format 35 (and 36). Version 22 removes the Lightning withdrawal opening and uses keyfile format 42. Version 23 moves every proven object onto MORPS's layouts: one tagged hash in two families, fixed-depth 4-ary trees (the history, the window of depth 15, the sigil tree, the account's pending, finalisations and received trees), ledgers as `(root, N)` pairs, the account's keys, ledger and coins records, coin IDs `H_SEND(seed)`, Sends of sixteen slots, and the account and prepare proofs. It changes every hash, root, proof and handoff encoding, and uses keyfile format 43, ledger sidecar format 24, bridge store format 5 and publisher index format 10. Wallet format 44 adds payer-approved Lightning fee caps, and format 45 tips to X handles, neither changing consensus. Keyfile format 46, under the same consensus version, keeps with each withdrawal the address and key of the bridge it was made for. Start a fresh network history and wallet for version 23. Version 24 keys the window, the sigil log and every lookup by nullifier digest, adds the genesis deposit in block 1 and ReceiveDeposit, and uses keyfile format 47, ledger sidecar format 25, bridge store format 6 and publisher index format 11; the network identity hashes the network nonce. Start a fresh network history and wallet for version 24.
+
+
 
 The wallet's full **sigil** represents an **account-state transition**
 (`crates/core/src/claim/sigil/mod.rs`).
@@ -202,7 +205,8 @@ ratchet. Publishing it atomically nullifies the old state (by exposing `P`) and
 finalises it; the publisher bundles sigils onto the DA layer and consensus
 tracks their nullifiers. A sigil's nullifier is therefore *always* an x-only
 pubkey on the wire, in the publication index and over the vRPC. Proven objects
-hold its digest instead, `nf = H(0x29 ‖ P)` (`Nullifier::digest`), and name a
+hold its digest instead, `nf = H(0x29 ‖ P)` (`Nullifier`, from `P` by its
+`From<PublicKey>`), and name a
 sigil without its signature by the sigil digest
 `ξd = H_XI(nf ‖ cm(Σ) ‖ anchor.root ‖ anchor.n)` (`sigil_digest`), the anchor
 as the ledger pair ingest opens it to. The anchor is checked at ingest for
@@ -785,8 +789,8 @@ the same values.
   | `0x21` | identity ‖ balance_le ‖ nf_cur | `AccountRecord::hash`, the base of the wallet's coin seeds |
   | `0x22` | account_state_hash ‖ index_be64 ‖ recipient ‖ amount_le | `coin_seed`, the seed a wallet picks for a coin |
   | `0x26` | publisher ‖ aggregate_response ‖ (anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖ nonce){count})+ | `bundle_signing_message`, over the bundle's encoded anchor groups |
-  | `0x29` | item | `key_of`, a gap tree's key for an item: a nullifier's digest `nf` in the window (`Nullifier::digest`) |
-  | `0x2c` | version_le32 ‖ A_le32 ‖ B_le32 ‖ sequencing ‖ len_le32 ‖ marker ‖ publisher ‖ sequencer (each `0x01 ‖ key`, or `0x00`; the sequencer is the pinned validator under validator sequencing only) | `NetworkId::derive`, the [network identity](consensus.md#network-identity) |
+  | `0x29` | P | `H_nf`, a published key's nullifier digest `nf`, the gap tree's key in the window (`Nullifier`'s `From<PublicKey>`) |
+  | `0x2c` | version_le32 ‖ A_le32 ‖ B_le32 ‖ sequencing ‖ len_le32 ‖ marker ‖ publisher ‖ sequencer (each `0x01 ‖ key`, or `0x00`; the sequencer is the pinned validator under validator sequencing only) ‖ nonce (32 bytes) | `NetworkId::derive`, the [network identity](consensus.md#network-identity) |
   | `0x2d` | network ‖ root | the message a validator's root signature is over (`validator.rs`) |
   | `0x2e` | (anchor ‖ count_u8 ‖ (nullifier ‖ cm(σ) ‖ nonce){count})+ | `block_body_digest`, a validator-sequenced block's body: the `0x26` preimage without the publisher and the response |
   | `0x30` | txid ‖ vout_le32 | `deposit_coin_seed`, a deposit coin's seed `depSeed`, whose ID is `H_DEP(seed)` ([spec](spec.md#deposit-coin)); `txid` in Bitcoin's internal byte order. Reserved: the ledger extracts no deposits yet |

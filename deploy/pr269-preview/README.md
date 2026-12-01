@@ -52,6 +52,41 @@ or parse (move the file aside to start empty), and an invoice it cannot record i
 not issued: `/examples` answers `503` until writing works again. To check the quote endpoint on isolated loopback services,
 run `cargo test --locked -p glass-cli --test lightning -- --exact preview::preview_quotes_three_sats`.
 
+The faucet no longer mints: the network's genesis deposit funds it
+(`[genesis_deposit]` in `node.toml`), and block 1 pays the address of the
+faucet's wallet. On the VPS, with the release unpacked and before its node
+first starts, make the wallet as the faucet's unit would hold it and put its
+address in the release's config (Bash):
+
+```sh
+set -euo pipefail
+release=/opt/glass-gift-preview/release-REVISION
+systemctl stop glass-pr269-faucet.service
+address=$(systemd-run --quiet --wait --pipe -p DynamicUser=yes -p StateDirectory=glass-pr269-faucet \
+  "$release/glass" faucet --config "$release/node.toml" address)
+[[ $address =~ ^[0-9a-f]{64}$ ]]
+sed -i "s/^recipient = \"FAUCET_ADDRESS\"\$/recipient = \"$address\"/" "$release/node.toml"
+```
+
+The command prints the address of the wallet already in the faucet's state
+directory, and makes one only if there is none, so a later release of the same
+network is given the same recipient. A node whose data was written under
+another genesis deposit, or before there was one, refuses it (exit 65).
+
+Starting the preview network anew is a new network, and it needs a new nonce.
+The deposit's recipient and block 1 are not part of the network identity a
+wallet checks, so a ledger started over under the same `nonce` would be
+accepted by the wallets of the one before while holding none of their coins.
+Before building the release, draw a nonce (`openssl rand -hex 32`) and put it
+in both `deploy/pr269-preview/node.toml` (`nonce`) and
+`deploy/pr269-preview/network.json` (`"nonce"`); the packager refuses a
+package whose two files differ, and the wallet must be rebuilt, since it
+carries `network.json`. Never reuse a nonce the preview has run. Then, on the
+VPS, move `/var/lib/glass-pr269-node` and the faucet's state directory aside
+and run the command above, which makes the new network's faucet wallet. A
+release that keeps the network (the same nonce) moves nothing aside. These
+steps have not been run on the VPS.
+
 Include the matching Linux `glass` binary alongside `preview-ln`. Install the rendered service units for services being upgraded, reload
 systemd, and enable and restart `glass-pr269-courier.service` before activating the
 packaged `gift-preview.caddy` site. A wallet-only deploy can leave the courier running

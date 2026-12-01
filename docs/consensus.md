@@ -69,8 +69,11 @@ Three structures hang off that one root:
    and positions past it are empty. Answers "was this ever accepted?" →
    **finality**.
 2. **Window** (`Window`, depth 15) — an indexed tree of gap leaves
-   `H_GAP(key ‖ next)` over the nullifier digests `nf = H(0x29 ‖ key)` of the
-   last `uniqueness_window` (**B**) blocks, in arrival order: the retained
+   `H_GAP(key ‖ next)` over the nullifier digests of the last
+   `uniqueness_window` (**B**) blocks, in arrival order (a published sigil's
+   `nf = H(0x29 ‖ key)`, computed as it is accepted, or a deposit sigil's
+   `nf_dep`; each digest is its own key, and the sigil log, its index and every
+   lookup are keyed by it too, `Nullifier`): the retained
    blocks' nullifiers inserted into an empty tree, oldest block first. Ingest
    appends a block's nullifiers when no block leaves the window and rebuilds it
    from the retained blocks when one does. Its post-block root is in that
@@ -130,6 +133,29 @@ of its nodes and wallets computes from its configuration; no other network has
 it. The all-zero `StateRoot::empty()` is never a ledger root and survives only
 as the "untimed" sentinel on a coin that has not been finalised.
 
+A ledger configured with a **genesis deposit** (`LedgerConfig::genesis_deposit`,
+`[genesis_deposit] recipient, amount`; the spec's
+[genesis deposit](spec.md#genesis-deposit)) leads block 1 with the deposit
+sigil (`GenesisDeposit::record`, `Ledger::block_one_deposit`), anchored at
+the genesis ledger, its nullifier `nf_dep(ℓ₀)` entering the window like any
+other. Under validator sequencing block 1 is the deposit alone, at ordinal
+and height 1, seeded right after the genesis leaf (`Ledger::seed_genesis`),
+and published sigils start in block 2. Under L1 sequencing block 1 is the
+first DA block the ledger scans, sigils or none: the deposit first, then
+that block's accepted sigils. So it is where the network started, which is
+the network's to fix once, like `B`: a node launching the network with no
+`scan_start_height` starts at the DA tip, and its first scanned block is
+block 1; a node joining it is given block 1's DA height as its
+`scan_start_height` and builds the same block. Every node builds the
+deposit from its own configuration, so no DA payload or carried block holds
+it. The deposit
+is not in the [network identity](#network-identity); a node configured with
+another computes another block 1 and so other roots, refuses the validator's
+blocks (their signed roots do not match), and refuses a data directory
+written under another (the sidecar records it). Its record has a zero nonce
+and no publisher (`SigilRecord::publisher` is `None`), and inclusion lookups
+serve it by its nullifier.
+
 Node shapes differ along exactly one axis, which `ledger/state.rs` makes
 type-level. Every `Ledger` owns the same `WindowState` (the window and the
 history tree), so **all shapes sign identical roots**. The `SigilStore` parameter decides
@@ -152,7 +178,44 @@ The two shapes' on-disk checkpoints are not interchangeable; the sidecar carries
 a format version and `Ledger::open` refuses a directory written by another shape
 or an incompatible version. `glass node` exits with status 65 when it refuses
 its data directory this way, so a supervisor can tell "re-sync into a fresh
-directory" from other startup failures; the demo deploy does exactly that.
+directory" from other startup failures. The main demo's deploy does not
+re-sync: it fails with the data in place, and starts a network anew only
+under a new network identity (`deploy/install-node.sh`).
+
+A directory with no checkpoint (no `state.bin`) is the other case: `glass
+node` starts a new ledger there, at the DA tip or at `scan_start_height`.
+For a network wallets already hold coins on, that is wrong. The new ledger
+passes their network check, since the genesis deposit and block 1's DA
+height are not in the [network identity](#network-identity), yet holds none
+of their coins.
+
+A node configured with `ledger_start_permit = "<file>"` therefore starts a
+new ledger only when that file holds the network's nonce (64 lower-case hex
+digits). Otherwise it writes nothing and exits with status 77, which a
+re-sync into a fresh directory does not cure: that directory has no
+checkpoint either. The check reads the sidecar of the one directory the node
+opens its ledger in (the first `data_dir` of `[archive]`, `[vrpc]`,
+`[publisher]`; `ledger::checkpoint_exists`) before anything is written
+there. That read only decides; the open enforces. A node that found a
+checkpoint opens its ledger with `Ledger::open_resuming` (or
+`Archive::open_resuming`), which requires the checkpoint from its own read
+of the sidecar and creates nothing without it, and the node opens its ledger
+before any other file of its own in the directory. A ledger lost between the
+decision and the open therefore exits 77 too. (A publisher on a Bitcoin DA
+creates its empty `da-publications.json` before the ledger is opened; it
+holds no checkpoint, so it changes none of this.)
+
+Under a permit, the node writes the new ledger's first checkpoint, then
+removes the file and syncs its directory, all before it publishes or serves.
+A permit is used once, so a later loss of the ledger is refused instead of
+started over. A permit found beside a checkpointed ledger, left by a crash
+between the checkpoint and its removal, is removed at start-up; one that
+cannot be removed stops the node (status 1), so none stays valid under a
+serving node. The key needs a `data_dir`. Unset, as on development, test and
+staging nodes, a directory without a checkpoint starts a new ledger as
+before. Under the key, a node whose directory was set aside after a
+status-65 refusal starts with no checkpoint too, so that re-sync needs a
+permit as well.
 
 A disk-backed ledger keeps the history tree's complete nodes in completion
 order (`history/`), the archival sigil
@@ -180,7 +243,7 @@ they outweigh the retained blocks; then the retained blocks are written to
 the next `blocks.<n+1>.log`, synced, the sidecar switched to it, and only
 then the old file removed. Open removes whichever of the two a crash left
 behind. An unbounded-retention archive never drops a block, so it never
-rewrites the log. This layout is sidecar format 24; a directory written in an
+rewrites the log. This layout is sidecar format 25; a directory written in an
 earlier format is refused like any other and re-synced, not migrated.
 The saved consensus is checked before opening the backing files, so
 incompatible root encodings are refused independently of the layout version.
@@ -534,10 +597,14 @@ One history under those rules is named by its `NetworkId`
 ```
 network = H(0x2c ‖ version_le32 ‖ A_le32 ‖ B_le32 ‖ sequencing
                  ‖ len(marker)_le32 ‖ marker
-                 ‖ publisher ‖ sequencer)
+                 ‖ publisher ‖ sequencer ‖ nonce)
 ```
 
-`sequencing` is one byte, `0` for L1 and `1` for validator. `marker` is the DA
+`sequencing` is one byte, `0` for L1 and `1` for validator. `nonce` is the
+network's 32-byte nonce (`Consensus::nonce`, the config's `nonce`, hex; the
+zero nonce when unset), which a new chain draws at random when its config is
+written (`openssl rand -hex 32`), so that two chains of the same rules,
+marker and keys are distinct networks with distinct genesis ledgers. `marker` is the DA
 marker as configured, length-prefixed UTF-8. `publisher` is
 the pinned publisher: `0x01` and its 32-byte key, or the single byte `0x00`
 for a ledger that pins none, which only tests run. Under validator sequencing
@@ -584,8 +651,11 @@ the same origin. Incompatible protocol changes bump the consensus version.
 Independent deployments with the same consensus and pinned keys use distinct
 DA markers. Starting a fresh history with every input unchanged reuses the
 identity and genesis root, so wallets still accept the previous history’s root
-signatures under the same validator key. The L1 chain, scan origin and bridge
-script are outside the identity preimage.
+signatures under the same validator key. The L1 chain, scan origin, bridge
+script and genesis deposit are outside the identity preimage. The genesis
+deposit is deliberately so: it pays an account bound to the genesis ledger,
+which the identity fixes; block 1 binds it instead (see the
+[genesis leaf](#consensus-state-one-accumulator-block-structured) above).
 
 Tests and in-process fixtures can use the **unbound identity**, `H(0x2c)`.
 It lets one set of fixtures serve ledgers of every window. The node, CLI
@@ -597,9 +667,9 @@ root, account identity, address, commitment and signed root differs from
 consensus version 13, with the other format changes of version 14. The
 network identity also covers the consensus version, so each later version
 change gives a new genesis leaf and history. Nodes
-require sidecar format 24 and refuse incompatible data directories (exit 65),
+require sidecar format 25 and refuse incompatible data directories (exit 65),
 which are then re-synced.
-Wallets write keyfile format 46 and refuse older keyfiles, formats 43 to 45 included, without migration.
+Wallets write keyfile format 47 and refuse older keyfiles, formats 43 to 46 included, without migration.
 In both sequencing modes a wallet needs the network's `marker`, windows and
 sequencing mode, and its publisher key: under
 L1 sequencing the configured publisher key, and under validator sequencing
@@ -698,8 +768,9 @@ The consensus travels with every root a wallet relies on and every status:
   `scan_start_height`, and `Ledger::open` refuses a data directory written
   under different consensus settings, a different DA marker, different pinned
   keys or a different start height.
-  `glass node` then exits 65 and the deploy moves the data directory aside and
-  re-syncs, so a version bump re-syncs every node.
+  `glass node` then exits 65, and a version bump re-syncs every node into a
+  fresh directory (the main demo: a new network, as the version is part of
+  its identity).
 - The validator answers `GET /root/{root}` with a `RootAttestation`: the signed
   root with its ledger's consensus and marker. The two labels are not signed.
   `ValidatorClient::attest` compares the consensus with the wallet's first, so
@@ -1536,8 +1607,8 @@ It promises nothing there: its sigil is anchored at a root of the old
 network, which the new ledger refuses as stale. A version that changes the
 hash, as version 18 does, changes the digest a receipt signs, and an earlier
 receipt then fails verification outright. The L1-sequenced demo, which
-starts its whole data directory over for status 65 or 66 under the same
-publisher key, has the same property for receipts. Publisher index format 7 stores compact bundle bodies and indexes outstanding bundles in publication
+starts a new network, data directory and all, under the same publisher key
+whenever its identity changes, has the same property for receipts. Publisher index format 7 stores compact bundle bodies and indexes outstanding bundles in publication
 order; format 8 adds the root under which an ingested bundle was refused whole for good; format 9 keys each carrier by its txid and payload together, with the generation it was sent or scanned for and its standing scan, indexed by batch; format 10 holds bundle ids under consensus version 23's unproven hash, which changed their values. The node rebuilds an older index from the log on startup. Version 5 introduced the DA-order candidate-selection rule; version 6 added
 durable replay-chain context and stable publication ordinals to persisted node
 state. Version 9 enforces the explicit scan origin during deferred replay and
@@ -1549,6 +1620,13 @@ sidecar layout are unchanged. Incompatible directories require rebuilding;
 retain signed publisher audit logs and pending queues throughout. Their existing
 identity checks refuse incompatible source records without silently migrating
 or discarding them.
+Consensus version 24 keys the window, the sigil log and every lookup by
+nullifier digest, adds the genesis deposit in block 1 and hashes the network
+nonce into the identity. Ledger sidecar
+format 25 holds the digests and the genesis deposit, publisher index format
+11 the digests, bridge store format 6 (staging data directory `bridge-v6`)
+records with an optional publisher, and wallet keyfile and backup format 47
+each received coin's kind.
 Consensus version 23 moves every proven object onto MORPS's layouts, the
 4-ary trees, the account's records and the account and prepare proofs. Wallet
 keyfile and backup format 43 holds the new records, sent coins with their

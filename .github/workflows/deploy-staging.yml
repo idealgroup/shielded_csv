@@ -48,16 +48,17 @@
 # /var/lib/glass-faucet-test/previous-network, in place of the one before
 # that, before it starts the node (deploy/staging/restart-node.sh): the
 # ledger with its signed-block log and queue, the courier's mailboxes and
-# backups, the bridge's claim log and gate, and the names registries. Every
-# coin of the network before is gone. A browser wallet made on it is refused
-# as another network's and offers to save itself or start anew. The faucet,
-# whose unit empties its directory before every start, pays from a wallet
-# made on the new network. The Lightning payout service's wallet and payout
-# log are set aside on the host, in the way that service sets its own
-# aside, so that it makes a new wallet and takes up LND's history from the
-# latest payment: neither service is left to read a keyfile another build
-# may have written in a form this one refuses. The node
-# finds no data, so any exit of its own fails the job.
+# backups, the bridge's claim log and gate, the faucet's wallet and records,
+# and the names registries. Every coin of the network before is gone. A
+# browser wallet made on it is refused as another network's and offers to
+# save itself or start anew. The host then makes the new network's faucet
+# wallet and puts its address in the config before the node starts, so the
+# new network's genesis deposit pays it. The Lightning payout service's
+# wallet and payout log are set aside on the host, in the way that service
+# sets its own aside, so that it makes a new wallet and takes up LND's
+# history from the latest payment: neither service is left to read a
+# keyfile another build may have written in a form this one refuses. The
+# node finds no data, so any exit of its own fails the job.
 #
 # Settings, all on the `staging` Environment so that this job can reach no
 # other host: the DEPLOY_HOST variable (the site's host name), DEPLOY_HOST_KEY

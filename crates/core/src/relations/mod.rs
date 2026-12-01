@@ -49,7 +49,7 @@ use self::{
     coin::SentCoin,
     prepare::{PrepareWitness, Prepared},
     publication::Publication,
-    state_transition::{Account, AccountValidityProof, exclude::Exclusion},
+    state_transition::{Account, AccountValidityProof, deposit::DepositCoin, exclude::Exclusion},
 };
 
 /// The proof system for the account relations (`docs/relations.md`): one
@@ -121,6 +121,18 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
         state: Account<Self>,
         claimed: AccountRecord,
         coin: &SentCoin<Self>,
+        blind: Digest,
+        absence: &ReceivedAbsence,
+        chain: &Chain,
+        seed: [u8; 32],
+    ) -> Result<Account<Self>, RelationError>;
+    /// ReceiveDeposit ([`state_transition::deposit`]).
+    #[allow(clippy::too_many_arguments)]
+    fn receive_deposit(
+        &self,
+        state: Account<Self>,
+        claimed: AccountRecord,
+        deposit: &DepositCoin,
         blind: Digest,
         absence: &ReceivedAbsence,
         chain: &Chain,

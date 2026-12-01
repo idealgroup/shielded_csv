@@ -11,6 +11,8 @@ fn settings(dir: PathBuf) -> Settings {
         unbound_for_testing: true,
         marker: "",
         scan_start_height: Some(0),
+        genesis_deposit: None,
+        ledger_start_permit: None,
         carrier: Carrier::Annex,
         publisher: None,
         vrpc: Some(VrpcSettings {
@@ -41,7 +43,7 @@ async fn fixture(name: &str) -> (Settings, MemoryDa, Services<MemoryDa>, Pending
     let settings = settings(test_dir(name));
     let da = MemoryDa::default();
     da.mine(vec![]);
-    let services = build_services(&settings, da.clone()).unwrap();
+    let services = build_services(&settings, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&services, &da).await.unwrap();
     catch_up(&services, &da).await.unwrap();
     let payload = bundle(&[sigil(901)]);
@@ -70,7 +72,7 @@ async fn checkpoint_before_index_is_recovered_on_restart() {
     assert_eq!(services.index.publication(&sigil(901).nullifier().0), None);
     drop(services);
 
-    let resumed = build_services(&settings, da.clone()).unwrap();
+    let resumed = build_services(&settings, da.clone(), &LedgerStart::Unguarded).unwrap();
     assert_eq!(resumed.committer.cursor().await.unwrap().height, 1);
     start_scan(&resumed, &da).await.unwrap();
     assert_eq!(
@@ -107,7 +109,7 @@ async fn crash_before_checkpoint_leaves_the_block_for_normal_replay() {
     services.journal.begin(&pending).unwrap();
     drop(services);
 
-    let resumed = build_services(&settings, da.clone()).unwrap();
+    let resumed = build_services(&settings, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&resumed, &da).await.unwrap();
     assert_eq!(resumed.committer.cursor().await.unwrap().height, 0);
     assert_eq!(resumed.index.publication(&sigil(901).nullifier().0), None);
@@ -136,7 +138,7 @@ async fn crash_after_index_append_retries_without_duplicate_listing() {
     index_scanned(&services, &pending).await.unwrap();
     drop(services);
 
-    let resumed = build_services(&settings, da.clone()).unwrap();
+    let resumed = build_services(&settings, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&resumed, &da).await.unwrap();
     assert_eq!(resumed.index.landed_blocks(), 1);
     assert_eq!(resumed.index.recent(None, 10).len(), 1);
@@ -174,7 +176,7 @@ async fn index_ahead_of_checkpoint_is_rewound_before_replaying() {
     da.reorg(1);
     da.mine(vec![]);
 
-    let resumed = build_services(&settings, da.clone()).unwrap();
+    let resumed = build_services(&settings, da.clone(), &LedgerStart::Unguarded).unwrap();
     assert_eq!(resumed.committer.cursor().await.unwrap().height, 1);
     start_scan(&resumed, &da).await.unwrap();
     assert_eq!(
@@ -193,7 +195,7 @@ async fn an_initialized_empty_scan_keeps_its_boundary_across_repeated_restarts()
     let mut settings = settings(test_dir("first-scan"));
     settings.scan_start_height = None;
     let da = MemoryDa::default();
-    let services = build_services(&settings, da.clone()).unwrap();
+    let services = build_services(&settings, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&services, &da).await.unwrap();
     assert!(
         services
@@ -211,7 +213,7 @@ async fn an_initialized_empty_scan_keeps_its_boundary_across_repeated_restarts()
     drop(services);
 
     for _ in 0..2 {
-        let restarted = build_services(&settings, da.clone()).unwrap();
+        let restarted = build_services(&settings, da.clone(), &LedgerStart::Unguarded).unwrap();
         start_scan(&restarted, &da).await.unwrap();
         assert!(restarted.committer.cursor().await.is_none());
         assert!(
@@ -222,7 +224,7 @@ async fn an_initialized_empty_scan_keeps_its_boundary_across_repeated_restarts()
         );
         assert!(restarted.journal.pending().unwrap().is_none());
     }
-    let restarted = build_services(&settings, da.clone()).unwrap();
+    let restarted = build_services(&settings, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&restarted, &da).await.unwrap();
     catch_up(&restarted, &da).await.unwrap();
     assert_eq!(restarted.committer.cursor().await.unwrap().height, 0);
@@ -245,7 +247,7 @@ async fn a_leftover_journal_does_not_override_fresh_unset_tip_seeding() {
     da.mine(vec![payload.clone()]);
     da.mine(vec![]);
     da.mine(vec![]);
-    let services = build_services(&settings, da.clone()).unwrap();
+    let services = build_services(&settings, da.clone(), &LedgerStart::Unguarded).unwrap();
     assert!(
         !services
             .committer
@@ -263,7 +265,7 @@ async fn a_leftover_journal_does_not_override_fresh_unset_tip_seeding() {
     drop(services);
 
     for _ in 0..2 {
-        let restarted = build_services(&settings, da.clone()).unwrap();
+        let restarted = build_services(&settings, da.clone(), &LedgerStart::Unguarded).unwrap();
         start_scan(&restarted, &da).await.unwrap();
         catch_up(&restarted, &da).await.unwrap();
         let cursor = restarted.committer.cursor().await.unwrap();

@@ -213,12 +213,7 @@ pub trait NonInclusionAccumulator: Accumulator {
         proof: &Self::NonInclusionProof,
     ) -> bool;
 
-    /// The key [`Accumulator::append`] stores `item` under, and the key a
-    /// caller proves the absence of an item by.
-    fn key_of(item: &Self::Item) -> Self::Key;
-
-    /// Store `item` under `key`, where [`Accumulator::append`] stores an item
-    /// under [`Self::key_of`] of itself.
+    /// Store `item` under `key`.
     fn insert(&mut self, key: &Self::Key, item: &Self::Item);
 
     /// Produce the proof of storing an item under `key`; one that does not

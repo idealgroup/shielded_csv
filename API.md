@@ -42,8 +42,10 @@ by any other key, its proofs go out with `None` and nothing is cached. A client 
 the response's root, and asks the validator itself if not. A consistency proof
 (the history's prefix proof) names no root; it is served bare and checked
 between two roots the client already holds. `{nullifier}`, `{anchor}`,
-`{from}`, `{to}` and `{root}` are 64-char hex: a nullifier, or a signed ledger
-root `H_LEDGER(root ‖ N)` the service looks up in its own history.
+`{from}`, `{to}` and `{root}` are 64-char hex: a nullifier digest (a published
+key's `H(0x29 ‖ key)`, or a deposit's `nf_dep`, by which the genesis deposit's
+sigil is looked up), or a signed ledger root `H_LEDGER(root ‖ N)` the service
+looks up in its own history.
 
 The publisher, vRPC and archive report their node's consensus in `/status` as
 `consensus_version`, `max_anchor_age` (`A`), `uniqueness_window` (`B`) and
@@ -80,7 +82,7 @@ every hash, root, proof and handoff encoding.
 Versions 7 and 8 already identified
 earlier prepared-payment and withdrawal networks and are refused, as is version 6
 replay history that may contain publications before its configured scan origin.
-The sidecar is format 24; older data directories must be re-synced.
+The sidecar is format 25; older data directories must be re-synced.
 See [Consensus version](docs/consensus.md#consensus-version).
 
 ## Publisher

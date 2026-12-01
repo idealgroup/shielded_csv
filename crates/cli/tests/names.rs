@@ -640,7 +640,6 @@ fn faucet_section(url: &str, dir: &std::path::Path, x: &str, campaign: bool) -> 
         url: Some(url.to_owned()),
         app: Some("https://app.test/".into()),
         data_dir: Some(dir.join("faucet")),
-        total: Some(1_000_000),
         campaign_start: campaign.then(|| date(today() - 1)),
         x: ProviderSection {
             client_id: Some("faucet".into()),
@@ -671,9 +670,15 @@ async fn setup_full(name: &str, ttl_secs: u64, app: Option<&str>, campaign: bool
         ..Default::default()
     };
     let faucet = Arc::new(
-        Faucet::open_with_names(nodes.network.clone(), &section, Some(&names_section), &[])
-            .await
-            .unwrap(),
+        Faucet::open_with_names(
+            nodes.network.clone(),
+            &section,
+            None,
+            Some(&names_section),
+            &[],
+        )
+        .await
+        .unwrap(),
     );
     let names = faucet.names().unwrap().clone();
     let clock = Clock::new();
@@ -748,7 +753,7 @@ async fn an_overlapping_names_dir_is_refused_before_the_faucet_moves_anything() 
         withdraw: None,
         names: None,
     };
-    let refused = Faucet::open_with_names(network, &section, Some(&names_section), &[])
+    let refused = Faucet::open_with_names(network, &section, None, Some(&names_section), &[])
         .await
         .err()
         .expect("refused");
@@ -925,6 +930,7 @@ async fn a_faucet_sign_in_a_wallet_launched_also_gets_a_names_code() {
         Faucet::open_with_names(
             nodes.network.clone(),
             &faucet_section(&url, &plain, &x, true),
+            None,
             None,
             &[],
         )

@@ -23,7 +23,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-use crate::claim::coin::{Coin, CoinId, PendingRoot, ReceivedCoinsRoot, coin_seed};
+use crate::claim::coin::{Coin, CoinId, PendingRoot, Received, ReceivedCoinsRoot, coin_seed};
 use crate::claim::sigil::AccountStateCommitment;
 use crate::hash::{Digest, hash, kind};
 use crate::ledger::LedgerRef;
@@ -114,7 +114,7 @@ impl Finalisation {
 ///
 /// It holds **no key**: [`Self::nf_cur`] and [`Self::nf_next`] are the
 /// digests of the nullifiers this state's own spend and the one after it
-/// expose ([`Nullifier::digest`](crate::claim::sigil::Nullifier::digest)),
+/// expose ([`Nullifier`](crate::claim::sigil::Nullifier)),
 /// and the secrets stay with whoever can derive them: the wallet, from its
 /// seed and rotation index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +202,13 @@ impl AccountRecord {
     /// and is a different secret from the per-index address blinds.
     /// **Protocol format.**
     pub fn commit(&self, blind: u128) -> AccountStateCommitment {
+        self.commit_over(&self.pending_root(), blind)
+    }
+
+    /// [`Self::commit`] with `pending` in place of the record's pending tree:
+    /// a deposit account's tree, which no frontier holds
+    /// ([`crate::claim::deposit::commitment`]).
+    pub(crate) fn commit_over(&self, pending: &PendingRoot, blind: u128) -> AccountStateCommitment {
         let keys = hash(kind::KEYS, &[&self.identity, &self.nf_cur, &self.nf_next]);
         let (finalisations, count) = self.finalisations.reference();
         let ledger = hash(
@@ -215,7 +222,6 @@ impl AccountRecord {
                 &count.to_le_bytes(),
             ],
         );
-        let pending = self.pending_root();
         let coins = hash(
             kind::COINS,
             &[
@@ -312,13 +318,37 @@ impl AccountRecord {
         absence: &ReceivedAbsence,
         ledger_state: LedgerRef,
     ) -> Result<(), BalanceError> {
+        self.credit(&Received::Sent(*coin), blind, absence, ledger_state)
+    }
+
+    /// [`Self::receive`] of a deposit coin, recorded under its deposit ID
+    /// ([`Received::id`]): ReceiveDeposit's credit.
+    pub fn receive_deposit(
+        &mut self,
+        coin: &Coin,
+        blind: &Digest,
+        absence: &ReceivedAbsence,
+        ledger_state: LedgerRef,
+    ) -> Result<(), BalanceError> {
+        self.credit(&Received::Deposit(*coin), blind, absence, ledger_state)
+    }
+
+    /// The one credit of a received coin: see [`Self::receive`].
+    pub(crate) fn credit(
+        &mut self,
+        received: &Received,
+        blind: &Digest,
+        absence: &ReceivedAbsence,
+        ledger_state: LedgerRef,
+    ) -> Result<(), BalanceError> {
+        let coin = received.coin();
         if coin.recipient != Address::open(&self.identity, blind) {
             return Err(BalanceError::WrongRecipient);
         }
         let root = ReceivedCoins::root_after_insert(
             &self.received.root,
             self.received.n,
-            &coin.id(),
+            &received.id(),
             absence,
         )
         .ok_or(BalanceError::NotProvenUnreceived)?;
@@ -407,7 +437,7 @@ fn newer(a: LedgerRef, b: LedgerRef) -> LedgerRef {
 pub struct AccountState {
     record: AccountRecord,
     /// The coins received, in order: what a fork rollback would read.
-    received_coins: Vec<Coin>,
+    received_coins: Vec<Received>,
     /// Every coin sent, fillers included, in sending order: each
     /// finalisation's batch in turn, then the pending tree's coins.
     sent_coins: Vec<Coin>,
@@ -447,7 +477,7 @@ impl Trees {
     /// The trees over these lists; `None` unless they are `record`'s.
     fn of(
         record: &AccountRecord,
-        received_coins: &[Coin],
+        received_coins: &[Received],
         sent_coins: &[Coin],
         finalisations: &[Finalisation],
     ) -> Option<Self> {
@@ -478,7 +508,7 @@ impl Trees {
         }
 
         let mut received = ReceivedCoins::default();
-        received.insert_all(received_coins.iter().map(Coin::id).map(|id| (id, id)));
+        received.insert_all(received_coins.iter().map(Received::id).map(|id| (id, id)));
         if received.len() != received_coins.len() {
             return None;
         }
@@ -516,7 +546,7 @@ impl AccountState {
     /// finalised batch and the finalisations agree with the record.
     pub fn new(
         record: AccountRecord,
-        received_coins: Vec<Coin>,
+        received_coins: Vec<Received>,
         sent_coins: Vec<Coin>,
         finalisations: Vec<Finalisation>,
     ) -> Option<Self> {
@@ -536,7 +566,7 @@ impl AccountState {
     }
 
     /// The coins received, in order.
-    pub fn received_coins(&self) -> &[Coin] {
+    pub fn received_coins(&self) -> &[Received] {
         &self.received_coins
     }
 
@@ -655,19 +685,47 @@ impl AccountState {
         blind: &Digest,
         time: LedgerRef,
     ) -> Result<ReceivedAbsence, BalanceError> {
+        self.credit(Received::Sent(*coin), blind, time)
+    }
+
+    /// [`Self::receive`] of a deposit coin, under its deposit ID
+    /// ([`AccountRecord::receive_deposit`]).
+    pub fn receive_deposit(
+        &mut self,
+        coin: &Coin,
+        blind: &Digest,
+        time: LedgerRef,
+    ) -> Result<ReceivedAbsence, BalanceError> {
+        self.credit(Received::Deposit(*coin), blind, time)
+    }
+
+    /// The one credit of a received coin: see [`Self::receive`].
+    fn credit(
+        &mut self,
+        received: Received,
+        blind: &Digest,
+        time: LedgerRef,
+    ) -> Result<ReceivedAbsence, BalanceError> {
+        let id = received.id();
         let trees = Trees::held(&mut self.trees);
-        if trees.received.retrieve(&coin.id()).is_some() {
+        if trees.received.retrieve(&id).is_some() {
             return Err(BalanceError::AlreadyReceived);
         }
         let absence = trees
             .received
-            .get_insert_proof(&coin.id())
+            .get_insert_proof(&id)
             .ok_or(BalanceError::ReceivedFull)?;
         let ledger_state = newer(self.record.ledger_state, time);
-        self.record.receive(coin, blind, &absence, ledger_state)?;
-        trees.received.insert(&coin.id(), &coin.id());
-        self.received_coins
-            .push(coin.anchored(crate::ledger::StateRoot::of(&time)));
+        self.record
+            .credit(&received, blind, &absence, ledger_state)?;
+        trees.received.insert(&id, &id);
+        let anchored = received
+            .coin()
+            .anchored(crate::ledger::StateRoot::of(&time));
+        self.received_coins.push(match received {
+            Received::Sent(_) => Received::Sent(anchored),
+            Received::Deposit(_) => Received::Deposit(anchored),
+        });
         debug_assert!(
             trees.are_of(&self.record),
             "a receive moves set and record together"
@@ -874,7 +932,7 @@ mod tests {
         assert!(
             AccountState::new(
                 two.record().clone(),
-                vec![first[0]],
+                vec![Received::Sent(first[0])],
                 two.sent_coins().to_vec(),
                 Vec::new()
             )

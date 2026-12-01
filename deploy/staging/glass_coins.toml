@@ -32,10 +32,23 @@ max_anchor_age = 100
 # the record the host keeps, so a wallet of any deploy before is refused as
 # another network's. The app build reads the marker from this file.
 marker = "d3b6"
+# The network's nonce (32 bytes of hex), part of its identity: a new chain
+# draws one at random (`openssl rand -hex 32`) when its config is written, so
+# two chains of the same rules, marker and keys are two networks.
+nonce = "9384b8016e2e3668a4c05934bd0975be59576402b68c3222727cb39fe7634b2b"
 # The validator orders sigils into ledger blocks every [validator]
 # block_time_ms, signs each root and receipts, and posts the blocks to
 # Mutinynet afterwards in batches (docs/consensus.md, Sequencing modes).
 sequencing = "validator"
+
+# The genesis deposit, which funds the faucet: block 1 pays it to the
+# faucet's address (docs/wallet.md, Faucet). On each deploy the host makes
+# the new network's faucet wallet in [faucet] data_dir and puts its address
+# in place of FAUCET_ADDRESS before the node first starts
+# (deploy/staging/restart-node.sh).
+[genesis_deposit]
+recipient = "FAUCET_ADDRESS"
+amount = 4000000
 
 [publisher]
 enable = true
@@ -100,9 +113,9 @@ min_value = 800
 max_value = 20000
 scripts = ["p2wpkh", "p2wsh", "p2tr"]
 # One directory per bridge store format: the bridge refuses a store of
-# another format, even an empty one. Format 5 starts in bridge-v5; the
-# stores of formats 1 to 4 stay in bridge-v1 to bridge-v4, untouched.
-data_dir = "/var/lib/glass-faucet-test/bridge-v5"
+# another format, even an empty one. Format 6 starts in bridge-v6; the
+# stores of formats 1 to 5 stay in bridge-v1 to bridge-v5, untouched.
+data_dir = "/var/lib/glass-faucet-test/bridge-v6"
 
 # A withdrawal takes a token, and a public post earns a batch of them. Posts
 # are looked up at the stand-in for X the host runs
@@ -140,10 +153,10 @@ macaroon_file = "/etc/glass-faucet-test/lightning/bridge.macaroon"
 tls_cert = "/etc/glass-faucet-test/lightning/ca.cert"
 fee_limit_sats = 10
 
-# The faucet's own wallet. It lives under /run with the faucet's records,
-# and the faucet's unit empties that directory before every start, so the
-# faucet starts with a new wallet and no sign-ins: each deploy frees the
-# accounts that enrolled before it.
+# The wallet settings the faucet's wallet runs with. The faucet's own
+# keyfile and records are in [faucet] data_dir, which lasts as long as its
+# network: the genesis deposit pays that wallet. This keyfile, unused by the
+# faucet, is under /run, which the faucet's unit empties before every start.
 [wallet]
 keyfile = "/run/glass-faucet-test-faucet/cli-wallet.bin"
 courier = "https://DEPLOY_HOST/courier"
@@ -158,13 +171,16 @@ app = "https://FAUCET_HOST/"
 # Preserve the token identity when moving its HTTP/OAuth origin. Existing
 # seed-derived requests and token challenges continue to use the same name.
 issuer = "https://DEPLOY_HOST/faucet"
-data_dir = "/run/glass-faucet-test-faucet"
+# The faucet's wallet, which the genesis deposit pays, its token secret and
+# enrolment records: kept across the faucet's restarts, and set aside with
+# the rest of the network on each deploy, which frees the accounts that
+# enrolled before it (deploy/staging/restart-node.sh).
+data_dir = "/var/lib/glass-faucet-test/faucet"
 courier = "https://DEPLOY_HOST/courier"
 # Welcomes for the wallets the app's server lets be made (FAUCET_WELCOME_URL
 # in glass-faucet-test-app.service); loopback only, not proxied.
 welcome_addr = "127.0.0.1:9541"
 welcome_amount = 5
-total = 4000000
 amount = 230
 first_amount = 800
 campaign_start = "2026-11-28"
@@ -187,8 +203,8 @@ client_id = "Mm9lNmd3alZEcXFvenZ6T29TcGk6MTpjaQ"
 # sign-in goes through [faucet.x] and the callback the X app already allows,
 # https://FAUCET_HOST/faucet/callback/x, and comes back to the wallet with
 # the one-time code in the fragment. The registry and the escrowed tips'
-# accounts must outlive a restart, unlike the faucet's own records under
-# /run: the faucet's unit keeps this directory (StateDirectory). A registry
+# accounts must outlive a restart, as the faucet's own wallet and records
+# do: the faucet's unit keeps this directory (StateDirectory). A registry
 # in another format than this service's is refused at start, so the
 # faucet does not start until that directory is moved aside. So is a
 # directory that is not whole or not consistent: names.json without

@@ -37,6 +37,12 @@ max_anchor_age = 100
 # must use the same marker to derive the network identity.
 marker = "5c07"
 
+# The network's nonce (32 bytes of hex), part of its identity: a new chain
+# draws one at random (`openssl rand -hex 32`) when its config is written, so
+# two chains of the same rules, marker and keys are two networks. Changing it
+# makes a new network. Unset is the zero nonce.
+#nonce = "0000000000000000000000000000000000000000000000000000000000000000"
+
 # Optional historical replay origin, inclusive; 0 scans from DA genesis.
 # Unset starts a fresh ledger at the live tip and skips older publications.
 # To reconstruct a network, set its verified origin on every node, no later
@@ -44,6 +50,29 @@ marker = "5c07"
 # Changing between unset and an explicit origin requires a fresh directory
 # (exit 65), like changing the marker.
 #scan_start_height = 0
+
+# The genesis deposit: the coin block 1 pays, which funds the faucet. A
+# consensus setting every node and the faucet read, like A and B; nodes
+# configured with another compute another block 1, and refuse a data
+# directory written under another (exit 65). Not part of the network
+# identity: the recipient is an account bound to the genesis ledger, which
+# the identity fixes. Make the faucet's wallet first and take its address
+# from `glass faucet address`, then start the network. Under l1 sequencing
+# block 1 is at scan_start_height, which must then be set.
+#genesis_deposit = { recipient = "<64 hex digits from glass faucet address>", amount = 2100000000000000 }
+
+# A file the node needs to start a new ledger. Unset, a node whose ledger
+# directory has no checkpoint starts a new ledger at the DA tip (or at
+# scan_start_height). That is right for a new network and wrong for a started
+# one: the new ledger passes every wallet's network check, since the genesis
+# deposit and block 1's DA height are not in the network identity, while it
+# holds none of their coins. Set, such a node starts only if this file holds
+# the network's nonce (64 lower-case hex digits, `nonce` above), and removes
+# it once the new ledger's first checkpoint is written, before serving. Any
+# other start without a checkpoint is refused (exit 77): a started network is
+# never started over, and a new one gets a new nonce. A stale file beside a
+# checkpointed ledger is removed at start-up. Needs a data_dir for the ledger.
+#ledger_start_permit = "/var/lib/glass-coins/ledger-start-permit"
 
 # Where the publisher puts its bundles on a Bitcoin DA (da = "mutinynet" or
 # "regtest"):
@@ -321,10 +350,8 @@ app = "http://127.0.0.1:3000/faucet-page"
 # spent claim tokens in wallet/, older
 # wallets set aside as wallet.bak-<unix seconds>, and its start-up lock
 data_dir = ".data/faucet"
-# Minted once into a new faucet wallet, and never again: all it can ever pay.
-# Unbacked demo issuance, like `wallet mint` (default 2100000000000000,
-# 21 million BTC)
-#total = 2100000000000000
+# What the faucet can pay is the genesis deposit (genesis_deposit above),
+# credited once when its wallet first starts.
 # Paid for a day's claim token, in the wallet's unit (default 100: ₿ 100)
 #amount = 100
 # The courier a claim's payment request must name, where the faucet delivers;

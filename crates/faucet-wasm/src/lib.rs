@@ -18,9 +18,20 @@ struct FaucetNetwork {
     max_anchor_age: u32,
     uniqueness_window: u32,
     marker: Option<String>,
+    /// The network nonce (hex), the zero nonce when absent.
+    nonce: Option<String>,
     sequencing: Option<String>,
     publisher_key: Option<String>,
     validator: Option<String>,
+}
+
+/// The network nonce `hex` names, the zero nonce when absent.
+fn nonce(hex: Option<&str>) -> Result<[u8; 32], JsValue> {
+    let mut bytes = [0; 32];
+    if let Some(hex) = hex {
+        hex::decode_to_slice(hex.trim(), &mut bytes).map_err(error)?;
+    }
+    Ok(bytes)
 }
 
 fn public_key(hex: Option<&str>) -> Result<Option<PublicKey>, JsValue> {
@@ -49,8 +60,9 @@ pub fn destination(input: &str, network: JsValue) -> Result<String, JsValue> {
         .unwrap_or("l1")
         .parse()
         .map_err(error)?;
-    let consensus =
-        Consensus::new(config.max_anchor_age, config.uniqueness_window).with_sequencing(sequencing);
+    let consensus = Consensus::new(config.max_anchor_age, config.uniqueness_window)
+        .with_sequencing(sequencing)
+        .with_nonce(nonce(config.nonce.as_deref())?);
     consensus.check_bounds().map_err(error)?;
     let marker = config.marker.as_deref().unwrap_or_default();
     check_da_marker(marker).map_err(error)?;

@@ -1,8 +1,14 @@
 //! `glass faucet`: a wallet run as a service that pays new users.
 //!
-//! The faucet's wallet is minted a fixed total once, when it is created
-//! (unbacked demo issuance, like `wallet mint`), and never again: that total
-//! is all it can pay. It pays social logins during one campaign, a fixed
+//! The faucet's wallet is funded once by the network's genesis deposit
+//! (`[genesis_deposit]`, `docs/consensus.md`): block 1 pays it, and the
+//! faucet credits it with ReceiveDeposit when it first starts, once block 1
+//! is served. That amount is all it can pay. The deposit names the faucet's
+//! address, so the faucet's wallet is made before the network is configured:
+//! `glass faucet address` makes it, bound to the genesis ledger, and prints
+//! the address `[genesis_deposit] recipient` takes; then the network starts
+//! (`docs/wallet.md`, "Faucet"). The faucet's address and its deposit are
+//! public. It pays social logins during one campaign, a fixed
 //! run of days (`[faucet] campaign_start`, `campaign_days`). An account
 //! signs in once and is enrolled for the rest of the campaign: it gets a
 //! first token, paid `first_amount` on any day, and a token for each day
@@ -93,8 +99,10 @@ use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant as RecoveryInstant;
 
 use glass_core::account::BalanceError;
+use glass_core::claim::deposit::GenesisDeposit;
 use glass_core::hash::Digest as MailboxDigest;
 use glass_core::parameters::NetworkId;
+use glass_core::resource::id::Address;
 use glass_core::resource::value::Value;
 use glass_node::config::{Config, FaucetSection, NamesSection, ProviderSection};
 use glass_wallet::faucet_tokens::{DAY, DayKey, MAX_TOKENS};
@@ -112,11 +120,29 @@ use tokens::{Campaign, Enrolment, Issuer, Kind, Redeemer, Refused, Rejected, Sec
 #[derive(Args, Debug)]
 pub struct FaucetArgs {
     /// The shared `glass_coins.toml` config file: the faucet reads
-    /// `[faucet]`, and its wallet the same as `glass wallet` does.
+    /// `[faucet]` and `[genesis_deposit]`, and its wallet the same as
+    /// `glass wallet` does.
     #[arg(long)]
     config: Option<PathBuf>,
     #[command(flatten)]
     network: NetworkArgs,
+    #[command(subcommand)]
+    command: Option<FaucetCommand>,
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum FaucetCommand {
+    /// Make the faucet's wallet in `[faucet] data_dir` if it has none, and
+    /// print its address (hex), the `[genesis_deposit] recipient` of the
+    /// network it is made for. Run it before that network first starts: the
+    /// wallet binds the genesis ledger. A keyfile there that cannot be opened
+    /// as this network's current-format wallet is refused and left as it is,
+    /// never set aside: it is the wallet the deposit pays.
+    Address,
+    /// Print the identity (hex) of the network the config names, the one its
+    /// wallets check ([`Network::id`]), without opening a wallet. A deploy
+    /// compares it with the network a host runs.
+    Network,
 }
 
 /// How long a claim may wait for the faucet's last payout to land.
@@ -861,6 +887,17 @@ async fn wait_for_delivery(delivery_due: &Notify) {
 pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
     let file = Config::load(args.config.as_deref())?;
     let network = args.network.network(&file)?;
+    match args.command {
+        Some(FaucetCommand::Address) => {
+            println!("{}", hex::encode(address(network, &file.faucet).await?.0));
+            return Ok(());
+        }
+        Some(FaucetCommand::Network) => {
+            println!("{}", network.id());
+            return Ok(());
+        }
+        None => {}
+    }
     let names = file.names.enable.unwrap_or(false).then_some(&file.names);
     // Directories other services may move or wipe: the names service's
     // escrows must not be inside one, nor hold one.
@@ -875,7 +912,16 @@ pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
     .into_iter()
     .filter_map(|(what, dir)| Some((what, dir.as_deref()?)))
     .collect();
-    let faucet = Arc::new(Faucet::open_with_names(network, &file.faucet, names, &reserved).await?);
+    let faucet = Arc::new(
+        Faucet::open_with_names(
+            network,
+            &file.faucet,
+            file.genesis_deposit()?,
+            names,
+            &reserved,
+        )
+        .await?,
+    );
     if let Some(names) = faucet.names() {
         let names = names.clone();
         tokio::spawn(async move {
@@ -966,6 +1012,26 @@ pub fn router(faucet: Arc<Faucet>) -> Router {
     router.layer(glass_node::rpc::cors())
 }
 
+/// Credit the genesis deposit, waiting while no proof service holds block 1.
+async fn credit_genesis_deposit(
+    wallet: &mut WalletService,
+    deposit: &GenesisDeposit,
+) -> anyhow::Result<()> {
+    loop {
+        match wallet.receive_genesis_deposit(deposit).await {
+            Ok(balance) => {
+                println!("faucet: credited the genesis deposit, {}", balance.0);
+                return Ok(());
+            }
+            Err(Error::NotOnLedger) => {
+                println!("faucet: waiting for block 1, which pays the genesis deposit");
+                tokio::time::sleep(POLL).await;
+            }
+            Err(e) => return Err(e).context("crediting the genesis deposit"),
+        }
+    }
+}
+
 /// The welcome listener's routes, apart from [`router`]'s, which a proxy
 /// serves publicly.
 pub fn welcome_router(faucet: Arc<Faucet>) -> Router {
@@ -976,17 +1042,63 @@ pub fn welcome_router(faucet: Arc<Faucet>) -> Router {
         .with_state(faucet)
 }
 
+/// The faucet's wallet directory under `[faucet] data_dir`.
+fn data_dir(section: &FaucetSection) -> PathBuf {
+    section
+        .data_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(".data/faucet"))
+}
+
+/// The address of the faucet's wallet in `[faucet] data_dir`, made there if
+/// it has none: what the network's genesis deposit pays (`glass faucet
+/// address`). A wallet made here asks no service for a root, so it binds
+/// the genesis ledger: the network it is made for need not exist yet.
+///
+/// Unlike the faucet's own start, this never sets a wallet aside: a keyfile
+/// saved by an older version or made on another network is refused and left
+/// untouched. The answer is consensus configuration (`[genesis_deposit]
+/// recipient`), so a deploy asking it must get the address the deposit
+/// pays, or an error, never a new wallet's; moving the old wallet aside for
+/// a new network is a deliberate step of its own. It takes the faucet's
+/// data-directory lock, so it fails while the faucet runs.
+pub async fn address(network: Network, section: &FaucetSection) -> anyhow::Result<Address> {
+    let offline = Network {
+        vrpc: None,
+        archive: None,
+        validator_url: None,
+        ..network
+    };
+    let wallet = crate::own_wallet::open_keeping(
+        offline,
+        &data_dir(section),
+        "faucet",
+        "it is the wallet this network's genesis deposit pays (`[genesis_deposit] recipient`), \
+         so `glass faucet address` neither sets it aside nor makes another; for a new network, \
+         move the directory aside deliberately and run this again",
+    )
+    .await?;
+    Ok(wallet.wallet.address())
+}
+
 impl Faucet {
-    /// Open the faucet's wallet in `[faucet] data_dir`, or create it and mint
-    /// it `total`, and the providers whose client id and secret are set.
-    pub async fn open(network: Network, section: &FaucetSection) -> anyhow::Result<Self> {
-        Self::open_with_names(network, section, None, &[]).await
+    /// Open the faucet's wallet in `[faucet] data_dir`, or create it, and
+    /// the providers whose client id and secret are set. A wallet that never
+    /// held coins credits `genesis_deposit`, which must pay it, waiting for
+    /// block 1 to be served; with none it starts empty.
+    pub async fn open(
+        network: Network,
+        section: &FaucetSection,
+        genesis_deposit: Option<GenesisDeposit>,
+    ) -> anyhow::Result<Self> {
+        Self::open_with_names(network, section, genesis_deposit, None, &[]).await
     }
 
     /// [`Self::open`], serving the names service `names` too.
     pub async fn open_with_names(
         network: Network,
         section: &FaucetSection,
+        genesis_deposit: Option<GenesisDeposit>,
         names: Option<&NamesSection>,
         reserved: &[(&str, &std::path::Path)],
     ) -> anyhow::Result<Self> {
@@ -1041,10 +1153,7 @@ impl Faucet {
             "[names] signs accounts in with X: set client_id and client_secret in [faucet.x]"
         );
 
-        let data_dir = section
-            .data_dir
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(".data/faucet"));
+        let data_dir = data_dir(section);
         // The names service's configuration is checked, its data directory
         // against the faucet's own and every other service's, before the
         // faucet creates, locks or sets aside anything: a refused
@@ -1071,14 +1180,20 @@ impl Faucet {
             ..
         } = crate::own_wallet::open(network, &data_dir, "faucet").await?;
         // Once, into a wallet that never held coins: a crash between its
-        // creation and the mint leaves one.
-        if wallet.balance() == Value(0) && wallet.history().is_empty() {
-            let total = Value(section.total.unwrap_or(2_100_000_000_000_000));
-            wallet.mint(total).await?;
-            println!(
-                "minted {} into the faucet's new wallet (unbacked demo issuance)",
-                total.0
+        // creation and the credit leaves one.
+        if let Some(deposit) = genesis_deposit
+            && wallet.balance() == Value(0)
+            && wallet.history().is_empty()
+        {
+            anyhow::ensure!(
+                wallet
+                    .wallet()
+                    .index_of_address(deposit.recipient)
+                    .is_some(),
+                "[genesis_deposit] recipient is not this faucet's address: `glass faucet address` \
+                 prints it"
             );
+            credit_genesis_deposit(&mut wallet, &deposit).await?;
         }
         let campaign = match &section.campaign_start {
             Some(date) => {
@@ -2701,13 +2816,12 @@ mod tests {
             url: Some("http://127.0.0.1:1".into()),
             app: Some("https://app.test/".into()),
             data_dir: Some(dir.clone()),
-            total: Some(5),
             welcome_addr: Some("127.0.0.1:0".into()),
             campaign_start: Some(date(today)),
             campaign_days: Some(2),
             ..Default::default()
         };
-        let faucet = Faucet::open(network, &section).await.unwrap();
+        let faucet = Faucet::open(network, &section, None).await.unwrap();
         for file in &faucet.token_files[1..] {
             std::fs::write(file, b"{}").unwrap();
         }
@@ -2768,7 +2882,6 @@ mod tests {
             url: Some("http://127.0.0.1:1".into()),
             app: Some("https://app.test/".into()),
             data_dir: Some(dir.join("faucet")),
-            total: Some(5),
             campaign_start: Some(date(tokens::day_of(now()) - 1)),
             x: ProviderSection {
                 client_id: Some("faucet".into()),
@@ -2782,7 +2895,7 @@ mod tests {
             data_dir: Some(dir.join("names")),
             ..Default::default()
         };
-        let faucet = Faucet::open_with_names(network, &section, Some(&names_section), &[])
+        let faucet = Faucet::open_with_names(network, &section, None, Some(&names_section), &[])
             .await
             .unwrap();
         let names = faucet.names().unwrap().clone();
@@ -2897,11 +3010,10 @@ mod tests {
             url: Some("http://127.0.0.1:1".into()),
             app: Some("https://app.test/".into()),
             data_dir: Some(dir.clone()),
-            total: Some(5),
             welcome_addr: Some("127.0.0.1:0".into()),
             ..Default::default()
         };
-        let faucet = Arc::new(Faucet::open(network, &section).await.unwrap());
+        let faucet = Arc::new(Faucet::open(network, &section, None).await.unwrap());
         let listen = || async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             (listener.local_addr().unwrap(), listener)
@@ -3164,11 +3276,14 @@ mod tests {
             url: Some("http://127.0.0.1:1".into()),
             app: Some("https://app.test/".into()),
             data_dir: Some(dir.to_owned()),
-            total: Some(5),
             welcome_addr: Some("127.0.0.1:0".into()),
             ..Default::default()
         };
-        let faucet = Faucet::open(network.clone(), &section).await.unwrap();
+        let faucet = Faucet::open(network.clone(), &section, None).await.unwrap();
+        // Funds for the one welcome: the test's own unbacked issuance, not
+        // the faucet's, which a genesis deposit funds.
+        faucet.wallet.lock().await.mint(Value(5)).await.unwrap();
+        faucet.balance.store(5, Ordering::SeqCst);
         let (mut recipient, _) = WalletService::create(
             network,
             ReqwestTransport::shared(),

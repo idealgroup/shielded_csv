@@ -237,6 +237,8 @@ def app_settings(config):
       (DEFAULT_UNIQUENESS_WINDOW, DEFAULT_MAX_ANCHOR_AGE) when unset; the
       build fails unless 1 <= max_anchor_age <= uniqueness_window, as the
       node does.
+    - `nonce`: the network nonce (64 hex digits), absent when unset, which
+      the node and the wallet then take as the zero nonce.
     - `sequencing`: "validator" under validator sequencing; under L1
       sequencing (also the node's default) the key is absent, as in the
       checked-in local network.json.
@@ -263,6 +265,10 @@ def app_settings(config):
                          "the node runs: it needs 1 <= max_anchor_age <= uniqueness_window")
     values["uniqueness_window"] = window
     values["max_anchor_age"] = age
+    nonce = setting(config, "", "nonce")
+    if nonce is not None and not _KEY.fullmatch(nonce):
+        raise SystemExit("nonce in the node config is not 32 bytes of hex")
+    values["nonce"] = None if nonce is None else nonce.lower()
     sequencing = setting(config, "", "sequencing")
     if sequencing not in (None, "l1", "validator"):
         raise SystemExit('sequencing in the node config must be "l1" or "validator"')

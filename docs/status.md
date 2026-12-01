@@ -143,10 +143,12 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   the publisher cannot authenticate a client-chosen account anchor without PCD.
   The account folds the range's tiles in, three a step, by Exclude, whose
   proof is the stub. See [lifetime uniqueness](consensus.md#lifetime-uniqueness-range-non-inclusion).
-- **No deposits, no backed L1 payouts, no fees.** The [spec's deposit flow](spec.md#deposit-flow) (per-block
-  deposit account, consensus-inserted deposit sigil, Receive of a deposit
-  coin) is not implemented; the ledger has no deposit extraction and the
-  relations have no deposit coin. The bridge records the payout a withdrawal
+- **Deposits only at genesis, no backed L1 payouts, no fees.** Deposits are
+  implemented for the [genesis deposit](spec.md#genesis-deposit) alone: a
+  configured coin whose deposit sigil leads block 1, under both sequencing
+  modes, credited by ReceiveDeposit (`relations::state_transition::deposit`),
+  which funds the faucet. The [spec's deposit flow](spec.md#deposit-flow) from
+  L1 (deposit extraction, a deposit account a block) is not implemented. The bridge records the payout a withdrawal
   earns, and broadcasts it only when given a funded key of its own: nothing
   backs the ledger's value, so such a payout spends whatever was sent to that
   key, for value that was minted, and the multisig that would sign is outside

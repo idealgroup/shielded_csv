@@ -1,8 +1,21 @@
 da = "memory"
 marker = "d3da"
+# The network's nonce, part of its identity, the same in network.json: each
+# time the preview network is started anew it is given a new one in both
+# files and the wallet is rebuilt (README.md), so a wallet of the network
+# before is refused as another network's.
+nonce = "47068a5783285f8a63798112b097cf0f0f9e88f85724cd9ae2ef5256e3b25de0"
 sequencing = "validator"
 max_anchor_age = 100
 uniqueness_window = 200
+
+# The genesis deposit, which funds the faucet: block 1 pays it to the
+# faucet's address. On the VPS, before the node first starts on a release,
+# the address `glass faucet address` prints for the faucet's wallet goes in
+# place of FAUCET_ADDRESS (README.md).
+[genesis_deposit]
+recipient = "FAUCET_ADDRESS"
+amount = 210000
 
 [publisher]
 enable = true
@@ -47,7 +60,6 @@ addr = "127.0.0.1:17688"
 welcome_addr = "127.0.0.1:17689"
 welcome_amount = 2000
 welcome_budget = 210000
-total = 210000
 data_dir = "/var/lib/glass-pr269-faucet"
 url = "https://gift-preview.2-29-129-43.sslip.io/faucet"
 app = "https://gift-preview.2-29-129-43.sslip.io/faucet-page"

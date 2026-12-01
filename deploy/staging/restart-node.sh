@@ -9,7 +9,8 @@
 # old, during which the node serves nothing. So the state of the network
 # before goes, whatever the node would have made of it: the ledger with its
 # signed-block log, queue and publication records, the courier's mailboxes
-# and backups, the bridge's claim log and gate, and the names registries.
+# and backups, the bridge's claim log and gate, the faucet's wallet and
+# records, and the names registries.
 # They are moved to one directory, previous-network, which holds the last
 # network only: the one before that is deleted here.
 #
@@ -18,8 +19,10 @@
 # runs branches before they merge, and a keyfile one build wrote is not
 # always one the next reads; such a keyfile is refused, not set aside, and
 # the service does not start. So neither wallet is left for its service to
-# judge. The faucet's unit empties its directory before every start
-# (glass-faucet-test-faucet.service). The payout service's cannot be
+# judge. The faucet's goes with the rest of the network, and its new one is
+# made here, by this build, before the node starts: the new network's
+# genesis deposit pays it, so the config's FAUCET_ADDRESS is filled with its
+# address first. The payout service's cannot be
 # emptied: started on an empty directory it would hold payouts back over
 # the payments LND still lists, until an operator settled them.
 # Its wallet and payout log are set aside here as the service itself sets
@@ -81,13 +84,17 @@ inside() {
 # Everything to move is named before anything moves, and each must be a
 # directory of its own inside the data directory.
 old=()
-for section in archive vrpc publisher courier bridge names; do
+for section in archive vrpc publisher courier bridge names faucet; do
   dir=$(dir_of "$section")
   inside "$data_dir" "$dir" || { echo "[$section] data_dir is not a directory inside $data_dir" >&2; exit 1; }
   old+=("$dir")
 done
 lightning=$(dir_of lightning)
 inside "$data_dir" "$lightning" || { echo "[lightning] data_dir is not a directory inside $data_dir" >&2; exit 1; }
+faucet=$(dir_of faucet)
+# The genesis deposit's recipient is filled here, so it must be unfilled.
+grep -qx 'recipient = "FAUCET_ADDRESS"' "$config" \
+  || { echo "[genesis_deposit] recipient is not FAUCET_ADDRESS to fill" >&2; exit 1; }
 # The faucet, which serves the names registries, and the payout service
 # stop with the node; the deploy starts them again once the app is in.
 systemctl stop glass-faucet-test-faucet glass-faucet-test-lightning "$unit"
@@ -144,6 +151,13 @@ ROTATE
   done
 fi
 echo "the network before this deploy is in $previous until the next deploy"
+# The new network's faucet wallet, made by this build in the faucet's
+# emptied directory, and the genesis deposit paid to its address.
+[ -d "$faucet" ] || install -d -o "$user" -m 700 "$faucet"
+address=$(as_service "$(dirname "$config")/glass" faucet --config "$config" address)
+[[ "$address" =~ ^[0-9a-f]{64}$ ]] || { echo "glass faucet address printed no address" >&2; exit 1; }
+filled=$(sed "s/^recipient = \"FAUCET_ADDRESS\"\$/recipient = \"$address\"/" "$config")
+printf '%s\n' "$filled" > "$config"
 systemctl reset-failed "$unit" 2>/dev/null || true
 systemctl start "$unit"
 ready

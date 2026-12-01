@@ -9,11 +9,52 @@ da = "mutinynet"
 uniqueness_window = 200
 max_anchor_age = 100
 marker = "5c07"
+# The network's nonce (32 bytes of hex), part of its identity: a new chain
+# draws one at random (`openssl rand -hex 32`) when its config is written, so
+# two chains of the same rules, marker and keys are two networks. Changing it
+# makes a new network, as a CONSENSUS_VERSION bump does; the main deploy
+# starts one only for a network identity it has never run
+# (deploy/install-node.sh): the old identity is retired, the old network's
+# node data and faucet wallet move to dated backups, and the new network
+# starts at the Mutinynet tip. A retired identity is refused (a rollback to
+# an older config or binary included), which would give the old network's
+# wallets another ledger.
+nonce = "d58232e78c0c7d6cf9a8aaf097da9c45399219b6e38c7170a9fde2847af02a77"
+# A node whose ledger has no checkpoint starts one only if this file holds
+# exactly the nonce above, and otherwise exits 77 without writing anything;
+# once the new ledger's first checkpoint is durable, and before it serves,
+# the node removes the file, as it does whenever it finds a checkpoint. So a
+# started network whose ledger is lost is never started over at the DA tip,
+# whatever starts the node: a boot, a restart or a deploy. Only the deploy
+# writes the file, for a new network (deploy/install-node.sh), which
+# requires this exact path: a directory of its own, owned by the node's
+# user, outside the node's and the faucet's directories that a new network
+# moves aside, and on disk so that a reboot during a first start keeps it.
+ledger_start_permit = "/var/lib/glasscoins/permit/first-start"
 # Bundles ride in a commit-reveal script-path witness, which Bitcoin Core relays
 # under default policy; the annex does not.
 da_publish = "witness"
-# Historical replay is opt-in. Leave scan_start_height unset for tip-seeded
-# demo startup; reconstructing prior history requires a verified network origin.
+# No scan_start_height: the network starts at the Mutinynet tip this node
+# first scans from, and block 1, led by the genesis deposit, is the first DA
+# block after it. The data directory keeps where it started. A node joining
+# the network is given that height (block 1's DA height) as its
+# scan_start_height.
+
+# The genesis deposit, which funds the faucet: block 1 pays it to the
+# faucet's address (docs/wallet.md, Faucet). deploy/install-node.sh puts the
+# address in place of FAUCET_ADDRESS. A new network (an identity the host
+# has no record of) gets a new faucet wallet under /var/lib/glasscoins/faucet
+# and a start permit at ledger_start_permit, and the host records the
+# wallet's address with the identity, the nonce and this amount in
+# /var/lib/glasscoins-deploy/network; every later deploy of the same
+# network fills in the recorded address, refuses to go on unless that wallet
+# is still the faucet's, refuses another amount, and fails, leaving the data
+# in place, if the node refuses to start (a lost ledger: no checkpoint and
+# no permit). A started network is never reset by a deploy or a restart: a
+# new one needs a new identity: a new nonce above, or a consensus bump.
+[genesis_deposit]
+recipient = "FAUCET_ADDRESS"
+amount = 2100000000000000
 
 [publisher]
 enable = true

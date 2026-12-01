@@ -20,6 +20,11 @@ def main():
     network = json.loads((templates / "network.json").read_text())
     if json.loads((args.web / "dist/network.json").read_text()) != network:
         parser.error("build the wallet with the preview network.json before packaging")
+    # The wallet and the node are one network only under one nonce.
+    node = (templates / "node.toml").read_text()
+    nonce = re.search(r'^nonce = "([0-9a-f]{64})"$', node.split("\n[", 1)[0], re.M)
+    if not nonce or network.get("nonce") != nonce[1]:
+        parser.error("node.toml and network.json must name the same nonce")
     # The version the checkout's wallet and node speak, for the deploy to
     # compare with the running publisher's before the site is activated.
     parameters = (templates.parent.parent / "crates/core/src/parameters.rs").read_text()

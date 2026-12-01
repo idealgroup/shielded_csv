@@ -4193,7 +4193,7 @@ mod tests {
             assert_ne!(root.digest(), glass_core::hash::ZERO_DIGEST);
             let non_inclusion_root = window.smt().get_root();
             for sigil in &sigils {
-                let key = Window::key_of(&sigil.nullifier().0);
+                let key = sigil.nullifier().0;
                 let proof = window.smt().get_non_inclusion_proof(&key);
                 assert!(
                     !Window::verify_non_inclusion(&non_inclusion_root, &key, &proof),
@@ -4204,7 +4204,7 @@ mod tests {
             // A nullifier we never published still proves non-inclusion
             // against the same on-chain-derived root.
             let unseen = sigil(base + 999).nullifier();
-            let key = Window::key_of(&unseen.0);
+            let key = unseen.0;
             let proof = window.smt().get_non_inclusion_proof(&key);
             assert!(
                 Window::verify_non_inclusion(&non_inclusion_root, &key, &proof),
