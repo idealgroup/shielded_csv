@@ -1338,7 +1338,19 @@ function ImportProof() {
   );
 }
 
-function Scanner({ close, onResult, onCancel, instruction, active = true }) {
+function ScanButton({ onClick, compact = false }) {
+  return (
+    <button type="button" onClick={onClick}
+      className={compact
+        ? "flex items-center justify-center gap-2 px-3 py-2 text-sm"
+        : "flex aspect-square max-h-full w-full max-w-[280px] flex-col items-center justify-center gap-2 rounded-[14px] border border-current text-sm"}>
+      <Icon path={SCAN_ICON} className={compact ? "size-4" : "size-6"} />
+      {compact ? "Scan QR" : "Click to scan"}
+    </button>
+  );
+}
+
+function Scanner({ close, onResult, onCancel, instruction, active = true, startOnMount = false }) {
   const video = useRef(null);
   const result = useRef(onResult);
   result.current = onResult;
@@ -1346,11 +1358,32 @@ function Scanner({ close, onResult, onCancel, instruction, active = true }) {
   const cardOpen = useContext(MyCardOpen);
   const present = active && visible && !cardOpen;
   const box = useBox();
-  const [attempt, setAttempt] = useState(0);
+  // Withdraw can mount the scanner in response to its own ScanButton.
+  const [attempt, setAttempt] = useState(startOnMount ? 1 : 0);
   const [error, setError] = useState("");
+  const start = () => {
+    setError("");
+    setAttempt((number) => number + 1);
+  };
+
+  // Away (sliding out, hidden, or under My contact) the camera is off but the
+  // view stays as it was; coming back, it waits for Click to scan again.
+  const away = useRef(false);
 
   useLayoutEffect(() => {
-    if (!present) return;
+    if (!present) {
+      away.current = true;
+      return;
+    }
+    if (away.current) {
+      away.current = false;
+      if (attempt || error) {
+        setAttempt(0);
+        setError("");
+        return;
+      }
+    }
+    if (!attempt) return;
     let stream = null;
     let timer = null;
     let stopped = false;
@@ -1425,10 +1458,10 @@ function Scanner({ close, onResult, onCancel, instruction, active = true }) {
       <div className="flex min-h-0 w-full flex-1 items-center justify-center">
         {error ? (
           <div className="flex max-w-72 flex-col items-center gap-2 text-center">
-            <TextAction icon={SCAN_ICON} onClick={() => { setError(""); setAttempt((number) => number + 1); }}>Try again</TextAction>
+            <TextAction icon={SCAN_ICON} onClick={start}>Try again</TextAction>
             <CardError message={error} />
           </div>
-        ) : (
+        ) : attempt ? (
           <video
             ref={video}
             autoPlay
@@ -1436,7 +1469,7 @@ function Scanner({ close, onResult, onCancel, instruction, active = true }) {
             muted
             className="aspect-square max-h-full w-auto max-w-full rounded-[14px] bg-black object-contain" style={{ width: "min(100%, 280px)" }}
           />
-        )}
+        ) : <ScanButton onClick={start} />}
       </div>
     </section>
   );
@@ -2116,7 +2149,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     if (mode === "amount") entryAmount.current = amount.sats;
     if (next === "scan") {
       scanFrom.current = mode;
-      // Reopening while the last pane is animating out still starts a new camera request.
+      // Reopening while the last pane is animating out mounts a new scanner,
+      // which waits for Click to scan.
       scanVisit.current += 1;
     }
     if (next === "amount") {
@@ -3994,19 +4028,12 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
             {inActivity ? (
               <div className="no-scrollbar flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3">
                 {withdrawInput === "scanning" ? (
-                  <Scanner active={present} onResult={async value => {
+                  <Scanner active={present} startOnMount onResult={async value => {
                     if (!(await resolve(value, { scanned: true }))) setWithdrawInput("typing");
                   }} />
                 ) : (
                   <div className={withdrawInput === "typing" ? "flex shrink-0 justify-center" : "flex min-h-0 flex-1 items-center justify-center"}>
-                    <button type="button"
-                      className={withdrawInput === "typing"
-                        ? "flex items-center justify-center gap-2 px-3 py-2 text-sm"
-                        : "flex aspect-square max-h-full w-full max-w-[280px] flex-col items-center justify-center gap-2 rounded-[14px] border border-current text-sm"}
-                      onClick={() => { setRecipientError(""); setWithdrawInput("scanning"); }}>
-                      <Icon path={SCAN_ICON} className={withdrawInput === "typing" ? "size-4" : "size-6"} />
-                      {withdrawInput === "typing" ? "Scan QR" : "Click to scan"}
-                    </button>
+                    <ScanButton compact={withdrawInput === "typing"} onClick={() => { setRecipientError(""); setWithdrawInput("scanning"); }} />
                   </div>
                 )}
                 <div className="shrink-0">{typedForm}</div>

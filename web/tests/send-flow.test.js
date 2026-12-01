@@ -1035,7 +1035,7 @@ test("Send: a QR with only whitespace leaves a message and a working scan retry"
   } finally { await app.close(); }
 });
 
-test("Send: retrying or reopening Scan after a denial makes a fresh camera request", async () => {
+test("Send: requesting the camera requires Click to scan on every visit", async () => {
   let requests = 0;
   const app = await harness({ getUserMedia: async () => {
     requests++;
@@ -1043,6 +1043,8 @@ test("Send: retrying or reopening Scan after a denial makes a fresh camera reque
   } });
   try {
     await app.click("Scan");
+    assert.equal(requests, 0);
+    await app.click("Click to scan");
     const scanner = app.host.querySelector('[aria-label="QR scanner"]');
     const alert = app.host.querySelector('[role="alert"]');
     assert.equal(alert.textContent, "Camera permission denied. If Try again skips the prompt, allow camera access in this site’s browser settings.");
@@ -1056,6 +1058,8 @@ test("Send: retrying or reopening Scan after a denial makes a fresh camera reque
     await app.click("Close scanner");
     assert.ok(!app.host.querySelector('[aria-label="QR scanner"]'));
     await app.click("Scan");
+    assert.equal(requests, 2, "opening the scanner again does not request the camera");
+    await app.click("Click to scan");
     assert.equal(requests, 3);
   } finally { await app.close(); }
 });
