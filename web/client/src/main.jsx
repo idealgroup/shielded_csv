@@ -3407,32 +3407,19 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // A withdrawal is made on its own: nothing to add beside it.
   const withdrawing =!!(start.withdraw || recipient?.withdraw);
 
-  // A request or list typed or corrected (or, for a withdrawal, an address
-  // or invoice): in the contacts card in place of the list, or for a
-  // withdrawal in a box under the tiles.
+  // A withdrawal's address or invoice: in Activity under the scan tile,
+  // elsewhere in a box under the tools.
   const typedForm = (
     <form
       onSubmit={(event) => {
         event.preventDefault();
-        if (!typed.trim()) {
-          setTyping(false);
-          setRecipientError(start.withdraw ? payoutPrompt : "Enter a payment request");
-        } else if (start.withdraw) {
-          setTyping(false);
-          resolve(typed.trim());
-        } else {
-          submitRequests(typed, { editingList: listErrors !== null });
-        }
+        setTyping(false);
+        if (!typed.trim()) setRecipientError(payoutPrompt);
+        else resolve(typed.trim());
       }}
       className="flex flex-col gap-2"
     >
       {!inActivity && recipientError && <p role="alert" className="text-[12px] text-red-600 dark:text-red-400">{recipientError}</p>}
-      {!start.withdraw && reuseChoice}
-      {listErrors?.length > 0 && (
-        <ul id="send-list-errors" role="alert" className="max-h-24 overflow-y-auto text-[12px] text-red-600 dark:text-red-400">
-          {listErrors.map(({ entry, message }) => <li key={entry}>{`Entry ${entry}: ${message}`}</li>)}
-        </ul>
-      )}
       {inActivity ? (
         <label className="flex flex-col gap-2 text-sm font-semibold">
           {RAILS[rail]?.field ?? "Address or invoice"}
@@ -3452,50 +3439,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
             className="w-full resize-none rounded-[10px] border border-current bg-transparent px-3 py-2 text-base font-normal leading-5"
           />
         </label>
-      ) : start.withdraw ? (
-        <FloatingLabelInput label="Address, invoice or name@domain" value={typed} onChange={(value) => { setTyped(value); setRecipientError(""); }} inputRef={typedField} autoComplete="off" hintRow={false} />
       ) : (
-        <>
-          {entered.length > 0 && (
-            <ul aria-label="Requests entered" className="flex max-h-28 flex-wrap gap-1 overflow-y-auto">
-              {entered.map((value, i) => (
-                <li
-                  key={`${i}:${value}`}
-                  className={`flex max-w-full items-center gap-1 rounded-full border py-0.5 pl-2.5 pr-1 text-[12px] ${listErrors?.some((error) => error.entry === i + 1) ? "border-red-600 text-red-600 dark:border-red-400 dark:text-red-400" : "border-black dark:border-white"}`}
-                >
-                  <span className="max-w-[14rem] truncate">{value}</span>
-                  <button
-                    type="button"
-                    aria-label={`Remove entry ${i + 1}`}
-                    onClick={() => editEntries(entered.filter((_, j) => j !== i), entering)}
-                    className="grid size-5 shrink-0 place-items-center rounded-full"
-                  >
-                    <Icon path={CLOSE_ICON} className="size-[12px]" />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-          <textarea
-            ref={typedField}
-            aria-label={wallet.withdrawals.available || wallet.lightning.available ? "Request or address" : NAMES ? "Request or @handle" : "Payment request"}
-            aria-invalid={listErrors?.length ? true : undefined}
-            aria-describedby={listErrors?.length ? "send-list-help send-list-errors" : "send-list-help"}
-            autoComplete="off"
-            spellCheck={false}
-            rows={2}
-            value={entering}
-            onKeyDown={(event) => {
-              // Backspace in an empty field brings the last entry back to edit.
-              if (event.key !== "Backspace" || entering || !entered.length) return;
-              event.preventDefault();
-              editEntries(entered.slice(0, -1), entered.at(-1));
-            }}
-            onChange={(event) => editEntries(entered, event.target.value)}
-            className="w-full resize-none rounded-[10px] border-2 border-black bg-white px-3 py-2 text-[13px] outline-none dark:border-white dark:bg-black"
-          />
-          <p id="send-list-help" className="text-[12px]">For multiple recipients, type a comma or a new line after each payment request.</p>
-        </>
+        <FloatingLabelInput label="Address, invoice or name@domain" value={typed} onChange={(value) => { setTyped(value); setRecipientError(""); }} inputRef={typedField} autoComplete="off" hintRow={false} />
       )}
       {inActivity ? (
         <div className="flex items-center justify-between gap-2">
@@ -3517,7 +3462,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
           <PressDepth type="submit" disabled={reading || !typed.trim()}>Done</PressDepth>
         </div>
       ) : (
-        <PressDepth type="submit" disabled={!start.withdraw && reading} wrapperClassName="self-end">
+        <PressDepth type="submit" wrapperClassName="self-end">
           Done
         </PressDepth>
       )}
@@ -3586,17 +3531,15 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
 
   // What a read or a refusal says, as the first row of the box the payee is
   // chosen in (on the landing, a box of its own over the buttons), with a
-  // used Bitcoin address's two choices under it; while the request field is
-  // open its own line says why.
-  const editing = typing && mode === "to";
+  // used Bitcoin address's two choices under it.
   const chosen = recipientError || sendError;
-  const choiceMessage = chosen && !editing
+  const choiceMessage = chosen
     ? { key: chosen, text: sentence(chosen), error: true, onDismiss: () => { setRecipientError(""); setSendError(""); } }
     : reading && !giftReview ? READING_MESSAGE : null;
   const choiceRows = (
     <>
       <CardMessage message={choiceMessage} />
-      {!editing && reuseChoice && <div className="shrink-0 border-b border-black px-3.5 pb-3 dark:border-white">{reuseChoice}</div>}
+      {reuseChoice && <div className="shrink-0 border-b border-black px-3.5 pb-3 dark:border-white">{reuseChoice}</div>}
     </>
   );
 
@@ -3737,7 +3680,6 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     () => {
       cancelRead();
       cancelGift();
-      setTyping(false);
       setSettings(!settings);
     },
   );
@@ -3914,8 +3856,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         )}
         {/* Contact, and + on the pad: the contacts over the whole card, a
             tap paying one; for + (payments kept) Scan and Paste under them;
-            Back, to the pad as it was, last. Paste with no clipboard to read
-            puts the request field in the list's place. */}
+            Back, to the pad as it was, last. */}
         {shown === "to" && !start.withdraw && !settings && (
           <Slide key="to" dir={side} className="flex min-h-0 flex-1 flex-col gap-2">
             <BoxFrame view="pick">
@@ -3927,10 +3868,9 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
                 allContacts={contacts}
                 message={choiceMessage}
                 panel={{ view: "list" }}
-                onPanel={() => { cancelRead(); setTyping(false); }}
+                onPanel={cancelRead}
                 actions={actions}
                 onPick={(c) => resolve(c.card)}
-                cover={typing ? typedForm : null}
               />
             </BoxFrame>
             {listed.length > 0 && (
@@ -5002,8 +4942,7 @@ const NAMED_VIEWS = ["add", "intro", "contact"];
 // at once, the faucet's pays its request, and the list ends in no +. `message` is
 // the card's first row; a view's own takes its place while it shows.
 // `allContacts`: every contact, which the form checks a new name against.
-// `cover` (Send's typed request) takes the place of the card's content.
-function ContactRows({ contacts, allContacts, inline = false, bottomDivider = false, introductions: all = [], sent = [], empty, faucet, message, panel, onPanel, nameField, actions, onSend, onRequest, onPick, onRequestPick, cover }) {
+function ContactRows({ contacts, allContacts, inline = false, bottomDivider = false, introductions: all = [], sent = [], empty, faucet, message, panel, onPanel, nameField, actions, onSend, onRequest, onPick, onRequestPick }) {
   // An introduction that carries a request is Activity's, among the history.
   const introductions = all.filter((intro) => !intro.requests.length);
   const [own, setOwn] = useState(null);
@@ -5014,8 +4953,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
     setOpenId(null);
   }, [panel.view]);
   const view = panel.view;
-  // Contact list closes `cover`, as it does a form.
-  const away = !!cover || NAMED_VIEWS.includes(view);
+  const away = NAMED_VIEWS.includes(view);
   const noMatches = !contacts.length && !introductions.length && !faucet;
   // The list ends in + (Add contact); a form or a contact's page has a foot
   // of its own, Contact list, back to the list.
@@ -5062,10 +5000,8 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
       <CardNotice />
       <div className={inline ? "no-scrollbar min-h-0 overflow-y-auto" : "relative min-h-0 flex-1"}>
         <AnimatePresence initial={false}>
-          <Fade key={cover ? "cover" : view} className={inline ? "flex flex-col" : "absolute inset-0 flex flex-col"}>
-            {cover ? (
-              <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto p-3">{cover}</div>
-            ) : view === "intro" ? (
+          <Fade key={view} className={inline ? "flex flex-col" : "absolute inset-0 flex flex-col"}>
+            {view === "intro" ? (
               <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto p-3">
                 <AddContact
                   introduction={panel.introduction}
