@@ -3690,9 +3690,9 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const padKeys = requested === null && (!reading || (mode === "amount" && !tipLocked));
   const left = mode === "pad" && balance !== null ? `${formatBtc(balance - sats - others)} left after` : "";
   const amountPad = (
-    // Without keys (a request that fixes the amount) the line alone, its
-    // room going to the payees.
-    <div className={`flex min-h-0 flex-col ${padKeys ? "flex-[2]" : "shrink-0"}`} inert={submitting || undefined}>
+    // Its own height (the line, and the keys where the amount is free): the
+    // payees or the landing's buttons take the rest.
+    <div className="flex shrink-0 flex-col gap-2" inert={submitting || undefined}>
       <AmountLine
         amount={amount}
         price={price}
@@ -3702,7 +3702,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
           </span>
         }
       />
-      {padKeys && <Keypad fit onPress={pressAmount} />}
+      {padKeys && <Keypad onPress={pressAmount} />}
     </div>
   );
 
@@ -4034,7 +4034,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
             {status && <Notice>{status}</Notice>}
             <div inert={submitting || undefined} className="flex min-h-0 flex-1 flex-col">
               <AmountLine amount={amount} price={price} sub={amount.hit ? <Notice>Not enough balance</Notice> : amount.inUsd ? formatBtc(sats) : formatUsd(sats, price) || ""} />
-              {padKeys && <Keypad fit onPress={pressAmount} />}
+              {padKeys && <Keypad onPress={pressAmount} />}
             </div>
             <div className="shrink-0" inert={submitting || undefined}>
               {paymentTotal}
@@ -4423,13 +4423,12 @@ function AmountLine({ amount, price, side, sub }) {
 
 const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
 
-// Digits and delete. The keys share the height the pad is given, each from
-// 28 to 64 px tall (`fit`: as short as the room left).
-function Keypad({ onPress, fit = false }) {
+// Digits and delete, the keys 44 px tall wherever the pad shows.
+function Keypad({ onPress }) {
   const pad = useRef(null);
   useKeypadKeyboard(pad, onPress);
   return (
-    <div ref={pad} className={`grid flex-1 grid-cols-3 grid-rows-4 gap-2 [max-height:280px] ${fit ? "min-h-0" : "min-h-[136px]"}`}>
+    <div ref={pad} className="grid shrink-0 grid-cols-3 grid-rows-[repeat(4,44px)] gap-2">
       {KEYS.map((key) =>
         key ? (
           <PressDepth

@@ -65,8 +65,8 @@ export function WalletFrame({ tab, onSelect, top, action, contacts, settings, fu
   // The page never scrolls: the wallet fills the screen (up to 620 px, centred
   // beyond that), and what a taller screen adds goes to the pane, not to the
   // padding above and below; the top section and the tab bar keep their
-  // sizes. Each tab's top section, with the tab's settings gear
-  // (`settings`) in its top-right corner, its pane, and at the bottom, where
+  // sizes. Each tab's top section, the tab's settings gear (`settings`) in
+  // a row of its own at its top right, its pane, and at the bottom, where
   // the thumb is, the tab bar with the contacts toggle and My contact beside
   // it, and only the Explorer link under it; a pane scrolls inside if it
   // must.
@@ -87,17 +87,16 @@ export function WalletFrame({ tab, onSelect, top, action, contacts, settings, fu
             a digit rolling above or below the line must not be cut. */}
         {/* `full`: the pane takes the top section's room too, as the contacts
             and the settings do, and gives it back when they close. */}
-        <motion.div initial={false} animate={{ height: full ? 0 : 92, marginBottom: full ? 0 : 8 }} transition={SPRING}
-          className={`relative shrink-0 ${full ? "overflow-hidden" : "overflow-x-clip"}`}>
-          {top}
-          {/* Where the box the settings open in has its corner. */}
-          <AnimatePresence initial={false}>
-            {settings && (
-              <Fade key="gear" className="absolute right-[5px] top-[5px] z-10">
-                {settings}
-              </Fade>
-            )}
-          </AnimatePresence>
+        <motion.div initial={false} animate={{ height: full ? 0 : 128, marginBottom: full ? 0 : 8 }} transition={SPRING}
+          className={`relative flex shrink-0 flex-col ${full ? "overflow-hidden" : "overflow-x-clip"}`}>
+          {/* A row of its own for the gear, at the corner of the box the
+              settings open in; kept empty where a view has none. */}
+          <div className="flex h-9 shrink-0 justify-end">
+            <AnimatePresence initial={false}>
+              {settings && <Fade key="gear">{settings}</Fade>}
+            </AnimatePresence>
+          </div>
+          <div className="relative h-[92px] shrink-0">{top}</div>
         </motion.div>
         {children}
         <div className="mt-1 h-2 shrink-0" />
