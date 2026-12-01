@@ -379,10 +379,12 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     getOwnPropertyDescriptor: (_, name) => ({ configurable: true, enumerable: true, writable: true, value: undefined }),
   });
   const tabs = ["Activity", "Request", "Send"].map(label => ({ label, value: label.toLowerCase() }));
+  // What the clipboard holds for the next Paste (`payTo`); none otherwise.
+  let pasting = null;
   const context = {
     module: { exports: {} }, h: React.createElement, React,
     window, document, crypto: webcrypto, btoa: window.btoa.bind(window), location: window.location, history: window.history,
-    navigator: { share, userAgent: "Test", storage: { persist: async () => false }, ...(faucet ? { locks } : {}) }, localStorage: storage,
+    navigator: { share, userAgent: "Test", storage: { persist: async () => false }, clipboard: { readText: async () => { if (pasting === null) throw new Error("Clipboard unavailable"); return pasting; } }, ...(faucet ? { locks } : {}) }, localStorage: storage,
     sessionStorage: tabSession, AbortController,
     matchMedia: () => ({ matches: false }), URL, URLSearchParams, setTimeout: appSetTimeout, clearTimeout: appClearTimeout, setInterval, clearInterval,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
@@ -600,11 +602,11 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
         await tick();
       });
     },
-    // Manual entry is available alongside the contact list.
-    // The request field: Paste in Send opens it where the browser hands over
-    // no clipboard (or it is empty).
-    async openEditor() { await this.click("Paste"); },
-    async payTo(value) { await this.openEditor(); await this.fill(host.querySelector("form textarea")?.getAttribute("aria-label"), value); await this.click("Done"); },
+    // Send's Paste, with `value` in the clipboard: read at once, in no field.
+    async payTo(value) {
+      pasting = value;
+      try { await this.click("Paste"); } finally { pasting = null; }
+    },
     pendingSendTransitions: () => sendTransitions.size,
     async finishSendTransition() {
       await act(async () => {
@@ -663,6 +665,27 @@ test("real App: identity activation hydrates its stored requests and selected QR
     await app.click("Activity"); await app.expand("NEW WALLET REQUEST"); await app.click("Show this request");
     assert.match(app.codeAmount(), /₿ 7$/);
     assert.equal(app.metadata.getItem("glass_shown_request"), '"selected"');
+  } finally { await app.close(); }
+});
+
+test("real App: a request's code shown from its Activity row closes back to Activity, one shown in Request back to its pad", async () => {
+  const asked = request("asked", "LUNCH");
+  const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+    metadata.activate("wallet-a"); metadata.setItem("glass_requests", JSON.stringify([asked]));
+  } });
+  const closeCode = () => app.settle(() => app.card().click());
+  try {
+    await app.activate("wallet-a");
+    await app.expand("LUNCH"); await app.click("Show this request");
+    assert.ok(app.card(), "the code is on show");
+    await closeCode();
+    assert.ok(!app.card(), "closed");
+    assert.ok([...app.host.querySelectorAll("button[aria-expanded]")].some(row => row.textContent.includes("LUNCH")), "Activity shows, with the request's row");
+    assert.ok(!app.button("Show QR"), "not Request's pad");
+    await app.click("Request");
+    assert.ok(app.card(), "Request opens on its code");
+    await closeCode();
+    assert.ok(app.button("Show QR"), "Request's own code closes back to its pad");
   } finally { await app.close(); }
 });
 
@@ -1778,7 +1801,7 @@ test("real App: an earlier tip to @dave keeps its label after paying @dave's new
     await app.activate("wallet-a"); await app.emit();
     assert.match(app.host.textContent, /Tip to @dave/);
     await app.click("Send");
-    await app.openEditor(); await app.fill("Request or @handle", "@dave"); await app.click("Done");
+    await app.payTo("@dave");
     assert.match(app.host.textContent, /@dave's wallet changed since you last tipped them/);
     await app.amountKey("2");
     await app.click("Pay @dave's new wallet");
@@ -1816,7 +1839,7 @@ test("real App: a tip confirmed for escrow is checked again once the handle's ro
   try {
     await app.activate("wallet-a"); await app.click("Send");
     await app.amountKey("4");
-    await app.openEditor(); await app.fill("Request or @handle", "@erin"); await app.click("Done");
+    await app.payTo("@erin");
     assert.match(app.host.textContent, /They can claim this by signing in with X/);
     assert.equal(app.button("Tip on X")?.getAttribute("aria-pressed"), "true", "the handle opens Gift's row on Tip on X");
     assert.equal(app.shownAmount(), "4", "with the amount typed on the keypad");
@@ -1938,7 +1961,7 @@ test("real App: a tipped handle's X profile is kept in its own wallet and pictur
   app.wallet.getBalance = async () => ({ available: 20 });
   try {
     await app.activate("wallet-a"); await app.click("Send");
-    await app.openEditor(); await app.fill("Request or @handle", "@erin_x"); await app.click("Done");
+    await app.payTo("@erin_x");
     assert.match(app.host.textContent, /@Erin_X/);
     await app.click("4");
     await app.click("Tip");
@@ -1979,7 +2002,7 @@ test("real App: a tip that failed unpaid keeps no X profile", async () => {
   app.wallet.getBalance = async () => ({ available: 20 });
   try {
     await app.activate("wallet-a"); await app.click("Send");
-    await app.openEditor(); await app.fill("Request or @handle", "@erin_x"); await app.click("Done");
+    await app.payTo("@erin_x");
     await app.click("4");
     await app.click("Tip");
     await act(async () => { await tick(); await tick(); });
