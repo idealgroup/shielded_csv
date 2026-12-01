@@ -941,8 +941,8 @@ const LIST_ICON = "M120-240v-80h720v80H120Zm0-200v-80h720v80H120Zm0-200v-80h720v
 const ADD_ICON = "M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z";
 const MESSAGE_ICON = "M80-80v-720q0-33 23.5-56.5T160-880h640q33 0 56.5 23.5T880-800v480q0 33-23.5 56.5T800-240H240L80-80Zm126-240h594v-480H160v525l46-45Zm-46 0v-480 480Z";
 const COURIER_ICON = "M240-160q-50 0-85-35t-35-85H40v-440q0-33 23.5-56.5T120-800h560v160h120l120 160v200h-80q0 50-35 85t-85 35q-50 0-85-35t-35-85H360q0 50-35 85t-85 35Zm0-80q17 0 28.5-11.5T280-280q0-17-11.5-28.5T240-320q-17 0-28.5 11.5T200-280q0 17 11.5 28.5T240-240ZM120-360h32q17-18 39-29t49-11q27 0 49 11t39 29h272v-360H120v360Zm600 120q17 0 28.5-11.5T760-280q0-17-11.5-28.5T720-320q-17 0-28.5 11.5T680-280q0 17 11.5 28.5T720-240Zm-40-200h170l-90-120h-80v120ZM360-540Z";
-// Material Symbols' "keyboard_double_arrow_down"; turned up while the
-// payees are expanded, to fold them back.
+// Material Symbols' "keyboard_double_arrow_down": the Total row's expand,
+// turned up on Close extended view.
 const EXPAND_ICON = "M480-200 240-440l56-56 184 183 184-183 56 56-240 240Zm0-240L240-680l56-56 184 183 184-183 56 56-240 240Z";
 const CHEVRON_LEFT_ICON = "M560-240 320-480l240-240 56 56-184 184 184 184-56 56Z";
 
@@ -2193,7 +2193,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const [payments, setPayments] = useState(() => restored?.list ?? [{ ...fresh(), queued: start.queued, slid: reviewed, requireUnpaid: start.requireUnpaid === true, listed: start.listed ?? null }]);
   const [at, setAt] = useState(restored?.at ?? 0);
   const many = payments.length > 1;
-  const expanded = queueOpen && many && mode === "pad";
+  const expanded = queueOpen && mode === "pad";
   // Kept payments restored undecided are decided as Send opens: a batch
   // waits on every payee's decision.
   useEffect(() => {
@@ -3592,24 +3592,22 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         })}
       </ul>
       {!withdrawing && (
-        <div className={`flex shrink-0 items-stretch border-black dark:border-white h-11 ${many ? "border-t-[1.5px]" : "border-t"}`} inert={submitting || undefined}>
+        <div className="flex h-11 shrink-0 items-stretch border-t-[1.5px] border-black dark:border-white" inert={submitting || undefined}>
           <button type="button" onClick={addAnother} aria-label="Add another payee"
-            className={`${rowButton} justify-center ${many ? "w-11 shrink-0 border-r border-black dark:border-white" : "flex-1"}`} style={tapStyle}>
+            className={`${rowButton} w-11 shrink-0 justify-center border-r border-black dark:border-white`} style={tapStyle}>
             <Icon path={ADD_ICON} className="size-[22px]" />
           </button>
-          {many && (
-            <div className="flex min-w-0 flex-1 items-center gap-3 px-3.5">
-              <span className="flex min-w-0 flex-1 flex-col">
-                <span className="text-[10.5px] font-bold uppercase leading-tight tracking-[0.1em]">Total</span>
-                <span className="text-[11.5px] font-medium leading-tight">{payments.length} payments</span>
-              </span>
-              {paidAmount(sats + others, "text-[15px] font-bold")}
-            </div>
-          )}
-          {many && (
-            <button type="button" onClick={() => setQueueOpen(!queueOpen)} aria-label={expanded ? "Show the pad" : "Show all payees"} aria-pressed={expanded}
+          <div className="flex min-w-0 flex-1 items-center gap-3 px-3.5">
+            <span className="flex min-w-0 flex-1 flex-col">
+              <span className="text-[10.5px] font-bold uppercase leading-tight tracking-[0.1em]">Total</span>
+              <span className="text-[11.5px] font-medium leading-tight">{payments.length === 1 ? "1 payment" : `${payments.length} payments`}</span>
+            </span>
+            {paidAmount(sats + others, "text-[15px] font-bold")}
+          </div>
+          {!expanded && (
+            <button type="button" onClick={() => setQueueOpen(true)} aria-label="Show all payees"
               className={`${rowButton} w-11 shrink-0 justify-center border-l border-black dark:border-white`} style={tapStyle}>
-              <Icon path={EXPAND_ICON} className={`size-[20px] transition-transform ${expanded ? "rotate-180" : ""}`} />
+              <Icon path={EXPAND_ICON} className="size-[20px]" />
             </button>
           )}
         </div>
@@ -3864,9 +3862,9 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
           <Slide key={shown} dir={side} className="flex min-h-0 flex-1 flex-col gap-2">
             {shown === "pad" ? payees : landing}
             {expanded ? (
-              <PressDepth onClick={() => setQueueOpen(false)} aria-label="Back to the pad" wrapperClassName="w-full shrink-0" className="h-12! w-full gap-2! text-[14px]! font-semibold!">
-                <Icon path={CHEVRON_LEFT_ICON} className="size-[20px]" />
-                Back
+              <PressDepth onClick={() => setQueueOpen(false)} wrapperClassName="w-full shrink-0" className="h-12! w-full gap-2! text-[14px]! font-semibold!">
+                <Icon path={EXPAND_ICON} className="size-[20px] rotate-180" />
+                Close extended view
               </PressDepth>
             ) : (
               <>
