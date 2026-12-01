@@ -941,6 +941,8 @@ const LIST_ICON = "M120-240v-80h720v80H120Zm0-200v-80h720v80H120Zm0-200v-80h720v
 const ADD_ICON = "M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z";
 const MESSAGE_ICON = "M80-80v-720q0-33 23.5-56.5T160-880h640q33 0 56.5 23.5T880-800v480q0 33-23.5 56.5T800-240H240L80-80Zm126-240h594v-480H160v525l46-45Zm-46 0v-480 480Z";
 const COURIER_ICON = "M240-160q-50 0-85-35t-35-85H40v-440q0-33 23.5-56.5T120-800h560v160h120l120 160v200h-80q0 50-35 85t-85 35q-50 0-85-35t-35-85H360q0 50-35 85t-85 35Zm0-80q17 0 28.5-11.5T280-280q0-17-11.5-28.5T240-320q-17 0-28.5 11.5T200-280q0 17 11.5 28.5T240-240ZM120-360h32q17-18 39-29t49-11q27 0 49 11t39 29h272v-360H120v360Zm600 120q17 0 28.5-11.5T760-280q0-17-11.5-28.5T720-320q-17 0-28.5 11.5T680-280q0 17 11.5 28.5T720-240Zm-40-200h170l-90-120h-80v120ZM360-540Z";
+// Material Symbols' "open_in_full".
+const EXPAND_ICON = "M120-120v-320h80v184l504-504H520v-80h320v320h-80v-184L256-200h184v80H120Z";
 const CHEVRON_LEFT_ICON = "M560-240 320-480l240-240 56 56-184 184 184 184-56 56Z";
 
 function CardClose({ label, onClick, disabled }) {
@@ -2128,6 +2130,9 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // Send's settings are open in the contacts card's place.
   const [shareCard, setShareCard] = useState(null);
   const [settings, setSettings] = useState(false);
+  // The payees over the whole card in place of the pad (the Total row's
+  // expand button), Back under them.
+  const [queueOpen, setQueueOpen] = useState(false);
   // Read again whenever the pad or Send's settings open: the setting may
   // change in another tab. The pad sends what its
   // switch shows (`attachChoice`), so a change made elsewhere after this
@@ -2187,6 +2192,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const [payments, setPayments] = useState(() => restored?.list ?? [{ ...fresh(), queued: start.queued, slid: reviewed, requireUnpaid: start.requireUnpaid === true, listed: start.listed ?? null }]);
   const [at, setAt] = useState(restored?.at ?? 0);
   const many = payments.length > 1;
+  const expanded = queueOpen && many && mode === "pad";
   // Kept payments restored undecided are decided as Send opens: a batch
   // waits on every payee's decision.
   useEffect(() => {
@@ -3567,7 +3573,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
           return (
             <li key={p.id} ref={onPad ? (el) => el?.scrollIntoView?.({ block: "nearest" }) : undefined} className="border-b border-black dark:border-white">
               <div className="flex items-center gap-1 pl-3.5 pr-1">
-                <button type="button" onClick={() => pick(p.i)} aria-label={`Payment to ${label(p)}`} aria-current={onPad ? "true" : undefined}
+                <button type="button" onClick={() => { pick(p.i); setQueueOpen(false); }} aria-label={`Payment to ${label(p)}`} aria-current={onPad ? "true" : undefined}
                   className={`${rowButton} min-h-[50px] min-w-0 flex-1 py-1.5 ${onPad ? "font-bold" : "font-medium"}`} style={tapStyle}>
                   <span className="min-w-0 flex-1 truncate text-[14px]">{label(p)}</span>
                   {paidAmount(onPad ? sats : p.amount)}
@@ -3598,6 +3604,12 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
               </span>
               {paidAmount(sats + others, "text-[15px] font-bold")}
             </div>
+          )}
+          {many && (
+            <button type="button" onClick={() => setQueueOpen(!queueOpen)} aria-label={expanded ? "Show the pad" : "Show all payees"} aria-pressed={expanded}
+              className={`${rowButton} w-11 shrink-0 justify-center border-l border-black dark:border-white`} style={tapStyle}>
+              <Icon path={EXPAND_ICON} className="size-[18px]" />
+            </button>
           )}
         </div>
       )}
@@ -3850,8 +3862,17 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         {(shown === "amount" || (shown === "pad" && !inActivity)) && !settings && (
           <Slide key={shown} dir={side} className="flex min-h-0 flex-1 flex-col gap-2">
             {shown === "pad" ? payees : landing}
-            {amountPad}
-            {slideRow}
+            {expanded ? (
+              <PressDepth onClick={() => setQueueOpen(false)} aria-label="Back to the pad" wrapperClassName="w-full shrink-0" className="h-12! w-full gap-2! text-[14px]! font-semibold!">
+                <Icon path={CHEVRON_LEFT_ICON} className="size-[20px]" />
+                Back
+              </PressDepth>
+            ) : (
+              <>
+                {amountPad}
+                {slideRow}
+              </>
+            )}
           </Slide>
         )}
         {/* Contact, and + on the pad: the contacts over the whole card, a
