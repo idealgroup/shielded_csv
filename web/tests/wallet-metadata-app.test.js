@@ -3170,6 +3170,26 @@ test("real App: Activity's Contacts and Settings toggles show the contacts card 
   } finally { await app.close(); }
 });
 
+test("real App: Send and Request have the Contacts and Settings toggles too, each opening in place on its own tab", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  try {
+    await app.click("Send");
+    assert.ok(app.button("Contacts") && app.button("Send settings"), "Send's toggles");
+    await app.click("Contacts");
+    assert.ok(app.button("Back to Send"), "the contacts, on Send");
+    assert.ok(app.button("Add contact"));
+    await app.click("Send settings");
+    assert.ok(app.button("Close settings") && app.button("Contacts"), "the settings in their place");
+    await app.click("Close settings");
+    await app.click("Request");
+    assert.ok(app.button("Contacts") && app.button("Request settings"), "Request's toggles");
+    await app.click("Contacts");
+    assert.ok(app.button("Back to Request") && app.button("Close contacts"), "the contacts, on Request");
+    await app.click("Back to Request");
+    assert.ok(app.button("Ask a contact"), "the code again");
+  } finally { await app.close(); }
+});
+
 test("real App: My contact shows the wallet's public card, and a new card needs a second tap", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   try {

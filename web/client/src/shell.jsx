@@ -1,5 +1,5 @@
-// The wallet screen's frame: each tab's top section, then the tab bar, then
-// the tab's pane. index.html also carries it prerendered with a new wallet's Activity
+// The wallet screen's frame: each tab's top section, the tab's pane, the tab
+// bar, and under it the row of Contacts, Explorer and Settings. index.html also carries it prerendered with a new wallet's Activity
 // (build.mjs), so Create on a first visit shows the wallet at once, before
 // any script has run.
 
@@ -9,7 +9,7 @@ import { HoldToConfirm } from "./components/interior/hold-to-confirm";
 import { PressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { ValueFlash } from "./components/interior/value-flash";
-import { Fade, IN, SPRING, Slide, Swap } from "./motion.jsx";
+import { Fade, IN, SPRING, Swap } from "./motion.jsx";
 
 export const TABS = [
   { value: "activity", label: "Activity" },
@@ -54,22 +54,21 @@ export function formatBtc(amount) {
 // bar, Request's card, the lists, the pads), so on a screen too short for the
 // frame it narrows as a whole, Request's code with it, rather than scrolling.
 // A taller screen gives the extra height to the pane. The
-// card takes the frame's height less the buttons' top (20 px), the foot
-// row, the tab bar and the gaps (108 px), and holds its code under a notch
-// of 52 px with 8 px of padding each way: a frame `h` tall fits a code of
-// `h - 178` a side, in a card 18 px wider.
+// card takes the frame's height less the top section, the tab bar, the row
+// under it and the gaps, and holds its code under a notch of 52 px with 8 px
+// of padding each way: a frame `h` tall fits a code of at least `h - 178` a
+// side, in a card 18 px wider.
 const FRAME_HEIGHT = 524;
 const widthFor = (height) => Math.min(364, Math.max(260, height - 160));
 
-export function WalletFrame({ tab, dir = 1, onSelect, top, action, foot, full = false, children }) {
+export function WalletFrame({ tab, onSelect, top, action, foot, full = false, children }) {
   // The page never scrolls: the wallet fills the screen (up to 620 px, centred
   // beyond that), and what a taller screen adds goes to the pane, not to the
-  // padding above and below; the top section, the foot and the tab bar keep
-  // their sizes. Each tab's top section, its pane, the tab's own two
-  // actions left and right (`foot`: Activity's backup and withdrawal, Request's
-  // share or contacts), and at the bottom, where the thumb is, the tab bar,
-  // with nothing under it. The frame's height keeps the bar in place
-  // whatever the foot takes; a pane scrolls inside if it must.
+  // padding above and below; the top section, the tab bar and the row under
+  // it keep their sizes. Each tab's top section, its pane, then, where the
+  // thumb is, the tab bar, and under it one row: the tab's own Contacts and
+  // Settings toggles at its ends (`foot`, `PeopleToggles`) and the Explorer
+  // link centred between them. A pane scrolls inside if it must.
   // The full frame's width until it is measured, as the prerendered page has it.
   const [maxWidth, setMaxWidth] = useState(widthFor(FRAME_HEIGHT));
   const frame = useCallback((el) => {
@@ -92,23 +91,24 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, action, foot, full = 
           {top}
         </motion.div>
         {children}
-        {/* A tab without links (Send) gives their row to its pane; the frame's
-            height keeps the tab bar where it is either way. */}
-        <motion.div initial={false} animate={{ height: foot ? 36 : 8 }} transition={SPRING} className="relative mt-1 shrink-0 overflow-hidden">
-          <AnimatePresence initial={false} custom={dir}>
-            {foot && (
-              <Slide key={tab} dir={dir} className="absolute inset-0 flex items-center justify-between text-[12px]">
-                {foot}
-              </Slide>
-            )}
-          </AnimatePresence>
-        </motion.div>
         {/* `action` (My contact) at the tab bar's right end, on every tab. */}
-        <div className="flex items-stretch gap-2 pt-1">
+        <div className="flex items-stretch gap-2 pt-4">
           <SegmentedControl label="Wallet" options={TABS} value={tab} onValueChange={onSelect} className="min-w-0 flex-1" />
           {action}
         </div>
-        <ExplorerLink />
+        {/* Each tab's toggles are its own, so they cross-fade with the tab;
+            being the same two on every tab, they stay where they are. The
+            Explorer link stays put over the room they leave in the middle. */}
+        <div className="relative mt-3 h-7 shrink-0 text-[12px]">
+          <AnimatePresence initial={false}>
+            {foot && (
+              <Fade key={tab} className="absolute inset-0 flex items-center">
+                {foot}
+              </Fade>
+            )}
+          </AnimatePresence>
+          <ExplorerLink />
+        </div>
       </div>
     </main>
   );
@@ -259,36 +259,44 @@ export const CLOSE_ICON = "m256-200-56-56 224-224-224-224 56-56 224 224 224-224 
 export const SETTINGS_ICON =
   "m370-80-16-128q-13-5-24.5-12T307-235l-119 50L78-375l103-78q-1-7-1-13.5v-27q0-6.5 1-13.5L78-585l110-190 119 50q11-8 23-15t24-12l16-128h220l16 128q13 5 24.5 12t22.5 15l119-50 110 190-103 78q1 7 1 13.5v27q0 6.5-2 13.5l103 78-110 190-118-50q-11 8-23 15t-24 12L590-80H370Zm70-80h79l14-106q31-8 57.5-23.5T639-327l99 41 39-68-86-65q5-14 7-29.5t2-31.5q0-16-2-31.5t-7-29.5l86-65-39-68-99 42q-22-23-48.5-38.5T533-694l-13-106h-79l-14 106q-31 8-57.5 23.5T321-633l-99-41-39 68 86 64q-5 15-7 30t-2 32q0 16 2 31t7 30l-86 65 39 68 99-42q22 23 48.5 38.5T427-266l13 106Zm42-180q58 0 99-41t41-99q0-58-41-99t-99-41q-59 0-99.5 41T342-480q0 58 40.5 99t99.5 41Zm-2-140Z";
 
-// An action as text with its icon.
-export function TextAction({ icon, onClick, disabled, children, label, pressed }) {
+// An action as text with its icon. `fit`: it gives way in a row too narrow
+// for it, its label cut short.
+export function TextAction({ icon, onClick, disabled, children, label, pressed, fit = false }) {
   return (
-    <PressDepth depth={0} onClick={onClick} disabled={disabled} aria-label={label} aria-pressed={pressed} wrapperClassName="shrink-0" className={TEXT_ACTION}>
-      <Swap id={icon}>
+    <PressDepth depth={0} onClick={onClick} disabled={disabled} aria-label={label} aria-pressed={pressed} wrapperClassName={fit ? "min-w-0 max-w-full" : "shrink-0"} className={`${TEXT_ACTION} ${fit ? "min-w-0 max-w-full" : ""}`}>
+      <Swap id={icon} className="shrink-0">
         <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[20px]"><path d={icon} /></svg>
       </Swap>
-      <Swap id={String(children)}>{children}</Swap>
+      <Swap id={String(children)} className={fit ? "min-w-0" : ""}>{fit ? <span className="min-w-0 truncate">{children}</span> : children}</Swap>
     </PressDepth>
   );
 }
 
-// The two toggles of the foot row above the tab bar, Request's and
-// Activity's: Contacts at the left (`back`, an icon and a label, once the
+// The room the Explorer link has in the middle of the row under the tab
+// bar, which the toggles at its ends leave free: 80 px, `w-20` and `gap-20`,
+// so that the toggles keep their whole labels on the narrowest frame.
+const EXPLORER_ROOM = "w-20";
+
+// The two toggles in the row under the tab bar, on every tab and every
+// screen of it: Contacts at the left (`back`, an icon and a label, once the
 // contacts show, to go back to what was there) and Settings at the right
-// (Close while they show). They say by their text and icon what a tap does.
-export function PeopleToggles({ contacts, back, settingsOn, onContacts, onSettings }) {
+// (Close while they show; `settingsLabel` names it until then). They say by
+// their text and icon what a tap does. Each takes half the row less the
+// Explorer link's room, and cuts its label short rather than reach it.
+export function PeopleToggles({ contacts, back, settingsOn, settingsLabel = "Request settings", disabled = false, onContacts, onSettings }) {
   return (
-    <>
+    <span className="flex w-full min-w-0 items-center gap-20">
       <span className="flex min-w-0 flex-1 justify-start">
-        <TextAction icon={contacts ? back.icon : PERSON_ICON} label={contacts ? back.aria : "Contacts"} pressed={contacts} onClick={onContacts}>
+        <TextAction fit icon={contacts ? back.icon : PERSON_ICON} label={contacts ? back.aria : "Contacts"} pressed={contacts} disabled={disabled} onClick={onContacts}>
           {contacts ? back.label : "Contacts"}
         </TextAction>
       </span>
       <span className="flex min-w-0 flex-1 justify-end">
-        <TextAction icon={settingsOn ? CLOSE_ICON : SETTINGS_ICON} label={settingsOn ? "Close settings" : "Request settings"} pressed={settingsOn} onClick={onSettings}>
+        <TextAction fit icon={settingsOn ? CLOSE_ICON : SETTINGS_ICON} label={settingsOn ? "Close settings" : settingsLabel} pressed={settingsOn} disabled={disabled} onClick={onSettings}>
           {settingsOn ? "Close" : "Settings"}
         </TextAction>
       </span>
-    </>
+    </span>
   );
 }
 
@@ -315,11 +323,12 @@ export function GetCoinsLink({ onClick }) {
   );
 }
 
-// The block explorer, a text link centred at the very bottom of every tab,
-// under the tab bar, as the explorer's own "To Wallet" is under its card.
+// The block explorer, a text link centred in the row under the tab bar on
+// every tab, between the tab's toggles, as the explorer's own "To Wallet" is
+// under its card.
 export function ExplorerLink() {
   return (
-    <div className="mt-3 flex shrink-0 justify-center">
+    <div className={`absolute inset-y-0 left-1/2 flex -translate-x-1/2 items-center justify-center ${EXPLORER_ROOM}`}>
       <PressDepth depth={0} onClick={() => location.assign("/explorer")} className={TEXT_ACTION}>
         <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
           <path d={EXPLORE_ICON} />
