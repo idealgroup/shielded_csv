@@ -925,8 +925,8 @@ const LIST_ICON = "M120-240v-80h720v80H120Zm0-200v-80h720v80H120Zm0-200v-80h720v
 const ADD_ICON = "M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z";
 const MESSAGE_ICON = "M80-80v-720q0-33 23.5-56.5T160-880h640q33 0 56.5 23.5T880-800v480q0 33-23.5 56.5T800-240H240L80-80Zm126-240h594v-480H160v525l46-45Zm-46 0v-480 480Z";
 const COURIER_ICON = "M240-160q-50 0-85-35t-35-85H40v-440q0-33 23.5-56.5T120-800h560v160h120l120 160v200h-80q0 50-35 85t-85 35q-50 0-85-35t-35-85H360q0 50-35 85t-85 35Zm0-80q17 0 28.5-11.5T280-280q0-17-11.5-28.5T240-320q-17 0-28.5 11.5T200-280q0 17 11.5 28.5T240-240ZM120-360h32q17-18 39-29t49-11q27 0 49 11t39 29h272v-360H120v360Zm600 120q17 0 28.5-11.5T760-280q0-17-11.5-28.5T720-320q-17 0-28.5 11.5T680-280q0 17 11.5 28.5T720-240Zm-40-200h170l-90-120h-80v120ZM360-540Z";
-// Material Symbols' "keyboard_double_arrow_down": the Total row's expand,
-// turned up on Close extended view.
+// Material Symbols' "keyboard_double_arrow_down": Close extended view,
+// turned up on what opens one (Send's payments box, Recently Sent).
 const EXPAND_ICON = "M480-200 240-440l56-56 184 183 184-183 56 56-240 240Zm0-240L240-680l56-56 184 183 184-183 56 56-240 240Z";
 const CHEVRON_LEFT_ICON = "M560-240 320-480l240-240 56 56-184 184 184 184-56 56Z";
 
@@ -2131,8 +2131,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // Send's settings are open in the landing's place.
   const [shareCard, setShareCard] = useState(null);
   const [settings, setSettings] = useState(false);
-  // The payees over the whole card in place of the pad (the Total row's
-  // expand button), Close extended view under them, the only way back: a
+  // The payees over the whole card in place of the pad (a tap on the pad's
+  // payments box), Close extended view under them, the only way back: a
   // tap on a row there puts it on the pad and leaves them expanded.
   const [queueOpen, setQueueOpen] = useState(false);
   // Read again whenever the pad or Send's settings open: the setting may
@@ -2194,9 +2194,11 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const [payments, setPayments] = useState(() => restored?.list ?? [{ ...fresh(), queued: start.queued, slid: reviewed, requireUnpaid: start.requireUnpaid === true, listed: start.listed ?? null }]);
   const [at, setAt] = useState(restored?.at ?? 0);
   const many = payments.length > 1;
-  const expanded = queueOpen && mode === "pad";
-  // Leaving the pad (+, the last bin, a tab) folds the payees back.
-  useEffect(() => { if (mode !== "pad") setQueueOpen(false); }, [mode]);
+  // A payee's pad, or Gift's.
+  const padOpen = mode === "pad" || (mode === "amount" && !!giftReview);
+  const expanded = queueOpen && padOpen;
+  // Leaving the pad (+, the last bin, Close gift, a tab) folds the payees back.
+  useEffect(() => { if (!padOpen) setQueueOpen(false); }, [padOpen]);
   // Kept payments restored undecided are decided as Send opens: a batch
   // waits on every payee's decision.
   useEffect(() => {
@@ -3510,14 +3512,15 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // Everyone still at ₿ 0, the pad's payee by what the pad holds.
   const unpriced = !start.withdraw && mode === "pad" ? listed.filter((p) => !(p.i === at ? sats : p.amount)).map(label) : [];
 
-  // A refusal Queue answers, on the pad: it stays the payees' first row,
-  // with Queue it beside it.
+  // A refusal Queue answers, on the pad: it stays in a box over the
+  // payments box, and is the first row of their extended view, with Queue
+  // it beside it.
   const queueable = mode === "pad" && !!sendError && queueOffer?.error === sendError;
   // What a read or a refusal says, in the slide's label on the pad and
   // Gift's: it fades in over the label, stays a moment (`sayFor`) and is
   // gone, nothing above it moving. Not where a choice goes with it, which
-  // keeps a box: a refusal Queue answers, Tip on X's (it has no slide; the
-  // first row of Gift's box); nor where there is no slide, the landing and
+  // keeps a box: a refusal Queue answers, Tip on X's (it has no slide; over
+  // Gift's payments box); nor where there is no slide, the landing and
   // the contacts, which say it in their box's first row; nor in Activity,
   // where Withdraw says it on its pages.
   const saidIn = mode === "scan" ? scanFrom.current : mode;
@@ -3560,7 +3563,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const paymentError = <CardMessage message={refusal} />;
 
   // What a read or a refusal says, as the first row of the contacts, of
-  // Tip on X's box and of the landing's latest sends, there with a used
+  // Tip on X's boxes and of the landing's latest sends, there with a used
   // Bitcoin address's warning's two choices under it.
   const chosen = recipientError || sendError;
   const choiceMessage = chosen
@@ -3583,10 +3586,11 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       <span className="text-[12px] font-normal">{formatUsd(value, price)}</span>
     </span>
   );
-  // The payments, a row for each: its name and amount, and its Remove at the
-  // end. The one on the pad is bold, with its Tell or Attach switch under
-  // it where one applies; a tap on another puts that one on the pad. At the
-  // foot, + adds a payee (none beside a withdrawal), the Total beside it.
+  // The payments over the whole card (the extended view), a row for each:
+  // its name and amount, and its Remove at the end. The one on the pad is
+  // bold, with its Tell or Attach switch under it where one applies; a tap
+  // on another puts that one on the pad. At the foot, + adds a payee (none
+  // beside a withdrawal), the Total beside it.
   const payees = (
     <div data-payees className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
       <CardMessage message={queueable ? refusal : null} />
@@ -3626,20 +3630,14 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
             </span>
             {paidAmount(sats + others, "text-[15px] font-bold")}
           </div>
-          {!expanded && (
-            <button type="button" onClick={() => setQueueOpen(true)} aria-label="Show all payees"
-              className={`${rowButton} w-11 shrink-0 justify-center border-l border-black dark:border-white`} style={tapStyle}>
-              <Icon path={EXPAND_ICON} className="size-[20px]" />
-            </button>
-          )}
         </div>
       )}
     </div>
   );
 
-  // Gift's pad: its payee box holds the gift link alone (Tip on X on that
-  // switch), its amount and a bin that drops it, back to the landing; no +
-  // beside it.
+  // Gift's extended view: its payee box holds the gift link alone (Tip on X
+  // on that switch), its amount and a bin that drops it, back to the
+  // landing; no + beside it.
   const giftPayee = (
     <div data-payees className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
       {giftKind === "tip" && choiceRows}
@@ -3730,26 +3728,62 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     </>
   );
 
-  // The amount over the number pad: the payment's on the pad, or the one a
-  // gift link holds. Under it, its other currency and, for a payment, the
-  // balance left after them all. Its keys are hidden while the payee on it
-  // is read or its request fixes the amount; on Gift's a read leaves them,
-  // unless a tip waits on it.
+  // The pad, as Request's: in the top section whom it pays (a gift: Gift
+  // link or Tip on X), the amount, large and centred, and under it its
+  // other currency and, for a payment, the balance left after them all; in
+  // the pane the payments box, which reads their Total (Gift's: its kind
+  // and amount) and opens the extended view, the ₿/$ toggle beside it, and
+  // the keys. The keys are hidden while the payee on the pad is read or its
+  // request fixes the amount; on Gift's a read leaves them, unless a tip
+  // waits on it.
   const padKeys = requested === null && (!reading || (mode === "amount" && !tipLocked));
   const left = mode === "pad" && balance !== null ? `${formatBtc(balance - sats - others)} left after` : "";
-  const amountPad = (
-    // Its own height (the line, and the keys where the amount is free): the
-    // payees take the rest.
-    <div className="flex shrink-0 flex-col gap-2" inert={submitting || undefined}>
-      <AmountLine
-        amount={amount}
-        price={price}
-        sub={
+  const payeeLine = mode === "pad" ? `To ${label(standing[at])}` : giftKind === "tip" ? "Tip on X" : "Gift link";
+  const boxText = mode === "pad"
+    ? `${payments.length === 1 ? "1 payment" : `${payments.length} payments`} · ${formatBtc(sats + others)}`
+    : `${giftKind === "tip" ? "Tip on X" : "Gift link"} · ${formatBtc(sats)}`;
+  // Kept clear of the corners, as Request's: it shrinks rather than run wide.
+  const figure = useFit(44, (el) => el.parentElement.parentElement, 84);
+  const padTop = (
+    <Slide key="pad" dir={side} className="absolute inset-0">
+      <section className="flex h-full flex-col items-center justify-center gap-1">
+        <div className="flex h-4 max-w-full items-center px-4 text-[14px]">
+          <span className="truncate">{payeeLine}</span>
+        </div>
+        <div ref={amount.scope} className="tabular-nums">
+          <div ref={figure} className="inline-flex whitespace-nowrap text-[44px] font-semibold leading-none tracking-tight">
+            <Swap id={amount.inUsd ? "usd" : "btc"}>
+              <Typed text={amount.inUsd ? formatCurrencyCentsInput(amount.amountStr) : formatBtc(sats)} />
+            </Swap>
+          </div>
+        </div>
+        <div className="flex h-5 max-w-full items-center px-4 text-[14px]">
           <span className="truncate">
             {status ? <Notice>{status}</Notice> : amount.hit ? <Notice>Not enough balance</Notice> : [amount.inUsd ? formatBtc(sats) : formatUsd(sats, price), left].filter(Boolean).join(" · ")}
           </span>
-        }
-      />
+        </div>
+      </section>
+    </Slide>
+  );
+  // What goes with a choice keeps a box: over the payments box, or as the
+  // extended view's first row (a refusal Queue answers; Tip on X's).
+  const boxMessage = mode === "pad" ? (queueable ? refusal : null) : giftKind === "tip" ? choiceMessage : null;
+  const padPane = (
+    <div className="mt-auto flex shrink-0 flex-col gap-2" inert={submitting || undefined}>
+      {boxMessage && (
+        <div className="shrink-0 overflow-hidden rounded-[12px] border border-black dark:border-white">
+          {/* Its row's own line under it is hidden under the box's. */}
+          <div className="-mb-px"><CardMessage message={boxMessage} /></div>
+        </div>
+      )}
+      <div className="flex shrink-0 items-center gap-2">
+        <PressDepth depth={0} onClick={() => setQueueOpen(true)} wrapperClassName="min-w-0 flex-1" className="h-10! w-full justify-between! gap-2! pl-3! pr-2! text-[14px]! font-semibold!">
+          <span data-payments-box className="truncate">{boxText}</span>
+          {/* The payees open upward over the card: chevrons up. */}
+          <Icon path={EXPAND_ICON} className="size-[20px] shrink-0 rotate-180" />
+        </PressDepth>
+        {price ? <CurrencyToggle amount={amount} className="shrink-0" /> : null}
+      </div>
       {padKeys && <Keypad onPress={pressAmount} />}
     </div>
   );
@@ -3773,14 +3807,14 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     </div>
   );
 
-  // The card takes the top section's room as well (`onFull`) once there is
-  // a payment or a gift, and for the contacts, the latest sends and the
-  // settings; on the landing the balance is there.
+  // The card takes the top section's room as well (`onFull`) for the
+  // payees' extended view, the contacts, the latest sends and the settings;
+  // on the landing the balance is there, on a pad its amount.
   const shown = mode === "scan" ? scanFrom.current : mode;
-  const full = !start.withdraw && (shown === "to" || shown === "pad" || (shown === "amount" && (!!giftReview || latestOpen)) || settings);
+  const full = !start.withdraw && (shown === "to" || expanded || (shown === "amount" && latestOpen) || settings);
   useLayoutEffect(() => { onFull?.(full); }, [onFull, full]);
-  const top =
-    mode === "amount" || mode === "pad" || mode === "scan" || (mode === "to" && !start.withdraw) ? (
+  const top = padOpen ? padTop :
+    mode === "amount" || mode === "scan" || (mode === "to" && !start.withdraw) ? (
       // The balance, as Activity shows it, over the card.
       <Slide key="balance" dir={side} className="absolute inset-0">
         <Balance balance={balance} usd={formatUsd(balance, price)} />
@@ -3943,16 +3977,18 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
           </Slide>
         )}
         {((shown === "amount" && giftReview) || (shown === "pad" && !inActivity)) && !settings && (
-          <Slide key={shown} dir={side} className="flex min-h-0 flex-1 flex-col gap-2">
-            {shown === "pad" ? payees : giftPayee}
+          // The pad at the pane's foot, by the thumb, as Request's (a short
+          // screen scrolls it, Tip on X's rows being tall); the extended view
+          // over the whole card.
+          <Slide key={shown} dir={side} className={`flex min-h-0 flex-1 flex-col gap-2 ${expanded ? "" : "no-scrollbar overflow-y-auto"}`}>
             {expanded ? (
-              <PressDepth onClick={() => setQueueOpen(false)} wrapperClassName="w-full shrink-0" className="h-12! w-full gap-2! text-[14px]! font-semibold!">
-                <Icon path={EXPAND_ICON} className="size-[20px] rotate-180" />
-                Close extended view
-              </PressDepth>
+              <>
+                {shown === "pad" ? payees : giftPayee}
+                <FootButton icon={EXPAND_ICON} label="Close extended view" onClick={() => setQueueOpen(false)}>Close extended view</FootButton>
+              </>
             ) : (
               <>
-                {amountPad}
+                {padPane}
                 {slideRow}
               </>
             )}

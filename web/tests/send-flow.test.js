@@ -77,6 +77,9 @@ const decide = (book, requested, parse) => async text => {
 const SEND_VIEW = makeView("wallet-a", "copy-1", 1);
 
 const PAYEE_ACTION = /^(?:Change|Remove) the payment to (.*)$/;
+// What only the payees' extended view holds: the rows, their bins and
+// switches, + and Gift's bin.
+const EXTENDED = /^(?:(?:Change|Remove) the payment to |Payment to |Add another payee$|Close gift$|Tell .* it was me$|Attach my contact card$)/;
 const PAY = /^Pay (.*)$/;
 
 async function harness({ props = {}, book = defaultBook, requested = [], shareCard = false, readShareCard = async () => shareCard, faucet = null, start = {}, compact = false, draft = { current: null }, isGiftSecret = () => false, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, lightning = {}, names = null, onSend = () => ({ accepted: true }), parseRequest = async value => {
@@ -205,12 +208,31 @@ async function harness({ props = {}, book = defaultBook, requested = [], shareCa
     // Contact, on the landing, lists the contacts, a tap ("Pay …") picking
     // one at once; so does + at the foot of the payments ("Add another
     // payee"). Back under the list is "Close contact picker".
+    //
+    // The pad shows its payments as one box (`paymentsBox`), their Total, a
+    // tap on it opening the extended view: the rows, their bins and switches
+    // and +, with Close extended view under them in place of the keys and
+    // the slide. A button of the extended view's (`EXTENDED`) looked for on
+    // the pad, or any button looked for in the extended view, is looked for
+    // in the other view, which then stays on show if it is there.
     button(label) {
       if (label === "Close contact picker") label = "Back to the payment";
       const change = typeof label === "string" && label.match(/^Change the payment to (.*)$/);
-      return this.buttons(label)[0]
-        ?? (change ? this.buttons(`Payment to ${change[1]}`)[0] : undefined);
+      const find = () => this.buttons(label)[0] ?? (change ? this.buttons(`Payment to ${change[1]}`)[0] : undefined);
+      return find() ?? (this.expanded() || EXTENDED.test(label) ? this.inOtherView(find) : undefined);
     },
+    // The pad's payments box, and whether the payees' extended view is on show.
+    paymentsBox() { return host.querySelector("[data-payments-box]")?.closest("button") ?? undefined; },
+    expanded() { return !!host.querySelector("[data-payees]"); },
+    inOtherView(find) {
+      const other = () => (this.expanded() ? this.buttons("Close extended view")[0] : this.paymentsBox());
+      if (!other()) return undefined;
+      act(() => other().click());
+      const found = find();
+      if (!found) act(() => other().click());
+      return found;
+    },
+    async showAll() { assert.ok(this.paymentsBox(), "payments box"); await this.click(this.paymentsBox()); },
     async pay(name) { await this.click(`Pay ${name}`); },
     // What Send says: in the slide's label, or the first row of the box a
     // choice goes with (the contacts, a used address's warning).
@@ -222,10 +244,18 @@ async function harness({ props = {}, book = defaultBook, requested = [], shareCa
     // Whether a request or destination field is open.
     field() { return host.querySelector("textarea, input"); },
     // The payees' rows, each with its amount at its end.
-    rows() { return [...host.querySelectorAll('button[aria-label^="Payment to "]')]; },
+    // They are in the extended view, which is opened for them.
+    rows() {
+      const rows = () => { const found = [...host.querySelectorAll('button[aria-label^="Payment to "]')]; return found.length ? found : undefined; };
+      return rows() ?? this.inOtherView(rows) ?? [];
+    },
     // The amount on the pad, in ₿, as its figure reads to a screen reader.
     shownAmount() { return host.querySelector(".sr-only")?.textContent.replace(/^₿ /, ""); },
-    amountKey(key) { return typeAmount(host, key); },
+    // The keys are on the pad, out of the extended view.
+    async amountKey(key) {
+      if (this.expanded()) await this.click("Close extended view");
+      return typeAmount(host, key);
+    },
     async click(label) {
       // The contacts are a tap away on the landing.
       if (typeof label === "string" && PAY.test(label) && !this.button(label) && this.button("Contact")) await this.click("Contact");
@@ -339,29 +369,76 @@ test("Send: a payee may wait at ₿ 0 while another is added or put on the pad; 
   } finally { await app.close(); }
 });
 
-test("Send: the Total row shows every payee over the whole card, a row's tap putting it on the pad and only Close extended view giving the pad back", async () => {
+test("Send: the pad's payments box reads their Total and opens them over the whole card, + only there, a row's tap putting it on the pad and only Close extended view giving the pad back", async () => {
   const app = await harness({ clipboard: async () => "alice\nbob", parseRequest: async value => invoice(value) });
+  const has = label => !!app.host.querySelector(`button[aria-label="${label}"]`);
   try {
     await app.pasteFromClipboard();
-    assert.ok(app.button("Delete"), "the pad");
-    await app.click("Show all payees");
-    assert.ok(!app.button("Show all payees"), "expanded, the Total row has no expand button");
-    assert.equal(app.rows().length, 2, "the payees stay listed");
-    assert.ok(!app.button("Delete"), "no keypad");
-    assert.ok(!app.host.textContent.includes("Enter an amount"), "no slide");
-    assert.ok(!app.button("Back to the pad"), "no Back by that name any more");
+    assert.ok(has("Delete"), "the pad");
+    await app.amountKey("3");
+    assert.equal(app.paymentsBox().textContent, "2 payments · ₿ 3", "the box reads how many and their sum");
+    assert.ok(!app.host.querySelector('button[aria-label^="Payment to "]'), "no rows on the pad");
+    assert.ok(!has("Add another payee"), "nor +");
+    await app.showAll();
+    assert.ok(!app.paymentsBox(), "expanded, no box");
+    assert.equal(app.rows().length, 2, "the payees listed");
+    assert.match(app.host.querySelector("[data-payees]").textContent, /Total2 payments-₿ 3/, "the Total row at their foot");
+    assert.ok(has("Add another payee"), "+ beside it");
+    assert.ok(!has("Delete"), "no keypad");
+    assert.ok(!app.host.querySelector("[data-slide]"), "no slide");
     await app.click("Close extended view");
-    assert.ok(app.button("Delete"), "Close extended view gives the pad back");
-    assert.ok(!app.button("Close extended view"));
-    assert.ok(app.button("Show all payees"));
-    await app.click("Show all payees");
+    assert.ok(has("Delete"), "Close extended view gives the pad back");
+    assert.ok(!app.host.querySelector("[data-payees]"));
+    await app.showAll();
     await app.click("Change the payment to Alice");
     assert.equal(app.button("Payment to Alice").getAttribute("aria-current"), "true", "the row tapped is on the pad");
-    assert.ok(app.button("Close extended view"), "and the payees stay expanded");
-    assert.ok(!app.button("Delete"), "with no keypad");
+    assert.ok(app.expanded(), "and the payees stay expanded");
+    assert.ok(!has("Delete"), "with no keypad");
     await app.click("Close extended view");
-    assert.ok(app.button("Delete"), "the pad, Alice on it");
-    assert.equal(app.button("Payment to Alice").getAttribute("aria-current"), "true");
+    assert.ok(has("Delete"), "the pad, Alice on it");
+    assert.match(app.host.querySelector("header").textContent, /^To Alice/);
+    await app.click("Add another payee");
+    assert.ok(app.button("Close contact picker"), "+ in the extended view adds a payee");
+    await app.click("Close contact picker");
+    assert.ok(has("Delete") && !app.expanded(), "Back gives the pad, folded");
+  } finally { await app.close(); }
+});
+
+test("Send: the pad has whom it pays, the amount and what is left in the top section, the payments box and the slide under it", async () => {
+  const app = await harness({ clipboard: async () => "bob", parseRequest: async value => invoice(value) });
+  try {
+    await app.pay("Alice");
+    await app.amountKey("2");
+    const top = app.host.querySelector("header section");
+    assert.equal(top.children[0].textContent, "To Alice", "whom it pays, over the amount");
+    assert.equal(top.children[1].querySelector(".sr-only").textContent, "₿ 2", "the amount, centred");
+    assert.equal(top.children[2].textContent, "₿ 98 left after", "under it what is left");
+    assert.equal(app.paymentsBox().textContent, "1 payment · ₿ 2", "one payee's Total");
+    assert.ok(app.host.querySelector("[data-slide]"), "the slide under the keys");
+    await app.click("Add another payee");
+    await app.type("bob"); await app.amountKey("3");
+    assert.equal(app.host.querySelector("header section").children[0].textContent, "To bob…bob", "the payee on the pad");
+    assert.equal(app.paymentsBox().textContent, "2 payments · ₿ 5", "several payees' Total");
+    assert.match(app.host.querySelector("header").textContent, /₿ 95 left after/);
+  } finally { await app.close(); }
+});
+
+test("Send: with a price the ₿/$ toggle is beside the payments box", async () => {
+  const app = await harness({ props: { price: 100_000 } });
+  try {
+    await app.pay("Alice");
+    assert.ok(app.paymentsBox().parentElement.querySelector('button[aria-label="Currency: $"]'), "in the box's row");
+  } finally { await app.close(); }
+});
+
+test("Send: a request that fixes its amount has no keys, its amount at the top and the payments box over the slide", async () => {
+  const app = await harness({ clipboard: async () => "fixed", parseRequest: async value => ({ ...invoice(value), amount: 7 }) });
+  try {
+    await app.pasteFromClipboard();
+    assert.ok(!app.host.querySelector('button[aria-label="Delete"]'), "no keys");
+    assert.equal(app.shownAmount(), "7");
+    assert.equal(app.paymentsBox().textContent, "1 payment · ₿ 7");
+    assert.ok(app.button("Slide to send"), "the slide under the box");
   } finally { await app.close(); }
 });
 
@@ -637,7 +714,9 @@ test("Send: a recipient added again after a pasted list is refused at the slide"
     assert.equal(app.sent.length, 0);
     assert.match(app.host.textContent, /Two payments have the same recipient/);
     // The first Alice, by its row's bin.
+    await app.showAll();
     await app.click(app.buttons("Remove the payment to Alice")[0]);
+    await app.click("Close extended view");
     assert.doesNotMatch(app.host.textContent, /Two payments have the same recipient/, "removing a duplicate retires the refusal");
     await app.click("Slide to send 2 payments");
     assert.deepEqual(Array.from(app.sent[0].batch, ({ address, amount }) => [address, amount]), [["bob", 2], ["alice", 3]]);
@@ -845,8 +924,16 @@ test("Send: Onboard, a cash link anyone can redeem, opens the gift pad", async (
     const onboard = app.button("Onboard");
     assert.equal(onboard.getAttribute("aria-label"), "Onboard: a cash link anyone can redeem");
     await app.click(onboard);
-    assert.match(app.host.querySelector("[data-payees]").textContent, /^Gift link/, "a gift link the payee");
+    assert.equal(app.host.querySelector("header section").children[0].textContent, "Gift link", "a gift link the payee");
+    await app.amountKey("1");
+    assert.equal(app.paymentsBox().textContent, "Gift link · ₿ 1", "its box reads it and its amount");
     assert.ok(app.button("Slide to fund gift"), "funded by its slide");
+    await app.showAll();
+    assert.match(app.host.querySelector("[data-payees]").textContent, /^Gift link/, "the box opens on its row");
+    assert.ok(app.host.querySelector('button[aria-label="Close gift"]'), "with its bin");
+    assert.ok(!app.host.querySelector('button[aria-label="Add another payee"]'), "and no +: a gift stays alone");
+    await app.click("Close extended view");
+    assert.ok(app.button("Slide to fund gift"), "back on the gift's pad");
   } finally { await app.close(); }
 });
 
@@ -1270,9 +1357,9 @@ test("Send: Onboard opens the pad with a gift link as its payee, alone, and open
     await app.click("Onboard");
     assert.ok(app.button("Close gift"), "the gift link is the payee");
     const row = app.host.querySelector("[data-payees]");
-    assert.match(row.textContent, /^Gift link-₿ 0/, "in the payees' box, with its amount");
+    assert.match(row.textContent, /^Gift link-₿ 0/, "in the extended view's box, with its amount");
     assert.ok(row.contains(app.button("Close gift")), "its bin in its row");
-    assert.ok(app.button("Delete"), "the keypad under it");
+    assert.ok(app.button("Delete"), "the keypad on the pad");
     assert.ok(!app.landing(), "in the landing's place");
     assert.ok(!app.button("Add another payee"), "a gift is made alone");
     for (const label of ["Contact", "Scan", "Paste", "Onboard"]) assert.ok(!app.button(label), `the gift takes ${label}'s place`);
@@ -1407,13 +1494,13 @@ test("Send: the slide's message is gone after its moment, and a newer one replac
   } finally { await app.close(); }
 });
 
-test("Send: a refusal on the pad is said in the slide, not in the payees' box", async () => {
+test("Send: a refusal on the pad is said in the slide, not in a box", async () => {
   const app = await harness({ onSend: (payment, onRejected) => { onRejected({ reason: "The courier is busy" }); return { accepted: true }; } });
   try {
     await app.pay("Alice"); await app.amountKey("2");
     await app.click("Slide to send");
     assert.equal(app.slideMessage(), "The courier is busy");
-    assert.ok(!app.host.querySelector("[data-payees] [role=\"alert\"]"), "no row in the payees' box");
+    assert.ok(!app.host.querySelector('[role="alert"]:not([data-slide-message])'), "no box's row says it");
     assert.ok(!app.button("Queue it"), "nothing to queue");
   } finally { await app.close(); }
 });
@@ -2280,7 +2367,6 @@ test("Send: + adds another payee, a payee's row puts it on the pad, and its bin 
     assert.equal(app.button("Payment to Alice").getAttribute("aria-current"), "true", "the payee is on the pad");
     assert.ok(app.button("Remove the payment to Alice"), "a row's bin is always there");
     assert.match(app.host.textContent, /Total1 payment-₿ 2/, "a single payee has the Total row: 1 payment");
-    assert.ok(app.button("Show all payees"), "with its expand button");
     assert.match(app.host.textContent, /₿ 98 left after/);
     await app.click("Add another payee");
     assert.ok(app.button("Close contact picker"), "choosing the next payee");
@@ -3082,10 +3168,12 @@ test("Send: with a names service Gift's close is on its To row and its switch un
   try {
     await app.click("Onboard");
     await app.amountKey("4");
+    assert.ok(app.host.querySelector('[aria-label="Gift type"]'), "the switch is in the card");
     const close = app.button("Close gift");
     assert.ok(close.closest("[data-payees]"), "on the To row");
-    assert.ok(app.host.querySelector('[aria-label="Gift type"]'), "the switch is in the card");
     await app.click("Tip on X");
+    assert.equal(app.paymentsBox().textContent, "Tip on X · ₿ 4", "the box reads Tip on X");
+    assert.equal(app.host.querySelector("header section").children[0].textContent, "Tip on X");
     assert.ok(app.button("Close gift").closest("[data-payees]"));
     await app.click("Close gift");
     assert.ok(app.landing());

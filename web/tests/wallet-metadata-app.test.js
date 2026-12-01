@@ -48,6 +48,9 @@ const queuedWithAmount = (app, amount) => [...app.host.querySelectorAll('button[
   .find(button => button.closest("li")?.textContent.includes(`₿ ${amount}`));
 
 const PAYEE_ACTION = /^(?:Change|Remove) the payment to (.*)$/;
+// What only Send's payees' extended view holds: the rows, their bins and
+// switches, + and Gift's bin.
+const EXTENDED = /^(?:(?:Change|Remove) the payment to |Payment to |Add another payee$|Close gift$|Tell .* it was me$|Attach my contact card$)/;
 const PAY = /^Pay (.*)$/;
 
 // The names calls bound to `view`, refused as the adapter's are (main's
@@ -550,9 +553,26 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
       // Back from the code to the pad: a tap on the code's page outside its buttons.
       if (label === "Add amount" || label === "Edit amount") return code ?? undefined;
       const pay = typeof label === "string" && label.match(PAY);
-      return find(label)
+      const look = () => find(label)
         ?? (PAYEE_ACTION.test(label) ? find(`Payment to ${label.match(PAYEE_ACTION)[1]}`) : undefined)
         ?? (pay ? find(`Send to ${pay[1]}`) ?? [...host.querySelectorAll("button[aria-expanded]")].find(button => button.getAttribute("aria-label") === pay[1]) : undefined);
+      // Send's pad shows its payments as one box, their Total, a tap on it
+      // opening the extended view: the rows, their bins and switches and +,
+      // with Close extended view in place of the keys and the slide. A
+      // button of the extended view's (`EXTENDED`) looked for on the pad, or
+      // any looked for in the extended view, is looked for in the other
+      // view, which then stays on show if it is there.
+      return look() ?? (this.sendExpanded() || EXTENDED.test(label) ? this.inOtherView(look) : undefined);
+    },
+    paymentsBox() { return host.querySelector("[data-payments-box]")?.closest("button") ?? undefined; },
+    sendExpanded() { return !!host.querySelector("[data-payees]"); },
+    inOtherView(look) {
+      const other = () => (this.sendExpanded() ? [...host.querySelectorAll("button")].find(button => button.getAttribute("aria-label") === "Close extended view") : this.paymentsBox());
+      if (!other()) return undefined;
+      act(() => other().click());
+      const found = look();
+      if (!found) act(() => other().click());
+      return found;
     },
     // Request's code, over the whole screen once Show QR is pressed, and the
     // amount above it ("" while it is not on show).
@@ -583,10 +603,18 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     // to do is no button at all, so it has no `aria-expanded`.
     expandable(text) { return [...host.querySelectorAll("button[aria-expanded]")].some(button => button.textContent.includes(text)); },
     tappable(text) { return [...host.querySelectorAll("li > button")].some(button => button.textContent.includes(text)); },
-    amountKey(key) { return typeAmount(host, key); },
-    // Send's payees' rows, each with its amount at its end, and the amount
-    // on the pad, in ₿, as its figure reads to a screen reader.
-    rows() { return [...host.querySelectorAll('button[aria-label^="Payment to "]')]; },
+    // Send's keys are on the pad, out of the payees' extended view.
+    async amountKey(key) {
+      if (this.sendExpanded()) await this.click("Close extended view");
+      return typeAmount(host, key);
+    },
+    // Send's payees' rows (in the extended view, opened for them), each with
+    // its amount at its end, and the amount on the pad, in ₿, as its figure
+    // reads to a screen reader.
+    rows() {
+      const rows = () => { const found = [...host.querySelectorAll('button[aria-label^="Payment to "]')]; return found.length ? found : undefined; };
+      return rows() ?? this.inOtherView(rows) ?? [];
+    },
     shownAmount() { return host.querySelector(".sr-only")?.textContent.replace(/^₿ /, ""); },
     async click(label) {
       // My contact closes with Escape, or a tap outside its code.
@@ -2375,6 +2403,10 @@ test("real App: a refusal for the last payment still landing offers Queue it on 
     await app.click("Slide to send");
     assert.match(app.host.textContent, /Last payment still landing/);
     assert.ok(app.button("Queue it"), "the pad offers the queue where the refusal is");
+    assert.ok(app.button("Queue it").compareDocumentPosition(app.paymentsBox()) & window.Node.DOCUMENT_POSITION_FOLLOWING, "in its box over the payments box");
+    await app.click(app.paymentsBox());
+    assert.match(app.host.querySelector("[data-payees]").textContent, /^Last payment still landing/, "and the extended view's first row");
+    assert.ok(app.button("Queue it"));
     await app.click("Queue it");
     assert.equal(Boolean(app.button("Slide to send")), false, "queueing finishes Send");
     assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")).map(({ address, amount }) => ({ address, amount })), [{ address: "alice", amount: 2 }]);
