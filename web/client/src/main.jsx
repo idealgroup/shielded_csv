@@ -895,6 +895,8 @@ function TipAvatar({ src, size = 36, badge = false }) {
 // Material Symbols' "qr_code_2": a code shown (Show QR), apart from My
 // contact's QR_ICON.
 const SHOW_QR_ICON = "M520-120v-80h80v80h-80Zm-80-80v-200h80v200h-80Zm320-120v-160h80v160h-80Zm-80-160v-80h80v80h-80Zm-480 80v-80h80v80h-80Zm-80-80v-80h80v80h-80Zm360-280v-80h80v80h-80ZM180-660h120v-120H180v120Zm-60 60v-240h240v240H120Zm60 420h120v-120H180v120Zm-60 60v-240h240v240H120Zm540-540h120v-120H660v120Zm-60 60v-240h240v240H600Zm80 480v-120h-80v-80h160v120h80v80H680ZM520-400v-80h160v80H520Zm-160 0v-80h-80v-80h240v80h-80v80h-80Zm40-200v-160h80v80h80v80H400Zm-190-90v-60h60v60h-60Zm0 480v-60h60v60h-60Zm480-480v-60h60v60h-60Z";
+// Material Symbols' "person_add": Onboard, a cash link for someone new.
+const ONBOARD_ICON = "M720-400v-120H600v-80h120v-120h80v120h120v80H800v120h-80Zm-360-80q-66 0-113-47t-47-113q0-66 47-113t113-47q66 0 113 47t47 113q0 66-47 113t-113 47ZM40-160v-112q0-34 17.5-62.5T104-378q62-31 126-46.5T360-440q66 0 130 15.5T616-378q29 15 46.5 43.5T680-272v112H40Zm80-80h480v-32q0-11-5.5-20T580-306q-54-27-109-40.5T360-360q-56 0-111 13.5T140-306q-9 5-14.5 14t-5.5 20v32Zm240-320q33 0 56.5-23.5T440-640q0-33-23.5-56.5T360-720q-33 0-56.5 23.5T280-640q0 33 23.5 56.5T360-560Zm0-80Zm0 400Z";
 const QR_ICON = "M200-400v-80h80v80h-80Zm-80-80v-80h80v80h-80Zm360-280v-80h80v80h-80ZM180-660h120v-120H180v120Zm-60 60v-240h240v240H120Zm60 420h120v-120H180v120Zm-60 60v-240h240v240H120Zm540-540h120v-120H660v120Zm-60 60v-240h240v240H600ZM360-400v-80h-80v-80h160v160h-80Zm40-200v-160h80v80h80v80H400Zm-190-90v-60h60v60h-60Zm0 480v-60h60v60h-60Zm480-480v-60h60v60h-60Zm-50 570v-120H520v-80h120v-120h80v120h120v80H720v120h-80Z";
 const SHARE_ICON = "M240-80q-33 0-56.5-23.5T160-160v-400q0-33 23.5-56.5T240-640h120v80H240v400h480v-400H600v-80h120q33 0 56.5 23.5T800-560v400q0 33-23.5 56.5T720-80H240Zm200-240v-447l-64 64-56-57 160-160 160 160-56 57-64-64v447h-80Z";
 const SCAN_ICON = "M80-680v-200h200v80H160v120H80Zm0 600v-200h80v120h120v80H80Zm600 0v-80h120v-120h80v200H680Zm120-600v-120H680v-80h200v200h-80ZM700-260h60v60h-60v-60Zm0-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm120-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm240-320v240H520v-240h240ZM440-440v240H200v-240h240Zm0-320v240H200v-240h240Zm-60 500v-120H260v120h120Zm0-320v-120H260v120h120Zm320 0v-120H580v120h120Z";
@@ -1643,7 +1645,7 @@ function FrameButton({ icon, label, hintText, hintId, pressed, popup, disabled =
       <AnimatePresence>
         {hint && (
           <motion.span key="hint" {...FADE} role="tooltip" id={hintId}
-            className="pointer-events-none absolute bottom-full right-0 mb-2 whitespace-nowrap rounded-[9px] border border-black bg-white px-2.5 py-1.5 text-[12px] dark:border-white dark:bg-black">
+            className="pointer-events-none absolute bottom-full right-0 z-[100] mb-2 whitespace-nowrap rounded-[9px] border border-black bg-white px-2.5 py-1.5 text-[12px] dark:border-white dark:bg-black">
             {hintText}
           </motion.span>
         )}
@@ -3651,11 +3653,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       </button>
     </li>
   );
-  const latestRows = recent.length ? (
-    <ul className="no-scrollbar min-h-0 flex-1 overflow-y-auto">{recent.map(latestRow)}</ul>
-  ) : (
-    <p className="px-3.5 py-3 text-[14px]">No payments yet</p>
-  );
+  const latestRows = <ul className="no-scrollbar min-h-0 flex-1 overflow-y-auto">{recent.map(latestRow)}</ul>;
 
   // The landing: Gift and Paste above Scan and Contact, and under them the
   // latest sends, newest first, as many as fit; their heading, as Request's
@@ -3666,9 +3664,9 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     <>
       <div className="grid shrink-0 grid-cols-2 gap-2 [@media(max-height:600px)]:grid-cols-4">
         <div ref={giftButton} className="contents">
-          <PressDepth onClick={openGift} disabled={replaced} wrapperClassName="w-full" className={whoButton}>
-            <Icon path={REDEEM_ICON} className="size-[22px] shrink-0" />
-            Gift
+          <PressDepth onClick={openGift} disabled={replaced} aria-label="Onboard: a cash link anyone can redeem" wrapperClassName="w-full" className={whoButton}>
+            <Icon path={ONBOARD_ICON} className="size-[22px] shrink-0" />
+            Onboard
           </PressDepth>
         </div>
         <PressDepth onClick={paste} wrapperClassName="w-full" className={whoButton}>
@@ -3686,13 +3684,22 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       </div>
       <div data-latest className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
         {choiceRows}
-        <button type="button" onClick={() => setLatestOpen(true)} disabled={!recent.length}
-          className={`${rowButton} h-10 shrink-0 justify-between border-b border-black px-3.5 dark:border-white`} style={tapStyle}>
-          <span className="truncate text-[14px] font-semibold">Recently Sent</span>
-          {/* The box opens upward over the card: chevrons up. */}
-          {recent.length > 0 && <Icon path={EXPAND_ICON} className="size-[20px] shrink-0 rotate-180" />}
-        </button>
-        {latestRows}
+        {recent.length ? (
+          <>
+            <button type="button" onClick={() => setLatestOpen(true)}
+              className={`${rowButton} h-10 shrink-0 justify-between border-b border-black px-3.5 dark:border-white`} style={tapStyle}>
+              <span className="truncate text-[14px] font-semibold">Recently Sent</span>
+              {/* The box opens upward over the card: chevrons up. */}
+              <Icon path={EXPAND_ICON} className="size-[20px] shrink-0 rotate-180" />
+            </button>
+            {latestRows}
+          </>
+        ) : (
+          // Nothing sent yet: what the four buttons are for, in the box's middle.
+          <p className="m-auto max-w-[260px] px-4 text-center text-[14px] leading-relaxed">
+            Select a contact, scan a QR code, paste a payment request or create a cash link that anyone can redeem using the onboard button.
+          </p>
+        )}
       </div>
     </>
   );
