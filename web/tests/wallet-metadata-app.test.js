@@ -22,6 +22,12 @@ import * as faucetAttempts from "../client/src/faucet-attempts.js";
 import * as faucetTab from "../client/src/faucet-tab.js";
 
 const dom = new JSDOM("<body></body>", { url: "https://wallet.test" });
+// A camera for the scanner: its picture is ready at once, and reads as the
+// next of the codes the harness in use was given (`scans`).
+const camera = { scans: [] };
+Object.defineProperties(dom.window.HTMLMediaElement.prototype, { play: { value: async () => {} }, readyState: { get: () => 4 } });
+Object.defineProperty(dom.window.HTMLVideoElement.prototype, "videoWidth", { get: () => 1 });
+dom.window.BarcodeDetector = class { async detect() { return camera.scans.length ? [{ rawValue: camera.scans.shift() }] : []; } };
 globalThis.window = dom.window;
 globalThis.document = dom.window.document;
 window.HTMLCanvasElement.prototype.getContext = () => ({ fillRect() {}, fill() {}, drawImage() {} });
@@ -68,7 +74,7 @@ function boundNames(names, view, current) {
 // The names service origin the harness's adapter is configured with.
 const NAMES_ORIGIN = "https://names.test";
 
-async function harness({ openActivity = true, share, initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false, giftSecret = null, givenGifts = [], markStands = false, markGone = false, carriedGifts = [], lightning = {}, names = null, clock = null, stored: shared = null } = {}) {
+async function harness({ openActivity = true, share, initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false, giftSecret = null, givenGifts = [], markStands = false, markGone = false, carriedGifts = [], lightning = {}, names = null, clock = null, stored: shared = null, scans = null } = {}) {
   const faucetOffers = { providers: faucet ? faucet.providers ?? ["github"] : [], welcome: Boolean(faucet), amounts: faucet ? { welcome: 5, claim: 100 } : {}, status: faucet?.status ?? null };
   // A `stored` map shared with an earlier harness is the same browser
   // reopened, or another tab of it.
@@ -378,11 +384,13 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     ownKeys: () => [...new Set([...Reflect.ownKeys(wallet), ...BOUND])],
     getOwnPropertyDescriptor: (_, name) => ({ configurable: true, enumerable: true, writable: true, value: undefined }),
   });
+  camera.scans = scans ?? [];
   const tabs = ["Activity", "Send", "Request"].map(label => ({ label, value: label.toLowerCase() }));
   const context = {
     module: { exports: {} }, h: React.createElement, React,
     window, document, crypto: webcrypto, btoa: window.btoa.bind(window), location: window.location, history: window.history,
-    navigator: { share, userAgent: "Test", storage: { persist: async () => false }, ...(faucet ? { locks } : {}) }, localStorage: storage,
+    // `scans`: a camera, whose pictures read as these codes, one a scan.
+    navigator: { share, userAgent: "Test", storage: { persist: async () => false }, ...(faucet ? { locks } : {}), ...(scans ? { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [] }) } } : {}) }, localStorage: storage,
     sessionStorage: tabSession, AbortController,
     matchMedia: () => ({ matches: false }), URL, URLSearchParams, setTimeout: appSetTimeout, clearTimeout: appClearTimeout, setInterval, clearInterval,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
@@ -452,7 +460,10 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
         trigger && React.cloneElement(trigger, { onClick: () => onOpenChange(!open) }), open ? React.createElement("section", null, children) : null) };
       if (name.includes("collapsible-banner")) return { CollapsibleBanner: ({ title, description, action, onDismiss, dismissLabel, dismissible = true }) => React.createElement("section", { role: "alert" }, title, description, action,
         dismissible && onDismiss && React.createElement("button", { onClick: onDismiss }, dismissLabel ?? "Dismiss notice")) };
-      if (name.includes("segmented-control")) return { SegmentedControl: () => null };
+      // My contact's tabs alone are drawn, as buttons: the others' labels
+      // (Paste, Scan) are those of buttons the tests press.
+      if (name.includes("segmented-control")) return { SegmentedControl: ({ label, options, value, onValueChange }) => label !== "My contact" ? null
+        : options.map(option => React.createElement("button", { key: option.value, "aria-pressed": option.value === value, onClick: () => onValueChange(option.value) }, option.label)) };
       if (name.includes("slide-to-confirm")) return { SlideToConfirm: ({ onConfirm, label, confirmedLabel }) => {
         const [confirmed, setConfirmed] = React.useState(false);
         return React.createElement("button", {
@@ -3216,6 +3227,75 @@ test("real App: My contact shows the wallet's public card, and a new card needs 
     await app.settle(() => app.host.querySelector('[role="dialog"]').click());
     assert.ok(!app.host.querySelector('[role="dialog"]'), "a tap outside the code and its buttons closes it");
     assert.ok(app.button("Contact"));
+  } finally { await app.close(); }
+});
+
+test("real App: My contact's Scan QR opens Add contact for a card and Send for a payment request", async () => {
+  const scans = ["web+scsv:tscsv1bobscard", "web+scsv:tscsv1anyamountrequest"];
+  const app = await harness({ initiallyActive: "wallet-a", scans });
+  const scan = async () => {
+    await app.click("My contact");
+    assert.equal(app.host.querySelector('[role="dialog"] h1').textContent, "Share my contact card");
+    assert.ok(app.button("Copy"), "it opens on the card");
+    await app.click("Scan QR");
+    assert.equal(app.button("Copy"), undefined, "the card is not on show");
+    assert.equal(app.host.querySelector('[role="dialog"] video'), null, "no camera before Click to scan");
+    await app.click("Click to scan");
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 450)); await tick(); });
+    assert.ok(!app.host.querySelector('[role="dialog"]'), "a code read closes the page");
+  };
+  try {
+    await app.activate("wallet-a");
+    await app.click("Request");
+    await scan();
+    assert.equal(app.host.querySelector('textarea[aria-label="Their contact card"]').value, "tscsv1bobscard", "a card opens Add contact with it");
+    await app.fill("Name", "Bob");
+    await app.click("Add");
+    assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "add").args), '["Bob","tscsv1bobscard"]');
+    await scan();
+    assert.equal(app.host.querySelector('textarea[aria-label="Their contact card"]'), null);
+    assert.ok(app.button("Payment to tscsv1anya…untrequest") && app.button("Slide to send"), "a payment request opens Send's pad on it");
+    assert.equal(scans.length, 0);
+  } finally { await app.close(); }
+});
+
+test("real App: My contact's Scan QR refuses an empty code, and a read answered after it closed changes nothing", async () => {
+  const scans = ["bitcoin:", "web+scsv:tscsv1anyamountrequest", "web+scsv:tscsv1anyamountrequest"];
+  const app = await harness({ initiallyActive: "wallet-a", scans });
+  const dialog = () => app.host.querySelector('[role="dialog"]');
+  const scan = async () => {
+    await app.click("Click to scan");
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 450)); await tick(); });
+  };
+  try {
+    await app.activate("wallet-a");
+    await app.click("My contact");
+    await app.click("Scan QR");
+    await scan();
+    assert.equal(dialog().querySelector('[role="alert"]').textContent, "That code holds no payment request or contact card");
+    assert.ok(app.button("Click to scan"), "the scanner waits to try again");
+    // The wallet's answer about the next code comes after the page closed.
+    const parse = app.wallet.parseRequest;
+    let answer;
+    app.wallet.parseRequest = request => new Promise(resolve => { answer = () => resolve(parse(request)); });
+    await scan();
+    assert.ok(answer, "the code is being read");
+    assert.ok(dialog(), "the page stays while it is");
+    // Nor after the tab was left for My card, and come back to.
+    await app.click("My card");
+    await act(async () => { answer(); await tick(); });
+    assert.ok(dialog() && app.button("Copy"), "My card stays on show");
+    await app.click("Scan QR");
+    await act(async () => { await tick(); });
+    assert.ok(dialog() && app.button("Click to scan"), "a new visit waits for Click to scan");
+    answer = null;
+    await scan();
+    assert.ok(answer, "the code is being read");
+    await app.click("Close my contact");
+    await app.click("Request");
+    await act(async () => { answer(); await tick(); });
+    assert.equal(app.button("Slide to send"), undefined, "Send is not opened");
+    assert.ok(app.button("Ask a contact"), "Request stays on show");
   } finally { await app.close(); }
 });
 

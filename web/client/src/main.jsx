@@ -1740,24 +1740,53 @@ function MyContactButton({ onOpen }) {
   );
 }
 
-// My contact, over the whole screen: the card's code with Copy and New card,
-// nothing else. A tap anywhere but those three, or Escape, closes it, back to
-// whatever was on show.
-function MyCardDialog({ actions, onClose }) {
+// My contact, over the whole screen, in two tabs. My card: "Share my contact
+// card" over the card's code, with Copy and New card. Scan QR: the camera,
+// which starts on Click to scan; what it reads goes to `onScan`, and a code
+// it refuses (the reason it gives) is said under the scanner, which waits
+// for Click to scan again. A tap
+// anywhere but a control or the camera's picture, or Escape, closes it, back
+// to whatever was on show.
+const MY_CONTACT_TABS = [{ value: "card", label: "My card" }, { value: "scan", label: "Scan QR" }];
+function MyCardDialog({ actions, onScan, onClose }) {
   const [message, setMessage] = useState(null);
+  const [tab, setTab] = useState("card");
+  const [scan, setScan] = useState(0);
+  // A code read belongs to the visit to Scan QR that read it: once the tab
+  // is left, what the wallet then says of it does nothing (`current`).
+  const visit = useRef(0);
+  const scanned = async (value) => {
+    const mine = visit.current;
+    const current = () => visit.current === mine;
+    setMessage(null);
+    const refusal = await onScan(value, current);
+    if (!refusal || !current()) return;
+    setMessage({ key: `scan-${scan}`, text: refusal, error: true });
+    setScan((number) => number + 1);
+  };
   return (
     <FullscreenCard label="My contact" onClose={onClose}>
-      <div className="flex aspect-[10/11] w-full flex-col">
-        <MyCardView actions={actions} onMessage={setMessage} />
+      <SegmentedControl label="My contact" options={MY_CONTACT_TABS} value={tab} onValueChange={(next) => { visit.current += 1; setMessage(null); setTab(next); }} className="w-full" />
+      <h1 className="flex h-12 min-h-7 shrink items-end pb-1 text-center text-[14px] font-medium">{tab === "card" ? "Share my contact card" : "Scan a contact card or payment request"}</h1>
+      {/* On a short screen the code's room gives way, and the code with it. */}
+      <div className="flex aspect-[10/11] min-h-0 w-full shrink flex-col">
+        {tab === "card" ? <MyCardView actions={actions} onMessage={setMessage} /> : (
+          // The scanners under this page are off while it shows; its own is not.
+          <MyCardOpen.Provider value={false}>
+            <div className="flex min-h-0 flex-1 flex-col" style={{ padding: CARD_PAD }}>
+              <Scanner key={scan} onResult={scanned} />
+            </div>
+          </MyCardOpen.Provider>
+        )}
       </div>
-      <p role={message?.error ? "alert" : "status"} className={`min-h-10 px-4 text-center text-[13px] ${message?.error ? "text-red-600 dark:text-red-400" : ""}`}>{message?.text}</p>
+      <p role={message?.error ? "alert" : "status"} className={`min-h-10 shrink-0 px-4 text-center text-[13px] ${message?.error ? "text-red-600 dark:text-red-400" : ""}`}>{message?.text}</p>
     </FullscreenCard>
   );
 }
 
 // A page over the whole screen (My contact): what it holds,
-// centred, and nothing else. A tap anywhere but a button, or Escape, closes
-// it, back to whatever was on show.
+// centred, and nothing else. A tap anywhere but a button or a camera's
+// picture, or Escape, closes it, back to whatever was on show.
 function FullscreenCard({ label, onClose, children }) {
   useEffect(() => {
     const onKey = (event) => event.key === "Escape" && onClose();
@@ -1777,10 +1806,10 @@ function FullscreenCard({ label, onClose, children }) {
       role="dialog"
       aria-modal="true"
       aria-label={label}
-      onClick={(event) => !event.target.closest("button") && onClose()}
+      onClick={(event) => !event.target.closest("button, video") && onClose()}
       className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-white px-4 dark:bg-black"
     >
-      <div className="flex w-full max-w-[420px] flex-col items-center">{children}</div>
+      <div className="flex max-h-full min-h-0 w-full max-w-[420px] flex-col items-center py-2">{children}</div>
     </motion.div>
   );
 }
@@ -2713,7 +2742,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   };
 
   useEffect(() => {
-    if (start.address) resolve(start.address, { preserve: true });
+    if (start.address) resolve(start.address, { preserve: true, scanned: start.scanned });
     else if (restored) show(restored.at, restored.list);
     // Opened to unlock a waiting withdrawal: the post step at once, for the
     // wallet that answers.
@@ -8096,13 +8125,15 @@ export function App() {
   // and Queue keep what the user chose.
   // `choices` (`choicesOf`) also carries the intent the payment was last
   // confirmed as (`reviewed`), and whether its request must still be open
-  // (`requireUnpaid`, a request paid from its Activity row).
+  // (`requireUnpaid`, a request paid from its Activity row), and whether
+  // the request was read by a camera (`scanned`, My contact's Scan QR), as
+  // Send's own scanner marks what it reads.
   const openSend = useCallback((address = "", amount = 0, queued = null, withdraw = false, unlock = false, choices = {}) => {
     if (queued && removedQueued.current.has(queued)) return;
     // Remove only retired queue items: the other scheduled payments and
     // the selected survivor keep their place in Send.
     sendDraft.current.current = filterSendDraft(sendDraft.current.current, (p) => !p.queued || !removedQueued.current.has(p.queued));
-    setSendStart((prev) => ({ address, amount, queued, withdraw, unlock, tell: choices.tell ?? null, attach: choices.attach ?? null, reviewed: choices.reviewed ?? null, requireUnpaid: choices.requireUnpaid === true, listed: choices.listed ?? null, key: prev.key + 1 }));
+    setSendStart((prev) => ({ address, amount, queued, withdraw, unlock, tell: choices.tell ?? null, attach: choices.attach ?? null, reviewed: choices.reviewed ?? null, requireUnpaid: choices.requireUnpaid === true, listed: choices.listed ?? null, scanned: choices.scanned === true, key: prev.key + 1 }));
     showTab("send");
   }, [showTab]);
 
@@ -9290,6 +9321,30 @@ export function App() {
   // My contact, beside the tab bar on every tab and in its style: its
   // card, fullscreen.
   const myContactButton = <MyContactButton onOpen={() => setCardOwner({ view: walletView })} />;
+  // What My contact's Scan QR read. A contact card opens Add contact with
+  // it, waiting for a name; anything else (a payment request, a Lightning
+  // invoice or address, a Bitcoin address, a gift link) goes to Send as its
+  // own scanner would take it, which also says why one does not read. A
+  // code that holds nothing to read (a bare `bitcoin:`) is refused here,
+  // with the reason for the page to say. The answer is acted on only while
+  // the page that scanned it is still open for the wallet on show and still
+  // on that visit to Scan QR (`current`): closed meanwhile, another
+  // wallet's, or switched to My card, it changes nothing.
+  const cardSession = useRef(null);
+  cardSession.current = cardOpen ? cardOwner : null;
+  const myContactScanned = async (value, current) => {
+    const session = cardSession.current;
+    if (!session) return;
+    const read = normalizeScannedPayment(value);
+    if (!read) return "That code holds no payment request or contact card";
+    const parsed = await Promise.resolve().then(() => wallet.parseRequest(read)).catch(() => null);
+    if (cardSession.current !== session || !current()) return;
+    setCardOwner(null);
+    if (!parsed?.card) return openSend(read, 0, null, false, false, { scanned: true });
+    showTab("activity");
+    setActivityView("contacts");
+    people.setPanel({ view: "add", card: read });
+  };
 
   const renderSend = (inActivity) => (
     <SendFlow
@@ -9594,7 +9649,7 @@ export function App() {
                 </AnimatePresence>
               </div>
             </WalletFrame>
-            <AnimatePresence>{cardOpen && <MyCardDialog key="my-card" actions={contactActions} onClose={() => setCardOwner(null)} />}</AnimatePresence>
+            <AnimatePresence>{cardOpen && <MyCardDialog key="my-card" actions={contactActions} onScan={myContactScanned} onClose={() => setCardOwner(null)} />}</AnimatePresence>
             {activeTipBatch && (
               <Modal open onClose={() => setTipBatch(null)} title="Tip a list on X">
                 <TipBatch names={activeTipBatch}
