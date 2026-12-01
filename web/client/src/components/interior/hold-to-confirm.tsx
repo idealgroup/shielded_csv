@@ -322,7 +322,7 @@ export function HoldToConfirm({
       <motion.span
         aria-hidden
         style={{ clipPath }}
-        className="absolute inset-0 grid place-items-center bg-accent-soft px-4 text-ink"
+        className="absolute inset-0 grid place-items-center bg-accent px-4 text-on-accent"
       >
         <Faces committed={committed} confirmLabel={confirmLabel}>
           {children}

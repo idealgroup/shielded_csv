@@ -81,14 +81,14 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
           <div className="flex justify-end gap-2 pt-2">
             <PressDepth onClick={restoreFile}>From file</PressDepth>
             <PressDepth onClick={() => setRestoring(false)}>Cancel</PressDepth>
-            <PressDepth onClick={restore} disabled={!isMnemonicComplete(words)} className="bg-ink! text-canvas!">
+            <PressDepth onClick={restore} disabled={!isMnemonicComplete(words)} className="bg-accent! text-on-accent!">
               Restore
             </PressDepth>
           </div>
         </section>
       ) : (
         <>
-          <PressDepth onClick={create} className="h-[52px]! w-full rounded-full! bg-ink! text-[16px]! text-canvas!">
+          <PressDepth onClick={create} className="h-[52px]! w-full rounded-full! bg-accent! text-[16px]! text-on-accent!">
             <Swap id={busy && challenge ? "verifying" : challenge ? "verify" : "create"}>
               {busy && challenge ? "Verifying…" : challenge ? "Verify you're human" : "Create new wallet"}
             </Swap>

@@ -3,85 +3,59 @@
 @source "../index.html";
 @source "../explorer.html";
 
-/* Glass Sans: Quicksand (SIL OFL 1.1, client/fonts/OFL.txt) cut into the
-   weights the app uses, with a ₿ drawn from its own B; renamed, as the OFL
-   reserves the name Quicksand for unmodified copies. */
-@font-face {
-    font-family: "Glass Sans";
-    font-weight: 400;
-    font-display: swap;
-    src: url("/fonts/glass-sans-400.woff2") format("woff2");
-}
-@font-face {
-    font-family: "Glass Sans";
-    font-weight: 500;
-    font-display: swap;
-    src: url("/fonts/glass-sans-500.woff2") format("woff2");
-}
-@font-face {
-    font-family: "Glass Sans";
-    font-weight: 600;
-    font-display: swap;
-    src: url("/fonts/glass-sans-600.woff2") format("woff2");
-}
-@font-face {
-    font-family: "Glass Sans";
-    font-weight: 700;
-    font-display: swap;
-    src: url("/fonts/glass-sans-700.woff2") format("woff2");
-}
-
-/* Tailwind's font-sans is the app's face too. The colours are the app's few
-   tokens, light here and dark below, so one class (`bg-surface`) serves both:
-   the page (canvas), the fill of cards, fields and buttons on it (surface),
-   a control raised on a surface (raised) or a second fill inside it
-   (surface-2), the text (ink), secondary text (muted), lines (hair), and
-   one accent, bitcoin orange. Ink leads (the Send button, the slide's knob,
-   a switch that is on); the orange is kept for an act under way: focus,
-   and as a soft wash (`accent-soft`, the orange laid over the surface) the
-   slide's trail and a held control's sweep. `accent-ink` is the accent as
-   text, dark enough to read on the light canvas. */
+/* The face is the device's own (Tailwind's font-sans): SF Pro on Apple
+   devices, Segoe UI on Windows, Roboto on Android; crisp, familiar, with
+   the ₿ sign, and nothing to download. The colours are iOS's grouped
+   palette, light here and dark below, so one class (`bg-surface`) serves
+   both: the page (canvas, the system's grouped grey, black in dark mode),
+   the fill of cards, buttons and fields on it (surface, white), a control
+   raised on a surface (raised) or a second fill inside it (surface-2), the
+   text (ink), secondary text (muted), lines (hair), and one accent, an
+   orange warmer than bitcoin's #f7931a, at full strength and for one job:
+   the action a screen leads to (Send, the slide, a hold, Create, Ask), so
+   a screen's orange is the thing to press. Its label is white
+   (`on-accent`), as iOS's filled buttons have it; the orange is deep
+   enough for white bold text (3:1). `accent-ink` is the accent as text,
+   dark enough to read on the light canvas. A switch that is on is ink. */
 @theme {
-    --font-sans: "Glass Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
-    --color-canvas: #ffffff;
-    --color-surface: #f2f2f7;
+    --font-sans: -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI Variable Text", "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --color-canvas: #f2f2f7;
+    --color-surface: #ffffff;
     --color-surface-2: #e5e5ea;
     --color-raised: #ffffff;
-    --color-ink: #0a0a0b;
+    --color-ink: #000000;
     --color-muted: #6e6e73;
-    --color-hair: rgb(60 60 67 / 0.18);
-    --color-accent: #f7931a;
-    --color-accent-ink: #b45f00;
-    --color-accent-soft: #fde3c4;
+    --color-hair: rgb(60 60 67 / 0.2);
+    --color-accent: #f26b0f;
+    --color-accent-ink: #b45000;
+    --color-on-accent: #ffffff;
 }
 
 @media (prefers-color-scheme: dark) {
     :root {
-        --color-canvas: #0c0c0e;
-        --color-surface: #1c1c1f;
-        --color-surface-2: #2c2c30;
-        --color-raised: #3a3a3e;
-        --color-ink: #f5f5f7;
+        --color-canvas: #000000;
+        --color-surface: #1c1c1e;
+        --color-surface-2: #2c2c2e;
+        --color-raised: #3a3a3c;
+        --color-ink: #ffffff;
         --color-muted: #98989f;
-        --color-hair: rgb(255 255 255 / 0.1);
-        --color-accent-ink: #f7931a;
-        --color-accent-soft: #4a3219;
+        --color-hair: rgb(84 84 88 / 0.6);
+        --color-accent-ink: #ff8a3d;
     }
 }
 
-/* A card's contents sit one step up: a field or a button on a card (`card`)
-   takes the next fill, so it still reads as one, without its own classes
-   knowing where it is. On the light canvas that step is white, as fields on
-   a grouped list are. */
+/* A card's contents sit one step off it: a field, a chip or a button on a
+   card (`card`) takes the grouped grey, so it still reads as one, without
+   its own classes knowing where it is. */
 .card > * {
-    --color-surface: #ffffff;
+    --color-surface: #f2f2f7;
     --color-surface-2: #e5e5ea;
 }
 @media (prefers-color-scheme: dark) {
     .card > * {
-        --color-surface: #2c2c30;
-        --color-surface-2: #3a3a3e;
-        --color-raised: #48484d;
+        --color-surface: #2c2c2e;
+        --color-surface-2: #3a3a3c;
+        --color-raised: #48484a;
     }
 }
 

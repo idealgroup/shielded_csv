@@ -147,7 +147,7 @@ export function RoundAction({ icon, label, onClick, pressed }) {
 }
 
 // Receive, Scan and Send: the three ways money moves, under the thumb. Send
-// leads, filled in ink; Scan opens Send's scanner.
+// leads, in the accent; Scan opens Send's scanner.
 function Dock({ onSelect, onScan, disabled }) {
   const pill = "h-14! w-full gap-2! rounded-full! text-[16px]! font-semibold!";
   return (
@@ -159,7 +159,7 @@ function Dock({ onSelect, onScan, disabled }) {
       <PressDepth depth={0} onClick={onScan} aria-label="Scan" wrapperClassName="shrink-0 rounded-full" className="size-14! rounded-full! bg-surface! px-0!">
         <Icon path={SCAN_ICON} className="size-[22px]" />
       </PressDepth>
-      <PressDepth depth={0} onClick={() => onSelect("send")} wrapperClassName="min-w-0 flex-1 rounded-full" className={`${pill} bg-ink! text-canvas!`}>
+      <PressDepth depth={0} onClick={() => onSelect("send")} wrapperClassName="min-w-0 flex-1 rounded-full" className={`${pill} bg-accent! text-on-accent!`}>
         <Icon path={SEND_UP_ICON} />
         Send
       </PressDepth>
@@ -297,21 +297,21 @@ export function BoxFrame({ view, bare = false, children }) {
   );
 }
 
-// The Activity pane's layout: the history in a closed frame filling the
-// space, under its heading (Activity, with `foot`, Get coins where the
-// network has a faucet, at its right), with `message` above its rows, which
-// scroll inside (no scrollbar).
+// The Activity pane's layout: its heading (Activity, with `foot`, Get coins
+// where the network has a faucet, at its right) and under it the history
+// on a card, `message` above its rows, which scroll inside (no scrollbar).
 export function ActivityLayout({ message, history, foot }) {
-  const box = useBox();
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${box}`}>
-        <div className="flex h-11 shrink-0 items-center justify-between pl-3 pr-1">
-          <h2 className="text-[17px] font-bold tracking-tight">Activity</h2>
-          {foot}
-        </div>
+      <div className="flex h-12 shrink-0 items-center justify-between pl-1">
+        <h2 className="text-[20px] font-bold tracking-tight">Activity</h2>
+        {foot}
+      </div>
+      {/* An inset grouped list, as iOS has it: a card as tall as its rows,
+          which scroll inside it once they fill the room. */}
+      <div className="card flex min-h-0 shrink flex-col overflow-hidden rounded-[20px] bg-surface">
         {message}
-        <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">{history}</div>
+        <div className="no-scrollbar min-h-0 flex-auto overflow-y-auto">{history}</div>
       </div>
     </div>
   );
@@ -350,7 +350,7 @@ export function NoTransactions() {
 
 // A PressDepth without its border or depth, so an action reads as text and
 // still gives under the finger.
-export const TEXT_ACTION = "h-7! gap-1.5! border-0! px-1.5! text-[12px]! font-semibold!";
+export const TEXT_ACTION = "h-8! gap-1.5! border-0! px-1.5! text-[14px]! font-medium!";
 
 export const PERSON_ICON = "M480-480q-66 0-113-47t-47-113q0-66 47-113t113-47q66 0 113 47t47 113q0 66-47 113t-113 47ZM160-160v-112q0-34 17.5-62.5T224-378q62-31 126-46.5T480-440q66 0 130 15.5T736-378q29 15 46.5 43.5T800-272v112H160Zm80-80h480v-32q0-11-5.5-20T700-306q-54-27-109-40.5T480-360q-56 0-111 13.5T260-306q-9 5-14.5 14t-5.5 20v32Zm240-320q33 0 56.5-23.5T560-640q0-33-23.5-56.5T480-720q-33 0-56.5 23.5T400-640q0 33 23.5 56.5T480-560Zm0-80Zm0 400Z";
 export const CLOSE_ICON = "m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z";
@@ -425,8 +425,8 @@ export const EXPLORE_ICON =
   "m300-300 280-80 80-280-280 80-80 280Zm180-120q-25 0-42.5-17.5T420-480q0-25 17.5-42.5T480-540q25 0 42.5 17.5T540-480q0 25-17.5 42.5T480-420Zm0 340q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Zm0-80q133 0 226.5-93.5T800-480q0-133-93.5-226.5T480-800q-133 0-226.5 93.5T160-480q0 133 93.5 226.5T480-160Zm0-320Z";
 
 // In the settings, behind a hold: backing up is rare, and holding guards
-// the 12 words against an accidental tap. The sweep is the accent's wash,
-// as a held control's is.
+// the 12 words against an accidental tap. The sweep is the accent, as a
+// held control's is.
 export function BackupWordsButton({ onClick }) {
   return (
     <HoldToConfirm onConfirm={onClick} duration={1000} resetAfter={600} confirmLabel="Backup" className="h-11! w-full rounded-full! text-[14px]!">

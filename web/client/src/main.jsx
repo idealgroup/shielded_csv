@@ -3668,14 +3668,14 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
                     <Keypad onPress={amount.press} />
                     <div className="mt-2">
                       {picked ? (
-                        <PressDepth onClick={askContact} disabled={busy || asked} wrapperClassName="w-full" className="h-11! w-full rounded-full! bg-ink! text-[15px]! text-canvas!">
+                        <PressDepth onClick={askContact} disabled={busy || asked} wrapperClassName="w-full" className="h-11! w-full rounded-full! bg-accent! text-[15px]! text-on-accent!">
                           <Swap id={asked ? "asked" : "ask"} className="gap-2">
                             <Icon path={asked ? CHECK_ICON : PERSON_ICON} className="size-[20px]" />
                             {asked ? "Asked" : `Ask ${picked.name}`}
                           </Swap>
                         </PressDepth>
                       ) : (
-                        <PressDepth onClick={showCode} wrapperClassName="w-full" className="h-11! w-full rounded-full! bg-ink! text-[15px]! text-canvas!">
+                        <PressDepth onClick={showCode} wrapperClassName="w-full" className="h-11! w-full rounded-full! bg-accent! text-[15px]! text-on-accent!">
                           <Icon path={QR_ICON} className="size-[20px]" />
                           Show QR
                         </PressDepth>
@@ -3814,17 +3814,17 @@ function QrCard({ uri: current, amount, memo, message, canShare, copied, onHandO
   );
 }
 
-// An on/off choice: a switch before its label, filled when on. `fit`: it
+// An on/off choice: a switch before its label, green when on, as iOS's are. `fit`: it
 // gives way in a row too narrow for it, its label cut short.
 function Switch({ on, onClick, label, fit, children }) {
   return (
     <PressDepth depth={0} onClick={onClick} aria-label={label} aria-pressed={on} wrapperClassName={fit ? "min-w-0" : "shrink-0"} className={`${TEXT_ACTION} gap-2.5! ${fit ? "max-w-full min-w-0" : ""}`}>
-      <span aria-hidden className={`relative h-5 w-9 shrink-0 rounded-full transition-colors duration-150 ${on ? "bg-ink" : "bg-surface-2"}`}>
+      <span aria-hidden className={`relative h-[26px] w-[44px] shrink-0 rounded-full transition-colors duration-150 ${on ? "bg-[#34c759] dark:bg-[#30d158]" : "bg-surface-2"}`}>
         <motion.span
           initial={false}
-          animate={{ x: on ? 16 : 0 }}
+          animate={{ x: on ? 18 : 0 }}
           transition={SPRING}
-          className={`absolute left-[2px] top-[2px] size-4 rounded-full shadow-[0_1px_3px_rgba(0,0,0,0.3)] transition-colors duration-150 ${on ? "bg-canvas" : "bg-white"}`}
+          className="absolute left-[2px] top-[2px] size-[22px] rounded-full bg-white shadow-[0_2px_4px_rgba(0,0,0,0.2)]"
         />
       </span>
       {children}
@@ -4416,7 +4416,7 @@ function useGift() {
 // A screen's own full-width buttons, and the one it leads with: filled in
 // ink, as the welcome's Create is.
 const BIG = "h-[52px]! w-full rounded-full! text-[16px]!";
-const PRIMARY = "bg-ink! text-canvas!";
+const PRIMARY = "bg-accent! text-on-accent!";
 
 function GiftLanding({ secret, onCreate }) {
   const [have, setHave] = useState(false);
@@ -4635,7 +4635,7 @@ function BarAction({ icon, label, name, onClick, disabled, primary }) {
       disabled={disabled}
       aria-label={name}
       wrapperClassName="min-w-0 flex-1"
-      className={`h-auto! w-full flex-col! gap-1! px-1! py-2! text-[12px]! font-normal! ${primary ? "bg-ink! text-canvas!" : ""}`}
+      className={`h-auto! w-full flex-col! gap-1! px-1! py-2! text-[12px]! font-normal! ${primary ? "bg-accent! text-on-accent!" : ""}`}
     >
       <Icon path={icon} className="size-[20px]" />
       <span className="w-full truncate text-center">{label}</span>
@@ -4712,8 +4712,8 @@ function HistoryRow({ ref, icon, title, meta, right, label, current, muted, open
     <>
       {icon && <span className={`transition-opacity ${muted ? "opacity-60" : ""}`}>{icon}</span>}
       <div className="min-w-0 flex-1">
-        <div className={`truncate text-[15px] font-semibold transition-opacity ${muted ? "opacity-60" : ""}`}>{title}</div>
-        <div className={`truncate text-[13px] text-muted transition-opacity ${muted ? "opacity-80" : ""}`}>{meta || " "}</div>
+        <div className={`truncate text-[16px] font-semibold tracking-[-0.01em] transition-opacity ${muted ? "opacity-60" : ""}`}>{title}</div>
+        <div className={`truncate text-[14px] text-muted transition-opacity ${muted ? "opacity-80" : ""}`}>{meta || " "}</div>
       </div>
       <div className={`shrink-0 text-right tabular-nums transition-opacity ${muted ? "opacity-60" : ""}`}>{right}</div>
     </>
@@ -4745,7 +4745,8 @@ function HistoryRow({ ref, icon, title, meta, right, label, current, muted, open
       animate={{ opacity: 1, height: "auto", transition: { height: SPRING, opacity: IN }, transitionEnd: { overflow: "visible" } }}
       exit={{ opacity: 0, height: 0, overflow: "hidden", transition: { height: SPRING, opacity: OUT } }}
       // Rows with an icon are told apart by it, and need no line between.
-      className={icon ? "" : "border-b border-hair last:border-b-0"}
+      // Their line starts past the icon, as an inset grouped list's does.
+      className={icon ? "relative after:absolute after:bottom-0 after:left-[68px] after:right-0 after:h-px after:bg-hair last:after:hidden" : "border-b border-hair last:border-b-0"}
     >
       {expandable ? (
         <button
@@ -4754,13 +4755,13 @@ function HistoryRow({ ref, icon, title, meta, right, label, current, muted, open
           aria-expanded={open}
           aria-label={label}
           aria-current={current ? "true" : undefined}
-          className={`flex w-full select-none justify-between gap-3 py-3 text-left outline-none focus-visible:bg-ink/5 active:bg-ink/5 ${icon ? "items-center rounded-2xl px-3" : "items-start px-3.5"}`}
+          className={`flex w-full select-none justify-between gap-3 py-3 text-left outline-none focus-visible:bg-ink/5 active:bg-ink/5 ${icon ? "items-center px-4" : "items-start px-3.5"}`}
           style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}
         >
           {content}
         </button>
       ) : (
-        <div className={`flex justify-between gap-3 py-3 ${icon ? "items-center px-3" : "items-start px-3.5"}`}>{content}</div>
+        <div className={`flex justify-between gap-3 py-3 ${icon ? "items-center px-4" : "items-start px-3.5"}`}>{content}</div>
       )}
       <AnimatePresence initial={false}>
         {expandable && open && (
@@ -4802,8 +4803,8 @@ function HistoryRow({ ref, icon, title, meta, right, label, current, muted, open
 const SEND_ICON = "M120-160v-640l760 320-760 320Zm80-120 474-200-474-200v140l240 60-240 60v140Zm0 0v-400 400Z";
 const UNLOCK_ICON = "M240-640h360v-80q0-50-35-85t-85-35q-50 0-85 35t-35 85h-80q0-83 58.5-141.5T480-920q83 0 141.5 58.5T680-720v80h40q33 0 56.5 23.5T800-560v400q0 33-23.5 56.5T720-80H240q-33 0-56.5-23.5T160-160v-400q0-33 23.5-56.5T240-640Zm0 480h480v-400H240v400Zm240-120q33 0 56.5-23.5T560-360q0-33-23.5-56.5T480-440q-33 0-56.5 23.5T400-360q0 33 23.5 56.5T480-280ZM240-160v-400 400Z";
 
-const amountOf = (text, tone = "") => <div className={`text-[15px] font-semibold ${tone}`}>{text}</div>;
-const subOf = (text, tone = "") => <div className={`text-[13px] ${tone || "text-muted"}`}>{text}</div>;
+const amountOf = (text, tone = "") => <div className={`text-[16px] font-semibold tracking-[-0.01em] ${tone}`}>{text}</div>;
+const subOf = (text, tone = "") => <div className={`text-[14px] ${tone || "text-muted"}`}>{text}</div>;
 
 // A request asked: Show QR opens it on Request, and Remove takes it off the
 // list (a payment to it still arrives).

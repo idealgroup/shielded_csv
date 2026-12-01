@@ -246,8 +246,8 @@ export function SlideToConfirm({
       ref={trackRef}
       onFocusCapture={(event) => setRinged(event.timeStamp - tabbedAt < 100)}
       onBlurCapture={() => setRinged(false)}
-      className={`relative h-[52px] w-full select-none overflow-hidden rounded-[26px] bg-surface p-1 transition-[box-shadow] duration-150 ${
-        ringed ? "ring-2 ring-accent" : ""
+      className={`relative h-[52px] w-full select-none overflow-hidden rounded-[26px] bg-accent p-1 transition-[box-shadow] duration-150 ${
+        ringed ? "ring-2 ring-ink ring-offset-2 ring-offset-canvas" : ""
       } ${
         disabled ? "opacity-50" : ""
       } ${className}`}
@@ -255,7 +255,7 @@ export function SlideToConfirm({
       <motion.div
         aria-hidden
         style={{ x: fill, opacity: fillShown }}
-        className="absolute inset-0 rounded-[26px] bg-accent-soft"
+        className="absolute inset-0 rounded-[26px] bg-[rgb(120_40_0/0.22)]"
       />
 
       <span
@@ -270,7 +270,7 @@ export function SlideToConfirm({
         >
           <motion.span
             style={{ opacity: hint }}
-            className="block text-ink"
+            className="block text-on-accent"
           >
             {label}
           </motion.span>
@@ -279,7 +279,7 @@ export function SlideToConfirm({
           initial={false}
           animate={{ opacity: confirmed ? 1 : 0 }}
           transition={fade}
-          className="col-start-1 row-start-1 text-ink"
+          className="col-start-1 row-start-1 text-on-accent"
         >
           {confirmedLabel}
         </motion.span>
@@ -288,7 +288,7 @@ export function SlideToConfirm({
       <motion.button
         {...knobProps}
         aria-describedby={hintId}
-        className={`relative z-10 grid h-full place-items-center rounded-full bg-ink text-canvas shadow-[0_1px_4px_rgba(0,0,0,0.18)] outline-none ${
+        className={`relative z-10 grid h-full place-items-center rounded-full bg-white text-accent shadow-[0_1px_3px_rgba(46,23,0,0.3)] outline-none ${
           disabled || confirmed
             ? "cursor-default"
             : "cursor-grab active:cursor-grabbing"
