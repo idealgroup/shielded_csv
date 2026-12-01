@@ -355,7 +355,7 @@ test("a given gift's link is offered only on the network it was made on", async 
 test("the boot's own reloads put the opened link back first, and the landing keeps its gift where it shows", () => {
   // The link is taken out of the address bar at boot; a reload the boot asks
   // for itself (an unused wallet's mark settled) reads it again.
-  assert.match(main, /const openedHref = location\.href;[\s\S]*let pendingProtocolPayment = protocolPayload\(\);\s*\/\/[^\n]*\n\s*clearProtocolPayload\(/);
+  assert.match(main, /const openedHref = location\.href;[\s\S]*let pendingProtocolPayment = protocolPayload\(\);[\s\S]*?let pendingProtocolContact = [^\n]*\n\s*\/\/[^\n]*\n\s*clearProtocolPayload\(/);
   assert.match(main, /const loadAgain = \(\) => \{\s*try \{ history\.replaceState\(null, "", openedHref\); \} catch \{\}\s*location\.reload\(\);/);
   assert.match(main, /if \(!unused\) return wallet\.unlockStored\(\);\s*if \(!wallet\.hasTakenWallet\(\)\) loadAgain\(\);/);
   // Where the copy of the mark cannot be written, the boot does not load
@@ -379,7 +379,7 @@ test("a gift link whose secret this tab cannot keep stays in the address bar unt
   context.sessionStorage = { setItem() {}, removeItem() {} };
   assert.equal(context.keep(SECRET_A), true);
   // The boot takes the gift out of the address bar only where it was kept.
-  assert.match(main, /clearProtocolPayload\(giftKept \? \["pay", "gift"\] : \["pay"\]\);/);
+  assert.match(main, /clearProtocolPayload\(giftKept \? \["pay", "gift", "contact"\] : \["pay", "contact"\]\);/);
   // And a request's payload only, where `keys` says so.
   const clearStart = main.indexOf("function clearProtocolPayload(");
   const clearEnd = main.indexOf("function registerProtocolHandler", clearStart);
