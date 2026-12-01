@@ -1,0 +1,10 @@
+[Unit]
+Description=Glass Coins staging: refresh the captcha's address lists daily
+
+[Timer]
+OnCalendar=daily
+OnActiveSec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

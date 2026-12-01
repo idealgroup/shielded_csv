@@ -4,7 +4,7 @@ import http from "node:http";
 import { once } from "node:events";
 import test from "node:test";
 import { createChallenge, solveChallenge } from "altcha-lib";
-import { deriveKey } from "altcha-lib/algorithms/pbkdf2";
+import { deriveKey } from "../client/src/argon2-key.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -19,7 +19,7 @@ async function app(t, welcomeUrl) {
   const cwd = await mkdtemp(path.join(tmpdir(), "glass-welcome-test-"));
   const child = spawn(process.execPath, [fileURLToPath(new URL("../server.js", import.meta.url))], {
     cwd,
-    env: { HOST: "127.0.0.1", PORT: String(port), FAUCET_WELCOME_URL: welcomeUrl ?? "", CAPTCHA_HMAC_KEY: "welcome-test-key" },
+    env: { HOST: "127.0.0.1", PORT: String(port), FAUCET_WELCOME_URL: welcomeUrl ?? "", CAPTCHA_HMAC_KEY: "welcome-test-key", CAPTCHA_MEMORY: "8" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   t.after(async () => {
@@ -47,15 +47,21 @@ test("unconfigured welcomes disable retries without spending creates", async t =
   const call = await app(t);
   assert.deepEqual(await call("/welcome-retry"), { enabled: false });
   assert.deepEqual(await call("/welcome-retry", { request: "saved" }), { welcome: false, error: "disabled" });
-  for (let i = 0; i < 3; i++) assert.equal((await call("/create", {})).challenge, undefined);
+  assert.equal((await call("/create", {})).challenge, undefined);
   assert.ok((await call("/create", {})).challenge);
 });
 
-test("retry challenges leave all three free creates available", async t => {
+test("retry challenges leave the free create available", async t => {
   const call = await app(t, "http://127.0.0.1:1/welcome");
   assert.deepEqual(await call("/welcome-retry"), { enabled: true });
   for (let i = 0; i < 5; i++) assert.ok((await call("/welcome-retry", { request: "saved" })).challenge);
-  for (let i = 0; i < 3; i++) assert.equal((await call("/create", {})).challenge, undefined);
+  assert.equal((await call("/create", { request: "first" })).challenge, undefined);
+  // That create's welcome was refused (no listener), so it paid nothing and
+  // did not count: another wallet's is free too.
+  assert.equal((await call("/create", { request: "second" })).challenge, undefined);
+  // One with no request at all is a welcome the faucet cannot pay: it
+  // counts, so sending garbage costs work.
+  assert.equal((await call("/create", {})).challenge, undefined);
   assert.ok((await call("/create", {})).challenge);
 });
 
@@ -68,9 +74,10 @@ test("invalid retry bodies are refused before asking for proof of work", async t
 
 // A cheap challenge signed with this test app's key exercises real verification
 // and nonce accounting without spending production-scale proof-of-work in tests.
+// It is signed for the top level, so it meets whatever level is required.
 async function solved() {
-  const challenge = await createChallenge({ algorithm: "PBKDF2/SHA-256", cost: 1,
-    counter: 0, deriveKey, hmacSignatureSecret: "welcome-test-key" });
+  const challenge = await createChallenge({ algorithm: "ARGON2ID", cost: 1, memoryCost: 8,
+    counter: 0, deriveKey, data: { level: 10 }, hmacSignatureSecret: "welcome-test-key" });
   const solution = await solveChallenge({ challenge, deriveKey });
   assert.ok(solution);
   return { challenge, solution };

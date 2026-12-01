@@ -174,7 +174,7 @@ jobs:
           npm ci
           npm run build
           npm prune --omit=dev
-          tar czf ../app-staging.tar.gz dist server.js create-handler.js package.json package-lock.json node_modules
+          tar czf ../app-staging.tar.gz dist server.js create-handler.js derive-pool.js derive-worker.js ip-intel.js ip-intel-update.mjs client/src/argon2-key.js package.json package-lock.json node_modules
           sed -i -e "s#DEPLOY_HOST#$DEPLOY_HOST#g" -e "s#FAUCET_HOST#$FAUCET_HOST#g" \
             ../deploy/staging/glass_coins.toml ../deploy/staging/site.caddy
 
@@ -191,6 +191,7 @@ jobs:
             deploy/staging/glass-faucet-test-node.service deploy/staging/glass-faucet-test-faucet.service \
             deploy/staging/glass-faucet-test-app.service deploy/staging/glass-faucet-test-xstandin.service \
             deploy/staging/glass-faucet-test-lightning.service \
+            deploy/staging/glass-faucet-test-ip-intel.service deploy/staging/glass-faucet-test-ip-intel.timer \
             deploy/staging/reserve-marker.sh deploy/staging/restart-node.sh \
             "deploy:$stage/"
 
@@ -214,9 +215,10 @@ jobs:
             install -d /opt/glass-faucet-test
             install -m 755 "$stage/glass" /opt/glass-faucet-test/glass
             install -m 644 "$stage/glass_coins.toml" /opt/glass-faucet-test/glass_coins.toml
-            for name in node faucet app xstandin lightning; do
+            for name in node faucet app xstandin lightning ip-intel; do
               install -m 644 "$stage/glass-faucet-test-$name.service" "/etc/systemd/system/glass-faucet-test-$name.service"
             done
+            install -m 644 "$stage/glass-faucet-test-ip-intel.timer" /etc/systemd/system/glass-faucet-test-ip-intel.timer
             # The node unit sets its state directory itself; a drop-in that
             # did so before the unit was tracked is no longer needed.
             rm -rf /etc/systemd/system/glass-faucet-test-node.service.d
@@ -243,6 +245,7 @@ jobs:
             tar xzf "$stage/app-staging.tar.gz" --no-same-owner -C /opt/glass-faucet-test/app.new
             rm -rf /opt/glass-faucet-test/app
             mv /opt/glass-faucet-test/app.new /opt/glass-faucet-test/app
+            systemctl enable --now glass-faucet-test-ip-intel.timer
             systemctl enable glass-faucet-test-app
             systemctl restart glass-faucet-test-app
             for _ in $(seq 30); do

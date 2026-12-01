@@ -7,13 +7,14 @@
 // serves dist/ the same way would do for the app without either.
 import dotenv from "dotenv";
 dotenv.config({ path: ".env.local" });
-import { CappedMap, createChallenge, randomInt, verifySolution } from "altcha-lib";
-import { deriveKey } from "altcha-lib/algorithms/pbkdf2";
+import { createChallenge, randomInt, verifySolution } from "altcha-lib";
+import { derivePool } from "./derive-pool.js";
 import crypto from "node:crypto";
 import { isIP } from "node:net";
 import http from "node:http";
 import https from "node:https";
-import { createAdmissionHandler, json } from "./create-handler.js";
+import { MAX_LEVEL, busy, challengeLimiter, createAdmissionHandler, json } from "./create-handler.js";
+import { watchIntel } from "./ip-intel.js";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -85,9 +86,14 @@ for (const signal of ["SIGTERM", "SIGINT"]) {
 const CAPTCHA_KEY = process.env.CAPTCHA_HMAC_KEY || crypto.randomBytes(32).toString("hex");
 // Status proofs cannot authorize creation/recovery, or vice versa.
 const STATUS_CAPTCHA_KEY = crypto.createHmac("sha256", CAPTCHA_KEY).update("welcome-status").digest("hex");
-// The challenges solved, by nonce, so none counts twice. A challenge expires
-// after ten minutes; beyond 10 000 the oldest are forgotten.
-const solved = new CappedMap({ maxSize: 10_000 });
+// Each challenge carries its key's signature under a key of its own, so a
+// solution is checked by that signature and not by deriving the key again.
+const keySecret = (secret) => crypto.createHmac("sha256", secret).update("derived-key").digest("hex");
+// The challenges solved, by nonce, so none counts twice, each kept until its
+// challenge expires. A full store admits no more solutions rather than
+// forget one that could still be replayed.
+const solved = new Map();
+const MAX_SOLVED = 200_000;
 // Keep status nonces until every challenge this process could have issued
 // for them has expired. A full cache refuses reads rather than permitting
 // an unexpired proof to be replayed after eviction.
@@ -109,15 +115,25 @@ function statusClientKey(address) {
   const prefix = [...left, ...Array(zeros).fill("0"), ...right].slice(0, 4);
   return `${prefix.map(group => parseInt(group, 16).toString(16)).join(":")}::/64`;
 }
-function statusClient(req) {
+function statusAddress(req) {
   const peer = req.socket.remoteAddress;
   // Only the explicitly trusted local reverse proxy can supply a client IP.
   // Caddy appends the actual peer as the last forwarded address.
   if (process.env.TRUST_PROXY === "loopback" && ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(peer)) {
     const forwarded = req.headers["x-forwarded-for"]?.split(",").at(-1)?.trim();
-    if (isIP(forwarded ?? "")) return statusClientKey(forwarded);
+    if (isIP(forwarded ?? "")) return forwarded;
   }
-  return statusClientKey(peer);
+  return peer;
+}
+const statusClient = (req) => statusClientKey(statusAddress(req));
+// Lookup challenges cost a derivation too, so each client may be made only
+// so many (create-handler.js).
+const statusChallengeWait = challengeLimiter();
+async function statusChallenge(req, res, data) {
+  if (overloaded()) return busy(res, 2);
+  const wait = statusChallengeWait(statusAddress(req), Date.now());
+  if (wait) return busy(res, wait);
+  return json(res, 200, { challenge: await captchaChallenge(STATUS_CAPTCHA_KEY, data) });
 }
 function statusHasCapacity(client, res) {
   const now = Date.now();
@@ -169,23 +185,55 @@ async function verifiedSolution(payload, secret) {
     solution: payload.solution,
     deriveKey,
     hmacSignatureSecret: secret,
+    hmacKeySignatureSecret: keySecret(secret),
   }).catch(() => ({ verified: false }));
   return verified;
 }
 
 async function solvedOnce(payload) {
-  return await verifiedSolution(payload, CAPTCHA_KEY) && solved.setIfAbsent(payload.challenge.parameters.nonce, true);
+  if (!(await verifiedSolution(payload, CAPTCHA_KEY))) return false;
+  const { nonce, expiresAt } = payload.challenge.parameters;
+  const now = Date.now() / 1000;
+  for (const [old, expires] of solved) if (expires < now) solved.delete(old);
+  if (solved.has(nonce) || solved.size >= MAX_SOLVED) return false;
+  solved.set(nonce, expiresAt);
+  return true;
 }
 
-const captchaChallenge = (secret = CAPTCHA_KEY, data) => createChallenge({
-  algorithm: "PBKDF2/SHA-256",
-  cost: 1000,
-  counter: randomInt(4000, 2000),
-  deriveKey,
-  expiresAt: new Date(Date.now() + 600_000),
-  hmacSignatureSecret: secret,
-  data,
-});
+// The solver's work at level L (from 1) is a counter drawn from
+// [base, 2·base]·2^(L−1), walked from 0, each step one Argon2id derivation
+// of CAPTCHA_MEMORY KiB (16 MiB: about 27 ms on a desktop core, in the
+// browser as here): about 0.6 s at level 1, doubling per level. Checking a
+// solution costs no derivation (the key's signature), and making a
+// challenge one, on two threads of their own (derive-pool.js), so a flood
+// of requests for challenges never holds up the rest of the server, and
+// each client may ask for only so many (create-handler.js,
+// `challengeLimiter`). The challenge lives ten minutes, or sixteen times a
+// desktop's expected solve once that is longer, for slow phones.
+// CAPTCHA_COUNTER and CAPTCHA_MEMORY make it small for tests.
+const BASE_COUNTER = Number(process.env.CAPTCHA_COUNTER) || 15;
+const MEMORY = Number(process.env.CAPTCHA_MEMORY) || 16_384;
+const DERIVATION_MS = 27 * MEMORY / 16_384;
+const deriveKey = derivePool(2);
+// About two seconds of the pool's work (two threads, 27 ms a key): with more
+// waiting, a new request is told to come back (`busy`) instead of waiting
+// past its client's timeout.
+const overloaded = () => deriveKey.pending() >= 150;
+const captchaChallenge = (secret = CAPTCHA_KEY, data, level = 1) => {
+  const scale = 2 ** (Math.min(Math.max(level, 1), MAX_LEVEL) - 1);
+  const expected = 1.5 * BASE_COUNTER * scale * DERIVATION_MS;
+  return createChallenge({
+    algorithm: "ARGON2ID",
+    cost: 1,
+    memoryCost: MEMORY,
+    counter: randomInt(2 * BASE_COUNTER * scale, BASE_COUNTER * scale),
+    deriveKey,
+    expiresAt: new Date(Date.now() + Math.max(600_000, 16 * expected)),
+    hmacSignatureSecret: secret,
+    hmacKeySignatureSecret: keySecret(secret),
+    data,
+  });
+};
 
 // Keep listener refusal classes, never arbitrary response text. The app can
 // distinguish invalid/configuration errors from capacity that must change.
@@ -202,11 +250,14 @@ async function welcome(request) {
     const answer = await res.json().catch(() => null);
     if (res.ok) {
       const receipt = { welcome: true, ...(["new", "pending", "redelivering"].includes(answer?.payment_status) ? { payment_status: answer.payment_status } : {}) };
-      return { ...receipt, ...paymentTargets(answer) };
+      // `queued`, the faucet's backlog, stays with the admission handler.
+      return { ...receipt, ...paymentTargets(answer), ...(Number.isInteger(answer?.queued) ? { queued: answer.queued } : {}) };
     }
     const error = ["empty", "full", "request"].includes(answer?.error)
       ? answer.error : "unavailable";
-    return { welcome: false, error };
+    // A full recovery queue says nothing of the welcome queue: the admission
+    // handler keeps `recovery`, and does not read it as a backlog.
+    return { welcome: false, error, ...(error === "full" && answer?.recovery === true ? { recovery: true } : {}) };
   } catch {
     return { welcome: false, error: "unavailable" };
   }
@@ -232,13 +283,13 @@ async function welcomeStatus(req, res) {
   if (!statusHasCapacity(client, res)) return;
   const data = { request: crypto.createHash("sha256").update(body.request).digest("hex") };
   if (body.challenge?.parameters?.data?.request !== data.request || !(await verifiedSolution(body, STATUS_CAPTCHA_KEY))) {
-    return json(res, 200, { challenge: await captchaChallenge(STATUS_CAPTCHA_KEY, data) });
+    return statusChallenge(req, res, data);
   }
   // Verification yields. Reserve the nonce before any lookup, checking
   // capacity again so concurrent solutions cannot overfill this bound.
   if (!statusHasCapacity(client, res)) return;
   const nonce = body.challenge.parameters.nonce;
-  if (statusSolved.has(nonce)) return json(res, 200, { challenge: await captchaChallenge(STATUS_CAPTCHA_KEY, data) });
+  if (statusSolved.has(nonce)) return statusChallenge(req, res, data);
   statusSolved.set(nonce, { expires: Date.now() + 600_000, client });
   statusClients.set(client, (statusClients.get(client) ?? 0) + 1);
   try {
@@ -263,7 +314,11 @@ const create = createAdmissionHandler({
   welcomeEnabled: Boolean(WELCOME_URL),
   solvedOnce,
   welcome,
-  createChallenge: () => captchaChallenge(),
+  createChallenge: (level) => captchaChallenge(CAPTCHA_KEY, { level }, level),
+  trustProxy: process.env.TRUST_PROXY === "loopback",
+  overloaded,
+  // Hosting, VPN and Tor addresses (ip-intel-update.mjs writes the file).
+  ...(process.env.IP_INTEL_FILE ? { intel: watchIntel(process.env.IP_INTEL_FILE) } : {}),
 });
 
 // Static file serving: hashed files under assets/ are cached for good,

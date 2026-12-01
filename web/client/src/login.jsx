@@ -34,7 +34,13 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
     setError("");
     setBusy(true);
     try {
-      setChallenge((await onCreate(challenge && (await onSolve(challenge)))) ?? null);
+      // A challenge that could not be solved (it expired, or a worker
+      // failed) is dropped, so the next tap asks the server for a fresh one.
+      const solved = challenge && (await onSolve(challenge).catch((e) => {
+        setChallenge(null);
+        throw e;
+      }));
+      setChallenge((await onCreate(solved)) ?? null);
     } catch (e) {
       setError(e.message);
     }

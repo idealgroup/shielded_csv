@@ -481,8 +481,12 @@ pub enum Unwelcome {
     Request,
     /// The faucet holds less than a welcome.
     Empty,
-    /// [`MAX_WELCOMES`] welcomes or proof-recovery addresses are queued already.
+    /// [`MAX_WELCOMES`] welcomes are queued already.
     Full,
+    /// [`MAX_WELCOMES`] proof-recovery addresses are queued already: the
+    /// welcome queue may be short, so the app's server does not read this as
+    /// a backlog of new welcomes.
+    RecoveryFull,
 }
 
 /// Whether `request` names exactly `courier`, the one this process is
@@ -614,7 +618,7 @@ impl Welcomes {
             return Ok(());
         }
         if self.redeliver.len() >= MAX_WELCOMES {
-            return Err(Unwelcome::Full);
+            return Err(Unwelcome::RecoveryFull);
         }
         // Queueing spends neither an attempt nor the execution deadline.
         self.recovery_due.insert(address, RecoveryInstant::now());
@@ -2634,6 +2638,13 @@ async fn welcome(State(faucet): State<Arc<Faucet>>, Json(body): Json<WelcomeBody
         Ok(receipt) => {
             return (StatusCode::ACCEPTED, Json(receipt)).into_response();
         }
+        Err(Unwelcome::RecoveryFull) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "error": "full", "recovery": true })),
+            )
+                .into_response();
+        }
         Err(Unwelcome::Request) => (StatusCode::BAD_REQUEST, "request"),
         Err(Unwelcome::Empty) => (StatusCode::SERVICE_UNAVAILABLE, "empty"),
         Err(Unwelcome::Full) => (StatusCode::SERVICE_UNAVAILABLE, "full"),
@@ -3181,7 +3192,10 @@ mod tests {
             address[..8].copy_from_slice(&(n as u64).to_le_bytes());
             welcomes.request_recovery(address).unwrap();
         }
-        assert_eq!(welcomes.request_recovery([255; 32]), Err(Unwelcome::Full));
+        assert_eq!(
+            welcomes.request_recovery([255; 32]),
+            Err(Unwelcome::RecoveryFull)
+        );
         for address in welcomes.redeliver.keys() {
             welcomes
                 .recovery_started

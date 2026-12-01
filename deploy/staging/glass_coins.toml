@@ -180,7 +180,7 @@ courier = "https://DEPLOY_HOST/courier"
 # Welcomes for the wallets the app's server lets be made (FAUCET_WELCOME_URL
 # in glass-faucet-test-app.service); loopback only, not proxied.
 welcome_addr = "127.0.0.1:9541"
-welcome_amount = 5
+welcome_amount = 2
 amount = 230
 first_amount = 800
 campaign_start = "2026-11-28"

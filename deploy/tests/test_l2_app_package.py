@@ -22,7 +22,9 @@ class L2AppPackage(unittest.TestCase):
             source = base / 'web'; source.mkdir()
             # Real runtime source and metadata; the browser bundle is irrelevant
             # to server module loading, so use a small static network document.
-            for name in ['server.js', 'create-handler.js', 'package.json', 'package-lock.json']:
+            (source / 'client/src').mkdir(parents=True)
+            for name in ['server.js', 'create-handler.js', 'derive-pool.js', 'derive-worker.js', 'ip-intel.js', 'ip-intel-update.mjs',
+                         'client/src/argon2-key.js', 'package.json', 'package-lock.json']:
                 shutil.copy2(ROOT / 'web' / name, source / name)
             (source / 'dist').mkdir()
             network = {'sequencing': 'validator', 'publisher': 'fixture-only'}
@@ -35,17 +37,14 @@ class L2AppPackage(unittest.TestCase):
             (dotenv / 'package.json').write_text(json.dumps({'type': 'module', 'exports': './index.js'}))
             (dotenv / 'index.js').write_text('export default { config() {} };\n')
             altcha = modules / 'altcha-lib'; altcha.mkdir()
-            (altcha / 'package.json').write_text(json.dumps({'type': 'module', 'exports': {
-                '.': './index.js', './algorithms/pbkdf2': './pbkdf2.js',
-            }}))
-            (altcha / 'index.js').write_text('''export class CappedMap extends Map {
-  constructor() { super(); }
-}
-export const createChallenge = () => { throw new Error('unexpected crypto operation'); };
+            (altcha / 'package.json').write_text(json.dumps({'type': 'module', 'exports': {'.': './index.js'}}))
+            (altcha / 'index.js').write_text('''export const createChallenge = () => { throw new Error('unexpected crypto operation'); };
 export const randomInt = createChallenge;
 export const verifySolution = createChallenge;
 ''')
-            (altcha / 'pbkdf2.js').write_text("export const deriveKey = () => { throw new Error('unexpected crypto operation'); };\n")
+            hashwasm = modules / 'hash-wasm'; hashwasm.mkdir()
+            (hashwasm / 'package.json').write_text(json.dumps({'type': 'module', 'exports': './index.js'}))
+            (hashwasm / 'index.js').write_text("export const argon2id = () => { throw new Error('unexpected crypto operation'); };\n")
             step = workflow_step('Build the web app for the validator-sequenced network', 'deploy-l2.yml')
             recipes = [line.strip() for line in step.splitlines()
                        if line.strip().startswith('tar ') and 'app-l2.tar.gz' in line]

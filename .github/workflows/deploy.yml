@@ -4,7 +4,7 @@
 # systemd services behind Caddy, which serves HTTPS on the bare IP with a
 # Let's Encrypt IP-address certificate: the app at the root and the node's
 # services under /publisher, /vrpc, /archive, /validator and /courier on the
-# same origin. The faucet pays each new web wallet ₿ 5 through a loopback
+# same origin. The faucet pays each new web wallet ₿ 2 through a loopback
 # listener. Social login and the separate faucet host are disabled unless
 # FAUCET_SOCIAL_ENABLED below is changed to "true".
 # The node goes first, so the browser wallet the app ships, built from the
@@ -149,7 +149,7 @@ jobs:
           cat client/network.json
           npm run build
           npm prune --omit=dev
-          tar czf ../app.tar.gz dist server.js create-handler.js package.json package-lock.json node_modules
+          tar czf ../app.tar.gz dist server.js create-handler.js derive-pool.js derive-worker.js ip-intel.js ip-intel-update.mjs client/src/argon2-key.js package.json package-lock.json node_modules
           sed -i 's#https://DEPLOY_HOST#https://${{ vars.DEPLOY_HOST }}#g' ../deploy/Caddyfile ../deploy/glass_coins.toml
           # The site's former address, if it had one, sends its visitors on:
           # a link or a bookmark to it would otherwise find an empty page.
@@ -244,7 +244,7 @@ jobs:
           scp -F "$RUNNER_TEMP/deploy-ssh/config" \
             target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service deploy/glasscoins-faucet.service node.env faucet.env \
             deploy/glasscoins-prune deploy/glasscoins-prune.service deploy/glasscoins-prune.timer deploy/install-node.sh \
-            app.tar.gz deploy/glasscoins-app.service deploy/caddy.service deploy/Caddyfile deploy/caddy-transaction.sh deploy/recover-l2-caddy.sh \
+            app.tar.gz deploy/glasscoins-app.service deploy/glasscoins-ip-intel.service deploy/glasscoins-ip-intel.timer deploy/caddy.service deploy/Caddyfile deploy/caddy-transaction.sh deploy/recover-l2-caddy.sh \
             "deploy:$stage/"
 
       # deploy/install-node.sh installs the binary, the config (with the
@@ -302,7 +302,10 @@ jobs:
             tar xzf "$stage/app.tar.gz" -C /opt/glasscoins/app
             chown -R glasscoins:glasscoins /opt/glasscoins/app
             install -m 644 "$stage/glasscoins-app.service" /etc/systemd/system/glasscoins-app.service
+            install -m 644 "$stage/glasscoins-ip-intel.service" /etc/systemd/system/glasscoins-ip-intel.service
+            install -m 644 "$stage/glasscoins-ip-intel.timer" /etc/systemd/system/glasscoins-ip-intel.timer
             systemctl daemon-reload
+            systemctl enable --now glasscoins-ip-intel.timer
             systemctl enable --now glasscoins-app
             systemctl restart glasscoins-app
             for _ in $(seq 30); do

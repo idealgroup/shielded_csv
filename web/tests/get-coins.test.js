@@ -60,6 +60,30 @@ test("payment inspection solves its lookup challenge without submitting a paymen
   assert.equal(calls.length, 2, "a rejected proof cannot start an unbounded challenge loop");
 });
 
+test("a lookup told the server is busy waits the time it names and asks again", async ({ mock }) => {
+  const coin = "cd".repeat(32);
+  let asked = 0;
+  mock.method(globalThis, "fetch", async () => {
+    asked++;
+    return asked === 1
+      ? { ok: false, status: 429, json: async () => ({ error: "busy", retry_after: 1 }) }
+      : { ok: true, status: 200, json: async () => ({ payment_coins: [coin] }) };
+  });
+  const started = performance.now();
+  assert.deepEqual(await inspectFaucetPayment("saved-request"), [coin]);
+  assert.equal(asked, 2);
+  assert.ok(performance.now() - started >= 990, "it waited the second it was told");
+  // Busy without end gives up rather than asking forever.
+  asked = 0;
+  mock.method(globalThis, "setTimeout", (resolve) => resolve());
+  mock.method(globalThis, "fetch", async () => {
+    asked++;
+    return { ok: false, status: 429, json: async () => ({ error: "busy", retry_after: 1 }) };
+  });
+  await assert.rejects(inspectFaucetPayment("saved-request"), /Could not check/);
+  assert.equal(asked, 11);
+});
+
 test("payment inspection follows the configured welcome API prefix", async ({ mock }) => {
   const code = transformSync(readFileSync(new URL("../client/src/captcha.js", import.meta.url), "utf8"), { format: "cjs" }).code;
   const calls = [], coin = "ab".repeat(32);

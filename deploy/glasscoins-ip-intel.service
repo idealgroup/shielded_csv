@@ -1,0 +1,15 @@
+[Unit]
+Description=Glass Coins: refresh the hosting, VPN and Tor address lists the app's captcha reads
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=glasscoins
+Group=glasscoins
+WorkingDirectory=/opt/glasscoins/app
+# The app reads it (IP_INTEL_FILE in glasscoins-app.service), again within a
+# minute of a change; a failed refresh leaves the last file in place. One
+# refused because the lists changed size too much is taken by deleting the
+# file and starting this unit again.
+ExecStart=/usr/bin/node ip-intel-update.mjs /var/lib/glasscoins/app/ip-intel.txt

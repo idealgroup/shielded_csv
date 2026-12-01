@@ -5,7 +5,7 @@ import { once } from "node:events";
 import test from "node:test";
 import crypto from "node:crypto";
 import { createChallenge, solveChallenge } from "altcha-lib";
-import { deriveKey } from "altcha-lib/algorithms/pbkdf2";
+import { deriveKey } from "../client/src/argon2-key.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -17,7 +17,7 @@ const requestData = request => ({ request: crypto.createHash("sha256").update(re
 
 // Use the real signature and proof verifier with cheap test-only work.
 async function proof(request, { secret = STATUS_KEY, expiresAt = new Date(Date.now() + 600_000) } = {}) {
-  const challenge = await createChallenge({ algorithm: "PBKDF2/SHA-256", cost: 1, counter: 0,
+  const challenge = await createChallenge({ algorithm: "ARGON2ID", cost: 1, memoryCost: 8, counter: 0,
     deriveKey, data: requestData(request), expiresAt, hmacSignatureSecret: secret });
   const solution = await solveChallenge({ challenge, deriveKey });
   assert.ok(solution);
@@ -32,7 +32,7 @@ async function app(t, welcomeUrl, { trustProxy = false } = {}) {
   await new Promise(resolve => reserve.close(resolve));
   const cwd = await mkdtemp(path.join(tmpdir(), "glass-welcome-status-test-"));
   const child = spawn(process.execPath, [fileURLToPath(new URL("../server.js", import.meta.url))], {
-    cwd, env: { HOST: "127.0.0.1", PORT: String(port), FAUCET_WELCOME_URL: welcomeUrl ?? "", CAPTCHA_HMAC_KEY: CAPTCHA_KEY,
+    cwd, env: { HOST: "127.0.0.1", PORT: String(port), FAUCET_WELCOME_URL: welcomeUrl ?? "", CAPTCHA_HMAC_KEY: CAPTCHA_KEY, CAPTCHA_MEMORY: "8",
       TRUST_PROXY: trustProxy ? "loopback" : "" },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -113,8 +113,11 @@ test("read-only welcome lookup requires fresh request-bound work and leaves crea
   assert.equal(answer.headers.get("access-control-allow-origin"), null);
   assert.deepEqual(answer.body, { payment_coins: [coin, other] });
   assert.deepEqual(upstream.calls, Array(5).fill({ path: "/private/welcome-status", body: { request: "saved-public-request" } }));
-  for (let i = 0; i < 3; i++) assert.equal((await call("/create", {})).body.challenge, undefined);
-  assert.ok((await call("/create", {})).body.challenge, "status inspection cannot spend or replenish free creates");
+  // Status inspection spends no admission: the first create is still free.
+  // One with no request is a welcome the faucet cannot pay, which counts all
+  // the same, so the next asks for work.
+  assert.equal((await call("/create", {})).body.challenge, undefined, "status inspection cannot spend admissions");
+  assert.ok((await call("/create", {})).body.challenge);
   assert.equal(upstream.calls.length, 5, "neither status lookup nor empty creates queue a welcome");
 
   for (const trustProxy of [false, true]) {
@@ -168,6 +171,20 @@ test("IPv6 clients share one lookup quota per /64 prefix", async t => {
   assert.equal((await lookup("mapped", "::ffff:198.51.100.7")).status, 200, "a mapped IPv4 address counts by address");
 });
 
+test("lookup challenges are made to one client only so fast", async t => {
+  const upstream = await listener(t, () => ({ body: { payment_coins: [] } }));
+  const call = await app(t, upstream.welcomeUrl, { trustProxy: true });
+  const ask = (request, address) => call("/welcome-status", { request },
+    { "Content-Type": "application/json", "X-Forwarded-For": address });
+  for (let i = 0; i < 20; i++) assert.ok((await ask(`ask-${i}`, "192.0.2.1")).body.challenge, `challenge ${i}`);
+  const refused = await ask("one-more", "192.0.2.1");
+  assert.equal(refused.status, 429);
+  assert.deepEqual(refused.body, { error: "busy", retry_after: 3 });
+  assert.equal(refused.headers.get("retry-after"), "3");
+  assert.ok((await ask("elsewhere", "198.51.100.1")).body.challenge, "another client still gets one");
+  assert.equal(upstream.calls.length, 0);
+});
+
 test("welcome lookup rejects invalid or oversized input before contacting the faucet", async t => {
   const upstream = await listener(t, () => ({ body: { payment_coins: [] } }));
   const call = await app(t, upstream.welcomeUrl);
@@ -217,5 +234,6 @@ test("unconfigured welcome lookup is unavailable without spending free creates",
   assert.equal(answer.status, 503);
   assert.equal(answer.headers.get("cache-control"), "no-store");
   assert.deepEqual(answer.body, { error: "disabled" });
-  for (let i = 0; i < 3; i++) assert.equal((await call("/create", {})).body.challenge, undefined);
+  assert.equal((await call("/create", {})).body.challenge, undefined);
+  assert.ok((await call("/create", {})).body.challenge, "only the first minting create is free");
 });
