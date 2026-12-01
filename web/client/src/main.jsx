@@ -3905,7 +3905,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         {shown === "to" && !start.withdraw && !settings && (
           <Slide key="to" dir={side} className="flex min-h-0 flex-1 flex-col gap-2">
             <BoxFrame view="pick">
-              <ContactRows
+              <ContactRows bottomDivider
                 contacts={contacts}
                 sent={book.sent}
                 empty={contacts.length === 0}
@@ -4747,7 +4747,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
             // The contacts to ask, the Faucet not among them: a tap asks one.
             <Slide key="ask" dir={turn} className="flex min-h-0 flex-1 flex-col gap-2">
               <BoxFrame view="ask">
-                <ContactRows
+                <ContactRows bottomDivider
                   contacts={book.contacts}
                   sent={book.sent}
                   empty={book.contacts.length === 0}
