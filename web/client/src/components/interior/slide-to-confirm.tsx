@@ -260,17 +260,17 @@ export function SlideToConfirm({
 
       <span
         aria-hidden
-        className="pointer-events-none absolute inset-0 grid place-items-center whitespace-nowrap text-[13px] font-medium"
+        className="pointer-events-none absolute inset-0 grid place-items-center whitespace-nowrap px-14 text-[13px] font-medium"
       >
         <motion.span
           initial={false}
           animate={{ opacity: confirmed ? 0 : 1 }}
           transition={fade}
-          className="col-start-1 row-start-1"
+          className="col-start-1 row-start-1 min-w-0 max-w-full"
         >
           <motion.span
             style={{ opacity: hint }}
-            className="block text-black dark:text-white"
+            className="block truncate text-black dark:text-white"
           >
             {label}
           </motion.span>

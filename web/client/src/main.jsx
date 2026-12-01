@@ -473,8 +473,8 @@ function standaloneEntry(text) {
   return /^bitcoin:/i.test(raw);
 }
 
-// A list editor's text as its entries: those finished by a line break or a
-// comma (`done`), and the one still being typed (`draft`).
+// A pasted text as its entries: those finished by a line break or a comma
+// (`done`), and the last (`draft`).
 function listParts(text) {
   const raw = String(text ?? "");
   if (standaloneEntry(raw)) return { done: [], draft: raw };
@@ -2146,11 +2146,9 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const [keyChanged, setKeyChanged] = useState(null);
   const contacts = book.contacts;
   const typedField = useRef(null);
-  // A request or list entered manually, or a pasted list being corrected.
+  // A withdrawal's address or invoice field, open, and what it holds.
   const [typing, setTyping] = useState(false);
   const [typed, setTyped] = useState("");
-  // Null means the editor is accepting either a single request or a list.
-  const [listErrors, setListErrors] = useState(null);
   const attempt = useRef(null);
   const reads = useRef(0);
   // The read that may still land as a list. A list is built from the draft
@@ -2599,8 +2597,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       setTyping(false);
     }
   }, [mode]);
-  // The field is focused as it opens: a paste focuses it in the tap itself,
-  // for iOS's keyboard; a list's errors reopen it after the read.
+  // The field is focused as it opens.
   useEffect(() => {
     if (typing) typedField.current?.focus({ preventScroll: true });
   }, [typing]);
@@ -2613,7 +2610,6 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       setRecipientError("");
       setSendError("");
       setTyped("");
-      setListErrors(null);
       setTyping(true);
     });
     typedField.current?.focus({ preventScroll: true });
@@ -2634,8 +2630,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       if (start.withdraw) return openEditor();
       return setRecipientError(readable ? "Nothing to paste: copy a payment request first" : "Could not read the clipboard");
     }
-    setTyped(text);
-    submitRequests(text, { pasted: true });
+    submitRequests(text);
   };
 
   // Check the payee on the pad: false, with the reason shown, when it
@@ -2644,7 +2639,9 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // or decided in a wallet other than Send's (a draft kept from another).
   const undecided = (r) => !!r && !r.withdraw && (!("payee" in r) || !sameView(r.view, sendView));
   const deciding = undecided(recipient) || (many && payments.some((p, i) => i !== at && undecided(p.recipient)));
-  const ready = (together = many) => {
+  // `amountless`: a payee still at ₿ 0 may stay so (another is added or
+  // put on the pad meanwhile); the slide waits for every amount.
+  const ready = (together = many, { amountless = false } = {}) => {
     if (reading || deciding) {
       shake();
       return false;
@@ -2659,7 +2656,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       setRecipientError(recipientError || "Enter a payment request");
       return false;
     }
-    if (!sats) {
+    if (!sats && !amountless) {
       setStatus("Choose an amount");
       shake();
       return false;
@@ -2837,12 +2834,10 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     }
   };
 
-  // `pasted`: taken from the clipboard by Paste, with no field open; a
-  // single request that does not read is said in the box it was pasted
-  // from, not put in a field to correct.
-  const submitRequests = async (text, { editingList = false, pasted = false } = {}) => {
+  // What Paste took from the clipboard: a request, or a list of them.
+  const submitRequests = async (text) => {
     const read = ++reads.current;
-    // One request to an entry, numbered as the editor lists them.
+    // One request to an entry, numbered as pasted.
     const entries = (source) => {
       const { done, draft } = listParts(source);
       return [...done, draft.trim()].filter(Boolean).map((value, n) => ({ value, line: n + 1 }));
@@ -2861,24 +2856,16 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         lines = entries(text);
       }
     }
-    const single = async () => {
+    if (lines.length < 2) {
       listRead.current = null;
-      setListErrors(null);
-      setTyping(false);
-      // The entry itself: a comma or line break typed after it is no part of it.
-      const resolved = await resolve(lines[0]?.value ?? "", { read });
-      if (resolved === false && read === reads.current && !pasted) {
-        setListErrors(editingList ? [] : null);
-        setTyping(true);
-      }
-    };
-    if (!editingList && lines.length < 2) return single();
+      // The entry itself: a comma or line break after it is no part of it.
+      return resolve(lines[0]?.value ?? "", { read });
+    }
 
     listRead.current = read;
     setReading(true);
     setRecipientError("");
     setSendError("");
-    setListErrors([]);
     const existing = payments.filter((p, i) => i !== at && p.recipient);
     const seen = new Set(existing.map((p) => p.recipient.address));
     const unread = (line) => ({ line, error: "Use a Glass payment request", unread: true });
@@ -2897,12 +2884,6 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     };
     const parsed = await Promise.all(lines.map(({ value, line }) => row(ordinaryListRequest(value), line)));
     if (read !== reads.current) return;
-    // A list corrected down to one line that is no ordinary request is
-    // read as a request entered on its own would be: a gift or withdrawal
-    // destination. One that does not read comes back to the field, still as
-    // a list being corrected: the next attempt is checked against the
-    // draft, and its text is kept if it fails too.
-    if (parsed.length === 1 && parsed[0].unread) return single();
     setReading(false);
 
     const errors = [];
@@ -2911,19 +2892,10 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       else if (seen.has(row.recipient.address)) errors.push({ entry: row.line, message: "Duplicate recipient" });
       else seen.add(row.recipient.address);
     }
-    // A pasted list with entries that do not read says which, in the top
-    // box; one typed opens the field with the list where a payee is chosen,
-    // to be corrected.
-    if (errors.length && pasted) {
-      setListErrors(null);
-      setRecipientError(errors.map(({ entry, message }) => `Entry ${entry}: ${message}`).join(" · "));
-      return;
-    }
+    // A list with entries that do not read says which, in the top box, and
+    // adds none of it.
     if (errors.length) {
-      setTyped(text);
-      setListErrors(errors);
-      setTyping(true);
-      move("to");
+      setRecipientError(errors.map(({ entry, message }) => `Entry ${entry}: ${message}`).join(" · "));
       return;
     }
 
@@ -2931,25 +2903,13 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     const imported = parsed.map(({ address, recipient, amount }) => ({
       ...fresh(), address, recipient, amount, kept: amount > 0, pasted: true,
     }));
-    setTyping(false);
     show(existing.length + imported.length - 1, [...existing, ...imported]);
     for (const p of imported) decide(p.address, p.recipient, { id: p.id });
   };
 
-  // The request editor: each entry finished by a comma or a line break is
-  // shown as a bubble that can be removed, with the one being typed after
-  // them. `typed` stays the whole text, one entry to a line.
-  const { done: entered, draft: entering } = listParts(typed);
-  const editEntries = (entries, draft) => {
-    cancelRead();
-    setTyped([...entries, draft].join("\n"));
-    setRecipientError("");
-    setListErrors((errors) => errors && []);
-  };
-
   // +: the payment on the pad is kept, and a new one is begun.
   const addAnother = () => {
-    if (!ready(true)) return;
+    if (!ready(true, { amountless: true })) return;
     const list = [...withPad(true), fresh()];
     show(list.length - 1, list);
   };
@@ -2965,7 +2925,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         show(i, withPad(sats > 0));
         return;
       }
-      if (!ready(true)) return;
+      if (!ready(true, { amountless: true })) return;
       show(i, withPad(true));
       return;
     }
@@ -3598,16 +3558,17 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   ) : null;
   // A payment at ₿ 0 (the one on the pad first): nothing to slide for until
   // it has an amount. Withdraw keeps its own refusal at the slide.
-  const unpriced = !start.withdraw && mode === "pad" ? (sats ? listed.find((p) => !p.amount) : standing[at]) : null;
+  // Everyone still at ₿ 0, the pad's payee by what the pad holds.
+  const unpriced = !start.withdraw && mode === "pad" ? listed.filter((p) => !(p.i === at ? sats : p.amount)).map(label) : [];
 
   const sendSlider = (
     <SlideToConfirm
       key={slideTerms}
       // Nothing to slide for while the payee is being read, while the
       // wallet decides whom it can tell, or while a payment is at ₿ 0.
-      disabled={replaced || reading || deciding || !!unpriced || Boolean(quoteTo && (feeCap == null || recipientSats <= 0 || exceeds(maxDebit)))}
+      disabled={replaced || reading || deciding || unpriced.length > 0 || Boolean(quoteTo && (feeCap == null || recipientSats <= 0 || exceeds(maxDebit)))}
       onConfirm={confirm}
-      label={unpriced ? `Enter an amount for ${label(unpriced)}` : many ? `Slide to send ${payments.length} payments` : recipient?.lightning ? "Slide to pay" : recipient?.withdraw ? "Slide to withdraw" : "Slide to send"}
+      label={unpriced.length ? `Enter an amount for ${unpriced.join(", ")}` : many ? `Slide to send ${payments.length} payments` : recipient?.lightning ? "Slide to pay" : recipient?.withdraw ? "Slide to withdraw" : "Slide to send"}
       confirmedLabel="Sending"
     />
   );
