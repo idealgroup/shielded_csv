@@ -2199,6 +2199,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const [at, setAt] = useState(restored?.at ?? 0);
   const many = payments.length > 1;
   const expanded = queueOpen && mode === "pad";
+  // Leaving the pad (+, the last bin, a tab) folds the payees back.
+  useEffect(() => { if (mode !== "pad") setQueueOpen(false); }, [mode]);
   // Kept payments restored undecided are decided as Send opens: a batch
   // waits on every payee's decision.
   useEffect(() => {
