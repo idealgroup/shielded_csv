@@ -4710,7 +4710,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
             // At the pane's foot, by the thumb; what the screen has to spare goes above.
             <Slide key="pad" dir={turn} className="flex min-h-0 flex-1 flex-col justify-end gap-2">
               <div className="flex shrink-0 items-center gap-2">
-                <PressDepth onClick={() => openList("open")} disabled={!open.length} wrapperClassName="min-w-0 flex-1" className="h-9! w-full justify-between! gap-2! pl-3! pr-2! text-[14px]! font-semibold!">
+                <PressDepth depth={0} onClick={() => openList("open")} disabled={!open.length} wrapperClassName="min-w-0 flex-1" className="h-10! w-full justify-between! gap-2! pl-3! pr-2! text-[14px]! font-semibold!">
                   <span className="truncate">{openRequestsLabel(open.length)}</span>
                   {open.length > 0 && <Icon path={CHEVRON_RIGHT_ICON} className="size-[20px] shrink-0" />}
                 </PressDepth>
@@ -4809,8 +4809,9 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
         <AnimatePresence>
           {present && view === "show" && (
             <FullscreenCard key="request-code" label="Request QR code" onClose={onCloseCode ?? (() => setView("pad"))}>
-              <div className="flex shrink-0 flex-col items-center gap-1 pb-4">
-                <h2 className="pb-1.5 text-[20px] font-medium">Requesting</h2>
+              <div className="flex shrink-0 flex-col items-center gap-1">
+                {/* The amount halfway between the heading and the code. */}
+                <h2 className="pb-11 text-[20px] font-medium">Requesting</h2>
                 <span className="text-[44px] font-semibold leading-none tracking-tight">{askedAmount ? formatBtc(askedAmount) : "Any amount"}</span>
                 <span className="h-5 text-[14px]">{askedAmount ? formatUsd(askedAmount, price) || "" : ""}</span>
               </div>

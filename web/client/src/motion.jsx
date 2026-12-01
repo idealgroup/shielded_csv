@@ -62,16 +62,14 @@ export function Collapse({ children }) {
   );
 }
 
-// One view giving way to the next, as a swipe: the new one comes in from
-// the side of `dir` (1 from the right, -1 from the left) as the old one goes
-// out the other, on the snap carousel's spring, both fading a little. Its
-// AnimatePresence takes `custom={dir}` and mode="popLayout", so the old one
-// leaves with the newest direction and out of the layout. Only the part
-// that changes slides; its frame clips it. A leaving view takes no taps.
+// One view giving way to the next: for now at once, with no movement (the
+// page transitions are to be designed). Its AnimatePresence still takes
+// `custom={dir}` and mode="popLayout", so `dir` is where a direction will
+// go. A leaving view takes no taps.
 const SLIDE = {
-  enter: (dir) => ({ opacity: 0, x: `${dir * 100}%` }),
-  shown: { opacity: 1, x: 0, transition: { x: SPRING, opacity: { duration: 0.22 } } },
-  gone: (dir) => ({ opacity: 0, x: `${dir * -100}%`, transition: { x: SPRING, opacity: { duration: 0.22 } } }),
+  enter: { opacity: 1, x: 0 },
+  shown: { opacity: 1, x: 0 },
+  gone: { opacity: 0, transition: { duration: 0 } },
 };
 
 export function Slide({ ref, dir, className = "", children }) {
