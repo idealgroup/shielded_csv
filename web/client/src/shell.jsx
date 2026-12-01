@@ -62,7 +62,7 @@ const FRAME_HEIGHT = 524;
 const widthFor = (height) => Math.min(358, Math.max(260, height - 160));
 
 export function WalletFrame({ tab, onSelect, top, action, contacts, settings, full = false, children }) {
-  // The page never scrolls: the wallet fills the screen (up to 620 px, centred
+  // The page never scrolls: the wallet fills the screen (up to 684 px, centred
   // beyond that), and what a taller screen adds goes to the pane, not to the
   // padding above and below; the top section and the tab bar keep their
   // sizes. Each tab's top section, the tab's settings gear (`settings`) in
@@ -82,7 +82,7 @@ export function WalletFrame({ tab, onSelect, top, action, contacts, settings, fu
   }, []);
   return (
     <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
-      <div ref={frame} style={{ maxWidth }} className="mx-auto flex h-full w-full max-h-[620px] min-h-0 flex-col">
+      <div ref={frame} style={{ maxWidth }} className="mx-auto flex h-full w-full max-h-[684px] min-h-0 flex-col">
         {/* Clipped at the sides only, where the top sections slide in and out:
             a digit rolling above or below the line must not be cut. */}
         {/* `full`: the pane takes the top section's room too, as the contacts

@@ -4707,7 +4707,8 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
         {error && (view === "open" || view === "settings") && <p role="alert" className="shrink-0 px-3 py-2 text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
         <AnimatePresence initial={false} mode="popLayout" custom={turn}>
           {view === "pad" || view === "show" ? (
-            <Slide key="pad" dir={turn} className="flex min-h-0 flex-1 flex-col gap-2">
+            // At the pane's foot, by the thumb; what the screen has to spare goes above.
+            <Slide key="pad" dir={turn} className="flex min-h-0 flex-1 flex-col justify-end gap-2">
               <div className="flex shrink-0 items-center gap-2">
                 <PressDepth onClick={() => openList("open")} disabled={!open.length} wrapperClassName="min-w-0 flex-1" className="h-9! w-full justify-between! gap-2! pl-3! pr-2! text-[14px]! font-semibold!">
                   <span className="truncate">{openRequestsLabel(open.length)}</span>
