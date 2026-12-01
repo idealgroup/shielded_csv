@@ -61,14 +61,14 @@ export function formatBtc(amount) {
 const FRAME_HEIGHT = 524;
 const widthFor = (height) => Math.min(364, Math.max(260, height - 160));
 
-export function WalletFrame({ tab, dir = 1, onSelect, top, action, foot, full = false, children }) {
+export function WalletFrame({ tab, dir = 1, onSelect, top, action, contacts, foot, settings, full = false, children }) {
   // The page never scrolls: the wallet fills the screen (up to 620 px, centred
   // beyond that), and what a taller screen adds goes to the pane, not to the
   // padding above and below; the top section, the foot and the tab bar keep
   // their sizes. Each tab's top section, its pane, the tab's own two
-  // actions left and right (`foot`: Activity's backup and withdrawal, Request's
-  // share or contacts), and at the bottom, where the thumb is, the tab bar,
-  // with nothing under it. The frame's height keeps the bar in place
+  // actions left and right (`foot`: Send's Back), and at the bottom, where
+  // the thumb is, the tab bar with the contacts toggle and My contact beside
+  // it, and only the Explorer and Settings links under it. The frame's height keeps the bar in place
   // whatever the foot takes; a pane scrolls inside if it must.
   // The full frame's width until it is measured, as the prerendered page has it.
   const [maxWidth, setMaxWidth] = useState(widthFor(FRAME_HEIGHT));
@@ -103,12 +103,18 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, action, foot, full = 
             )}
           </AnimatePresence>
         </motion.div>
-        {/* `action` (My contact) at the tab bar's right end, on every tab. */}
+        {/* `contacts` (the tab's contacts toggle) and `action` (My contact) at
+            the tab bar's right end, on every tab. */}
         <div className="flex items-stretch gap-2 pt-1">
           <SegmentedControl label="Wallet" options={TABS} value={tab} onValueChange={onSelect} className="min-w-0 flex-1" />
+          {contacts}
           {action}
         </div>
-        <ExplorerLink />
+        {/* The tab's settings toggle (`settings`) beside the Explorer link. */}
+        <div className="mt-3 flex shrink-0 justify-center gap-4">
+          <ExplorerLink />
+          {settings}
+        </div>
       </div>
     </main>
   );
@@ -251,6 +257,8 @@ export function NoTransactions() {
 export const TEXT_ACTION = "h-7! gap-1.5! border-0! px-1.5! text-[12px]! font-semibold!";
 
 export const PERSON_ICON = "M480-480q-66 0-113-47t-47-113q0-66 47-113t113-47q66 0 113 47t47 113q0 66-47 113t-113 47ZM160-160v-112q0-34 17.5-62.5T224-378q62-31 126-46.5T480-440q66 0 130 15.5T736-378q29 15 46.5 43.5T800-272v112H160Zm80-80h480v-32q0-11-5.5-20T700-306q-54-27-109-40.5T480-360q-56 0-111 13.5T260-306q-9 5-14.5 14t-5.5 20v32Zm240-320q33 0 56.5-23.5T560-640q0-33-23.5-56.5T480-720q-33 0-56.5 23.5T400-640q0 33 23.5 56.5T480-560Zm0-80Zm0 400Z";
+// Material Symbols' "contacts": an address book.
+export const CONTACTS_ICON = "M160-40v-80h640v80H160Zm0-800v-80h640v80H160Zm320 400q50 0 85-35t35-85q0-50-35-85t-85-35q-50 0-85 35t-35 85q0 50 35 85t85 35ZM160-160q-33 0-56.5-23.5T80-240v-480q0-33 23.5-56.5T160-800h640q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H160Zm70-80q45-56 109-88t141-32q77 0 141 32t109 88h70v-480H160v480h70Zm118 0h264q-29-20-62.5-30T480-280q-36 0-69.5 10T348-240Zm132-280q-17 0-28.5-11.5T440-560q0-17 11.5-28.5T480-600q17 0 28.5 11.5T520-560q0 17-11.5 28.5T480-520Zm0 40Z";
 export const CLOSE_ICON = "m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z";
 export const SETTINGS_ICON =
   "m370-80-16-128q-13-5-24.5-12T307-235l-119 50L78-375l103-78q-1-7-1-13.5v-27q0-6.5 1-13.5L78-585l110-190 119 50q11-8 23-15t24-12l16-128h220l16 128q13 5 24.5 12t22.5 15l119-50 110 190-103 78q1 7 1 13.5v27q0 6.5-2 13.5l103 78-110 190-118-50q-11 8-23 15t-24 12L590-80H370Zm70-80h79l14-106q31-8 57.5-23.5T639-327l99 41 39-68-86-65q5-14 7-29.5t2-31.5q0-16-2-31.5t-7-29.5l86-65-39-68-99 42q-22-23-48.5-38.5T533-694l-13-106h-79l-14 106q-31 8-57.5 23.5T321-633l-99-41-39 68 86 64q-5 15-7 30t-2 32q0 16 2 31t7 30l-86 65 39 68 99-42q22 23 48.5 38.5T427-266l13 106Zm42-180q58 0 99-41t41-99q0-58-41-99t-99-41q-59 0-99.5 41T342-480q0 58 40.5 99t99.5 41Zm-2-140Z";
@@ -267,27 +275,18 @@ export function TextAction({ icon, onClick, disabled, children, label, pressed }
   );
 }
 
-// The two toggles of the foot row above the tab bar, Request's and
-// Activity's: Contacts at the left (`back`, an icon and a label, once the
-// contacts show, to go back to what was there) and Settings at the right
-// (Close while they show). They say by their text and icon what a tap does.
-export function PeopleToggles({ contacts, back, settingsOn, onContacts, onSettings }) {
+// A tab's settings, a text link beside Explorer under the tab bar: Settings,
+// or Close while they show.
+export function SettingsToggle({ on, label = "Request settings", disabled = false, onClick }) {
   return (
-    <>
-      <span className="flex min-w-0 flex-1 justify-start">
-        <TextAction icon={contacts ? back.icon : PERSON_ICON} label={contacts ? back.aria : "Contacts"} pressed={contacts} onClick={onContacts}>
-          {contacts ? back.label : "Contacts"}
-        </TextAction>
-      </span>
-      <span className="flex min-w-0 flex-1 justify-end">
-        <TextAction icon={settingsOn ? CLOSE_ICON : SETTINGS_ICON} label={settingsOn ? "Close settings" : "Request settings"} pressed={settingsOn} onClick={onSettings}>
-          {settingsOn ? "Close" : "Settings"}
-        </TextAction>
-      </span>
-    </>
+    <PressDepth depth={0} onClick={onClick} disabled={disabled} aria-label={on ? "Close settings" : label} aria-pressed={on} className={TEXT_ACTION}>
+      <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
+        <path d={on ? CLOSE_ICON : SETTINGS_ICON} />
+      </svg>
+      {on ? "Close" : "Settings"}
+    </PressDepth>
   );
 }
-
 
 // Network-specific actions at the bottom of the history card.
 export function ActivityFoot({ withdraw, more }) {
@@ -311,18 +310,16 @@ export function GetCoinsLink({ onClick }) {
   );
 }
 
-// The block explorer, a text link centred at the very bottom of every tab,
-// under the tab bar, as the explorer's own "To Wallet" is under its card.
+// The block explorer, a text link at the very bottom of every tab, under
+// the tab bar, as the explorer's own "To Wallet" is under its card.
 export function ExplorerLink() {
   return (
-    <div className="mt-3 flex shrink-0 justify-center">
-      <PressDepth depth={0} onClick={() => location.assign("/explorer")} className={TEXT_ACTION}>
-        <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
-          <path d={EXPLORE_ICON} />
-        </svg>
-        Explorer
-      </PressDepth>
-    </div>
+    <PressDepth depth={0} onClick={() => location.assign("/explorer")} className={TEXT_ACTION}>
+      <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
+        <path d={EXPLORE_ICON} />
+      </svg>
+      Explorer
+    </PressDepth>
   );
 }
 
@@ -375,10 +372,12 @@ export function NewWalletShell({ balance, withdraw = false }) {
     <WalletFrame
       tab="activity"
       onSelect={() => {}}
-      // My contact's place, kept so the tabs keep their width when the app takes over.
+      // The contacts toggle's and My contact's places, kept so the tabs keep
+      // their width when the app takes over.
+      contacts={<span aria-hidden className="w-11 shrink-0" />}
       action={<span aria-hidden className="w-11 shrink-0" />}
+      settings={<SettingsToggle on={false} onClick={nothing} />}
       top={<Balance balance={balance} usd="" />}
-      foot={<PeopleToggles contacts={false} back={{ icon: HISTORY_ICON, label: "History", aria: "Show the history" }} settingsOn={false} onContacts={nothing} onSettings={nothing} />}
     >
       <div className="flex min-h-0 flex-1 flex-col">
         <ActivityLayout history={<NoTransactions />} foot={<ActivityFoot withdraw={withdraw ? <WithdrawButton onClick={nothing} /> : null} />} />

@@ -50,7 +50,7 @@ import { Collapse, FADE, Fade, IN, OUT, Pane, SPRING, Slide, Swap } from "./moti
 import { claimWithdrawals, createWithdrawalTokens, isPostAddress, ADDRESS_USED_WARNING, withdrawPrompt, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
 import { LIGHTNING_CHECK_MS, isLightningInvoice, lightningAddress, lightningAddressRange, lightningLabel, lightningMemo, lightningRefusal, openLightning } from "./lightning.js";
 import { routeReceived } from "./received-notice.js";
-import { ActivityFoot, ActivityLayout, Balance, BackupWordsButton, BoxFrame, CLOSE_ICON, EXPLORE_ICON, EmptyState, GetCoinsLink, HISTORY_ICON, NoTransactions, PERSON_ICON, PeopleToggles, SETTINGS_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WithdrawButton, formatBtc, pickFile, useBox, useFit } from "./shell.jsx";
+import { ActivityFoot, ActivityLayout, Balance, BackupWordsButton, BoxFrame, CLOSE_ICON, CONTACTS_ICON, EXPLORE_ICON, EmptyState, GetCoinsLink, NoTransactions, PERSON_ICON, SettingsToggle, TABS, TEXT_ACTION, TextAction, WalletFrame, WithdrawButton, formatBtc, pickFile, useBox, useFit } from "./shell.jsx";
 
 const CardActionHost = createContext(null);
 const MyCardOpen = createContext(false);
@@ -1664,11 +1664,11 @@ function ContactDetail({ contact, contacts, sent, courier, nameField, actions, o
   );
 }
 
-// My contact's button: the QR icon, in the tab bar's style. Its hint,
-// "Display your contact card QR code", shows while a mouse is over it, or
-// while a finger holds it (a hold that showed the hint opens nothing).
-const MY_CONTACT_HINT = "Display your contact card QR code";
-function MyContactButton({ onOpen }) {
+// A square icon button beside the tab bar, in its style: My contact (the QR
+// icon) and the contacts toggle (an address book, filled in while the
+// contacts show). Its hint shows while a mouse is over it, or while a finger
+// holds it (a hold that showed the hint opens nothing).
+function FrameButton({ icon, label, hintText, hintId, pressed, popup, disabled = false, onClick }) {
   const [hint, setHint] = useState(false);
   const hold = useRef(null);
   const held = useRef(false);
@@ -1681,17 +1681,17 @@ function MyContactButton({ onOpen }) {
     <div className="relative flex shrink-0">
       <AnimatePresence>
         {hint && (
-          <motion.span key="hint" {...FADE} role="tooltip" id="my-contact-hint"
+          <motion.span key="hint" {...FADE} role="tooltip" id={hintId}
             className="pointer-events-none absolute bottom-full right-0 mb-2 whitespace-nowrap rounded-[9px] border border-black bg-white px-2.5 py-1.5 text-[12px] dark:border-white dark:bg-black">
-            {MY_CONTACT_HINT}
+            {hintText}
           </motion.span>
         )}
       </AnimatePresence>
-      <button type="button" aria-label="My contact" aria-describedby="my-contact-hint" aria-haspopup="dialog"
+      <button type="button" aria-label={label} aria-describedby={hintId} aria-haspopup={popup} aria-pressed={pressed} disabled={disabled}
         onClick={() => {
           if (held.current) return void (held.current = false);
           setHint(false);
-          onOpen();
+          onClick();
         }}
         onPointerEnter={(event) => event.pointerType === "mouse" && setHint(true)}
         onPointerLeave={(event) => event.pointerType === "mouse" && setHint(false)}
@@ -1714,12 +1714,23 @@ function MyContactButton({ onOpen }) {
           setHint(false);
         }}
         onContextMenu={(event) => event.preventDefault()}
-        className="grid w-11 select-none place-items-center rounded-[9px] border border-black bg-white shadow-[inset_0_1px_2px_rgba(28,25,23,0.07)] outline-none [-webkit-touch-callout:none] focus-visible:bg-black/5 active:bg-black/5 dark:border-white dark:bg-black dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.45)] dark:focus-visible:bg-white/10 dark:active:bg-white/10"
+        className={`grid w-11 select-none place-items-center rounded-[9px] border border-black shadow-[inset_0_1px_2px_rgba(28,25,23,0.07)] outline-none [-webkit-touch-callout:none] disabled:opacity-40 dark:border-white dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.45)] ${pressed ? "bg-black text-white dark:bg-white dark:text-black" : "bg-white focus-visible:bg-black/5 active:bg-black/5 dark:bg-black dark:focus-visible:bg-white/10 dark:active:bg-white/10"}`}
         style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}>
-        <Icon path={QR_ICON} className="size-[24px]" />
+        <Icon path={icon} className="size-[24px]" />
       </button>
     </div>
   );
+}
+
+// My contact's button: its card, fullscreen.
+function MyContactButton({ onOpen }) {
+  return <FrameButton icon={QR_ICON} label="My contact" hintText="Display your contact card QR code" hintId="my-contact-hint" popup="dialog" onClick={onOpen} />;
+}
+
+// A tab's contacts toggle, left of My contact: the contacts in the pane, or
+// back to what was there.
+function ContactsButton({ on, disabled, onClick }) {
+  return <FrameButton icon={CONTACTS_ICON} label="Contacts" hintText={on ? "Close your contacts" : "Show your contacts"} hintId="contacts-hint" pressed={on} disabled={disabled} onClick={onClick} />;
 }
 
 // My contact, over the whole screen: the card's code with Copy and New card,
@@ -1914,14 +1925,16 @@ function undecideSendDraft(saved) {
 // has a tip service, the
 // row's switch turns it to Tip on X, a tip of the pad's amount to an X
 // handle (`TipRow`). The row above the tab bar (`foot`, asked for with
-// `onFoot`) holds Settings at its right, and Back at its left in the picker.
-// Settings take the card's place: whether a payment to a payee that is no
-// contact carries this wallet's card.
+// `onFoot`) holds Back in the picker. The contacts toggle beside the tab bar
+// (`contactsSlot`) opens the picker and goes Back from it; the settings
+// toggle beside the Explorer link (`settingsSlot`) puts the settings in the
+// card's place: whether a payment to a payee that is no contact carries
+// this wallet's card.
 // The payments scheduled when Send last closed (`draft`, a ref the App
 // keeps) come back, unless Send opens with a request of its own.
 // Send's refusal once the wallet it was opened for is no longer the one open.
 const SEND_WALLET_REPLACED = "This wallet was replaced: close Send and review the payment again";
-function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, draft, balance, price, header, onFull, foot, onFoot, book, nameAtMailbox, actions, faucet, onSend, onRequest, onGift, gifts = [], onTakeBackGift, onGiftLink, onDone, onUnlocked, onTipBatch, tipped = [], profiles = {} }) {
+function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, draft, balance, price, header, onFull, foot, contactsSlot, settingsSlot, onFoot, book, nameAtMailbox, actions, faucet, onSend, onRequest, onGift, gifts = [], onTakeBackGift, onGiftLink, onDone, onUnlocked, onTipBatch, tipped = [], profiles = {} }) {
   const reduced = useReducedMotion();
   // The wallet the screen shows.
   const walletView = useWalletView();
@@ -3702,9 +3715,15 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
 
   const contactReview = mode === "pad" && !!address && contacts.some(c => normalizeScannedPayment(c.card) === address);
   const hasFootActions = mode === "link" || mode === "scan" || ((mode === "amount" || mode === "to") && !start.withdraw);
-  const footerMode = contactReview ? "hidden" : mode === "to" && !start.withdraw ? "picker" : hasFootActions ? "actions" : "contacts";
+  // "picker" and "scan" have a row above the tab bar (Back, Enter payment
+  // request); "actions" none, the toggles being in the frame.
+  const footerMode = contactReview ? "hidden" : mode === "to" && !start.withdraw ? (settings ? "actions" : "picker") : mode === "scan" ? "scan" : hasFootActions ? "actions" : "contacts";
   useLayoutEffect(() => { onFoot?.(footerMode); }, [footerMode, onFoot]);
   const contactFormOpen = !start.withdraw && mode === "to" && NAMED_VIEWS.includes(panel.view);
+  // The frame's toggles work where the To row or the picker shows.
+  const toggles = (mode === "amount" || mode === "to" || mode === "link") && !start.withdraw;
+  const picking = mode === "to" && !start.withdraw && !settings;
+  const back = () => (listed.length ? pick(listed[listed.length - 1].i) : go("amount"));
   const chooseContact = (filter, inline = true) => (
     <ContactRows inline={inline} bottomDivider contacts={contacts.filter(c => c.name.toLowerCase().includes(filter))}
       allContacts={contacts} introductions={filter ? [] : book.introductions} sent={book.sent}
@@ -3843,30 +3862,44 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
                 <CardAction>{!start.withdraw && <span className="ml-auto"><TextAction icon={EDIT_ICON} onClick={openEditor}>Enter payment request</TextAction></span>}</CardAction>
               </Fade>
             )}
-            {(mode === "amount" || mode === "to" || mode === "link") && !start.withdraw && (
+            {mode === "to" && !start.withdraw && !settings && (
               <Fade as="span" key="toggles" className="flex w-full min-w-0 items-center justify-between gap-1">
-                {mode === "to" && !settings ? (
-                  <TextAction icon={CHEVRON_LEFT_ICON} label="Back to the payment" onClick={() => (listed.length ? pick(listed[listed.length - 1].i) : go("amount"))}>Back</TextAction>
-                ) : <span />}
-                <TextAction
-                  icon={settings ? CLOSE_ICON : SETTINGS_ICON}
-                  label={settings ? "Close settings" : "Send settings"}
-                  pressed={settings}
-                  disabled={giftFunding}
-                  onClick={() => {
-                    cancelRead();
-                    cancelGift();
-                    setPanel({ view: "list" });
-                    setTyping(false);
-                    setSettings(!settings);
-                  }}
-                >
-                  {settings ? "Close" : "Settings"}
-                </TextAction>
+                <TextAction icon={CHEVRON_LEFT_ICON} label="Back to the payment" onClick={back}>Back</TextAction>
               </Fade>
             )}
           </AnimatePresence>,
           foot,
+        )}
+      {contactsSlot &&
+        createPortal(
+          <ContactsButton
+            on={picking}
+            disabled={!toggles}
+            onClick={() => {
+              if (picking) return back();
+              setPanel({ view: "list" });
+              setTyping(false);
+              setSettings(false);
+              if (mode !== "to") go("to");
+            }}
+          />,
+          contactsSlot,
+        )}
+      {settingsSlot &&
+        createPortal(
+          <SettingsToggle
+            on={settings}
+            label="Send settings"
+            disabled={!toggles || giftFunding}
+            onClick={() => {
+              cancelRead();
+              cancelGift();
+              setPanel({ view: "list" });
+              setTyping(false);
+              setSettings(!settings);
+            }}
+          />,
+          settingsSlot,
         )}
       <AnimatePresence initial={false} mode="popLayout" custom={side}>
         {(mode === "amount" || mode === "link") && settings && (
@@ -4574,7 +4607,7 @@ const REQUEST_MESSAGES = false;
 // Share or Copy sits in the bottom one.
 const CARD_PAD = 36;
 
-export function RequestPanel({ request, shown, checked = null, book, price, balance = null, header, foot, onFull, initialMode, contact = null, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, acceptCards, actions, onAsk, onPay, faucet, viewRef, name = null }) {
+export function RequestPanel({ request, shown, checked = null, book, price, balance = null, header, contactsSlot, settingsSlot, onFull, initialMode, contact = null, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, acceptCards, actions, onAsk, onPay, faucet, viewRef, name = null }) {
   // A tab that has started to leave names no request on show.
   const present = useIsPresent();
   const active = useRef(false);
@@ -4774,32 +4807,22 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
   const welcomedAgo = faucet?.welcomed ? timeAgo(faucet.welcomed) : "";
   const faucetRow = faucet ? { first: faucetPays(faucet), line: faucetLine({ ...faucet, welcomedAgo }) } : null;
 
-  // The foot above the tab bar, none while a contact is asked (so its room
-  // goes to the pane): the contacts toggle at its left and the settings
-  // toggle at its right, as text actions like Send's, saying what a tap
-  // does: Contacts or QR code, Settings or Close.
+  // The contacts toggle beside the tab bar (`contactsSlot`): contacts mode,
+  // or back to QR mode's pad; the settings toggle beside the Explorer link
+  // (`settingsSlot`). `onFoot` says whether Request is off the pad of a
+  // contact asked, where a notice may show.
   const settingsOn = view === "settings";
   const inContacts = mode === "contacts";
-  const footContent =
-    view === "pad" && picked ? null : (
-      <>
-        <PeopleToggles
-          contacts={inContacts}
-          back={{ icon: QR_ICON, label: "QR code", aria: "Show the QR code" }}
-          settingsOn={settingsOn}
-          onContacts={() => {
-            setMode(inContacts ? "qr" : "contacts");
-            people.setPanel({ view: "list" });
-            setPicked(null);
-            setError("");
-            // Back to QR mode is back to its pad, not the code.
-            setView(inContacts ? "pad" : "show");
-          }}
-          onSettings={gear}
-        />
-      </>
-    );
-  useEffect(() => onFoot(!!footContent), [!!footContent]);
+  const toggleContacts = () => {
+    setMode(inContacts ? "qr" : "contacts");
+    people.setPanel({ view: "list" });
+    setPicked(null);
+    setError("");
+    // Back to QR mode is back to its pad, not the code.
+    setView(inContacts ? "pad" : "show");
+  };
+  const offPad = !(view === "pad" && picked);
+  useEffect(() => onFoot(offPad), [offPad]);
   // The contacts and the settings take the top section's room as well.
   const full = view === "settings" || (view === "show" && mode === "contacts");
   useLayoutEffect(() => { onFull?.(full); }, [full]);
@@ -4857,17 +4880,8 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
           </AnimatePresence>,
           header,
         )}
-      {foot &&
-        createPortal(
-          <AnimatePresence initial={false} mode="popLayout">
-            {footContent && (
-              <Fade as="span" key="toggles" className="flex w-full min-w-0 items-center justify-between gap-1">
-                {footContent}
-              </Fade>
-            )}
-          </AnimatePresence>,
-          foot,
-        )}
+      {contactsSlot && createPortal(<ContactsButton on={inContacts} onClick={toggleContacts} />, contactsSlot)}
+      {settingsSlot && createPortal(<SettingsToggle on={settingsOn} onClick={gear} />, settingsSlot)}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden">
         {error && view !== "pad" && view !== "show" && <p role="alert" className="shrink-0 px-3 py-2 text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
         <AnimatePresence initial={false} mode="popLayout" custom={turn}>
@@ -6819,13 +6833,17 @@ export function App() {
   // Whether Send's and Request's cards take the top section's room too.
   const [sendFull, setSendFull] = useState(false);
   const [requestFull, setRequestFull] = useState(false);
-  // Request's foot above the tab bar, which Request fills by view: none on
-  // its pad, whose room then goes to the pane, as on Send.
-  const [requestFoot, setRequestFoot] = useState(null);
-  // Send's foot above the tab bar: its settings toggle, which Send puts there while it asks who to pay.
+  // Send's foot above the tab bar: Back while it asks who to pay, Enter
+  // payment request while it scans.
   const [sendFoot, setSendFoot] = useState(null);
   const [sendFooterMode, setSendFooterMode] = useState("contacts");
-  const sendHasFoot = sendFooterMode === "actions" || sendFooterMode === "picker";
+  // Whether Send or Request is off its pad, where a notice may show.
+  const sendHasFoot = sendFooterMode === "actions" || sendFooterMode === "picker" || sendFooterMode === "scan";
+  const sendFootRow = sendFooterMode === "picker" || sendFooterMode === "scan";
+  // Where Send and Request put their contacts toggle (beside the tab bar)
+  // and their settings toggle (beside the Explorer link).
+  const [contactsSlot, setContactsSlot] = useState(null);
+  const [settingsSlot, setSettingsSlot] = useState(null);
   const [requestHasFoot, setRequestHasFoot] = useState(true);
   const [failure, setFailure] = useState(null);
   const [metadataFailures, setMetadataFailures] = useState({});
@@ -9212,7 +9230,9 @@ export function App() {
       draft={inActivity ? null : sendDraft.current}
       header={sendTop}
       onFull={inActivity ? undefined : setSendFull}
-      foot={!inActivity && sendHasFoot ? sendFoot : null}
+      foot={!inActivity && sendFootRow ? sendFoot : null}
+      contactsSlot={inActivity ? null : contactsSlot}
+      settingsSlot={inActivity ? null : settingsSlot}
       onFoot={inActivity ? undefined : setSendFooterMode}
       book={book}
       nameAtMailbox={nameAtMailbox}
@@ -9296,25 +9316,28 @@ export function App() {
               dir={shift}
               onSelect={selectTab}
               action={myContactButton}
-              full={tab === "activity" ? activityView === "contacts" || activitySettings : tab === "request" ? requestFull : sendFull}
-              foot={
+              contacts={
                 tab === "activity" ? (
-                  <PeopleToggles
-                    contacts={activityView === "contacts"}
-                    back={{ icon: HISTORY_ICON, label: "History", aria: "Show the history" }}
-                    settingsOn={activitySettings}
-                    onContacts={() => {
+                  <ContactsButton
+                    on={activityView === "contacts"}
+                    onClick={() => {
                       setActivityView(activityView === "contacts" ? "history" : "contacts");
                       people.setPanel({ view: "list" });
                     }}
-                    onSettings={() => setActivityView(activitySettings ? "history" : "settings")}
                   />
-                ) : tab === "request" && requestHasFoot ? (
-                  <div ref={(el) => el && setRequestFoot(el)} className="contents" />
-                ) : tab === "send" && sendHasFoot ? (
-                  <div ref={(el) => el && setSendFoot(el)} className="contents" />
-                ) : null
+                ) : (
+                  <div ref={(el) => el && setContactsSlot(el)} className="contents" />
+                )
               }
+              settings={
+                tab === "activity" ? (
+                  <SettingsToggle on={activitySettings} onClick={() => setActivityView(activitySettings ? "history" : "settings")} />
+                ) : (
+                  <div ref={(el) => el && setSettingsSlot(el)} className="contents" />
+                )
+              }
+              full={tab === "activity" ? activityView === "contacts" || activitySettings : tab === "request" ? requestFull : sendFull}
+              foot={tab === "send" && sendFootRow ? <div ref={(el) => el && setSendFoot(el)} className="contents" /> : null}
               top={
                 <AnimatePresence initial={false} custom={shift}>
                   <Slide
@@ -9478,7 +9501,8 @@ export function App() {
                         contact={requestContact}
                         header={requestTop}
                         onFull={setRequestFull}
-                        foot={requestHasFoot ? requestFoot : null}
+                        contactsSlot={contactsSlot}
+                        settingsSlot={settingsSlot}
                         onFoot={setRequestHasFoot}
                         onCreate={createRequest}
                         onReveal={revealHeld}
