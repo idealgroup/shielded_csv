@@ -9,7 +9,7 @@ import { HoldToConfirm } from "./components/interior/hold-to-confirm";
 import { PressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
 import { ValueFlash } from "./components/interior/value-flash";
-import { Fade, IN, SPRING, Slide, Swap } from "./motion.jsx";
+import { Fade, IN, SPRING, Swap } from "./motion.jsx";
 
 export const TABS = [
   { value: "activity", label: "Activity" },
@@ -61,15 +61,14 @@ export function formatBtc(amount) {
 const FRAME_HEIGHT = 524;
 const widthFor = (height) => Math.min(364, Math.max(260, height - 160));
 
-export function WalletFrame({ tab, dir = 1, onSelect, top, action, contacts, foot, settings, full = false, children }) {
+export function WalletFrame({ tab, onSelect, top, action, contacts, settings, full = false, children }) {
   // The page never scrolls: the wallet fills the screen (up to 620 px, centred
   // beyond that), and what a taller screen adds goes to the pane, not to the
-  // padding above and below; the top section, the foot and the tab bar keep
-  // their sizes. Each tab's top section, its pane, the tab's own two
-  // actions left and right (`foot`: Send's Back), and at the bottom, where
-  // the thumb is, the tab bar with the contacts toggle and My contact beside
-  // it, and only the Explorer and Settings links under it. The frame's height keeps the bar in place
-  // whatever the foot takes; a pane scrolls inside if it must.
+  // padding above and below; the top section and the tab bar keep their
+  // sizes. Each tab's top section, its pane, and at the bottom, where the
+  // thumb is, the tab bar with the contacts toggle and My contact beside it,
+  // and only the Explorer and Settings links under it; a pane scrolls inside
+  // if it must.
   // The full frame's width until it is measured, as the prerendered page has it.
   const [maxWidth, setMaxWidth] = useState(widthFor(FRAME_HEIGHT));
   const frame = useCallback((el) => {
@@ -92,17 +91,7 @@ export function WalletFrame({ tab, dir = 1, onSelect, top, action, contacts, foo
           {top}
         </motion.div>
         {children}
-        {/* A tab without links (Send) gives their row to its pane; the frame's
-            height keeps the tab bar where it is either way. */}
-        <motion.div initial={false} animate={{ height: foot ? 36 : 8 }} transition={SPRING} className="relative mt-1 shrink-0 overflow-hidden">
-          <AnimatePresence initial={false} custom={dir}>
-            {foot && (
-              <Slide key={tab} dir={dir} className="absolute inset-0 flex items-center justify-between text-[12px]">
-                {foot}
-              </Slide>
-            )}
-          </AnimatePresence>
-        </motion.div>
+        <div className="mt-1 h-2 shrink-0" />
         {/* `contacts` (the contact book's toggle) and `action` (My contact)
             at the tab bar's right end, on every tab. */}
         <div className="flex items-stretch gap-2 pt-1">
