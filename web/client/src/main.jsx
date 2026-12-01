@@ -3690,7 +3690,9 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const padKeys = requested === null && (!reading || (mode === "amount" && !tipLocked));
   const left = mode === "pad" && balance !== null ? `${formatBtc(balance - sats - others)} left after` : "";
   const amountPad = (
-    <div className="flex min-h-0 flex-[2] flex-col" inert={submitting || undefined}>
+    // Without keys (a request that fixes the amount) the line alone, its
+    // room going to the payees.
+    <div className={`flex min-h-0 flex-col ${padKeys ? "flex-[2]" : "shrink-0"}`} inert={submitting || undefined}>
       <AmountLine
         amount={amount}
         price={price}
