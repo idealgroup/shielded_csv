@@ -612,51 +612,15 @@ function trackReceivedTransfers(transfers, seen) {
 }
 
 // Something that happened while Request or Send was open (a payment came in,
-// a contact asked, the faucet's page opened): the first row of the list card
-// on show, which opens to make room and closes as it goes, and goes by
-// itself. A view with no list card has it float over the
-// bottom of the pane instead, taking the taps only on itself. With `onOpen`
-// a tap opens Activity.
-const NoticeContext = createContext({ message: null, claim: () => () => {} });
+// a contact asked), or that Get coins opened the faucet's page: shown only
+// on Activity's history, never over Send's or Request's pads, slides and
+// buttons, as the first row of the list card on show, which opens to make
+// room and closes as it goes, and goes by itself.
+const NoticeContext = createContext(null);
 
-// A list card's slot for the notice: it says where one belongs, and the
-// floating one stands down while a card has it.
+// A list card's slot for the notice.
 function CardNotice() {
-  const { message, claim } = useContext(NoticeContext);
-  useEffect(claim, [claim]);
-  return <CardMessage message={message} />;
-}
-
-function ReceivedNotice({ text, onOpen, onDismiss, inline = false }) {
-  const reduced = useReducedMotion();
-  const slide = reduced || inline ? 0 : 12;
-  const body = (
-    <>
-      <span className="min-w-0 flex-1 truncate">{text}</span>
-      {onOpen && <span className="shrink-0 text-[12px] font-normal">Activity ›</span>}
-    </>
-  );
-  return (
-    <motion.div
-      initial={{ opacity: 0, y: slide }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: slide }}
-      transition={SPRING}
-      role="status"
-      className={`flex items-center rounded-[11px] border border-black bg-white shadow-[0_4px_10px_-8px_rgba(28,25,23,0.45)] dark:border-white dark:bg-black ${inline ? "" : "absolute inset-x-0 bottom-4 z-30"}`}
-    >
-      {onOpen ? (
-        <button type="button" onClick={onOpen} aria-label={`${text}. Open Activity`} className="flex min-w-0 flex-1 items-center gap-2.5 p-2.5 text-left text-[14px] font-medium">
-          {body}
-        </button>
-      ) : (
-        <div className="flex min-w-0 flex-1 items-center gap-2.5 p-2.5 text-[14px] font-medium">{body}</div>
-      )}
-      <button type="button" onClick={onDismiss} aria-label="Dismiss" className="grid size-[26px] shrink-0 place-items-center">
-        <Icon path={CLOSE_ICON} className="size-[12px]" />
-      </button>
-    </motion.div>
-  );
+  return <CardMessage message={useContext(NoticeContext)} />;
 }
 
 // Onboarding
@@ -1887,7 +1851,7 @@ function shownHandle(recipient) {
   return recipient?.profile?.state === "found" ? recipient.profile.handle : recipient?.tip;
 }
 
-const SEND_ORDER = { amount: -1, rail: -1, to: 0, pad: 1, scan: 2, unlock: 2, link: 3 };
+const SEND_ORDER = { amount: -1, rail: -1, to: 0, pad: 1, scan: 2, unlock: 2 };
 
 // What Send's slide says while a payee is read (the contacts' first row
 // while one picked there is).
@@ -1941,7 +1905,7 @@ function undecideSendDraft(saved) {
 // keeps) come back, unless Send opens with a request of its own.
 // Send's refusal once the wallet it was opened for is no longer the one open.
 const SEND_WALLET_REPLACED = "This wallet was replaced: close Send and review the payment again";
-function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, draft, balance, price, header, onFull, onToggles, onFoot, book, nameAtMailbox, actions, faucet, onSend, onGift, gifts = [], onTakeBackGift, onGiftLink, onDone, onUnlocked, onTipBatch, tipped = [], profiles = {} }) {
+function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, draft, balance, price, header, onFull, onToggles, book, nameAtMailbox, actions, faucet, onSend, onGift, gifts = [], recent = [], onPayAgain, onTakeBackGift, onGiftLink, onDone, onUnlocked, onTipBatch, tipped = [], profiles = {} }) {
   const reduced = useReducedMotion();
   // The wallet the screen shows.
   const walletView = useWalletView();
@@ -1990,7 +1954,6 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const [withdrawInput, setWithdrawInput] = useState("idle");
   const [view, setView] = useState({ mode: start.unlock ? "unlock" : startTip ? "amount" : start.address || restored?.list[restored.at].address ? "pad" : inActivity ? withdrawEntry : start.withdraw || restored?.list.length > 1 ? "to" : "amount", side: 1 });
   const { mode, side } = view;
-  const entryAmount = useRef(restored?.list[restored.at].amount ?? 0);
   const scanFrom = useRef("amount");
   const scanVisit = useRef(0);
   // The withdrawal waiting on the post step, as an attempt of its own
@@ -2012,14 +1975,13 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     cancelRead();
     cancelGift();
     awaitingPost.current = null;
-    if (mode === "amount") entryAmount.current = amount.sats;
     if (next === "scan") {
       scanFrom.current = mode;
       // Reopening while the last pane is animating out still starts a new camera request.
       scanVisit.current += 1;
     }
     if (next === "amount") {
-      if (amount.sats !== entryAmount.current) amount.set(entryAmount.current, true);
+      if (amount.sats) amount.set(0, true);
       setAddress("");
       setRecipient(null);
       setRequested(null);
@@ -2038,8 +2000,12 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // What Withdraw asks for: the destinations this network pays out to.
   // On a rail's page it names that rail's alone.
   const payoutPrompt = withdrawPrompt(rail ? { onchain: rail === "bitcoin", lightning: rail === "lightning" } : { onchain: wallet.withdrawals.available, lightning: wallet.lightning.available });
-  // The returned link belongs to the amount captured when Gift was tapped.
+  // The gift whose code is over the whole screen (`{ link, amount }`): one
+  // just funded, or one of the latest sends tapped. Closing it leaves the
+  // landing.
   const [gift, setGift] = useState(null);
+  // The landing's latest sends over the whole card, Back under them.
+  const [latestOpen, setLatestOpen] = useState(false);
   const [giftReview, setGiftReview] = useState(() => (startTip ? { amount: 0 } : null));
   const activeGiftReview = useRef(giftReview);
   const giftFunding = giftReview?.funding === true;
@@ -2368,7 +2334,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     setStatus("");
     setSendError("");
     if (!preserve) {
-      if (amount.sats !== entryAmount.current) amount.set(entryAmount.current, true);
+      if (amount.sats) amount.set(0, true);
       setPayments((list) => list.map((p, i) => i === at ? { ...p, intent: {}, queued: undefined, slid: null, requireUnpaid: false, listed: null, kept: false, pasted: false, shown: null } : p));
     }
     const fail = (message) => failRead(message, read);
@@ -2628,10 +2594,10 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   };
   // Paste: what the clipboard holds is read as a payee at once, never in a
   // field or another view: an empty or unreadable clipboard, a request that
-  // does not read, or a list with entries that do not, says so in the
-  // slide. (A withdrawal's destination still opens its field.)
+  // does not read, or a list with entries that do not, says so in the first
+  // row of the box it was pasted from. (A withdrawal's destination still
+  // opens its field.)
   const paste = async () => {
-    if (mode === "amount") entryAmount.current = amount.sats;
     cancelRead();
     setRecipientError("");
     setSendError("");
@@ -2781,8 +2747,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   useEffect(() => {
     if (!present || !draft) return;
     const leaving = submitting || queued ? null : { list: withPad(), at };
-    const hasAmount = sats > 0 && !start.withdraw && !giftFunding && ["amount", "to", "scan"].includes(mode);
-    draft.current = leaving && (hasAmount || leaving.list.some((p) => p.address)) ? leaving : null;
+    draft.current = leaving?.list.some((p) => p.address) ? leaving : null;
   });
 
   // The payments as they stand, for the list: the pad's own as it is, and
@@ -2806,7 +2771,6 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     setTell(payment.tell ?? null);
     setAttach(payment.attach ?? null);
     amount.set(payment.amount);
-    if (!payment.address) entryAmount.current = payment.amount;
     move(payment.address ? "pad" : start.withdraw || list.length > 1 ? "to" : "amount");
     setConfirmation((value) => value + 1);
     if (payment.pasted && payment.recipient) {
@@ -2904,8 +2868,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       else if (seen.has(row.recipient.address)) errors.push({ entry: row.line, message: "Duplicate recipient" });
       else seen.add(row.recipient.address);
     }
-    // A list with entries that do not read says which, in the slide, and
-    // adds none of it.
+    // A list with entries that do not read says which, in its box's first
+    // row, and adds none of it.
     if (errors.length) {
       setRecipientError(errors.map(({ entry, message }) => `Entry ${entry}: ${message}`).join(" · "));
       return;
@@ -2953,7 +2917,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const abort = () => show(0, [fresh()]);
 
   // Remove: the payment listed is dropped; the pad's own gives way to the
-  // next, or, the last one gone, to the landing with the pad's amount.
+  // next, or, the last one gone, to the landing.
   const drop = (i) => {
     const list = withPad().filter((_, j) => j !== i);
     if (i !== at) {
@@ -2968,20 +2932,19 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       if (i < at) setAt(at - 1);
       return;
     }
-    if (!list.length) list.push({ ...fresh(), amount: sats });
+    if (!list.length) list.push(fresh());
     show(Math.min(at, list.length - 1), list);
   };
 
+  // Gift, on the landing: the pad with a gift link as its payee, alone, from
+  // ₿ 0.
   const openGift = () => {
     if (!present || replaced || activeGiftReview.current) return;
-    if (exceeds(sats)) {
-      setSendError("Not enough balance");
-      shake();
-      return;
-    }
     cancelRead();
+    setRecipientError("");
     setSendError("");
-    const review = { amount: sats };
+    amount.set(0, true);
+    const review = { amount: 0 };
     activeGiftReview.current = review;
     setGiftReview(review);
   };
@@ -3001,7 +2964,6 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     const finish = () => {
       if (activeGiftReview.current !== funding) return false;
       cancelGift();
-      entryAmount.current = 0;
       amount.set(0);
       return true;
     };
@@ -3009,7 +2971,6 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       (link) => {
         if (!finish()) return;
         setGift({ link, amount: funding.amount });
-        move("link");
       },
       () => {
         if (!finish()) return;
@@ -3165,7 +3126,6 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       // A survivor kept before the wallet decided for it is decided now.
       if (next.recipient && !next.recipient.withdraw && !("payee" in next.recipient)) decide(next.address, next.recipient, { read: reads.current, id: next.id, tell: !next.pasted });
     }
-    if (!next.address) entryAmount.current = next.amount;
     move(next.address ? "pad" : start.withdraw || list.length > 1 ? "to" : "amount");
   };
 
@@ -3252,16 +3212,16 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     });
   };
 
-  // Closes Gift's row, cancelling a read it waits on, so a tip entered
-  // and not yet sent never goes.
-  const closeGift = giftReview && (
-    <CardClose label="Close gift" disabled={giftFunding || submitting} onClick={() => {
-      restoreGiftFocus.current = true;
-      if (reading) cancelRead();
-      cancelGift();
-      setSendError("");
-    }} />
-  );
+  // Closes Gift's row, back to the landing, cancelling a read it waits on,
+  // so a tip entered and not yet sent never goes.
+  const closeGift = () => {
+    restoreGiftFocus.current = true;
+    if (reading) cancelRead();
+    cancelGift();
+    amount.set(0, true);
+    setRecipientError("");
+    setSendError("");
+  };
 
   // Under the warning for a Bitcoin address withdrawn to before: take a
   // new one, or go on to the amount with this one all the same.
@@ -3521,14 +3481,15 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // A refusal Queue answers, on the pad: it stays the payees' first row,
   // with Queue it beside it.
   const queueable = mode === "pad" && !!sendError && queueOffer?.error === sendError;
-  // What a read or a refusal says, in the slide's label: it fades in over
-  // the label, stays a moment (`sayFor`) and is gone, nothing above it
-  // moving. Not where a choice goes with it, which keeps a box: a used
-  // Bitcoin address's warning (over the landing's buttons, its two choices
-  // under it), a refusal Queue answers, Tip on X's (it has no slide; the
-  // first row of Gift's box) or the contacts' (their first row); nor in
-  // Activity, where Withdraw says it on its pages.
-  const said = !inActivity && ["amount", "pad"].includes(mode === "scan" ? scanFrom.current : mode) && !reuseChoice && !queueable && !(giftReview && giftKind === "tip")
+  // What a read or a refusal says, in the slide's label on the pad and
+  // Gift's: it fades in over the label, stays a moment (`sayFor`) and is
+  // gone, nothing above it moving. Not where a choice goes with it, which
+  // keeps a box: a refusal Queue answers, Tip on X's (it has no slide; the
+  // first row of Gift's box); nor where there is no slide, the landing and
+  // the contacts, which say it in their box's first row; nor in Activity,
+  // where Withdraw says it on its pages.
+  const saidIn = mode === "scan" ? scanFrom.current : mode;
+  const said = !inActivity && (saidIn === "pad" || (saidIn === "amount" && giftReview && giftKind !== "tip")) && !queueable
     ? recipientError || sendError
     : "";
   useEffect(() => {
@@ -3566,9 +3527,9 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     : null;
   const paymentError = <CardMessage message={refusal} />;
 
-  // What a read or a refusal says, as the first row of the contacts and of
-  // Tip on X's box, and over the landing's buttons a used Bitcoin address's
-  // warning with its two choices under it.
+  // What a read or a refusal says, as the first row of the contacts, of
+  // Tip on X's box and of the landing's latest sends, there with a used
+  // Bitcoin address's warning's two choices under it.
   const chosen = recipientError || sendError;
   const choiceMessage = chosen
     ? { key: chosen, text: sentence(chosen), error: true, onDismiss: () => { setRecipientError(""); setSendError(""); } }
@@ -3644,54 +3605,103 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     </div>
   );
 
-  // The landing's who to pay: Gift and Paste above Scan and Contact; a gift chosen
-  // there is the payee in their place, alone (nothing is added beside it),
-  // its × dropping it.
-  const whoButton = "h-full! w-full gap-2! text-[14px]! font-semibold!";
-  const landing = giftReview ? (
+  // Gift's pad: its payee box holds the gift link alone (Tip on X on that
+  // switch), its amount and a bin that drops it, back to the landing; no +
+  // beside it.
+  const giftPayee = (
     <div data-payees className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
       {giftKind === "tip" && choiceRows}
-      <div className="flex shrink-0 items-center gap-3 border-b border-black py-1.5 pl-3.5 pr-1.5 dark:border-white">
-        <span className="min-w-0 flex-1 truncate text-[14px] font-bold">{giftKind === "tip" ? "Tip on X" : "Gift link"}</span>
-        {closeGift}
+      <div className="flex shrink-0 items-center gap-1 border-b border-black pl-3.5 pr-1 dark:border-white">
+        <span className="flex min-h-[50px] min-w-0 flex-1 items-center gap-3 py-1.5 font-bold">
+          <span className="min-w-0 flex-1 truncate text-[14px]">{giftKind === "tip" ? "Tip on X" : "Gift link"}</span>
+          {paidAmount(sats)}
+        </span>
+        <button type="button" onClick={closeGift} disabled={giftFunding || submitting} aria-label="Close gift"
+          className={`${rowButton} h-11 w-10 shrink-0 justify-center disabled:opacity-40`} style={tapStyle}>
+          <Icon path={DELETE_ICON} className="size-[18px]" />
+        </button>
       </div>
     </div>
+  );
+
+  // A latest send's row: whom it paid and when, and its amount as Activity's
+  // right column has it (a gift's with no sign). A tap on a payment opens
+  // Send again for it (`onPayAgain`): that contact, at its card as it is
+  // now, and that amount on the pad; on a gift its code over the whole
+  // screen.
+  const latestRow = (row) => (
+    <li key={row.id} className="border-b border-black last:border-b-0 dark:border-white">
+      <button type="button" onClick={() => (row.gift ? setGift({ link: giftUrl(row.gift.secret), amount: row.amount }) : onPayAgain(row))}
+        aria-label={row.gift ? `Show the gift of ${formatBtc(row.amount)}` : `Pay ${row.name} ${formatBtc(row.amount)} again`}
+        className={`${rowButton} w-full justify-between px-3.5 py-2`} style={tapStyle}>
+        <span className="flex min-w-0 flex-col">
+          <span className="truncate text-[14px] font-medium">{row.name}</span>
+          {row.created && <span className="truncate text-[12px]">{timeAgo(row.created)}</span>}
+        </span>
+        {row.gift ? (
+          <span className="flex shrink-0 flex-col items-end tabular-nums">
+            <span className="text-[14px]">{formatBtc(row.amount)}</span>
+            <span className="text-[12px] font-normal">{formatUsd(row.amount, price)}</span>
+          </span>
+        ) : paidAmount(row.amount)}
+      </button>
+    </li>
+  );
+  const latestRows = recent.length ? (
+    <ul className="no-scrollbar min-h-0 flex-1 overflow-y-auto">{recent.map(latestRow)}</ul>
   ) : (
+    <p className="px-3.5 py-3 text-[14px]">No payments yet</p>
+  );
+
+  // The landing: Gift and Paste above Scan and Contact, and under them the
+  // latest sends, newest first, as many as fit; their heading, as Request's
+  // open requests, opens them over the whole card (`latestOpen`). What a
+  // read or a refusal there says is the box's first row.
+  const whoButton = "h-14! w-full gap-2! text-[14px]! font-semibold!";
+  const landing = (
     <>
-      {reuseChoice && <div className="shrink-0 overflow-hidden rounded-[12px] border border-black dark:border-white"><div className="-mb-px">{choiceRows}</div></div>}
-      <div className="grid min-h-0 flex-1 grid-cols-2 gap-2 [@media(max-height:600px)]:grid-cols-4">
+      <div className="grid shrink-0 grid-cols-2 gap-2 [@media(max-height:600px)]:grid-cols-4">
         <div ref={giftButton} className="contents">
-          <PressDepth onClick={openGift} disabled={replaced} wrapperClassName="h-full min-h-0" className={whoButton}>
+          <PressDepth onClick={openGift} disabled={replaced} wrapperClassName="w-full" className={whoButton}>
             <Icon path={REDEEM_ICON} className="size-[22px] shrink-0" />
             Gift
           </PressDepth>
         </div>
-        <PressDepth onClick={paste} wrapperClassName="h-full min-h-0" className={whoButton}>
+        <PressDepth onClick={paste} wrapperClassName="w-full" className={whoButton}>
           <Icon path={PASTE_ICON} className="size-[22px] shrink-0" />
           Paste
         </PressDepth>
-        <PressDepth onClick={() => go("scan")} wrapperClassName="h-full min-h-0" className={whoButton}>
+        <PressDepth onClick={() => go("scan")} wrapperClassName="w-full" className={whoButton}>
           <Icon path={SCAN_ICON} className="size-[22px] shrink-0" />
           Scan
         </PressDepth>
-        <PressDepth onClick={() => go("to")} aria-label="Pay a contact" wrapperClassName="h-full min-h-0" className={whoButton}>
+        <PressDepth onClick={() => go("to")} aria-label="Pay a contact" wrapperClassName="w-full" className={whoButton}>
           <Icon path={PERSON_ICON} className="size-[22px] shrink-0" />
           Contact
         </PressDepth>
       </div>
+      <div data-latest className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
+        {choiceRows}
+        <button type="button" onClick={() => setLatestOpen(true)} disabled={!recent.length}
+          className={`${rowButton} h-10 shrink-0 justify-between border-b border-black px-3.5 dark:border-white`} style={tapStyle}>
+          <span className="truncate text-[14px] font-semibold">Latest sends</span>
+          {recent.length > 0 && <Icon path={CHEVRON_RIGHT_ICON} className="size-[20px] shrink-0" />}
+        </button>
+        {latestRows}
+      </div>
     </>
   );
 
-  // The amount over the number pad: the payment's on the pad, or, with none
-  // yet, the amount the first payee is paid (or a gift link holds). Under
-  // it, its other currency and, for a payment, the balance left after them
-  // all. Its keys are hidden while the payee on it is read or its request
-  // fixes the amount; on the landing a paste being read leaves them.
+  // The amount over the number pad: the payment's on the pad, or the one a
+  // gift link holds. Under it, its other currency and, for a payment, the
+  // balance left after them all. Its keys are hidden while the payee on it
+  // is read or its request fixes the amount; on Gift's a read leaves them,
+  // unless a tip waits on it.
   const padKeys = requested === null && (!reading || (mode === "amount" && !tipLocked));
   const left = mode === "pad" && balance !== null ? `${formatBtc(balance - sats - others)} left after` : "";
   const amountPad = (
     // Its own height (the line, and the keys where the amount is free): the
-    // payees or the landing's buttons take the rest.
+    // payees take the rest.
     <div className="flex shrink-0 flex-col gap-2" inert={submitting || undefined}>
       <AmountLine
         amount={amount}
@@ -3706,17 +3716,10 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     </div>
   );
 
-  const contactReview = mode === "pad" && !!address && contacts.some(c => normalizeScannedPayment(c.card) === address);
-  const hasFootActions = mode === "link" || mode === "scan" || ((mode === "amount" || mode === "to") && !start.withdraw);
-  // What Send shows, for the App's notice: "picker" and "scan" while a payee
-  // is chosen, "actions" on the landing, the gift link or the settings,
-  // "contacts" on the pad.
-  const footerMode = contactReview ? "hidden" : mode === "to" && !start.withdraw ? "picker" : mode === "scan" ? "scan" : hasFootActions ? "actions" : "contacts";
-  useLayoutEffect(() => { onFoot?.(footerMode); }, [footerMode, onFoot]);
-  // The settings' gear shows on the landing alone: not in the contacts, nor
-  // once a payee, a scan, a paste or a gift is in. Close under them goes
-  // back to it.
-  const gear = mode === "amount" && !giftReview && !reading && !start.withdraw && !settings;
+  // The settings' gear shows on the landing alone: not in the contacts or
+  // the latest sends, nor once a payee, a scan, a paste or a gift is in.
+  // Close under them goes back to it.
+  const gear = mode === "amount" && !giftReview && !latestOpen && !reading && !start.withdraw && !settings;
   const back = () => (listed.length ? pick(listed[listed.length - 1].i) : go("amount"));
   useFrameToggles(onToggles, { settingsOn: settings, gear }, () => setSettings(true));
   const recipientTools = start.withdraw && (
@@ -3733,13 +3736,13 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   );
 
   // The card takes the top section's room as well (`onFull`) once there is
-  // a payment, and for the contacts and the settings; on the landing and
-  // the gift link the balance is there.
+  // a payment or a gift, and for the contacts, the latest sends and the
+  // settings; on the landing the balance is there.
   const shown = mode === "scan" ? scanFrom.current : mode;
-  const full = !start.withdraw && (shown === "to" || shown === "pad" || settings);
+  const full = !start.withdraw && (shown === "to" || shown === "pad" || (shown === "amount" && (!!giftReview || latestOpen)) || settings);
   useLayoutEffect(() => { onFull?.(full); }, [onFull, full]);
   const top =
-    mode === "amount" || mode === "pad" || mode === "link" || mode === "scan" || (mode === "to" && !start.withdraw) ? (
+    mode === "amount" || mode === "pad" || mode === "scan" || (mode === "to" && !start.withdraw) ? (
       // The balance, as Activity shows it, over the card.
       <Slide key="balance" dir={side} className="absolute inset-0">
         <Balance balance={balance} usd={formatUsd(balance, price)} />
@@ -3769,9 +3772,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       </Slide>
     );
 
-  // The slide's place on the landing and the pad: a withdrawal's fee lines
-  // and the slide, Gift's switch and slide, or, with no payee yet, the slide
-  // greyed.
+  // The slide's place on the pad and Gift's: a withdrawal's fee lines and
+  // the slide, or Gift's switch and slide.
   const slideRow = (
     <div className="flex shrink-0 flex-col gap-1" inert={submitting || undefined}>
       {mode === "pad" ? (
@@ -3794,7 +3796,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
           {paymentTotal}
           {sendSlider}
         </>
-      ) : giftReview ? (
+      ) : giftReview && (
         <div ref={giftActions} className="contents">
         <GiftActions
           switcher={NAMES && <GiftSwitch kind={giftKind} onSwitch={switchGift} disabled={giftFunding || submitting} />}
@@ -3826,8 +3828,6 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
           )}
         </GiftActions>
         </div>
-      ) : (
-        <SlideToConfirm disabled onConfirm={() => false} label="Choose who to pay" confirmedLabel="Sending" message={slideMessage} />
       )}
     </div>
   );
@@ -3877,15 +3877,36 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         </AnimatePresence>,
         document.body,
       )}
+      {createPortal(
+        <AnimatePresence>
+          {gift && (
+            <GiftQr key={gift.link} onClose={() => setGift(null)} link={gift.link} amount={gift.amount} price={price} claimed={given?.status === "claimed"}
+              onTakeBack={given && !replaced && given.owner === sendView?.identity && wallet.givenHere(given) === true
+                ? () => onTakeBackGift(given, sendView) : undefined} />
+          )}
+        </AnimatePresence>,
+        document.body,
+      )}
       <AnimatePresence initial={false} mode="popLayout" custom={side}>
         {settings && !start.withdraw && (
           <Slide key="settings" dir={side} className="flex min-h-0 flex-1 flex-col gap-2">
             <WalletSettings actions={actions} acceptCards={acceptCards} onCourierChanged={onCourierChanged} onClose={() => setSettings(false)} />
           </Slide>
         )}
-        {(shown === "amount" || (shown === "pad" && !inActivity)) && !settings && (
+        {shown === "amount" && !giftReview && latestOpen && !settings && (
+          <Slide key="latest" dir={side} className="flex min-h-0 flex-1 flex-col gap-2">
+            <BoxFrame view="latest">{latestRows}</BoxFrame>
+            <FootButton icon={CHEVRON_LEFT_ICON} label="Back to Send" onClick={() => setLatestOpen(false)}>Back</FootButton>
+          </Slide>
+        )}
+        {shown === "amount" && !giftReview && !latestOpen && !settings && (
+          <Slide key="landing" dir={side} className="flex min-h-0 flex-1 flex-col gap-2">
+            {landing}
+          </Slide>
+        )}
+        {((shown === "amount" && giftReview) || (shown === "pad" && !inActivity)) && !settings && (
           <Slide key={shown} dir={side} className="flex min-h-0 flex-1 flex-col gap-2">
-            {shown === "pad" ? payees : landing}
+            {shown === "pad" ? payees : giftPayee}
             {expanded ? (
               <PressDepth onClick={() => setQueueOpen(false)} wrapperClassName="w-full shrink-0" className="h-12! w-full gap-2! text-[14px]! font-semibold!">
                 <Icon path={EXPAND_ICON} className="size-[20px] rotate-180" />
@@ -3994,13 +4015,6 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
                 {typedForm}
               </div>
             )}
-          </Slide>
-        )}
-        {mode === "link" && !settings && (
-          <Slide key="link" dir={side} className="flex min-h-0 flex-1 flex-col">
-            <GiftQr onClose={() => go("amount")} link={gift.link} amount={gift.amount} claimed={given?.status === "claimed"}
-              onTakeBack={given && !replaced && given.owner === sendView?.identity && wallet.givenHere(given) === true
-                ? () => onTakeBackGift(given, sendView) : undefined} />
           </Slide>
         )}
         {mode === "unlock" && bridge?.gate && (
@@ -4473,7 +4487,8 @@ function Keypad({ onPress }) {
 // The code's tile's padding in its card, the same on every side; the row of
 // Share or Copy sits in the bottom one.
 const CARD_PAD = 36;
-// The pad's three buttons (two from a contact), an icon over each label.
+// The pad's three buttons (two from a contact), an icon over each label,
+// flat (no depth, their border kept): on Request only the keypad's keys stand.
 const ASK_BUTTON = "h-14! w-full flex-col! gap-1! text-[14px]! font-semibold!";
 const COUNT_WORDS = ["One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten", "Eleven", "Twelve"];
 
@@ -4482,7 +4497,7 @@ function openRequestsLabel(count) {
   return `${COUNT_WORDS[count - 1] ?? count} open request${count === 1 ? "" : "s"}`;
 }
 
-export function RequestPanel({ request, shown, checked = null, book, price, header, onToggles, onFull, initialMode, onCloseCode, contact = null, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, acceptCards, actions, onAsk, viewRef, name = null, claim = null, open = [], onOpenRequest }) {
+export function RequestPanel({ request, shown, checked = null, book, price, header, onToggles, onFull, initialMode, onCloseCode, contact = null, onCreate, onReveal = async () => {}, onShow, onCourier, acceptCards, actions, onAsk, viewRef, name = null, claim = null, open = [], onOpenRequest }) {
   // A tab that has started to leave names no request on show.
   const present = useIsPresent();
   const active = useRef(false);
@@ -4665,12 +4680,8 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
     setView(next);
   };
 
-  // The gear (told with `onToggles`) shows on the ordinary pad. `onFoot`
-  // says whether Request is off the pad of a contact asked, where a notice
-  // may show.
+  // The gear (told with `onToggles`) shows on the ordinary pad.
   useFrameToggles(onToggles, { settingsOn: view === "settings", gear: (view === "pad" || view === "show") && !picked }, () => setView("settings"));
-  const offPad = !(view === "pad" && picked);
-  useEffect(() => onFoot(offPad), [offPad]);
   // The lists and the settings take the top section's room as well.
   const full = view === "ask" || view === "open" || view === "settings";
   useLayoutEffect(() => { onFull?.(full); }, [full]);
@@ -4719,26 +4730,26 @@ export function RequestPanel({ request, shown, checked = null, book, price, head
               <Keypad onPress={press} />
               {picked ? (
                 <div className="grid shrink-0 grid-cols-2 gap-2">
-                  <PressDepth onClick={back} aria-label="Back to the request page" wrapperClassName="w-full" className={ASK_BUTTON}>
+                  <PressDepth depth={0} onClick={back} aria-label="Back to the request page" wrapperClassName="w-full" className={ASK_BUTTON}>
                     <Icon path={CHEVRON_LEFT_ICON} className="size-[20px]" />
                     Back
                   </PressDepth>
-                  <PressDepth onClick={() => askContact(picked)} disabled={askingId !== null} wrapperClassName="w-full" className={ASK_BUTTON}>
+                  <PressDepth depth={0} onClick={() => askContact(picked)} disabled={askingId !== null} wrapperClassName="w-full" className={ASK_BUTTON}>
                     <Icon path={asked ? CHECK_ICON : PERSON_ICON} className="size-[20px]" />
                     <span className="max-w-full truncate px-1">{asked ? "Asked" : `Ask ${picked.name}`}</span>
                   </PressDepth>
                 </div>
               ) : (
                 <div className="grid shrink-0 grid-cols-3 gap-2">
-                  <PressDepth onClick={showCode} wrapperClassName="w-full" className={ASK_BUTTON}>
+                  <PressDepth depth={0} onClick={showCode} wrapperClassName="w-full" className={ASK_BUTTON}>
                     <Icon path={QR_ICON} className="size-[20px]" />
                     Show QR
                   </PressDepth>
-                  <PressDepth onClick={handOutPad} disabled={!present} aria-label={canShare ? "Share the request link" : "Copy the request link"} wrapperClassName="w-full" className={ASK_BUTTON}>
+                  <PressDepth depth={0} onClick={handOutPad} disabled={!present} aria-label={canShare ? "Share the request link" : "Copy the request link"} wrapperClassName="w-full" className={ASK_BUTTON}>
                     <Icon path={canShare ? SHARE_ICON : status === "copied" ? CHECK_ICON : COPY_ICON} className="size-[20px]" />
                     {canShare ? "Share" : status === "copied" ? "Copied" : "Copy"}
                   </PressDepth>
-                  <PressDepth onClick={() => openList("ask")} aria-label="Ask a contact" wrapperClassName="w-full" className={ASK_BUTTON}>
+                  <PressDepth depth={0} onClick={() => openList("ask")} aria-label="Ask a contact" wrapperClassName="w-full" className={ASK_BUTTON}>
                     <Icon path={PERSON_ICON} className="size-[20px]" />
                     Ask contact
                   </PressDepth>
@@ -4944,7 +4955,7 @@ function WalletSettings({ actions, acceptCards, onCourierChanged, handles = null
 // A short message as the first row of a list card, above its rows: it opens
 // to its height, so the rows move down with it, and closes the same way. A
 // row like the others, in red for an error, with its × where it can be
-// dismissed. `message`: `{ key, text, error, onDismiss, onOpen, action }`, or none.
+// dismissed. `message`: `{ key, text, error, onDismiss, action }`, or none.
 function CardMessage({ message }) {
   return (
     <div className="shrink-0">
@@ -4952,14 +4963,7 @@ function CardMessage({ message }) {
         {message && (
           <Collapse key={message.key}>
             <div className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
-              {message.onOpen ? (
-                <PressDepth depth={0} onClick={message.onOpen} aria-label={`${message.text}. Open Activity`} wrapperClassName="min-w-0 flex-1" className="h-auto! w-full justify-between! gap-2! border-0! px-0! text-left text-[14px]! font-medium!">
-                  <span role="status" className="min-w-0 flex-1 truncate">{message.text}</span>
-                  <span className="shrink-0 text-[12px] font-normal">Activity ›</span>
-                </PressDepth>
-              ) : (
-                <p role={message.error ? "alert" : "status"} className={`min-w-0 flex-1 text-[14px] font-medium leading-snug ${message.error ? "text-red-600 dark:text-red-400" : ""}`}>{message.text}</p>
-              )}
+              <p role={message.error ? "alert" : "status"} className={`min-w-0 flex-1 text-[14px] font-medium leading-snug ${message.error ? "text-red-600 dark:text-red-400" : ""}`}>{message.text}</p>
               {message.action && (
                 <PressDepth depth={2} onClick={message.action.onClick} className="h-8! shrink-0 text-[12px]!">{message.action.label}</PressDepth>
               )}
@@ -5390,12 +5394,14 @@ function hostOf(url) {
 }
 
 // The giver's side of a gift: the link carries the secret of the account the
-// gift was paid to, as a QR and to copy or share. Whoever holds it can take
-// the coins, and the giver can still spend them until it is taken.
-function GiftQr({ link, amount, claimed, onTakeBack, onClose }) {
+// gift was paid to, over the whole screen as Request's code is: "Gift of" and
+// the amount, the code, and Copy, Share (where the device shares) and Take
+// back as text under it. Whoever holds the link can take the coins, and the
+// giver can still spend them until it is taken. A tap anywhere but an
+// action, or Escape, closes it.
+function GiftQr({ link, amount, price, claimed, onTakeBack, onClose }) {
   const [confirming, setConfirming] = useState(false);
   const { copy, status: copyStatus } = useCopyToClipboard();
-  const figure = useFit(32);
   const [status, setStatus] = useState("");
 
   const share = async () => {
@@ -5407,39 +5413,36 @@ function GiftQr({ link, amount, claimed, onTakeBack, onClose }) {
   };
   const copyLink = () => copy(link);
   return (
-    <BoxFrame view="gift">
-      <div className="relative shrink-0 px-12 pt-3 text-center tabular-nums">
-        <div className="absolute right-1 top-1"><CardClose label="Close gift" onClick={onClose} /></div>
-        <h2>
-        <span className="text-[13px]">Gift of </span>
-        <span ref={figure} className="block whitespace-nowrap text-[32px] font-semibold leading-none tracking-tight">{formatBtc(amount)}</span>
-        </h2>
+    <FullscreenCard label="Gift QR code" onClose={onClose}>
+      <div className="flex shrink-0 flex-col items-center gap-1 tabular-nums">
+        <h2 className="pb-11 text-[20px] font-medium">Gift of</h2>
+        <span className="text-[44px] font-semibold leading-none tracking-tight">{formatBtc(amount)}</span>
+        <span className="h-5 text-[14px]">{formatUsd(amount, price) || ""}</span>
       </div>
-      <p role={status ? "alert" : "status"} className="shrink-0 px-2 pt-2 text-center text-[12px] leading-tight">
+      <p role={status ? "alert" : "status"} className={`min-h-10 px-4 pt-2 text-center text-[13px] ${status ? "text-red-600 dark:text-red-400" : ""}`}>
         {claimed ? "This gift was already received." : status || "Anyone with this link can claim the gift."}
       </p>
-      {!claimed && <>
-        <div className="flex min-h-0 flex-1 justify-center px-4 py-2">
-          <QrTile text={link} label="Copy gift QR link" onClick={copyLink} />
+      {!claimed && (
+        <div className="flex aspect-[10/11] w-full flex-col">
+          <QrPanel text={link} label="Copy gift QR link" onClick={copyLink}>
+            {confirming && onTakeBack ? (
+              <>
+                <TextAction icon={CLOSE_ICON} onClick={() => setConfirming(false)}>Cancel</TextAction>
+                <TextAction icon={RESEND_ICON} onClick={onTakeBack}>Confirm take back</TextAction>
+              </>
+            ) : (
+              <>
+                <TextAction icon={copyStatus === "copied" ? CHECK_ICON : COPY_ICON} label="Copy link" onClick={copyLink}>
+                  {copyStatus === "copied" ? "Copied" : copyStatus === "error" ? "Retry copy" : "Copy"}
+                </TextAction>
+                {navigator.share && <TextAction icon={SHARE_ICON} onClick={share}>Share</TextAction>}
+                {onTakeBack && <TextAction icon={RESEND_ICON} onClick={() => setConfirming(true)}>Take back</TextAction>}
+              </>
+            )}
+          </QrPanel>
         </div>
-        <div className="flex shrink-0 flex-wrap items-center justify-evenly border-t border-current px-1 py-1 text-[12px]">
-          {confirming && onTakeBack ? (
-            <>
-              <TextAction icon={CLOSE_ICON} onClick={() => setConfirming(false)}>Cancel</TextAction>
-              <TextAction icon={RESEND_ICON} onClick={onTakeBack}>Confirm take back</TextAction>
-            </>
-          ) : (
-            <>
-              <TextAction icon={copyStatus === "copied" ? CHECK_ICON : COPY_ICON} label="Copy link" onClick={copyLink}>
-                {copyStatus === "copied" ? "Copied" : copyStatus === "error" ? "Retry copy" : "Copy"}
-              </TextAction>
-              <TextAction icon={SHARE_ICON} onClick={share} disabled={!navigator.share}>Share</TextAction>
-              {onTakeBack && <TextAction icon={RESEND_ICON} onClick={() => setConfirming(true)}>Take back</TextAction>}
-            </>
-          )}
-        </div>
-      </>}
-    </BoxFrame>
+      )}
+    </FullscreenCard>
   );
 }
 
@@ -6346,6 +6349,61 @@ function ClaimTips({ state, faucet = false, onSignIn, onLink, onReplace, onDecli
   );
 }
 
+// A gift's row, as Activity lists it and Send's landing its unclaimed ones.
+// A gift made on another network (before a restart of this one) keeps its
+// row, but its link is not offered: opened here it names another address
+// than the one the gift was paid to.
+// Before the wasm is in, where a gift was made cannot be told
+// (`undefined`): its row offers its link greyed, since on another network
+// it names an address nothing was paid to.
+function giftRow(g, { paying, giftFunding, givingGifts, takingBackGifts, walletIdentity, walletInstance }) {
+  const here = wallet.givenHere(g);
+  const funding = paying.find((t) => t.direction === "OUTGOING" && t.counterparty === g.address);
+  // Whether it was paid is the wallet's to say (`giftFunding`, its whole
+  // history read for the gift's address: true, false, null where it
+  // could not be read, undefined before it is), or the courier's, which
+  // holds the proof of one that was (`ready`, `claimed`). The browser
+  // keeps no mark of its own: a gift is saved before it is paid, and only
+  // the wallet knows whether it then was. Its link is offered only once
+  // it was; its record and secret stay in this browser and its backup.
+  const said = giftFunding[g.address];
+  const giving = givingGifts.has(g.address);
+  const takingBack = takingBackGifts.has(g.id);
+  const funded = said === true || g.status === "ready" || g.status === "claimed";
+  // A payment absent from a wallet's history says the gift was not paid
+  // only if that wallet is the very copy that made it (`owner`, its
+  // identity, and `instance`, its keyfile's): the records are this
+  // browser's, the wallet open may be another, or an older copy of the
+  // same seed whose history predates the payment, and a record from
+  // before they named their wallet names none. Otherwise its payment is
+  // unknown here.
+  const refused = !funded && !giving && said === false
+    && typeof g.owner === "string" && g.owner === walletIdentity
+    && typeof g.instance === "string" && g.instance === walletInstance;
+  const elsewhere = !funded && !giving && said === false && !refused;
+  return {
+    id: funding?.id ?? `gift-${g.id}`,
+    direction: "OUTGOING",
+    amount: g.amount,
+    status: "GIFT",
+    created: g.created,
+    // Past the courier's 7 days its status may not be told any more: the
+    // row stands as last known, and says the link may not work.
+    memo: g.status === "claimed" ? "" : here === false ? "Its link no longer works here" : takingBack ? "Taking back the gift…" : giving ? "Sending the gift's payment." : refused ? "Not funded: the wallet sent nothing." : elsewhere ? "Not paid from this wallet: it may be another's. Its link waits for that." : !funded ? (said === null ? "Its payment could not be checked: the link is offered once it is." : "Checking its payment.") : giftOld(g) ? "Not claimed in 7 days: its link may no longer work." : "Not claimed yet. Copy the link to share it.",
+    gift: g,
+    giftHere: here,
+    giftFunded: funded,
+    giftRefused: refused,
+    giftTakingBack: takingBack,
+    canTakeBack: here === true && funded && !giving && g.status !== "claimed" && !!walletIdentity &&
+      (g.owner ? g.owner === walletIdentity : said === true || !!funding),
+  };
+}
+
+// Whether a gift's row offers its link: funded here, not received, and
+// not refused.
+const giftOffered = (tx) => tx.gift.status !== "claimed" && tx.giftHere !== false && !tx.giftRefused && tx.giftFunded;
+
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order). A tap opens a row's actions; one row at a time,
@@ -6362,6 +6420,8 @@ function History({ initialOpen = null, transfers: paying, queued, gifts, giftFun
   };
   // A gift row asks before moving its coins.
   const [confirming, setConfirming] = useState(null);
+  // The gift whose code is over the whole screen (Show QR), by its id.
+  const [qrGift, setQrGift] = useState(null);
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -6370,55 +6430,7 @@ function History({ initialOpen = null, transfers: paying, queued, gifts, giftFun
     created: q.created,
     queued: q,
   }));
-  // A gift made on another network (before a restart of this one) keeps its
-  // row, but its link is not offered: opened here it names another address
-  // than the one the gift was paid to.
-  // Before the wasm is in, where a gift was made cannot be told
-  // (`undefined`): its row offers its link greyed, since on another network
-  // it names an address nothing was paid to.
-  const given = [...gifts].reverse().map((g) => {
-    const here = wallet.givenHere(g);
-    const funding = paying.find((t) => t.direction === "OUTGOING" && t.counterparty === g.address);
-    // Whether it was paid is the wallet's to say (`giftFunding`, its whole
-    // history read for the gift's address: true, false, null where it
-    // could not be read, undefined before it is), or the courier's, which
-    // holds the proof of one that was (`ready`, `claimed`). The browser
-    // keeps no mark of its own: a gift is saved before it is paid, and only
-    // the wallet knows whether it then was. Its link is offered only once
-    // it was; its record and secret stay in this browser and its backup.
-    const said = giftFunding[g.address];
-    const giving = givingGifts.has(g.address);
-    const takingBack = takingBackGifts.has(g.id);
-    const funded = said === true || g.status === "ready" || g.status === "claimed";
-    // A payment absent from a wallet's history says the gift was not paid
-    // only if that wallet is the very copy that made it (`owner`, its
-    // identity, and `instance`, its keyfile's): the records are this
-    // browser's, the wallet open may be another, or an older copy of the
-    // same seed whose history predates the payment, and a record from
-    // before they named their wallet names none. Otherwise its payment is
-    // unknown here.
-    const refused = !funded && !giving && said === false
-      && typeof g.owner === "string" && g.owner === walletIdentity
-      && typeof g.instance === "string" && g.instance === walletInstance;
-    const elsewhere = !funded && !giving && said === false && !refused;
-    return {
-      id: funding?.id ?? `gift-${g.id}`,
-      direction: "OUTGOING",
-      amount: g.amount,
-      status: "GIFT",
-      created: g.created,
-      // Past the courier's 7 days its status may not be told any more: the
-      // row stands as last known, and says the link may not work.
-      memo: g.status === "claimed" ? "" : here === false ? "Its link no longer works here" : takingBack ? "Taking back the gift…" : giving ? "Sending the gift's payment." : refused ? "Not funded: the wallet sent nothing." : elsewhere ? "Not paid from this wallet: it may be another's. Its link waits for that." : !funded ? (said === null ? "Its payment could not be checked: the link is offered once it is." : "Checking its payment.") : giftOld(g) ? "Not claimed in 7 days: its link may no longer work." : "Not claimed yet. Copy the link to share it.",
-      gift: g,
-      giftHere: here,
-      giftFunded: funded,
-      giftRefused: refused,
-      giftTakingBack: takingBack,
-      canTakeBack: here === true && funded && !giving && g.status !== "claimed" && !!walletIdentity &&
-        (g.owner ? g.owner === walletIdentity : said === true || !!funding),
-    };
-  });
+  const given = [...gifts].reverse().map((g) => giftRow(g, { paying, giftFunding, givingGifts, takingBackGifts, walletIdentity, walletInstance }));
   // One payment, one row: a request of this wallet's own that was paid is
   // the payment's row, and the transfer that funds a gift is the gift's.
   const asked = new Map(requests.filter((entry) => !entry.faucet && requestStatus[entry.request]?.status === "paid").map((entry) => [entry.address, entry]));
@@ -6442,6 +6454,7 @@ function History({ initialOpen = null, transfers: paying, queued, gifts, giftFun
     rows.splice(at < 0 ? rows.length : at, 0, row);
   }
   const landing = paying.some((t) => t.direction === "OUTGOING" && t.status === "PENDING");
+  const shownGift = qrGift !== null && given.find((tx) => tx.gift.id === qrGift);
   const toggle = (id) => () => {
     setNaming(null);
     setConfirming(null);
@@ -6498,9 +6511,8 @@ function History({ initialOpen = null, transfers: paying, queued, gifts, giftFun
             } else if (tx.gift) {
               // One the wallet never funded has no link to share. One with
               // neither its link nor Take back to offer has nothing to open.
-              const received = tx.gift.status === "claimed" || tx.giftHere === false;
               const unverified = tx.giftHere === undefined && !tx.giftRefused;
-              const linked = !received && !tx.giftRefused && tx.giftFunded;
+              const linked = giftOffered(tx);
               actions = confirmingGift === "takeBack" && tx.canTakeBack ? (
                 <>
                   <BarAction icon={CLOSE_ICON} label="Cancel" onClick={() => setConfirming(null)} />
@@ -6511,6 +6523,7 @@ function History({ initialOpen = null, transfers: paying, queued, gifts, giftFun
                 </>
               ) : linked || tx.canTakeBack ? (
                 <>
+                  {linked && <BarAction icon={QR_ICON} label="Show QR" name="Show the gift's QR code" onClick={() => setQrGift(tx.gift.id)} disabled={unverified || tx.giftTakingBack} />}
                   {linked && <CopyLinkAction value={giftUrl(tx.gift.secret)} disabled={unverified || tx.giftTakingBack} />}
                   {tx.canTakeBack && (
                     <BarAction icon={RESEND_ICON} label="Take back" disabled={tx.giftTakingBack} onClick={() => setConfirming({ id: tx.id, action: "takeBack" })} />
@@ -6593,6 +6606,16 @@ function History({ initialOpen = null, transfers: paying, queued, gifts, giftFun
           })}
         </AnimatePresence>
       </ul>
+      {createPortal(
+        <AnimatePresence>
+          {shownGift && (
+            <GiftQr key={shownGift.id} link={giftUrl(shownGift.gift.secret)} amount={shownGift.amount} price={price} claimed={shownGift.gift.status === "claimed"}
+              onTakeBack={shownGift.canTakeBack ? () => { setQrGift(null); onTakeBackGift(shownGift.gift); } : undefined}
+              onClose={() => setQrGift(null)} />
+          )}
+        </AnimatePresence>,
+        document.body,
+      )}
     </section>
   );
 }
@@ -6764,16 +6787,11 @@ export function App() {
   // Whether Send's and Request's cards take the top section's room too.
   const [sendFull, setSendFull] = useState(false);
   const [requestFull, setRequestFull] = useState(false);
-  // What Send shows (`footerMode` in SendFlow), and whether Send or
-  // Request is off its pad, where a notice may show.
-  const [sendFooterMode, setSendFooterMode] = useState("contacts");
-  const sendHasFoot = sendFooterMode === "actions" || sendFooterMode === "picker" || sendFooterMode === "scan";
   // Whether Send's and Request's settings show, whether their gear does,
   // and what it opens (`useFrameToggles`), for the frame's one SettingsGear.
   const [frameToggles, setFrameToggles] = useState({});
   const sendToggles = useCallback((t) => setFrameToggles((all) => ({ ...all, send: t })), []);
   const requestToggles = useCallback((t) => setFrameToggles((all) => ({ ...all, request: t })), []);
-  const [requestHasFoot, setRequestHasFoot] = useState(true);
   const [failure, setFailure] = useState(null);
   const [metadataFailures, setMetadataFailures] = useState({});
   const updateSavedList = (set, key, operation, change, onSaved, view = null) => {
@@ -6894,6 +6912,19 @@ export function App() {
   // with each history read.
   const [requestStatusShown, setRequestStatus] = useState({ view: null, of: {} });
   const requestStatus = sameShown(requestStatusShown.view, walletView) ? requestStatusShown.of : {};
+  // Activity's requests: the faucet's asks, and a request of this wallet's
+  // own (one only shown as a QR, copied or shared) once something is paid
+  // to it; until then it is nobody's news but its code's. One the wallet
+  // said was paid stays while a later read fails (Status unavailable), and
+  // goes once it says nothing is (an older backup restored). Requests asked
+  // of a contact are their own rows (`contactRequests`), shown from the
+  // start.
+  const paidRequestsSeen = useRef(new Set());
+  for (const [request, status] of Object.entries(requestStatus)) {
+    if (status?.status === "paid" || status?.status === "partly_paid") paidRequestsSeen.current.add(request);
+    else if (status) paidRequestsSeen.current.delete(request);
+  }
+  const historyRequests = requests.filter((entry) => entry.faucet || paidRequestsSeen.current.has(entry.request));
   const requestsNow = useRef(requests);
   requestsNow.current = requests;
   // The wallet's saved lists could not be read: its metadata did not
@@ -7018,19 +7049,10 @@ export function App() {
   // What Request shows: only its code ends when it is paid.
   const requestView = useRef({ view: "pad", mode: "qr" });
   live.current = { tab, nameOf: (address) => nameOfTransfer({ direction: "INCOMING", counterparty: address }), requestView };
-  // A payment that came in while the user was elsewhere than Activity.
+  // A payment that came in while the user was elsewhere than Activity: it
+  // waits for Activity's history (`shownNotice`), and goes NOTICE_MS after
+  // it shows there.
   const [notice, setNotice] = useState(null);
-  // The list cards on show, each of which takes the notice in as its first row.
-  const [noticeCards, setNoticeCards] = useState(0);
-  const claimNotice = useCallback(() => {
-    setNoticeCards((n) => n + 1);
-    return () => setNoticeCards((n) => n - 1);
-  }, []);
-  useEffect(() => {
-    if (!notice) return;
-    const timer = setTimeout(() => setNotice(null), NOTICE_MS);
-    return () => clearTimeout(timer);
-  }, [notice]);
 
   // Everything the screen holds for the wallet it showed, retired once
   // another is shown: a new wallet frame (Send, Request and the rows
@@ -7216,7 +7238,7 @@ export function App() {
         const text = requests.length === 1
           ? `${requests[0].fromName ?? "A contact"} requests ${requests[0].amount ? formatBtc(requests[0].amount) : "a payment"}`
           : requests.length ? `${requests.length} new payment requests` : fresh.length ? "Someone wants to be your contact" : null;
-        if (text && live.current.tab !== "activity") setNotice({ text, key: Date.now(), plain: !requests.length });
+        if (text && live.current.tab !== "activity") setNotice({ text, key: Date.now() });
       }
       seenMail.current = { owner, ids: mail };
       setBook((previous) => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
@@ -8223,9 +8245,10 @@ export function App() {
     tipsFull: tipEntries.links.length >= MAX_LINKED_HANDLES,
   });
 
-  // Get coins: the faucet's page in a new tab, and a notice that it is there.
+  // Get coins: the faucet's page in a new tab, and, opened from Activity, a
+  // notice that it is there (elsewhere it would only say so later).
   const openFaucet = () => {
-    if (faucetTab.open()) setNotice({ text: "Faucet opened in a new tab", key: Date.now(), plain: true, anywhere: true });
+    if (faucetTab.open() && tab === "activity") setNotice({ text: "Faucet opened in a new tab", key: Date.now() });
   };
 
   // The faucet's own request, from its status: Send's Faucet row pays it, so
@@ -9190,18 +9213,35 @@ export function App() {
   // its history), or what Send or Request told (`frameToggles`). None over
   // the contact book: its toggle closes it first.
   const shownToggles = tab === "activity" ? { settingsOn: activitySettings, gear: activityView === "history" && !activitySettings, settings: () => setActivityView("settings") } : frameToggles[tab];
-  // A pad's foot is its slide or Ask button, which a notice must not cover:
-  // there the notice waits, as Send and Request have a foot row only off
-  // their pads.
-  // Nor over the settings, which say nothing of the activity.
-  const shownNotice = notice && !shownToggles?.settingsOn && (tab === "activity" ? notice.anywhere : tab === "send" ? sendHasFoot : requestHasFoot) ? notice : null;
-  const noticeMessage = shownNotice && { key: shownNotice.key, text: shownNotice.text, onOpen: shownNotice.plain ? undefined : () => { setNotice(null); setActivityView("history"); showTab("activity"); }, onDismiss: () => setNotice(null) };
+  // A notice waits for Activity's history: never on Send or Request, whose
+  // pads, slides and buttons it would cover, nor over Withdraw or the
+  // settings, which say nothing of the activity.
+  const shownNotice = notice && tab === "activity" && activityView === "history" && !shownToggles?.settingsOn ? notice : null;
+  useEffect(() => {
+    if (!shownNotice) return;
+    const timer = setTimeout(() => setNotice(null), NOTICE_MS);
+    return () => clearTimeout(timer);
+  }, [shownNotice]);
+  const noticeMessage = shownNotice && { key: shownNotice.key, text: shownNotice.text, onDismiss: () => setNotice(null) };
   // Notices take space in the frame above the card. A tall stack scrolls
   // there so the Activity rows and footer still have room.
   const cardOpen = !!cardOwner && sameShown(cardOwner.view, walletView);
   // My contact, beside the tab bar on every tab and in its style: its
   // card, fullscreen.
   const myContactButton = <MyContactButton onOpen={() => setCardOwner({ view: walletView })} />;
+
+  // Send's latest sends, newest first: the payments Activity's Pay again
+  // makes again (to a contact's card), each with that contact's card as it
+  // is now, and the gifts whose link is still offered.
+  const latestSends = [
+    ...shownTransfers.flatMap((tx) => {
+      const to = tx.withdrawal ? undefined : payAgainOf(tx);
+      return to ? [{ id: tx.id, created: tx.created, amount: tx.amount, name: nameOfTransfer(tx) ?? to.name, card: to.card }] : [];
+    }),
+    ...gifts.map((g) => giftRow(g, { paying: shownTransfers, giftFunding, givingGifts, takingBackGifts, walletIdentity: walletView?.identity ?? null, walletInstance: walletView?.instance ?? null }))
+      .filter(giftOffered)
+      .map((tx) => ({ id: tx.id, created: tx.created, amount: tx.amount, name: historyLabel(tx), gift: tx.gift })),
+  ].sort((a, b) => (b.created ?? "").localeCompare(a.created ?? ""));
 
   const renderSend = (inActivity) => (
     <SendFlow
@@ -9213,7 +9253,6 @@ export function App() {
       header={sendTop}
       onFull={inActivity ? undefined : setSendFull}
       onToggles={inActivity ? undefined : sendToggles}
-      onFoot={inActivity ? undefined : setSendFooterMode}
       book={book}
       nameAtMailbox={nameAtMailbox}
       actions={contactActions}
@@ -9223,6 +9262,9 @@ export function App() {
       onSend={send}
       onGift={sendGift}
       gifts={gifts}
+      recent={inActivity ? [] : latestSends}
+      // That contact, that amount, on the pad.
+      onPayAgain={(row) => openSend(row.card, row.amount)}
       onTakeBackGift={(entry, view) => {
         setActivityView("history");
         showTab("activity");
@@ -9287,7 +9329,7 @@ export function App() {
           </motion.div>
         ) : (
           <motion.div key="wallet" {...FADE}>
-            <NoticeContext.Provider value={{ message: noticeMessage, claim: claimNotice }}>
+            <NoticeContext.Provider value={noticeMessage}>
             <MyCardOpen.Provider value={cardOpen}>
             <WalletFrame
               key={walletFrameKey}
@@ -9319,12 +9361,6 @@ export function App() {
               }
             >
               <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-                <AnimatePresence initial={false}>
-                  {/* A view with no list card has the notice float over its foot. */}
-                  {shownNotice && !noticeCards && (
-                    <ReceivedNotice key={shownNotice.key} text={shownNotice.text} onOpen={noticeMessage.onOpen} onDismiss={noticeMessage.onDismiss} />
-                  )}
-                </AnimatePresence>
                 <AnimatePresence initial={false} mode="popLayout" custom={shift}>
                   <Pane key={tab === "send" ? `send-${sendStart.key}` : tab} dir={shift}>
                     {tab === "activity" && (
@@ -9352,8 +9388,8 @@ export function App() {
                         )}
                         history={
                           <AnimatePresence initial={false} mode="wait">
-                            <motion.div key={transfers.length || shownQueued.length || gifts.length || requests.length || contactRequests.rows.length || introduced.length ? "history" : "empty"} {...FADE}>
-                              {transfers.length || shownQueued.length || gifts.length || requests.length || contactRequests.rows.length || introduced.length ? (
+                            <motion.div key={transfers.length || shownQueued.length || gifts.length || historyRequests.length || contactRequests.rows.length || introduced.length ? "history" : "empty"} {...FADE}>
+                              {transfers.length || shownQueued.length || gifts.length || historyRequests.length || contactRequests.rows.length || introduced.length ? (
                                 <History
                                   initialOpen={openedRow}
                                   transfers={shownTransfers}
@@ -9365,7 +9401,7 @@ export function App() {
                                   takingBackGifts={takingBackGifts}
                                   walletIdentity={walletView?.identity ?? null}
                                   walletInstance={walletView?.instance ?? null}
-                                  requests={requests}
+                                  requests={historyRequests}
                                   requestStatus={requestStatus}
                                   contactRows={contactRequests.rows}
                                   introduced={introduced}
@@ -9460,7 +9496,6 @@ export function App() {
                         header={requestTop}
                         onFull={setRequestFull}
                         onToggles={requestToggles}
-                        onFoot={setRequestHasFoot}
                         onCreate={createRequest}
                         onReveal={revealHeld}
                         onShow={showRequest}

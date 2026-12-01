@@ -347,7 +347,8 @@ test("a given gift's link is offered only on the network it was made on", async 
   assert.doesNotMatch(main, /onRemoveGift|Remove anyway/);
   assert.match(main, /<CopyLinkAction value=\{giftUrl\(tx\.gift\.secret\)\} disabled=\{unverified \|\| tx\.giftTakingBack\} \/>/);
   // The Activity row offers the link only for a gift made here.
-  assert.match(main, /const received = tx\.gift\.status === "claimed" \|\| tx\.giftHere === false;\s+const unverified = tx\.giftHere === undefined && !tx\.giftRefused;/);
+  assert.match(main, /const giftOffered = \(tx\) => tx\.gift\.status !== "claimed" && tx\.giftHere !== false && /);
+  assert.match(main, /const unverified = tx\.giftHere === undefined && !tx\.giftRefused;\s+const linked = giftOffered\(tx\);/);
   assert.match(main, /if \(!wallet\.givenHere\(g\)\) continue;/);
 });
 
