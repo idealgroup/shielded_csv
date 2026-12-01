@@ -2618,18 +2618,22 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     });
     typedField.current?.focus({ preventScroll: true });
   };
-  // Paste: what the clipboard holds is read as a payee at once, no field
-  // opened (a list whose entries need correcting opens one); only where the
-  // browser will not hand the clipboard over, or it is empty, the field
-  // opens, focused, for it to be pasted or typed.
+  // Paste: what the clipboard holds is read as a payee at once, never in a
+  // field or another view: an empty or unreadable clipboard, a request that
+  // does not read, or a list with entries that do not, says so in the top
+  // box. (A withdrawal's destination still opens its field.)
   const paste = async () => {
     if (mode === "amount") entryAmount.current = amount.sats;
     cancelRead();
     setRecipientError("");
     setSendError("");
     let text = "";
-    try { text = (await navigator.clipboard.readText()).trim(); } catch {}
-    if (!text) return openEditor();
+    let readable = true;
+    try { text = (await navigator.clipboard.readText()).trim(); } catch { readable = false; }
+    if (!text) {
+      if (start.withdraw) return openEditor();
+      return setRecipientError(readable ? "Nothing to paste: copy a payment request first" : "Could not read the clipboard");
+    }
     setTyped(text);
     submitRequests(text, { pasted: true });
   };
@@ -2907,8 +2911,14 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       else if (seen.has(row.recipient.address)) errors.push({ entry: row.line, message: "Duplicate recipient" });
       else seen.add(row.recipient.address);
     }
-    // The field opens with the list where a payee is chosen, a pasted one
-    // too, to be corrected.
+    // A pasted list with entries that do not read says which, in the top
+    // box; one typed opens the field with the list where a payee is chosen,
+    // to be corrected.
+    if (errors.length && pasted) {
+      setListErrors(null);
+      setRecipientError(errors.map(({ entry, message }) => `Entry ${entry}: ${message}`).join(" · "));
+      return;
+    }
     if (errors.length) {
       setTyped(text);
       setListErrors(errors);
