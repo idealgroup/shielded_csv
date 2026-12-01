@@ -3306,11 +3306,15 @@ test("real App: My contact shows the wallet's public card, and a new card needs 
     assert.ok(app.host.querySelector('[role="dialog"][aria-label="My contact"]'));
     assert.ok(app.button("Onboard"), "Send stays mounted behind it");
     assert.ok(app.button("Copy"), "the card's Copy is under its code");
+    assert.ok(app.host.textContent.includes("Your contact card"), "its heading");
+    assert.ok(app.host.textContent.includes("Let others scan this to add you to their contacts."), "what it is for, the first time");
     assert.equal(JSON.stringify(app.contactCalls.map(c => c.name)), '["publicCard"]');
     await app.click("Close my contact");
     assert.equal(app.host.querySelector('[role="dialog"]'), null, "Escape closes it");
     assert.ok(app.button("Onboard"), "returns to Send");
     await app.click("My contact");
+    assert.ok(app.host.textContent.includes("Your contact card"), "the heading stays");
+    assert.ok(!app.host.textContent.includes("Let others scan this"), "the explainer shows the first time only");
     await app.click("New card");
     assert.equal(app.contactCalls.some(c => c.name === "rotatePublicCard"), false, "replacing a card the world holds asks first");
     assert.ok(app.host.textContent.includes("Share the new QR with anyone who wants to add you. Your existing contacts stay connected."));

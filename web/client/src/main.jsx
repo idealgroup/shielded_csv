@@ -1707,13 +1707,24 @@ function useFrameToggles(report, { settingsOn, gear }, onSettings) {
   }, [report, settingsOn, gear]);
 }
 
-// My contact, over the whole screen: the card's code with Copy and New card,
-// nothing else. A tap anywhere but those three, or Escape, closes it, back to
+// Set once My contact has been opened in this browser: its explainer shows
+// that first time only.
+const CARD_EXPLAINED_KEY = "glass_card_explained";
+
+// My contact, over the whole screen: "Your contact card" over the card's
+// code with Copy and New card (the first time, what it is for under the
+// heading). A tap anywhere but those three, or Escape, closes it, back to
 // whatever was on show.
 function MyCardDialog({ actions, onClose }) {
   const [message, setMessage] = useState(null);
+  const [explain] = useState(() => !readJson(CARD_EXPLAINED_KEY, false));
+  useEffect(() => { if (explain) writeJson(CARD_EXPLAINED_KEY, true); }, []);
   return (
     <FullscreenCard label="My contact" onClose={onClose}>
+      <div className="flex shrink-0 flex-col items-center gap-2 px-4 pb-6 text-center">
+        <h2 className="text-[20px] font-medium">Your contact card</h2>
+        {explain && <p className="text-[14px]">Let others scan this to add you to their contacts.</p>}
+      </div>
       <div className="flex aspect-[10/11] w-full flex-col">
         <MyCardView actions={actions} onMessage={setMessage} />
       </div>
