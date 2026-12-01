@@ -11348,6 +11348,289 @@ async fn contact_mailboxes_are_collected_at_the_contacts_courier() {
     std::fs::remove_dir_all(dir2).unwrap();
 }
 
+/// A removed contact is gone from the keyfile and its backup, and can be
+/// added again as a new one; an unknown or already removed id is refused.
+#[tokio::test]
+async fn a_contact_is_removed_and_an_unknown_one_is_refused() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let network = Network {
+        backup: network.courier.clone(),
+        ..network
+    };
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let (alices_id, _) = befriend(&mut alice, &mut bob).await;
+    alice.back_up().await.unwrap();
+    assert!(matches!(
+        alice.remove_contact(alices_id + 1).await,
+        Err(Error::NoSuchContact(_))
+    ));
+    assert_eq!(alice.contacts().len(), 1);
+
+    let before = alice.wallet().clone();
+    let issued = alice.wallet().addresses_issued();
+    alice.remove_contact(alices_id).await.unwrap();
+    assert!(alice.contacts().is_empty());
+    assert_eq!(alice.wallet().addresses_issued(), issued);
+    // The backup takes the wallet without the contact as a later state.
+    assert!(before.precedes(alice.wallet()));
+    alice.back_up().await.unwrap();
+    for refused in [
+        alice.remove_contact(alices_id).await.map(|_| ()),
+        alice.rename_contact(alices_id, "bob".into()).await,
+        alice
+            .send_contact_request(alices_id, None, None)
+            .await
+            .map(|_| ()),
+    ] {
+        assert!(matches!(refused, Err(Error::NoSuchContact(id)) if id == alices_id));
+    }
+    let reopened = open_saved_wallet(network.clone(), &alice.wallet().to_keyfile()).await;
+    assert!(reopened.contacts().is_empty());
+
+    // The same card makes a new contact, under an id never used before.
+    let card = bob.public_card().await.unwrap();
+    let again = alice.add_contact("bob".into(), &card).await.unwrap();
+    assert_ne!(again, alices_id);
+    assert!(alice.contact(again).unwrap().pending);
+    // One that has not accepted cannot be sent a cancellation: it is removed
+    // with nothing sent, and the request it was asked stays with it to pay.
+    let ask = alice
+        .send_contact_request(again, Some(Value(2)), None)
+        .await
+        .unwrap();
+    let posted = envelopes(&courier, &card.mailbox());
+    let removed = alice.remove_contact(again).await.unwrap();
+    assert!(removed.cancelled.is_empty());
+    assert_eq!(removed.forgotten, [ask.request_hash().unwrap()]);
+    assert!(alice.contacts().is_empty() && alice.sent_requests().is_empty());
+    assert_eq!(envelopes(&courier, &card.mailbox()), posted);
+    bob.receive(Origin::Courier).await.unwrap();
+    let [introduction] = bob.introductions() else {
+        panic!("one introduction");
+    };
+    assert_eq!(introduction.requests.len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Removing a contact cancels the open requests sent to it, which it learns,
+/// and keeps the requests it sent as history, however each ended: the open
+/// one is dismissed with no decline. A payment of the cancelled request
+/// still arrives, from no one.
+#[tokio::test]
+async fn removing_a_contact_cancels_what_it_was_asked_and_keeps_its_requests() {
+    let (mut nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    alice.mint(Value(10)).await.unwrap();
+    bob.mint(Value(10)).await.unwrap();
+    let (alices_id, bobs_id) = befriend(&mut alice, &mut bob).await;
+    let mut theirs = Vec::new();
+    for _ in 0..4 {
+        let request = bob
+            .send_contact_request(bobs_id, Some(Value(1)), None)
+            .await
+            .unwrap();
+        theirs.push(request);
+    }
+    let [paid, dismissed, cancelled, open] =
+        [0, 1, 2, 3].map(|i| theirs[i].request_hash().unwrap());
+    alice.receive(Origin::Courier).await.unwrap();
+    let ask = alice
+        .send_contact_request(alices_id, Some(Value(4)), None)
+        .await
+        .unwrap();
+    let ask_hash = ask.request_hash().unwrap();
+    let taken_back = alice
+        .send_contact_request(alices_id, Some(Value(5)), None)
+        .await
+        .unwrap()
+        .request_hash()
+        .unwrap();
+    alice
+        .cancel_contact_request(alices_id, taken_back)
+        .await
+        .unwrap();
+    alice
+        .pay(
+            vec![recipient(&theirs[0], None, None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    alice.dismiss_request(dismissed).await.unwrap();
+    bob.cancel_contact_request(bobs_id, cancelled)
+        .await
+        .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!((alice.requests().len(), bob.requests().len()), (1, 1));
+    let states = |wallet: &WalletService| {
+        [paid, dismissed, cancelled, open].map(|hash| received_state(wallet, hash))
+    };
+    assert_eq!(
+        states(&alice),
+        [
+            RequestState::Paid,
+            RequestState::Dismissed,
+            RequestState::Cancelled,
+            RequestState::Open
+        ]
+    );
+    let mine = alice
+        .opening_at(alice.contact(alices_id).unwrap().my_card())
+        .unwrap()
+        .mailbox();
+    let bobs = alice.contact_card(alices_id).unwrap().mailbox();
+    assert_eq!(envelopes(&courier, &mine).len(), 1);
+    let told = envelopes(&courier, &bobs).len();
+
+    let removed = alice.remove_contact(alices_id).await.unwrap();
+    // Only the open request is cancelled, and Bob is sent that alone: no
+    // decline of his open request, which leaves the courier.
+    assert_eq!(removed.cancelled, [ask_hash]);
+    assert!(removed.forgotten.is_empty());
+    assert_eq!(envelopes(&courier, &bobs).len(), told + 1);
+    assert!(envelopes(&courier, &mine).is_empty());
+    assert!(alice.requests().is_empty());
+    assert!(alice.sent_requests().is_empty());
+    // His requests stay, under his id; the open one is dismissed for good.
+    let kept = [
+        RequestState::Paid,
+        RequestState::Dismissed,
+        RequestState::Cancelled,
+        RequestState::Dismissed,
+    ];
+    assert_eq!(states(&alice), kept);
+    assert!(alice.wallet().contacts().is_removed(alices_id));
+    assert!(
+        alice
+            .received_requests()
+            .iter()
+            .all(|r| r.from == alices_id)
+    );
+    assert!(alice.wallet().contacts().is_dismissed(&open));
+    let reopened = open_saved_wallet(network.clone(), &alice.wallet().to_keyfile()).await;
+    assert_eq!(states(&reopened), kept);
+    assert!(reopened.wallet().contacts().is_removed(alices_id));
+
+    bob.receive(Origin::Courier).await.unwrap();
+    assert!(bob.requests().is_empty());
+    assert_eq!(received_state(&bob, ask_hash), RequestState::Cancelled);
+    assert_eq!(sent_state(&bob, open), RequestState::Open);
+
+    // Bob pays what Alice asked all the same, telling her: the coin
+    // arrives, anonymous.
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    bob.pay(vec![tell(&ask, None)], Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    let receipts = alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!((receipts.pending, receipts.rejected), (1, 0));
+    nodes.flush_and_scan().await;
+    bob.ratchet().await.unwrap();
+    let receipts = alice.receive(Origin::Courier).await.unwrap();
+    let [received] = &receipts.received[..] else {
+        panic!("one coin");
+    };
+    assert_eq!(received.from, None);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A removal whose cancellation cannot be posted fails and changes nothing:
+/// the contact and the request stay, and it succeeds once the courier is
+/// back.
+#[tokio::test]
+async fn a_contact_is_not_removed_while_its_request_cannot_be_cancelled() {
+    let (_nodes, _courier, dir, network) = contact_fixture().await;
+    let url = network.courier.clone().unwrap();
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let (alices_id, bobs_id) = befriend(&mut alice, &mut bob).await;
+    let theirs = bob
+        .send_contact_request(bobs_id, Some(Value(1)), None)
+        .await
+        .unwrap()
+        .request_hash()
+        .unwrap();
+    let hash = alice
+        .send_contact_request(alices_id, Some(Value(4)), None)
+        .await
+        .unwrap()
+        .request_hash()
+        .unwrap();
+    // Bob's card for Alice moves to a courier that is down.
+    bob.set_contacts_courier(None, Some("http://127.0.0.1:1".into()))
+        .await
+        .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    let before = alice.wallet().contacts().clone();
+    assert!(matches!(
+        alice.remove_contact(alices_id).await,
+        Err(Error::ContactNotRemoved { id, .. }) if id == alices_id
+    ));
+    assert_eq!(alice.wallet().contacts(), &before);
+    assert_eq!(sent_state(&alice, hash), RequestState::Open);
+    assert_eq!(received_state(&alice, theirs), RequestState::Open);
+    assert_eq!(alice.requests().len(), 1);
+
+    // It is back; Alice learns it, and the removal cancels the request.
+    bob.set_contacts_courier(None, Some(url)).await.unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    let removed = alice.remove_contact(alices_id).await.unwrap();
+    assert_eq!(removed.cancelled, [hash]);
+    assert!(alice.contacts().is_empty());
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(received_state(&bob, hash), RequestState::Cancelled);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A removed contact still holds the card it was given, naming the courier
+/// of that day: a payment to it is collected there, also after the wallet
+/// and its other cards moved on, and by a reopened keyfile.
+#[tokio::test]
+async fn a_payment_to_a_removed_contacts_card_is_received_where_the_card_names() {
+    let (mut nodes, _courier, dir, network) = contact_fixture().await;
+    let (url2, _courier2, dir2) = nodes.courier_url().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    bob.mint(Value(10)).await.unwrap();
+    let (alices_id, bobs_id) = befriend(&mut alice, &mut bob).await;
+    alice
+        .set_contacts_courier(Some(alices_id), Some(url2.clone()))
+        .await
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let card = bob.contact_card(bobs_id).unwrap();
+    assert_eq!(card.courier, Some(url2));
+
+    alice.remove_contact(alices_id).await.unwrap();
+    bob.pay(vec![tell(&card, Some(3))], Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    let mut alice = open_saved_wallet(network.clone(), &alice.wallet().to_keyfile()).await;
+    let receipts = alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!((receipts.pending, receipts.rejected), (1, 0));
+    nodes.flush_and_scan().await;
+    bob.ratchet().await.unwrap();
+    let receipts = alice.receive(Origin::Courier).await.unwrap();
+    let [received] = &receipts.received[..] else {
+        panic!("one coin");
+    };
+    assert_eq!(received.from, None);
+    assert_eq!(alice.balance(), Value(3));
+    // Bob's later messages to that card open under no contact's key.
+    bob.send_contact_request(bobs_id, Some(Value(1)), None)
+        .await
+        .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    assert!(alice.requests().is_empty() && alice.introductions().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(dir2).unwrap();
+}
+
 /// A payment that is unmade leaves the request it paid listed, and on the
 /// courier: only one that can no longer be unmade settles it.
 #[tokio::test]

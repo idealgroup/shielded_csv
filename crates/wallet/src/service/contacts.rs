@@ -131,6 +131,17 @@ pub struct IntroducedRequest {
     pub(super) arrivals: Vec<Arrival>,
 }
 
+/// The open requests sent to a contact that was removed
+/// ([`WalletService::remove_contact`]), by request hash.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemovedContact {
+    /// Those cancelled first: the contact was told.
+    pub cancelled: Vec<Digest>,
+    /// Those dropped with nothing sent, since the contact could not be sent
+    /// a message: it may still pay them.
+    pub forgotten: Vec<Digest>,
+}
+
 impl<P: AccountProver> WalletService<P> {
     /// This wallet's contacts, oldest first.
     pub fn contacts(&self) -> &[Contact] {
@@ -167,6 +178,85 @@ impl<P: AccountProver> WalletService<P> {
             .ok_or(Error::NoSuchContact(id))?;
         contact.name = name;
         self.persist().await
+    }
+
+    /// Remove contact `id`, cancelling first the open requests sent to it
+    /// ([`Self::cancel_contact_request`]), so that it no longer offers to
+    /// pay them: it is told of each cancellation, and of nothing else. Each
+    /// cancellation is sent and saved before the next. If one cannot be
+    /// sent, the contact is not removed ([`Error::ContactNotRemoved`]): it
+    /// stays as it was, the requests cancelled so far cancelled, and a later
+    /// call cancels the rest. A contact that cannot be sent a message, one
+    /// that has not accepted or whose card names no courier, is removed with
+    /// nothing sent: the open requests sent to it are forgotten, and it may
+    /// still pay them. Returns which requests were cancelled or forgotten.
+    ///
+    /// Every address the contact was given (this wallet's cards for it and
+    /// the addresses of the requests sent to it) stays issued and is
+    /// collected for good, with no expiry, where it was collected when the
+    /// contact was removed, so a payment to one still arrives, as an
+    /// anonymous one: its attribution is no longer checked, and any other
+    /// message there no longer opens. The requests it sent stay in
+    /// [`Self::received_requests`], under its id: the open ones are
+    /// dismissed, undeclined, and their entries deleted from the courier. A
+    /// card rotation still awaiting its acknowledgement, the declines and
+    /// the update owed are dropped.
+    pub async fn remove_contact(&mut self, id: ContactId) -> Result<RemovedContact, Error> {
+        self.settle().await?;
+        let contact = self.contact(id)?;
+        let reachable = !contact.pending && contact.card.0.courier.is_some();
+        let open: Vec<Digest> = contact
+            .requests
+            .iter()
+            .filter(|sent| sent.state == RequestState::Open)
+            .filter_map(|sent| sent.request.0.request_hash().ok())
+            .collect();
+        if reachable {
+            for request_hash in &open {
+                self.cancel_contact_request(id, *request_hash)
+                    .await
+                    .map_err(|cause| Error::ContactNotRemoved {
+                        id,
+                        cause: Box::new(cause),
+                    })?;
+            }
+        }
+        let contacts = self.wallet.contacts();
+        let shared = contacts
+            .courier()
+            .or(self.network.courier.as_ref())
+            .map(String::as_str);
+        let contact = self.contact(id)?;
+        let mut couriers: Vec<String> = Vec::new();
+        for &index in contact
+            .mine
+            .iter()
+            .chain(contact.requests.iter().map(|sent| &sent.index))
+        {
+            for courier in contact_couriers(contact, shared, index) {
+                if !couriers.iter().any(|c| c == courier) {
+                    couriers.push(courier.to_owned());
+                }
+            }
+        }
+        let at = self.now().unwrap_or(0);
+        let before = self.wallet.clone();
+        self.wallet.contacts_mut().remove(id, couriers, at);
+        self.persist_or_restore(before).await?;
+        self.unconfirmed_contact_saves.remove(&id);
+        self.unconfirmed_loaded_rotations.remove(&id);
+        self.forget_requests().await;
+        Ok(if reachable {
+            RemovedContact {
+                cancelled: open,
+                forgotten: Vec::new(),
+            }
+        } else {
+            RemovedContact {
+                cancelled: Vec::new(),
+                forgotten: open,
+            }
+        })
     }
 
     /// The introductions waiting for a decision, oldest first: what the last

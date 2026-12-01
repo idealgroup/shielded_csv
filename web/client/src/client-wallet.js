@@ -2241,6 +2241,9 @@ const contactBook = {
   rotatePublicCard: (view) => bound(view, (w) => w.rotate_public_card()),
   add: (view, name, card) => bound(view, (w) => w.add_contact(name, card)),
   rename: (view, id, name) => bound(view, (w) => w.rename_contact(id, name)),
+  // Cancels the open requests sent to them first, and fails, removing nothing, if one
+  // cannot be sent; payments to the addresses they were given still arrive.
+  remove: (view, id) => bound(view, (w) => w.remove_contact(id)),
   acceptIntroduction: (view, address, name) => bound(view, (w) => w.accept_introduction(address, name)),
   // Dismiss it, with every request it carried, only if it carries exactly
   // the requests `hashes` (those shown; none for a bare introduction), as

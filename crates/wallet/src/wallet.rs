@@ -304,6 +304,9 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // Format 47 holds state under consensus version 24: each received coin
 // records its kind (sent or deposit), which fixes the ID its received set
 // holds; publications name nullifiers by digest and a publisher as optional.
+// Format 48 adds the contacts removed: the mailboxes each was given and the
+// couriers they are still collected at. A request's record may name a
+// removed contact.
 // Format 41 adds the keyfile's instance ([`Wallet::instance`]), which a
 // restore or an import makes afresh, so a copy put in place of another of the
 // same seed is told apart from it, and the requests dismissed with an
@@ -375,7 +378,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 /// The most opaque application data a wallet carries ([`Wallet::set_app_data`]).
 pub const MAX_APP_DATA_BYTES: usize = 64 * 1024;
 
-const KEYFILE_FORMAT: u32 = 47;
+const KEYFILE_FORMAT: u32 = 48;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Mailbox keys).
@@ -1362,6 +1365,7 @@ impl<P: AccountProver> Wallet<P> {
             .ok_or(WalletError::BadKeyfile)?;
         if !p.contacts.valid_rotations(p.addresses_issued)
             || !p.contacts.valid_requests(p.addresses_issued)
+            || !p.contacts.valid_removed(p.addresses_issued)
         {
             return Err(WalletError::BadKeyfile);
         }
@@ -6365,8 +6369,8 @@ mod tests {
                 ))
             ),
             (
-                3993,
-                "2e7878fc0f98255d6b4e6b478754abe3d1b7f3cf8cd6bd0eeb0fdf6955f6549b".to_string()
+                3994,
+                "3ef1f37b84bedb9160499617f2f8b262ff95ce65dd6145058555aca79b59b3fc".to_string()
             )
         );
     }

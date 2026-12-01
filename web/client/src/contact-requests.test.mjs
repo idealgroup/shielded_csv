@@ -188,9 +188,16 @@ test("a payment of a request names its contact only where the wallet recorded th
   assert.equal(contactRequestRows({ received: [paidBy({})], transfers: [payment(3)] }).paid[9].name, null);
 });
 
-test("a contact since removed is named plainly", () => {
-  assert.equal(requestTitle(rows({ sent: [sent("a", "open", { contact_name: null })] })[0]), "You asked a contact");
-  assert.equal(requestTitle(rows({ received: [received("a", "open", { contact_name: null })] })[0]), "A contact requests");
+test("a removed contact's request is kept from Someone, with nothing to pay", () => {
+  // The wallet keeps the removed contact's id on its records, and no name.
+  const removed = (hash, state, extra = {}) => received(hash, state, { contact_name: null, ...extra });
+  const [paid, dismissed, cancelled] = rows({ received: [removed("p", "paid"), removed("m", "dismissed"), removed("n", "cancelled")] }).sort((a, b) => "pmn".indexOf(a.hash) - "pmn".indexOf(b.hash));
+  assert.deepEqual([requestTitle(paid), paid.label, paid.muted], ["Someone requests", "Paid", false]);
+  assert.deepEqual([requestTitle(dismissed), dismissed.label, dismissed.muted], ["Someone requests", "Declined", true]);
+  assert.deepEqual([requestTitle(cancelled), cancelled.label, cancelled.muted], ["Someone deleted their request", "Deleted", true]);
+  assert.deepEqual([paid, dismissed, cancelled].map((r) => r.request), [null, null, null]);
+  const payment = { id: "9", direction: "OUTGOING", status: "COMPLETED", counterparty: "pays-p", recipientMailbox: "mailbox-p", payee: 1 };
+  assert.deepEqual(contactRequestRows({ received: [removed("p", "paid", { mailbox: "mailbox-p" })], transfers: [payment] }).paid, { 9: { name: "Someone", memo: "Pizza", kind: "received" } });
 });
 
 test("a paid received request labels the outgoing payment to its mailbox instead of a second row", () => {

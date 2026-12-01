@@ -1826,7 +1826,7 @@ impl GlassWallet {
     /// (a coin to its address was credited: a pending handoff does not count),
     /// `"declined"` (by the contact) or `"cancelled"` (by this wallet);
     /// `created` and `changed_at` are unix seconds (`0` without a clock).
-    /// `contact_name` is `null` for a contact since removed.
+    /// A removed contact's are no longer listed.
     pub fn sent_requests(&self) -> Result<JsValue, JsValue> {
         #[derive(Serialize)]
         struct View {
@@ -1874,6 +1874,8 @@ impl GlassWallet {
     /// `received` and `changed_at` are unix seconds. `contested` stays set
     /// after the other contact's record is dropped, so a view names the
     /// contact a payment of the request answered only when it is not.
+    /// `contact_name` is `null` once the contact was removed (`contact`
+    /// keeps its id): its requests stay, none of them open.
     pub fn received_requests(&self) -> Result<JsValue, JsValue> {
         #[derive(Serialize)]
         struct View {
@@ -2288,6 +2290,27 @@ impl GlassWallet {
             .borrow_mut()
             .rename_contact(id, name)
             .await
+            .map_err(error)
+    }
+
+    /// Remove contact `id`. The open requests sent to them are cancelled
+    /// first, which tells them; if one cannot be cancelled this fails and the
+    /// contact stays, to try again. A contact that is pending or names no
+    /// courier cannot be told: those requests are forgotten, and may still
+    /// be paid. They are not told of the removal, and a payment to an
+    /// address they were given still arrives, without their name. Their
+    /// requests leave `requests` and stay in `received_requests`, without a
+    /// contact name (the open ones dismissed); those sent to them leave
+    /// `sent_requests`.
+    pub async fn remove_contact(&self, id: u32) -> Result<(), JsValue> {
+        let turn = self.turn.clone();
+        let _turn = turn.lock().await;
+        let service = self.service.clone();
+        service
+            .borrow_mut()
+            .remove_contact(id)
+            .await
+            .map(|_| ())
             .map_err(error)
     }
 

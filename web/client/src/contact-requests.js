@@ -102,6 +102,8 @@ export function contactRequestRows({ sent = [], received = [], requested = [], t
   for (const r of received) {
     const q = listed.get(r.id);
     listed.delete(r.id);
+    // A removed contact's records keep its id but no name, and none is open.
+    const name = r.contact_name ?? q?.fromName ?? "Someone";
     // The record says how the request stands: paying it settles the record
     // with the payment. A listing's `paid` says only that some payment went
     // to its mailbox, such as one of an earlier request on the same card.
@@ -110,13 +112,13 @@ export function contactRequestRows({ sent = [], received = [], requested = [], t
     const payment = state === "paid" && r.mailbox ? paymentOf(r) : undefined;
     if (payment) {
       const records = answered.get(payment.id) ?? [];
-      records.push({ contact: r.contact, name: r.contact_name ?? q?.fromName ?? "A contact", memo: r.memo ?? "" });
+      records.push({ contact: r.contact, name, memo: r.memo ?? "" });
       answered.set(payment.id, records);
       continue;
     }
     rows.push({
       id: `from-${r.id}`, kind: "received", hash: r.hash, marker: r.id, contact: r.contact, state,
-      name: r.contact_name ?? q?.fromName ?? "A contact", request: q?.request ?? null,
+      name, request: q?.request ?? null,
       amount: r.amount ?? null, memo: r.memo ?? "", created: isoTime(r.received) ?? isoTime(r.changed_at) ?? new Date(0).toISOString(),
     });
   }

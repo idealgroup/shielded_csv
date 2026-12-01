@@ -1306,7 +1306,8 @@ backup) and the flows are `WalletService`'s (`crates/wallet/src/service/contacts
 
 **State.** The keyfile holds the index of the **public card**, the contacts,
 one record of each request a contact sent this wallet, and the tombstones settled
-requests leave (see **Request records**). A contact has a name, its current
+requests leave (see **Request records**), and the contacts removed (see
+Removing a contact). A contact has a name, its current
 **card** and its earlier cards (the newest 16), the blind indices of this wallet's
 own cards for it (the last is the one it knows), the requests sent it, the times
 of the last update applied and of the last update sent, an optional courier for
@@ -1838,6 +1839,75 @@ meantime. A pull first sends the updates that are due
 (`send_contact_updates`, to the due contacts only): a send clears its contact's
 flag, and a failure leaves only that contact due and does not stop the pull.
 
+**Removing a contact.** `remove_contact(id)` (`glass wallet contact remove`)
+cancels the open requests sent to the contact and then deletes it. The contact
+is told of each cancellation and of nothing else: no message says it was
+removed. An unknown id, or one already removed, is refused
+(`Error::NoSuchContact`). Ids are not used again.
+
+- *Requests sent to it.* Each open one is cancelled as `cancel_contact_request`
+  does, so the contact's wallet stops offering to pay it. Each cancellation is
+  posted and saved before the next. If one cannot be posted (no network, a
+  courier error), the removal fails with `Error::ContactNotRemoved`, which
+  carries the cause, and the contact is not removed: nothing but the requests
+  already cancelled has changed, they stay cancelled on both sides, and calling
+  again cancels the rest and removes the contact. A contact that cannot be sent
+  a message is removed with nothing sent, so also offline: one that has not
+  accepted (its public card takes introductions only, so a request it carries
+  cannot be withdrawn) or whose card names no courier. Its open requests are
+  forgotten, not cancelled, and it may still list and pay them. The call returns
+  the hashes of the requests it cancelled and of those it forgot
+  (`RemovedContact`), which the CLI prints. All requests sent to the contact,
+  whatever their state, leave `sent_requests` with it.
+- *Addresses and mailboxes.* Every address the contact was given, this wallet's
+  cards for it and the addresses of the requests sent to it (cancelled ones
+  included), stays issued and is pulled by every courier pull, for good: there
+  is no expiry and no pruning, since the contact may hold and pay them at any
+  time. In place of the contact the keyfile keeps a record of it: its
+  id, the address of its first card, those blind indices, and the couriers its
+  mailboxes were collected at when it was removed (the one last told, the one
+  the cards named then, and those a pending rotation announced). A pull collects
+  these mailboxes there, and like any address at the wallet's own courier and the
+  collection couriers. The couriers are fixed from then on: no update is sent any
+  more, so the contact goes on posting where it was last told, whatever courier
+  the wallet moves to later.
+- *Attribution.* The mailboxes are kept for no one now. A handoff there opens in
+  base mode and is credited; its attribution is not checked, so the payment is
+  anonymous (`Received::from` is none). Anything else the contact posts there (a
+  request, cancellation, decline, update or acknowledgement) no longer opens, as
+  its card keys are forgotten, and is treated like any entry that does not open
+  on an ordinary mailbox.
+- *Requests it sent.* Their records stay in `received_requests`, under the
+  removed contact's id (`ReceivedRequest::from`), which no later contact takes:
+  `Contacts::is_removed` tells it apart, and the wasm's `contact_name` is null
+  for it. One already paid, dismissed or cancelled keeps its state. An open one
+  is dismissed as a dismissal does, so the same request is ignored whoever
+  sends it again (such as a copy in an introduction on the public card), and
+  its entries are deleted from the courier like any settled record's (see
+  **Request records**). No decline is sent, and the declines still owed to the
+  contact are dropped. None is open any more, so none can be paid or declined
+  as a contact's.
+- *In flight.* An update it was due is not sent. A card rotation of this wallet's
+  that it had not acknowledged is abandoned: the new card and the couriers the
+  rotation named stay collected, and the saved update is no longer posted. A
+  rotation of its own that this wallet applied gets no further acknowledgement,
+  so it stays pending on its side.
+- *History.* Transfers are untouched. A payment that went to the contact keeps
+  its id (`Transfer::payee`), which names no contact any more; a sent payment
+  keeps the index of the card it was authenticated under
+  (`Transfer::sender_card`), so its delivery is retried as before.
+- *Again.* The same person can be added again from their public card, or by
+  accepting a fresh introduction: a new contact with a new card. What they send to
+  the cards of the removed one is not attributed to the new one, and the requests
+  kept from the removed one stay under the removed id.
+
+The record is also what lets the wallet without the contact replace its backup
+(`Wallet::precedes`, see Backup and restore): a state in which a contact is
+removed follows one that has it only if it records that contact's cards as
+removed, and a removed contact stays removed. The records of its requests,
+its cancellations and the declines owed it count as settled there, and a
+keyfile's records may name a removed contact as well as a kept one.
+
 **Restore.** The keyfile and backup hold the issued count and which addresses are
 the public card and each contact's cards. A backup older than a rotation can
 leave the wallet unable to authenticate contact control messages until the
@@ -1901,7 +1971,7 @@ a finalisation awaits its ratchet, while the same pull defers its credits.
 system's on native builds, the browser's (`Date.now`) in wasm.
 
 The browser calls (`crates/wallet-wasm`): `public_card`, `rotate_public_card`,
-`add_contact(name, card)`, `contacts`, `rename_contact`, `introductions`,
+`add_contact(name, card)`, `contacts`, `rename_contact`, `remove_contact(id)`, `introductions`,
 `accept_introduction(address, name)`, `dismiss_introduction(address, hashes)`,
 `dismiss_settled_introduction(address, hashes)`,
 `send_contact_request(id, amount, memo)`, `cancel_contact_request(id, hash)`,
@@ -3430,7 +3500,8 @@ undeleted arrivals would instead refuse every copy that has deleted them since.
 Tombstones are bounded, so a copy that dropped one the earlier state
 still holds is refused as a conflict, though nothing open is lost; so, likewise,
 is one that dropped every record to a contested mailbox and then took a new
-request to it from one contact. A pending sigil in the earlier state must have ratcheted here
+request to it from one contact. A contact removed in the later state
+satisfies all of this for its own records (see Removing a contact). A pending sigil in the earlier state must have ratcheted here
 or still be pending under the same key. Only the ledger distinguishes a
 re-sign from a diverging copy's sigil. If one of these checks fails, the wallet
 returns `Error::BackupConflict` and the stored backup stays in place.
@@ -3755,6 +3826,7 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
+format 48, which records the contacts removed (see Removing a contact), on
 format 47, which records each received coin's kind (`Received`), on
 format 46, which keeps with each withdrawal the address and key of the bridge
 it was made for on top of format 45. Format 45 records [tips and escrow
@@ -4916,6 +4988,11 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
+Wallet keyfile and backup format 48 adds the contacts removed, each with the
+mailboxes it was given and the couriers they are still collected at, and lets
+a request's record name a removed contact; a format 47 keyfile or backup is
+refused as older.
+
 Wallet keyfile and backup format 46 keeps, with each withdrawal, the address
 and key of the bridge it was made for ([withdrawals](#withdrawals)); a format 45
 keyfile or backup is refused as older, like every earlier one.
@@ -4993,7 +5070,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 47, which records each received coin's kind (`Received`).
+record and require format 48, which records the contacts removed.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

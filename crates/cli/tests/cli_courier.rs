@@ -461,7 +461,8 @@ async fn a_wallet_is_restored_from_its_words_through_the_binary() {
 
 /// Contacts through the binary: a contact added, a request to it in an
 /// introduction, acceptance, the request listed with the sender's name, then
-/// cancelled, and another dismissed.
+/// cancelled, and another dismissed; then the contact removed, which
+/// cancels the request still open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn contacts_and_requests_through_the_binary() {
     let nodes = Nodes::spawn().await;
@@ -518,8 +519,8 @@ async fn contacts_and_requests_through_the_binary() {
         "no requests waiting"
     );
     // A request sent and dismissed is not listed again.
-    let hash = run(&alice_key, &["request", "send", "0"]).await;
-    run(&bob_key, &["request", "dismiss", &hash]).await;
+    let dismissed = run(&alice_key, &["request", "send", "0"]).await;
+    run(&bob_key, &["request", "dismiss", &dismissed]).await;
     assert_eq!(
         run(&bob_key, &["request", "list"]).await,
         "no requests waiting"
@@ -529,6 +530,25 @@ async fn contacts_and_requests_through_the_binary() {
     run(&alice_key, &["pay", "--timeout", "0", "--to", &card, "1"]).await;
     let history = run(&alice_key, &["history"]).await;
     assert!(history.contains("to contact bob (0)"), "{history}");
+    // Removing the contact cancels the requests open in this wallet (it has
+    // not pulled Bob's decline of the first), and says so.
+    let hash = run(&alice_key, &["request", "send", "0", "--amount", "7"]).await;
+    assert!(run(&bob_key, &["request", "list"]).await.starts_with(&hash));
+    assert_eq!(
+        run(&alice_key, &["contact", "remove", "0"]).await,
+        format!("cancelled request {dismissed}\ncancelled request {hash}")
+    );
+    assert_eq!(
+        run(&bob_key, &["request", "list"]).await,
+        "no requests waiting"
+    );
+    // A removed contact is gone, and removing it again is refused.
+    assert_eq!(
+        run(&alice_key, &["contact", "list"]).await,
+        "no contacts yet"
+    );
+    let (ok, _, err) = glass(&dir, &alice_key, &flags, &["contact", "remove", "0"]).await;
+    assert!(!ok && err.contains("no contact 0"), "{err}");
     std::fs::remove_dir_all(dir).unwrap();
     std::fs::remove_dir_all(&nodes.courier_dir).unwrap();
 }

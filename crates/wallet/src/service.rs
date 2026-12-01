@@ -64,7 +64,7 @@ use crate::{
     CoinCode, Direction, LightningDestination, LightningPayment, LightningState, SentCoin, Status,
     Transfer, Wallet, WalletError, Withdrawal, WithdrawalOutcome,
 };
-pub use contacts::{IntroducedRequest, Introduction};
+pub use contacts::{IntroducedRequest, Introduction, RemovedContact};
 use glass_core::account::BalanceError;
 use glass_core::backup::backup_digest;
 use glass_core::claim::coin::{CoinHandoff, PendingCoin};
@@ -983,6 +983,12 @@ pub enum Error {
     NoCourier,
     /// No contact with this id.
     NoSuchContact(ContactId),
+    /// The contact was not removed: an open request sent to it could not be
+    /// cancelled first, for `cause`.
+    ContactNotRemoved {
+        id: ContactId,
+        cause: Box<Error>,
+    },
     /// The contact has not accepted this wallet's introduction yet, so only
     /// its public card is known, which takes introductions alone.
     ContactPending(ContactId),
@@ -1312,6 +1318,11 @@ impl std::fmt::Display for Error {
                 "the contact's request names no courier to send a request through"
             ),
             Error::NoSuchContact(id) => write!(f, "no contact {id}"),
+            Error::ContactNotRemoved { id, cause } => write!(
+                f,
+                "contact {id} was not removed: a request sent to it could not be cancelled \
+                 ({cause}); try again"
+            ),
             Error::ContactPending(id) => write!(
                 f,
                 "contact {id} has not accepted the introduction yet; wait for it"
@@ -2295,7 +2306,8 @@ impl<P: AccountProver> WalletService<P> {
     /// The mailbox of each address this wallet has issued, which it pulls,
     /// with its blind index, grouped by the courier it is collected at: the
     /// wallet's own, or the one the cards and requests kept for contacts name,
-    /// and for a contact also the one its last card told it, and every
+    /// and for a contact also the one its last card told it (for a removed
+    /// contact, those of the day it was removed, for good), and every
     /// collection courier. The cards kept for contacts come first, so that a
     /// contact update is applied before the messages sealed under the card it
     /// brings.
@@ -2312,36 +2324,7 @@ impl<P: AccountProver> WalletService<P> {
             match contacts.role(index) {
                 Role::Contact(id) => {
                     if let Some(contact) = contacts.get(id) {
-                        // Where the contact was last told to post, and where
-                        // the cards name now if that has changed since.
-                        couriers.extend(contact.told.as_deref());
-                        let now = contact.courier.as_deref().or(shared);
-                        couriers.extend(now.filter(|now| !couriers.contains(now)));
-                        if let Some(rotation) = &contact.pending_rotation {
-                            for courier in &rotation.couriers {
-                                if !couriers.contains(&courier.as_str()) {
-                                    couriers.push(courier);
-                                }
-                            }
-                        }
-                        // A request's address also where the request names,
-                        // whatever came of it, since a payment to it may be
-                        // in flight there; and while the contact is pending,
-                        // this wallet's card for it where each request sent
-                        // in an introduction names, since the acceptance is
-                        // posted there. Whatever courier is set since.
-                        let card = contact.pending && contact.mine.contains(&index);
-                        for sent in contact
-                            .requests
-                            .iter()
-                            .filter(|sent| card || sent.index == index)
-                        {
-                            if let Some(courier) = sent.request.0.courier.as_deref()
-                                && !couriers.contains(&courier)
-                            {
-                                couriers.push(courier);
-                            }
-                        }
+                        couriers = contact_couriers(contact, shared, index);
                     }
                 }
                 // A card given with a payment is collected at the courier it
@@ -2365,6 +2348,7 @@ impl<P: AccountProver> WalletService<P> {
                 .wallet
                 .lookahead_couriers(index)
                 .iter()
+                .chain(contacts.removed_couriers(index))
                 .chain(&self.collect_couriers)
             {
                 if !couriers.contains(&courier.as_str()) {
@@ -2732,7 +2716,8 @@ impl<P: AccountProver> WalletService<P> {
     /// The requests contacts sent this wallet, one record for each request
     /// and contact, oldest first, with how each stands: open, paid,
     /// dismissed or cancelled by the contact. Every open one is kept, and
-    /// the newest 100 settled.
+    /// the newest 100 settled. A removed contact's stay, under its id
+    /// ([`crate::contacts::Contacts::is_removed`]), none of them open.
     pub fn received_requests(&self) -> &[ReceivedRequest] {
         self.wallet.contacts().received()
     }
@@ -9182,6 +9167,44 @@ impl<P: AccountProver> Drop for ActivePayment<'_, P> {
             self.0.unmade_unsaved = true;
         }
     }
+}
+
+/// The couriers the mailbox at `index`, kept for `contact`, is collected
+/// at: where the contact was last told to post, where the cards name now (its
+/// own courier, else `shared`), those a pending rotation named, and those its
+/// requests name.
+fn contact_couriers<'a>(contact: &'a Contact, shared: Option<&'a str>, index: u32) -> Vec<&'a str> {
+    let mut couriers: Vec<&str> = Vec::new();
+    // Where the contact was last told to post, and where the cards name now
+    // if that has changed since.
+    couriers.extend(contact.told.as_deref());
+    let now = contact.courier.as_deref().or(shared);
+    couriers.extend(now.filter(|now| !couriers.contains(now)));
+    if let Some(rotation) = &contact.pending_rotation {
+        for courier in &rotation.couriers {
+            if !couriers.contains(&courier.as_str()) {
+                couriers.push(courier);
+            }
+        }
+    }
+    // A request's address also where the request names, whatever came of
+    // it, since a payment to it may be in flight there; and while the
+    // contact is pending, this wallet's card for it where each request sent
+    // in an introduction names, since the acceptance is posted there.
+    // Whatever courier is set since.
+    let card = contact.pending && contact.mine.contains(&index);
+    for sent in contact
+        .requests
+        .iter()
+        .filter(|sent| card || sent.index == index)
+    {
+        if let Some(courier) = sent.request.0.courier.as_deref()
+            && !couriers.contains(&courier)
+        {
+            couriers.push(courier);
+        }
+    }
+    couriers
 }
 
 /// Refuse a courier URL that a request could not name.

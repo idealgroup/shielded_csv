@@ -109,7 +109,8 @@ pub struct ReceivedRequest {
     /// The request hash, which names it in tombstones, cancellations and
     /// declines.
     pub hash: Digest,
-    /// The contact that asked: whose card key authenticated it.
+    /// The contact that asked: whose card key authenticated it. It may
+    /// have been removed since ([`Contacts::is_removed`]).
     pub from: ContactId,
     /// The signed request, which a payment answers.
     pub request: Card,
@@ -374,6 +375,23 @@ impl Contact {
     }
 }
 
+/// What is kept of a removed contact, for good: the mailboxes of the cards
+/// and requests it was given, which it can pay at any time, and where it was
+/// told to post to them. Never dropped, so every address given out stays
+/// collected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Removed {
+    id: ContactId,
+    /// The contact's [`Contact::origin`].
+    origin: MailboxId,
+    /// The blind indices of this wallet's cards for it, as it had them.
+    mine: Vec<u32>,
+    /// The blind indices of the addresses of the requests sent to it.
+    requests: Vec<u32>,
+    /// The couriers its mailboxes were collected at when it was removed.
+    couriers: Vec<String>,
+}
+
 /// What kind of mailbox an address of this wallet is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -413,6 +431,8 @@ pub struct Contacts {
     /// card again. The same request sent by anyone else (a contact that
     /// asked it first, whom the introducer forwarded it from) is not.
     dismissed_introduced: Vec<(MailboxId, Digest)>,
+    /// The contacts removed, oldest first.
+    removed: Vec<Removed>,
 }
 
 /// A card given with a payment: its blind index, and the courier it names,
@@ -466,9 +486,17 @@ impl Contacts {
     /// that this copy may already have exposed to its contacts, each for the
     /// same peer ([`Contact::origin`]).
     pub(crate) fn preserves_rotations(&self, saved: &Self) -> bool {
+        if !saved.removed.iter().all(|old| self.removed.contains(old)) {
+            return false;
+        }
         saved.contacts.iter().all(|contact| {
             let Some(later) = self.get(contact.id) else {
-                return false;
+                // Removed since: its cards are still collected.
+                return self.removed.iter().any(|removed| {
+                    removed.id == contact.id
+                        && removed.origin == contact.origin
+                        && removed.mine.starts_with(&contact.mine)
+                });
             };
             if later.origin != contact.origin || !later.mine.starts_with(&contact.mine) {
                 return false;
@@ -519,6 +547,20 @@ impl Contacts {
         })
     }
 
+    /// A saved removed contact must name an id this wallet gave out, which
+    /// no other contact holds, and addresses it has issued.
+    pub(crate) fn valid_removed(&self, addresses_issued: u32) -> bool {
+        self.removed.iter().enumerate().all(|(i, r)| {
+            r.id < self.next_id
+                && !self.contacts.iter().any(|c| c.id == r.id)
+                && !self.removed[..i].iter().any(|earlier| earlier.id == r.id)
+                && r.mine
+                    .iter()
+                    .chain(&r.requests)
+                    .all(|&index| index < addresses_issued)
+        })
+    }
+
     pub(crate) fn get_mut(&mut self, id: ContactId) -> Option<&mut Contact> {
         self.contacts.iter_mut().find(|c| c.id == id)
     }
@@ -538,6 +580,47 @@ impl Contacts {
             .iter()
             .find(|c| c.keeps_mailbox(index))
             .map_or(Role::Other, |c| Role::Contact(c.id))
+    }
+
+    /// The couriers the mailbox at `index` is still collected at, with no
+    /// expiry, for the removed contact it was kept for, if it was.
+    pub fn removed_couriers(&self, index: u32) -> &[String] {
+        self.removed
+            .iter()
+            .find(|r| r.mine.contains(&index) || r.requests.contains(&index))
+            .map_or(&[], |r| &r.couriers)
+    }
+
+    /// Remove contact `id` at `at`, whose mailboxes are collected at
+    /// `couriers`: they stay collected there for good, as mailboxes kept for
+    /// no one. The records of the requests it sent stay, under its id, which
+    /// no later contact takes: the open ones are dismissed, owing no decline,
+    /// and their entries are to be deleted ([`Self::settled_arrivals`]); a
+    /// decline still owed is dropped. Whether there was such a contact.
+    pub(crate) fn remove(&mut self, id: ContactId, couriers: Vec<String>, at: u64) -> bool {
+        let Some(position) = self.contacts.iter().position(|c| c.id == id) else {
+            return false;
+        };
+        let contact = self.contacts.remove(position);
+        self.removed.push(Removed {
+            id,
+            origin: contact.origin,
+            mine: contact.mine,
+            requests: contact.requests.iter().map(|sent| sent.index).collect(),
+            couriers,
+        });
+        for r in self.received.iter_mut().filter(|r| r.from == id) {
+            r.state
+                .settle(&mut r.changed_at, RequestState::Dismissed, at);
+            r.decline_due = false;
+        }
+        self.compact();
+        true
+    }
+
+    /// Whether contact `id` was removed.
+    pub fn is_removed(&self, id: ContactId) -> bool {
+        self.removed.iter().any(|r| r.id == id)
     }
 
     /// Whether the address at `index` is a card kept for a contact, not just
@@ -727,9 +810,11 @@ impl Contacts {
 
     /// Whether the request with hash `hash` from contact `from` is settled,
     /// to be ignored if it comes again: its record is no longer open, this
-    /// wallet paid or dismissed it, or that contact cancelled it.
+    /// wallet paid or dismissed it, that contact cancelled it, or that
+    /// contact was removed.
     pub fn is_tombstoned(&self, hash: &Digest, from: ContactId) -> bool {
         self.is_dismissed(hash)
+            || self.is_removed(from)
             || self
                 .received_request(RequestId { hash: *hash, from })
                 .is_some_and(|r| r.state != RequestState::Open)
@@ -1038,20 +1123,22 @@ impl Contacts {
     /// copy owed: its record here is settled, owing the decline still or
     /// having sent it, or the contact's tombstones hold the hash, left when
     /// the record was dropped after the decline was sent or the contact
-    /// cancelled the request.
+    /// cancelled the request; or the contact was removed, which drops it.
     fn keeps_decline(&self, id: RequestId) -> bool {
-        self.received_request(id)
-            .is_some_and(|r| r.state != RequestState::Open)
+        self.is_removed(id.from)
+            || self
+                .received_request(id)
+                .is_some_and(|r| r.state != RequestState::Open)
             || self
                 .get(id.from)
                 .is_some_and(|c| c.declined.contains(&id.hash) || c.cancelled.contains(&id.hash))
     }
 
-    /// Each record names a contact, its hash is its request's, and its
-    /// arrivals are in mailboxes of addresses issued.
+    /// Each record names a contact, kept or removed, its hash is its
+    /// request's, and its arrivals are in mailboxes of addresses issued.
     pub(crate) fn valid_requests(&self, addresses_issued: u32) -> bool {
         self.received.iter().all(|r| {
-            self.get(r.from).is_some()
+            (self.get(r.from).is_some() || self.is_removed(r.from))
                 && r.request.0.request_hash().ok() == Some(r.hash)
                 && r.arrivals.iter().all(|a| a.index < addresses_issued)
         })
@@ -1236,6 +1323,63 @@ mod tests {
         assert!(later.apply_update(0, card(2), 10));
         later.get_mut(0).unwrap().name = "robert".into();
         assert!(later.preserves_rotations(&saved));
+    }
+
+    /// A removed contact's mailboxes keep their couriers, a copy without it
+    /// is a later state of one with it, and the records of its requests
+    /// stay under its id: the open one dismissed, the decline owed dropped,
+    /// their entries to be deleted.
+    #[test]
+    fn a_removed_contact_keeps_its_mailboxes() {
+        let mut contacts = Contacts::default();
+        let id = contacts.add("bob".into(), card(1), 3, false, 0, None);
+        let open = take(&mut contacts, 7, id, 3);
+        let cancelled = take(&mut contacts, 8, id, 3);
+        let declined = take(&mut contacts, 9, id, 3);
+        assert!(contacts.cancelled(id, cancelled, 1));
+        assert_eq!(contacts.dismissed(declined, 2), [id]);
+        let saved = contacts.clone();
+        assert!(!contacts.remove(id + 1, Vec::new(), 5));
+        assert!(contacts.remove(id, vec!["http://courier.test".into()], 5));
+        assert!(contacts.is_removed(id) && contacts.get(id).is_none());
+        assert_eq!(contacts.role(3), Role::Other);
+        assert_eq!(contacts.removed_couriers(3), ["http://courier.test"]);
+        assert!(contacts.removed_couriers(4).is_empty());
+        let kept: Vec<_> = contacts
+            .received()
+            .iter()
+            .map(|r| (r.from, r.state, r.changed_at, r.decline_due))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (id, RequestState::Dismissed, 5, false),
+                (id, RequestState::Cancelled, 1, false),
+                (id, RequestState::Dismissed, 2, false),
+            ]
+        );
+        assert!(contacts.declines_due().is_empty());
+        assert_eq!(contacts.settled_arrivals().len(), 3);
+        assert!(contacts.is_dismissed(&open) && !contacts.is_dismissed(&cancelled));
+        assert!(contacts.is_tombstoned(&cancelled, id));
+        assert!(contacts.preserves_rotations(&saved));
+        assert!(contacts.preserves_requests(&saved));
+        assert!(!saved.preserves_rotations(&contacts));
+        // The next contact does not take its id.
+        assert_ne!(contacts.add("eve".into(), card(5), 4, false, 0, None), id);
+        // A keyfile's records and removed contacts name ids and addresses it
+        // gave out.
+        assert!(contacts.valid_requests(5) && contacts.valid_removed(5));
+        assert!(!contacts.valid_removed(3));
+        let mut reused = contacts.clone();
+        reused.removed[0].id = reused.next_id;
+        assert!(!reused.valid_removed(5));
+        let mut twice = contacts.clone();
+        twice.removed.push(twice.removed[0].clone());
+        assert!(!twice.valid_removed(5));
+        let mut live = contacts.clone();
+        live.removed[0].id = live.contacts[0].id;
+        assert!(!live.valid_removed(5));
     }
 
     #[test]
