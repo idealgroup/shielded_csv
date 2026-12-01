@@ -1611,7 +1611,9 @@ pub struct WalletService<P: AccountProver = Mock> {
 /// limit, in a row. Retried on every pass, a delivery to a full mailbox
 /// would spend the courier's per-mailbox budget for this address in
 /// minutes and then wait for it after the mailbox has room, so the passes
-/// back off: 15 s after the first refusal, doubling to 30 minutes.
+/// back off: 15 s after the first refusal, doubling to an hour, past the
+/// 45 minutes the courier takes to restore one post of that budget. Any
+/// other failure (a proxy's `502`) keeps the refusal until a delivery lands.
 #[derive(Debug, Clone, Copy)]
 struct Refusal {
     /// Whether the mailbox was full when the courier last said why.
@@ -1623,7 +1625,7 @@ struct Refusal {
 
 impl Refusal {
     fn backoff(refusals: u32) -> u64 {
-        (15u64 << refusals.saturating_sub(1).min(7)).min(30 * 60)
+        (15u64 << refusals.saturating_sub(1).min(8)).min(60 * 60)
     }
 }
 
@@ -6911,7 +6913,6 @@ impl<P: AccountProver> WalletService<P> {
     fn record_refusal(&mut self, payment: u64, error: &courier::ClientError) {
         let full = error.is_mailbox_full();
         if !full && !error.is_rate_limited() {
-            self.refused.remove(&payment);
             return;
         }
         let last = self.refused.get(&payment);

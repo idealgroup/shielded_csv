@@ -1015,12 +1015,27 @@ fn report(stats: &Stats, args: &Args) -> bool {
     if let Some(out) = &args.out {
         fs::write(out, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
     }
-    healthy && !stats.unrun.load(Ordering::Relaxed)
+    // An attack none of whose connections opened measured nothing.
+    let unreached = routes.iter().any(|(name, route)| {
+        name.starts_with("attack ") && route.outcomes.keys().all(|k| k == "connect")
+    });
+    if unreached {
+        eprintln!("the attack reached no server: check --base and the service URLs");
+    }
+    healthy && !unreached && !stats.unrun.load(Ordering::Relaxed)
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut args = Args::parse();
+    // Past 127.0.0.255 the attackers would send as the canary.
+    anyhow::ensure!(args.source_ips <= 254, "--source-ips is at most 254");
+    // Five posts a second over 32 addresses spend each address's 32 a day
+    // to the canary's mailbox in 204 s, and the canary then fails on its own.
+    anyhow::ensure!(
+        matches!(args.scenario, Scenario::Seed | Scenario::Users) || args.duration <= 200,
+        "--duration is at most 200 s: the canary's courier posts would spend their daily budget"
+    );
     if let Some(base) = args.base.clone() {
         let base = base.trim_end_matches('/');
         args.publisher = format!("{base}/publisher");

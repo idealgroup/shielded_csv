@@ -1019,9 +1019,10 @@ the payee's choice and may never answer: a failed delivery marks the payment
 `DeliveryFailed` (`WalletService::mailbox_full` says whether this session's
 last attempt was refused because the payee's mailbox was full, which the web
 wallet shows instead of "retrying"; after such a refusal, or a courier's
-`429`, the automatic passes back off, 15 s doubling to 30 minutes,
+`429`, the automatic passes back off, 15 s doubling to an hour,
 `WalletService::delivery_due`, so that retrying does not spend the courier's
-per-mailbox budget for this address); `deliver_pending` retries a pending coin's on its next
+per-mailbox budget for this address, and a failure of any other kind keeps
+the refusal until a delivery lands); `deliver_pending` retries a pending coin's on its next
 call, and the service does not retry a proof's on its own — the caller
 delivers again (the web app's background cycle does so every cycle until it
 lands; the faucet's separate delivery worker retries its finalised proofs)

@@ -110,7 +110,8 @@ with `--base` for a proxy that serves them under `deploy/Caddyfile`'s
 paths.
 
 Attackers and `users` send from `--source-ips` addresses, 127.0.0.2 and
-up (default one), and the canary from 127.0.1.1 to 127.0.1.32. Directly
+up (default one, at most 254), and the canary from 127.0.1.1 to
+127.0.1.32. Directly
 against the node these are all local and unlimited; through a proxy on this
 host each is a client address of its own, as on the deployment, which is
 how the per-address limits ([API.md](../API.md)) are tested.
@@ -120,7 +121,9 @@ While `--conns` attackers run for `--duration` seconds (default 64 and
 explorer `/blocks`) ten times a second, a vRPC range proof from the oldest
 root ten times a second, a valid sigil submission twice a second, and five
 times a second a 1 KiB delivery to its own mailbox followed by the signed
-list, fetch and delete. A timeline line every five seconds shows the
+list, fetch and delete (which bounds `--duration` to 200 s: past that the
+canary's posts spend the courier's daily budget for its mailbox). A run in
+which no attack connection opened fails. A timeline line every five seconds shows the
 attack's rate and each canary route's p99 and failures; the final table
 gives every route's count, failures, p50/p95/p99/max and status codes. The
 run exits 1 when a canary route fails more than `--canary-err` (1%) of its
@@ -215,11 +218,14 @@ stall past 250 ms also counts each tick it missed as failed); with about
 | `idle`, `slowloris` (1,100 sockets) | pass (Caddy holds them) | pass | pass |
 | `slow-body` (1,100 sockets) | **fail**: a courier post waits 10 s | pass | pass |
 | `mailbox-spam` | **fail**: 55% of deliveries to the victim `507` | pass | **fail**: the victim's mailbox full (`507`), posts stall up to 0.55 s (14% failed with missed ticks) |
-| `store-fill` | **fail**: 88% of deliveries `507` | pass | **fail**: 83% `507 store full` (50 × 32 MiB fills the 256 MiB test cap) |
+| `store-fill` | **fail**: 88% of deliveries `507` | borderline: 1-2 of ~148 posts miss a tick while the attacker's first 64 posts are written, so it fails about half the runs | **fail**: 83% `507 store full` (50 × 32 MiB fills the 256 MiB test cap) |
 | `list-amplify` | **fail**: every service p50 0.2 → 370 ms | pass | pass |
 | `tx-queue` | **fail**: publisher `/status` p99 265 ms | pass | pass |
 | `auth-junk`, `explorer-flood` | pass | pass | marginal **fail**: 2 of ~150 courier posts 0.3-0.5 s (fsyncs under ~27,000 refusals/s on one machine) |
 | `backup-fill`, `tx-junk`, `tx-bad-sig`, `proof-flood` | pass | pass | pass |
+
+`proof-flood`'s pass says nothing about proof cost: the seeded chain is 3
+blocks, so proofs from its oldest root are short.
 
 Two things the first green runs found: a `429` sent without reading the
 request body left Caddy reusing a connection the node then closed, so

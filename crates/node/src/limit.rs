@@ -163,12 +163,21 @@ fn mailbox(segment: &str) -> Option<[u8; 32]> {
     Some(id)
 }
 
+/// A request body's length, `None` if unknown: hyper reads a chunked body
+/// even when a `Content-Length` comes before its `Transfer-Encoding`.
+fn length(headers: &HeaderMap) -> Option<u64> {
+    if headers.contains_key(header::TRANSFER_ENCODING) {
+        return None;
+    }
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse().ok())
+}
+
 /// What a request costs, by its method, path (as the service receives it)
 /// and headers. A body of unknown length is charged as the largest.
 fn costs(method: &Method, path: &str, headers: &HeaderMap) -> Vec<Cost> {
-    let length = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    let length = length(headers);
     // In KiB, at least the 4 KiB the courier charges an entry.
     let stored = length.map_or(u32::MAX, |l| {
         l.div_ceil(1024).clamp(4, u32::MAX.into()) as u32
@@ -187,6 +196,11 @@ fn costs(method: &Method, path: &str, headers: &HeaderMap) -> Vec<Cost> {
         // to 25 handles asks one for each besides a lookup, a write since
         // it hands out one of the handle's addresses.
         (&Method::POST, ["names", "key"]) => vec![(Budget::Reads, None, 1)],
+        // The faucet's sign-ins: each starts or finishes a login, which the
+        // faucet holds (10,000 at most, the oldest dropped).
+        (&Method::GET, ["login" | "callback", _] | ["names", "login", _]) => {
+            vec![(Budget::Writes, None, 1)]
+        }
         // A time, then 128 bytes per mailbox.
         (&Method::POST, ["list"]) => {
             let listed = length.map_or(256, |l| l.saturating_sub(8) / 128);
@@ -254,11 +268,8 @@ pub async fn limit(request: Request, next: Next) -> Response {
     // connection is closed only for a large or unknown one, or one that does
     // not arrive in time (the routers' own timeouts are inside this).
     let headers = request.headers();
-    let length = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok()?.parse::<usize>().ok());
-    let drained = match length {
-        Some(length) if length <= DRAIN_BYTES => tokio::time::timeout(
+    let drained = match length(headers) {
+        Some(length) if length <= DRAIN_BYTES as u64 => tokio::time::timeout(
             DRAIN_TIME,
             axum::body::to_bytes(request.into_body(), DRAIN_BYTES),
         )
@@ -366,6 +377,23 @@ mod tests {
         assert_eq!(
             costs(&Method::POST, "/names/lookup", &headers),
             vec![(Budget::Writes, None, 1)]
+        );
+        for login in ["/login/x", "/callback/x", "/names/login/x"] {
+            assert_eq!(
+                costs(&Method::GET, login, &headers),
+                vec![(Budget::Writes, None, 1)]
+            );
+        }
+        // A chunked body is charged as the largest, whatever its length says.
+        headers.remove(header::AUTHORIZATION);
+        headers.insert(header::TRANSFER_ENCODING, "chunked".parse().unwrap());
+        assert_eq!(
+            costs(&Method::POST, "/list", &headers),
+            vec![(Budget::Listed, None, 256)]
+        );
+        assert_eq!(
+            costs(&Method::POST, &format!("/{id}"), &headers)[1],
+            (Budget::Stored, None, u32::MAX)
         );
     }
 
