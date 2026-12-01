@@ -3693,7 +3693,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // The landing's who to pay: Contact, Scan, Paste and Gift; a gift chosen
   // there is the payee in their place, alone (nothing is added beside it),
   // its × dropping it.
-  const whoButton = "h-full! w-full flex-col gap-1.5! text-[14px]! font-semibold!";
+  const whoButton = "h-full! w-full gap-2! text-[14px]! font-semibold!";
   const landing = giftReview ? (
     <div data-payees className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
       {choiceRows}
@@ -3707,20 +3707,20 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       {choiceMessage && <div className="shrink-0 overflow-hidden rounded-[12px] border border-black dark:border-white"><div className="-mb-px">{choiceRows}</div></div>}
       <div className="grid min-h-0 flex-1 grid-cols-2 gap-2 [@media(max-height:600px)]:grid-cols-4">
         <PressDepth onClick={() => go("to")} aria-label="Pay a contact" wrapperClassName="h-full min-h-0" className={whoButton}>
-          <Icon path={CONTACTS_ICON} className="size-[26px]" />
+          <Icon path={PERSON_ICON} className="size-[22px] shrink-0" />
           Contact
         </PressDepth>
         <PressDepth onClick={() => go("scan")} wrapperClassName="h-full min-h-0" className={whoButton}>
-          <Icon path={SCAN_ICON} className="size-[26px]" />
+          <Icon path={SCAN_ICON} className="size-[22px] shrink-0" />
           Scan
         </PressDepth>
         <PressDepth onClick={paste} wrapperClassName="h-full min-h-0" className={whoButton}>
-          <Icon path={PASTE_ICON} className="size-[26px]" />
+          <Icon path={PASTE_ICON} className="size-[22px] shrink-0" />
           Paste
         </PressDepth>
         <div ref={giftButton} className="contents">
           <PressDepth onClick={openGift} disabled={replaced} wrapperClassName="h-full min-h-0" className={whoButton}>
-            <Icon path={REDEEM_ICON} className="size-[26px]" />
+            <Icon path={REDEEM_ICON} className="size-[22px] shrink-0" />
             Gift
           </PressDepth>
         </div>
