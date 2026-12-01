@@ -141,12 +141,11 @@ test("real RequestPanel: the single Request action opens a QR with Copy disabled
   try {
     assert.ok(app.button("Ask a contact"));
     await app.click("Add amount");
+    assert.ok(app.host.querySelector('[aria-label="Number pad"]'), "the wallet's pad, in the code's place");
+    assert.ok(!app.host.querySelector('input[aria-label="Amount"]'), "no field for the system keyboard");
     await app.amountKey("7");
-    const input = app.host.querySelector('input[aria-label="Amount"]');
-    assert.equal(input, document.activeElement);
-    assert.equal(app.button("Copy link"), undefined);
-    assert.equal(app.host.querySelector('[aria-label="Number pad"]'), null);
-    await app.settle(() => input.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    assert.ok(!app.button("Copy link"));
+    await app.click("Done");
     assert.equal(app.button("Copy link").disabled, true);
     await app.settle(gate.resolve);
     await app.click("Copy link");
@@ -160,7 +159,7 @@ test("real RequestPanel: Show QR keeps the tappable amount inside the card", asy
     assert.match(app.card().textContent, /Any amount/);
     assert.ok(app.card().contains(app.button("Add amount")));
     await app.click("Add amount");
-    await app.click("₿ 0, show in dollars");
+    await app.click("$");
     await app.amountKey("Decimal point");
     await app.amountKey("0");
     await app.amountKey("Decimal point");
@@ -169,7 +168,7 @@ test("real RequestPanel: Show QR keeps the tappable amount inside the card", asy
     await app.click("Done");
     assert.equal(app.card().querySelector('output[aria-label="Amount"]').value, "0.07");
     assert.equal(app.requests[0][0], 7);
-    await app.click("$0.07, show in satoshis");
+    await app.click("₿");
     assert.equal(app.card().querySelector('output[aria-label="Amount"]').value, "7");
     assert.equal(app.requests.length, 1, "switching currency only changes the display");
   } finally { await app.close(); }
@@ -185,22 +184,32 @@ test("real RequestPanel: find a contact on the QR and review the same amount", a
     const choose = app.button("Ask a contact");
     await app.click(choose);
     assert.ok(app.button("Alice"));
-    assert.equal(app.button("Add contact"), undefined);
+    assert.ok(app.button("Add contact"), "the list ends in +");
     assert.equal(app.button("Ask a contact"), choose);
     assert.equal(app.button("Copy link"), copy);
     await app.click(copy);
     assert.match(app.copied[0], /new-1/);
     await app.fill("Find a contact", "unknown");
     assert.ok(app.button("Add contact"));
-    assert.equal(app.button("Alice"), undefined);
+    assert.ok(!app.button("Alice"));
     await app.click("Close contact picker");
     assert.ok(app.button("Copy link"));
     await app.click("Ask a contact");
     await app.fill("Find a contact", "LiC");
-    assert.equal(app.button("Add contact"), undefined);
+    const search = app.host.querySelector('input[aria-label="Find a contact"]');
+    assert.equal(search.getAttribute("enterkeyhint"), "done");
+    await act(async () => {
+      search.focus();
+      search.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, isComposing: true }));
+      assert.equal(document.activeElement, search, "Enter used to compose text keeps focus");
+      search.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    assert.notEqual(document.activeElement, search);
+    assert.equal(search.value, "LiC", "Done keeps the search query");
+    assert.ok(app.button("Add contact"), "the list ends in +");
     await app.click("Alice");
     assert.ok(app.button("Ask Alice"));
-    assert.equal(app.host.querySelector('input[aria-label="Amount"]').value, "7");
+    assert.equal(app.host.querySelector('output[aria-label="Amount"]').value, "7");
   } finally { await app.close(); }
 });
 
@@ -212,8 +221,8 @@ test("real RequestPanel: reopening an in-flight QR edit preserves its terms and 
     await app.amountKey("Delete"); await app.amountKey("7"); await app.click("Done");
     assert.equal(app.button("Copy link").disabled, true);
     await app.click("Edit amount");
-    assert.equal(app.host.querySelector('input[aria-label="Amount"]').value, "7");
-    assert.equal(app.host.querySelector("textarea"), null);
+    assert.equal(app.host.querySelector('output[aria-label="Amount"]').value, "7");
+    assert.ok(!app.host.querySelector("textarea"));
     await app.click("Done");
     assert.equal(app.requests.length, 1, "unchanged pending terms must not create another request");
     await app.settle(() => gate.resolve());
@@ -271,7 +280,7 @@ test("real RequestPanel: a contact's page opens in the contacts card, and Contac
   const app = await harness({ preferredMode: "contacts", shown: null, price: 1_000_000 });
   try {
     await app.click("Add amount");
-    await app.click("₿ 0, show in dollars");
+    await app.click("$");
     await app.amountKey("1");
     await app.amountKey("Decimal point");
     await app.amountKey("7");
@@ -279,13 +288,13 @@ test("real RequestPanel: a contact's page opens in the contacts card, and Contac
     await app.click("Ask a contact");
     await app.click("Alice");
     await app.click("Choose another contact");
-    const currency = app.button("$1.7, show in satoshis");
+    const currency = app.button("$");
     const heading = currency.closest(".wallet-card-input");
     const card = app.button("Alice").closest("[data-card]");
     assert.equal(heading.querySelector('output[aria-label="Amount"]').value, "1.7");
     assert.ok(card.contains(heading));
     assert.ok(heading.classList.contains("border-b"));
-    assert.equal(app.host.querySelector('input[aria-label="Request from"]'), null);
+    assert.ok(!app.host.querySelector('input[aria-label="Request from"]'));
     await app.click("Alice");
     await app.click("Edit Alice");
     assert.equal(app.host.querySelector('input[aria-label="Name"]').value, "Alice");
@@ -295,8 +304,8 @@ test("real RequestPanel: a contact's page opens in the contacts card, and Contac
     await app.click("Request from Alice");
     assert.ok(app.button("Ask Alice"));
     assert.equal(app.host.querySelector('input[aria-label="Request from"]').value, "Alice");
-    assert.equal(app.host.querySelector('input[aria-label="Amount"]').value, "1.7");
-    assert.ok(app.button("$1.7, show in satoshis"));
+    assert.equal(app.host.querySelector('output[aria-label="Amount"]').value, "1.7");
+    assert.equal(app.button("$").getAttribute("aria-pressed"), "true", "still in dollars");
   } finally { await app.close(); }
 });
 
@@ -311,8 +320,8 @@ test("real RequestPanel: a QR save failure returns to the pad with its draft and
     await app.amountKey("Delete"); await app.amountKey("7"); await app.click("Done");
     assert.ok(app.button("Done"), "failed save must leave a visible retry");
     assert.match(app.host.textContent, /Browser storage is full/);
-    assert.equal(app.host.querySelector('input[aria-label="Amount"]').value, "7");
-    assert.equal(app.host.querySelector("textarea"), null);
+    assert.equal(app.host.querySelector('output[aria-label="Amount"]').value, "7");
+    assert.ok(!app.host.querySelector("textarea"));
     assert.equal(app.card(), undefined, "an old QR must not replace the failed draft silently");
     blocked = false;
     await app.click("Done");
@@ -334,12 +343,12 @@ for (const destination of ["Ask a contact", "Request settings"]) {
         await app.click("Alice");
       } else await app.click(destination);
       await app.settle(() => failSave(new DOMException("Storage full", "QuotaExceededError")));
-      assert.equal(app.button("Done"), undefined, "a late failure must not force the pad back on screen");
+      assert.ok(!app.button("Done"), "a late failure must not force the pad back on screen");
       assert.match(app.host.querySelector('[role="alert"]').textContent, /Storage full/);
       if (destination === "Ask a contact") assert.ok(app.button("Ask Alice"));
       else {
         assert.ok(app.button("Close settings"));
-        assert.equal(app.host.querySelector('input[aria-label="Request"]'), null);
+        assert.ok(!app.host.querySelector('input[aria-label="Request"]'));
       }
     } finally { await app.close(); }
   });
@@ -347,7 +356,7 @@ for (const destination of ["Ask a contact", "Request settings"]) {
 
 test("real RequestPanel: Get coins is not on the code or in the foot (it is in Activity's card)", async () => {
   const app = await harness({ faucet: { onOpen: () => {} } });
-  try { assert.equal(app.button("Get coins"), undefined); } finally { await app.close(); }
+  try { assert.ok(!app.button("Get coins")); } finally { await app.close(); }
 });
 
 test("real RequestPanel: the Faucet is a contact with no Edit, whose Request opens its page and whose Send needs its request", async () => {
@@ -356,7 +365,7 @@ test("real RequestPanel: the Faucet is a contact with no Edit, whose Request ope
     const app = await harness({ initialMode: "contacts", faucet: { request, onOpen: () => { opened++; } } });
     try {
       await app.click("Faucet");
-      assert.equal(app.button("Edit Faucet"), undefined, "no page to edit");
+      assert.ok(!app.button("Edit Faucet"), "no page to edit");
       assert.equal(app.button("Send to Faucet").disabled, !request, "Send is greyed while the faucet names no request");
       await app.click("Request from Faucet");
       assert.equal(opened, 1, "Request opens the faucet's page");
@@ -380,15 +389,15 @@ test("real RequestPanel: + puts the courier form in the courier box, × closes i
     assert.ok(field, "the form is in the box");
     assert.equal(document.activeElement, field, "focused in the tap that opened it");
     assert.equal(row("No courier"), undefined, "in place of the list");
-    assert.equal(app.button("Add a courier"), undefined, "+ reads × while the form shows");
+    assert.ok(!app.button("Add a courier"), "+ reads × while the form shows");
     await app.click("Close the courier form");
-    assert.equal(app.host.querySelector('input[aria-label="Courier URL"]'), null);
+    assert.ok(!app.host.querySelector('input[aria-label="Courier URL"]'));
     assert.ok(row("No courier") && app.button("Add a courier"), "the list again");
     await app.click("Add a courier");
     await app.fill("Courier URL", "https://down.test"); await app.click("Add");
     assert.ok(app.host.querySelector('input[aria-label="Courier URL"]'), "a courier that does not answer keeps the form");
     await app.fill("Courier URL", "https://other.test/"); await app.click("Add");
-    assert.equal(app.host.querySelector('input[aria-label="Courier URL"]'), null, "added: the list again");
+    assert.ok(!app.host.querySelector('input[aria-label="Courier URL"]'), "added: the list again");
     assert.equal(row("other.test")?.getAttribute("aria-pressed"), "true", "and it is the courier now");
   } finally { await app.close(); }
 });

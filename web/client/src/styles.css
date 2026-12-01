@@ -96,41 +96,49 @@ body {
 }
 
 .wallet-amount-top {
-    padding-top: clamp(18px, calc(18dvh - 62px), 36px);
+    padding-top: clamp(8px, calc(18dvh - 76px), 36px);
 }
 
-.wallet-amount-entry {
+.wallet-frame-top {
+    max-height: clamp(60px, calc(33dvh - 80px), 92px);
+}
+
+.wallet-balance {
+    padding-bottom: clamp(0px, calc(16dvh - 72px), 16px);
+}
+
+.wallet-keypad-slot {
     container-type: size;
-    --key-row-gap: clamp(4px, calc(5cqh - 7px), 9px);
+    display: flex;
+    min-height: 0;
+    flex: 1;
+    align-items: center;
 }
 
-.wallet-send-input-slot {
-    --key-height: clamp(26px, 5dvh, 44px);
+.wallet-keypad-slot > [aria-label="Number pad"] {
+    --key-row-gap: clamp(1px, 3cqh, 5px);
     /* Four key faces, their 1px press depth, and the three row gaps. */
-    height: calc(4 * (var(--key-height) + 1px) + 3 * var(--key-row-gap));
-    flex: none;
-    margin-top: clamp(8px, calc(22cqh - 40px), 36px);
+    --key-height-limit: calc((100cqh - 4px - 3 * var(--key-row-gap)) / 4);
+    margin-block: 0;
+    row-gap: var(--key-row-gap);
 }
 
 .wallet-send-input-slot:has(> .wallet-contact-picker) {
-    flex-grow: 1;
-    min-height: 0;
     margin-bottom: 4px;
 }
 
-/* Split the space below the keypad between the open picker and the gap. */
-.wallet-amount-entry:has(.wallet-contact-picker)::after {
-    content: "";
-    flex: 1 0 0;
+.wallet-send-input-slot > .wallet-contact-picker {
+    width: calc(100% - 16px);
+    height: max(112px, calc(100% - 16px));
+    max-height: 100%;
+    margin: 0 auto;
 }
 
-.wallet-send-input-slot > * {
-    height: 100%;
-    margin-block: 0;
-}
-
-.wallet-send-input-slot [aria-label="Number pad"] {
-    row-gap: var(--key-row-gap);
+/* The pad gives up its room before the notes above it do, down to two
+   rows of full keys. */
+.send-review-keypad {
+    flex: 1 1000 195px;
+    min-height: 56px;
 }
 
 .wallet-contact-picker .wallet-contact-row {
@@ -155,11 +163,6 @@ body {
     margin-block: 0;
 }
 
-.wallet-contact-picker > :last-child,
-.wallet-contact-picker > :last-child > .overflow-y-auto {
-    flex-grow: 1;
-}
-
 .wallet-card-action {
     height: 56px;
 }
@@ -175,23 +178,151 @@ body {
 }
 
 @media (max-height: 500px) {
-    .send-review .send-review-receivers { min-height: 76px; }
+    .send-review { --add-payee-height: 24px; }
+    .send-review .send-review-receivers { min-height: 72px; }
     .send-review li > button { padding-block: 2px; }
-    .send-review [aria-label="Number pad"] { margin-top: 0; row-gap: 1px; }
+
+    .send-review-confirmation {
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr);
+        align-items: center;
+        column-gap: 4px;
+    }
+
+    .send-review-confirmation > :first-child {
+        display: grid;
+        padding-inline: 4px;
+        font-size: 12px;
+    }
+}
+
+/* Send's inline contact picker takes the balance's spare room on a short
+   screen, so at least one whole contact row shows between its field and
+   its +. */
+@media (max-height: 500px) {
+    main:has(.wallet-send-input-slot > .wallet-contact-picker) .wallet-frame-top { max-height: 42px; }
+    main:has(.wallet-send-input-slot > .wallet-contact-picker) .wallet-balance { flex-direction: row; gap: 8px; }
+    main:has(.wallet-send-input-slot > .wallet-contact-picker) .wallet-balance > :first-child { --fit-max: 32; }
+}
+
+/* Request's card takes it sooner: its code is only drawn at a size a camera
+   can read (`QR_MIN`), with room left for a saved request's memo, and its
+   picker takes the code's margins. A funded gift's card takes it too. */
+@media (max-height: 600px) {
+    main:has(.gift-qr) .wallet-frame-top { max-height: 42px; }
+    main:has(.gift-qr) .wallet-balance { flex-direction: row; gap: 8px; }
+    main:has(.gift-qr) .wallet-balance > :first-child { --fit-max: 32; }
+    /* The memo keeps to one short line. */
+    [data-request-card] > .request-memo { padding-block: 2px; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    main:has([data-request-card]) .wallet-frame-top { max-height: 42px; }
+    main:has([data-request-card]) .wallet-balance { flex-direction: row; gap: 8px; }
+    main:has([data-request-card]) .wallet-balance > :first-child { --fit-max: 32; }
+    [data-request-card] > :has(> .wallet-contact-picker) { padding-block: 4px !important; }
+    [data-request-card] > .wallet-qr-panel:not(:has(> .wallet-contact-picker, > .wallet-keypad-slot)) { padding-block: 8px 4px !important; }
+}
+
+@media (max-height: 445px) {
+    .wallet-amount-top:has(.wallet-contact-picker) .wallet-amount-sub { display: none; }
+}
+
+/* Shorter still, the picker takes the amount's room too: the pane is the
+   picker until a contact is chosen or it is closed. */
+@media (max-height: 419px) {
+    .wallet-amount-top:has(.wallet-contact-picker) .wallet-send-amount,
+    [data-request-card]:has(.wallet-contact-picker) > .wallet-amount-top { display: none; }
+}
+
+/* Shorter, the code also takes the line under the amount, the rest of its
+   margins and part of the actions' row; a gift's amount goes on one line
+   with its title, and its hint, which says anyone with the link can claim
+   it, stays over the code with less room around it. */
+@media (max-height: 500px) {
+    .gift-hint { padding-top: 2px; }
+    .gift-heading { padding-top: 4px; }
+    .gift-heading h2 { display: flex; align-items: baseline; justify-content: center; gap: 6px; }
+    .gift-heading h2 > :last-child { --fit-max: 20; }
+    .gift-qr { padding-block: 2px; }
+
+    [data-request-card] .wallet-amount-sub { display: none; }
+    [data-request-card] > .wallet-amount-top { padding-top: 4px; }
+    [data-request-card] > .wallet-qr-panel:not(:has(> .wallet-contact-picker, > .wallet-keypad-slot)) { padding-block: 2px !important; }
+    [data-request-card] > .wallet-qr-panel:not(:has(> .wallet-contact-picker, > .wallet-keypad-slot)) > :last-child { height: 24px !important; }
+}
+
+/* A withdrawal's review, in Activity's card under its heading, has the
+   least room of the pads: it takes the balance's spare room sooner. */
+@media (max-height: 600px) {
+    main:has(.withdraw-review) .wallet-frame-top { max-height: 42px; }
+    main:has(.withdraw-review) .wallet-balance { flex-direction: row; gap: 8px; }
+    main:has(.withdraw-review) .wallet-balance > :first-child { --fit-max: 32; }
+}
+
+/* The payee takes a line of its own over its terms and the amount, so its
+   address does not wrap around the amount and take the pad's room. */
+.withdraw-review-payee { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; row-gap: 2px; }
+.withdraw-review-payee > :first-child { display: contents; }
+.withdraw-review-payee > :first-child > :first-child { grid-column: 1 / -1; }
+
+@media (max-height: 445px) {
+    main:has(.send-review-keypad) .wallet-frame-top { max-height: 42px; }
+    main:has(.send-review-keypad) .wallet-balance { flex-direction: row; gap: 8px; }
+    /* `useFit` reads this as the figure's largest size. */
+    main:has(.send-review-keypad) .wallet-balance > :first-child { --fit-max: 32; }
+}
+
+/* A withdrawal's review gives its pad the row of links over the tab bar,
+   and a Lightning address's description two lines of room, then one. */
+@media (max-height: 500px) {
+    main:has(.withdraw-review) .wallet-frame-top ~ .mt-1 { display: none; }
+    .withdraw-review-description { max-height: 2.5em; }
+}
+
+@media (max-height: 480px) {
+    .withdraw-review-description { max-height: 1.25em; }
+}
+
+/* The shortest screens: the frame gives up half its outer padding and the
+   gaps around the top section and under the tab bar, and Request's card and
+   a withdrawal's review, which need the room most, a smaller balance. */
+@media (max-height: 430px) {
+    main:has(> div > .wallet-frame-top) { padding-top: max(6px, env(safe-area-inset-top)); padding-bottom: max(6px, env(safe-area-inset-bottom)); }
+    .wallet-frame-top { margin-bottom: 4px !important; }
+    .wallet-frame-top ~ :last-child { margin-top: 4px; }
+    main:has(.withdraw-review) .wallet-frame-top { max-height: 30px; }
+    main:has(.withdraw-review) .wallet-balance > :first-child { --fit-max: 24; }
+}
+
+/* Request's card and a gift's take the smaller balance sooner, and under
+   about 405px the memo makes way for the code. */
+@media (max-height: 445px) {
+    main:has([data-request-card], .gift-qr) .wallet-frame-top { max-height: 30px; }
+    main:has([data-request-card], .gift-qr) .wallet-balance > :first-child { --fit-max: 24; }
+}
+
+@media (max-height: 405px) {
+    [data-request-card] > .request-memo { display: none; }
+}
+
+/* Two rows of six once four rows would leave the keys under about 24px,
+   by the room the pad itself has (its slot is the container), whatever
+   takes the rest of the screen. */
+@container (max-height: 112px) {
+    .wallet-keypad-slot > [aria-label="Number pad"] {
+        grid-template-columns: repeat(6, minmax(0, 1fr));
+        column-gap: 4px;
+        --key-height-limit: calc((100cqh - 2px - var(--key-row-gap)) / 2);
+    }
+
+    .wallet-keypad-slot .number-pad-key { padding-inline: 0; }
 }
 
 .number-pad-key {
     height: min(clamp(26px, 5dvh, 44px), var(--key-height-limit, 44px));
 }
 
-.withdraw-keypad-slot {
-    container-type: size;
-}
-
-.withdraw-keypad-slot [aria-label="Number pad"] {
-    /* Four 1px key shadows and three 4px gaps share this slot. */
-    --key-height-limit: calc(25cqh - 4px);
-    margin-block: 0;
+.wallet-keypad-slot .number-pad-key {
+    font-size: clamp(14px, 14cqh, 20px);
 }
 
 @media (max-height: 600px) {

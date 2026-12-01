@@ -35,8 +35,11 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 const wrapper = ({ children }) => React.createElement(React.Fragment, null, children);
 const element = tag => ({ children, className, ref }) => React.createElement(tag, { className, ref }, children);
 const motionTags = new Map();
+// A motion element keeps what a screen reader and a tap meet (its role,
+// label and click), and drops the animation.
+const motionElement = tag => ({ children, className, ref, role, onClick, ...props }) => React.createElement(tag, { className, ref, role, onClick, "aria-label": props["aria-label"], "aria-modal": props["aria-modal"] }, children);
 const motion = new Proxy({}, { get: (_, tag) => {
-  if (!motionTags.has(tag)) motionTags.set(tag, element(tag));
+  if (!motionTags.has(tag)) motionTags.set(tag, motionElement(tag));
   return motionTags.get(tag);
 } });
 const request = (id, memo, amount = 7) => ({ request: id, address: id, memo, amount, paid: 0, created: "2026-11-14T00:00:00.000Z" });
@@ -375,7 +378,7 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     ownKeys: () => [...new Set([...Reflect.ownKeys(wallet), ...BOUND])],
     getOwnPropertyDescriptor: (_, name) => ({ configurable: true, enumerable: true, writable: true, value: undefined }),
   });
-  const tabs = ["Activity", "Send", "Request"].map(label => ({ label, value: label.toLowerCase() }));
+  const tabs = ["Activity", "Request", "Send"].map(label => ({ label, value: label.toLowerCase() }));
   const context = {
     module: { exports: {} }, h: React.createElement, React,
     window, document, crypto: webcrypto, btoa: window.btoa.bind(window), location: window.location, history: window.history,
@@ -461,12 +464,11 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
       if (name === "./motion.jsx") return { FADE: { exit: {} }, Fade: element("div"), Slide: element("div"), Swap: element("span"), Collapse: wrapper, Pane: element("div") };
       if (name === "./shell.jsx") return {
         ...shellActions(React), TABS: tabs, formatBtc: amount => `₿ ${amount}`, useFit: () => () => {},
-        WalletFrame: ({ balance, top, foot, children, onSelect }) => React.createElement("main", null, balance, top, children, foot,
+        WalletFrame: ({ top, action, foot, children, onSelect }) => React.createElement("main", null, top, action, children, foot,
           React.createElement("nav", null, tabs.map(tab => React.createElement("button", { key: tab.value, onClick: () => onSelect(tab.value) }, tab.label)))),
-        ActivityLayout: ({ history, foot }) => React.createElement("section", null, history, foot),
+        ActivityLayout: ({ message, history, foot }) => React.createElement("section", null, message, history, foot),
         GetCoinsLink: ({ onClick }) => React.createElement("button", { onClick }, "Get coins"),
-        ActivityBalance: ({ balance, action }) => React.createElement("p", { "data-activity-balance": "" }, `Balance ${balance}`, action),
-        Balance: ({ balance }) => React.createElement("p", null, `Balance ${balance}`, action),
+        Balance: ({ balance, text }) => React.createElement("p", { "data-balance": "" }, text ?? `Balance ${balance}`),
         NoTransactions: () => React.createElement("p", null, "No transactions yet"),
         EmptyState: ({ children }) => React.createElement("p", null, children),
         ActivityFoot: ({ withdraw, more }) => React.createElement(React.Fragment, null, more, withdraw), HISTORY_ICON: "", ExplorerLink: () => null, EXPLORE_ICON: "",
@@ -563,6 +565,8 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
       if (typeof label === "string" && PAY.test(label) && this.button("Contact") && !this.button("Close contact picker")) await this.click("Contact");
       if (typeof label === "string" && PAYEE_ACTION.test(label) && this.button(label)?.getAttribute("aria-label") !== label) await this.click(`Payment to ${label.match(PAYEE_ACTION)[1]}`);
       if (typeof label === "string" && PAY.test(label) && this.button(label)?.hasAttribute("aria-expanded")) await this.click(this.button(label));
+      // My contact closes with Escape, or a tap outside its code.
+      if (label === "Close my contact") { await act(async () => { window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" })); await tick(); }); return; }
       const button = typeof label === "string" ? this.button(label) : label; assert.ok(button, `button ${label}`); await act(async () => { button.click(); await tick(); }); },
     async activate(identity) { await act(async () => { metadata.activate(identity); finishOpen(); await tick(); }); },
     async fill(label, value) {
@@ -605,13 +609,14 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
   return app;
 }
 
-test("real App: the wallet opens on Send with its balance above the keypad", async () => {
+test("real App: the wallet opens on Activity with its balance over the card and My contact at the top", async () => {
   const app = await harness({ openActivity: false });
   try {
-    const balance = app.host.querySelector("[data-activity-balance]");
-    const keypad = app.host.querySelector('[aria-label="Number pad"]');
-    assert.ok(app.button("Gift"));
-    assert.ok(balance.compareDocumentPosition(keypad) & window.Node.DOCUMENT_POSITION_FOLLOWING);
+    const balance = app.host.querySelector("[data-balance]");
+    assert.ok(balance);
+    assert.match(app.host.textContent, /No transactions yet/);
+    assert.ok(balance.compareDocumentPosition(app.button("My contact")) & window.Node.DOCUMENT_POSITION_FOLLOWING);
+    assert.ok(app.button("Contacts"), "Activity's foot");
   } finally { await app.close(); }
 });
 
@@ -1244,9 +1249,13 @@ for (const blockedReads of [false, true]) {
       if (blockedReads) app.block();
       await app.activate("new-wallet");
       assert.doesNotMatch(app.host.textContent, /OLD WALLET REQUEST|LEGACY OLD REQUEST/);
-      assert.match(app.host.textContent, /Could not clear previous wallet data/);
+      // One banner at a time: data that did not load shows first, and the
+      // failed clearing once it has loaded.
+      assert.match(app.host.textContent, blockedReads ? /Wallet data not loaded/ : /Could not clear previous wallet data/);
+      assert.equal(app.host.querySelectorAll('[role="alert"]').length <= 1, true, "never two banners");
       app.recover();
       await app.emit(); // The next SDK call retries activation under its lock.
+      assert.match(app.host.textContent, /Could not clear previous wallet data/);
       assert.equal(app.metadata.getItem("glass_payees"), null);
       await app.click("Request");
       await app.click("Add amount"); await app.amountKey("5");
@@ -1433,7 +1442,7 @@ test("real App: entering a pasted list preserves review across tabs and sends on
     await app.payTo("scsv:alice\nbob");
     await app.click("Activity");
     await app.click("Send");
-    assert.ok([...app.host.querySelectorAll('input[aria-label^="Amount for"]')].some(input => !input.value));
+    assert.ok([...app.host.querySelectorAll('output[aria-label^="Amount for"]')].some(output => output.textContent === "0"));
     assert.equal(paid.length, 0);
     await app.amountKey("3");
     await app.click("Slide to send 2 payments");
@@ -1963,7 +1972,7 @@ test("real App: finishing initial wallet loading preserves a typed Request draft
     await app.click("Add amount"); await app.amountKey("7");
     await app.activate("wallet-a");
     assert.equal(app.host.querySelector('textarea[aria-label="Message"]'), null);
-    assert.equal(app.host.querySelector('input[aria-label="Amount"]').value,"7");
+    assert.equal(app.host.querySelector('output[aria-label="Amount"]').textContent, "7");
     assert.equal(app.issued(), 0);
   } finally { await app.close(); }
 });
@@ -2841,18 +2850,17 @@ test("real App faucet: the first welcome waits for the newly created wallet cont
 });
 
 
-test("real App faucet: Get coins opens the faucet and shows its notice above the Activity card", async () => {
+test("real App faucet: Get coins opens the faucet and says so in the Activity card, under the balance", async () => {
   const app = await harness({ faucet: { submit: async () => "new" }, seed({ metadata }) { metadata.activate("wallet-a"); } });
   try {
     await app.activate("wallet-a");
     await app.click("Get coins");
     assert.equal(app.faucetPages.length, 1);
-    const balance = app.host.querySelector("[data-activity-balance]");
+    const balance = app.host.querySelector("[data-balance]");
     const card = app.button("Get coins").closest("[data-card]");
     assert.ok(balance.compareDocumentPosition(card) & window.Node.DOCUMENT_POSITION_FOLLOWING);
     assert.ok(!card.contains(balance));
-    assert.match(app.host.textContent, /Faucet opened in a new tab/);
-    assert.doesNotMatch(card.textContent, /Faucet opened in a new tab/);
+    assert.match(card.textContent, /Faucet opened in a new tab/, "the notice is the card's first row");
     assert.deepEqual(app.faucetSubmissions, [], "opening the page does not submit a payment");
   } finally { await app.close(); }
 });
@@ -3172,20 +3180,22 @@ test("real App: My contact shows the wallet's public card, and a new card needs 
     }
     await app.click("My contact");
     assert.ok(app.host.querySelector('[role="dialog"][aria-label="My contact"]'));
-    assert.ok(app.button("Gift"), "Send stays mounted behind the dialog");
+    assert.ok(app.button("Contact"), "Send stays mounted behind it");
     assert.ok(app.button("Copy"), "the card's Copy is under its code");
     assert.equal(JSON.stringify(app.contactCalls.map(c => c.name)), '["publicCard"]');
     await app.click("Close my contact");
-    assert.equal(app.host.querySelector('[role="dialog"]'), null);
-    assert.ok(app.button("Gift"), "returns to Send");
+    assert.ok(!app.host.querySelector('[role="dialog"]'), "Escape closes it");
+    assert.ok(app.button("Contact"), "returns to Send");
     await app.click("My contact");
     await app.click("New card");
     assert.equal(app.contactCalls.some(c => c.name === "rotatePublicCard"), false, "replacing a card the world holds asks first");
     assert.ok(app.host.textContent.includes("Share the new QR with anyone who wants to add you. Your existing contacts stay connected."));
     await app.click("Tap again to replace");
     assert.equal(app.contactCalls.filter(c => c.name === "rotatePublicCard").length, 1);
-    await app.click("Close my contact");
-    assert.ok(app.button("Gift"));
+    assert.ok(app.host.querySelector('[role="dialog"]'), "its buttons leave it open");
+    await app.settle(() => app.host.querySelector('[role="dialog"]').click());
+    assert.ok(!app.host.querySelector('[role="dialog"]'), "a tap outside the code and its buttons closes it");
+    assert.ok(app.button("Contact"));
   } finally { await app.close(); }
 });
 
@@ -3968,6 +3978,61 @@ test("real App: Retry publication is asked of the wallet whose banner offered it
     await app.click("Retry publication");
     assert.equal(retried, 0, "the copy put in place publishes nothing");
     assert.deepEqual(refusedCalls(app), ["retryPublication"]);
+  } finally { await app.close(); }
+});
+
+test("real App: a backup warning raised after a paused publication leaves Retry publication on show", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  const history = app.wallet.getHistory;
+  let publicationFailure = "The publisher refused the payment";
+  app.wallet.getHistory = async (...args) => ({ ...(await history(...args)), publicationFailure });
+  let backupError = "";
+  app.wallet.backupError = () => backupError;
+  try {
+    await app.activate("wallet-a");
+    await app.emit();
+    assert.equal(Boolean(app.button("Retry publication")), true);
+    // The backup's warning offers nothing to do and cannot be dismissed: it
+    // must not take the place of the one recovery action.
+    backupError = "the courier could not be reached";
+    await app.emit();
+    assert.equal(Boolean(app.button("Retry publication")), true, "the newer backup warning does not cover it");
+    assert.doesNotMatch(app.host.textContent, /Not backed up/);
+    assert.equal(app.host.querySelectorAll('[role="alert"]').length, 1, "one banner");
+    // The other stays a tap away, and a second tap comes back round.
+    assert.match(app.host.textContent, /1 of 2/);
+    const next = app.button("Show the next notice");
+    const bannerBody = app.host.querySelector('[role="alert"]').closest(".overflow-y-auto");
+    bannerBody.scrollTop = 80;
+    next.focus();
+    await app.click(next);
+    assert.equal(bannerBody.scrollTop, 0, "Next starts the new notice at the top");
+    assert.equal(document.activeElement, next, "Next keeps focus when the banner changes");
+    assert.equal(next.closest(".overflow-y-auto"), null, "Next stays outside the scrolling banner");
+    assert.match(app.host.textContent, /Not backed up/);
+    assert.match(app.host.textContent, /2 of 2/);
+    assert.equal(Boolean(app.button("Retry publication")), false);
+    assert.equal(app.host.querySelectorAll('[role="alert"]').length, 1, "still one banner");
+    await app.click(next);
+    assert.equal(document.activeElement, next, "Next keeps focus when cycling back");
+    assert.equal(Boolean(app.button("Retry publication")), true);
+    // A failure that goes and comes back is raised anew: it shows, though
+    // the warning was the one picked before.
+    await app.click("Show the next notice");
+    assert.match(app.host.textContent, /Not backed up/);
+    publicationFailure = null;
+    await app.emit();
+    assert.equal(Boolean(app.button("Retry publication")), false);
+    bannerBody.scrollTop = 80;
+    publicationFailure = "The publisher refused the payment";
+    await app.emit();
+    assert.equal(bannerBody.scrollTop, 0, "a newly prioritized notice starts at the top");
+    assert.equal(Boolean(app.button("Retry publication")), true, "the failure raised again shows over the warning picked earlier");
+    publicationFailure = null;
+    await app.emit();
+    assert.equal(Boolean(app.button("Retry publication")), false);
+    assert.match(app.host.textContent, /Not backed up/, "the warning shows once nothing else is raised");
+    assert.equal(app.button("Show the next notice"), undefined, "nothing to switch to with one banner");
   } finally { await app.close(); }
 });
 
