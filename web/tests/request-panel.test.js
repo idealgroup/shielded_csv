@@ -28,7 +28,9 @@ const element = tag => ({ children, initial, animate, exit, transition, custom, 
 const wrapper = ({ children }) => React.createElement(React.Fragment, null, children);
 const motion = new Proxy({}, { get: (_, tag) => element(tag) });
 
-async function harness({ initialMode, askAlice = false, shown = { request: "original", amount: 5, memo: "existing message" }, create, faucet, checkCourier = async () => {}, open = [], phone = false, ask } = {}) {
+// `draft`: the holder the App keeps Request's pad in across views (none by
+// default).
+async function harness({ initialMode, askAlice = false, shown = { request: "original", amount: 5, memo: "existing message" }, create, faucet, checkCourier = async () => {}, open = [], phone = false, ask, price = 0, draft = null } = {}) {
   const stored = new Map();
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
   const metadata = createWalletMetadata({ storage, scope: ["test"] });
@@ -37,7 +39,8 @@ async function harness({ initialMode, askAlice = false, shown = { request: "orig
   // Bob's card names no courier: he takes no requests.
   const bob = { ...alice, id: 2, name: "Bob", card: "bob-card", card_courier: null };
   const book = { contacts: [alice, bob], introductions: [], requested: [], sent: [], received: [], addresses: {}, view: "book-view" };
-  const asks = [], openedRows = [], copied = [], shared = [];
+  // The appearances saved (theme.js's saveTheme).
+  const asks = [], openedRows = [], copied = [], shared = [], themes = [];
   let couriers = { current: "https://courier.test", standard: "https://courier.test", known: [] };
   const wallet = {
     subscribeEvents: () => () => {},
@@ -82,7 +85,7 @@ async function harness({ initialMode, askAlice = false, shown = { request: "orig
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
       if (name === "./lightning.js") return require("../client/src/lightning.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
-      if (name === "./theme.js") return { readTheme: () => "system", saveTheme: () => {}, watchSystemTheme: () => () => {} };
+      if (name === "./theme.js") return { readTheme: () => "system", saveTheme: theme => { themes.push(theme); }, watchSystemTheme: () => () => {} };
       if (name.includes("segmented-control")) return { SegmentedControl: ({ label, options, value, onValueChange }) => React.createElement("div", { role: "group", "aria-label": label },
         options.map((option) => React.createElement("button", { key: option.value, type: "button", "aria-label": `${label}: ${option.label}`, "aria-pressed": option.value === value, onClick: () => onValueChange?.(option.value) }, option.label))) };
       if (name.includes("request-history")) return require("../client/src/request-history.js");
@@ -100,13 +103,16 @@ async function harness({ initialMode, askAlice = false, shown = { request: "orig
   const pane = document.createElement("main"); host.append(pane);
   const requests = [];
   const root = createRoot(pane);
-  let present = true, rerender;
+  let present = true, rerender, mount;
   function App() {
     const [entry, setEntry] = React.useState(shown);
     const [toggles, setToggles] = React.useState(null);
+    // Request leaves (another tab) and comes back: a new panel.
+    const [mounted, setMounted] = React.useState(true);
+    mount = setMounted;
     rerender = React.useReducer(n => n + 1, 0)[1];
-    return React.createElement(React.Fragment, null, frameToggles(React, toggles, "Request settings"), React.createElement(context.module.exports.RequestPanel, {
-      request: "any-amount", shown: entry, book, price: 0,
+    return React.createElement(React.Fragment, null, frameToggles(React, toggles, "Request settings"), mounted && React.createElement(context.module.exports.RequestPanel, {
+      request: "any-amount", shown: entry, book, price, draft,
       header, onToggles: setToggles, initialMode, contact: askAlice ? alice : null, onFoot() {}, faucet, actions: { shareCard: async () => false, setShareCard: async () => {} }, acceptCards: { on: true, toggle() {} }, onCourier() {},
       onAsk: async (...args) => { asks.push(args); if (ask && args[0]) await ask(...args); }, open, onOpenRequest: row => openedRows.push(row),
       onCreate: async (...args) => {
@@ -118,7 +124,7 @@ async function harness({ initialMode, askAlice = false, shown = { request: "orig
   }
   await act(async () => { root.render(React.createElement(App)); await tick(); });
   return {
-    host, stored, requests, asks, openedRows, copied, shared,
+    host, stored, requests, asks, openedRows, copied, shared, themes,
     async fill(label, value) {
       const input = host.querySelector(`input[aria-label="${label}"]`); assert.ok(input, `input ${label}`);
       await act(async () => {
@@ -144,6 +150,11 @@ async function harness({ initialMode, askAlice = false, shown = { request: "orig
     gear() { return this.button("Request settings"); },
     // The tab starts to slide away: Motion tells the panel it is leaving.
     async leave() { await act(async () => { present = false; rerender(); await tick(); }); },
+    // Another tab, then Request again.
+    async remount() {
+      await act(async () => { mount(false); await tick(); });
+      await act(async () => { mount(true); await tick(); });
+    },
     async close() { await act(async () => root.unmount()); host.remove(); },
   };
 }
@@ -458,5 +469,55 @@ test("real RequestPanel: Show QR puts the code over the whole screen under Reque
     await app.click("Show QR");
     await app.closeCode();
     assert.ok(!app.code() && app.button("Show QR"), "a tap does the same");
+  } finally { await app.close(); }
+});
+
+test("real RequestPanel: the pad's amount and ₿/$ survive its settings, Ask contact, its code, and another tab and back", async () => {
+  const app = await harness({ shown: null, price: 100_000, draft: { current: null } });
+  const top = app.host.querySelector("header");
+  const pressed = label => app.button(label).getAttribute("aria-pressed");
+  try {
+    await app.click("Currency: $");
+    assert.equal(app.stored.get("glass_currency"), JSON.stringify("usd"), "the choice kept in this browser");
+    await typeAmount(app.host, "1234");
+    assert.match(top.textContent, /\$12\.34/);
+    await app.click("Request settings"); await app.click("Close settings");
+    assert.match(top.textContent, /\$12\.34/, "through the settings");
+    await app.click("Ask contact"); await app.click("Back to the request");
+    assert.match(top.textContent, /\$12\.34/, "through Ask contact");
+    await app.click("Show QR");
+    assert.equal(app.requests.at(-1)[0], 12_340, "the code asks for the amount in ₿");
+    await app.closeCode();
+    assert.match(top.textContent, /\$12\.34/, "through its code");
+    await app.remount();
+    assert.match(top.textContent, /\$12\.34/, "through another tab");
+    assert.equal(pressed("Currency: $"), "true", "in dollars still");
+  } finally { await app.close(); }
+  // With no holder, the panel opened again starts afresh, in the currency
+  // last chosen.
+  const fresh = await harness({ shown: null, price: 100_000 });
+  try {
+    await fresh.click("Currency: $");
+    await typeAmount(fresh.host, "1234");
+    await fresh.remount();
+    assert.doesNotMatch(fresh.host.querySelector("header").textContent, /12\.34/);
+    assert.equal(fresh.button("Currency: $").getAttribute("aria-pressed"), "true");
+  } finally { await fresh.close(); }
+});
+
+test("real RequestPanel: the settings end with Appearance, System, Light or Dark, which theme.js saves", async () => {
+  const app = await harness();
+  try {
+    await app.click("Request settings");
+    const group = app.host.querySelector('[role="group"][aria-label="Appearance"]');
+    assert.ok(group, "an Appearance control");
+    assert.deepEqual([...group.querySelectorAll("button")].map(button => button.textContent), ["System", "Light", "Dark"]);
+    assert.ok(!group.parentElement.nextElementSibling, "the last row");
+    assert.equal(app.button("Appearance: System").getAttribute("aria-pressed"), "true", "as theme.js reads it");
+    await app.click("Appearance: Dark");
+    assert.deepEqual(app.themes, ["dark"]);
+    assert.equal(app.button("Appearance: Dark").getAttribute("aria-pressed"), "true");
+    await app.click("Appearance: System");
+    assert.deepEqual(app.themes, ["dark", "system"]);
   } finally { await app.close(); }
 });
