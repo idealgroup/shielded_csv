@@ -4031,8 +4031,10 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
             {start.withdraw && !inActivity && <div className="px-2 pt-2">{recipientTools}</div>}
             <AnimatePresence initial={false}>
               {(start.withdraw || !typing) && !settings && (recipientError || sendError) && (
-                <motion.div key={recipientError || sendError} {...FADE} className={`flex shrink-0 items-center gap-2 ${inActivity ? "px-3 pt-2" : "mb-2 px-2"}`}>
-                  <p role="alert" className="min-w-0 flex-1 text-[12px] text-red-600 dark:text-red-400">{sentence(recipientError || sendError)}</p>
+                // The text keeps most of the row: a choice it comes with
+                // (another address, the other rail) wraps under it.
+                <motion.div key={recipientError || sendError} {...FADE} className={`flex shrink-0 flex-wrap items-center gap-x-2 ${inActivity ? "px-3 pt-2" : "mb-2 px-2"}`}>
+                  <p role="alert" className="min-w-[60%] flex-1 text-[12px] text-red-600 dark:text-red-400">{sentence(recipientError || sendError)}</p>
                   {reuseChoice}
                   {crossChoice}
                   <PressDepth depth={0} aria-label="Dismiss" onClick={() => { setRecipientError(""); setSendError(""); }} className="h-8! w-8! shrink-0 border-0! px-0!">
