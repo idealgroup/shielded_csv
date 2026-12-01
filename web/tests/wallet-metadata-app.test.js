@@ -536,9 +536,10 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     // and a tap on the requested amount over it opens the pad ("Add amount",
     // "Edit amount").
     button(label) {
-      // Request's code is over the whole screen, portalled out of the host.
+      // Request's code is over the whole screen, portalled out of the host;
+      // the wallet under it takes no input meanwhile, so its buttons come first.
       const code = this.card();
-      const find = (name) => [...host.querySelectorAll("button"), ...(code?.querySelectorAll("button") ?? [])].find(button => button.getAttribute("aria-label") === name || button.textContent === name);
+      const find = (name) => [...(code?.querySelectorAll("button") ?? []), ...host.querySelectorAll("button")].find(button => button.getAttribute("aria-label") === name || button.textContent === name);
       if (label === "Close contact picker") return find("Back to the payment");
       if (label === "Copy link") return find("Copy link") ?? find("Copy");
       // Back from the code to the pad: a tap on the code's page outside its buttons.
@@ -2912,6 +2913,8 @@ test("real App faucet: Get coins opens the faucet and says so in the Activity ca
     assert.ok(!card.contains(balance));
     assert.match(card.textContent, /Faucet opened in a new tab/, "the notice is the card's first row");
     assert.deepEqual(app.faucetSubmissions, [], "opening the page does not submit a payment");
+    await app.click("Request settings");
+    assert.doesNotMatch(app.host.textContent, /Faucet opened in a new tab/, "no notice in the settings");
   } finally { await app.close(); }
 });
 
@@ -3201,12 +3204,12 @@ test("real App: a contact's actions are the contact book's on every tab, and its
   } finally { await app.close(); }
 });
 
-test("real App: on Activity the Contacts toggle shows the contact book and Settings the settings, and each goes back", async () => {
+test("real App: on Activity the Contacts toggle shows the contact book and the gear the settings, and each goes back", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   try {
     await app.click("Activity");
     assert.equal(app.button("Contacts").getAttribute("aria-pressed"), "false", "the toggle beside My contact");
-    assert.ok(app.button("Request settings"), "the toggle beside Explorer");
+    assert.ok(app.button("Request settings"), "the gear beside the balance");
     await app.click("Contacts");
     assert.ok(app.button("My contact") && app.button("Add contact"), "the contact book");
     assert.equal(app.button("Contacts").getAttribute("aria-pressed"), "true", "the toggle is pressed while they show");
@@ -3214,14 +3217,16 @@ test("real App: on Activity the Contacts toggle shows the contact book and Setti
     assert.equal(app.button("Contacts").getAttribute("aria-pressed"), "false", "a second tap goes back to the history");
     assert.ok(app.button("My contact"), "available beside the balance");
     await app.click("Request settings");
-    assert.ok(app.button("Close settings"), "Settings reads Close");
+    assert.ok(app.button("Close settings"), "Close under the settings");
+    assert.ok(!app.button("Request settings"), "and no gear while they show");
     assert.match(app.host.textContent, /Courier/);
     await app.click("Close settings");
     assert.doesNotMatch(app.host.textContent, /Courier/);
+    assert.ok(app.button("Request settings"), "the gear again");
   } finally { await app.close(); }
 });
 
-test("real App: the contact book is the same over Request and Send, Settings over it opens the tab's settings, and a move to a tab closes it", async () => {
+test("real App: the contact book is the same over Request and Send, shows no gear, and a move to a tab closes it", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   app.book.contacts = [alice];
   // The contact book, the last card, over the tab's pane.
@@ -3236,9 +3241,10 @@ test("real App: the contact book is the same over Request and Send, Settings ove
       const rows = [...contactBook().querySelectorAll("button")].map(button => button.getAttribute("aria-label") ?? button.textContent);
       assert.ok(rows.includes("Alice") && rows.includes("Add contact"), `${tab}: its contacts and +`);
       assert.ok(!rows.includes("Scan") && !rows.includes("Show QR"), `${tab}: and nothing of the tab`);
+      assert.ok(!app.button(settings), `${tab}: no gear over the book`);
+      await app.click("Contacts");
       await app.click(settings);
-      assert.equal(pressed(), "false", `${tab}: Settings closes the book`);
-      assert.ok(app.button("Close settings"), `${tab}: and opens the tab's settings`);
+      assert.ok(app.button("Close settings"), `${tab}: the book closed, the gear opens the tab's settings`);
       await app.click("Close settings");
     }
     await app.click("Contacts");
@@ -3553,7 +3559,7 @@ test("real App: Activity, Send and Request expose the same wallet settings", asy
     let expected;
     for (const tab of ["Activity", "Send", "Request"]) {
       await app.click(tab);
-      await app.click("Settings");
+      await app.click(tab === "Send" ? "Send settings" : "Request settings");
       const card = app.button("Hold for backup").closest("[data-card]");
       const labels = [...card.querySelectorAll("button")].map(button => button.textContent);
       if (!expected) expected = labels;
@@ -3565,28 +3571,37 @@ test("real App: Activity, Send and Request expose the same wallet settings", asy
   } finally { await app.close(); }
 });
 
-test("real App: Hold for backup shows the words in the history card until Close, or says they cannot be read", async () => {
+test("real App: Hold for backup shows the backup mnemonic until Back, or says it cannot be read", async () => {
   for (const readable of [true, false]) {
     const app = await harness({ initiallyActive: "wallet-a" });
     app.wallet.backupWords = async () => { if (!readable) throw new Error("keyfile unreadable"); return "alpha beta gamma"; };
     try {
       await app.activate("wallet-a");
       assert.equal(app.button("Hold for backup"), undefined);
-      await app.click("Settings");
+      await app.click("Request settings");
       await app.click("Hold for backup");
       await app.settle(() => {});
-      const words = app.host.querySelector('section[aria-label="Your 12 backup words"]');
+      const words = app.host.querySelector('section[aria-label="Your backup mnemonic"]');
       assert.ok(words, "in the card");
       assert.equal(document.activeElement, words, "focus starts on the words");
-      assert.equal(app.button("Hold for backup"), undefined, "Hold for backup reads Close");
-      if (readable) assert.equal([...words.querySelectorAll("li")].map(li => li.textContent).join(" "), "alpha beta gamma");
-      else {
-        assert.equal(words.querySelector('[role="alert"]').textContent, "Could not read the backup words");
+      assert.ok(!app.button("Hold for backup"), "in the list's place");
+      assert.ok(app.button("Back to settings") && !app.button("Close settings"), "Back under the box, not Close");
+      assert.match(words.textContent, /Always write down your backup mnemonic/);
+      if (readable) {
+        assert.equal([...words.querySelectorAll("li")].map(li => li.textContent).join(" "), "alpha beta gamma");
+        await app.click("Copy mnemonic");
+        assert.equal(app.copied.at(-1), "alpha beta gamma", "Copy mnemonic copies the words");
+      } else {
+        assert.equal(words.querySelector('[role="alert"]').textContent, "Could not read the backup mnemonic");
         assert.equal(words.querySelector("li"), null);
+        assert.equal(app.button("Copy mnemonic").disabled, true, "nothing to copy");
       }
-      await app.click("Close the backup words");
-      assert.equal(app.host.querySelector('section[aria-label="Your 12 backup words"]'), null);
-      assert.ok(app.button("Hold for backup"));
+      assert.ok(app.button("Save wallet file"), "beside Save wallet file");
+      await app.click("Back to settings");
+      assert.ok(!app.host.querySelector('section[aria-label="Your backup mnemonic"]'));
+      assert.ok(app.button("Hold for backup"), "one step back: the list");
+      await app.click("Close settings");
+      assert.ok(!app.button("Hold for backup") && app.button("Request settings"), "Close: the history, and the gear");
     } finally { await app.close(); }
   }
 });
@@ -3974,10 +3989,10 @@ test("real App: the backup words and wallet file are the hold's wallet's, and th
   app.wallet.saveKeyfile = async () => { saved.push(true); return { handed: true, stale: false }; };
   try {
     await app.activate("wallet-a");
-    await app.click("Settings");
+    await app.click("Request settings");
     await app.click("Hold for backup");
     await app.settle(() => {});
-    assert.equal(Boolean(app.host.querySelector('section[aria-label="Your 12 backup words"]')), true);
+    assert.equal(Boolean(app.host.querySelector('section[aria-label="Your backup mnemonic"]')), true);
     // Another copy is put in place before this tab has read it.
     app.replaceCopy();
     await app.click("Save wallet file");
@@ -3986,8 +4001,8 @@ test("real App: the backup words and wallet file are the hold's wallet's, and th
     // Once read, the view is the other copy's: the words close, and a new
     // hold reads that copy's.
     await app.emit();
-    assert.equal(Boolean(app.host.querySelector('section[aria-label="Your 12 backup words"]')), false, "the backup view closed");
-    await app.click("Settings");
+    assert.equal(Boolean(app.host.querySelector('section[aria-label="Your backup mnemonic"]')), false, "the backup view closed");
+    await app.click("Request settings");
     assert.equal(Boolean(app.button("Hold for backup")), true);
     await app.click("Hold for backup");
     await app.settle(() => {});
@@ -5849,7 +5864,7 @@ test("real App: a claimed tip's payment reads Tip via @handle, an ordinary one R
   try {
     await app.activate("wallet-a"); await app.emit();
     await app.emit({ type: "balance_update" }, 50);
-    await app.click("Close Claim tips");
+    await app.click("Back to settings"); await app.click("Close settings");
     await app.emit({ type: "balance_update" }, 50);
     const tip = rowOf(app, /Tip via @max/);
     assert.ok(tip, `a tip row: ${app.host.textContent}`);
@@ -5934,6 +5949,10 @@ test("real App: Settings lists each linked handle and offers another until the c
         await app.click("@bob");
         await app.emit();
         assert.ok(calls.some(c => c[0] === "waitingTips" && c[1] === "bob"), "the row opens that handle's claim");
+        assert.ok(app.host.querySelector('section[aria-label="Claim tips"]'), "a page of Request's settings");
+        assert.ok(app.button("Back to settings") && !app.button("Close settings"), "with Back under it");
+        await app.click("Back to settings");
+        assert.ok(!app.host.querySelector('section[aria-label="Claim tips"]') && app.button("Link another handle"), "Back: the list");
       }
     } finally { await app.close(); }
   }
@@ -5966,7 +5985,7 @@ test("real App: a link's outcome offers the faucet while a campaign runs, and it
       await app.click([...prompt.querySelectorAll("button")].find(button => button.textContent === "Get coins"));
       assert.equal(app.faucetPages.length, 1, "Get coins opens the faucet page, as Activity's does");
       assert.match(app.host.textContent, /Faucet opened in a new tab/);
-      assert.equal(app.button("Close Claim tips"), undefined, "and closes the dialog");
+      assert.ok(!app.host.querySelector('section[aria-label="Claim tips"]'), "and closes the claim");
       assert.deepEqual(app.faucetSubmissions, [], "it pays nothing by itself");
     } finally { await app.close(); window.history.replaceState(null, "", "/"); }
   }
@@ -5992,7 +6011,7 @@ test("real App: no faucet prompt without a faucet, a campaign or its status, aft
     try {
       await app.activate("wallet-a"); await app.emit();
       if (status) { await app.faucetStatus(status); await app.emit(); }
-      assert.ok(app.button("Close Claim tips"), `${why}: the dialog is open`);
+      assert.ok(app.host.querySelector('section[aria-label="Claim tips"]'), `${why}: the claim is open`);
       assert.match(app.host.textContent, fail ? /Retry/ : /No tips are waiting for @max\./, why);
       if (enrolled) assert.equal(app.faucetState().claims?.enrolled, true, "the tokens kept say so");
       assert.equal(faucetPrompt(app), undefined, `${why}: ${app.host.textContent}`);
@@ -6027,7 +6046,10 @@ test("real App: the linked handle's settings row and the settled claim point to 
   try {
     await app.activate("wallet-a"); await app.emit();
     assert.match(app.host.textContent, /No tips are waiting for @max\..*Received tips show in Activity\./);
-    await app.click("Close Claim tips");
+    assert.ok(app.host.querySelector('section[aria-label="Claim tips"]'), "the sign-in's claim is a page of Activity's settings");
+    assert.ok(!app.button("Request settings"), "with no gear");
+    await app.click("Back to settings"); await app.click("Close settings");
+    assert.ok(app.button("Request settings"), "Back, then Close: the history");
     await app.click("Request");
     await app.click("Request settings");
     assert.match(app.host.textContent, /Tips to @max arrive here/);
@@ -6050,7 +6072,7 @@ test("real App: a tip held for the linked handle after its claim is claimed by t
     await app.activate("wallet-a"); await app.emit();
     assert.match(app.host.textContent, /No tips are waiting for @max\. A tip just sent can take a minute to show up; it will arrive here by itself\./);
     assert.equal(claims(calls), 0, "nothing to claim yet");
-    await app.click("Close Claim tips");
+    await app.click("Back to settings"); await app.click("Close settings");
     // The tip service takes the tip into its custody.
     names.tips.set("e".repeat(64), { amount: 35, state: "waiting" });
     later += 25 * 1000; await app.emit();

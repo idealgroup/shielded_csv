@@ -65,10 +65,11 @@ export function WalletFrame({ tab, onSelect, top, action, contacts, settings, fu
   // The page never scrolls: the wallet fills the screen (up to 620 px, centred
   // beyond that), and what a taller screen adds goes to the pane, not to the
   // padding above and below; the top section and the tab bar keep their
-  // sizes. Each tab's top section, its pane, and at the bottom, where the
-  // thumb is, the tab bar with the contacts toggle and My contact beside it,
-  // and only the Explorer and Settings links under it; a pane scrolls inside
-  // if it must.
+  // sizes. Each tab's top section, with the tab's settings gear
+  // (`settings`) in its top-right corner, its pane, and at the bottom, where
+  // the thumb is, the tab bar with the contacts toggle and My contact beside
+  // it, and only the Explorer link under it; a pane scrolls inside if it
+  // must.
   // The full frame's width until it is measured, as the prerendered page has it.
   const [maxWidth, setMaxWidth] = useState(widthFor(FRAME_HEIGHT));
   const frame = useCallback((el) => {
@@ -89,6 +90,14 @@ export function WalletFrame({ tab, onSelect, top, action, contacts, settings, fu
         <motion.div initial={false} animate={{ height: full ? 0 : 92, marginBottom: full ? 0 : 8 }} transition={SPRING}
           className={`relative shrink-0 ${full ? "overflow-hidden" : "overflow-x-clip"}`}>
           {top}
+          {/* Where the box the settings open in has its corner. */}
+          <AnimatePresence initial={false}>
+            {settings && (
+              <Fade key="gear" className="absolute right-[5px] top-[5px] z-10">
+                {settings}
+              </Fade>
+            )}
+          </AnimatePresence>
         </motion.div>
         {children}
         <div className="mt-1 h-2 shrink-0" />
@@ -99,10 +108,8 @@ export function WalletFrame({ tab, onSelect, top, action, contacts, settings, fu
           {contacts}
           {action}
         </div>
-        {/* The tab's settings toggle (`settings`) beside the Explorer link. */}
-        <div className="mt-3 flex shrink-0 justify-center gap-4">
+        <div className="mt-3 flex shrink-0 justify-center">
           <ExplorerLink />
-          {settings}
         </div>
       </div>
     </main>
@@ -264,15 +271,15 @@ export function TextAction({ icon, onClick, disabled, children, label, pressed }
   );
 }
 
-// A tab's settings, a text link beside Explorer under the tab bar: Settings,
-// or Close while they show.
-export function SettingsToggle({ on, label = "Request settings", disabled = false, onClick }) {
+// A tab's settings: a gear, its icon alone, in the top-right corner of the
+// box they open in. It is gone while they show (the list's Close, under the
+// box, closes them), so it has no other state.
+export function SettingsGear({ label = "Request settings", onClick }) {
   return (
-    <PressDepth depth={0} onClick={onClick} disabled={disabled} aria-label={on ? "Close settings" : label} aria-pressed={on} className={TEXT_ACTION}>
-      <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
-        <path d={on ? CLOSE_ICON : SETTINGS_ICON} />
+    <PressDepth depth={0} onClick={onClick} aria-label={label} className="h-9! w-9! rounded-[9px]! border-0! px-0!">
+      <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[18px]">
+        <path d={SETTINGS_ICON} />
       </svg>
-      {on ? "Close" : "Settings"}
     </PressDepth>
   );
 }
@@ -365,7 +372,7 @@ export function NewWalletShell({ balance, withdraw = false }) {
       // their width when the app takes over.
       contacts={<span aria-hidden className="w-11 shrink-0" />}
       action={<span aria-hidden className="w-11 shrink-0" />}
-      settings={<SettingsToggle on={false} onClick={nothing} />}
+      settings={<SettingsGear onClick={nothing} />}
       top={<Balance balance={balance} usd="" />}
     >
       <div className="flex min-h-0 flex-1 flex-col">

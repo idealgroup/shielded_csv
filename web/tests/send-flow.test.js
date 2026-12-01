@@ -1168,7 +1168,7 @@ test("Send: Gift makes a gift link the payee, for the amount on the pad, and ope
     await app.amountKey("5");
     const canceled = app.button("Slide to fund gift");
     assert.equal(canceled.disabled, false);
-    assert.equal(app.button("Send settings").disabled, false, "Settings stay open to a tap");
+    assert.ok(!app.button("Send settings"), "no gear while a gift is the payee");
     await app.click("Close gift");
     assert.ok(app.button("Gift"), "the landing's buttons again");
     await app.settle(() => canceled.release());
@@ -1185,9 +1185,7 @@ test("Send: Gift makes a gift link the payee, for the amount on the pad, and ope
     await app.settle(() => funding.resolve("https://wallet.test/#gift=test"));
     assert.match(app.host.textContent, /Gift QR for 5/);
     assert.equal(app.topVisible(), topVisibleOnKeypad, "the Gift QR keeps the keypad's card height");
-    await app.click("Send settings");
-    await app.click("Close settings");
-    assert.match(app.host.textContent, /Gift QR for 5/);
+    assert.ok(!app.button("Send settings"), "nor on its QR");
     await app.click("Close gift");
     await app.pay("Alice");
     assert.equal(app.button("Enter an amount for Alice").disabled, true, "the gift amount belongs only to that gift");
@@ -1948,20 +1946,25 @@ test("Send: an answer for a request replaced since names no pasted payment", asy
   } finally { await app.close(); }
 });
 
-test("Send: Settings, beside Explorer while the contacts show, hold the attach-by-default switch, a wallet setting", async () => {
+test("Send: the gear shows on the landing alone, its settings hold the attach-by-default switch, and Close goes back to the landing", async () => {
   const app = await harness({ parseRequest: async value => invoice(value) });
   try {
     await app.click("Contact");
     assert.equal(app.button("Attach my card by default"), undefined, "the contacts card does not have it");
+    assert.ok(!app.button("Send settings"), "no gear in the contacts");
+    await app.click("Back to the payment");
     await app.click("Send settings");
-    assert.ok(app.button("Close settings"));
-    assert.equal(app.button("Pay Alice"), undefined, "the settings take the contacts card's place");
+    assert.ok(!app.button("Send settings"), "nor while the settings show");
+    assert.ok(app.button("Close settings"), "Close under the box");
+    assert.ok(!app.button("Contact"), "the settings take the landing's place");
     await app.click("Attach my card by default");
     assert.equal(JSON.stringify(app.shares), "[true]");
     await app.click("Attach my card by default");
     assert.equal(JSON.stringify(app.shares), "[true,false]");
     await app.click("Close settings");
-    assert.ok(app.button("Pay Alice"));
+    assert.ok(app.button("Contact") && app.button("Send settings"), "the landing again, with its gear");
+    await app.pay("Alice");
+    assert.ok(!app.button("Send settings"), "no gear once a payee is in");
   } finally { await app.close(); }
   const stranger = await harness({ parseRequest: async value => invoice(value) });
   try {

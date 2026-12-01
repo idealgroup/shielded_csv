@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { frameToggles, shellActions } from "./shell-actions.js";
+import { typeAmount } from "./pad-amount.js";
 import test from "node:test";
 import vm from "node:vm";
 import { transformSync } from "esbuild";
@@ -27,13 +28,16 @@ const element = tag => ({ children, initial, animate, exit, transition, custom, 
 const wrapper = ({ children }) => React.createElement(React.Fragment, null, children);
 const motion = new Proxy({}, { get: (_, tag) => element(tag) });
 
-async function harness({ initialMode, askAlice = false, shown = { request: "original", amount: 5, memo: "existing message" }, create, faucet, checkCourier = async () => {} } = {}) {
+async function harness({ initialMode, askAlice = false, shown = { request: "original", amount: 5, memo: "existing message" }, create, faucet, checkCourier = async () => {}, open = [], phone = false, ask } = {}) {
   const stored = new Map();
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
   const metadata = createWalletMetadata({ storage, scope: ["test"] });
   metadata.activate("test-wallet");
   const alice = { id: 1, name: "Alice", card: "alice-card", pending: false, courier: null, card_courier: "https://courier.test", applied_at: 0, sent_at: 0, requests: [] };
-  const book = { contacts: [alice], introductions: [], requested: [], sent: [], received: [], addresses: {} };
+  // Bob's card names no courier: he takes no requests.
+  const bob = { ...alice, id: 2, name: "Bob", card: "bob-card", card_courier: null };
+  const book = { contacts: [alice, bob], introductions: [], requested: [], sent: [], received: [], addresses: {}, view: "book-view" };
+  const asks = [], openedRows = [], copied = [], shared = [];
   let couriers = { current: "https://courier.test", standard: "https://courier.test", known: [] };
   const wallet = {
     subscribeEvents: () => () => {},
@@ -46,7 +50,8 @@ async function harness({ initialMode, askAlice = false, shown = { request: "orig
   const context = {
     module: { exports: {} }, h: React.createElement, React,
     window, document, location: window.location, history: window.history,
-    navigator: { userAgent: "Test" }, matchMedia: () => ({ matches: false }), localStorage: storage,
+    // A phone has a share sheet and a coarse pointer; a desktop neither.
+    navigator: { userAgent: "Test", ...(phone ? { share: async (data) => { shared.push(data); } } : {}) }, matchMedia: () => ({ matches: phone }), localStorage: storage,
     URL, URLSearchParams, setTimeout, clearTimeout, setInterval, clearInterval,
     addEventListener: (...args) => window.addEventListener(...args), removeEventListener: (...args) => window.removeEventListener(...args), ResizeObserver: class { observe() {} disconnect() {} },
     require(name) {
@@ -69,9 +74,10 @@ async function harness({ initialMode, askAlice = false, shown = { request: "orig
       };
       if (name.includes("floating-label")) return { FloatingLabelInput: ({ label, value, onChange, inputRef, trailing, readOnly }) => React.createElement("label", null,
         React.createElement("input", { "aria-label": label, value, ref: inputRef, readOnly, onChange: event => onChange?.(event.target.value) }), trailing) };
-      if (name.includes("copy-button")) return { useCopyToClipboard: () => ({ copy() {}, status: "" }) };
+      if (name.includes("copy-button")) return { useCopyToClipboard: () => ({ copy(text) { copied.push(text); }, status: "" }) };
       if (name === "./motion.jsx") return { Fade: element("div"), Slide: element("div"), Swap: element("span"), Collapse: wrapper, Pane: wrapper };
-      if (name === "./shell.jsx") return { ...shellActions(React), formatBtc: amount => `₿ ${amount}`, useFit: () => () => {}, TEXT_ACTION: "", Balance: ({ balance, text }) => React.createElement("span", null, text ?? `₿ ${balance}`) };
+      if (name === "./shell.jsx") return { ...shellActions(React), formatBtc: amount => `₿ ${amount}`, useFit: () => () => {}, TEXT_ACTION: "", Balance: ({ balance, text }) => React.createElement("span", null, text ?? `₿ ${balance}`),
+        EmptyState: ({ children }) => React.createElement("p", null, children) };
       if (name === "./faucet.jsx") return { faucetLine: () => "Ask for coins", faucetPays: () => false, useFaucetOffers: () => ({}), useFaucetStalled: () => false };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
       if (name === "./lightning.js") return require("../client/src/lightning.js");
@@ -98,7 +104,8 @@ async function harness({ initialMode, askAlice = false, shown = { request: "orig
     rerender = React.useReducer(n => n + 1, 0)[1];
     return React.createElement(React.Fragment, null, frameToggles(React, toggles, "Request settings"), React.createElement(context.module.exports.RequestPanel, {
       request: "any-amount", shown: entry, book, price: 0,
-      header, onToggles: setToggles, initialMode, contact: askAlice ? alice : null, onFoot() {}, faucet, actions: { shareCard: async () => false, setShareCard: async () => {} }, acceptCards: { on: true, toggle() {} }, onCourier() {}, onAsk: async () => {},
+      header, onToggles: setToggles, initialMode, contact: askAlice ? alice : null, onFoot() {}, faucet, actions: { shareCard: async () => false, setShareCard: async () => {} }, acceptCards: { on: true, toggle() {} }, onCourier() {},
+      onAsk: async (...args) => { asks.push(args); if (ask && args[0]) await ask(...args); }, open, onOpenRequest: row => openedRows.push(row),
       onCreate: async (...args) => {
         requests.push(args);
         return create ? create(...args) : { request: `new-${requests.length}`, amount: args[0], memo: args[1] };
@@ -108,7 +115,7 @@ async function harness({ initialMode, askAlice = false, shown = { request: "orig
   }
   await act(async () => { root.render(React.createElement(App)); await tick(); });
   return {
-    host, stored, requests,
+    host, stored, requests, asks, openedRows, copied, shared,
     async fill(label, value) {
       const input = host.querySelector(`input[aria-label="${label}"]`); assert.ok(input, `input ${label}`);
       await act(async () => {
@@ -117,13 +124,21 @@ async function harness({ initialMode, askAlice = false, shown = { request: "orig
         await tick();
       });
     },
-    // The code shows over the whole screen, portalled out of the panel.
-    button(label) { return [...document.body.querySelectorAll("button")].find(button => button.getAttribute("aria-label") === label || button.textContent === label); },
+    // The code shows over the whole screen, portalled out of the panel; the
+    // wallet under it takes no input meanwhile, so its buttons come first.
+    button(label) {
+      const code = this.code();
+      return [...(code?.querySelectorAll("button") ?? []), ...document.body.querySelectorAll("button")].find(button => button.getAttribute("aria-label") === label || button.textContent === label);
+    },
     code() { return document.body.querySelector('[role="dialog"][aria-label="Request QR code"]'); },
     // A tap on the code's page outside its buttons closes it, back to the pad.
     async closeCode() { const code = this.code(); assert.ok(code, "the code is on show"); await act(async () => { code.click(); await tick(); }); },
     async click(label) { const button = typeof label === "string" ? this.button(label) : label; assert.ok(button, `button ${label}`); await act(async () => { button.click(); await tick(); }); },
     async settle(action) { await act(async () => { action(); await tick(); }); },
+    async wait(ms) { await act(async () => { await new Promise(resolve => setTimeout(resolve, ms)); await tick(); }); },
+    async escape() { await act(async () => { window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" })); await tick(); }); },
+    // The gear, as the App draws it from what the panel told.
+    gear() { return this.button("Request settings"); },
     // The tab starts to slide away: Motion tells the panel it is leaving.
     async leave() { await act(async () => { present = false; rerender(); await tick(); }); },
     async close() { await act(async () => root.unmount()); host.remove(); },
@@ -243,7 +258,8 @@ test("real RequestPanel: a delayed QR save failure preserves navigation to the s
     await app.settle(() => failSave(new DOMException("Storage full", "QuotaExceededError")));
     assert.equal(app.button("Show QR"), undefined, "a late failure must not force the pad back on screen");
     assert.match(app.host.querySelector('[role="alert"]').textContent, /Storage full/);
-    assert.equal(app.button("Close settings").getAttribute("aria-pressed"), "true", "the settings stay open");
+    assert.ok(app.button("Close settings"), "the settings stay open");
+    assert.ok(!app.gear(), "with no gear while they show");
   } finally { await app.close(); }
 });
 
@@ -252,27 +268,35 @@ test("real RequestPanel: Get coins is not on the code or beside the tab bar (it 
   try { assert.equal(app.button("Get coins"), undefined); } finally { await app.close(); }
 });
 
-test("real RequestPanel: + puts the courier form in the courier box, × closes it, and a courier added returns to the list", async () => {
+test("real RequestPanel: + opens the courier form under the couriers, Cancel closes it, a courier added closes it, and Back goes to the list", async () => {
   const app = await harness({ checkCourier: async url => { if (url.includes("down")) throw new Error("That courier did not answer"); } });
   const row = text => [...app.host.querySelectorAll("button")].find(button => button.textContent.includes(text));
   try {
     await app.click("Request settings");
     await app.click(row("Courier"));
     assert.ok(row("No courier"), "the couriers are listed");
+    assert.ok(app.button("Back to settings") && !app.button("Close settings"), "Back under the box, one step");
     await app.click("Add a courier");
     const field = app.host.querySelector('input[aria-label="Courier URL"]');
     assert.ok(field, "the form is in the box");
     assert.equal(document.activeElement, field, "focused in the tap that opened it");
-    assert.equal(row("No courier"), undefined, "in place of the list");
-    assert.equal(app.button("Add a courier"), undefined, "+ reads × while the form shows");
-    await app.click("Close the courier form");
-    assert.equal(app.host.querySelector('input[aria-label="Courier URL"]'), null);
-    assert.ok(row("No courier") && app.button("Add a courier"), "the list again");
+    assert.ok(row("No courier"), "under the couriers, which stay");
+    assert.ok(!app.button("Add a courier"), "+ gives way to the form");
+    assert.ok(app.button("Cancel adding a courier") && app.button("Add"), "Cancel beside Add");
+    await app.click("Cancel adding a courier");
+    assert.ok(!app.host.querySelector('input[aria-label="Courier URL"]'), "Cancel closes the form");
+    assert.ok(row("No courier") && app.button("Add a courier"), "back to +");
     await app.click("Add a courier");
     await app.fill("Courier URL", "https://down.test"); await app.click("Add");
     assert.ok(app.host.querySelector('input[aria-label="Courier URL"]'), "a courier that does not answer keeps the form");
     await app.fill("Courier URL", "https://other.test/"); await app.click("Add");
-    assert.equal(app.host.querySelector('input[aria-label="Courier URL"]'), null, "added: the list again");
+    assert.ok(!app.host.querySelector('input[aria-label="Courier URL"]'), "added: the form closes");
     assert.equal(row("other.test")?.getAttribute("aria-pressed"), "true", "and it is the courier now");
+    await app.click("Add a courier");
+    await app.click("Back to settings");
+    assert.ok(row("Hold for backup") && app.button("Close settings"), "Back goes to the list, the form and all");
+    await app.click("Close settings");
+    assert.ok(app.button("Show QR") && app.gear(), "Close: the pad, and its gear");
   } finally { await app.close(); }
 });
+
