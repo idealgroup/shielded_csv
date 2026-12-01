@@ -1095,9 +1095,13 @@ const WELCOME: u64 = 5;
 /// The deployed faucet's welcome amount (deploy/glass_coins.toml).
 const DEPLOYED_WELCOME: u64 = 2;
 
+/// The deployed network's genesis deposit, the faucet's whole balance
+/// (deploy/glass_coins.toml).
+const DEPLOYED_TOTAL: u64 = 2_100_000_000_000_000;
+
 /// The deployed faucet's welcomes (deploy/glass_coins.toml, social sign-in
-/// off as on main): ₿ 2 a welcome, no welcome budget and the default total,
-/// so nothing but its queue and batches bounds them.
+/// off as on main): ₿ 2 a welcome and no welcome budget, so nothing but its
+/// queue and batches bounds them.
 fn deployed_section(dir: &std::path::Path) -> FaucetSection {
     FaucetSection {
         url: Some("http://127.0.0.1:1".into()),
@@ -1123,11 +1127,15 @@ async fn one_wallet_on_fresh_addresses_fills_the_deployed_welcome_queue() {
 
     let dir = std::env::temp_dir().join(format!("glass-welcome-drain-one-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let mut nodes = Nodes::spawn(&dir).await;
+    let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), DEPLOYED_TOTAL).await;
     let faucet = Arc::new(
-        Faucet::open(nodes.network.clone(), &deployed_section(&dir))
-            .await
-            .unwrap(),
+        Faucet::open(
+            nodes.network.clone(),
+            &deployed_section(&dir),
+            Some(deposit),
+        )
+        .await
+        .unwrap(),
     );
     let welcomes = spawn_router(glass_cli::faucet::welcome_router(faucet.clone())).await;
 
@@ -1181,11 +1189,15 @@ async fn new_wallets_take_a_deployed_welcome_batch_and_sweep_it_to_one() {
 
     let dir = std::env::temp_dir().join(format!("glass-welcome-drain-many-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let mut nodes = Nodes::spawn(&dir).await;
+    let (mut nodes, deposit) = funded(&dir, &dir.join("faucet"), DEPLOYED_TOTAL).await;
     let faucet = Arc::new(
-        Faucet::open(nodes.network.clone(), &deployed_section(&dir))
-            .await
-            .unwrap(),
+        Faucet::open(
+            nodes.network.clone(),
+            &deployed_section(&dir),
+            Some(deposit),
+        )
+        .await
+        .unwrap(),
     );
     let welcomes = spawn_router(glass_cli::faucet::welcome_router(faucet.clone())).await;
 

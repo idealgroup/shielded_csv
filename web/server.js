@@ -255,7 +255,9 @@ async function welcome(request) {
     }
     const error = ["empty", "full", "request"].includes(answer?.error)
       ? answer.error : "unavailable";
-    return { welcome: false, error };
+    // A full recovery queue says nothing of the welcome queue: the admission
+    // handler keeps `recovery`, and does not read it as a backlog.
+    return { welcome: false, error, ...(error === "full" && answer?.recovery === true ? { recovery: true } : {}) };
   } catch {
     return { welcome: false, error: "unavailable" };
   }

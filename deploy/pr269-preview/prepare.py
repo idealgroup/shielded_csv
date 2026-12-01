@@ -34,7 +34,11 @@ def main():
     args.output.mkdir()
     (args.output / "consensus-version").write_text(consensus[1] + "\n")
     shutil.copytree(args.web / "dist", args.output / "dist")
-    for name in ("server.js", "create-handler.js", "package.json", "package-lock.json"):
+    # Every local module server.js loads; test_pr269_preview_package.py
+    # starts the server from this package.
+    (args.output / "client/src").mkdir(parents=True)
+    for name in ("server.js", "create-handler.js", "derive-pool.js", "derive-worker.js", "ip-intel.js",
+                 "client/src/argon2-key.js", "package.json", "package-lock.json"):
         shutil.copy2(args.web / name, args.output / name)
     for template in sorted(templates.iterdir()):
         if template.suffix in (".toml", ".service", ".caddy"):

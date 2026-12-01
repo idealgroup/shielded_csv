@@ -2,7 +2,9 @@
 // own, so a key (16 MiB, about 27 ms) never holds up the server's main
 // thread, and no more than `size` are derived at once: the rest wait their
 // turn in order. A thread that dies fails what it was deriving and is
-// replaced.
+// replaced. A thread holds the process open exactly while it derives, so a
+// caller awaiting a key is never left without a live event loop, and an idle
+// pool keeps no process alive.
 import { Worker } from "node:worker_threads";
 
 export function derivePool(size) {
@@ -23,14 +25,20 @@ export function derivePool(size) {
       idle.splice(idle.indexOf(worker) >>> 0, 1);
       next(spawn());
     });
-    // Idle threads keep no process alive (listening for messages would).
     worker.unref();
     return worker;
   };
+  // Idle threads keep no process alive (listening for messages would); a
+  // busy one does, or nothing else may hold the loop open until its answer
+  // comes back. Jobs waiting in the queue are covered by the busy threads.
   const next = (worker) => {
     const job = queue.shift();
-    if (!job) return idle.push(worker);
+    if (!job) {
+      worker.unref();
+      return idle.push(worker);
+    }
     worker.job = job;
+    worker.ref();
     worker.postMessage(job.message);
   };
   for (let i = 0; i < size; i++) idle.push(spawn());

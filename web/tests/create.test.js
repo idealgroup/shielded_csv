@@ -260,6 +260,53 @@ function handler({ solvedOnce = async () => true, now = () => 0, intel, overload
 
 const atLevel = level => ({ challenge: { parameters: { data: { level } } }, solution: {} });
 
+test("server: two verified solutions for one request ask the listener once", async () => {
+  // A flagged address stays at its floor after an admission, so the second
+  // solution is still enough when its verification ends.
+  const verifications = [];
+  const { invoke, submissions } = handler({
+    solvedOnce: () => new Promise(resolve => verifications.push(resolve)),
+    intel: () => ({ flagged: true, asn: 64500 }),
+  });
+  const calls = [invoke("same-wallet", atLevel(FLAGGED_LEVEL)), invoke("same-wallet", atLevel(FLAGGED_LEVEL))];
+  await new Promise(resolve => setImmediate(resolve));
+  verifications[0](true);
+  await calls[0];
+  verifications[1](true);
+  const answers = await Promise.all(calls);
+  assert.ok(answers.every(answer => answer.welcome === true && answer.payment_status === "new"));
+  assert.equal(submissions(), 1);
+});
+
+test("server: a recovery's answer does not clear the faucet backlog", async () => {
+  let answer = { welcome: true, payment_status: "new", queued: 150 };
+  const create = createAdmissionHandler({
+    welcomeEnabled: true, solvedOnce: async () => true, welcome: async () => answer,
+    createChallenge: async level => ({ parameters: { data: { level } } }), now: () => 0,
+  });
+  const ask = async (request, extra, address, retry = false) => {
+    const req = Readable.from([JSON.stringify({ request, ...extra })]);
+    req.headers = { "content-type": "application/json" };
+    req.socket = { remoteAddress: address };
+    const res = { writeHead() {}, end(body) { this.body = JSON.parse(body); } };
+    await create(req, res, retry);
+    return res.body;
+  };
+  assert.equal((await ask("a", {}, "192.0.2.1")).welcome, true);
+  answer = { welcome: true, payment_status: "redelivering", queued: 0 };
+  assert.equal((await ask("a", atLevel(SURGE_LEVEL), "192.0.2.1", true)).welcome, true);
+  assert.equal((await ask("b", {}, "198.51.100.1")).challenge.parameters.data.level, SURGE_LEVEL);
+});
+
+test("server: a full recovery queue is not a backlog of new welcomes", async () => {
+  const { invoke } = handler({ answer: { welcome: false, error: "full", recovery: true } });
+  assert.deepEqual(await invoke("a", {}, "192.0.2.1"), { welcome: false, error: "full" });
+  assert.equal((await invoke("b", {}, "198.51.100.1")).challenge, undefined, "a first welcome is still free");
+  const full = handler({ answer: { welcome: false, error: "full" } });
+  await full.invoke("a", {}, "192.0.2.1");
+  assert.equal((await full.invoke("b", {}, "198.51.100.1")).challenge.parameters.data.level, SURGE_LEVEL);
+});
+
 test("server: admission is rechecked after concurrent verification without expensive KDF timing", async () => {
   const verifications = [];
   const { invoke, submissions } = handler({ solvedOnce: () => new Promise(resolve => verifications.push(resolve)) });

@@ -67,6 +67,34 @@ test("one failed worker fails the solve, and so does the challenge expiring", as
   await assert.rejects(solve({ parameters: { nonce: "test", expiresAt: Date.now() / 1000 + 0.05 } }), /Could not verify/);
   assert.ok(Date.now() - started < 1000);
   assert.ok(terminated > 0);
+  // One already expired starts no worker.
+  workers = 0;
+  globalThis.Worker = class { constructor() { workers++; } postMessage() {} terminate() {} };
+  await assert.rejects(solve({ parameters: { nonce: "test", expiresAt: Date.now() / 1000 - 1 } }), /Could not verify/);
+  assert.equal(workers, 0);
+});
+
+test("a worker that fails to start fails the solve and stops the ones started", async () => {
+  globalThis.CAPTCHA_WORKER_URL = "worker";
+  // At least two workers, so a second one is constructed.
+  const concurrency = Object.getOwnPropertyDescriptor(globalThis.navigator, "hardwareConcurrency");
+  Object.defineProperty(globalThis.navigator, "hardwareConcurrency", { value: 4, configurable: true });
+  let workers = 0, terminated = 0;
+  globalThis.Worker = class {
+    constructor() { if (++workers === 2) throw new Error("no memory for a worker"); }
+    postMessage() {}
+    terminate() { terminated++; }
+  };
+  try {
+    let solving;
+    assert.doesNotThrow(() => { solving = solve({ parameters: { nonce: "test", expiresAt: Date.now() / 1000 + 600 } }); });
+    await assert.rejects(solving, /Could not verify/);
+    assert.equal(workers, 2);
+    assert.equal(terminated, 1, "the worker started before the failure is stopped");
+  } finally {
+    if (concurrency) Object.defineProperty(globalThis.navigator, "hardwareConcurrency", concurrency);
+    else delete globalThis.navigator.hardwareConcurrency;
+  }
 });
 
 test("a welcome whose address is no longer held once its challenge is solved posts no solution", async () => {

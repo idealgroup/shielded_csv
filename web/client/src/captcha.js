@@ -74,15 +74,25 @@ export async function askCreate(solved, request) {
 // a client that has asked for many welcomes is given long ones. Each worker
 // holds a quarter of the counters, so one that fails (out of memory on a
 // small phone, say) fails the solve rather than leaving the rest searching
-// for an answer that may be its.
+// for an answer that may be its, and so does one that cannot be started,
+// stopping those already started. A challenge already expired (one left on
+// the Verify prompt, say) fails at once: the server would refuse its answer.
 export function solve(challenge) {
+  const expiresAt = challenge.parameters?.expiresAt;
+  if (expiresAt !== undefined && expiresAt * 1000 <= Date.now()) return Promise.reject(new Error("Could not verify"));
   const count = Math.min(4, Math.max(1, globalThis.navigator?.hardwareConcurrency || 1));
-  const workers = Array.from({ length: count }, () => new Worker(CAPTCHA_WORKER_URL));
+  const workers = [];
   let expiry;
   return new Promise((resolve, reject) => {
     const fail = () => reject(new Error("Could not verify"));
-    const left = (challenge.parameters?.expiresAt ?? 0) * 1000 - Date.now();
-    if (left > 0) expiry = setTimeout(fail, left);
+    if (expiresAt !== undefined) expiry = setTimeout(fail, expiresAt * 1000 - Date.now());
+    // Built inside the promise, so a worker that cannot be started rejects
+    // it rather than throwing, and `finally` stops the ones that were.
+    try {
+      for (let i = 0; i < count; i++) workers.push(new Worker(CAPTCHA_WORKER_URL));
+    } catch {
+      return fail();
+    }
     workers.forEach((worker, i) => {
       worker.onmessage = ({ data }) => (data?.counter === undefined ? fail() : resolve({ challenge, solution: data }));
       worker.onerror = fail;

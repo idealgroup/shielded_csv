@@ -237,7 +237,7 @@ export function createAdmissionHandler({ welcomeEnabled, solvedOnce, welcome, cr
       ? crypto.createHmac("sha256", addressKey).update(body.request).digest("base64") : null;
     const admitted = () => requestKey && requests.map.has(requestKey);
     const replay = async () => {
-      const { queued, ...answer } = await requests.map.get(requestKey);
+      const { queued, recovery, ...answer } = await requests.map.get(requestKey);
       return json(res, 200, answer);
     };
     if (admitted()) return replay();
@@ -264,12 +264,20 @@ export function createAdmissionHandler({ welcomeEnabled, solvedOnce, welcome, cr
         return json(res, 200, { challenge });
       }
     }
+    // Verification yields, and only its failure looks again above: an
+    // initial request admitted meanwhile shares that result here, so the
+    // listener is asked once for it.
+    if (admitted()) return replay();
     add(keys, 1, now());
     const result = welcome(body?.request);
     if (requestKey && requests.map.size < MAX_REQUESTS) requests.map.set(requestKey, result);
-    const { queued, ...answer } = await result;
-    if (Number.isInteger(queued)) backlog = { queued, at: now() };
-    else if (answer.error === "full") backlog = { queued: Infinity, at: now() };
+    const { queued, recovery, ...answer } = await result;
+    // The backlog is read from a new welcome's answer only: a recovery
+    // states no queue depth (the faucet answers it `queued: 0`), and would
+    // otherwise switch the surge off under a long queue. Nor does a full
+    // recovery queue (`recovery`), which is not the welcome queue.
+    if (answer.payment_status === "new" && Number.isInteger(queued)) backlog = { queued, at: now() };
+    else if (answer.error === "full" && !recovery) backlog = { queued: Infinity, at: now() };
     // Only a new payout counts: a refusal or a recovery pays no coins. With
     // no faucet the admission is the coins (minted in the browser). A request
     // the faucet cannot pay counts all the same, so a client cannot send
