@@ -3871,6 +3871,35 @@ test("real App: Remove contact's first tap counts the open requests, says a pend
   assert.equal(await warning(alice, [ask("c", "cancelled")]), told);
 });
 
+test("real App: a removal that fails shows what it cancelled first, and leaves the page if the contact went all the same", async () => {
+  const ask = (hash, state) => ({ contact: 1, contact_name: "Alice", request: hash, hash, address: hash, amount: 5, memo: "", created: 1_800_000_000, state, changed_at: 1_800_000_000 });
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice]; app.book.sent = [ask("a", "open"), ask("b", "open")];
+  // The first cancellation is sent and saved, the second cannot be.
+  app.wallet.contactBook.remove = async () => {
+    app.book.sent = [ask("a", "cancelled"), ask("b", "open")];
+    throw new Error("contact 1 was not removed: a request sent to it could not be cancelled (the courier is down); try again");
+  };
+  try {
+    await contactsMode(app);
+    await app.click("Alice"); await app.click("Edit Alice");
+    await app.click("Remove contact");
+    assert.match(app.host.querySelector('[role="status"]').textContent, /Your 2 open requests to Alice will be cancelled/);
+    await app.click("Tap again to remove");
+    assert.match(app.host.querySelector('[role="alert"]').textContent, /was not removed/);
+    assert.match(app.host.textContent, /Cancelled/, "the request cancelled first reads so");
+    assert.match(app.host.querySelector('[role="status"]').textContent, /Your open request to Alice will be cancelled/, "the count follows");
+    // Saved though the call failed: the next try finds the contact gone.
+    app.wallet.contactBook.remove = async () => {
+      app.book.contacts = []; app.book.sent = [];
+      throw new Error("the wallet could not be saved");
+    };
+    await app.click("Tap again to remove");
+    assert.equal(app.button("Tap again to remove"), undefined, "the page is left");
+    assert.equal(app.button("Alice"), undefined);
+  } finally { await app.close(); }
+});
+
 test("real App: a contact is renamed and given a courier of its own", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   app.book.contacts = [alice];

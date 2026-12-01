@@ -1881,9 +1881,10 @@ removed. An unknown id, or one already removed, is refused
   removed contact's id (`ReceivedRequest::from`), which no later contact takes:
   `Contacts::is_removed` tells it apart, and the wasm's `contact_name` is null
   for it. One already paid, dismissed or cancelled keeps its state. An open one
-  is dismissed as a dismissal does, so the same request is ignored whoever
-  sends it again (such as a copy in an introduction on the public card), and
-  its entries are deleted from the courier like any settled record's (see
+  is dismissed for that contact alone (`ReceivedRequest::dismissed_by_removal`):
+  the same request another contact sent stays as it stands, open and payable,
+  unlike one the user dismisses, which settles it for everyone. Its entries are
+  deleted from the courier like any settled record's (see
   **Request records**). No decline is sent, and the declines still owed to the
   contact are dropped. None is open any more, so none can be paid or declined
   as a contact's.

@@ -140,6 +140,10 @@ pub struct ReceivedRequest {
     /// the other contact's record does not make one contact look like the
     /// only one that asked.
     pub contested: bool,
+    /// Whether it was dismissed because its contact was removed: settled
+    /// for that contact alone, so the same request another contact sent
+    /// stays as it stands.
+    pub dismissed_by_removal: bool,
 }
 
 impl ReceivedRequest {
@@ -165,7 +169,11 @@ impl ReceivedRequest {
     }
 
     fn settles_for_everyone(&self) -> bool {
-        matches!(self.state, RequestState::Paid | RequestState::Dismissed)
+        match self.state {
+            RequestState::Paid => true,
+            RequestState::Dismissed => !self.dismissed_by_removal,
+            _ => false,
+        }
     }
 }
 
@@ -594,9 +602,10 @@ impl Contacts {
     /// Remove contact `id` at `at`, whose mailboxes are collected at
     /// `couriers`: they stay collected there for good, as mailboxes kept for
     /// no one. The records of the requests it sent stay, under its id, which
-    /// no later contact takes: the open ones are dismissed, owing no decline,
-    /// and their entries are to be deleted ([`Self::settled_arrivals`]); a
-    /// decline still owed is dropped. Whether there was such a contact.
+    /// no later contact takes: the open ones are dismissed for that contact
+    /// alone, owing no decline, and their entries are to be deleted
+    /// ([`Self::settled_arrivals`]); a decline still owed is dropped. The
+    /// same request another contact sent stays as it stands. Whether there was such a contact.
     pub(crate) fn remove(&mut self, id: ContactId, couriers: Vec<String>, at: u64) -> bool {
         let Some(position) = self.contacts.iter().position(|c| c.id == id) else {
             return false;
@@ -610,8 +619,11 @@ impl Contacts {
             couriers,
         });
         for r in self.received.iter_mut().filter(|r| r.from == id) {
-            r.state
-                .settle(&mut r.changed_at, RequestState::Dismissed, at);
+            if r.state
+                .settle(&mut r.changed_at, RequestState::Dismissed, at)
+            {
+                r.dismissed_by_removal = true;
+            }
             r.decline_due = false;
         }
         self.compact();
@@ -891,6 +903,7 @@ impl Contacts {
             state: RequestState::Open,
             decline_due: false,
             contested,
+            dismissed_by_removal: false,
         });
         true
     }
@@ -1089,7 +1102,7 @@ impl Contacts {
             RequestState::Dismissed if r.decline_due => {
                 self.is_dismissed(&r.hash) && self.keeps_decline(r.id())
             }
-            RequestState::Paid | RequestState::Dismissed => self.is_dismissed(&r.hash),
+            _ if r.settles_for_everyone() => self.is_dismissed(&r.hash),
             _ => self.is_tombstoned(&r.hash, r.from),
         }) && saved.tombstones.iter().all(|hash| self.is_dismissed(hash))
             // So do the requests dismissed with an introduction, by its card:
@@ -1327,8 +1340,9 @@ mod tests {
 
     /// A removed contact's mailboxes keep their couriers, a copy without it
     /// is a later state of one with it, and the records of its requests
-    /// stay under its id: the open one dismissed, the decline owed dropped,
-    /// their entries to be deleted.
+    /// stay under its id: the open one dismissed for it alone, the decline
+    /// owed dropped, their entries to be deleted. Another contact's record of
+    /// the same request stays open.
     #[test]
     fn a_removed_contact_keeps_its_mailboxes() {
         let mut contacts = Contacts::default();
@@ -1336,10 +1350,12 @@ mod tests {
         let open = take(&mut contacts, 7, id, 3);
         let cancelled = take(&mut contacts, 8, id, 3);
         let declined = take(&mut contacts, 9, id, 3);
+        let carol = contacts.add("carol".into(), card(2), 4, false, 0, None);
+        assert_eq!(take(&mut contacts, 7, carol, 4), open);
         assert!(contacts.cancelled(id, cancelled, 1));
         assert_eq!(contacts.dismissed(declined, 2), [id]);
         let saved = contacts.clone();
-        assert!(!contacts.remove(id + 1, Vec::new(), 5));
+        assert!(!contacts.remove(carol + 1, Vec::new(), 5));
         assert!(contacts.remove(id, vec!["http://courier.test".into()], 5));
         assert!(contacts.is_removed(id) && contacts.get(id).is_none());
         assert_eq!(contacts.role(3), Role::Other);
@@ -1356,30 +1372,35 @@ mod tests {
                 (id, RequestState::Dismissed, 5, false),
                 (id, RequestState::Cancelled, 1, false),
                 (id, RequestState::Dismissed, 2, false),
+                (carol, RequestState::Open, 7, false),
             ]
         );
         assert!(contacts.declines_due().is_empty());
         assert_eq!(contacts.settled_arrivals().len(), 3);
-        assert!(contacts.is_dismissed(&open) && !contacts.is_dismissed(&cancelled));
+        // Removed, the contact's requests are settled for it alone: Carol's
+        // record of the same request stays open, and is taken if she sends it
+        // again. One this wallet dismissed itself stays dismissed for all.
+        assert!(contacts.is_tombstoned(&open, id) && !contacts.is_tombstoned(&open, carol));
+        assert!(!contacts.is_dismissed(&open) && contacts.is_dismissed(&declined));
         assert!(contacts.is_tombstoned(&cancelled, id));
         assert!(contacts.preserves_rotations(&saved));
         assert!(contacts.preserves_requests(&saved));
         assert!(!saved.preserves_rotations(&contacts));
         // The next contact does not take its id.
-        assert_ne!(contacts.add("eve".into(), card(5), 4, false, 0, None), id);
+        assert_ne!(contacts.add("eve".into(), card(5), 5, false, 0, None), id);
         // A keyfile's records and removed contacts name ids and addresses it
         // gave out.
-        assert!(contacts.valid_requests(5) && contacts.valid_removed(5));
+        assert!(contacts.valid_requests(6) && contacts.valid_removed(6));
         assert!(!contacts.valid_removed(3));
         let mut reused = contacts.clone();
         reused.removed[0].id = reused.next_id;
-        assert!(!reused.valid_removed(5));
+        assert!(!reused.valid_removed(6));
         let mut twice = contacts.clone();
         twice.removed.push(twice.removed[0].clone());
-        assert!(!twice.valid_removed(5));
+        assert!(!twice.valid_removed(6));
         let mut live = contacts.clone();
         live.removed[0].id = live.contacts[0].id;
-        assert!(!live.valid_removed(5));
+        assert!(!live.valid_removed(6));
     }
 
     #[test]

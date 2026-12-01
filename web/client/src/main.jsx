@@ -1612,6 +1612,12 @@ function ContactDetail({ contact, contacts, sent, courier, nameField, actions, o
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [removing, setRemoving] = useState(false);
+  // Once a removal was tried, a contact the wallet no longer has (its
+  // removal saved though the call failed) leaves the page.
+  const tried = useRef(false);
+  useEffect(() => {
+    if (tried.current && !contacts.some((c) => c.id === contact.id)) onBack();
+  }, [contacts]);
   const run = async (action, fallback) => {
     setBusy(true);
     setError("");
@@ -1636,6 +1642,7 @@ function ContactDetail({ contact, contacts, sent, courier, nameField, actions, o
   const reachable = !contact.pending && !!contact.card_courier;
   const remove = () => {
     if (!removing) return setRemoving(true);
+    tried.current = true;
     run(async () => {
       await actions.removeContact(contact.id);
       onBack();
@@ -7068,7 +7075,16 @@ export function App() {
       rotatePublicCard: async () => { await opened; return contactBook.rotatePublicCard(view); },
       addContact: act(contactBook.add),
       rename: act(contactBook.rename),
-      removeContact: act(contactBook.remove),
+      // A removal that fails may have cancelled some of the requests first,
+      // or have been saved all the same: the screen is refreshed either way.
+      removeContact: async (id) => {
+        await opened;
+        try {
+          return await contactBook.remove(view, id);
+        } finally {
+          await refreshRef.current?.();
+        }
+      },
       acceptIntroduction: act(contactBook.acceptIntroduction),
       dismissIntroduction: act(contactBook.dismissIntroduction),
       sendRequest: act(contactBook.sendRequest),

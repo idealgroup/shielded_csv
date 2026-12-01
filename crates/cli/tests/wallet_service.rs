@@ -11495,7 +11495,7 @@ async fn removing_a_contact_cancels_what_it_was_asked_and_keeps_its_requests() {
     assert!(envelopes(&courier, &mine).is_empty());
     assert!(alice.requests().is_empty());
     assert!(alice.sent_requests().is_empty());
-    // His requests stay, under his id; the open one is dismissed for good.
+    // His requests stay, under his id; the open one is dismissed for him.
     let kept = [
         RequestState::Paid,
         RequestState::Dismissed,
@@ -11510,7 +11510,9 @@ async fn removing_a_contact_cancels_what_it_was_asked_and_keeps_its_requests() {
             .iter()
             .all(|r| r.from == alices_id)
     );
-    assert!(alice.wallet().contacts().is_dismissed(&open));
+    // Settled for Bob alone: not dismissed for anyone else who sends it.
+    let contacts = alice.wallet().contacts();
+    assert!(contacts.is_tombstoned(&open, alices_id) && !contacts.is_dismissed(&open));
     let reopened = open_saved_wallet(network.clone(), &alice.wallet().to_keyfile()).await;
     assert_eq!(states(&reopened), kept);
     assert!(reopened.wallet().contacts().is_removed(alices_id));

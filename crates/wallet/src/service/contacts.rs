@@ -198,7 +198,8 @@ impl<P: AccountProver> WalletService<P> {
     /// anonymous one: its attribution is no longer checked, and any other
     /// message there no longer opens. The requests it sent stay in
     /// [`Self::received_requests`], under its id: the open ones are
-    /// dismissed, undeclined, and their entries deleted from the courier. A
+    /// dismissed for it alone, undeclined, and their entries deleted from
+    /// the courier; the same request another contact sent stays open. A
     /// card rotation still awaiting its acknowledgement, the declines and
     /// the update owed are dropped.
     pub async fn remove_contact(&mut self, id: ContactId) -> Result<RemovedContact, Error> {
