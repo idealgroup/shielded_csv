@@ -1892,8 +1892,12 @@ const PANE_TOP = 100;
 
 const SEND_ORDER = { amount: -1, rail: -1, to: 0, pad: 1, scan: 2, unlock: 2, link: 3 };
 
-// The first row of Send's box while a payee is read.
+// What Send's slide says while a payee is read (the contacts' first row
+// while one picked there is).
 const READING_MESSAGE = { key: "reading", text: "Reading request…" };
+// How long a reason stays in Send's slide (`said`): a second, and the time
+// to read it, three at most.
+const sayFor = (text) => Math.min(3000, 1000 + 40 * text.length);
 
 // Filtering a draft keeps its selected survivor, or the next surviving
 // payment when that selection was removed. An empty draft starts afresh.
@@ -1929,11 +1933,11 @@ function undecideSendDraft(saved) {
 // room: a row for each payment, its name and amount and its Remove, the one
 // on the pad in bold with its switch under it, a tap putting another there.
 // The box's foot holds + (every contact, with Scan and Paste and Back under
-// them, in the place of the box and the pad), and with several payees their
-// Total; the slide pays them all on one sigil. What a read or a refusal
-// says is the box's first row (on the landing, a box of its own over the
-// buttons). The frame's settings toggle (told with `onToggles`) puts the
-// settings in the card's place: whether a payment to a payee that is no
+// them, in the place of the box and the pad), and their Total; the slide
+// pays them all on one sigil. What a read or a refusal says fades in over
+// the slide's label for a moment, the layout above it unmoved (`said`).
+// The frame's settings toggle (told with `onToggles`) puts the settings in
+// the card's place: whether a payment to a payee that is no
 // contact carries this wallet's card.
 // The payments scheduled when Send last closed (`draft`, a ref the App
 // keeps) come back, unless Send opens with a request of its own.
@@ -2132,7 +2136,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const [shareCard, setShareCard] = useState(null);
   const [settings, setSettings] = useState(false);
   // The payees over the whole card in place of the pad (the Total row's
-  // expand button), Back under them.
+  // expand button), Close extended view under them, the only way back: a
+  // tap on a row there puts it on the pad and leaves them expanded.
   const [queueOpen, setQueueOpen] = useState(false);
   // Read again whenever the pad or Send's settings open: the setting may
   // change in another tab. The pad sends what its
@@ -2623,8 +2628,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   };
   // Paste: what the clipboard holds is read as a payee at once, never in a
   // field or another view: an empty or unreadable clipboard, a request that
-  // does not read, or a list with entries that do not, says so in the top
-  // box. (A withdrawal's destination still opens its field.)
+  // does not read, or a list with entries that do not, says so in the
+  // slide. (A withdrawal's destination still opens its field.)
   const paste = async () => {
     if (mode === "amount") entryAmount.current = amount.sats;
     cancelRead();
@@ -2899,7 +2904,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       else if (seen.has(row.recipient.address)) errors.push({ entry: row.line, message: "Duplicate recipient" });
       else seen.add(row.recipient.address);
     }
-    // A list with entries that do not read says which, in the top box, and
+    // A list with entries that do not read says which, in the slide, and
     // adds none of it.
     if (errors.length) {
       setRecipientError(errors.map(({ entry, message }) => `Entry ${entry}: ${message}`).join(" · "));
@@ -3513,6 +3518,30 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // Everyone still at ₿ 0, the pad's payee by what the pad holds.
   const unpriced = !start.withdraw && mode === "pad" ? listed.filter((p) => !(p.i === at ? sats : p.amount)).map(label) : [];
 
+  // A refusal Queue answers, on the pad: it stays the payees' first row,
+  // with Queue it beside it.
+  const queueable = mode === "pad" && !!sendError && queueOffer?.error === sendError;
+  // What a read or a refusal says, in the slide's label: it fades in over
+  // the label, stays a moment (`sayFor`) and is gone, nothing above it
+  // moving. Not where a choice goes with it, which keeps a box: a used
+  // Bitcoin address's warning (over the landing's buttons, its two choices
+  // under it), a refusal Queue answers, Tip on X's (it has no slide; the
+  // first row of Gift's box) or the contacts' (their first row); nor in
+  // Activity, where Withdraw says it on its pages.
+  const said = !inActivity && ["amount", "pad"].includes(mode === "scan" ? scanFrom.current : mode) && !reuseChoice && !queueable && !(giftReview && giftKind === "tip")
+    ? recipientError || sendError
+    : "";
+  useEffect(() => {
+    if (!said) return;
+    const gone = setTimeout(() => {
+      setRecipientError("");
+      setSendError("");
+    }, sayFor(said));
+    return () => clearTimeout(gone);
+  }, [said]);
+  // While a payee is read the slide says so, for as long as it is read.
+  const slideMessage = inActivity ? null : said ? { key: said, text: sentence(said), error: true } : reading && !giftReview ? READING_MESSAGE : null;
+
   const sendSlider = (
     <SlideToConfirm
       key={slideTerms}
@@ -3522,6 +3551,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       onConfirm={confirm}
       label={unpriced.length ? `Enter an amount for ${unpriced.join(", ")}` : many ? `Slide to send ${payments.length} payments` : recipient?.lightning ? "Slide to pay" : recipient?.withdraw ? "Slide to withdraw" : "Slide to send"}
       confirmedLabel="Sending"
+      message={slideMessage}
     />
   );
   // A refusal of the payment on the pad, with Queue it where Queue answers it.
@@ -3536,9 +3566,9 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     : null;
   const paymentError = <CardMessage message={refusal} />;
 
-  // What a read or a refusal says, as the first row of the box the payee is
-  // chosen in (on the landing, a box of its own over the buttons), with a
-  // used Bitcoin address's two choices under it.
+  // What a read or a refusal says, as the first row of the contacts and of
+  // Tip on X's box, and over the landing's buttons a used Bitcoin address's
+  // warning with its two choices under it.
   const chosen = recipientError || sendError;
   const choiceMessage = chosen
     ? { key: chosen, text: sentence(chosen), error: true, onDismiss: () => { setRecipientError(""); setSendError(""); } }
@@ -3563,18 +3593,17 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // The payments, a row for each: its name and amount, and its Remove at the
   // end. The one on the pad is bold, with its Tell or Attach switch under
   // it where one applies; a tap on another puts that one on the pad. At the
-  // foot, + adds a payee (none beside a withdrawal), and with several payees
-  // the Total sits beside it.
+  // foot, + adds a payee (none beside a withdrawal), the Total beside it.
   const payees = (
     <div data-payees className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
-      <CardMessage message={refusal ?? (reading ? READING_MESSAGE : null)} />
+      <CardMessage message={queueable ? refusal : null} />
       <ul className="no-scrollbar min-h-0 flex-1 overflow-y-auto" inert={submitting || undefined}>
         {listed.map((p) => {
           const onPad = p.i === at;
           return (
             <li key={p.id} ref={onPad ? (el) => el?.scrollIntoView?.({ block: "nearest" }) : undefined} className="border-b border-black dark:border-white">
               <div className="flex items-center gap-1 pl-3.5 pr-1">
-                <button type="button" onClick={() => { pick(p.i); setQueueOpen(false); }} aria-label={`Payment to ${label(p)}`} aria-current={onPad ? "true" : undefined}
+                <button type="button" onClick={() => pick(p.i)} aria-label={`Payment to ${label(p)}`} aria-current={onPad ? "true" : undefined}
                   className={`${rowButton} min-h-[50px] min-w-0 flex-1 py-1.5 ${onPad ? "font-bold" : "font-medium"}`} style={tapStyle}>
                   <span className="min-w-0 flex-1 truncate text-[14px]">{label(p)}</span>
                   {paidAmount(onPad ? sats : p.amount)}
@@ -3621,7 +3650,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const whoButton = "h-full! w-full gap-2! text-[14px]! font-semibold!";
   const landing = giftReview ? (
     <div data-payees className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
-      {choiceRows}
+      {giftKind === "tip" && choiceRows}
       <div className="flex shrink-0 items-center gap-3 border-b border-black py-1.5 pl-3.5 pr-1.5 dark:border-white">
         <span className="min-w-0 flex-1 truncate text-[14px] font-bold">{giftKind === "tip" ? "Tip on X" : "Gift link"}</span>
         {closeGift}
@@ -3629,7 +3658,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     </div>
   ) : (
     <>
-      {choiceMessage && <div className="shrink-0 overflow-hidden rounded-[12px] border border-black dark:border-white"><div className="-mb-px">{choiceRows}</div></div>}
+      {reuseChoice && <div className="shrink-0 overflow-hidden rounded-[12px] border border-black dark:border-white"><div className="-mb-px">{choiceRows}</div></div>}
       <div className="grid min-h-0 flex-1 grid-cols-2 gap-2 [@media(max-height:600px)]:grid-cols-4">
         <div ref={giftButton} className="contents">
           <PressDepth onClick={openGift} disabled={replaced} wrapperClassName="h-full min-h-0" className={whoButton}>
@@ -3797,12 +3826,12 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
           {/* On Tip on X entering the handle is the confirmation
               (`enterTip`): the row is the handle's field. */}
           {giftKind !== "tip" && (
-            <SlideToConfirm key={`gift-link-${giftReview.amount}`} onConfirm={makeGift} disabled={replaced || giftFunding || !giftReview.amount} label="Slide to fund gift" confirmedLabel="Funding" className="w-full" />
+            <SlideToConfirm key={`gift-link-${giftReview.amount}`} onConfirm={makeGift} disabled={replaced || giftFunding || !giftReview.amount} label="Slide to fund gift" confirmedLabel="Funding" message={slideMessage} className="w-full" />
           )}
         </GiftActions>
         </div>
       ) : (
-        <SlideToConfirm disabled onConfirm={() => false} label="Choose who to pay" confirmedLabel="Sending" />
+        <SlideToConfirm disabled onConfirm={() => false} label="Choose who to pay" confirmedLabel="Sending" message={slideMessage} />
       )}
     </div>
   );
@@ -4959,7 +4988,9 @@ const NAMED_VIEWS = ["add", "intro", "contact"];
 // first while it has something to pay and last otherwise, a contact too, with
 // no Edit; its Request opens the faucet's page in a new tab instead of making
 // a request. With `onPick` (Send, choosing a payee) a tap picks the contact
-// at once, the faucet's pays its request, and the list ends in no +. `message` is
+// at once, the faucet's pays its request, and the list ends in no +; a row
+// names no courier there (nor that a contact has none, which only requests
+// need), only its open requests or that it is still pending. `message` is
 // the card's first row; a view's own takes its place while it shows.
 // `allContacts`: every contact, which the form checks a new name against.
 function ContactRows({ contacts, allContacts, inline = false, bottomDivider = false, introductions: all = [], sent = [], empty, faucet, message, panel, onPanel, nameField, actions, onSend, onRequest, onPick, onRequestPick }) {
@@ -4993,7 +5024,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
         style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}
       >
         <span className="w-full truncate text-[14px] font-medium">{title}</span>
-        <span className="w-full truncate text-[12px]">{meta}</span>
+        {meta && <span className="w-full truncate text-[12px]">{meta}</span>}
       </button>
     </li>
   );
@@ -5085,7 +5116,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
       <ul className={`relative ${bottomDivider ? "border-current not-empty:border-b" : ""}`}>
         <AnimatePresence initial={false}>
           {faucet?.first && faucetRow}
-          {contacts.map((c) => onRequestPick ? picked(c.id, c.name, c.card_courier ? hostOf(c.card_courier) : "Pays directly only: no requests", c.card_courier && (() => onRequestPick(c))) : onPick ? picked(c.id, c.name, !c.card_courier ? "Pays directly only: no requests" : openTo(c) ? `${openTo(c)} open request${openTo(c) === 1 ? "" : "s"}` : c.pending ? "Added" : hostOf(c.card_courier), () => onPick(c)) : (
+          {contacts.map((c) => onRequestPick ? picked(c.id, c.name, c.card_courier ? hostOf(c.card_courier) : "Pays directly only: no requests", c.card_courier && (() => onRequestPick(c))) : onPick ? picked(c.id, c.name, openTo(c) ? `${openTo(c)} open request${openTo(c) === 1 ? "" : "s"}` : c.pending ? "Added" : null, () => onPick(c)) : (
             <HistoryRow
               key={c.id}
               title={c.name}

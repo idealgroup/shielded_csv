@@ -9,6 +9,7 @@ import {
   useState,
 } from "react";
 import {
+  AnimatePresence,
   animate,
   motion,
   useMotionValue,
@@ -209,6 +210,11 @@ function CheckIcon() {
   );
 }
 
+// A message the label gives way to while it is passed (`key` names it, so
+// a new one fades in over the last); in red for an error. The control's
+// owner decides how long it stays.
+export type SlideMessage = { key: string | number; text: string; error?: boolean };
+
 export type SlideToConfirmProps = {
   onConfirm: () => void | boolean;
   label?: string;
@@ -216,6 +222,7 @@ export type SlideToConfirmProps = {
   threshold?: number;
   resetAfter?: number;
   disabled?: boolean;
+  message?: SlideMessage | null;
   className?: string;
 };
 
@@ -226,6 +233,7 @@ export function SlideToConfirm({
   threshold = THRESHOLD,
   resetAfter = 0,
   disabled = false,
+  message = null,
   className = "",
 }: SlideToConfirmProps) {
   const { trackRef, knobProps, fill, fillShown, hint, confirmed } = useSlideToConfirm({
@@ -242,85 +250,119 @@ export function SlideToConfirm({
   const fade = reduced ? INSTANT : CROSSFADE;
 
   return (
-    <div
-      ref={trackRef}
-      onFocusCapture={(event) => setRinged(event.timeStamp - tabbedAt < 100)}
-      onBlurCapture={() => setRinged(false)}
-      className={`relative h-[52px] w-full select-none overflow-hidden rounded-[14px] border border-black bg-white p-1 shadow-[inset_0_1px_2px_rgba(28,25,23,0.07)] transition-[border-color,box-shadow] duration-150 dark:border-white dark:bg-black dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.4)] ${
-        ringed ? "ring-2 ring-black dark:ring-white" : ""
-      } ${
-        disabled ? "opacity-50" : ""
-      } ${className}`}
-    >
-      <motion.div
-        aria-hidden
-        style={{ x: fill, opacity: fillShown }}
-        className="absolute inset-0 rounded-[13px] bg-black dark:bg-white"
-      />
+    <div className={`relative w-full ${className}`}>
+      <div
+        ref={trackRef}
+        onFocusCapture={(event) => setRinged(event.timeStamp - tabbedAt < 100)}
+        onBlurCapture={() => setRinged(false)}
+        className={`relative h-[52px] w-full select-none overflow-hidden rounded-[14px] border border-black bg-white p-1 shadow-[inset_0_1px_2px_rgba(28,25,23,0.07)] transition-[border-color,box-shadow] duration-150 dark:border-white dark:bg-black dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.4)] ${
+          ringed ? "ring-2 ring-black dark:ring-white" : ""
+        } ${
+          disabled ? "opacity-50" : ""
+        }`}
+      >
+        <motion.div
+          aria-hidden
+          style={{ x: fill, opacity: fillShown }}
+          className="absolute inset-0 rounded-[13px] bg-black dark:bg-white"
+        />
 
+        <span
+          aria-hidden
+          className="pointer-events-none absolute inset-0 grid place-items-center whitespace-nowrap px-14 text-[13px] font-medium"
+        >
+          <motion.span
+            initial={false}
+            animate={{ opacity: confirmed || message ? 0 : 1 }}
+            transition={fade}
+            className="col-start-1 row-start-1 min-w-0 max-w-full"
+          >
+            <motion.span
+              style={{ opacity: hint }}
+              className="block truncate text-black dark:text-white"
+            >
+              {label}
+            </motion.span>
+          </motion.span>
+          <motion.span
+            initial={false}
+            animate={{ opacity: confirmed ? 1 : 0 }}
+            transition={fade}
+            className="col-start-1 row-start-1 text-white dark:text-black"
+          >
+            {confirmedLabel}
+          </motion.span>
+        </span>
+
+        <motion.button
+          {...knobProps}
+          aria-describedby={hintId}
+          className={`relative z-10 grid h-full place-items-center rounded-[10px] border-2 border-white bg-black text-white outline-none dark:border-black dark:bg-white dark:text-black ${
+            disabled || confirmed
+              ? "cursor-default"
+              : "cursor-grab active:cursor-grabbing"
+          }`}
+        >
+          <motion.span
+            aria-hidden
+            initial={false}
+            animate={{ opacity: confirmed ? 0 : 1 }}
+            transition={fade}
+            className="col-start-1 row-start-1 grid"
+          >
+            <ArrowIcon />
+          </motion.span>
+          <motion.span
+            aria-hidden
+            initial={false}
+            animate={{ opacity: confirmed ? 1 : 0 }}
+            transition={fade}
+            className="col-start-1 row-start-1 grid"
+          >
+            <CheckIcon />
+          </motion.span>
+        </motion.button>
+
+        <span id={hintId} className="sr-only">
+          Slide right to confirm, or hold Enter or Space. Releasing early
+          cancels and nothing happens.
+        </span>
+
+        <span role="status" aria-live="polite" className="sr-only">
+          {confirmed ? confirmedLabel : message && !message.error ? message.text : ""}
+        </span>
+        <span role="alert" className="sr-only">
+          {!confirmed && message?.error ? message.text : ""}
+        </span>
+      </div>
+
+      {/* The message over the label, outside the track, so a greyed slide
+          still says it in full. */}
       <span
         aria-hidden
         className="pointer-events-none absolute inset-0 grid place-items-center whitespace-nowrap px-14 text-[13px] font-medium"
       >
-        <motion.span
-          initial={false}
-          animate={{ opacity: confirmed ? 0 : 1 }}
-          transition={fade}
-          className="col-start-1 row-start-1 min-w-0 max-w-full"
-        >
-          <motion.span
-            style={{ opacity: hint }}
-            className="block truncate text-black dark:text-white"
-          >
-            {label}
-          </motion.span>
-        </motion.span>
-        <motion.span
-          initial={false}
-          animate={{ opacity: confirmed ? 1 : 0 }}
-          transition={fade}
-          className="col-start-1 row-start-1 text-white dark:text-black"
-        >
-          {confirmedLabel}
-        </motion.span>
-      </span>
-
-      <motion.button
-        {...knobProps}
-        aria-describedby={hintId}
-        className={`relative z-10 grid h-full place-items-center rounded-[10px] border-2 border-white bg-black text-white outline-none dark:border-black dark:bg-white dark:text-black ${
-          disabled || confirmed
-            ? "cursor-default"
-            : "cursor-grab active:cursor-grabbing"
-        }`}
-      >
-        <motion.span
-          aria-hidden
-          initial={false}
-          animate={{ opacity: confirmed ? 0 : 1 }}
-          transition={fade}
-          className="col-start-1 row-start-1 grid"
-        >
-          <ArrowIcon />
-        </motion.span>
-        <motion.span
-          aria-hidden
-          initial={false}
-          animate={{ opacity: confirmed ? 1 : 0 }}
-          transition={fade}
-          className="col-start-1 row-start-1 grid"
-        >
-          <CheckIcon />
-        </motion.span>
-      </motion.button>
-
-      <span id={hintId} className="sr-only">
-        Slide right to confirm, or hold Enter or Space. Releasing early
-        cancels and nothing happens.
-      </span>
-
-      <span role="status" aria-live="polite" className="sr-only">
-        {confirmed ? confirmedLabel : ""}
+        <AnimatePresence initial={false}>
+          {message && !confirmed && (
+            <motion.span
+              key={message.key}
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={fade}
+              className="col-start-1 row-start-1 min-w-0 max-w-full"
+            >
+              <motion.span
+                style={{ opacity: hint }}
+                className={`block truncate ${
+                  message.error ? "text-red-600 dark:text-red-400" : "text-black dark:text-white"
+                }`}
+              >
+                {message.text}
+              </motion.span>
+            </motion.span>
+          )}
+        </AnimatePresence>
       </span>
     </div>
   );

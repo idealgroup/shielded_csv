@@ -150,13 +150,17 @@ async function harness({ props = {}, book = defaultBook, requested = [], shareCa
       if (name.includes("floating-label")) return { FloatingLabelInput: ({ label, value, onChange, inputRef }) => React.createElement("input", { "aria-label": label, value, ref: inputRef, onChange: event => onChange(event.target.value) }) };
       // An option of a segmented control is a button "<label>: <option>".
       if (name.includes("segmented-control")) return { SegmentedControl: ({ label, options, onValueChange }) => React.createElement(React.Fragment, null, ...options.map(option => React.createElement("button", { key: option.value, type: "button", "aria-label": `${label}: ${option.label}`, onClick: () => onValueChange(option.value) }))) };
-      if (name.includes("slide-to-confirm")) return { SlideToConfirm: ({ onConfirm, label, confirmedLabel, disabled }) => {
+      if (name.includes("slide-to-confirm")) return { SlideToConfirm: ({ onConfirm, label, confirmedLabel, disabled, message }) => {
         // As the real control does, keep the last handler it was rendered
         // with: `release` is a drag let go, which the motion library still
         // reports to a control that has been unmounted.
         const latest = React.useRef(onConfirm);
         latest.current = onConfirm;
-        return React.createElement("button", { ref: node => { if (node) node.release = () => latest.current(); }, onClick: onConfirm, disabled, "data-confirmed-label": confirmedLabel }, label);
+        // A message over the label (`data-slide-message`), announced as
+        // the real control does: an error as an alert.
+        return React.createElement("div", { "data-slide": "" },
+          React.createElement("button", { ref: node => { if (node) node.release = () => latest.current(); }, onClick: onConfirm, disabled, "data-confirmed-label": confirmedLabel }, label),
+          message && React.createElement("span", { role: message.error ? "alert" : "status", "data-slide-message": "" }, message.text));
       } };
       if (name === "./motion.jsx") return { FADE: { exit: {} }, Fade: element("div"), Slide: element("div"), Swap: element("span"), Collapse: wrapper };
       if (name === "./shell.jsx") return { ...shellActions(React), EmptyState: wrapper, formatBtc: amount => `₿ ${amount}`, useFit: () => () => {}, Balance: ({ balance }) => React.createElement("p", null, `Balance ${balance}`) };
@@ -207,9 +211,11 @@ async function harness({ props = {}, book = defaultBook, requested = [], shareCa
         ?? (change ? this.buttons(`Payment to ${change[1]}`)[0] : undefined);
     },
     async pay(name) { await this.click(`Pay ${name}`); },
-    // What the box the payee is chosen in says, over the landing's buttons
-    // or the contacts.
+    // What Send says: in the slide's label, or the first row of the box a
+    // choice goes with (the contacts, a used address's warning).
     message() { return host.querySelector('[role="alert"]')?.textContent; },
+    // The message in the slide's label, if one shows.
+    slideMessage() { return host.querySelector("[data-slide-message]")?.textContent; },
     // Whether a request or destination field is open.
     field() { return host.querySelector("textarea, input"); },
     // The payees' rows, each with its amount at its end.
@@ -330,24 +336,29 @@ test("Send: a payee may wait at ₿ 0 while another is added or put on the pad; 
   } finally { await app.close(); }
 });
 
-test("Send: the Total row shows every payee over the whole card, Back or a row's tap giving the pad back", async () => {
+test("Send: the Total row shows every payee over the whole card, a row's tap putting it on the pad and only Close extended view giving the pad back", async () => {
   const app = await harness({ clipboard: async () => "alice\nbob", parseRequest: async value => invoice(value) });
   try {
     await app.pasteFromClipboard();
     assert.ok(app.button("Delete"), "the pad");
     await app.click("Show all payees");
-    assert.equal(app.button("Show the pad").getAttribute("aria-pressed"), "true");
+    assert.ok(!app.button("Show all payees"), "expanded, the Total row has no expand button");
     assert.equal(app.rows().length, 2, "the payees stay listed");
     assert.ok(!app.button("Delete"), "no keypad");
     assert.ok(!app.host.textContent.includes("Enter an amount"), "no slide");
-    await app.click("Back to the pad");
-    assert.ok(app.button("Delete"), "Back gives the pad back");
-    assert.ok(!app.button("Back to the pad"));
+    assert.ok(!app.button("Back to the pad"), "no Back by that name any more");
+    await app.click("Close extended view");
+    assert.ok(app.button("Delete"), "Close extended view gives the pad back");
+    assert.ok(!app.button("Close extended view"));
+    assert.ok(app.button("Show all payees"));
     await app.click("Show all payees");
     await app.click("Change the payment to Alice");
     assert.equal(app.button("Payment to Alice").getAttribute("aria-current"), "true", "the row tapped is on the pad");
-    assert.ok(app.button("Delete"), "and the pad shows");
-    assert.ok(!app.button("Back to the pad"));
+    assert.ok(app.button("Close extended view"), "and the payees stay expanded");
+    assert.ok(!app.button("Delete"), "with no keypad");
+    await app.click("Close extended view");
+    assert.ok(app.button("Delete"), "the pad, Alice on it");
+    assert.equal(app.button("Payment to Alice").getAttribute("aria-current"), "true");
   } finally { await app.close(); }
 });
 
@@ -363,7 +374,7 @@ test("Send: a contact's address under another mailbox is not named as the contac
   } finally { await app.close(); }
 });
 
-test("Send: a pasted list's errors name its original entries in the top box, and leave existing payments intact", async () => {
+test("Send: a pasted list's errors from + name its original entries in the contacts' first row, and leave existing payments intact", async () => {
   const source = "alice-wrapped\n\nbob\nhttps://wallet.test/?pay-link#secret\nscsv:BOB\nnot-a-request";
   const app = await harness({
     clipboard: async () => source,
@@ -563,7 +574,7 @@ for (const [kind, next] of [
   });
 }
 
-test("Send: a mistyped request after a Bitcoin URI is named in the top box", async () => {
+test("Send: a mistyped request after a Bitcoin URI is named in the slide", async () => {
   const app = await harness({
     clipboard: async () => "bitcoin:bc1-target?label=Alice,scsv:bad-request",
     withdrawals: { available: true, isAddress: async value => value === "bc1-target" },
@@ -591,7 +602,7 @@ test("Send: a gift fragment after a Bitcoin URI does not take over the paste", a
   } finally { await app.close(); }
 });
 
-test("Send: an invoice the parser refuses after a Bitcoin URI is named in the top box", async () => {
+test("Send: an invoice the parser refuses after a Bitcoin URI is named in the slide", async () => {
   const expired = `lnbc10u1p${"q".repeat(120)}`;
   const app = await harness({
     clipboard: async () => `bitcoin:bc1-target?label=Alice,${expired}`,
@@ -630,13 +641,13 @@ test("Send: a recipient added again after a pasted list is refused at the slide"
   } finally { await app.close(); }
 });
 
-test("Send: a pasted list none of whose entries read, then one of them alone, is said in the top box", async () => {
+test("Send: a pasted list none of whose entries read, then one of them alone, is said in the slide", async () => {
   const app = await harness({ clipboard: async () => "not-a-request\nalso-not" });
   try {
     await app.pasteFromClipboard();
-    assert.equal(app.message(), "Entry 1: Use a Glass payment request · Entry 2: Use a Glass payment request");
+    assert.equal(app.slideMessage(), "Entry 1: Use a Glass payment request · Entry 2: Use a Glass payment request");
     await app.type("not-a-request");
-    assert.equal(app.message(), "Not a payment request");
+    assert.equal(app.slideMessage(), "Not a payment request");
     assert.ok(!app.field(), "Paste opens no field");
     assert.ok(app.button("Paste"), "the landing stays, to paste again");
   } finally { await app.close(); }
@@ -713,11 +724,11 @@ for (const [kind, clipboard, said] of [
   ["an empty", async () => "  \n", "Nothing to paste: copy a payment request first"],
   ["an unreadable", async () => { throw new Error("Clipboard unavailable"); }, "Could not read the clipboard"],
 ]) {
-  test(`Send: Paste from ${kind} clipboard says so in the top box and opens no field`, async () => {
+  test(`Send: Paste from ${kind} clipboard says so in the slide (from +, the contacts' first row) and opens no field`, async () => {
     const app = await harness({ clipboard });
     try {
       await app.click("Paste");
-      assert.equal(app.message(), said);
+      assert.equal(app.slideMessage(), said);
       assert.ok(!app.field(), "Paste opens no field");
       assert.ok(app.button("Contact"), "the landing stays");
       // From + as well, with the payment on the pad kept.
@@ -731,6 +742,21 @@ for (const [kind, clipboard, said] of [
     } finally { await app.close(); }
   });
 }
+
+test("Send: the contacts to pay, from Contact and from +, name no courier", async () => {
+  const bob = { ...alice, id: 2, name: "Bob", card: "bob", card_courier: null };
+  const app = await harness({ book: { contacts: [alice, bob], introductions: [] }, parseRequest: async value => invoice(value) });
+  try {
+    await app.click("Contact");
+    const list = () => app.button("Pay Alice").closest("ul");
+    assert.ok(app.button("Pay Bob"), "a contact with no courier is listed too");
+    assert.doesNotMatch(list().textContent, /courier|Pays directly|no requests/i, "no courier's host, nor that there is none");
+    assert.ok(!app.button("Pay Alice").getAttribute("aria-description"), "nor read out");
+    await app.pay("Alice");
+    await app.click("Add another payee");
+    assert.doesNotMatch(list().textContent, /courier|Pays directly|no requests/i, "nor on +");
+  } finally { await app.close(); }
+});
 
 test("Send: the landing's buttons are Gift and Paste, then Scan and Contact", async () => {
   const app = await harness();
@@ -1097,7 +1123,8 @@ test("Send: a QR with only whitespace leaves a message and a working scan retry"
     await app.click("Scan"); await app.scan("  \n\t ");
     assert.ok(!app.scanPage(), "the stopped scanner closes");
     assert.ok(app.button("Contact"), "back on the landing");
-    assert.match(app.host.querySelector('[role="alert"]').textContent, /request|address/i, "the reason, over the landing's buttons");
+    assert.match(app.host.querySelector('[role="alert"]').textContent, /request|address/i, "the reason, in the landing's slide");
+    assert.ok(app.slideMessage());
     await app.click("Scan"); await app.scan("alice");
     assert.ok(app.button("Payment to Alice"), "the scanner can read a subsequent valid request");
   } finally { await app.close(); }
@@ -1218,15 +1245,64 @@ test("Send: Scan opens over the whole screen, and closes back to where it was op
   } finally { await app.close(); }
 });
 
-test("Send: a refusal on the landing stands in a box over the buttons", async () => {
-  const app = await harness({ clipboard: async () => "invalid-request" });
+test("Send: a paste's message on the landing is said in the slide's label, the four buttons keeping their place", async () => {
+  const app = await harness({ clipboard: async () => "" });
+  try {
+    const tiles = app.button("Gift").closest(".grid");
+    const landing = tiles.parentElement;
+    const children = landing.children.length;
+    assert.ok(landing.firstElementChild === tiles, "the buttons first");
+    await app.click("Paste");
+    assert.equal(app.slideMessage(), "Nothing to paste: copy a payment request first", "in the slide's label");
+    assert.ok(app.host.querySelector("[data-slide-message]").closest("[data-slide]").contains(app.button("Choose who to pay")), "the landing's slide");
+    assert.ok(app.host.querySelector('[role="alert"]') === app.host.querySelector("[data-slide-message]"), "announced, and nowhere else");
+    assert.ok(landing.firstElementChild === tiles, "no message box over the buttons");
+    assert.equal(landing.children.length, children, "nothing added above the slide");
+    assert.ok(app.button("Gift").closest(".grid") === tiles);
+    assert.ok(!app.button("Dismiss"), "it goes by itself");
+  } finally { await app.close(); }
+});
+
+test("Send: the slide's message is gone after its moment, and a newer one replaces an older one", async (t) => {
+  let held = "invalid-request";
+  const app = await harness({ clipboard: async () => held });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const wait = async ms => act(async () => { t.mock.timers.tick(ms); await tick(); });
+  // A second, and 40 ms a character to read it (`sayFor`).
+  const moment = text => Math.min(3000, 1000 + 40 * text.length);
+  const nothing = "Nothing to paste: copy a payment request first";
   try {
     await app.click("Paste");
-    const alert = app.host.querySelector('[role="alert"]');
-    assert.equal(alert.textContent, "Not a payment request");
-    assert.ok(alert.compareDocumentPosition(app.button("Contact")) & window.Node.DOCUMENT_POSITION_FOLLOWING, "above the buttons");
-    await app.click("Dismiss");
+    assert.equal(app.slideMessage(), "Not a payment request");
+    await wait(1000);
+    held = "";
+    await app.click("Paste");
+    assert.equal(app.slideMessage(), "Nothing to paste: copy a payment request first", "the newer message in the older one's place");
+    assert.equal(app.host.querySelectorAll("[data-slide-message]").length, 1);
+    // A second and the time to read it, from when it came: the older
+    // one's moment is no longer counted.
+    await wait(moment("Not a payment request") - 1000);
+    assert.equal(app.slideMessage(), nothing, "the older one's end does not take it away");
+    await wait(moment(nothing) - (moment("Not a payment request") - 1000) - 1);
+    assert.ok(app.slideMessage(), "still said");
+    await wait(1);
+    assert.ok(!app.slideMessage(), "gone");
     assert.ok(!app.host.querySelector('[role="alert"]'));
+    assert.ok(app.button("Choose who to pay"), "the slide's own label again");
+    assert.ok(app.button("Paste"), "on the landing");
+    await app.click("Paste");
+    assert.equal(app.slideMessage(), "Nothing to paste: copy a payment request first", "the same message, asked again, is said again");
+  } finally { await app.close(); }
+});
+
+test("Send: a refusal on the pad is said in the slide, not in the payees' box", async () => {
+  const app = await harness({ onSend: (payment, onRejected) => { onRejected({ reason: "The courier is busy" }); return { accepted: true }; } });
+  try {
+    await app.pay("Alice"); await app.amountKey("2");
+    await app.click("Slide to send");
+    assert.equal(app.slideMessage(), "The courier is busy");
+    assert.ok(!app.host.querySelector("[data-payees] [role=\"alert\"]"), "no row in the payees' box");
+    assert.ok(!app.button("Queue it"), "nothing to queue");
   } finally { await app.close(); }
 });
 
@@ -1241,7 +1317,7 @@ test("Send: a paste clears an earlier request error", async () => {
   } finally { await app.close(); }
 });
 
-test("Send: a pasted request that does not read is said over the landing's buttons, with no field opened", async () => {
+test("Send: a pasted request that does not read is said in the landing's slide, with no field opened", async () => {
   const app = await harness({ clipboard: async () => "invalid-request" });
   try {
     await app.pasteFromClipboard();
@@ -2086,7 +2162,8 @@ test("Send: + adds another payee, a payee's row puts it on the pad, and its bin 
     await app.click("Pay Alice"); await app.amountKey("2");
     assert.equal(app.button("Payment to Alice").getAttribute("aria-current"), "true", "the payee is on the pad");
     assert.ok(app.button("Remove the payment to Alice"), "a row's bin is always there");
-    assert.doesNotMatch(app.host.textContent, /Total/, "no Total for a single payee");
+    assert.match(app.host.textContent, /Total1 payment-₿ 2/, "a single payee has the Total row: 1 payment");
+    assert.ok(app.button("Show all payees"), "with its expand button");
     assert.match(app.host.textContent, /₿ 98 left after/);
     await app.click("Add another payee");
     assert.ok(app.button("Close contact picker"), "choosing the next payee");

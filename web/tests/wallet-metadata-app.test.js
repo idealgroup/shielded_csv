@@ -455,13 +455,14 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
       if (name.includes("collapsible-banner")) return { CollapsibleBanner: ({ title, description, action, onDismiss, dismissLabel, dismissible = true }) => React.createElement("section", { role: "alert" }, title, description, action,
         dismissible && onDismiss && React.createElement("button", { onClick: onDismiss }, dismissLabel ?? "Dismiss notice")) };
       if (name.includes("segmented-control")) return { SegmentedControl: () => null };
-      if (name.includes("slide-to-confirm")) return { SlideToConfirm: ({ onConfirm, label, confirmedLabel }) => {
+      if (name.includes("slide-to-confirm")) return { SlideToConfirm: ({ onConfirm, label, confirmedLabel, message }) => {
         const [confirmed, setConfirmed] = React.useState(false);
-        return React.createElement("button", {
+        return React.createElement(React.Fragment, null, React.createElement("button", {
           "aria-label": label,
           "data-confirmed-label": confirmed ? confirmedLabel : undefined,
           onClick: () => { if (onConfirm() !== false) setConfirmed(true); },
-        }, confirmed ? confirmedLabel : label);
+        }, confirmed ? confirmedLabel : label),
+        message && !confirmed && React.createElement("span", { role: message.error ? "alert" : "status" }, message.text));
       } };
       if (name === "./motion.jsx") return { FADE: { exit: {} }, Fade: element("div"), Slide: element("div"), Swap: element("span"), Collapse: wrapper, Pane: element("div") };
       if (name === "./shell.jsx") return {
