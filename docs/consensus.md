@@ -178,41 +178,44 @@ The two shapes' on-disk checkpoints are not interchangeable; the sidecar carries
 a format version and `Ledger::open` refuses a directory written by another shape
 or an incompatible version. `glass node` exits with status 65 when it refuses
 its data directory this way, so a supervisor can tell "re-sync into a fresh
-directory" from other startup failures; the demo deploy does exactly that.
+directory" from other startup failures. The main demo's deploy does not
+re-sync: it fails with the data in place, and starts a network anew only
+under a new network identity (`deploy/install-node.sh`).
 
 A directory with no checkpoint (no `state.bin`) is the other case: `glass
 node` starts a new ledger there, at the DA tip or at `scan_start_height`.
 For a network wallets already hold coins on, that is wrong. The new ledger
 passes their network check, since the genesis deposit and block 1's DA
 height are not in the [network identity](#network-identity), yet holds none
-of their coins. A node configured with `ledger_start_permit = "<file>"`
-therefore starts a new ledger only when that file holds the network's
-nonce (64 lower-case hex digits). The check runs before anything is written
-into the data directory, against the one directory the node opens its
-ledger in (the first `data_dir` of `[archive]`, `[vrpc]`, `[publisher]`),
-and reads the sidecar as `Ledger::open` would (`ledger::checkpoint_exists`).
-Without the file, or with another nonce or none in it, the node exits 65
-and writes nothing. That read only decides; the open enforces. A node that
-found a checkpoint opens its ledger with `Ledger::open_resuming` (or
-`Archive::open_resuming`), which requires the checkpoint from the one read
-of the sidecar it resumes from, before it creates or writes anything, and
-the node opens its ledger before any other file of its own in the
-directory. So a ledger lost between the decision and the open (its
-directory or its `state.bin` removed) exits 65 too, leaving no `state.bin`,
-and the next start finds no checkpoint and needs a permit. A publisher on a
-Bitcoin DA creates its empty `da-publications.json` before the ledger is
-opened; it holds no checkpoint, so that start is refused the same way. With it, the node writes the new ledger's first
-checkpoint, then removes the file and syncs its directory, all before it
-publishes or serves. A permit is used once, so a later loss of the ledger is
-refused instead of started over: a new network is started by its deploy
-under a new nonce. A permit found beside a checkpointed ledger, left by a
-crash between the checkpoint and its removal, is removed at start-up. A
-permit that cannot be removed stops the node (status 1), so none stays
-valid under a serving node. The key needs a `data_dir`; unset, as on
-development, test and staging nodes, a directory without a checkpoint
-starts a new ledger as before. A node whose directory is set aside after a
-status-65 refusal also starts with no checkpoint, so under the key that
-re-sync needs a permit too.
+of their coins.
+
+A node configured with `ledger_start_permit = "<file>"` therefore starts a
+new ledger only when that file holds the network's nonce (64 lower-case hex
+digits). Otherwise it writes nothing and exits with status 77, which a
+re-sync into a fresh directory does not cure: that directory has no
+checkpoint either. The check reads the sidecar of the one directory the node
+opens its ledger in (the first `data_dir` of `[archive]`, `[vrpc]`,
+`[publisher]`; `ledger::checkpoint_exists`) before anything is written
+there. That read only decides; the open enforces. A node that found a
+checkpoint opens its ledger with `Ledger::open_resuming` (or
+`Archive::open_resuming`), which requires the checkpoint from its own read
+of the sidecar and creates nothing without it, and the node opens its ledger
+before any other file of its own in the directory. A ledger lost between the
+decision and the open therefore exits 77 too. (A publisher on a Bitcoin DA
+creates its empty `da-publications.json` before the ledger is opened; it
+holds no checkpoint, so it changes none of this.)
+
+Under a permit, the node writes the new ledger's first checkpoint, then
+removes the file and syncs its directory, all before it publishes or serves.
+A permit is used once, so a later loss of the ledger is refused instead of
+started over. A permit found beside a checkpointed ledger, left by a crash
+between the checkpoint and its removal, is removed at start-up; one that
+cannot be removed stops the node (status 1), so none stays valid under a
+serving node. The key needs a `data_dir`. Unset, as on development, test and
+staging nodes, a directory without a checkpoint starts a new ledger as
+before. Under the key, a node whose directory was set aside after a
+status-65 refusal starts with no checkpoint too, so that re-sync needs a
+permit as well.
 
 A disk-backed ledger keeps the history tree's complete nodes in completion
 order (`history/`), the archival sigil
@@ -765,8 +768,9 @@ The consensus travels with every root a wallet relies on and every status:
   `scan_start_height`, and `Ledger::open` refuses a data directory written
   under different consensus settings, a different DA marker, different pinned
   keys or a different start height.
-  `glass node` then exits 65 and the deploy moves the data directory aside and
-  re-syncs, so a version bump re-syncs every node.
+  `glass node` then exits 65, and a version bump re-syncs every node into a
+  fresh directory (the main demo: a new network, as the version is part of
+  its identity).
 - The validator answers `GET /root/{root}` with a `RootAttestation`: the signed
   root with its ledger's consensus and marker. The two labels are not signed.
   `ValidatorClient::attest` compares the consensus with the wallet's first, so
@@ -1603,8 +1607,8 @@ It promises nothing there: its sigil is anchored at a root of the old
 network, which the new ledger refuses as stale. A version that changes the
 hash, as version 18 does, changes the digest a receipt signs, and an earlier
 receipt then fails verification outright. The L1-sequenced demo, which
-starts its whole data directory over for status 65 or 66 under the same
-publisher key, has the same property for receipts. Publisher index format 7 stores compact bundle bodies and indexes outstanding bundles in publication
+starts a new network, data directory and all, under the same publisher key
+whenever its identity changes, has the same property for receipts. Publisher index format 7 stores compact bundle bodies and indexes outstanding bundles in publication
 order; format 8 adds the root under which an ingested bundle was refused whole for good; format 9 keys each carrier by its txid and payload together, with the generation it was sent or scanned for and its standing scan, indexed by batch; format 10 holds bundle ids under consensus version 23's unproven hash, which changed their values. The node rebuilds an older index from the log on startup. Version 5 introduced the DA-order candidate-selection rule; version 6 added
 durable replay-chain context and stable publication ordinals to persisted node
 state. Version 9 enforces the explicit scan origin during deferred replay and

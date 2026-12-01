@@ -224,34 +224,37 @@ keep the gap small. It needs the Nix setup above.
 ### The nonce rule
 
 A change the main demo's node or faucet cannot resume its data under needs a
-new `nonce` in [`deploy/glass_coins.toml`](deploy/glass_coins.toml) in the
-same pull request (`openssl rand -hex 32`). That covers a `CONSENSUS_VERSION`
-bump, a new ledger sidecar or publisher log format, a new `KEYFILE_FORMAT`
-(the faucet's wallet is a keyfile), and any change to `[genesis_deposit]`.
+new network on the demo. A `CONSENSUS_VERSION` bump is one by itself: the
+version is part of the [network identity](docs/consensus.md#network-identity),
+which the deploy compares with the network the host runs. Any other such
+change needs a new `nonce` in
+[`deploy/glass_coins.toml`](deploy/glass_coins.toml) in the same pull request
+(`openssl rand -hex 32`): a new ledger sidecar or publisher log format without
+a consensus bump, a new `KEYFILE_FORMAT` (the faucet's wallet is a keyfile),
+and any change to `[genesis_deposit]`. None of these is in the identity.
 
-The nonce is part of the network identity, so a new one is a new network:
-wallets of the network before are refused as another network's and offered to
-save themselves or start anew, and their coins are gone with its ledger. The
-deploy starts a new network only for a nonce the host has never run, and a
-nonce is never used twice: the host keeps the nonces of the networks before,
-and refuses one of them, so reverting to a revision with an earlier nonce
-does not deploy. Under the nonce it runs it changes nothing it cannot resume:
-if the faucet's wallet is no longer the one the genesis deposit pays, or
-the node refuses its data (a lost ledger among them), the deploy
-fails and leaves the data in place, and the demo is down until a new nonce,
-or a revert that keeps the nonce, is deployed
+A new identity is a new network: wallets of the network before are refused as
+another network's and offered to save themselves or start anew, and their
+coins are gone with its ledger. The deploy starts a new network only for an
+identity the host has never run: it keeps the identities of the networks
+before, and refuses one of them, so reverting to an earlier revision does not
+deploy. Under the identity it runs it changes nothing it cannot resume: if
+the faucet's wallet is no longer the one the genesis deposit pays, or the node
+refuses its data (a lost ledger among them), the deploy fails and leaves the
+data and the installed binary in place, and the demo is down until a new
+identity, or a revert that keeps the identity, is deployed
 ([`deploy/install-node.sh`](deploy/install-node.sh)). The node itself refuses
 to start a ledger from nothing without the start permit the deploy writes
-only for a new network (`ledger_start_permit`), and consumes that permit
-once the ledger's first checkpoint is durable, so a lost ledger is refused
-after a reboot or a crash too. The rule exists because the genesis deposit and
-block 1's place on the DA chain are outside the identity: a ledger rebuilt
-under the same nonce would pass every wallet's network check while holding
-none of its coins.
+only for a new network (`ledger_start_permit`), and consumes that permit once
+the ledger's first checkpoint is durable, so a lost ledger is refused after a
+reboot or a crash too. The rule exists because the genesis deposit and block
+1's place on the DA chain are outside the identity: a ledger rebuilt under
+the same identity would pass every wallet's network check while holding none
+of its coins.
 
-While the network has no users, a new nonce is the whole cost of such a
+While the network has no users, a new network is the whole cost of such a
 change. Once it has users the network must not change, so such a change then
-needs a migration and cannot be deployed by drawing a nonce. Staging is not
+needs a migration and cannot be deployed as a new network. Staging is not
 under this rule: every staging deploy starts a new network under a new DA
 marker.
 

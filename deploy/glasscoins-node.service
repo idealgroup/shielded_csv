@@ -15,18 +15,18 @@ LimitNOFILE=65536
 RestartSec=2
 # 101: a thread panicked (a failed ledger write, say); restarting resumes
 # from the last checkpoint.
-# 65: the data directory cannot be resumed, or the ledger has no checkpoint
-# and there is no start permit naming the network's nonce
-# (`ledger_start_permit` in the config): a started network whose ledger is
-# lost, which the node never starts over at the DA tip. 66: the publisher
-# log is of another consensus version. Restarting will not fix either, so
-# stop and leave it to the deploy job, which fails with the data left in
-# place: it never starts a network over, and a new network needs a new
-# nonce (deploy/install-node.sh). The node's reason is in the journal.
+# 65: the data directory cannot be resumed. 66: the publisher log is of
+# another consensus version. 77: the ledger has no checkpoint and there is
+# no start permit naming the network's nonce (`ledger_start_permit` in the
+# config): a started network whose ledger is lost, which the node never
+# starts over at the DA tip. Restarting fixes none of them, so stop and
+# leave it to the deploy job, which fails with the data left in place: it
+# never starts a network over, and a new network needs a new network
+# identity (deploy/install-node.sh). The node's reason is in the journal.
 # 78: the bridge claim log holds a record the node's verifier cannot decode
 # or decide, written under another verifier or corrupted; it records payouts
 # and no rebuild repairs it, so it is left to an operator.
-RestartPreventExitStatus=65 66 78
+RestartPreventExitStatus=65 66 77 78
 
 [Install]
 WantedBy=multi-user.target

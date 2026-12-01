@@ -814,9 +814,10 @@ class StagingSite(unittest.TestCase):
         self.assertEqual(order, sorted(order))
 
     def test_every_node_unit_leaves_statuses_65_and_66_to_its_deploy(self):
-        for unit in [STAGING / 'glass-faucet-test-node.service', ROOT / 'deploy/glasscoins-node-l2.service',
-                     ROOT / 'deploy/glasscoins-node.service']:
+        for unit in [STAGING / 'glass-faucet-test-node.service', ROOT / 'deploy/glasscoins-node-l2.service']:
             self.assertIn('RestartPreventExitStatus=65 66 78\n', unit.read_text(), unit.name)
+        # The L1 demo's node, the one with a start permit, also stops on 77.
+        self.assertIn('RestartPreventExitStatus=65 66 77 78\n', (ROOT / 'deploy/glasscoins-node.service').read_text())
         # The L1 demo fails its deploy for either, with the data in place
         # (deploy/tests/test_main_node.py).
         restart = workflow_step('Install and restart the node', 'deploy.yml')

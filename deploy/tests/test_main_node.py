@@ -5,6 +5,7 @@ Runs the script against a temporary directory with stand-ins for systemd,
 the node, curl and `glass faucet address`; no host service is touched."""
 import getpass
 import grp
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -26,17 +27,30 @@ OTHER_NONCE = '11' * 32
 FIRST, SECOND, ELSEWHERE, OLD = 'cd' * 32, 'ce' * 32, 'ef' * 32, 'aa' * 32
 STAMP = re.compile(r'^(node|faucet)\.bak-[0-9]{8}T[0-9]{6}Z$')
 
+# The identity `glass faucet network` prints for a config's nonce under a
+# binary of consensus `version`: what the stand-in below prints.
+def identity(nonce, version='24'):
+    return hashlib.sha256(f'{version}:{nonce}'.encode()).hexdigest()
+
+
+# `glass faucet network`: prints the identity of the config's nonce under
+# the consensus version GLASS_VERSION (24 by default), logging nothing.
 # `glass faucet address`: prints the keyfile's address, making the keyfile
 # (from NEW_ADDRESS) when there is none. GLASS_ADDRESS=fail refuses, as the
 # command does for a keyfile of an older format or another network, with
 # nothing on stdout; `other` prints another address; `garbled` makes the
 # wallet and prints no address.
 FAKE_GLASS = r'''#!/usr/bin/env python3
-import json, os, pathlib, re, sys
+import hashlib, json, os, pathlib, re, sys
 args = sys.argv[1:]
+config = pathlib.Path(args[args.index('--config') + 1]).read_text()
+if args[-1] == 'network':
+    nonce = re.search(r'(?m)^nonce = "(.*)"$', config.split('\n[', 1)[0]).group(1)
+    version = os.environ.get('GLASS_VERSION', '24')
+    print(hashlib.sha256(f'{version}:{nonce}'.encode()).hexdigest())
+    sys.exit(0)
 with open(os.environ['GLASS_LOG'], 'a') as log:
     log.write(json.dumps(args) + '\n')
-config = pathlib.Path(args[args.index('--config') + 1]).read_text()
 directory = re.search(r'(?ms)^\[faucet\]$.*?^data_dir = "(.*?)"$', config).group(1)
 keyfile = pathlib.Path(directory) / 'wallet/wallet.bin'
 mode = os.environ.get('GLASS_ADDRESS', '')
@@ -67,8 +81,8 @@ printf '202611%02dT000000Z\\n' "$n"
 # archive's for this stand-in) it removes any permit and runs; with none, a
 # permit holding the config's nonce lets it write the checkpoint and remove
 # the permit (NODE_OFFLINE: it cannot reach the DA chain yet and does
-# neither); otherwise it exits 65 having written nothing: is-failed, with
-# ExecMainStatus 65, and its health checks fail. Each start is logged with
+# neither); otherwise it exits 77 having written nothing: is-failed, with
+# ExecMainStatus 77, and its health checks fail. Each start is logged with
 # the permit it found and what it did.
 SYSTEMCTL = r'''#!/usr/bin/env python3
 import json, os, pathlib, re, sys
@@ -105,7 +119,7 @@ elif refused.exists() and args[-1] == 'glasscoins-node':
     if args[:1] == ['is-failed']:
         sys.exit(0)
     if args[:3] == ['show', '-p', 'ExecMainStatus']:
-        print(65)
+        print(77)
         sys.exit(0)
 mock = os.environ['MOCK_SYSTEMCTL']
 os.execv(mock, [mock, *args])
@@ -144,7 +158,7 @@ class MainNode(unittest.TestCase):
         self.node_log = self.base / 'node.log'
         self.records = self.base / 'deploy-state'
         self.record = self.records / 'network'
-        self.retired = self.records / 'retired-nonces'
+        self.retired = self.records / 'retired-networks'
         self.log = self.base / 'glass.log'
 
     def tearDown(self):
@@ -160,11 +174,12 @@ class MainNode(unittest.TestCase):
         config = config.replace(f'nonce = "{NONCE}"', f'nonce = "{nonce}"')
         return change(config) if change else config
 
-    def run_script(self, statuses='0', nonce=NONCE, change=None, new_address=FIRST, **env):
+    def run_script(self, statuses='0', nonce=NONCE, change=None, new_address=FIRST, build='1', **env):
         """One deploy: stage the files and run the script on the stand-in
-        host, whose node exits with `statuses` (see l2_deploy_test_support)."""
+        host, whose node exits with `statuses` (see l2_deploy_test_support).
+        `build` tells the staged binary apart from an installed one."""
         (self.stage / 'glass_coins.toml').write_text(self.staged(nonce, change))
-        (self.stage / 'glass').write_text(FAKE_GLASS)
+        (self.stage / 'glass').write_text(f'{FAKE_GLASS}# build {build}\n')
         (self.stage / 'glass').chmod(0o755)
         (self.stage / 'node.env').write_text('GLASS_DA_SECRET=00\n')
         for name in STAGED:
@@ -205,8 +220,8 @@ class MainNode(unittest.TestCase):
     def recipient(self):
         return re.search(r'(?m)^recipient = "(.*)"$', (self.etc / 'glass_coins.toml').read_text()).group(1)
 
-    def record_of(self, nonce, recipient):
-        return f'nonce={nonce}\nrecipient={recipient}\namount={AMOUNT}\n'
+    def record_of(self, nonce, recipient, version='24'):
+        return f'network={identity(nonce, version)}\nnonce={nonce}\nrecipient={recipient}\namount={AMOUNT}\n'
 
     def permit_syncs(self):
         return [i for i, call in enumerate(self.calls())
@@ -353,13 +368,19 @@ class MainNode(unittest.TestCase):
                         (self.var / 'faucet/wallet/wallet.bin').unlink()
                     before = self.snapshot()
                     # A changed config, which must not be installed.
-                    result = self.run_script(change=lambda c: c.replace('retention = 400', 'retention = 500'), **case)
+                    result = self.run_script(change=lambda c: c.replace('retention = 400', 'retention = 500'),
+                                             build='2', **case)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("is not the one this network's genesis deposit pays", result.stderr)
                     self.assertIn('Nothing was reset', result.stderr)
                     self.assertIn('new nonce in deploy/glass_coins.toml', result.stderr)
                     self.assertEqual(self.snapshot(), before)
                     self.assertIn('retention = 400', (self.etc / 'glass_coins.toml').read_text())
+                    # Nor the staged binary: the faucet and the node, if a
+                    # reboot starts them, run the build they ran before,
+                    # whose faucet does not set the recorded wallet aside.
+                    self.assertEqual(sorted(p.name for p in self.bin.iterdir()), ['glass', 'glasscoins-prune'])
+                    self.assertTrue((self.bin / 'glass').read_text().endswith('# build 1\n'))
                     self.assertEqual([a for a in self.node_actions() if a in ['stop', 'start', 'restart']], [])
                     # With no wallet, none is made: the command is not asked.
                     self.assertEqual(len(self.address_calls()), 0 if 'GLASS_ADDRESS' not in case else 1)
@@ -367,7 +388,7 @@ class MainNode(unittest.TestCase):
                     self.tearDown()
 
     def test_a_node_that_cannot_resume_fails_the_deploy_with_its_data_in_place(self):
-        for status in ['65', '66', '1']:
+        for status in ['65', '66', '77', '1']:
             with self.subTest(status=status):
                 self.fresh()
                 try:
@@ -376,7 +397,7 @@ class MainNode(unittest.TestCase):
                     result = self.run_script(statuses=status, new_address=SECOND)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(f'exit status {status}', result.stderr)
-                    self.assertEqual('ledger is lost' in result.stderr, status == '65')
+                    self.assertEqual('ledger is lost' in result.stderr, status == '77')
                     self.assertIn('never starts a started network over', result.stderr)
                     self.assertIn('new nonce in deploy/glass_coins.toml', result.stderr)
                     self.assertEqual((self.files(self.var), self.files(self.records)), before)
@@ -417,7 +438,7 @@ class MainNode(unittest.TestCase):
                     before = self.files(self.var), self.files(self.records)
                     result = self.run_script(change=change, new_address=SECOND)
                     self.assertNotEqual(result.returncode, 0)
-                    for message in ['exit status 65', 'no ledger checkpoint and no start permit',
+                    for message in ['exit status 77', 'no ledger checkpoint and no start permit',
                                     'ledger is lost', 'Nothing was reset', 'no new wallet or start permit',
                                     'never starts a started network over', 'new nonce in deploy/glass_coins.toml']:
                         self.assertIn(message, result.stderr)
@@ -447,7 +468,7 @@ class MainNode(unittest.TestCase):
         self.assertEqual(files['node/archive/state.bin'], f'checkpoint of {OTHER_NONCE}')
         self.assertNotIn('node/archive/ledger.bin', files)
         self.assertEqual(self.record.read_text(), self.record_of(OTHER_NONCE, SECOND))
-        self.assertEqual(self.retired.read_text(), NONCE + '\n')
+        self.assertEqual(self.retired.read_text(), identity(NONCE) + '\n')
         self.assertEqual(self.recipient(), SECOND)
         self.assertEqual(self.node_starts(), [('start', OTHER_NONCE + '\n', 'initialised')])
         self.assertFalse(self.permit.exists())
@@ -458,6 +479,28 @@ class MainNode(unittest.TestCase):
         self.assertLess(retired, stop)
         self.assertLess(stop, self.permit_syncs()[0])
         self.assertLess(self.permit_syncs()[0], self.record_syncs()[0])
+
+    def test_a_consensus_bump_under_the_same_nonce_starts_a_new_network(self):
+        self.started()
+        result = self.run_script(new_address=SECOND, build='2', GLASS_VERSION='25')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        files = self.files(self.var)
+        self.assertEqual(files['node.bak-20261102T000000Z/archive/ledger.bin'], 'this network')
+        self.assertEqual(files['faucet.bak-20261102T000000Z/wallet/wallet.bin'], FIRST)
+        self.assertEqual(files['faucet/wallet/wallet.bin'], SECOND)
+        self.assertEqual(files['node/courier/mailbox'], 'mail')
+        self.assertEqual(self.record.read_text(), self.record_of(NONCE, SECOND, version='25'))
+        self.assertEqual(self.retired.read_text(), identity(NONCE) + '\n')
+        self.assertEqual(self.recipient(), SECOND)
+        # The permit names the nonce, which the node checks; it is consumed.
+        self.assertEqual(self.node_starts(), [('start', NONCE + '\n', 'initialised')])
+        self.assertFalse(self.permit.exists())
+        self.assertTrue((self.bin / 'glass').read_text().endswith('# build 2\n'))
+        # A rollback to the binary before, under the same config, names the
+        # retired network.
+        before = self.everything()
+        result = self.run_script(new_address=ELSEWHERE)
+        self.assert_refused_before_anything_changes(result, before, 'named a network this host ran before')
 
     def test_a_config_without_a_valid_nonce_deposit_permit_or_directory_fails_before_anything_changes(self):
         nonce_line = f'nonce = "{NONCE}"\n'
@@ -655,7 +698,7 @@ class MainNode(unittest.TestCase):
             "give that network's wallets a different ledger",
             'a nonce never used before', 'openssl rand -hex 32')
         self.assertFalse(self.permit.exists())
-        self.assertEqual(self.retired.read_text(), NONCE + '\n')
+        self.assertEqual(self.retired.read_text(), identity(NONCE) + '\n')
         self.assertEqual(self.record.read_text(), self.record_of(OTHER_NONCE, SECOND))
         # The second network is untouched and still deploys.
         result = self.run_script(nonce=OTHER_NONCE, new_address=ELSEWHERE)
@@ -667,7 +710,7 @@ class MainNode(unittest.TestCase):
         third = '22' * 32
         result = self.run_script(nonce=third, new_address=ELSEWHERE)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.retired.read_text(), f'{NONCE}\n{OTHER_NONCE}\n')
+        self.assertEqual(self.retired.read_text(), f'{identity(NONCE)}\n{identity(OTHER_NONCE)}\n')
         for nonce in [NONCE, OTHER_NONCE]:
             with self.subTest(rollback=nonce):
                 before = self.everything()
@@ -680,7 +723,7 @@ class MainNode(unittest.TestCase):
         # deploy stops before the new permit and record.
         result = self.run_script(nonce=OTHER_NONCE, GLASS_ADDRESS='garbled')
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.retired.read_text(), NONCE + '\n')
+        self.assertEqual(self.retired.read_text(), identity(NONCE) + '\n')
         self.assertEqual(self.record.read_text(), self.record_of(NONCE, FIRST))
         self.assertFalse(self.permit.exists())
         synced = [call[1:] for call in self.calls() if call[0] == 'sync']
@@ -694,7 +737,7 @@ class MainNode(unittest.TestCase):
             with self.subTest(attempt=attempt):
                 result = self.run_script(nonce=OTHER_NONCE, new_address=SECOND)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.retired.read_text(), NONCE + '\n')
+                self.assertEqual(self.retired.read_text(), identity(NONCE) + '\n')
                 self.assertEqual(self.record.read_text(), self.record_of(OTHER_NONCE, SECOND))
                 self.assertEqual(self.recipient(), SECOND)
                 self.assertEqual(self.files(self.var)['faucet/wallet/wallet.bin'], SECOND)
@@ -711,7 +754,7 @@ class MainNode(unittest.TestCase):
         result = self.run_script(nonce=OTHER_NONCE, new_address=ELSEWHERE)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.record.read_text(), self.record_of(OTHER_NONCE, SECOND))
-        self.assertEqual(self.retired.read_text(), NONCE + '\n')
+        self.assertEqual(self.retired.read_text(), identity(NONCE) + '\n')
         self.assertEqual(self.recipient(), SECOND)
         self.assertEqual(self.node_starts(), [('restart', OTHER_NONCE + '\n', 'initialised')])
         self.assertFalse(self.permit.exists())
@@ -728,7 +771,7 @@ class MainNode(unittest.TestCase):
                         self.retired.write_text(text)
                         before = self.everything()
                         result = self.run_script(nonce=nonce, new_address=SECOND)
-                        self.assert_refused_before_anything_changes(result, before, 'is not a list of nonces')
+                        self.assert_refused_before_anything_changes(result, before, 'is not a list of network identities')
                     finally:
                         self.tearDown()
 
@@ -758,7 +801,7 @@ class MainNode(unittest.TestCase):
             self.assertNotRegex(unit, rf'(?m)^{directive}')
         self.assertIn('\nExecStart=/usr/local/bin/glass node --config /etc/glasscoins/glass_coins.toml\n', unit)
         self.assertIn('\nRestart=always\n', unit)
-        self.assertIn('\nRestartPreventExitStatus=65 66 78\n', unit)
+        self.assertIn('\nRestartPreventExitStatus=65 66 77 78\n', unit)
 
 
 if __name__ == '__main__':

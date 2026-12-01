@@ -139,6 +139,10 @@ enum FaucetCommand {
     /// as this network's current-format wallet is refused and left as it is,
     /// never set aside: it is the wallet the deposit pays.
     Address,
+    /// Print the identity (hex) of the network the config names, the one its
+    /// wallets check ([`Network::id`]), without opening a wallet. A deploy
+    /// compares it with the network a host runs.
+    Network,
 }
 
 /// How long a claim may wait for the faucet's last payout to land.
@@ -883,9 +887,16 @@ async fn wait_for_delivery(delivery_due: &Notify) {
 pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
     let file = Config::load(args.config.as_deref())?;
     let network = args.network.network(&file)?;
-    if let Some(FaucetCommand::Address) = args.command {
-        println!("{}", hex::encode(address(network, &file.faucet).await?.0));
-        return Ok(());
+    match args.command {
+        Some(FaucetCommand::Address) => {
+            println!("{}", hex::encode(address(network, &file.faucet).await?.0));
+            return Ok(());
+        }
+        Some(FaucetCommand::Network) => {
+            println!("{}", network.id());
+            return Ok(());
+        }
+        None => {}
     }
     let names = file.names.enable.unwrap_or(false).then_some(&file.names);
     // Directories other services may move or wipe: the names service's

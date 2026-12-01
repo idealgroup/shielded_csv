@@ -7,11 +7,13 @@
 # Under L1 sequencing block 1 is the first DA block a node with no data
 # scans, and it pays the genesis deposit (`[genesis_deposit] recipient,
 # amount`) to the faucet's wallet. Neither the deposit nor block 1's height
-# is part of the network identity wallets check, which hashes the config's
-# `nonce`: a node that started over under the same nonce, or paid another
-# recipient, would build a ledger the network's wallets accept and that
-# holds none of their coins. So a network, once started, is never started
-# over, and a new network is started only under a new, never-used nonce.
+# is part of the network identity wallets check (the consensus version and
+# settings, the marker, the pinned keys and the config's `nonce`, as `glass
+# faucet network` prints it): a node that started over under the same
+# identity, or paid another recipient, would build a ledger the network's
+# wallets accept and that holds none of their coins. So a network, once
+# started, is never started over, and a new network is started only under a
+# new, never-used identity: a new nonce, or a CONSENSUS_VERSION bump.
 #
 # Two parties hold that line.
 #
@@ -21,7 +23,7 @@
 # names the permit's file, /var/lib/glasscoins/permit/first-start
 # (<permit>). A node whose ledger has no checkpoint goes on only if
 # <permit> holds exactly the config's nonce; otherwise it writes nothing and
-# exits 65, which the unit does not restart. A node that does start a
+# exits 77, which the unit does not restart. A node that does start a
 # ledger removes <permit> (and syncs its directory) once the ledger's first
 # checkpoint is durable and before it serves anything; a node that finds a
 # checkpoint removes any <permit> it finds. So a permit is consumed by the
@@ -38,8 +40,9 @@
 # root's (/var/lib/glasscoins-deploy, <record dir>) that no service writes
 # and no move of a data directory takes along.
 #
-# <record dir>/network records the network the host runs, three lines:
+# <record dir>/network records the network the host runs, four lines:
 #
+#   network=<its identity, as `glass faucet network` prints it>
 #   nonce=<the config's nonce>
 #   recipient=<the faucet address the genesis deposit pays>
 #   amount=<the genesis deposit's amount>
@@ -50,12 +53,12 @@
 # edited in place. The checked-in config carries FAUCET_ADDRESS in place of
 # the recipient; this fills it.
 #
-# <record dir>/retired-nonces lists, one per line, the nonces of networks
-# this host ran and has replaced. A nonce on it never names a network again:
-# a rollback to an earlier revision of deploy/glass_coins.toml would
-# otherwise start a new network under an identity wallets of the old one
-# hold, with another ledger. A list with a line that is not a nonce, or a
-# nonce twice, fails the deploy before anything changes.
+# <record dir>/retired-networks lists, one per line, the identities of
+# networks this host ran and has replaced. An identity on it never names a
+# network again: a rollback to an earlier revision would otherwise start a
+# new network under an identity wallets of the old one hold, with another
+# ledger. A list with a line that is not an identity, or one twice, fails
+# the deploy before anything changes.
 #
 # Everything below is checked before anything else on the host stops, moves
 # or is installed, and a failed check changes nothing:
@@ -67,9 +70,16 @@
 #   `[vrpc]` and `[archive]` it sets is inside the node's directory and not
 #   the courier's, so that a new network sets the ledger aside wherever the
 #   node keeps it.
-# - The staged config's nonce is on the retired list: refused.
-# - The staged config's nonce is the record's (the recorded network): the
-#   amount must be the record's.
+# - The staged network's identity (the staged binary's `glass faucet
+#   network` over the staged config) is on the retired list: refused.
+# - It is the record's (the recorded network): the amount must be the
+#   record's.
+#
+# Until every check has passed, the staged binary is installed only as
+# <bin>/glass.new, which no unit runs, and a refused deploy removes it: the
+# faucet and the node, if a reboot starts them, run the binary and config
+# they ran before, so the faucet's own start never sets aside a wallet the
+# record names because a new binary cannot read it.
 #
 # The recorded network. The recipient is filled in from the record, never
 # from the wallet, and before the node restarts the faucet's wallet must
@@ -77,15 +87,16 @@
 # recipient. This writes no permit and removes none. The node then resumes
 # its ledger on its checkpoint, initialises it under a permit an earlier
 # deploy of this network wrote and no start has consumed yet, or, with
-# neither, refuses with 65: the ledger is lost. Whatever fails (another
-# wallet or none, a node that exits 65 or 66, anything else) fails the
+# neither, refuses with 77: the ledger is lost. Whatever fails (another
+# wallet or none, a node that exits 65, 66 or 77, anything else) fails the
 # deploy and leaves every data directory, the wallet and the record as
 # they are. A deploy never starts a started network over.
 #
-# No record, or another nonce: a new network, which a deploy starts only
-# because deploy/glass_coins.toml was given a new nonce. In this order:
+# No record, or another identity: a new network, which a deploy starts only
+# because the identity changed, by a new nonce in deploy/glass_coins.toml or
+# a CONSENSUS_VERSION bump. In this order:
 #
-# 1. The record's nonce, if there is a record, is added to the retired list
+# 1. The record's identity, if there is a record, is added to the retired list
 #    and the list synced, before anything of that network moves.
 # 2. The faucet and the node stop.
 # 3. The installed config is removed, so that no start runs the old
@@ -99,7 +110,7 @@
 #    removes both after 7 days. <permit dir> is neither, and is not one of
 #    the backups glasscoins-prune matches.
 # 5. A new faucet wallet is made.
-# 6. <permit> is written with the new nonce (a temporary file owned by the
+# 6. <permit> is written with the config's nonce (a temporary file owned by the
 #    services' user, synced, renamed, the directory synced).
 # 7. The record is written and synced.
 # 8. The config paying the new wallet is installed, and the node started.
@@ -111,36 +122,36 @@
 # Interrupted at any point (a reboot included), the next deploy converges or
 # refuses, and no start of the unit meanwhile starts a network over:
 #
-# - Before the outgoing nonce is retired, nothing of the old network has
+# - Before the outgoing identity is retired, nothing of the old network has
 #   changed: the same deploy runs again from the start, and the unit, if it
 #   starts, resumes the old network on its own data.
 # - After it is retired and before the new record is written (steps 1 to
 #   6), it is a new network again: whatever the last attempt made (a faucet
 #   wallet no record names, a permit) is set aside or rewritten, and the
-#   retired nonce, already on the list, is not added twice. A rollback to
-#   the retired nonce is refused. Until step 3 the old network's data is in
+#   retired identity, already on the list, is not added twice. A rollback
+#   to the retired identity is refused. Until step 3 the old network's data is in
 #   place and a start resumes it; from step 3 there is no config to start,
 #   so a start after a reboot fails on the missing config and starts
 #   nothing.
-# - After the record (steps 7 and 8), the next deploy under that nonce is
+# - After the record (steps 7 and 8), the next deploy of that identity is
 #   the recorded network, with the wallet the record names. The node has
 #   not initialised the ledger, so <permit> is still there, and the node
 #   initialises it on its first start, whether a deploy's or a boot's.
 # - A first start that cannot reach the DA chain for a long time (or that
 #   the deploy's health check gives up on) keeps its permit: the unit
 #   restarts the node (Restart=always) until it initialises the ledger, a
-#   reboot meanwhile changes nothing, and a later deploy under the same
-#   nonce restarts it under the same permit. The nonce is not spent until
-#   the ledger exists. A deploy that times out while the node later becomes
+#   reboot meanwhile changes nothing, and a later deploy of the same
+#   identity restarts it under the same permit. The identity is not spent
+#   until the ledger exists. A deploy that times out while the node later becomes
 #   healthy leaves nothing behind: the node consumed the permit itself.
 # - Once the ledger is initialised, its directory lost at any time is
-#   refused by the node's next start (65, the unit stays stopped) and so by
+#   refused by the node's next start (77, the unit stays stopped) and so by
 #   the next deploy, which fails with the data in place. Neither this script
-#   nor the unit writes a permit for a nonce that is the record's, so such a
-#   network ends there; it is replaced only under a new nonce.
-# - A network A, then B, then A again: B's deploy retired A's nonce (step
-#   1), so the return to A is refused before anything changes; a permit
-#   left from B never names A.
+#   nor the unit writes a permit for the recorded network, so such a
+#   network ends there; it is replaced only under a new identity.
+# - A network A, then B, then A again: B's deploy retired A's identity
+#   (step 1), so the return to A is refused before anything changes, and
+#   no config of A is installed for a permit left from B to start.
 #
 # One window remains, in the node: between its first checkpoint becoming
 # durable and its removal of the permit. A crash at that instant, followed
@@ -159,7 +170,7 @@ etc=${GLASS_ETC:-/etc/glasscoins}
 config=$etc/glass_coins.toml
 record_dir=${GLASS_RECORD_DIR:-/var/lib/glasscoins-deploy}
 record=$record_dir/network
-retired=$record_dir/retired-nonces
+retired=$record_dir/retired-networks
 permit_dir=${GLASS_PERMIT_DIR:-/var/lib/glasscoins/permit}
 permit=$permit_dir/first-start
 node_dir=${GLASS_NODE_DIR:-/var/lib/glasscoins/node}
@@ -184,14 +195,15 @@ top() {
 setting() {
   sed -n "/^\[$2\]\$/,/^\[/s/^$3 = \(.*\)\$/\1/p" "$1"
 }
-# Read the record into r_nonce, r_recipient and r_amount; fails unless it is
-# exactly those three lines, each of its shape.
+# Read the record into r_network, r_nonce, r_recipient and r_amount; fails
+# unless it is exactly those four lines, each of its shape.
 read_record() {
+  r_network=$(sed -n 's/^network=//p' "$record")
   r_nonce=$(sed -n 's/^nonce=//p' "$record")
   r_recipient=$(sed -n 's/^recipient=//p' "$record")
   r_amount=$(sed -n 's/^amount=//p' "$record")
-  [[ $r_nonce =~ $hex && $r_recipient =~ $hex && $r_amount =~ ^[0-9]+$ ]] \
-    && [ "$(grep -c '' "$record")" = 3 ]
+  [[ $r_network =~ $hex && $r_nonce =~ $hex && $r_recipient =~ $hex && $r_amount =~ ^[0-9]+$ ]] \
+    && [ "$(grep -c '' "$record")" = 4 ]
 }
 # Run a command as the services' user.
 as_service() {
@@ -228,12 +240,12 @@ replace() {
   mv "$partial" "$1"
   sync "$1" "$dir" "$(dirname "$dir")"
 }
-# Write the record: nonce, recipient, amount.
+# Write the record: network, nonce, recipient, amount.
 write_record() {
   install -d -m 700 "$record_dir"
-  printf 'nonce=%s\nrecipient=%s\namount=%s\n' "$@" | replace "$record"
+  printf 'network=%s\nnonce=%s\nrecipient=%s\namount=%s\n' "$@" | replace "$record"
 }
-new_network="A new network is started only by drawing a new nonce in deploy/glass_coins.toml (openssl rand -hex 32)."
+new_network="A new network is started only under a new network identity: a CONSENSUS_VERSION bump, or a new nonce in deploy/glass_coins.toml (openssl rand -hex 32)."
 
 # Everything that can be checked is checked before anything on the host
 # stops, moves or is installed.
@@ -275,30 +287,38 @@ for section in publisher vrpc archive; do
   [ -n "$ok" ] \
     || fail "[$section] data_dir is not a directory inside $node_dir other than its courier's, which a new network sets aside. Nothing was changed."
 done
+# The identity the staged binary gives the staged config, the one its
+# wallets will check. Run as root, who alone can read the stage; it opens no
+# wallet and writes nothing.
+network=$("$stage/glass" faucet --config "$staged" network) \
+  || fail "glass faucet network refused the staged config. Nothing was changed."
+[[ $network =~ $hex ]] || fail "glass faucet network printed no network identity. Nothing was changed."
 if [ -e "$retired" ]; then
   if grep -qvE "$hex" "$retired" || [ -n "$(sort "$retired" | uniq -d)" ]; then
-    fail "$retired is not a list of nonces, one per line, each once, so which nonces this host has used is unknown. Nothing was changed."
+    fail "$retired is not a list of network identities, one per line, each once, so which networks this host has run is unknown. Nothing was changed."
   fi
-  if grep -qxF "$nonce" "$retired"; then
-    fail "The nonce $nonce named a network this host ran before (it is in $retired). Starting a network under it again would give that network's wallets a different ledger under the identity they hold. Nothing was changed. A new network needs a nonce never used before: draw one for deploy/glass_coins.toml with openssl rand -hex 32."
+  if grep -qxF "$network" "$retired"; then
+    fail "The network $network (nonce $nonce) named a network this host ran before (it is in $retired). Starting it again would give that network's wallets a different ledger under the identity they hold. Nothing was changed. A new network needs an identity never used before: a nonce never used before, drawn for deploy/glass_coins.toml with openssl rand -hex 32."
   fi
 fi
 recorded=
 if [ -e "$record" ]; then
   if ! read_record; then
-    fail "$record is not a record of a network (nonce, recipient, amount), so which network this host runs is unknown. Nothing was changed."
+    fail "$record is not a record of a network (network, nonce, recipient, amount), so which network this host runs is unknown. Nothing was changed."
   fi
-  [ "$r_nonce" != "$nonce" ] || recorded=1
+  [ "$r_network" != "$network" ] || recorded=1
 fi
 if [ -n "$recorded" ] && [ "$amount" != "$r_amount" ]; then
-  fail "[genesis_deposit] amount is $amount, but the network this host runs (nonce $nonce) was started with $r_amount: a started network keeps its genesis deposit. Nothing was changed. $new_network"
+  fail "[genesis_deposit] amount is $amount, but the network this host runs ($network) was started with $r_amount: a started network keeps its genesis deposit. Nothing was changed. $new_network"
 fi
 
-install -m 755 "$stage/glass" "$bin_dir/glass"
+# The staged binary and config, which the services' user can run and read
+# for the faucet's wallet, until they are moved into place: until then no
+# unit runs either (see above).
+new_glass=$bin_dir/glass.new
+trap 'rm -f "$candidate" "$new_glass"' EXIT
+install -m 755 "$stage/glass" "$new_glass"
 install -d -m 755 "$etc"
-# The staged config, readable by the faucet's wallet command, until it is
-# filled in and moved into place.
-trap 'rm -f "$candidate"' EXIT
 install -m 644 "$staged" "$candidate"
 # The faucet holds its wallet's lock.
 systemctl stop "$faucet" 2>/dev/null || true
@@ -309,17 +329,17 @@ if [ -n "$recorded" ]; then
   }
   # A wallet the record does not name is never made here.
   [ -f "$faucet_dir/wallet/wallet.bin" ] || refuse "it has no wallet"
-  address=$(as_service "$bin_dir/glass" faucet --config "$candidate" address) \
+  address=$(as_service "$new_glass" faucet --config "$candidate" address) \
     || refuse "glass faucet address failed"
   [ "$address" = "$r_recipient" ] || refuse "glass faucet address printed ${address:-nothing}"
 else
-  echo "starting a new network (nonce $nonce): no network with this nonce has started on this host"
-  # The outgoing nonce never names a network again: retired, durably, before
-  # anything of its network moves or its record is replaced.
-  if [ -e "$record" ] && ! { [ -e "$retired" ] && grep -qxF "$r_nonce" "$retired"; }; then
+  echo "starting a new network ($network, nonce $nonce): no network of this identity has started on this host"
+  # The outgoing identity never names a network again: retired, durably,
+  # before anything of its network moves or its record is replaced.
+  if [ -e "$record" ] && ! { [ -e "$retired" ] && grep -qxF "$r_network" "$retired"; }; then
     install -d -m 700 "$record_dir"
-    { [ ! -e "$retired" ] || cat "$retired"; printf '%s\n' "$r_nonce"; } | replace "$retired"
-    echo "retired the nonce of the network before ($r_nonce)"
+    { [ ! -e "$retired" ] || cat "$retired"; printf '%s\n' "$r_network"; } | replace "$retired"
+    echo "retired the network before ($r_network)"
   fi
   systemctl stop "$node" 2>/dev/null || true
   if systemctl is-active --quiet "$node"; then
@@ -347,7 +367,7 @@ else
     echo "the faucet of the network before is in $faucet_dir.bak-$stamp"
   fi
   install -d -o "$user" -g "$group" "$node_dir" "$faucet_dir"
-  address=$(as_service "$bin_dir/glass" faucet --config "$candidate" address) \
+  address=$(as_service "$new_glass" faucet --config "$candidate" address) \
     || fail "glass faucet address could not make the new network's faucet wallet"
   [[ $address =~ $hex ]] || fail "glass faucet address printed no address"
   # The permit for the node to initialise the new network's ledger, before
@@ -358,9 +378,11 @@ else
   printf '%s\n' "$nonce" | replace "$permit" "$user:$group"
   # The record, whole and durable before any config names its recipient: a
   # crash that lost it would leave a config no record vouches for.
-  write_record "$nonce" "$address" "$amount"
-  echo "recorded the new network: nonce $nonce, genesis deposit to $address; the node initialises its ledger under $permit"
+  write_record "$network" "$nonce" "$address" "$amount"
+  echo "recorded the new network: $network, nonce $nonce, genesis deposit to $address; the node initialises its ledger under $permit"
 fi
+
+mv "$new_glass" "$bin_dir/glass"
 
 filled=$(sed "/^\[genesis_deposit\]\$/,/^\[/s/^recipient = \"FAUCET_ADDRESS\"\$/recipient = \"$address\"/" "$candidate")
 printf '%s\n' "$filled" > "$candidate"
@@ -378,13 +400,15 @@ systemctl enable "$node"
 if [ -n "$recorded" ]; then
   if ! run_node restart; then
     status=$(node_status)
-    if [ "$status" = 65 ]; then
-      why="exit status 65: the node refused its data, or found no ledger checkpoint and no start permit, so this network's ledger is lost"
+    if [ "$status" = 77 ]; then
+      why="exit status 77: the node found no ledger checkpoint and no start permit, so this network's ledger is lost"
+    elif [ "$status" = 65 ]; then
+      why="exit status 65: the node refused its data"
     else
       why="exit status ${status:-unknown}"
     fi
     fail "glasscoins-node is not healthy ($why). Nothing was reset: a deploy never starts a started network over, and if its ledger cannot be resumed, the network ends here. Its data in $node_dir, the faucet's wallet and $record are left in place, and no new wallet or start permit was made. $new_network"
   fi
 else
-  run_node start || fail "the new network's node is not healthy (exit status $(node_status)). Its record and its start permit ($permit) are in place: unless it has stopped for good, the unit restarts it until it initialises the ledger and consumes the permit, and the next deploy under nonce $nonce resumes it, or initialises it under the same permit. $new_network"
+  run_node start || fail "the new network's node is not healthy (exit status $(node_status)). Its record and its start permit ($permit) are in place: unless it has stopped for good, the unit restarts it until it initialises the ledger and consumes the permit, and the next deploy of $network resumes it, or initialises it under the same permit. $new_network"
 fi

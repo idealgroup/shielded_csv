@@ -88,10 +88,10 @@ fn checkpointed(dir: &std::path::Path) -> bool {
     dir.join("state.bin").exists()
 }
 
-/// A refusal that exits with the stale-data status, naming the directory
+/// A refusal that exits with the no-ledger status, naming the directory
 /// and the permit.
 fn assert_refused(error: &anyhow::Error, fixture: &Fixture, problem: &str) {
-    assert_eq!(startup_exit_status(error), Some(EXIT_STALE_DATA), "{error}");
+    assert_eq!(startup_exit_status(error), Some(EXIT_NO_LEDGER), "{error}");
     let message = error.to_string();
     assert!(message.contains("has no checkpoint"), "{message}");
     assert!(message.contains(&fixture.dir.display().to_string()));
@@ -233,7 +233,7 @@ fn a_permit_without_a_ledger_on_disk_is_a_configuration_error() {
 
 /// A ledger lost after `check_ledger_start` decided to resume it: the open
 /// that was to resume it requires the checkpoint itself, so it fails with
-/// the stale-data status and writes no checkpoint, rather than start a new
+/// the no-ledger status and writes no checkpoint, rather than start a new
 /// ledger under the same nonce.
 async fn assert_lost_during_start_up_is_refused(fixture: &Fixture) {
     let da = MemoryDa::default();
@@ -250,11 +250,7 @@ async fn assert_lost_during_start_up_is_refused(fixture: &Fixture) {
         names
     };
     let assert_lost = |error: anyhow::Error| {
-        assert_eq!(
-            startup_exit_status(&error),
-            Some(EXIT_STALE_DATA),
-            "{error}"
-        );
+        assert_eq!(startup_exit_status(&error), Some(EXIT_NO_LEDGER), "{error}");
         let message = error.to_string();
         assert!(message.contains("has no checkpoint"), "{message}");
         assert!(

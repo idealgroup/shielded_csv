@@ -1135,7 +1135,7 @@ fn check_retention(retention: u32, uniqueness_window: u32) -> anyhow::Result<()>
 /// [`check_ledger_start`] made before anything was written: under
 /// [`LedgerStart::Resumes`] the on-disk ledger is opened with
 /// [`Ledger::open_resuming`], so a ledger lost since that decision fails
-/// with [`LedgerLost`] (status 65) instead of starting a new one. The ledger
+/// with [`LedgerLost`] (status 77) instead of starting a new one. The ledger
 /// is opened before any other file is created in its directory.
 fn build_services<D: NullifierDa>(
     settings: &Settings,
@@ -1170,7 +1170,9 @@ fn build_services<D: NullifierDa>(
                     LedgerStart::Resumes => {
                         Archive::open_resuming(archive_config(settings, a), dir.clone())
                     }
-                    _ => Archive::open(archive_config(settings, a), dir.clone()),
+                    LedgerStart::Unguarded | LedgerStart::Permitted(_) => {
+                        Archive::open(archive_config(settings, a), dir.clone())
+                    }
                 },
                 "opening archive state",
             )?,
@@ -1581,7 +1583,7 @@ impl std::error::Error for LedgerLost {}
 /// it (left by a crash between the first checkpoint and the permit's
 /// removal) is removed; a directory without one starts a new ledger only
 /// under a permit naming the network's nonce, and is otherwise refused with
-/// [`LedgerStartRefused`], which exits [`EXIT_STALE_DATA`].
+/// [`LedgerStartRefused`], which exits [`EXIT_NO_LEDGER`].
 ///
 /// This read only decides; the open enforces. A directory found
 /// checkpointed is opened to resume ([`LedgerStart::Resumes`]), and that
@@ -2282,9 +2284,15 @@ async fn commit_all<D: NullifierDa>(
 /// switch between archival and pruned, a corrupt file, or a DA reorganisation
 /// deeper than the scan trail. Every such error says the remedy is a re-sync
 /// into a fresh directory, so a supervisor can act on this status without
-/// parsing the message; the deploy workflow moves the directory aside and
-/// starts over.
+/// parsing the message.
 const EXIT_STALE_DATA: i32 = 65;
+
+/// Exit status (sysexits' `EX_NOPERM`) for a start that would begin a new
+/// ledger without a permit ([`LedgerStartRefused`]) or found its ledger lost
+/// during start-up ([`LedgerLost`]). Unlike [`EXIT_STALE_DATA`], a re-sync
+/// into a fresh directory does not help: it has no checkpoint either. Only
+/// a deploy starting a new network writes a permit.
+const EXIT_NO_LEDGER: i32 = 77;
 
 /// Exit status (sysexits' `EX_NOINPUT`) for a publisher log written under
 /// another consensus version ([`LogOfAnotherVersion`]): the network it
@@ -2339,13 +2347,18 @@ fn finish_startup<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
 }
 
 /// The status a start-up failure exits with, if it has one of its own: a
-/// scan that cannot be resumed, a new ledger refused for want of its
-/// permit, and a ledger lost during start-up exit with the stale-data
-/// status. Every other failure is an
-/// ordinary error (status 1).
+/// scan that cannot be resumed exits with the stale-data status, and a new
+/// ledger refused for want of its permit or a ledger lost during start-up
+/// with [`EXIT_NO_LEDGER`]. Every other failure is an ordinary error
+/// (status 1).
 fn startup_exit_status(error: &anyhow::Error) -> Option<i32> {
-    (error.is::<StaleScan>() || error.is::<LedgerStartRefused>() || error.is::<LedgerLost>())
-        .then_some(EXIT_STALE_DATA)
+    if error.is::<StaleScan>() {
+        Some(EXIT_STALE_DATA)
+    } else if error.is::<LedgerStartRefused>() || error.is::<LedgerLost>() {
+        Some(EXIT_NO_LEDGER)
+    } else {
+        None
+    }
 }
 
 /// The status a data store that does not open exits with, if its failure

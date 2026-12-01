@@ -12,28 +12,31 @@
 #
 # A deploy never changes a network that has started. The genesis deposit
 # (block 1, which pays the faucet) and the DA height of block 1 are not part
-# of the network identity wallets check, which hashes the config's nonce, so
-# a ledger started over under the same nonce would be one the network's
-# wallets accept and that holds none of their coins. The node itself starts
-# a ledger from nothing only under a start permit naming the config's nonce
-# (ledger_start_permit in deploy/glass_coins.toml), which it consumes once
-# the ledger's first checkpoint is durable; with no checkpoint and no permit
-# it exits 65 on any start, a boot or an automatic restart included. The
-# host keeps a record of the network it runs,
-# /var/lib/glasscoins-deploy/network (the nonce and the genesis deposit's
-# recipient and amount), and deploy/install-node.sh fills the deposit in
-# from it. While the config's nonce is the record's, the faucet's wallet
-# must be the one it pays, and a node that cannot resume its data (status
-# 65 or 66: a lost ledger among them) or fails otherwise fails the job with
-# its data, the wallet and the record left in place. A new nonce in
-# deploy/glass_coins.toml is a new network: the job adds the old nonce to
-# /var/lib/glasscoins-deploy/retired-nonces, moves the node's data (all but
-# the courier's directory: mailboxes and account backups are not ledger
+# of the network identity wallets check (`glass faucet network`: the
+# consensus version and settings, the marker, the pinned keys and the
+# config's nonce), so a ledger started over under the same identity would be
+# one the network's wallets accept and that holds none of their coins. The
+# node itself starts a ledger from nothing only under a start permit naming
+# the config's nonce (ledger_start_permit in deploy/glass_coins.toml), which
+# it consumes once the ledger's first checkpoint is durable; with no
+# checkpoint and no permit it exits 77 on any start, a boot or an automatic
+# restart included. The host keeps a record of the network it runs,
+# /var/lib/glasscoins-deploy/network (its identity, nonce and the genesis
+# deposit's recipient and amount), and deploy/install-node.sh fills the
+# deposit in from it. While the staged network's identity is the record's,
+# the faucet's wallet must be the one it pays, and a node that cannot resume
+# its data (status 65, 66 or 77, the last a lost ledger) or fails otherwise
+# fails the job with its data, the wallet and the record left in place; the
+# new binary is installed only once those checks pass. A new identity (a
+# new nonce in deploy/glass_coins.toml, or a CONSENSUS_VERSION bump) is a
+# new network: the job adds the old identity to
+# /var/lib/glasscoins-deploy/retired-networks, moves the node's data (all
+# but the courier's directory: mailboxes and account backups are not ledger
 # data) and the faucet's directory to timestamped backups beside them,
 # makes a new faucet wallet, writes the start permit, records the network
-# and starts the node from empty at the Mutinynet tip. A nonce on the
-# retired list is refused, so a rollback to an earlier config never starts
-# a network under an identity wallets of an old one hold.
+# and starts the node from empty at the Mutinynet tip. A retired identity
+# is refused, so a rollback never starts a network under an identity
+# wallets of an old one hold.
 #
 # Repository settings it needs: the DEPLOY_SSH_KEY secret (a private key in
 # root's authorized_keys on the host), the GLASS_DA_SECRET secret (the funded
@@ -252,8 +255,8 @@ jobs:
       # network's node, its refusal of a lost ledger included, fails the job
       # with its data in place. Only for a new network does it write the
       # start permit the node needs to start a ledger from nothing. A new
-      # network is started only by a new nonce in deploy/glass_coins.toml,
-      # never one on the host list of retired nonces.
+      # network is started only under a new network identity, never one on
+      # the host's list of retired identities.
       - name: Install and restart the node
         run: |
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
