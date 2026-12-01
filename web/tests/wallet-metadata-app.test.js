@@ -378,7 +378,7 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     ownKeys: () => [...new Set([...Reflect.ownKeys(wallet), ...BOUND])],
     getOwnPropertyDescriptor: (_, name) => ({ configurable: true, enumerable: true, writable: true, value: undefined }),
   });
-  const tabs = ["Activity", "Request", "Send"].map(label => ({ label, value: label.toLowerCase() }));
+  const tabs = ["Activity", "Send", "Request"].map(label => ({ label, value: label.toLowerCase() }));
   const context = {
     module: { exports: {} }, h: React.createElement, React,
     window, document, crypto: webcrypto, btoa: window.btoa.bind(window), location: window.location, history: window.history,

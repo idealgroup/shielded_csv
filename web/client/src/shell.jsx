@@ -13,8 +13,8 @@ import { Fade, IN, SPRING, Slide, Swap } from "./motion.jsx";
 
 export const TABS = [
   { value: "activity", label: "Activity" },
-  { value: "request", label: "Request" },
   { value: "send", label: "Send" },
+  { value: "request", label: "Request" },
 ];
 
 export function formatDigits(amount) {
