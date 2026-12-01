@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { webcrypto } from "node:crypto";
 import { createRequire } from "node:module";
-import { shellActions } from "./shell-actions.js";
+import { frameToggles, shellActions } from "./shell-actions.js";
 import test from "node:test";
 import vm from "node:vm";
 import { transformSync } from "esbuild";
@@ -170,9 +170,14 @@ async function harness({ props = {}, book = defaultBook, requested = [], shareCa
   host.append(header, pane, foot);
   const root = createRoot(pane);
   let topVisible;
+  // Send with the frame's contacts and settings toggles, which it drives.
+  function Frame(props) {
+    const [toggles, setToggles] = React.useState(null);
+    return React.createElement(React.Fragment, null, frameToggles(React, toggles, "Send settings"), React.createElement(context.module.exports.SendFlow, { ...props, onToggles: setToggles }));
+  }
   await act(async () => {
     // Shown for the wallet the tests send from, as the App shows Send.
-    root.render(React.createElement(context.module.exports.WalletViewContext.Provider, { value: SEND_VIEW }, React.createElement(context.module.exports.SendFlow, {
+    root.render(React.createElement(context.module.exports.WalletViewContext.Provider, { value: SEND_VIEW }, React.createElement(Frame, {
       start: { address: "", amount: 0, ...start }, draft, balance: 100, price: 0, header, foot, compact, onFoot() {}, onTop: visible => { topVisible = visible; },
       book, nameAtMailbox, faucet, acceptCards: { on: true, toggle() {} }, actions: { shareCard: readShareCard, setShareCard: async on => { shares.push(on); }, recipient },
       onSend: (payment, onRejected) => { sent.push(payment); return onSend(payment, onRejected); }, onGift: (...args) => { gifts.push(args[0]); return onGift(...args); },
@@ -1101,7 +1106,7 @@ test("Send: Gift makes a gift link the payee, for the amount on the pad, and ope
     await app.amountKey("5");
     const canceled = app.button("Slide to fund gift");
     assert.equal(canceled.disabled, false);
-    assert.ok(app.button("Send settings").closest("footer"));
+    assert.equal(app.button("Send settings").disabled, false, "Settings stay open to a tap");
     await app.click("Close gift");
     assert.ok(app.button("Choose who to pay"), "To again");
     await app.settle(() => canceled.release());
@@ -1796,7 +1801,7 @@ test("Send: an answer for a request replaced since names no pasted payment", asy
   } finally { await app.close(); }
 });
 
-test("Send: Settings, in the foot of the contacts, hold the attach-by-default switch, a wallet setting", async () => {
+test("Send: Settings, beside Explorer while the contacts show, hold the attach-by-default switch, a wallet setting", async () => {
   const app = await harness({ parseRequest: async value => invoice(value) });
   try {
     await app.click("Contact");

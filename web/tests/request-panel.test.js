@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { shellActions } from "./shell-actions.js";
+import { frameToggles, shellActions } from "./shell-actions.js";
 import test from "node:test";
 import vm from "node:vm";
 import { transformSync } from "esbuild";
@@ -87,24 +87,25 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
   };
   vm.runInNewContext(code, context);
   const host = document.createElement("div");
-  const header = document.createElement("header"); const foot = document.createElement("footer");
-  host.append(header, foot); document.body.append(host);
+  const header = document.createElement("header");
+  host.append(header); document.body.append(host);
   const pane = document.createElement("main"); host.append(pane);
   const requests = [];
   const root = createRoot(pane);
   let present = true, rerender;
   function App() {
     const [entry, setEntry] = React.useState(shown);
+    const [toggles, setToggles] = React.useState(null);
     rerender = React.useReducer(n => n + 1, 0)[1];
-    return React.createElement(context.module.exports.RequestPanel, {
+    return React.createElement(React.Fragment, null, frameToggles(React, toggles, "Request settings"), React.createElement(context.module.exports.RequestPanel, {
       request: "any-amount", shown: entry, book, price: 0,
-      header, foot, initialMode, onFoot() {}, faucet, actions: { shareCard: async () => false, setShareCard: async () => {} }, acceptCards: { on: true, toggle() {} }, onCourier() {}, onAsk: async () => {}, onPay: request => paid.push(request),
+      header, onToggles: setToggles, initialMode, onFoot() {}, faucet, actions: { shareCard: async () => false, setShareCard: async () => {} }, acceptCards: { on: true, toggle() {} }, onCourier() {}, onAsk: async () => {}, onPay: request => paid.push(request),
       onCreate: async (...args) => {
         requests.push(args);
         return create ? create(...args) : { request: `new-${requests.length}`, amount: args[0], memo: args[1] };
       },
       onShow: request => setEntry(request ? { request, amount: requests.at(-1)?.[0], memo: requests.at(-1)?.[1] } : null),
-    });
+    }));
   }
   await act(async () => { root.render(React.createElement(App)); await tick(); });
   return {
@@ -249,7 +250,7 @@ for (const destination of ["Contacts", "Request settings"]) {
   });
 }
 
-test("real RequestPanel: Get coins is not on the code or in the foot (it is in Activity's card)", async () => {
+test("real RequestPanel: Get coins is not on the code or beside the tab bar (it is in Activity's card)", async () => {
   const app = await harness({ faucet: { onOpen: () => {} } });
   try { assert.equal(app.button("Get coins"), undefined); } finally { await app.close(); }
 });

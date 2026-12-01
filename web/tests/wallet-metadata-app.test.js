@@ -464,7 +464,7 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
       if (name === "./motion.jsx") return { FADE: { exit: {} }, Fade: element("div"), Slide: element("div"), Swap: element("span"), Collapse: wrapper, Pane: element("div") };
       if (name === "./shell.jsx") return {
         ...shellActions(React), TABS: tabs, formatBtc: amount => `₿ ${amount}`, useFit: () => () => {},
-        WalletFrame: ({ top, action, foot, children, onSelect, inert }) => React.createElement("main", { inert: inert || undefined }, top, action, children, foot,
+        WalletFrame: ({ top, action, contacts, foot, settings, children, onSelect, inert }) => React.createElement("main", { inert: inert || undefined }, top, contacts, action, children, foot, settings,
           React.createElement("nav", null, tabs.map(tab => React.createElement("button", { key: tab.value, onClick: () => onSelect(tab.value) }, tab.label)))),
         ActivityLayout: ({ message, history, foot }) => React.createElement("section", null, message, history, foot),
         GetCoinsLink: ({ onClick }) => React.createElement("button", { onClick }, "Get coins"),
@@ -3185,12 +3185,13 @@ test("real App: Activity's Contacts and Settings toggles show the contacts card 
   const app = await harness({ initiallyActive: "wallet-a" });
   try {
     await app.click("Activity");
-    assert.ok(app.button("Contacts"), "the foot's left toggle");
-    assert.ok(app.button("Request settings"), "the foot's right toggle");
+    assert.equal(app.button("Contacts").getAttribute("aria-pressed"), "false", "the toggle beside My contact");
+    assert.ok(app.button("Request settings"), "the toggle beside Explorer");
     await app.click("Contacts");
     assert.ok(app.button("My contact") && app.button("Add contact"), "the shared contacts card");
-    assert.ok(app.button("Show the history"), "the toggle now says how to go back");
-    await app.click("Show the history");
+    assert.equal(app.button("Contacts").getAttribute("aria-pressed"), "true", "the toggle is pressed while they show");
+    await app.click("Contacts");
+    assert.equal(app.button("Contacts").getAttribute("aria-pressed"), "false", "a second tap goes back to the history");
     assert.ok(app.button("My contact"), "available beside the balance");
     await app.click("Request settings");
     assert.ok(app.button("Close settings"), "Settings reads Close");
@@ -3316,7 +3317,7 @@ test("real App: a request an introduction carried is Activity's: paid as is, add
     try {
       await contactsMode(app);
       assert.doesNotMatch(app.host.textContent, /Someone/, "not among the contacts");
-      await app.click("Show the history");
+      await app.click("Contacts");
       assert.match(app.host.textContent, /Someone requests/);
       assert.match(app.host.textContent, /lunch/);
       await app.expand("Someone requests");
