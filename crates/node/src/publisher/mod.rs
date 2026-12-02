@@ -533,10 +533,11 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
     /// A log of another consensus version ends its network once a deploy
     /// acts on it, so the claim is checked against the ledger. A real change
     /// of version refuses the ledger first, and the ledger is rebuilt empty
-    /// before the log is read. A ledger of this node's version that holds
-    /// blocks beside a log naming another version is no version change: one
-    /// of the two is damaged, a flipped digit in the version line being
-    /// enough, and that is an ordinary error.
+    /// before the log is read, holding only the blocks it builds itself
+    /// ([`Ledger::first_signed_ordinal`]). A ledger of this node's version
+    /// that holds more beside a log naming another version is no version
+    /// change: one of the two is damaged, a flipped digit in the version
+    /// line being enough, and that is an ordinary error.
     fn corroborated(&self, error: io::Error) -> io::Error {
         let Some(refusal) = error
             .get_ref()
@@ -544,10 +545,14 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         else {
             return error;
         };
-        let blocks = self.validator.lock().unwrap().history_leaf_count() - 1;
-        if blocks == 0 {
+        let ledger = self.validator.lock().unwrap();
+        let blocks = ledger.history_leaf_count() - 1;
+        // Blocks the ledger builds itself before the first signed one are
+        // there in a rebuilt ledger too (`recover`).
+        if blocks < ledger.first_signed_ordinal() {
             return error;
         }
+        drop(ledger);
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -576,14 +581,21 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         let shared = self.validator.clone();
         let mut ledger = shared.lock().unwrap();
         if self.sequencing() == Sequencing::Validator {
+            // Blocks below the first signed one are the ledger's own (the
+            // genesis block, and block 1 when a genesis deposit is
+            // configured): no log holds them, and one that does belongs to
+            // another network. From the first signed block on, the log
+            // holds the ledger's tip under the same root.
+            let first = ledger.first_signed_ordinal();
             let count = self.index.count();
             let tip = ledger.history_leaf_count() - 1;
-            if tip > count
-                || (tip > 0
-                    && self
-                        .index
-                        .block(tip)
-                        .is_none_or(|block| block.root != ledger.root()))
+            if (1..first).any(|ordinal| self.index.block(ordinal).is_some())
+                || (tip >= first
+                    && (tip > count
+                        || self
+                            .index
+                            .block(tip)
+                            .is_none_or(|block| block.root != ledger.root())))
             {
                 return Err(invalid("publisher log conflicts with ledger history"));
             }
@@ -898,9 +910,17 @@ impl<D: NullifierDa, S: SigilStore> Publisher<D, S> {
         self.index.listing(before, limit)
     }
 
-    /// Newest logged ordinal, without decoding historical batches.
+    /// How many blocks [`Self::sequenced_blocks`] lists in all, without
+    /// decoding historical batches: the log holds every signed block, from
+    /// the first ([`Ledger::first_signed_ordinal`]) to the newest, without
+    /// a gap (`recover`).
     pub fn sequenced_count(&self) -> u64 {
-        self.index.count()
+        match self.index.count() {
+            0 => 0,
+            newest => {
+                (newest + 1).saturating_sub(self.validator.lock().unwrap().first_signed_ordinal())
+            }
+        }
     }
 
     /// Accept a client's sigil into the publication queue, durably, so that
@@ -3707,6 +3727,183 @@ mod tests {
         assert_eq!(publisher.validator().lock().unwrap().root(), root);
         assert_eq!(publisher.flush().await.unwrap().len(), 1);
         assert!(publisher.flush().await.unwrap().is_empty(), "in flight");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A validator-sequencing publisher whose ledger is configured with a
+    /// genesis deposit, so the ledger builds block 1 itself.
+    fn deposit_publisher(
+        da: &MemoryDa,
+        ledger_dir: &Path,
+        log_dir: &Path,
+    ) -> io::Result<Publisher<MemoryDa>> {
+        use glass_core::claim::deposit::GenesisDeposit;
+        use glass_core::ledger::LedgerConfig;
+        use glass_core::parameters::Consensus;
+        use glass_core::testing::test_validator;
+        let ledger = Ledger::open(
+            LedgerConfig {
+                consensus: Consensus::new(MAX_ANCHOR_AGE, 200)
+                    .with_sequencing(Sequencing::Validator),
+                validator: Some(test_validator().public()),
+                genesis_deposit: Some(GenesisDeposit {
+                    recipient: glass_core::resource::id::Address([7; 32]),
+                    amount: glass_core::resource::value::Value(70),
+                }),
+                ..LedgerConfig::new(200)
+            },
+            ledger_dir.to_path_buf(),
+        )?;
+        let mut publisher = Publisher::with_ledger(da.clone(), config(8), None, share(ledger))
+            .sequencing_with(test_validator());
+        publisher.persist(log_dir)?;
+        Ok(publisher)
+    }
+
+    /// Under validator sequencing with a genesis deposit the ledger builds
+    /// block 1 itself and the first signed block is block 2, so the log
+    /// never holds block 1. A publisher opens beside that block on new
+    /// directories, restarts before and after it signs, replays a logged
+    /// block its ledger lost, and still refuses a ledger ahead of its log,
+    /// a log with a gap, a log holding a block 1 of its own, and a log
+    /// whose tip has another root.
+    #[tokio::test]
+    async fn a_publisher_starts_beside_the_ledger_s_own_block_one() {
+        use glass_core::testing::sigil_anchored;
+        let base =
+            std::env::temp_dir().join(format!("glass-deposit-recovery-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (log, ledger_dir) = (base.join("log"), base.join("ledger"));
+        let da = MemoryDa::default();
+        let refused = |result: io::Result<Publisher<MemoryDa>>, expected: &str| {
+            let error = result.err().expect("the publisher opened");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+            assert!(error.to_string().contains(expected), "{error}");
+        };
+
+        // New, empty directories: block 1 is the ledger's own.
+        let publisher = deposit_publisher(&da, &ledger_dir, &log).unwrap();
+        let deposit_root = root(&publisher);
+        assert_eq!(
+            publisher.validator().lock().unwrap().history_leaf_count(),
+            2
+        );
+        assert_eq!(publisher.sequenced_count(), 0);
+        assert!(publisher.sequenced_blocks(None, 10).is_empty());
+        drop(publisher);
+        // Restarted before any block is signed.
+        let mut publisher = deposit_publisher(&da, &ledger_dir, &log).unwrap();
+        assert_eq!(root(&publisher), deposit_root);
+        publisher.submit(sigil(1)).unwrap();
+        let second = publisher.sequence().unwrap();
+        assert_eq!(second.ordinal, 2);
+        assert_eq!(publisher.sequenced_count(), 1);
+        assert_eq!(publisher.sequenced_blocks(None, 10)[0].block, second);
+        drop(publisher);
+        // Logged but not checkpointed: a ledger that lost block 2 (here, a
+        // new one) gets it back from the log.
+        let lost = base.join("lost");
+        let publisher = deposit_publisher(&da, &lost, &log).unwrap();
+        assert_eq!(root(&publisher), second.root);
+        drop(publisher);
+        // Restarted after one: nothing to replay, the block goes out, and
+        // the next is block 3.
+        let mut publisher = deposit_publisher(&da, &ledger_dir, &log).unwrap();
+        assert_eq!(root(&publisher), second.root);
+        assert_eq!(publisher.flush().await.unwrap().len(), 1);
+        publisher.submit(sigil_anchored(2, second.root)).unwrap();
+        let third = publisher.sequence().unwrap();
+        assert_eq!(third.ordinal, 3);
+        assert_eq!(publisher.sequenced_count(), 2);
+        drop(publisher);
+        let publisher = deposit_publisher(&da, &ledger_dir, &log).unwrap();
+        assert_eq!(root(&publisher), third.root);
+        drop(publisher);
+        let publisher = deposit_publisher(&da, &base.join("lost-both"), &log).unwrap();
+        assert_eq!(root(&publisher), third.root);
+        drop(publisher);
+
+        // A ledger ahead of the log beyond its own block: a new log beside
+        // the ledger that holds blocks 2 and 3.
+        refused(
+            deposit_publisher(&da, &ledger_dir, &base.join("empty-log")),
+            "publisher log conflicts with ledger history",
+        );
+        // The version line and the signed blocks of a log, less any block
+        // in `dropped`, as a new log in `dir`.
+        let signed_only = |from: &Path, dir: &Path, dropped: &[&L2Block]| {
+            std::fs::create_dir_all(dir).unwrap();
+            let events = std::fs::read_to_string(from.join(LOG_FILE)).unwrap();
+            let kept: String = events
+                .lines()
+                .filter(|line| {
+                    line.contains("\"event\":\"version\"")
+                        || (line.contains("\"event\":\"sequenced\"")
+                            && !dropped
+                                .iter()
+                                .any(|block| line.contains(&hex::encode(block.encode()))))
+                })
+                .map(|line| format!("{line}\n"))
+                .collect();
+            std::fs::write(dir.join(LOG_FILE), kept).unwrap();
+        };
+        // A gap before a signed block: the log without block 2.
+        let only_third = base.join("only-third");
+        signed_only(&log, &only_third, &[&second]);
+        refused(
+            deposit_publisher(&da, &base.join("gap-ledger"), &only_third),
+            "publisher log has a gap before a signed block",
+        );
+        // A log holding a signed block 1, as one from a network without
+        // the deposit would: the ledger built block 1 itself.
+        let plain_log = base.join("plain-log");
+        let mut plain = sequencing_publisher(&da, &base.join("plain-ledger"), &plain_log);
+        plain.submit(sigil(1)).unwrap();
+        let plain_first = plain.sequence().unwrap();
+        assert_eq!(plain_first.ordinal, 1);
+        let tip = plain_first.root;
+        plain.submit(sigil_anchored(5, tip)).unwrap();
+        let tip = plain.sequence().unwrap().root;
+        plain.submit(sigil_anchored(6, tip)).unwrap();
+        assert_eq!(plain.sequence().unwrap().ordinal, 3);
+        drop(plain);
+        refused(
+            deposit_publisher(&da, &base.join("beside-plain"), &plain_log),
+            "publisher log conflicts with ledger history",
+        );
+        // A logged tip whose root differs from the ledger's: that log's
+        // blocks 2 and 3, beside the ledger whose block 3 is the deposit
+        // network's.
+        let other_tip = base.join("other-tip");
+        signed_only(&plain_log, &other_tip, &[&plain_first]);
+        refused(
+            deposit_publisher(&da, &ledger_dir, &other_tip),
+            "publisher log conflicts with ledger history",
+        );
+
+        // A log of another consensus version beside a ledger holding only
+        // its own block 1, as a deploy leaves after rebuilding it, is
+        // refused as such; beside one holding signed blocks it is damage.
+        let running = deposit_publisher(&da, &base.join("version-ledger"), &base.join("v"))
+            .unwrap()
+            .consensus_version;
+        let other = base.join("other-version");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            other.join(LOG_FILE),
+            format!("{{\"event\":\"version\",\"consensus\":{}}}\n", running - 1),
+        )
+        .unwrap();
+        let error = deposit_publisher(&da, &base.join("rebuilt"), &other)
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .get_ref()
+                .is_some_and(|inner| inner.is::<LogOfAnotherVersion>()),
+            "{error}"
+        );
+        refused(deposit_publisher(&da, &ledger_dir, &other), "damaged");
         let _ = std::fs::remove_dir_all(&base);
     }
 
