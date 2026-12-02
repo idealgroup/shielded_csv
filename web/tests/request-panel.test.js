@@ -30,8 +30,7 @@ const motion = new Proxy({}, { get: (_, tag) => element(tag) });
 
 // `draft`: the holder the App keeps Request's pad in across views (none by
 // default).
-async function harness({ initialMode, askAlice = false, shown = { request: "original", amount: 5, memo: "existing message" }, create, faucet, checkCourier = async () => {}, open = [], phone = false, ask, price = 0, draft = null } = {}) {
-  const stored = new Map();
+async function harness({ initialMode, askAlice = false, shown = { request: "original", amount: 5, memo: "existing message" }, create, faucet, checkCourier = async () => {}, open = [], phone = false, ask, price = 0, draft = null, stored = new Map() } = {}) {
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
   const metadata = createWalletMetadata({ storage, scope: ["test"] });
   metadata.activate("test-wallet");
@@ -503,6 +502,26 @@ test("real RequestPanel: the pad's amount and ₿/$ survive its settings, Ask co
     assert.doesNotMatch(fresh.host.querySelector("header").textContent, /12\.34/);
     assert.equal(fresh.button("Currency: $").getAttribute("aria-pressed"), "true");
   } finally { await fresh.close(); }
+});
+
+test("real RequestPanel: leading zeros are not typed, a contact's pad starts at ₿ 0 whatever the pad was left at, and a sub-cent amount stays in ₿", async () => {
+  const app = await harness({ shown: null });
+  try {
+    await typeAmount(app.host, "0005");
+    assert.match(app.host.querySelector("header").textContent, /₿ 5/);
+    await typeAmount(app.host, "Delete");
+    assert.match(app.host.querySelector("header").textContent, /₿ 0/, "one Delete clears it: the zeros were never typed");
+  } finally { await app.close(); }
+  const asking = await harness({ askAlice: true, draft: { current: { amountStr: "5000", inUsd: false, sats: 5000 } } });
+  try {
+    assert.match(asking.host.querySelector("header").textContent, /₿ 0/, "not the amount left on the ordinary pad");
+  } finally { await asking.close(); }
+  // ₿ 3 is under a cent at this price: in dollars it would read $0.00 and ask for nothing.
+  const small = await harness({ shown: { request: "original", amount: 3, memo: "" }, price: 100_000, stored: new Map([["glass_currency", JSON.stringify("usd")]]) });
+  try {
+    assert.match(small.host.querySelector("header").textContent, /₿ 3/);
+    assert.equal(small.button("Currency: ₿").getAttribute("aria-pressed"), "true");
+  } finally { await small.close(); }
 });
 
 test("real RequestPanel: the settings end with Appearance, System, Light or Dark, which theme.js saves", async () => {

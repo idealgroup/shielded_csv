@@ -946,7 +946,6 @@ function BackAction({ onClick, label }) {
 const CHEVRON_RIGHT_ICON = "M504-480 320-664l56-56 240 240-240 240-56-56 184-184Z";
 const OPEN_TAB_ICON = "M200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h280v80H200v560h560v-280h80v280q0 33-23.5 56.5T760-120H200Zm188-212-56-56 372-372H560v-80h280v280h-80v-144L388-332Z";
 const EDIT_ICON = "M200-200h57l391-391-57-57-391 391v57Zm-80 80v-170l528-527q12-11 26.5-17t30.5-6q16 0 31 6t26 18l55 56q12 11 17.5 26t5.5 30q0 16-5.5 30.5T817-647L290-120H120Zm640-584-56-56 56 56Zm-141 85-28-29 57 57-29-28Z";
-const REDEEM_ICON = "M160-280v80h640v-80H160Zm0-440h88q-5-9-6.5-19t-1.5-21q0-50 35-85t85-35q30 0 55.5 15.5T460-826l20 26 20-26q18-24 44-39t56-15q50 0 85 35t35 85q0 11-1.5 21t-6.5 19h88q33 0 56.5 23.5T880-640v440q0 33-23.5 56.5T800-120H160q-33 0-56.5-23.5T80-200v-440q0-33 23.5-56.5T160-720Zm0 320h640v-240H596l84 114-64 46-136-184-136 184-64-46 82-114H160v240Zm200-320q17 0 28.5-11.5T400-760q0-17-11.5-28.5T360-800q-17 0-28.5 11.5T320-760q0 17 11.5 28.5T360-720Zm240 0q17 0 28.5-11.5T640-760q0-17-11.5-28.5T600-800q-17 0-28.5 11.5T560-760q0 17 11.5 28.5T600-720Z";
 const BACKSPACE_ICON = "m456-320 104-104 104 104 56-56-104-104 104-104-56-56-104 104-104-104-56 56 104 104-104 104 56 56Zm-96 160q-19 0-36-8.5T296-192L80-480l216-288q11-15 28-23.5t36-8.5h440q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H360ZM180-480l180 240h440v-480H360L180-480Zm400 0Z";
 
 // Pieces
@@ -2226,6 +2225,13 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // from its Activity row, which the wallet must still find open.
   const [payments, setPayments] = useState(() => restored?.list ?? [{ ...fresh(), queued: start.queued, slid: reviewed, requireUnpaid: start.requireUnpaid === true, listed: start.listed ?? null }]);
   const [at, setAt] = useState(restored?.at ?? 0);
+  // The pad's row is brought into view in the payments' extended view as
+  // it opens or another row goes on the pad, not on every render: the list
+  // stays where it was scrolled to.
+  const padRow = useRef(null);
+  useLayoutEffect(() => {
+    padRow.current?.scrollIntoView?.({ block: "nearest" });
+  }, [at, queueOpen]);
   const many = payments.length > 1;
   // A payee's pad, or Gift's.
   const padOpen = mode === "pad" || (mode === "amount" && !!giftReview);
@@ -3578,7 +3584,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       // wallet decides whom it can tell, or while a payment is at ₿ 0.
       disabled={replaced || reading || deciding || unpriced.length > 0 || Boolean(quoteTo && (feeCap == null || recipientSats <= 0 || exceeds(maxDebit)))}
       onConfirm={confirm}
-      label={unpriced.length ? `Enter an amount for ${unpriced.join(", ")}` : many ? `Slide to send ${payments.length} payments` : recipient?.lightning ? "Slide to pay" : recipient?.withdraw ? "Slide to withdraw" : "Slide to send"}
+      label={replaced ? "This wallet was replaced" : unpriced.length ? `Enter an amount for ${unpriced.join(", ")}` : many ? `Slide to send ${payments.length} payments` : recipient?.lightning ? "Slide to pay" : recipient?.withdraw ? "Slide to withdraw" : "Slide to send"}
       confirmedLabel="Sending"
       message={slideMessage}
     />
@@ -3631,7 +3637,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         {listed.map((p) => {
           const onPad = p.i === at;
           return (
-            <li key={p.id} ref={onPad ? (el) => el?.scrollIntoView?.({ block: "nearest" }) : undefined} className="border-b border-black dark:border-white">
+            <li key={p.id} ref={onPad ? padRow : undefined} className="border-b border-black dark:border-white">
               <div className="flex items-center gap-1 pl-3.5 pr-1">
                 <button type="button" onClick={() => pick(p.i)} aria-label={`Payment to ${label(p)}`} aria-current={onPad ? "true" : undefined}
                   className={`${rowButton} min-h-[50px] min-w-0 flex-1 py-1.5 ${onPad ? "font-bold" : "font-medium"}`} style={tapStyle}>
@@ -3770,7 +3776,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // request fixes the amount; on Gift's a read leaves them, unless a tip
   // waits on it.
   const padKeys = requested === null && (!reading || (mode === "amount" && !tipLocked));
-  const left = mode === "pad" && balance !== null ? `${formatBtc(balance - sats - others)} left after` : "";
+  // A request can fix an amount past the balance, which the keys cannot.
+  const left = mode !== "pad" || balance === null ? "" : balance < sats + others ? "Not enough balance" : `${formatBtc(balance - sats - others)} left after`;
   const payeeLine = mode === "pad" ? `To ${label(standing[at])}` : giftKind === "tip" ? "Tip on X" : "Gift link";
   const boxText = mode === "pad"
     ? `${payments.length === 1 ? "1 payment" : `${payments.length} payments`} · ${formatBtc(sats + others)}`
@@ -3802,7 +3809,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // extended view's first row (a refusal Queue answers; Tip on X's).
   const boxMessage = mode === "pad" ? (queueable ? refusal : null) : giftKind === "tip" ? choiceMessage : null;
   const padPane = (
-    <div className="mt-auto flex shrink-0 flex-col gap-2" inert={submitting || undefined}>
+    <div className="mt-auto flex flex-col gap-2" inert={submitting || undefined}>
       {boxMessage && (
         <div className="shrink-0 overflow-hidden rounded-[12px] border border-black dark:border-white">
           {/* Its row's own line under it is hidden under the box's. */}
@@ -4475,7 +4482,8 @@ function useAmount({ price, initial = 0, restored = null, limit = () => false, f
       return;
     }
     if (amountStr.length >= (inUsd ? MAX_USD_CENTS_DIGITS : MAX_SATS_DIGITS)) return;
-    const value = amountStr + key;
+    // No leading zeros: they would show as nothing and count as digits.
+    const value = (amountStr + key).replace(/^0+/, "");
     const next = satsFrom(value, inUsd);
     if (limit(next)) return overLimit();
     setAmountStr(value);
@@ -4498,7 +4506,11 @@ function useAmount({ price, initial = 0, restored = null, limit = () => false, f
   useEffect(() => {
     if (applied.current || !price) return;
     applied.current = true;
-    setCurrency(readJson(CURRENCY_KEY, "btc") === "usd", false);
+    const usd = readJson(CURRENCY_KEY, "btc") === "usd";
+    // An amount already on the pad that is under a cent stays in ₿: in
+    // dollars it would become 0 (`setCurrency`).
+    if (usd && sats && !formatUsdCentsEntryFromSats(sats, price)) return;
+    setCurrency(usd, false);
   }, [price]);
   // Put an amount in ₿ on the pad, or clear it with 0; `keepCurrency`
   // shows it in dollars where the pad is in dollars.
@@ -4557,7 +4569,9 @@ function Keypad({ onPress }) {
   const pad = useRef(null);
   useKeypadKeyboard(pad, onPress);
   return (
-    <div ref={pad} className="grid shrink-0 grid-cols-3 grid-rows-[repeat(4,44px)] gap-2">
+    // The keys are 44 px tall, and give up height (to 28 px) before a short
+    // screen would cut the pad or what stands under it.
+    <div ref={pad} className="grid grid-cols-3 grid-rows-[repeat(4,minmax(28px,44px))] gap-2">
       {KEYS.map((key) =>
         key ? (
           <PressDepth
@@ -4675,7 +4689,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, draf
   // a holder the App keeps): another view or tab and back keeps them. Left
   // untouched, the request on show can be checked after the pad opened, and
   // the pad follows it until a key is pressed.
-  const amount = useAmount({ price, initial: contact ? 0 : shown?.amount ?? 0, restored: draft?.current });
+  const amount = useAmount({ price, initial: contact ? 0 : shown?.amount ?? 0, restored: contact ? null : draft?.current });
   const edited = useRef(!!contact || !!draft?.current);
   useEffect(() => {
     if (draft && (edited.current || amount.inUsd)) draft.current = { amountStr: amount.amountStr, inUsd: amount.inUsd, sats: amount.sats };
@@ -4764,12 +4778,15 @@ export function RequestPanel({ request, shown, checked = null, book, price, draf
     setHanding(true);
   };
   useEffect(() => {
-    if (!handing || taking) return;
+    if (!handing) return;
+    // Left for another view meanwhile (the code, Ask contact, the settings).
+    if (view !== "pad") return setHanding(false);
+    if (taking) return;
     if (error) return setHanding(false);
     if (!uri || (shown?.amount ?? 0) !== amount.sats) return;
     setHanding(false);
     handOutFrom(offeredPad);
-  }, [handing, taking, error, uri, shown?.amount]);
+  }, [handing, taking, error, uri, shown?.amount, view]);
   const press = (key) => {
     edited.current = true;
     setHanding(false);
@@ -8222,14 +8239,15 @@ export function App() {
     if (payment) openSend(payment);
   }, [screen, openSend]);
 
-  // A contact card's link: the contact book, its card in Add contact.
+  // A contact card's link: the contact book, its card in Add contact, once
+  // the wallet's view is known (the book's panel is that view's, `usePeople`).
   useEffect(() => {
-    if (screen !== "wallet" || !pendingProtocolContact) return;
+    if (screen !== "wallet" || !walletView || !pendingProtocolContact) return;
     const card = pendingProtocolContact;
     pendingProtocolContact = null;
     setBookOpen(true);
     people.setPanel({ view: "add", card });
-  }, [screen]);
+  }, [screen, walletView]);
 
   // Put on Request what one check of the stored wallet allows: `held`, the
   // request it showed before, if the wallet verified is the one that issued
@@ -9239,6 +9257,7 @@ export function App() {
         onBackup={() => {
           setBackupAsked(true);
           setClaimOpen(false);
+          if (tab === "activity") setActivityView("settings");
           backup();
         }}
       />
@@ -9550,6 +9569,9 @@ export function App() {
               }
             >
               <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+                {/* Under the contact book the pane takes no input: its pad
+                    would still hear the keyboard, and its slide the Tab key. */}
+                <div className="contents" inert={bookOpen || undefined}>
                 <AnimatePresence initial={false} mode="popLayout" custom={shift}>
                   <Pane key={tab === "send" ? `send-${sendStart.key}` : tab} dir={shift}>
                     {tab === "activity" && (
@@ -9718,6 +9740,7 @@ export function App() {
                     {tab === "send" && renderSend(false)}
                   </Pane>
                 </AnimatePresence>
+                </div>
                 {/* The contact book over the tab's pane, which keeps its state under it. */}
                 <AnimatePresence initial={false}>
                   {bookOpen && (

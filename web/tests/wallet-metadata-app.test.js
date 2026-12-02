@@ -3319,7 +3319,10 @@ test("real App: the contact book is the same over Request and Send, shows no gea
       assert.ok(rows.includes("Alice") && rows.includes("Add contact"), `${tab}: its contacts and +`);
       assert.ok(!rows.includes("Scan") && !rows.includes("Show QR"), `${tab}: and nothing of the tab`);
       assert.ok(!app.button(settings), `${tab}: no gear over the book`);
+      const under = [...app.host.querySelectorAll("[inert] button")].map(button => button.getAttribute("aria-label") ?? button.textContent);
+      assert.ok(under.some(label => /^(Show QR|Scan)$/.test(label)), `${tab}: the pane under the book takes no input`);
       await app.click("Contacts");
+      assert.ok(!app.host.querySelector("[inert] button"), `${tab}: and takes it again once the book is closed`);
       await app.click(settings);
       assert.ok(app.button("Close settings"), `${tab}: the book closed, the gear opens the tab's settings`);
       await app.click("Close settings");

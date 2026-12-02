@@ -439,7 +439,14 @@ test("Send: a request that fixes its amount has no keys, its amount at the top a
     assert.equal(app.shownAmount(), "7");
     assert.equal(app.paymentsBox().textContent, "1 payment · ₿ 7");
     assert.ok(app.button("Slide to send"), "the slide under the box");
+    assert.match(app.host.querySelector("header").textContent, /₿ 93 left after/);
   } finally { await app.close(); }
+  const over = await harness({ clipboard: async () => "fixed", parseRequest: async value => ({ ...invoice(value), amount: 700 }) });
+  try {
+    await over.pasteFromClipboard();
+    assert.match(over.host.querySelector("header").textContent, /Not enough balance/, "an amount past the balance is said, not a negative balance");
+    assert.doesNotMatch(over.host.querySelector("header").textContent, /left after/);
+  } finally { await over.close(); }
 });
 
 test("Send: a contact's address under another mailbox is not named as the contact", async () => {
