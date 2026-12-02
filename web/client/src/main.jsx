@@ -3722,7 +3722,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // latest sends, newest first, as many as fit; their heading, as Request's
   // open requests, opens them over the whole card (`latestOpen`). What a
   // read or a refusal there says is the box's first row.
-  const whoButton = "h-14! w-full gap-2! text-[14px]! font-semibold!";
+  const whoButton = TILE_BUTTON;
   const landing = (
     <>
       <div className="grid shrink-0 grid-cols-2 gap-2 [@media(max-height:600px)]:grid-cols-4">
@@ -4617,9 +4617,10 @@ function Keypad({ onPress }) {
 // The code's tile's padding in its card, the same on every side; the row of
 // Share or Copy sits in the bottom one.
 const CARD_PAD = 36;
-// The pad's three buttons (two from a contact), an icon over each label,
-// flat (no depth, their border kept): on Request only the keypad's keys stand.
-const ASK_BUTTON = "h-14! w-full flex-col! gap-1! text-[14px]! font-semibold!";
+// Send's landing tiles (Onboard, Paste, Scan, Contact) and Request's pad
+// buttons (Show QR, Share, Ask contact; Back and Ask from a contact): one
+// look, the icon left of its label, with PressDepth's own depth.
+const TILE_BUTTON = "h-14! w-full gap-2! text-[14px]! font-semibold!";
 const COUNT_WORDS = ["One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten", "Eleven", "Twelve"];
 
 function openRequestsLabel(count) {
@@ -4868,27 +4869,27 @@ export function RequestPanel({ request, shown, checked = null, book, price, draf
               <Keypad onPress={press} />
               {picked ? (
                 <div className="grid shrink-0 grid-cols-2 gap-2">
-                  <PressDepth depth={0} onClick={back} aria-label="Back to the request page" wrapperClassName="w-full" className={ASK_BUTTON}>
-                    <Icon path={CHEVRON_LEFT_ICON} className="size-[20px]" />
+                  <PressDepth onClick={back} aria-label="Back to the request page" wrapperClassName="w-full" className={TILE_BUTTON}>
+                    <Icon path={CHEVRON_LEFT_ICON} className="size-[22px] shrink-0" />
                     Back
                   </PressDepth>
-                  <PressDepth depth={0} onClick={() => askContact(picked)} disabled={askingId !== null} wrapperClassName="w-full" className={ASK_BUTTON}>
-                    <Icon path={asked ? CHECK_ICON : PERSON_ICON} className="size-[20px]" />
-                    <span className="max-w-full truncate px-1">{asked ? "Asked" : `Ask ${picked.name}`}</span>
+                  <PressDepth onClick={() => askContact(picked)} disabled={askingId !== null} wrapperClassName="w-full" className={TILE_BUTTON}>
+                    <Icon path={asked ? CHECK_ICON : PERSON_ICON} className="size-[22px] shrink-0" />
+                    <span className="min-w-0 truncate">{asked ? "Asked" : `Ask ${picked.name}`}</span>
                   </PressDepth>
                 </div>
               ) : (
                 <div className="grid shrink-0 grid-cols-3 gap-2">
-                  <PressDepth depth={0} onClick={showCode} wrapperClassName="w-full" className={ASK_BUTTON}>
-                    <Icon path={SHOW_QR_ICON} className="size-[26px]" />
+                  <PressDepth onClick={showCode} wrapperClassName="w-full" className={TILE_BUTTON}>
+                    <Icon path={SHOW_QR_ICON} className="size-[22px] shrink-0" />
                     Show QR
                   </PressDepth>
-                  <PressDepth depth={0} onClick={handOutPad} disabled={!present} aria-label={canShare ? "Share the request link" : "Copy the request link"} wrapperClassName="w-full" className={ASK_BUTTON}>
-                    <Icon path={canShare ? SHARE_ICON : status === "copied" ? CHECK_ICON : COPY_ICON} className="size-[20px]" />
+                  <PressDepth onClick={handOutPad} disabled={!present} aria-label={canShare ? "Share the request link" : "Copy the request link"} wrapperClassName="w-full" className={TILE_BUTTON}>
+                    <Icon path={canShare ? SHARE_ICON : status === "copied" ? CHECK_ICON : COPY_ICON} className="size-[22px] shrink-0" />
                     {canShare ? "Share" : status === "copied" ? "Copied" : "Copy"}
                   </PressDepth>
-                  <PressDepth depth={0} onClick={() => openList("ask")} aria-label="Ask a contact" wrapperClassName="w-full" className={ASK_BUTTON}>
-                    <Icon path={PERSON_ICON} className="size-[20px]" />
+                  <PressDepth onClick={() => openList("ask")} aria-label="Ask a contact" wrapperClassName="w-full" className={TILE_BUTTON}>
+                    <Icon path={PERSON_ICON} className="size-[22px] shrink-0" />
                     Ask contact
                   </PressDepth>
                 </div>

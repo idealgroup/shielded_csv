@@ -232,7 +232,7 @@ test("real RequestPanel: a contact's Request opens the pad with Back and Ask Ali
   const app = await harness({ askAlice: true });
   try {
     assert.ok(app.button("Ask Alice") && app.button("Back to the request page"), "two buttons under the keys");
-    for (const label of ["Ask Alice", "Back to the request page"]) assert.equal(app.button(label).getAttribute("data-depth"), "0", `${label} is flat`);
+    for (const label of ["Ask Alice", "Back to the request page"]) assert.equal(app.button(label).getAttribute("data-depth"), "2", `${label} has Send's depth`);
     assert.ok(!app.button("Show QR") && !app.button("Ask a contact"), "in place of the three");
     assert.ok(!app.host.querySelector('input[aria-label="Request from"]'), "no contact field");
     assert.ok(!app.gear(), "no gear on a contact's pad");
@@ -338,7 +338,10 @@ test("real RequestPanel: the pad shows no balance, Any amount at ₿ 0, three bu
     assert.match(top.textContent, /₿ 0/); assert.match(top.textContent, /Any amount/);
     assert.doesNotMatch(app.host.textContent, /Balance/, "Request never shows the balance");
     for (const label of ["Show QR", "Copy the request link", "Ask a contact"]) assert.ok(app.button(label), label);
-    for (const label of ["Show QR", "Copy the request link", "Ask a contact"]) assert.equal(app.button(label).getAttribute("data-depth"), "0", `${label} is flat`);
+    for (const label of ["Show QR", "Copy the request link", "Ask a contact"]) {
+      assert.equal(app.button(label).getAttribute("data-depth"), "2", `${label} has Send's depth`);
+      assert.doesNotMatch(app.button(label).className, /flex-col/, `${label}: the icon left of its label, as on Send`);
+    }
     assert.notEqual(app.host.querySelector('button[aria-label="7"]')?.getAttribute("data-depth"), "0", "the keypad's keys keep their depth");
     assert.ok(app.gear(), "the gear beside the amount");
     await typeAmount(app.host, "7");
