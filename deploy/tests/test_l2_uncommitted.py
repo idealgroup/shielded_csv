@@ -81,10 +81,10 @@ class UncommittedState(unittest.TestCase):
             self.check(config, node, False)
 
     def test_a_checkpoint_of_either_known_format_is_reconstructible(self):
-        # A first install interrupted under format 21, 22 or 23 left its
+        # A first install interrupted under format 21 to 24 left its
         # checkpoint behind; the ledger files beside it are bounded as under
-        # format 24.
-        for known in (21, 22, 23, 24):
+        # format 25.
+        for known in (21, 22, 23, 24, 25):
             with tempfile.TemporaryDirectory() as tmp:
                 config, node = self.fixture(Path(tmp))
                 initialize_startup(node)
@@ -96,7 +96,7 @@ class UncommittedState(unittest.TestCase):
                 # History beyond genesis still pins the identity.
                 (node / 'archive/history/mmr_leaves').write_bytes(bytes(64))
                 self.check(config, node, False)
-        for unknown in (0, 20, 25):
+        for unknown in (0, 20, 26):
             with tempfile.TemporaryDirectory() as tmp:
                 config, node = self.fixture(Path(tmp))
                 initialize_startup(node)

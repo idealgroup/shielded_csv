@@ -28,8 +28,9 @@
 
 use crate::{
     account::{AccountRecord, BalanceError},
+    claim::coin::Received,
     hash::Digest,
-    ledger::accumulator::ReceivedAbsence,
+    ledger::{LedgerRef, accumulator::ReceivedAbsence},
     relations::{Chain, Mock, RelationError, coin::SentCoin, ensure, state_transition::Account},
 };
 
@@ -48,21 +49,42 @@ pub(crate) fn check(
         "account validity proof does not verify",
     )?;
     let time = coin.check(prover)?;
+    credit(
+        state,
+        claimed,
+        &Received::Sent(coin.coin),
+        time,
+        blind,
+        absence,
+        chain,
+    )
+}
+
+/// The credit Receive and ReceiveDeposit share, once the coin is checked
+/// and its time is `time`: the steps after the coin's check in the module
+/// docs, with the coin's ID its kind's ([`Received::id`]).
+pub(super) fn credit(
+    state: &Account,
+    claimed: &AccountRecord,
+    coin: &Received,
+    time: LedgerRef,
+    blind: &Digest,
+    absence: &ReceivedAbsence,
+    chain: &Chain,
+) -> Result<(), RelationError> {
     let newer = chain
         .newer(&state.state.ledger_state, &time)
         .ok_or(RelationError::Violated(
             "coin's time is not on the account's chain",
         ))?;
     let mut expected = state.state.clone();
-    expected
-        .receive(&coin.coin, blind, absence, newer)
-        .map_err(|e| {
-            RelationError::Violated(match e {
-                BalanceError::WrongRecipient => "coin is not addressed to this account",
-                BalanceError::NotProvenUnreceived => "coin is not proven unreceived",
-                _ => "balance out of range",
-            })
-        })?;
+    expected.credit(coin, blind, absence, newer).map_err(|e| {
+        RelationError::Violated(match e {
+            BalanceError::WrongRecipient => "coin is not addressed to this account",
+            BalanceError::NotProvenUnreceived => "coin is not proven unreceived",
+            _ => "balance out of range",
+        })
+    })?;
     ensure(
         *claimed == expected,
         "claimed state does not match the incoming-coin update",

@@ -1330,18 +1330,51 @@ function ImportProof() {
   );
 }
 
-function Scanner({ onResult, onCancel, active = true }) {
+function ScanButton({ onClick, compact = false }) {
+  return (
+    <button type="button" onClick={onClick}
+      className={compact
+        ? "flex items-center justify-center gap-2 px-3 py-2 text-sm"
+        : "flex aspect-square max-h-full w-full max-w-[280px] flex-col items-center justify-center gap-2 rounded-[14px] border border-current text-sm"}>
+      <Icon path={SCAN_ICON} className={compact ? "size-4" : "size-6"} />
+      {compact ? "Scan QR" : "Click to scan"}
+    </button>
+  );
+}
+
+function Scanner({ onResult, onCancel, active = true, startOnMount = false }) {
   const video = useRef(null);
   const result = useRef(onResult);
   result.current = onResult;
   const visible = useIsPresent();
   const cardOpen = useContext(MyCardOpen);
   const present = active && visible && !cardOpen;
-  const [attempt, setAttempt] = useState(0);
+  // Send's Scan and Withdraw mount the scanner at a tap of their own.
+  const [attempt, setAttempt] = useState(startOnMount ? 1 : 0);
   const [error, setError] = useState("");
+  const start = () => {
+    setError("");
+    setAttempt((number) => number + 1);
+  };
+
+  // Away (sliding out, hidden, or under My contact) the camera is off but the
+  // view stays as it was; coming back, it waits for Click to scan again.
+  const away = useRef(false);
 
   useLayoutEffect(() => {
-    if (!present) return;
+    if (!present) {
+      away.current = true;
+      return;
+    }
+    if (away.current) {
+      away.current = false;
+      if (attempt || error) {
+        setAttempt(0);
+        setError("");
+        return;
+      }
+    }
+    if (!attempt) return;
     let stream = null;
     let timer = null;
     let stopped = false;
@@ -1414,10 +1447,10 @@ function Scanner({ onResult, onCancel, active = true }) {
       <div className="flex min-h-0 w-full flex-1 items-center justify-center">
         {error ? (
           <div className="flex max-w-72 flex-col items-center gap-2 text-center">
-            <TextAction icon={SCAN_ICON} onClick={() => { setError(""); setAttempt((number) => number + 1); }}>Try again</TextAction>
+            <TextAction icon={SCAN_ICON} onClick={start}>Try again</TextAction>
             <CardError message={error} />
           </div>
-        ) : (
+        ) : attempt ? (
           <video
             ref={video}
             autoPlay
@@ -1425,7 +1458,7 @@ function Scanner({ onResult, onCancel, active = true }) {
             muted
             className="aspect-square max-h-full w-auto max-w-full rounded-[14px] bg-black object-contain" style={{ width: "min(100%, 280px)" }}
           />
-        )}
+        ) : <ScanButton onClick={start} />}
       </div>
     </section>
   );
@@ -3938,7 +3971,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
           {mode === "scan" && (
             <FullscreenCard key={`scan-${scanVisit.current}`} label="Scan a payment request" onClose={() => go(scanFrom.current)}>
               <div className="flex aspect-square w-full max-w-[280px] flex-col">
-                <Scanner onResult={(value) => resolve(value, { scanned: true })} active={present} />
+                <Scanner startOnMount onResult={(value) => resolve(value, { scanned: true })} active={present} />
               </div>
               <div className="flex flex-col items-center gap-1.5 px-4 pt-7 text-center">
                 <p className="text-[18px] font-semibold">Scan a payment request</p>
@@ -4067,19 +4100,12 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
             {inActivity ? (
               <div className="no-scrollbar flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3">
                 {withdrawInput === "scanning" ? (
-                  <Scanner active={present} onResult={async value => {
+                  <Scanner active={present} startOnMount onResult={async value => {
                     if (!(await resolve(value, { scanned: true }))) setWithdrawInput("typing");
                   }} />
                 ) : (
                   <div className={withdrawInput === "typing" ? "flex shrink-0 justify-center" : "flex min-h-0 flex-1 items-center justify-center"}>
-                    <button type="button"
-                      className={withdrawInput === "typing"
-                        ? "flex items-center justify-center gap-2 px-3 py-2 text-sm"
-                        : "flex aspect-square max-h-full w-full max-w-[280px] flex-col items-center justify-center gap-2 rounded-[14px] border border-current text-sm"}
-                      onClick={() => { setRecipientError(""); setWithdrawInput("scanning"); }}>
-                      <Icon path={SCAN_ICON} className={withdrawInput === "typing" ? "size-4" : "size-6"} />
-                      {withdrawInput === "typing" ? "Scan QR" : "Click to scan"}
-                    </button>
+                    <ScanButton compact={withdrawInput === "typing"} onClick={() => { setRecipientError(""); setWithdrawInput("scanning"); }} />
                   </div>
                 )}
                 <div className="shrink-0">{typedForm}</div>
@@ -9231,6 +9257,13 @@ export function App() {
     else showTab(next);
   };
 
+  // Activity shows one banner at a time: the newest raised takes the place
+  // of the one on show, which shows again once the newer one is gone, so no
+  // recovery action is lost behind another notice. Of several raised in one
+  // go, the first listed here shows first.
+  const bannerOrder = useRef([]);
+  const bannerRaises = useRef(0);
+  const [bannerPick, setBannerPick] = useState(null);
   const banners = [
     faucetTab.error && (
       <CollapsibleBanner key="faucet-tab" title={faucetTab.title} description={faucetTab.error}
@@ -9335,6 +9368,35 @@ export function App() {
       />
     ),
   ].filter(Boolean);
+  const raised = banners.map((b) => String(b.key));
+  // One that went and came back is raised anew, as one never seen is.
+  if (raised.some((key) => !bannerOrder.current.includes(key))) bannerRaises.current += 1;
+  bannerOrder.current = [...bannerOrder.current.filter((key) => raised.includes(key)), ...raised.filter((key) => !bannerOrder.current.includes(key)).reverse()];
+  // Wallet data that did not load comes before any other: its Retry loading
+  // must be within reach before whatever else failed is tried again. And a
+  // banner that offers nothing to do and cannot be dismissed (the backup's
+  // warning) never takes the place of one that does: it would hold a
+  // recovery action, a paused publication's Retry, out of reach until it
+  // went by itself. It shows once nothing else is raised.
+  // The others stay one tap away (`bannerTurn`, the Next under the banner),
+  // so a recovery action is never out of reach behind one that cannot be
+  // settled yet; a banner raised since the tap shows first again.
+  const passive = (b) => !b.props.action && b.props.dismissible === false;
+  const age = (b) => -bannerOrder.current.indexOf(String(b.key));
+  const rank = (b) => (b.key === "wallet-data" ? 0 : passive(b) ? 2 : 1);
+  const turns = [...banners].sort((a, b) => rank(a) - rank(b) || age(a) - age(b));
+  const picked = bannerPick && bannerPick.raises === bannerRaises.current ? turns.find((b) => String(b.key) === bannerPick.key) : null;
+  const banner = picked ?? turns[0] ?? null;
+  const bannerBody = useRef(null);
+  const visibleBannerKey = tab === "activity" && activityView === "history" ? banner?.key : null;
+  useLayoutEffect(() => {
+    if (bannerBody.current) bannerBody.current.scrollTop = 0;
+  }, [visibleBannerKey]);
+  const bannerTurn = turns.length > 1 && {
+    at: turns.indexOf(banner) + 1,
+    of: turns.length,
+    next: () => setBannerPick({ key: String(turns[(turns.indexOf(banner) + 1) % turns.length].key), raises: bannerRaises.current }),
+  };
 
   // The frame's settings gear, the same on every tab: Activity's own (over
   // its history), or what Send or Request told (`frameToggles`). None over
@@ -9350,8 +9412,8 @@ export function App() {
     return () => clearTimeout(timer);
   }, [shownNotice]);
   const noticeMessage = shownNotice && { key: shownNotice.key, text: shownNotice.text, onDismiss: () => setNotice(null) };
-  // Notices take space in the frame above the card. A tall stack scrolls
-  // there so the Activity rows and footer still have room.
+  // The banner takes space in the frame above the card; one opened tall
+  // scrolls there so the Activity rows and footer still have room.
   const cardOpen = !!cardOwner && sameShown(cardOwner.view, walletView);
   // My contact, beside the tab bar on every tab and in its style: its
   // card, fullscreen.
@@ -9492,15 +9554,28 @@ export function App() {
                   <Pane key={tab === "send" ? `send-${sendStart.key}` : tab} dir={shift}>
                     {tab === "activity" && (
                       <div className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden">
-                      {/* The banners stand over the history; the contacts, the
-                          settings and Withdraw take the card without them. */}
-                      <AnimatePresence initial={false}>
-                        {activityView === "history" && banners.map((banner) => (
-                          <Collapse key={banner.key}>
-                            <div className="pb-3">{banner}</div>
-                          </Collapse>
-                        ))}
-                      </AnimatePresence>
+                      {/* The banner stands over the history; the contacts, the
+                          settings and Withdraw take the card without it. */}
+                      {/* The body and pager share the height limit so the
+                          history keeps its room. Only the body scrolls and
+                          animates, so Next stays visible and keeps focus. */}
+                      <div className="flex max-h-[min(200px,32dvh)] shrink-0 flex-col">
+                        <div ref={bannerBody} className="no-scrollbar min-h-0 overflow-y-auto [overflow-anchor:none]">
+                          <AnimatePresence initial={false}>
+                            {activityView === "history" && banner && (
+                              <Collapse key={banner.key}>
+                                <div className={bannerTurn ? "pb-1" : "pb-3"}>{banner}</div>
+                              </Collapse>
+                            )}
+                          </AnimatePresence>
+                        </div>
+                        {activityView === "history" && banner && bannerTurn && (
+                          <div className="flex shrink-0 items-center justify-end gap-1 pb-2 text-[12px]">
+                            <span aria-live="polite">{bannerTurn.at} of {bannerTurn.of}</span>
+                            <TextAction icon={CHEVRON_RIGHT_ICON} label="Show the next notice" onClick={bannerTurn.next}>Next</TextAction>
+                          </div>
+                        )}
+                      </div>
                       {activitySettings ? (
                         <div className="flex min-h-0 flex-1 flex-col gap-2">
                           <WalletSettings actions={contactActions} acceptCards={acceptCards} onCourierChanged={courierChanged} handles={settingsName} claim={claimPage} onClose={() => setActivityView("history")} />

@@ -3755,6 +3755,7 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
+format 47, which records each received coin's kind (`Received`), on
 format 46, which keeps with each withdrawal the address and key of the bridge
 it was made for on top of format 45. Format 45 records [tips and escrow
 recovery](#names-and-tips) on
@@ -4156,14 +4157,84 @@ since each names its own.
 ## Faucet
 
 `glass faucet` (`crates/cli/src/faucet.rs`, `[faucet]` in the config) is a
-wallet run as a service that gets new users their first coins. On its first
-start it creates its keyfile (`<data_dir>/wallet/wallet.bin`) and mints `total`
-into it once and never again, so `total` is all it can ever pay: unbacked
-demo issuance, exactly like `wallet mint`, so its coins are worth nothing
-unless something outside the protocol stands behind them, and nothing but
-that setting limits how many a faucet operator creates. A
-keyfile format bump leaves that keyfile unreadable like every other wallet's;
-since it held demo coins only, the faucet then moves `<data_dir>/wallet` (the
+wallet run as a service that gets new users their first coins. It is funded
+once, by the network's [genesis deposit](spec.md#genesis-deposit)
+(`[genesis_deposit] recipient, amount`): block 1 pays `amount` to the
+faucet's address, and on its first start the faucet credits that coin with
+ReceiveDeposit (`WalletService::receive_genesis_deposit`), waiting while no
+proof service holds block 1 yet. That amount is all it can ever pay. It is
+unbacked: no L1 output stands behind it, so its coins are worth nothing
+unless something outside the protocol stands behind them. The faucet's
+account is an ordinary one, with its own key schedule, salt and addresses;
+its address, the deposit and its amount are public.
+
+The deposit names the faucet's address, and the faucet's account is bound to
+the genesis ledger, which the network identity fixes, so a network with a
+faucet is set up in this order:
+
+1. Write the network's config (its consensus, marker, keys and a random
+   `nonce`). Under L1 sequencing the launching node needs no
+   `scan_start_height`: block 1 is the first DA block it scans after the
+   tip it starts at, and a node joining later is given block 1's DA height.
+2. Make the faucet's wallet: `glass faucet --config glass_coins.toml address`
+   makes `<data_dir>/wallet/wallet.bin` if there is none, offline and bound to
+   the genesis ledger, and prints its address (hex). Run again, it prints the
+   same address. It never sets a wallet aside: a keyfile there saved by an
+   older version or made on another network is refused and left untouched,
+   since it is the wallet a deposit already pays; for a new network, move
+   `<data_dir>/wallet` aside deliberately first. It takes the faucet's lock,
+   so it fails while the faucet runs.
+3. Put that address and the amount in `[genesis_deposit]`, the same for
+   every node and the faucet.
+4. Start the network; then start the faucet, which credits block 1.
+
+A new faucet wallet, or a new deposit, is a new block 1 and so a new
+network: its nodes need new data directories. A faucet that finds its
+wallet set aside (below) starts empty, since the deposit pays the old one.
+
+The main demo's deploy ([`deploy/install-node.sh`](../deploy/install-node.sh))
+follows these steps once per network and never again. Neither the deposit
+nor block 1's DA height is part of the network identity wallets check, so a
+ledger started over under the same `nonce` would be accepted by the
+network's wallets and hold none of their coins. The node therefore starts a
+ledger from nothing only under a start permit: its config's
+`ledger_start_permit` names a file
+(`/var/lib/glasscoins/permit/first-start`, in a directory of its own owned
+by the node's user), and a node whose ledger has no checkpoint goes on only
+if that file holds exactly the config's `nonce`, and otherwise exits 77,
+writing nothing, which its unit does not restart. Once the new ledger's
+first checkpoint is durable, and before it serves, the node removes the
+permit, as it does whenever it starts on a checkpoint. That holds for every
+start, a boot and the unit's automatic restarts included, so a ledger
+directory lost at any time after the network started is never started over.
+The host records the network it runs in `/var/lib/glasscoins-deploy/network`
+(its identity as `glass faucet network` prints it, the `nonce`, and the
+deposit's recipient and amount), a root-owned file no service writes. A
+staged binary and config of the record's identity get the recorded
+recipient; the deploy checks that `glass faucet address` still prints it
+before the node restarts, writes no permit, and fails, resetting nothing,
+if the wallet differs, if the amount differs, or if the node cannot resume
+its data (a lost ledger among them); the new binary is installed only
+once those checks pass. An identity with no record (a new `nonce`, or a
+consensus version bump) is a new network: the record's old identity is added
+to `/var/lib/glasscoins-deploy/retired-networks` (synced, before anything
+moves),
+the old node data (all but the courier's directory) and the faucet's
+directory move to dated `.bak-` backups, step 2 makes a new wallet, the
+permit naming the `nonce` is written and synced, then the record, and
+only then is the config naming the wallet installed and the node started.
+A deploy cut short after the record resumes that network, whose node has
+its permit until it has initialised the ledger, so a first start that
+cannot reach the DA chain for a while is restarted, by the unit or by the
+next deploy, until it does. An identity on the retired list is refused, so
+a rollback never gives an old network's wallets another ledger. Only a crash in the instant between the node's first checkpoint and
+its removal of the permit, followed by the ledger's loss before the next
+start, could start a ledger over, before the node has served anything; the
+node's next start on the checkpoint closes that window.
+
+A keyfile format bump leaves that keyfile unreadable like every other wallet's;
+since it held demo coins only, the faucet's start (not `glass faucet address`,
+above) then moves `<data_dir>/wallet` (the
 token secret and its records with it, so tokens issued before no longer
 verify and every account may sign in again) to `<data_dir>/wallet.bak-<unix seconds>` and starts afresh,
 as the node does with a data directory it cannot resume (`Wallet::keyfile_is_older`),
@@ -4283,7 +4354,8 @@ sign-in's day. With a cap, the most the campaign can pay in claims is
 it starts. One person with an account at each provider enrols twice: the
 faucet cannot tell that two accounts are one person's.
 
-**What the faucet can pay.** `total` is minted once and is the whole pool.
+**What the faucet can pay.** The genesis deposit's `amount` is credited once
+and is the whole pool.
 `welcome_budget` is the most welcomes may pay out of it, an even share
 released each day of the campaign (what a day leaves is there the next; all
 of it once the campaign is over), and the faucet keeps what they have paid
@@ -4293,11 +4365,10 @@ made: a count that cannot be written pays nothing, so a failed write or a
 restart can leave the count too high and never too low. A welcome that would pass the day's
 share is refused as if the faucet were empty, though an address already
 paid can still have its proof recovered. So with
-`total ≥ welcome_budget + enrolment_cap × (first_amount + (campaign_days − 1) × amount)`
+a genesis deposit of at least
+`welcome_budget + enrolment_cap × (first_amount + (campaign_days − 1) × amount)`
 welcomes cannot eat into what claims are owed. Nothing checks that
-inequality: it is the operator's to set. A faucet meant to hold a fixed
-pool needs a wallet of its own made with that `total`; one made earlier
-keeps what it was minted then.
+inequality: it is the operator's to set, before the network starts.
 
 **The end.** When the campaign is over the faucet deletes the token secret,
 `issued.json` and `spent.json`, from memory and from disk, and never makes
@@ -4573,10 +4644,14 @@ is per request mailbox `H_addr(Q, b)` and per faucet wallet lifetime, not per
 person; any earlier payout to the mailbox, a claim included, suppresses a
 welcome, but claim tokens are each paid regardless; resetting the
 faucet wallet resets its history. It cannot tell
-the app from a script: the server's limit (three wallets a day per client
-address, then a proof-of-work captcha) is the only one for creation;
-welcome retries always require a proof-of-work challenge without consuming
-free creations. These are speed bumps. The queue holds at most 1,000; beyond that it refuses, and also when
+the app from a script: the server's admission is the only limit on creation
+(one free welcome per client, none for a hosting, VPN or Tor address, then
+Argon2id proof of work doubling with each further one up to about five
+minutes of a desktop core, never refused; see
+[the web app's captcha](../web/README.md#captcha));
+a welcome retry always requires a proof-of-work challenge, and one the faucet
+answers with a new payout counts like a creation. These raise the cost of
+many welcomes; they do not stop a script. The queue holds at most 1,000; beyond that it refuses, and also when
 the faucet holds less than this welcome and every one queued before it, so
 a `202` reserves its coins. The background step pays the queue, up to 100
 payees on one sigil and no more than the faucet holds (`pay_deferred` takes many
@@ -4918,7 +4993,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 46.
+record and require format 47, which records each received coin's kind (`Received`).
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

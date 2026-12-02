@@ -252,17 +252,15 @@ class StagingSite(unittest.TestCase):
         self.assertIn('enable = true', names)
         self.assertIn('app = "https://DEPLOY_HOST/"', names, 'the sign-in comes back to the wallet')
         data_dir = re.search(r'data_dir = "([^"]+)"', names).group(1)
-        # Durable, apart from the faucet's records, which go with each restart.
+        # Durable, apart from the faucet's own directory.
         self.assertTrue(data_dir.startswith('/var/lib/glass-faucet-test/'), data_dir)
         self.assertNotIn('/run/', data_dir)
         unit = (STAGING / 'glass-faucet-test-faucet.service').read_text()
-        state = re.search(r'(?m)^StateDirectory=(\S+)$', unit).group(1)
-        self.assertEqual('/var/lib/' + state, data_dir, 'the unit makes the directory writable')
+        states = re.search(r'(?m)^StateDirectory=(.+)$', unit).group(1).split()
+        self.assertIn(data_dir, ['/var/lib/' + state for state in states], 'the unit makes the directory writable')
         self.assertIn('ProtectSystem=strict', unit)
-        # The faucet's own wallet and records stay volatile.
-        self.assertIn('RuntimeDirectory=glass-faucet-test-faucet\n', unit)
         faucet = config.split('\n[faucet]\n', 1)[1].split('\n[', 1)[0]
-        self.assertIn('data_dir = "/run/glass-faucet-test-faucet"', faucet)
+        self.assertNotEqual(re.search(r'(?m)^data_dir = "([^"]+)"', faucet).group(1), data_dir)
         # The faucet host proxies every /faucet/ path, /faucet/names/ among them,
         # to the faucet, whose routes allow any origin (glass_node::rpc::cors).
         site = (STAGING / 'site.caddy').read_text()
@@ -333,15 +331,17 @@ class StagingSite(unittest.TestCase):
         'node-v12/archive/.hidden': 'old ledger',
         'node-v12/courier/mailbox/1': 'old proof',
         'node-v12/courier/backup/2': 'old backup',
-        'bridge-v5/withdrawals.jsonl': 'old claims',
-        'bridge-v5/gate.key': 'old gate',
+        'bridge-v6/withdrawals.jsonl': 'old claims',
+        'bridge-v6/gate.key': 'old gate',
         f'names/{"ab" * 32}/names.json': 'old names',
         f'names/{"ab" * 32}/escrow/0f.bin': 'old tip',
+        'faucet/wallet/wallet.bin': 'old faucet wallet',
+        'faucet/faucet.lock': '',
     }
     # What the reset leaves where it is.
     KEPT = {
         'lightning/lightning.lock': '',
-        'bridge-v4/withdrawals.jsonl': 'an earlier store',
+        'bridge-v5/withdrawals.jsonl': 'an earlier store',
     }
     # The payout service's wallet and log, and one it set aside before.
     PAYOUT = {
@@ -355,7 +355,14 @@ class StagingSite(unittest.TestCase):
         config = (STAGING / 'glass_coins.toml').read_text().replace('/var/lib/glass-faucet-test', str(data))
         path = base / 'glass_coins.toml'
         path.write_text(change(config))
+        # The stand-in for the build's binary beside it, whose `faucet
+        # address` prints FAUCET.
+        glass = base / 'glass'
+        glass.write_text(f'#!/bin/sh\n[ "$1 $4" = "faucet address" ] || exit 2\necho {self.FAUCET}\n')
+        glass.chmod(0o755)
         return path
+
+    FAUCET = 'fa' * 32
 
     def restart(self, base, statuses='0', change=lambda config: config, files=None):
         """Run the node restart against the stand-in host, holding `files`
@@ -398,8 +405,12 @@ class StagingSite(unittest.TestCase):
             # Nothing of the old network is where a service would read it,
             # and each directory is still there for its service.
             self.assertEqual(self.files(data / 'previous-network'), self.PREVIOUS)
-            for directory in ['node-v12/archive', 'node-v12/courier', 'bridge-v5', 'names']:
+            for directory in ['node-v12/archive', 'node-v12/courier', 'bridge-v6', 'names', 'faucet']:
                 self.assertEqual(list((data / directory).iterdir()), [], directory)
+            # The new network's genesis deposit pays the faucet's new wallet.
+            config = (Path(temporary) / 'first/glass_coins.toml').read_text()
+            self.assertIn(f'\nrecipient = "{self.FAUCET}"\n', config)
+            self.assertNotIn('recipient = "FAUCET_ADDRESS"', config)
             for path, text in self.KEPT.items():
                 self.assertEqual((data / path).read_text(), text)
             # The node is stopped before anything moves and started once.
@@ -418,7 +429,9 @@ class StagingSite(unittest.TestCase):
             result = host.run(STAGING / 'restart-node.sh', base, data, self.host_config(base, data),
                               getpass.getuser(), CLOCK_STEP='100')
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertFalse(data.exists())
+            # Only the faucet's directory, for the new network's wallet.
+            self.assertEqual([p.name for p in data.iterdir()], ['faucet'])
+            self.assertEqual(list((data / 'faucet').iterdir()), [])
             self.assertIn(['systemctl', 'start', 'glass-faucet-test-node'], host.read()['calls'])
 
     def reserve(self, base, marker='c924', record=None, change=None):
@@ -498,18 +511,29 @@ class StagingSite(unittest.TestCase):
         self.assertEqual(step.count('glass_coins.toml'), 3)
         self.assertNotIn('marker', (STAGING / 'restart-node.sh').read_text().split('set -euo pipefail', 1)[1])
 
-    def test_the_faucet_starts_on_an_empty_directory_every_time(self):
-        # Its wallet and records are worth nothing across a start, and a
-        # keyfile another build wrote is one it may refuse to start over.
+    def test_the_faucet_keeps_its_wallet_for_its_network_and_nothing_else(self):
+        # The genesis deposit pays the faucet's wallet once, so it lasts as
+        # long as its network: kept across the faucet's restarts, and set
+        # aside with the network on each deploy (restart-node.sh). The CLI
+        # keyfile under /run, which a build may refuse, goes at every start.
         unit = (STAGING / 'glass-faucet-test-faucet.service').read_text()
         config = (STAGING / 'glass_coins.toml').read_text()
-        directory = re.search(r'(?ms)^\[faucet\]\n.*?^data_dir = "([^"]+)"', config).group(1)
-        self.assertEqual(directory, '/run/glass-faucet-test-faucet')
+        kept = re.search(r'(?ms)^\[faucet\]\n.*?^data_dir = "([^"]+)"', config).group(1)
+        self.assertEqual(kept, '/var/lib/glass-faucet-test/faucet')
+        states = re.search(r'(?m)^StateDirectory=(.+)$', unit).group(1).split()
+        self.assertIn('glass-faucet-test/faucet', states)
+        self.assertIn('\nrecipient = "FAUCET_ADDRESS"\n', config)
+        directory = '/run/glass-faucet-test-faucet'
+        keyfile = re.search(r'(?ms)^\[wallet\]\n.*?^keyfile = "([^"]+)"', config).group(1)
+        self.assertEqual(str(Path(keyfile).parent), directory)
         self.assertIn(f'RuntimeDirectory={Path(directory).name}\n', unit)
         self.assertIn(f'ExecStartPre=/usr/bin/find {directory} -mindepth 1 -delete\n', unit)
         self.assertIn('User=glass-faucet-test\n', unit)
-        # The names registries are the unit's other directory, kept.
-        self.assertNotIn('names', unit.split('ExecStartPre=')[1].split('\n')[0])
+        # The faucet's wallet and the names registries are the unit's
+        # directories kept.
+        emptied = unit.split('ExecStartPre=')[1].split('\n')[0]
+        self.assertNotIn('names', emptied)
+        self.assertNotIn(kept, emptied)
         # What the command does, on a directory like the host's.
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary) / 'glass-faucet-test-faucet'
@@ -578,7 +602,7 @@ class StagingSite(unittest.TestCase):
     def test_only_the_last_network_is_kept(self):
         with tempfile.TemporaryDirectory() as temporary:
             self.restart(Path(temporary) / 'first')
-            later = {'node-v12/archive/state.bin': 'later ledger', 'bridge-v5/gate.key': 'later gate'}
+            later = {'node-v12/archive/state.bin': 'later ledger', 'bridge-v6/gate.key': 'later gate'}
             host, data, result = self.restart(Path(temporary) / 'second', files=later)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(self.files(data / 'previous-network'), later)
@@ -599,13 +623,25 @@ class StagingSite(unittest.TestCase):
                 actions = [call[1] for call in host.read()['calls'] if call[0] == 'systemctl']
                 self.assertEqual((actions.count('stop'), actions.count('start')), (1, 1))
 
+    def test_a_genesis_deposit_already_paid_stops_the_reset_before_it_starts(self):
+        # A recipient filled in would not be the new faucet wallet's.
+        with tempfile.TemporaryDirectory() as temporary:
+            data = Path(temporary) / 'data'
+            filled = lambda config: config.replace('recipient = "FAUCET_ADDRESS"', f'recipient = "{"ab" * 32}"')
+            host, data, result = self.restart(Path(temporary) / 'first', change=filled)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertIn('FAUCET_ADDRESS', result.stderr)
+            self.assertEqual(self.files(data), {**self.OLD, **self.PAYOUT, **self.KEPT})
+            self.assertEqual([call for call in host.read()['calls'] if call[0] == 'systemctl'], [])
+
     def test_a_data_directory_outside_the_staging_one_stops_the_reset_before_it_starts(self):
         outside = [
-            lambda config, data: config.replace(f'{data}/bridge-v5', '/var/lib/another-site/bridge'),
-            lambda config, data: config.replace(f'{data}/bridge-v5', f'{data}/../another-site'),
+            lambda config, data: config.replace(f'{data}/bridge-v6', '/var/lib/another-site/bridge'),
+            lambda config, data: config.replace(f'{data}/bridge-v6', f'{data}/../another-site'),
             lambda config, data: config.replace(f'data_dir = "{data}/names"', f'data_dir = "{data}"'),
             lambda config, data: config.replace(f'data_dir = "{data}/names"\n', ''),
             lambda config, data: config.replace(f'{data}/lightning"', '/var/lib/another-site/lightning"'),
+            lambda config, data: config.replace(f'{data}/faucet"', '/var/lib/another-site/faucet"'),
         ]
         for case, change in enumerate(outside):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
@@ -778,12 +814,15 @@ class StagingSite(unittest.TestCase):
         self.assertEqual(order, sorted(order))
 
     def test_every_node_unit_leaves_statuses_65_and_66_to_its_deploy(self):
-        for unit in [STAGING / 'glass-faucet-test-node.service', ROOT / 'deploy/glasscoins-node-l2.service',
-                     ROOT / 'deploy/glasscoins-node.service']:
+        for unit in [STAGING / 'glass-faucet-test-node.service', ROOT / 'deploy/glasscoins-node-l2.service']:
             self.assertIn('RestartPreventExitStatus=65 66 78\n', unit.read_text(), unit.name)
-        # The L1 demo starts its whole directory over for either status.
+        # The L1 demo's node, the one with a start permit, also stops on 77.
+        self.assertIn('RestartPreventExitStatus=65 66 77 78\n', (ROOT / 'deploy/glasscoins-node.service').read_text())
+        # The L1 demo fails its deploy for either, with the data in place
+        # (deploy/tests/test_main_node.py).
         restart = workflow_step('Install and restart the node', 'deploy.yml')
-        self.assertIn('[ "$status" = 65 ] || [ "$status" = 66 ] || exit 1\n', restart)
+        self.assertIn('bash "$stage/install-node.sh" "$stage"\n', restart)
+        self.assertNotIn('ExecMainStatus', restart)
 
 
 if __name__ == '__main__':

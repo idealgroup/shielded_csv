@@ -31,7 +31,7 @@ fn main() {
         let build = start.elapsed();
 
         // Proof generation from a materialized snapshot: what a cache hit costs.
-        let absent = Window::key_of(&hash(Untagged, &[b"absent"]));
+        let absent = hash(Untagged, &[b"absent"]);
         let start = Instant::now();
         let reps = 100u32;
         for _ in 0..reps {

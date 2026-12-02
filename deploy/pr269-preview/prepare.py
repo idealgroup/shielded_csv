@@ -20,6 +20,11 @@ def main():
     network = json.loads((templates / "network.json").read_text())
     if json.loads((args.web / "dist/network.json").read_text()) != network:
         parser.error("build the wallet with the preview network.json before packaging")
+    # The wallet and the node are one network only under one nonce.
+    node = (templates / "node.toml").read_text()
+    nonce = re.search(r'^nonce = "([0-9a-f]{64})"$', node.split("\n[", 1)[0], re.M)
+    if not nonce or network.get("nonce") != nonce[1]:
+        parser.error("node.toml and network.json must name the same nonce")
     # The version the checkout's wallet and node speak, for the deploy to
     # compare with the running publisher's before the site is activated.
     parameters = (templates.parent.parent / "crates/core/src/parameters.rs").read_text()
@@ -29,7 +34,11 @@ def main():
     args.output.mkdir()
     (args.output / "consensus-version").write_text(consensus[1] + "\n")
     shutil.copytree(args.web / "dist", args.output / "dist")
-    for name in ("server.js", "create-handler.js", "package.json", "package-lock.json"):
+    # Every local module server.js loads; test_pr269_preview_package.py
+    # starts the server from this package.
+    (args.output / "client/src").mkdir(parents=True)
+    for name in ("server.js", "create-handler.js", "derive-pool.js", "derive-worker.js", "ip-intel.js",
+                 "client/src/argon2-key.js", "package.json", "package-lock.json"):
         shutil.copy2(args.web / name, args.output / name)
     for template in sorted(templates.iterdir()):
         if template.suffix in (".toml", ".service", ".caddy"):

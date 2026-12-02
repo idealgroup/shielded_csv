@@ -40,7 +40,6 @@ use super::accumulator::{
 };
 use super::store::FileStore;
 use crate::hash::{Digest, ZERO_DIGEST, hash, kind, node};
-use crate::resource::id::tag;
 
 /// The deepest tree: the ledger's
 /// ([`LEDGER_DEPTH`](crate::parameters::LEDGER_DEPTH)).
@@ -771,7 +770,9 @@ pub struct InsertProof {
 }
 
 /// A set of 32-byte keys as a [`Tree`] of gap leaves in arrival order (see
-/// the module docs), each key holding an item beside the tree.
+/// the module docs), each key holding an item beside the tree. An appended
+/// item is its own key: the window's are nullifier digests and the
+/// received set's coin IDs.
 #[derive(Debug, Clone)]
 pub struct IndexedTree<const D: usize> {
     tree: Tree<D>,
@@ -848,7 +849,7 @@ impl<const D: usize> IndexedTree<D> {
 
 impl<const D: usize> Accumulator for IndexedTree<D> {
     type Item = Digest;
-    /// The item's [`NonInclusionAccumulator::key_of`].
+    /// The item itself.
     type Key = Digest;
     type Root = Digest;
 
@@ -859,7 +860,7 @@ impl<const D: usize> Accumulator for IndexedTree<D> {
     /// One insert per item, the tree's nodes rehashed once at the end:
     /// building a tree of `m` keys costs about `4m / 3` hashes.
     fn batch_append<I: IntoIterator<Item = Digest>>(&mut self, items: I) {
-        self.insert_all(items.into_iter().map(|item| (Self::key_of(&item), item)));
+        self.insert_all(items.into_iter().map(|item| (item, item)));
     }
 
     fn retrieve(&self, key: &Digest) -> Option<Digest> {
@@ -919,8 +920,7 @@ impl<const D: usize> IndexedTree<D> {
         let held = self.gaps.len() as u64;
         let mut gaps: BTreeMap<u64, (Digest, Digest)> = BTreeMap::new();
         let mut added: BTreeMap<Digest, u64> = BTreeMap::new();
-        for item in items {
-            let key = Self::key_of(&item);
+        for key in items {
             if key == TOP_KEY || self.positions.contains_key(&key) || added.contains_key(&key) {
                 continue;
             }
@@ -995,12 +995,6 @@ impl<const D: usize> NonInclusionAccumulator for IndexedTree<D> {
             && proof
                 .path
                 .verifies::<D>(root, &gap_leaf(&proof.key, &proof.next))
-    }
-
-    /// The key a gap tree holds an item under: `H(0x29 ‖ item)`, under
-    /// [`tag::GAP_KEY`]. **Consensus format.**
-    fn key_of(item: &Digest) -> Digest {
-        hash(tag::GAP_KEY, &[item])
     }
 
     fn insert(&mut self, key: &Digest, item: &Digest) {
@@ -1275,7 +1269,7 @@ mod tests {
     fn proven_inserts_match_the_tree() {
         let mut tree = IndexedTree::<3>::default();
         for i in 0..40 {
-            let key = IndexedTree::<3>::key_of(&leaf(i));
+            let key = leaf(i);
             let proof = tree.get_insert_proof(&key).unwrap();
             let root = tree.get_root();
             assert!(IndexedTree::<3>::verify_non_inclusion(
@@ -1349,7 +1343,7 @@ mod tests {
         assert!(IndexedTree::<4>::from_snapshot_bytes(&twice).is_none());
         for item in items.iter().rev() {
             roots.pop();
-            batched.remove(&IndexedTree::<4>::key_of(item));
+            batched.remove(item);
             assert_eq!(Some(&batched.get_root()), roots.last());
         }
     }
@@ -1363,7 +1357,7 @@ mod tests {
         let mut b = IndexedTree::<3>::default();
         b.batch_append([leaf(2), leaf(1)]);
         assert_ne!(a.get_root(), b.get_root());
-        let absent = IndexedTree::<3>::key_of(&leaf(3));
+        let absent = leaf(3);
         for tree in [&a, &b] {
             let proof = tree.get_non_inclusion_proof(&absent);
             assert!(IndexedTree::<3>::verify_non_inclusion(

@@ -57,6 +57,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::claim::deposit::GenesisDeposit;
 use crate::claim::sigil::Nullifier;
 use crate::claim::sigil::Sigil;
 use crate::claim::sigil::{
@@ -132,6 +133,11 @@ pub struct LedgerConfig {
     /// itself signs with this key, and the ledger leaves attribute every
     /// sigil to it. Unused under L1 sequencing.
     pub validator: Option<XOnlyPublicKey>,
+    /// The network's genesis deposit, if it has one: the deposit sigil that
+    /// leads block 1 ([`Ledger::block_one_deposit`]). Consensus
+    /// configuration outside the network identity ([`GenesisDeposit`]);
+    /// every node of a network configures the same one.
+    pub genesis_deposit: Option<GenesisDeposit>,
 }
 
 impl LedgerConfig {
@@ -153,6 +159,7 @@ impl LedgerConfig {
             persist_snapshots: false,
             publisher: None,
             validator: None,
+            genesis_deposit: None,
         }
     }
 
@@ -172,6 +179,7 @@ impl LedgerConfig {
             persist_snapshots: false,
             publisher: None,
             validator: None,
+            genesis_deposit: None,
         }
     }
 
@@ -539,8 +547,10 @@ const SIDECAR_FILE: &str = "state.bin";
 
 /// The sidecar's on-disk format version. [`Sidecar::load`] refuses any other
 /// value, so a data directory written by an incompatible version fails with a
-/// clear error instead of a decode artifact.
-const SIDECAR_FORMAT: u32 = 24;
+/// clear error instead of a decode artifact. Format 25 keys the window, the
+/// sigil log and the grid snapshots by nullifier digest, and records the
+/// genesis deposit.
+const SIDECAR_FORMAT: u32 = 25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct ReplayPoint {
@@ -716,6 +726,10 @@ struct Sidecar {
     /// The pinned validator this checkpoint was written under
     /// ([`LedgerConfig::validator`]); [`Ledger::open`] rejects a mismatch.
     validator: Option<XOnlyPublicKey>,
+    /// The genesis deposit this checkpoint was written under
+    /// ([`LedgerConfig::genesis_deposit`]); [`Ledger::open`] rejects a
+    /// mismatch.
+    genesis_deposit: Option<GenesisDeposit>,
     deferred_from: Option<ReplayPoint>,
     replay_start: Option<ReplayPoint>,
     replay_until: Option<u32>,
@@ -737,6 +751,7 @@ impl Default for Sidecar {
             scan_start_height: None,
             publisher: None,
             validator: None,
+            genesis_deposit: None,
             deferred_from: None,
             replay_start: None,
             replay_until: None,
@@ -781,6 +796,58 @@ impl Sidecar {
         std::fs::rename(&tmp, dir.join(SIDECAR_FILE))?;
         sync_dir(dir)
     }
+}
+
+/// Whether `dir` holds a ledger checkpoint: whether [`Ledger::open`] on it
+/// would resume a ledger ([`Ledger::has_checkpoint`]) rather than start a
+/// new one. It reads the sidecar alone and writes nothing, so a caller can
+/// decide before opening, which creates the directory and its files. A
+/// sidecar of another format is refused as [`Ledger::open`] refuses it.
+///
+/// The answer can be out of date by the time the caller opens: a caller
+/// that decided to resume opens with [`Ledger::open_resuming`], which
+/// requires the checkpoint from its own read of the sidecar.
+pub fn checkpoint_exists(dir: &Path) -> io::Result<bool> {
+    Ok(Sidecar::load(dir)?.consensus.is_some())
+}
+
+/// The error inside the [`io::ErrorKind::NotFound`] that
+/// [`Ledger::open_resuming`] (and [`crate::archive::Archive::open_resuming`])
+/// fails with when the directory holds no checkpoint: no sidecar, or one
+/// never checkpointed. Nothing was created or written.
+#[derive(Debug)]
+pub struct MissingCheckpoint {
+    /// The ledger directory.
+    pub dir: PathBuf,
+}
+
+impl std::fmt::Display for MissingCheckpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ledger at {} has no checkpoint to resume; nothing was created",
+            self.dir.display()
+        )
+    }
+}
+
+impl std::error::Error for MissingCheckpoint {}
+
+impl MissingCheckpoint {
+    /// Whether `error` is a [`Ledger::open_resuming`] that found no
+    /// checkpoint.
+    pub fn is(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|inner| inner.is::<Self>())
+    }
+}
+
+/// Whether an open may start a new ledger in a directory without a
+/// checkpoint ([`Ledger::open`]) or must resume one
+/// ([`Ledger::open_resuming`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenMode {
+    MayStart,
+    Resume,
 }
 
 /// Sync a directory, so a file renamed into it survives a crash: syncing the
@@ -929,6 +996,11 @@ impl<I: SigilStore> Ledger<I> {
     /// ([`genesis_leaf`]). Retained like any block, so the tile and block
     /// commitment under the genesis root can be served, and logged like any
     /// block, so an archival log stays one block per history leaf.
+    ///
+    /// Under validator sequencing a genesis deposit's block 1 follows at
+    /// once, the deposit alone, at ordinal and height 1; under L1
+    /// sequencing it leads the first DA block scanned
+    /// ([`Self::block_one_deposit`]).
     fn seed_genesis(&mut self) {
         if self.window.history().leaf_count() > 0 {
             return;
@@ -945,6 +1017,25 @@ impl<I: SigilStore> Ledger<I> {
         self.window.record_history(0, &smt_root, &sigil_root);
         self.sigils.append_block(0, &smt_root, &[]);
         debug_assert_eq!(self.root(), StateRoot::genesis_of(&self.network));
+        if self.config.consensus.sequencing == Sequencing::Validator
+            && let Some(record) = self.block_one_deposit()
+        {
+            let records = vec![record];
+            let built = self.build_block(&records);
+            self.append_block(1, built, records);
+        }
+    }
+
+    /// The genesis deposit's sigil, anchored at the genesis ledger
+    /// ([`GenesisDeposit::record`]), while the next block is block 1: every
+    /// node builds it from its configuration, so no block carries it
+    /// (`docs/consensus.md`). Under L1 sequencing it leads the first DA
+    /// block the ledger scans, sigils or none, so block 1 is wherever the
+    /// network started: at the tip a node first scanned from, or at the
+    /// `scan_start_height` a node joining the network is given.
+    fn block_one_deposit(&self) -> Option<SigilRecord> {
+        let deposit = self.config.genesis_deposit?;
+        (self.history_leaf_count() == 1).then(|| deposit.record(&self.network))
     }
 
     /// Open a disk-backed node under `dir`, reloading persisted state (the
@@ -956,25 +1047,50 @@ impl<I: SigilStore> Ledger<I> {
     ///
     /// A `config` outside `1 <= A <= B <= retention` is refused with
     /// `InvalidInput` before `dir` is read.
+    ///
+    /// A directory without a checkpoint starts a new ledger, at the genesis
+    /// root; [`Self::open_resuming`] refuses one instead.
     pub fn open(config: LedgerConfig, dir: PathBuf) -> io::Result<Self> {
+        Self::open_checked(config, dir, OpenMode::MayStart)
+    }
+
+    /// [`Self::open`] for a caller that decided to resume the ledger in
+    /// `dir`: the checkpoint is required by the same read of the sidecar the
+    /// ledger resumes from, so a directory that lost it after the decision
+    /// (or never had one) cannot start a new ledger instead. Without one it
+    /// fails, before creating or writing anything, with
+    /// [`io::ErrorKind::NotFound`] around a [`MissingCheckpoint`].
+    pub fn open_resuming(config: LedgerConfig, dir: PathBuf) -> io::Result<Self> {
+        Self::open_checked(config, dir, OpenMode::Resume)
+    }
+
+    fn open_checked(config: LedgerConfig, dir: PathBuf, mode: OpenMode) -> io::Result<Self> {
         config
             .check_bounds()
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        Self::open_unchecked(config, dir)
+        Self::open_unchecked(config, dir, mode)
     }
 
     /// Disk-backed counterpart of [`Self::new_for_testing`].
     #[cfg(any(test, feature = "testing"))]
     pub fn open_for_testing(config: LedgerConfig, dir: PathBuf) -> io::Result<Self> {
-        Self::open_unchecked(config, dir)
+        Self::open_unchecked(config, dir, OpenMode::MayStart)
     }
 
-    fn open_unchecked(config: LedgerConfig, dir: PathBuf) -> io::Result<Self> {
+    fn open_unchecked(config: LedgerConfig, dir: PathBuf, mode: OpenMode) -> io::Result<Self> {
         assert!(
             config.retention >= config.consensus.uniqueness_window,
             "retention must cover at least the consensus window"
         );
         let mut sidecar = Sidecar::load(&dir)?;
+        // The one read that decides whether this open resumes: `checkpointed`
+        // below is the same fact. Nothing has been created or written yet.
+        if mode == OpenMode::Resume && sidecar.consensus.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                MissingCheckpoint { dir },
+            ));
+        }
         if let Some(saved) = sidecar.consensus
             && let Err(mismatch) = config.consensus.same_as(&saved)
         {
@@ -1040,6 +1156,16 @@ impl<I: SigilStore> Ledger<I> {
                     "ledger at {} was checkpointed under another pinned validator than the one \
                      configured; the history would keep blocks the configured validator never \
                      signed — re-sync into a fresh directory",
+                    dir.display(),
+                ),
+            ));
+        }
+        if sidecar.consensus.is_some() && sidecar.genesis_deposit != config.genesis_deposit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "ledger at {} was checkpointed under another genesis deposit than the one \
+                     configured; its block 1 pays the old one — re-sync into a fresh directory",
                     dir.display(),
                 ),
             ));
@@ -1275,11 +1401,27 @@ impl<I: SigilStore> Ledger<I> {
         Ok(from)
     }
 
-    /// A future signed block was seen, but the network's first block is absent.
-    /// At the DA tip this diagnoses an incomplete bootstrap origin/source.
+    /// The ordinal of the network's first validator-signed block: 1, or 2
+    /// when a genesis deposit is configured under validator sequencing, as
+    /// every node then builds the deposit's block 1 itself
+    /// (`seed_genesis`).
+    pub fn first_signed_ordinal(&self) -> u64 {
+        if self.config.consensus.sequencing == Sequencing::Validator
+            && self.config.genesis_deposit.is_some()
+        {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// A future signed block was seen, but the network's first signed block
+    /// ([`Self::first_signed_ordinal`]) is absent: the history still holds
+    /// only what the ledger built itself. At the DA tip this diagnoses an
+    /// incomplete bootstrap origin/source.
     pub fn missing_bootstrap_block(&self) -> bool {
         self.config.consensus.sequencing == Sequencing::Validator
-            && self.history_leaf_count() == 1
+            && self.history_leaf_count() == self.first_signed_ordinal()
             && self.deferred_from.is_some()
     }
 
@@ -1489,6 +1631,7 @@ impl<I: SigilStore> Ledger<I> {
             scan_start_height: self.config.scan_start_height,
             publisher: self.config.pinned_publisher(),
             validator: self.config.validator,
+            genesis_deposit: self.config.genesis_deposit,
             deferred_from: self.deferred_from,
             replay_start: self.replay_start,
             replay_until: self.replay_until,
@@ -1606,7 +1749,7 @@ impl<I: SigilStore> Ledger<I> {
         if self
             .config
             .pinned_publisher()
-            .is_some_and(|key| key != record.publisher)
+            .is_some_and(|key| Some(key) != record.publisher)
         {
             return None;
         }
@@ -1628,7 +1771,7 @@ impl<I: SigilStore> Ledger<I> {
         if self
             .config
             .pinned_publisher()
-            .is_some_and(|key| key != record.publisher)
+            .is_some_and(|key| Some(key) != record.publisher)
         {
             return false;
         }
@@ -1749,9 +1892,14 @@ impl<I: SigilStore> Ledger<I> {
         }
         let accepted = self.accept(&candidates, |sigil| *sigil);
         let accepted_count = accepted.records.len();
-        if accepted_count > 0 {
-            let built = self.build_block(&accepted.records);
-            self.append_block(height, built, accepted.records);
+        let records: Vec<_> = self
+            .block_one_deposit()
+            .into_iter()
+            .chain(accepted.records)
+            .collect();
+        if !records.is_empty() {
+            let built = self.build_block(&records);
+            self.append_block(height, built, records);
         }
         self.last_height = Some(height);
 
@@ -1778,8 +1926,13 @@ impl<I: SigilStore> Ledger<I> {
     ) -> Accepted<S> {
         let fresh_anchors = self.fresh_anchors();
         let leaving = self.leaving_window();
-        let room = self.room(leaving.len());
-        let mut seen: HashSet<Nullifier> = HashSet::new();
+        // Block 1's deposit leads the block: its nullifier is taken and its
+        // leaf filled.
+        let deposit = self.block_one_deposit().map(|record| record.nullifier);
+        let room = self
+            .room(leaving.len())
+            .saturating_sub(usize::from(deposit.is_some()));
+        let mut seen: HashSet<Nullifier> = deposit.into_iter().collect();
         let mut accepted = Accepted {
             records: Vec::new(),
             sigils: Vec::new(),
@@ -1789,8 +1942,8 @@ impl<I: SigilStore> Ledger<I> {
         for (original, publisher) in candidates {
             let sigil = published(original);
             let nullifier = sigil.nullifier();
-            // The all-zero nullifier is reserved for absent accumulator
-            // leaves and can never be spent.
+            // The reserved nullifier, which clients query roots with, can
+            // never be spent.
             let anchor = fresh_anchors
                 .iter()
                 .find(|(fresh, _)| *fresh == sigil.anchor)
@@ -2265,11 +2418,7 @@ impl HistoricalNonInclusion {
     }
 
     fn verify_smt(&self, nullifier: &Nullifier) -> bool {
-        Window::verify_non_inclusion(
-            &self.block.smt_root,
-            &Window::key_of(&nullifier.0),
-            &self.smt_proof,
-        )
+        Window::verify_non_inclusion(&self.block.smt_root, &nullifier.0, &self.smt_proof)
     }
 }
 
@@ -2488,7 +2637,7 @@ impl<I: SigilStore> Ledger<I> {
     /// [`HistoricalNonInclusion::verify_tip`]). There is always a tip leaf,
     /// the genesis leaf at the least.
     pub fn tip_non_inclusion(&self, nullifier: &Nullifier) -> HistoricalNonInclusion {
-        let key = Window::key_of(&nullifier.0);
+        let key = nullifier.0;
         HistoricalNonInclusion {
             block: self
                 .tip_block_commitment()
@@ -2920,7 +3069,7 @@ mod tests {
         } = node
             .prove_nullifier_inclusion(&sigil(2).nullifier())
             .unwrap();
-        assert_eq!(record.publisher, bob.public());
+        assert_eq!(record.publisher, Some(bob.public()));
         assert!(block_commitment.verify(&node.root().digest()));
         assert!(BlockSigils::verify_inclusion(
             &block_commitment.sigil_root,
@@ -2929,7 +3078,7 @@ mod tests {
         ));
         // ...and re-attributing it breaks the leaf.
         let mut relabelled = record;
-        relabelled.publisher = alice.public();
+        relabelled.publisher = Some(alice.public());
         assert!(!BlockSigils::verify_inclusion(
             &block_commitment.sigil_root,
             &relabelled.inclusion_leaf(),
@@ -4550,7 +4699,7 @@ mod tests {
             ..good.clone()
         })));
         let mut pair = vec![sigil(1).published(), sigil(2).published()];
-        pair.sort_by_key(|sigil| (sigil.anchor, sigil.nullifier()));
+        pair.sort_by_key(|sigil| (sigil.anchor, sigil.pubkey.to_bytes()));
         pair.reverse();
         assert!(refused(&resigned(CarriedBlock {
             sigils: pair,
@@ -5886,6 +6035,221 @@ mod tests {
                 .as_ref()
         );
         assert!(range.verify(&node.root().digest(), &fresh, &StateRoot::genesis(), 2));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn genesis_deposit(amount: u64) -> GenesisDeposit {
+        GenesisDeposit {
+            recipient: crate::resource::id::Address([7; 32]),
+            amount: crate::resource::value::Value(amount),
+        }
+    }
+
+    /// Under L1 sequencing a configured genesis deposit leads block 1, the
+    /// first DA block scanned, sigils or none, anchored at the genesis
+    /// ledger; inclusion lookups serve it by its nullifier. Without one,
+    /// the history is the genesis block alone until a block has sigils.
+    #[test]
+    fn a_genesis_deposit_is_block_one() {
+        let mut plain = archival_test_node(4);
+        plain.ingest_block(9, std::iter::empty::<Vec<u8>>());
+        assert_eq!(plain.history_leaf_count(), 1);
+        let config = LedgerConfig {
+            genesis_deposit: Some(genesis_deposit(70)),
+            ..LedgerConfig::new(4)
+        };
+        let empty = |config| {
+            let mut node = Ledger::<Archival>::new_for_testing(config);
+            assert_eq!(node.history_leaf_count(), 1);
+            node.ingest_block(9, std::iter::empty::<Vec<u8>>());
+            node
+        };
+        let node = empty(config);
+        assert_eq!(node.history_leaf_count(), 2);
+        let genesis = LedgerRef::genesis_of(&node.network());
+        let nullifier = crate::claim::deposit::nullifier(&genesis);
+        let inclusion = node.prove_nullifier_inclusion(&nullifier).unwrap();
+        assert!(inclusion.verify(&node.root(), &nullifier));
+        assert_eq!(
+            inclusion.record,
+            genesis_deposit(70).record(&node.network())
+        );
+        assert_eq!(inclusion.record.publisher, None);
+        assert_eq!((inclusion.block.ordinal, inclusion.block.height), (1, 9));
+        assert!(node.nullifier_is_spent(&nullifier));
+        // The genesis root stays an anchor block 2 takes.
+        let mut node = node;
+        assert_eq!(node.ingest_block(10, [block(&[1])]).accepted, 1);
+        // Another deposit, or none, is another block 1.
+        let other = empty(LedgerConfig {
+            genesis_deposit: Some(genesis_deposit(71)),
+            ..config
+        });
+        assert_ne!(other.root(), empty(config).root());
+        assert_eq!(other.network(), plain.network());
+    }
+
+    /// Block 1 is wherever the network started, the first DA block a node
+    /// scans: one with sigils holds the deposit first and them after it. A
+    /// node given that height as `scan_start_height` builds the same block
+    /// 1 as the node that first scanned there from the tip, whose
+    /// configuration names no height.
+    #[test]
+    fn block_one_is_the_first_block_scanned_and_leads_with_the_deposit() {
+        let config = LedgerConfig {
+            genesis_deposit: Some(genesis_deposit(70)),
+            ..LedgerConfig::new(4)
+        };
+        let mut launched = Ledger::<Archival>::new_for_testing(config);
+        assert_eq!(launched.ingest_block(12, [block(&[1, 2])]).accepted, 2);
+        let mut joined = Ledger::<Archival>::new_for_testing(LedgerConfig {
+            scan_start_height: Some(12),
+            ..config
+        });
+        joined.ingest_block(12, [block(&[1, 2])]);
+        assert_eq!(joined.root(), launched.root());
+        assert_eq!(launched.history_leaf_count(), 2);
+        let genesis = LedgerRef::genesis_of(&launched.network());
+        let inclusion = launched
+            .prove_nullifier_inclusion(&crate::claim::deposit::nullifier(&genesis))
+            .unwrap();
+        assert_eq!((inclusion.block.ordinal, inclusion.block.height), (1, 12));
+        assert_eq!(
+            BlockSigils::proven_index(&inclusion.block_proof),
+            0,
+            "the deposit leads block 1"
+        );
+    }
+
+    /// Under validator sequencing every node builds block 1 from its own
+    /// configuration. A follower configured with another genesis deposit
+    /// computes another block 1, so the validator's next block does not
+    /// produce the root it signed there; one configured alike follows.
+    #[test]
+    fn a_follower_with_another_genesis_deposit_refuses_the_validator_s_blocks() {
+        let deposited = |amount| LedgerConfig {
+            genesis_deposit: Some(genesis_deposit(amount)),
+            ..sequenced_config(8)
+        };
+        let mut validator = Ledger::<Archival>::new_for_testing(deposited(70));
+        let block = sequence(&mut validator, &[sigil(1)]);
+        assert_eq!(block.ordinal, 2, "block 1 is the deposit");
+        let mut alike = Ledger::<Archival>::new_for_testing(deposited(70));
+        assert_eq!(alike.apply_block(&block), Ok(()));
+        assert_eq!(alike.root(), validator.root());
+        for other in [deposited(71), sequenced_config(8)] {
+            let mut follower = Ledger::<Archival>::new_for_testing(other);
+            assert!(follower.apply_block(&block).is_err());
+        }
+    }
+
+    /// A validator-sequenced follower shown a later block before the first
+    /// signed one reports the bootstrap block missing: block 2 when the
+    /// genesis deposit is block 1, block 1 without one.
+    #[test]
+    fn a_later_block_before_the_first_signed_one_is_a_missing_bootstrap_block() {
+        let deposited = LedgerConfig {
+            genesis_deposit: Some(genesis_deposit(70)),
+            ..sequenced_config(8)
+        };
+        for (config, first) in [(deposited, 2), (sequenced_config(8), 1)] {
+            let mut validator = Ledger::<Archival>::new_for_testing(config);
+            assert_eq!(validator.first_signed_ordinal(), first);
+            let signed = sequence(&mut validator, &[sigil(1)]);
+            assert_eq!(signed.ordinal, first);
+            let later = sequence(&mut validator, &[sigil(2)]);
+            let mut follower = Ledger::<Archival>::new_for_testing(config);
+            assert!(!follower.missing_bootstrap_block());
+            follower.ingest_block(10, [Batch::encode_blocks(&[later])]);
+            assert!(follower.deferred_from.is_some());
+            assert!(follower.missing_bootstrap_block());
+            follower.ingest_block(11, [Batch::encode_blocks(&[signed])]);
+            assert!(!follower.missing_bootstrap_block());
+        }
+    }
+
+    /// A data directory remembers its genesis deposit: reopening it under
+    /// another is refused, as its block 1 pays the old one.
+    #[test]
+    fn reopening_under_another_genesis_deposit_is_refused() {
+        let dir = std::env::temp_dir().join(format!("scsv_genesis_deposit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = LedgerConfig {
+            genesis_deposit: Some(genesis_deposit(70)),
+            ..sequenced_config(4)
+        };
+        Ledger::<Archival>::open_for_testing(config, dir.clone())
+            .unwrap()
+            .checkpoint()
+            .unwrap();
+        let other = LedgerConfig {
+            genesis_deposit: Some(genesis_deposit(71)),
+            ..config
+        };
+        let Err(err) = Ledger::<Archival>::open_for_testing(other, dir.clone()) else {
+            panic!("reopening under another genesis deposit must fail");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let reopened = Ledger::<Archival>::open_for_testing(config, dir.clone()).unwrap();
+        assert_eq!(reopened.history_leaf_count(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `open_resuming` opens a checkpointed directory as `open` does, and
+    /// refuses one without a checkpoint (missing, empty, or holding a
+    /// ledger's files but no sidecar) before creating or writing anything.
+    #[test]
+    fn opening_to_resume_requires_the_checkpoint_and_creates_nothing_without_it() {
+        let dir = std::env::temp_dir().join(format!("scsv_open_resuming_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = sequenced_config(8);
+        let refused = |dir: &Path| {
+            let Err(error) = Ledger::<Archival>::open_resuming(config, dir.to_path_buf()) else {
+                panic!("resuming a directory without a checkpoint must fail");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            assert!(MissingCheckpoint::is(&error), "{error}");
+            let Err(error) = crate::archive::Archive::open_resuming(
+                LedgerConfig {
+                    retention: u32::MAX,
+                    ..config
+                },
+                dir.to_path_buf(),
+            ) else {
+                panic!("resuming an archive without a checkpoint must fail");
+            };
+            assert!(MissingCheckpoint::is(&error), "{error}");
+        };
+        let entries = |dir: &Path| {
+            let mut names = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+
+        refused(&dir);
+        assert!(!dir.exists());
+        std::fs::create_dir_all(&dir).unwrap();
+        refused(&dir);
+        assert!(entries(&dir).is_empty());
+        // A ledger opened but never checkpointed: its files, no sidecar.
+        drop(Ledger::<Archival>::open(config, dir.clone()).unwrap());
+        let files = entries(&dir);
+        assert!(!dir.join(SIDECAR_FILE).exists());
+        refused(&dir);
+        assert_eq!(entries(&dir), files);
+
+        let mut ledger = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        ledger.checkpoint().unwrap();
+        drop(ledger);
+        let resumed = Ledger::<Archival>::open_resuming(config, dir.clone()).unwrap();
+        assert!(resumed.has_checkpoint());
+        let (root, leaves) = (resumed.root(), resumed.history_leaf_count());
+        drop(resumed);
+        let opened = Ledger::<Archival>::open(config, dir.clone()).unwrap();
+        assert_eq!((opened.root(), opened.history_leaf_count()), (root, leaves));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

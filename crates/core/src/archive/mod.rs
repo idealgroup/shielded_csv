@@ -72,6 +72,15 @@ impl Archive {
         })
     }
 
+    /// [`Self::open`] for a caller that decided to resume the archive in
+    /// `dir`: as [`Ledger::open_resuming`], a directory without a checkpoint
+    /// is refused before anything is created.
+    pub fn open_resuming(config: LedgerConfig, dir: PathBuf) -> io::Result<Self> {
+        Ok(Self {
+            ledger: Ledger::open_resuming(config, dir)?,
+        })
+    }
+
     /// The resume cursor (last ingested DA block), or `None` if it has
     /// ingested nothing yet.
     pub fn cursor(&self) -> Option<Cursor> {

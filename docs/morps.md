@@ -101,6 +101,7 @@ paths, with no proof of its own (§1.3).
 | publication check | §4.5 | §2.2 |
 | Ratchet | §4.6 | §2.1 |
 | Receive | §4.9 | §2.3 |
+| ReceiveDeposit | §4.8 | — |
 | Prepare | — | §1.2, §2.2 |
 
 Moving a ledger state to a ledger on one chain with it, newer or older, is the
@@ -144,7 +145,13 @@ who moves.
 - Reserve or drop `coin_stmt` (`0x0D`) and `coin` (`0x18`): shielded_csv has
   no coin proof. The deposit objects stay live: `coin_id::DEP` (`0x12`),
   `dep_nf` (`0x16`) and `ReceiveDeposit` are the spec's deposit construction
-  ([spec](spec.md#deposit-account)), which shielded_csv has yet to implement.
+  ([spec](spec.md#deposit-account)), which shielded_csv implements for the
+  [genesis deposit](spec.md#genesis-deposit) (`claim::deposit`,
+  `relations::state_transition::deposit`). Its `ξ_dep` known answer is
+  recomputed from MORPS's reference hash at the layouts of
+  `morps_scsv::transition::deposit_xi` (MORPS commit `e7b48219a`,
+  `docs/wallet-integration.md` §5.2); running MORPS's own `deposit_xi` on
+  those inputs is owed.
 - Optional tightenings, where MORPS's circuit admits more than this code:
   ledger `N ≤ 4^16`, pending `N′ ≤ 4^6` and finalisations `F′ ≤ 4^12`, against
   `4^D − 1` here (a deposit tree, never appended to, may fill all `4^6`). The

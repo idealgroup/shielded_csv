@@ -134,6 +134,12 @@ struct Settings {
     unbound_for_testing: bool,
     /// Inclusive network replay boundary, persisted with the ledger.
     scan_start_height: Option<u32>,
+    /// The genesis deposit every ledger's block 1 carries, persisted with
+    /// the ledger.
+    genesis_deposit: Option<glass_core::claim::deposit::GenesisDeposit>,
+    /// The file that must name the network's nonce for this node to start a
+    /// new ledger ([`check_ledger_start`]); unset, no permit is needed.
+    ledger_start_permit: Option<PathBuf>,
     /// Where the publisher puts its bundles on a Bitcoin DA.
     carrier: Carrier,
     publisher: Option<PublisherSettings>,
@@ -379,6 +385,8 @@ fn ignored_settings(file: &Config, sequencing: Sequencing) -> Vec<String> {
 pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     // Precedence: CLI flag > config file > built-in default.
     let file = Config::load(opts.config.as_deref())?;
+    let genesis_deposit = file.genesis_deposit()?;
+    let nonce = file.nonce()?;
     let sequencing: Sequencing = opts
         .sequencing
         .clone()
@@ -538,7 +546,9 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         .max_anchor_age
         .or(file.max_anchor_age)
         .unwrap_or(glass_core::parameters::MAX_ANCHOR_AGE);
-    let consensus = Consensus::new(max_anchor_age, uniqueness_window).with_sequencing(sequencing);
+    let consensus = Consensus::new(max_anchor_age, uniqueness_window)
+        .with_sequencing(sequencing)
+        .with_nonce(nonce);
     consensus.check_bounds()?;
     // Checked here for every DA backend, the in-memory one too: the marker
     // is in the network identity whichever carries the data, and a wallet
@@ -726,6 +736,8 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
         marker: marker.leak(),
         unbound_for_testing: false,
         scan_start_height: opts.scan_start_height.or(file.scan_start_height),
+        genesis_deposit,
+        ledger_start_permit: file.ledger_start_permit,
         carrier,
         publisher: file
             .publisher
@@ -809,6 +821,10 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     if let Some(vrpc) = &settings.vrpc {
         check_retention(vrpc.retention, uniqueness_window)?;
     }
+    // Before anything is written into the ledger's directory: a fresh
+    // ledger needs the permit, and a refused start leaves the directory as
+    // it found it.
+    let ledger_start = finish_startup(check_ledger_start(&settings))?;
 
     if settings.publisher.is_none() && settings.vrpc.is_none() && settings.archive.is_none() {
         if settings.explorer.is_some() {
@@ -839,14 +855,14 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
     }
 
     let result = match settings.da.clone().as_str() {
-        "memory" => run_memory(settings).await,
+        "memory" => run_memory(settings, ledger_start).await,
         "mutinynet" => {
             let backend = crate::da::network::BitcoinNetwork::mutinynet_esplora()?;
-            run_bitcoin(settings, backend).await
+            run_bitcoin(settings, backend, ledger_start).await
         }
         "regtest" => {
             let backend = crate::da::network::BitcoinNetwork::regtest(settings.bitcoind.clone());
-            run_bitcoin(settings, backend).await
+            run_bitcoin(settings, backend, ledger_start).await
         }
         other => {
             anyhow::bail!("unknown da `{other}`, expected `memory`, `mutinynet` or `regtest`")
@@ -912,6 +928,7 @@ impl<D: NullifierDa> Clone for Committer<D> {
 /// trail, and where it accepted a sigil.
 trait ScanTrail: PublicationLedger {
     fn missing_bootstrap_block(&self) -> bool;
+    fn first_signed_ordinal(&self) -> u64;
     fn trail(&self) -> Vec<Cursor>;
     fn has_checkpoint(&self) -> bool;
     fn rewind_trail(&mut self, height: u32) -> std::io::Result<()>;
@@ -935,6 +952,9 @@ impl<I: SigilStore> ScanTrail for Ledger<I> {
 
     fn missing_bootstrap_block(&self) -> bool {
         self.missing_bootstrap_block()
+    }
+    fn first_signed_ordinal(&self) -> u64 {
+        Ledger::first_signed_ordinal(self)
     }
     fn restore_scan_trail(&mut self, trail: &[Cursor]) -> std::io::Result<()> {
         Ledger::restore_scan_trail(self, trail)
@@ -1111,7 +1131,17 @@ fn check_retention(retention: u32, uniqueness_window: u32) -> anyhow::Result<()>
     Ok(())
 }
 
-fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<Services<D>> {
+/// Open the node's services over its ledger. `ledger_start` is the decision
+/// [`check_ledger_start`] made before anything was written: under
+/// [`LedgerStart::Resumes`] the on-disk ledger is opened with
+/// [`Ledger::open_resuming`], so a ledger lost since that decision fails
+/// with [`LedgerLost`] (status 77) instead of starting a new one. The ledger
+/// is opened before any other file is created in its directory.
+fn build_services<D: NullifierDa>(
+    settings: &Settings,
+    da: D,
+    ledger_start: &LedgerStart,
+) -> anyhow::Result<Services<D>> {
     let attests = settings.validator.is_some();
     let (p_cfg, v_cfg, a_cfg) = (
         settings.publisher.as_ref(),
@@ -1134,8 +1164,16 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     if p_cfg.is_none() && v_cfg.is_none() {
         let a = a_cfg.expect("at least one service is enabled");
         let archive = match &a.data_dir {
-            Some(dir) => resume(
-                Archive::open(archive_config(settings, a), dir.clone()),
+            Some(dir) => opened_ledger(
+                dir,
+                match ledger_start {
+                    LedgerStart::Resumes => {
+                        Archive::open_resuming(archive_config(settings, a), dir.clone())
+                    }
+                    LedgerStart::Unguarded | LedgerStart::Permitted(_) => {
+                        Archive::open(archive_config(settings, a), dir.clone())
+                    }
+                },
                 "opening archive state",
             )?,
             None => Archive::with_config(archive_config(settings, a)),
@@ -1172,11 +1210,11 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             scan_start_height: settings.scan_start_height,
             publisher: Some(settings.publisher_key),
             validator: settings.validator_pubkey,
+            genesis_deposit: settings.genesis_deposit,
             ..Vrpc::ledger_config(vrpc_config)
         },
     };
     let data_dir = shared_data_dir(settings);
-    let index = open_index(data_dir.as_deref())?;
     let publisher_config = |p: &PublisherSettings| PublisherConfig {
         max_bundle_size: p.bundle,
         max_queue: p.max_queue,
@@ -1199,12 +1237,10 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
         // The archive needs the history tree + all history: the shared ledger is
         // Archival with unbounded retention.
         let ledger: SharedLedger<Archival> = share(match &data_dir {
-            Some(dir) => resume(
-                Ledger::open(ledger_config, dir.clone()),
-                "opening shared ledger state",
-            )?,
+            Some(dir) => open_shared_ledger(ledger_config, dir, ledger_start)?,
             None => Ledger::new(ledger_config),
         });
+        let index = open_index(data_dir.as_deref())?;
         let service = Arc::new(Mutex::new(FullVrpc::with_ledger(
             vrpc_config,
             ledger.clone(),
@@ -1229,12 +1265,10 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
     } else {
         // No archive: the pruned non-inclusion shape carries everything.
         let ledger: SharedLedger<Pruned> = share(match &data_dir {
-            Some(dir) => resume(
-                Ledger::open(ledger_config, dir.clone()),
-                "opening shared ledger state",
-            )?,
+            Some(dir) => open_shared_ledger(ledger_config, dir, ledger_start)?,
             None => Ledger::new(ledger_config),
         });
+        let index = open_index(data_dir.as_deref())?;
         let service = Arc::new(Mutex::new(Vrpc::with_ledger(vrpc_config, ledger.clone())));
         let publisher = p_cfg
             .map(|p| open_publisher(da, publisher_config(p), p, ledger.clone(), &data_dir))
@@ -1253,6 +1287,40 @@ fn build_services<D: NullifierDa>(settings: &Settings, da: D) -> anyhow::Result<
             journal: ScanJournal::new(data_dir.as_deref()),
             label,
         })
+    }
+}
+
+/// Open the node's shared on-disk ledger in `dir` as `ledger_start`
+/// decided: resuming it ([`Ledger::open_resuming`]) under
+/// [`LedgerStart::Resumes`], otherwise opening or starting it.
+fn open_shared_ledger<S: SigilStore>(
+    config: LedgerConfig,
+    dir: &std::path::Path,
+    ledger_start: &LedgerStart,
+) -> anyhow::Result<Ledger<S>> {
+    let opened = match ledger_start {
+        LedgerStart::Resumes => Ledger::open_resuming(config, dir.to_path_buf()),
+        LedgerStart::Unguarded | LedgerStart::Permitted(_) => {
+            Ledger::open(config, dir.to_path_buf())
+        }
+    };
+    opened_ledger(dir, opened, "opening shared ledger state")
+}
+
+/// The result of opening the ledger in `dir`: a resuming open that found no
+/// checkpoint is [`LedgerLost`], and any other failure is handled as
+/// [`resume`] handles a data store's.
+fn opened_ledger<T>(
+    dir: &std::path::Path,
+    opened: std::io::Result<T>,
+    what: &'static str,
+) -> anyhow::Result<T> {
+    match opened {
+        Err(error) if glass_core::ledger::MissingCheckpoint::is(&error) => Err(LedgerLost {
+            dir: dir.to_path_buf(),
+        }
+        .into()),
+        opened => resume(opened, what),
     }
 }
 
@@ -1304,6 +1372,7 @@ fn archive_config(settings: &Settings, archive: &ArchiveSettings) -> LedgerConfi
         scan_start_height: settings.scan_start_height,
         publisher: Some(settings.publisher_key),
         validator: settings.validator_pubkey,
+        genesis_deposit: settings.genesis_deposit,
         ..LedgerConfig::unbounded_retention(settings.consensus.uniqueness_window)
     }
 }
@@ -1438,6 +1507,208 @@ async fn start_scan<D: NullifierDa>(services: &Services<D>, da: &D) -> anyhow::R
         .with_trail(|trail| trail.start_trail(&start))
         .await
         .context("recording where scanning starts")
+}
+
+/// What a node's start found about its ledger under `ledger_start_permit`.
+#[derive(Debug, PartialEq, Eq)]
+enum LedgerStart {
+    /// No permit is configured: a ledger directory without a checkpoint
+    /// starts a new ledger, as on a development or test node.
+    Unguarded,
+    /// The ledger directory has its checkpoint, and the ledger resumes:
+    /// [`build_services`] opens it with [`Ledger::open_resuming`], which
+    /// requires the checkpoint again from the sidecar it resumes from.
+    Resumes,
+    /// The ledger directory has no checkpoint and the permit at this path
+    /// names the network's nonce: the node starts a new ledger and removes
+    /// the permit once that ledger's first checkpoint is durable
+    /// ([`start_ledger`]). A checkpoint that appears before the open is
+    /// resumed instead, and the permit is removed all the same.
+    Permitted(PathBuf),
+}
+
+/// A start refused because it would begin a new ledger without a permit
+/// naming the network's nonce.
+#[derive(Debug)]
+struct LedgerStartRefused {
+    dir: PathBuf,
+    permit: PathBuf,
+    /// What is wrong with the permit.
+    problem: &'static str,
+}
+
+impl std::fmt::Display for LedgerStartRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the ledger directory {} has no checkpoint, and ledger_start_permit ({}) {}, so the \
+             node did not start a new ledger. A started network is never started over: its \
+             ledger data is lost, or was never written. A new network is started by its deploy \
+             under a new nonce.",
+            self.dir.display(),
+            self.permit.display(),
+            self.problem,
+        )
+    }
+}
+
+impl std::error::Error for LedgerStartRefused {}
+
+/// A start refused because the ledger directory lost its checkpoint after
+/// [`check_ledger_start`] found it ([`LedgerStart::Resumes`]): the open that
+/// was to resume it found none, and created nothing.
+#[derive(Debug)]
+struct LedgerLost {
+    dir: PathBuf,
+}
+
+impl std::fmt::Display for LedgerLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the ledger directory {} has no checkpoint. It had one when the node decided to \
+             resume it, so the ledger was lost during start-up, and the node did not start a new \
+             ledger. A started network is never started over. A new network is started by its \
+             deploy under a new nonce.",
+            self.dir.display(),
+        )
+    }
+}
+
+impl std::error::Error for LedgerLost {}
+
+/// Decide, before anything is written into the ledger's directory, whether
+/// this start may go on. Without `ledger_start_permit` every start may. With
+/// it, a directory holding a checkpoint resumes, and a stale permit beside
+/// it (left by a crash between the first checkpoint and the permit's
+/// removal) is removed; a directory without one starts a new ledger only
+/// under a permit naming the network's nonce, and is otherwise refused with
+/// [`LedgerStartRefused`], which exits [`EXIT_NO_LEDGER`].
+///
+/// This read only decides; the open enforces. A directory found
+/// checkpointed is opened to resume ([`LedgerStart::Resumes`]), and that
+/// open requires the checkpoint from its own read of the sidecar, so a
+/// ledger lost between the two is refused ([`LedgerLost`]), not started
+/// over.
+///
+/// A ledger started fresh under a nonce wallets already hold passes their
+/// network check while holding none of their coins: the genesis deposit and
+/// block 1's DA height are outside the network identity, and a fresh ledger
+/// starts at the DA tip. The node, which knows which directory holds its
+/// ledger and whether that ledger is checkpointed, is the one place this
+/// check cannot disagree with what is opened.
+fn check_ledger_start(settings: &Settings) -> anyhow::Result<LedgerStart> {
+    let Some(permit) = &settings.ledger_start_permit else {
+        return Ok(LedgerStart::Unguarded);
+    };
+    let Some(dir) = shared_data_dir(settings) else {
+        anyhow::bail!(
+            "ledger_start_permit is set, but this node keeps no ledger on disk: set data_dir in \
+             [archive], [vrpc] or [publisher], or unset ledger_start_permit"
+        );
+    };
+    // The one ledger the node opens is in this directory (build_services).
+    if resume(
+        glass_core::ledger::checkpoint_exists(&dir),
+        "reading the ledger checkpoint",
+    )? {
+        if remove_permit(permit)? {
+            println!(
+                "removed ledger_start_permit ({}): the ledger at {} already has its checkpoint",
+                permit.display(),
+                dir.display()
+            );
+        }
+        return Ok(LedgerStart::Resumes);
+    }
+    let refused = |problem| LedgerStartRefused {
+        dir: dir.clone(),
+        permit: permit.clone(),
+        problem,
+    };
+    let content = match std::fs::read(permit) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(refused("is missing").into());
+        }
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("reading ledger_start_permit ({})", permit.display()));
+        }
+    };
+    let named = std::str::from_utf8(&content).map(str::trim).ok();
+    let nonce = hex::encode(settings.consensus.nonce);
+    match named {
+        Some(named) if named == nonce => Ok(LedgerStart::Permitted(permit.clone())),
+        Some(named)
+            if named.len() == 64
+                && named
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
+        {
+            Err(refused("names another nonce").into())
+        }
+        _ => Err(refused("does not hold a nonce (64 lower-case hex digits)").into()),
+    }
+}
+
+/// Remove the permit at `path` and sync its directory, so the removal
+/// survives a crash. Whether there was one to remove.
+fn remove_permit(path: &std::path::Path) -> anyhow::Result<bool> {
+    let what = || format!("removing ledger_start_permit ({})", path.display());
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(what),
+    }
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        std::fs::File::open(parent)
+            .and_then(|parent| parent.sync_all())
+            .with_context(what)?;
+    }
+    Ok(true)
+}
+
+/// Start the scan ([`start_scan`]), which writes a new ledger's first
+/// checkpoint, then consume a [`LedgerStart::Permitted`] permit: the
+/// checkpoint is durable first, then the permit is removed, both before the
+/// node publishes or serves. A permit that cannot be removed stops the node
+/// (status 1) rather than stay valid under a serving node; the next start
+/// finds the checkpoint and removes it then. A new ledger that has no
+/// checkpoint here is not served either, and keeps its permit for the next
+/// start.
+async fn start_ledger<D: NullifierDa>(
+    services: &Services<D>,
+    da: &D,
+    ledger_start: &LedgerStart,
+) -> anyhow::Result<()> {
+    start_scan(services, da).await?;
+    let LedgerStart::Permitted(permit) = ledger_start else {
+        return Ok(());
+    };
+    // `has_checkpoint` of a disk-backed ledger turns true only once its
+    // sidecar is written, synced and renamed into place.
+    let checkpointed = services
+        .committer
+        .with_trail(|ledger| ledger.has_checkpoint())
+        .await;
+    anyhow::ensure!(
+        checkpointed,
+        "the new ledger has no checkpoint after start-up, so the node does not serve under \
+         ledger_start_permit ({}), which stays for the next start",
+        permit.display()
+    );
+    remove_permit(permit)?;
+    println!(
+        "started a new ledger under ledger_start_permit ({}), now removed",
+        permit.display()
+    );
+    Ok(())
 }
 
 /// Finish historical replay through a fixed DA tip before enabling publishing
@@ -1907,11 +2178,15 @@ fn scan_exit_status(error: &anyhow::Error) -> i32 {
 async fn check_bootstrap_gap<D: NullifierDa>(services: &Services<D>) -> anyhow::Result<()> {
     let missing = services
         .committer
-        .with_trail(|ledger| ledger.missing_bootstrap_block())
+        .with_trail(|ledger| {
+            ledger
+                .missing_bootstrap_block()
+                .then(|| ledger.first_signed_ordinal())
+        })
         .await;
-    if missing {
+    if let Some(first) = missing {
         eprintln!(
-            "waiting for validator block 1: a future candidate is visible at the DA tip; verify scan_start_height if its predecessor does not arrive"
+            "waiting for validator block {first}: a future candidate is visible at the DA tip; verify scan_start_height if its predecessor does not arrive"
         );
     }
     Ok(())
@@ -2009,9 +2284,15 @@ async fn commit_all<D: NullifierDa>(
 /// switch between archival and pruned, a corrupt file, or a DA reorganisation
 /// deeper than the scan trail. Every such error says the remedy is a re-sync
 /// into a fresh directory, so a supervisor can act on this status without
-/// parsing the message; the deploy workflow moves the directory aside and
-/// starts over.
+/// parsing the message.
 const EXIT_STALE_DATA: i32 = 65;
+
+/// Exit status (sysexits' `EX_NOPERM`) for a start that would begin a new
+/// ledger without a permit ([`LedgerStartRefused`]) or found its ledger lost
+/// during start-up ([`LedgerLost`]). Unlike [`EXIT_STALE_DATA`], a re-sync
+/// into a fresh directory does not help: it has no checkpoint either. Only
+/// a deploy starting a new network writes a permit.
+const EXIT_NO_LEDGER: i32 = 77;
 
 /// Exit status (sysexits' `EX_NOINPUT`) for a publisher log written under
 /// another consensus version ([`LogOfAnotherVersion`]): the network it
@@ -2055,14 +2336,29 @@ impl std::fmt::Display for StaleScan {
 
 impl std::error::Error for StaleScan {}
 
-fn finish_startup(result: anyhow::Result<()>) -> anyhow::Result<()> {
+fn finish_startup<T>(result: anyhow::Result<T>) -> anyhow::Result<T> {
     if let Err(error) = &result
-        && error.is::<StaleScan>()
+        && let Some(status) = startup_exit_status(error)
     {
         eprintln!("fatal: {error:#}");
-        std::process::exit(EXIT_STALE_DATA);
+        std::process::exit(status);
     }
     result
+}
+
+/// The status a start-up failure exits with, if it has one of its own: a
+/// scan that cannot be resumed exits with the stale-data status, and a new
+/// ledger refused for want of its permit or a ledger lost during start-up
+/// with [`EXIT_NO_LEDGER`]. Every other failure is an ordinary error
+/// (status 1).
+fn startup_exit_status(error: &anyhow::Error) -> Option<i32> {
+    if error.is::<StaleScan>() {
+        Some(EXIT_STALE_DATA)
+    } else if error.is::<LedgerStartRefused>() || error.is::<LedgerLost>() {
+        Some(EXIT_NO_LEDGER)
+    } else {
+        None
+    }
 }
 
 /// The status a data store that does not open exits with, if its failure
@@ -2500,12 +2796,12 @@ where
     Ok(())
 }
 
-async fn run_memory(settings: Settings) -> anyhow::Result<()> {
+async fn run_memory(settings: Settings, ledger_start: LedgerStart) -> anyhow::Result<()> {
     // ONE shared in-memory DA: what the publisher flushes is what the
     // vRPC/archive scan — the full verified loop works offline in-process.
     let da = MemoryDa::default();
-    let services = build_services(&settings, da.clone())?;
-    start_scan(&services, &da).await?;
+    let services = build_services(&settings, da.clone(), &ledger_start)?;
+    start_ledger(&services, &da, &ledger_start).await?;
     catch_up(&services, &da).await?;
 
     if let (Some(handle), Some(cfg)) = (&services.publisher, &settings.publisher) {
@@ -2538,6 +2834,7 @@ async fn run_memory(settings: Settings) -> anyhow::Result<()> {
 async fn run_bitcoin(
     settings: Settings,
     backend: crate::da::network::BitcoinNetwork,
+    ledger_start: LedgerStart,
 ) -> anyhow::Result<()> {
     use crate::da::annex::AnnexDa;
 
@@ -2561,8 +2858,8 @@ async fn run_bitcoin(
     }
     let da: &'static AnnexDa = Box::leak(Box::new(annex));
 
-    let services = build_services(&settings, da)?;
-    start_scan(&services, &da).await?;
+    let services = build_services(&settings, da, &ledger_start)?;
+    start_ledger(&services, &da, &ledger_start).await?;
     catch_up(&services, &da).await?;
     if services.publisher.is_some() {
         println!("publisher address: {}", da.address());
@@ -2596,6 +2893,10 @@ async fn run_bitcoin(
 #[cfg(test)]
 #[path = "publication_recovery_tests.rs"]
 mod publication_recovery_tests;
+
+#[cfg(test)]
+#[path = "ledger_start_tests.rs"]
+mod ledger_start_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3455,6 +3756,8 @@ payout_secret = "{}"
             unbound_for_testing: true,
             marker: "",
             scan_start_height: Some(0),
+            genesis_deposit: None,
+            ledger_start_permit: None,
             carrier: Carrier::Annex,
             publisher: Some(PublisherSettings {
                 addr: String::new(),
@@ -3511,6 +3814,8 @@ payout_secret = "{}"
             unbound_for_testing: true,
             marker: "",
             scan_start_height: Some(0),
+            genesis_deposit: None,
+            ledger_start_permit: None,
             carrier: Carrier::Annex,
             publisher: None,
             vrpc: Some(VrpcSettings {
@@ -3526,7 +3831,7 @@ payout_secret = "{}"
             bridge: None,
             bitcoind: crate::da::network::RpcConfig::new("http://127.0.0.1:18443"),
         };
-        let services = build_services(&settings, da.clone()).unwrap();
+        let services = build_services(&settings, da.clone(), &LedgerStart::Unguarded).unwrap();
         start_scan(&services, da).await.unwrap();
         catch_up(&services, da).await.unwrap();
         tokio::spawn(scan(services.clone(), da.clone()));

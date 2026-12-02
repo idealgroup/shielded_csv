@@ -52,6 +52,10 @@ pub struct Config {
     /// txid marker prefix (hex); empty disables it. Nodes record it with
     /// their ledger and refuse a data directory written under another.
     pub marker: Option<String>,
+    /// The network's nonce (hex, 32 bytes), part of its identity
+    /// ([`Config::nonce`]): drawn at random when a chain is made. Unset is
+    /// the zero nonce.
+    pub nonce: Option<String>,
     /// Opt-in replay origin for a fresh ledger, inclusive; 0 means genesis.
     /// Unset starts at the live tip. Persisted ledgers resume their saved
     /// cursor and refuse a changed replay policy or origin.
@@ -59,6 +63,15 @@ pub struct Config {
     /// Where the publisher puts its bundles on a Bitcoin DA: `annex` (the
     /// default) or `witness` (a commit-reveal pair). Every node reads both.
     pub da_publish: Option<String>,
+    /// The network's genesis deposit, a consensus setting like `A` and `B`
+    /// that every node and the faucet read ([`Config::genesis_deposit`]).
+    pub genesis_deposit: Option<GenesisDepositSection>,
+    /// A file the node needs to start a new ledger: with it set, a node
+    /// whose ledger directory has no checkpoint starts only if the file
+    /// holds this network's nonce (64 lower-case hex digits), and removes it
+    /// once the new ledger's first checkpoint is written. Unset, a node
+    /// starts a new ledger whenever its directory has none.
+    pub ledger_start_permit: Option<PathBuf>,
     #[serde(default)]
     pub publisher: PublisherSection,
     #[serde(default)]
@@ -99,6 +112,17 @@ pub struct BitcoindSection {
     /// The `.cookie` file of the bitcoind data directory, when it
     /// authenticates by cookie. Set this or `user` and `password`.
     pub cookie: Option<PathBuf>,
+}
+
+/// `[genesis_deposit]`: the coin block 1 pays, `amount` to the address
+/// `recipient` (hex, 32 bytes), which `glass faucet address` prints for the
+/// faucet's wallet. Consensus configuration outside the network identity
+/// (`docs/consensus.md`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenesisDepositSection {
+    pub recipient: String,
+    pub amount: u64,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -365,8 +389,6 @@ pub struct FaucetSection {
     /// Directory holding the faucet's keyfile, token secret and records of
     /// issued and spent claim tokens (in `wallet/`), any older wallets it set aside, and its start-up lock.
     pub data_dir: Option<PathBuf>,
-    /// What a new faucet wallet is minted, once (unbacked demo issuance).
-    pub total: Option<u64>,
     /// What a day's claim token is paid.
     pub amount: Option<u64>,
     /// Loopback address the faucet takes welcomes on, apart from its public
@@ -502,6 +524,35 @@ pub struct ProviderSection {
 }
 
 impl Config {
+    /// The network nonce `nonce` names, the zero nonce when unset.
+    pub fn nonce(&self) -> anyhow::Result<glass_core::hash::Digest> {
+        self.nonce.as_ref().map_or(Ok([0; 32]), |hex| {
+            hex::decode(hex)
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .context("nonce must be 32 bytes of hex")
+        })
+    }
+
+    /// The genesis deposit `[genesis_deposit]` names, if any.
+    pub fn genesis_deposit(
+        &self,
+    ) -> anyhow::Result<Option<glass_core::claim::deposit::GenesisDeposit>> {
+        self.genesis_deposit
+            .as_ref()
+            .map(|section| {
+                let recipient: [u8; 32] = hex::decode(&section.recipient)
+                    .ok()
+                    .and_then(|bytes| bytes.try_into().ok())
+                    .context("[genesis_deposit] recipient must be 32 bytes of hex")?;
+                Ok(glass_core::claim::deposit::GenesisDeposit {
+                    recipient: glass_core::resource::id::Address(recipient),
+                    amount: glass_core::resource::value::Value(section.amount),
+                })
+            })
+            .transpose()
+    }
+
     /// Load `explicit`, else [`DEFAULT_FILE`] from the current directory if
     /// present, else an empty config.
     pub fn load(explicit: Option<&Path>) -> anyhow::Result<Self> {
@@ -768,6 +819,14 @@ mod tests {
 
         assert_eq!(config.sequencing.as_deref(), Some("validator"));
         assert!(config.validator.block_time_ms.is_some());
+        // The deploy puts the faucet's address in place of FAUCET_ADDRESS.
+        assert_eq!(
+            config
+                .genesis_deposit
+                .as_ref()
+                .map(|d| d.recipient.as_str()),
+            Some("FAUCET_ADDRESS")
+        );
 
         assert!(config.faucet.campaign_start.is_some());
         assert!(config.faucet.campaign_days.is_some());
@@ -831,6 +890,8 @@ mod tests {
         assert_eq!(shipped.da.as_deref(), Some("memory"));
         assert_eq!(shipped.marker.as_deref(), Some("5c07"));
         assert_eq!(shipped.scan_start_height, None);
+        // A development node starts a new ledger without a permit.
+        assert!(shipped.ledger_start_permit.is_none());
         // The default node runs all five services, verified (the pinned
         // demo validator is active — one in-process node can serve its own
         // proofs).
@@ -953,7 +1014,9 @@ mod tests {
         assert!(full.faucet.url.is_some());
         assert!(full.faucet.app.is_some());
         assert!(full.faucet.data_dir.is_some());
-        assert!(full.faucet.total.is_some());
+        assert!(full.genesis_deposit.is_some());
+        assert!(full.nonce.is_some());
+        assert!(full.ledger_start_permit.is_some());
         assert!(full.faucet.amount.is_some());
         assert!(full.faucet.courier.is_some());
         assert!(full.faucet.campaign_start.is_some());

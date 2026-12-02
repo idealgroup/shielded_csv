@@ -2,6 +2,7 @@
 //! output state (`docs/morps.md` §5). Each module holds
 //! one transition's check, which [`Mock`] runs.
 
+pub mod deposit;
 pub mod exclude;
 pub mod genesis;
 pub mod incoming_coin;
@@ -29,6 +30,7 @@ pub enum RelationProof {
     Exclude,
     Ratchet,
     Receive,
+    ReceiveDeposit,
 }
 
 /// An account proof and its public statement: the one digest it exposes,

@@ -10,7 +10,7 @@ with <faucet-host> in place of FAUCET_HOST, and, where <config> enables
 the Lightning payout service ([bridge] lightning in <config>), so neither is
 written here. Every network setting also comes from <config>
 (deploy/staging/glass_coins.toml), so the app pins the node it deploys
-with: the DA marker, consensus windows, sequencing mode and validator key
+with: the DA marker, the nonce, consensus windows, sequencing mode and validator key
 (and under L1 sequencing the publisher key; under validator sequencing the
 validator is the publisher), as node_config.app_settings reads them for the
 main and L2 deploys too. They are the network identity the wallet checks

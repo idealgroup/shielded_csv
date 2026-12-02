@@ -14,7 +14,10 @@ needs. Edit this file directly; `CLAUDE.md` and `GEMINI.md` are symlinks to it.
   The protocol has no users yet, so the wallet keyfile and the node's on-disk
   formats may change freely: bump `KEYFILE_FORMAT` or the store's format
   constant; old keyfiles need no migration, and old data directories are
-  refused (exit 65) and re-synced.
+  refused (exit 65) and re-synced. On the main demo such a change also draws
+  a new `nonce` in `deploy/glass_coins.toml`, which starts a new network: its
+  deploy never resets one that has started
+  ([the nonce rule](CONTRIBUTING.md#the-nonce-rule)).
 - Protect wallet secrets and pending signed state. Never log seeds, keys, nonces,
   or keyfile contents. Live publication and deployment need task authorization.
 - Keep `glass-core` synchronous and network-free; keep core and wallet usable on

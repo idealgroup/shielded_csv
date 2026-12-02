@@ -16,6 +16,8 @@ fn settings(scan_start_height: u32, data_dir: Option<PathBuf>) -> Settings {
         marker: "",
         carrier: Carrier::Annex,
         scan_start_height: Some(scan_start_height),
+        genesis_deposit: None,
+        ledger_start_permit: None,
         publisher: None,
         vrpc: Some(VrpcSettings {
             addr: String::new(),
@@ -118,7 +120,7 @@ async fn shipped_unset_origin_seeds_a_high_tip_without_historical_requests() {
         height: 2_000_000,
         hash_calls: Arc::new(AtomicUsize::new(0)),
     };
-    let services = build_services(&cfg, da.clone()).unwrap();
+    let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&services, &da).await.unwrap();
     caught_up(&services, &da).await;
     assert_eq!(services.committer.cursor().await.unwrap().height, da.height);
@@ -134,7 +136,7 @@ async fn unset_origin_resumes_the_saved_tip_instead_of_skipping_downtime() {
     cfg.scan_start_height = None;
     let da = MemoryDa::default();
     da.mine(vec![bundle(&[sigil(70)])]);
-    let services = build_services(&cfg, da.clone()).unwrap();
+    let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&services, &da).await.unwrap();
     caught_up(&services, &da).await;
     assert_eq!(root(&services), StateRoot::genesis());
@@ -142,7 +144,7 @@ async fn unset_origin_resumes_the_saved_tip_instead_of_skipping_downtime() {
     drop(services);
 
     da.mine(vec![bundle(&[sigil(71)])]);
-    let resumed = build_services(&cfg, da.clone()).unwrap();
+    let resumed = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&resumed, &da).await.unwrap();
     assert_eq!(resumed.committer.cursor().await.unwrap().height, 0);
     caught_up(&resumed, &da).await;
@@ -164,7 +166,7 @@ async fn unset_origin_on_an_empty_chain_scans_its_first_publication() {
     let mut cfg = settings(0, None);
     cfg.scan_start_height = None;
     let da = MemoryDa::default();
-    let services = build_services(&cfg, da.clone()).unwrap();
+    let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&services, &da).await.unwrap();
     caught_up(&services, &da).await;
     da.mine(vec![bundle(&[sigil(72)])]);
@@ -180,14 +182,14 @@ async fn unset_empty_origin_survives_restart_before_the_first_publication() {
     let mut cfg = settings(0, Some(dir.clone()));
     cfg.scan_start_height = None;
     let da = MemoryDa::default();
-    let initial = build_services(&cfg, da.clone()).unwrap();
+    let initial = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&initial, &da).await.unwrap();
     caught_up(&initial, &da).await;
     assert!(initial.committer.cursor().await.is_none());
     drop(initial);
 
     da.mine(vec![bundle(&[sigil(73)])]);
-    let restarted = build_services(&cfg, da.clone()).unwrap();
+    let restarted = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&restarted, &da).await.unwrap();
     assert!(restarted.committer.cursor().await.is_none());
     caught_up(&restarted, &da).await;
@@ -208,7 +210,7 @@ async fn unset_empty_origin_survives_restart_before_the_first_publication() {
 async fn a_late_joiner_reconstructs_the_running_nodes_pinned_history() {
     let da = MemoryDa::default();
     let cfg = settings(0, None);
-    let running = build_services(&cfg, da.clone()).unwrap();
+    let running = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&running, &da).await.unwrap();
     assert_eq!(running.committer.cursor().await, None);
 
@@ -220,7 +222,7 @@ async fn a_late_joiner_reconstructs_the_running_nodes_pinned_history() {
     caught_up(&running, &da).await;
     let expected = root(&running);
 
-    let late = build_services(&cfg, da.clone()).unwrap();
+    let late = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&late, &da).await.unwrap();
     assert_eq!(root(&late), StateRoot::genesis());
     caught_up(&late, &da).await;
@@ -262,7 +264,7 @@ async fn a_configured_network_height_skips_earlier_publications() {
     let included = bundle(&[sigil(11)]);
     da.mine(vec![included.clone()]);
     let cfg = settings(2, None);
-    let services = build_services(&cfg, da.clone()).unwrap();
+    let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&services, &da).await.unwrap();
     assert_eq!(root(&services), StateRoot::genesis());
     let start = services.committer.cursor().await.unwrap();
@@ -313,7 +315,7 @@ async fn restart_replays_publications_mined_during_downtime() {
     let first = bundle(&[sigil(20)]);
     da.mine(vec![first.clone()]);
     let cfg = settings(0, Some(dir.clone()));
-    let initial = build_services(&cfg, da.clone()).unwrap();
+    let initial = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&initial, &da).await.unwrap();
     caught_up(&initial, &da).await;
     let before = root(&initial);
@@ -324,7 +326,7 @@ async fn restart_replays_publications_mined_during_downtime() {
     let during_downtime = sigil_anchored(21, before);
     let later = bundle(&[during_downtime]);
     da.mine(vec![later.clone()]);
-    let resumed = build_services(&cfg, da.clone()).unwrap();
+    let resumed = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     assert_eq!(resumed.committer.cursor().await.unwrap().height, 0);
     start_scan(&resumed, &da).await.unwrap();
     assert_eq!(resumed.committer.cursor().await.unwrap().height, 0);
@@ -450,7 +452,7 @@ async fn foreground_catch_up_waits_until_historical_state_and_index_are_ready() 
         empty_tip: Arc::new(AtomicBool::new(false)),
         max_scan_height: None,
     };
-    let services = build_services(&settings(0, None), da.clone()).unwrap();
+    let services = build_services(&settings(0, None), da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&services, &da).await.unwrap();
     let waiting = services.clone();
     let source = da.clone();
@@ -508,7 +510,7 @@ async fn foreground_catch_up_refuses_a_changed_tip_snapshot() {
         empty_tip: Arc::new(AtomicBool::new(false)),
         max_scan_height: None,
     };
-    let services = build_services(&settings(0, None), da.clone()).unwrap();
+    let services = build_services(&settings(0, None), da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&services, &da).await.unwrap();
     let waiting = services.clone();
     let source = da.clone();
@@ -531,7 +533,7 @@ async fn foreground_catch_up_refuses_a_changed_tip_snapshot() {
         "{error}"
     );
     assert!(
-        finish_startup(Err(error)).is_err(),
+        finish_startup::<()>(Err(error)).is_err(),
         "a replaced snapshot is restartable"
     );
     assert_eq!(services.index.publication(&sigil(40).nullifier().0), None);
@@ -548,7 +550,7 @@ async fn foreground_catch_up_does_not_fetch_beyond_its_captured_tip() {
         empty_tip: Arc::new(AtomicBool::new(false)),
         max_scan_height: Some(0),
     };
-    let services = build_services(&settings(0, None), da.clone()).unwrap();
+    let services = build_services(&settings(0, None), da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&services, &da).await.unwrap();
     caught_up(&services, &da).await;
     let ready = root(&services);
@@ -572,19 +574,21 @@ async fn foreground_catch_up_does_not_fetch_beyond_its_captured_tip() {
 #[tokio::test]
 async fn network_height_cannot_skip_past_the_next_da_block() {
     let empty = MemoryDa::default();
-    let services = build_services(&settings(0, None), empty.clone()).unwrap();
+    let services =
+        build_services(&settings(0, None), empty.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&services, &empty).await.unwrap();
     caught_up(&services, &empty).await;
     assert_eq!(services.committer.cursor().await, None);
-    let too_far = build_services(&settings(1, None), empty.clone()).unwrap();
+    let too_far =
+        build_services(&settings(1, None), empty.clone(), &LedgerStart::Unguarded).unwrap();
     assert!(start_scan(&too_far, &empty).await.is_err());
 
     let da = MemoryDa::default();
     da.mine(vec![]);
     da.mine(vec![]);
-    let too_far = build_services(&settings(3, None), da.clone()).unwrap();
+    let too_far = build_services(&settings(3, None), da.clone(), &LedgerStart::Unguarded).unwrap();
     assert!(start_scan(&too_far, &da).await.is_err());
-    let at_next = build_services(&settings(2, None), da.clone()).unwrap();
+    let at_next = build_services(&settings(2, None), da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&at_next, &da).await.unwrap();
     caught_up(&at_next, &da).await;
     assert_eq!(at_next.committer.cursor().await.unwrap().height, 1);
@@ -604,7 +608,8 @@ fn startup_stale_scan_exits_65() {
             for _ in 0..SCAN_TRAIL_LEN + 2 {
                 da.mine(vec![]);
             }
-            let services = build_services(&settings(0, None), da.clone()).unwrap();
+            let services =
+                build_services(&settings(0, None), da.clone(), &LedgerStart::Unguarded).unwrap();
             start_scan(&services, &da).await.unwrap();
             caught_up(&services, &da).await;
             // A fresh memory backend cannot recover the saved chain. Exercise
@@ -631,7 +636,7 @@ fn startup_stale_scan_exits_65() {
         assert_eq!(output.status.code(), Some(EXIT_STALE_DATA), "{output:?}");
     }
     // A changed snapshot or backend request failure must remain restartable.
-    assert!(finish_startup(Err(anyhow::anyhow!("temporary backend failure"))).is_err());
+    assert!(finish_startup::<()>(Err(anyhow::anyhow!("temporary backend failure"))).is_err());
 }
 
 #[tokio::test]
@@ -645,7 +650,7 @@ async fn startup_waits_for_an_empty_lagging_backend() {
         max_scan_height: None,
         empty_tip: Arc::new(AtomicBool::new(false)),
     };
-    let services = build_services(&settings(0, None), da.clone()).unwrap();
+    let services = build_services(&settings(0, None), da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&services, &da).await.unwrap();
     caught_up(&services, &da).await;
     da.entered = Arc::new(tokio::sync::Notify::new());
@@ -688,7 +693,7 @@ async fn the_deployed_l2_origin_rebuilds_batches_after_a_data_reset() {
     let first = sequencer.sequence_block(&[sigil(600)], &key).unwrap();
     let da = MemoryDa::default();
     da.mine(vec![Batch::encode_blocks(&[first])]);
-    let initial = build_services(&cfg, da.clone()).unwrap();
+    let initial = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&initial, &da).await.unwrap();
     caught_up(&initial, &da).await;
     assert_eq!(root(&initial), sequencer.root());
@@ -700,12 +705,12 @@ async fn the_deployed_l2_origin_rebuilds_batches_after_a_data_reset() {
         .sequence_block(&[sigil_anchored(601, sequencer.root())], &key)
         .unwrap();
     da.mine(vec![Batch::encode_blocks(&[second])]);
-    let rebuilt = build_services(&cfg, da.clone()).unwrap();
+    let rebuilt = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&rebuilt, &da).await.unwrap();
     caught_up(&rebuilt, &da).await;
     assert_eq!(root(&rebuilt), sequencer.root());
     drop(rebuilt);
-    let reopened = build_services(&cfg, da.clone()).unwrap();
+    let reopened = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&reopened, &da).await.unwrap();
     caught_up(&reopened, &da).await;
     assert_eq!(root(&reopened), sequencer.root());
@@ -748,7 +753,7 @@ async fn a_rebuilt_validator_publisher_without_an_origin_rescans_from_genesis() 
     }
 
     // A fresh node seeds its scan at the tip and warns of nothing.
-    let node = build_services(&cfg, da.clone()).unwrap();
+    let node = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     assert_eq!(unrequested_genesis_scan(&node, &da).await.unwrap(), None);
     start_scan(&node, &da).await.unwrap();
     assert_eq!(node.committer.cursor().await.unwrap().height, 39);
@@ -781,7 +786,7 @@ async fn a_rebuilt_validator_publisher_without_an_origin_rescans_from_genesis() 
     }
     da.mine(vec![]);
 
-    let rebuilt = build_services(&cfg, da.clone()).unwrap();
+    let rebuilt = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     assert_eq!(root(&rebuilt), block.root, "replayed from the log");
     assert_eq!(
         unrequested_genesis_scan(&rebuilt, &da).await.unwrap(),
@@ -814,12 +819,12 @@ async fn a_fresh_validator_follower_requires_a_replay_origin() {
     cfg.validator_pubkey = Some(validator_key(5).public());
     cfg.publisher_key = PublicKey(validator_key(5).public());
     cfg.scan_start_height = None;
-    let services = build_services(&cfg, da.clone()).unwrap();
+    let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     let error = start_scan(&services, &da).await.unwrap_err();
     assert!(error.to_string().contains("scan_start_height"));
     assert!(services.committer.cursor().await.is_none());
     cfg.scan_start_height = Some(0);
-    let services = build_services(&cfg, da.clone()).unwrap();
+    let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&services, &da).await.unwrap();
     caught_up(&services, &da).await;
 }
@@ -853,7 +858,7 @@ async fn a_replay_keeps_shallow_reorg_recovery_after_the_source_ages_out() {
         da.mine(vec![]);
     }
     da.mine(vec![Batch::encode_blocks(&[first])]);
-    let services = build_services(&cfg, da.clone()).unwrap();
+    let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     // Drive commits directly so the test can interrupt precisely when
     // replay rewinds to the old, long-expired DA source.
     let mut scanner = da.scanner(0);
@@ -879,7 +884,7 @@ async fn a_replay_keeps_shallow_reorg_recovery_after_the_source_ages_out() {
     da.mine(vec![]);
     assert_eq!(fork_point(&services, &da).await.unwrap(), Some(8));
     drop(services);
-    let reopened = build_services(&cfg, da.clone()).unwrap();
+    let reopened = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     assert_eq!(fork_point(&reopened, &da).await.unwrap(), Some(8));
     drop(reopened);
     std::fs::remove_dir_all(dir).unwrap();
@@ -960,7 +965,7 @@ async fn replay_predecessor_timeout_retries_without_invalidating_saved_state() {
     }
     let mut cfg = settings(0, None);
     cfg.scan_start_height = None;
-    let services = build_services(&cfg, da.clone()).unwrap();
+    let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&services, &da).await.unwrap();
     let cursor = services.committer.cursor().await;
     da.fail.store(true, Ordering::SeqCst);
@@ -999,7 +1004,7 @@ fn startup_over_a_publisher_log_of_another_version_exits_66() {
             key: Some(test_publisher()),
             sequencing: None,
         });
-        let _ = build_services(&settings, MemoryDa::default());
+        let _ = build_services(&settings, MemoryDa::default(), &LedgerStart::Unguarded);
         panic!("a log of another version must exit");
     }
     let dir = std::env::temp_dir().join(format!("glass-exit-66-{}", std::process::id()));
@@ -1071,13 +1076,13 @@ async fn too_late_follower_origin_reports_the_missing_first_block() {
             .unwrap();
         da.mine(vec![Batch::encode_blocks(&[block])]);
     }
-    let services = build_services(&cfg, da.clone()).unwrap();
+    let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&services, &da).await.unwrap();
     caught_up(&services, &da).await;
     assert!(ledger(&services).lock().unwrap().missing_bootstrap_block());
     assert_eq!(root(&services), StateRoot::genesis());
     cfg.scan_start_height = Some(0);
-    let complete = build_services(&cfg, da.clone()).unwrap();
+    let complete = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&complete, &da).await.unwrap();
     caught_up(&complete, &da).await;
     assert_eq!(root(&complete), source.root());
@@ -1104,7 +1109,7 @@ async fn copied_future_block_before_genesis_does_not_stop_a_follower() {
         ..first.clone()
     };
     da.mine(vec![Batch::encode_blocks(&[copied])]);
-    let services = build_services(&cfg, da.clone()).unwrap();
+    let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&services, &da).await.unwrap();
     caught_up(&services, &da).await;
     assert_eq!(root(&services), StateRoot::genesis());
@@ -1164,7 +1169,7 @@ async fn deferred_replay_reconciles_a_reorg_above_its_rewound_cursor() {
         }
         memory.mine(vec![Batch::encode_blocks(std::slice::from_ref(&first))]);
         let old_hash = memory.block_hash(100).await.unwrap().unwrap();
-        let mut services = build_services(&cfg, da.clone()).unwrap();
+        let mut services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
         start_scan(&services, &da).await.unwrap();
         let mut scanner = da.scanner(0);
         for _ in 0..=100 {
@@ -1228,7 +1233,7 @@ async fn deferred_replay_reconciles_a_reorg_above_its_rewound_cursor() {
         }
         if restart {
             drop(services);
-            services = build_services(&cfg, da.clone()).unwrap();
+            services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
             start_scan(&services, &da).await.unwrap();
         }
         assert_eq!(
@@ -1319,7 +1324,7 @@ async fn deferred_replay_reconciles_a_reorg_above_its_rewound_cursor() {
                 .is_empty()
         );
         drop(services);
-        let reopened = build_services(&cfg, da.clone()).unwrap();
+        let reopened = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
         start_scan(&reopened, &da).await.unwrap();
         assert!(reopened.index.publications_at(&first.root).is_none());
         assert!(
@@ -1359,7 +1364,7 @@ async fn a_reorg_ending_at_the_fork_services_ready_replay_without_a_new_da_block
     for _ in 11..=100 {
         da.mine(vec![]);
     }
-    let services = build_services(&cfg, da.clone()).unwrap();
+    let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&services, &da).await.unwrap();
     caught_up(&services, &da).await;
     assert!(
@@ -1476,7 +1481,7 @@ async fn replay_reorg_before_explicit_origin(restart: bool) {
     }
     da.mine(vec![Batch::encode_blocks(std::slice::from_ref(&second))]);
     da.mine(vec![Batch::encode_blocks(std::slice::from_ref(&first))]);
-    let mut follower = build_services(&cfg, da.clone()).unwrap();
+    let mut follower = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&follower, &da).await.unwrap();
     let mut scanner = da.scanner(100);
     for _ in 100..=101 {
@@ -1504,7 +1509,7 @@ async fn replay_reorg_before_explicit_origin(restart: bool) {
     restore_replay_trail(&follower, &da).await.unwrap();
     if restart {
         drop(follower);
-        follower = build_services(&cfg, da.clone()).unwrap();
+        follower = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
         start_scan(&follower, &da).await.unwrap();
     }
     // Both exact signed blocks remain on the replacement chain. Block 2 was
@@ -1535,7 +1540,7 @@ async fn replay_reorg_before_explicit_origin(restart: bool) {
     fresh_cfg.consensus = cfg.consensus;
     fresh_cfg.validator_pubkey = cfg.validator_pubkey;
     fresh_cfg.publisher_key = cfg.publisher_key;
-    let fresh = build_services(&fresh_cfg, da.clone()).unwrap();
+    let fresh = build_services(&fresh_cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
     start_scan(&fresh, &da).await.unwrap();
     caught_up(&fresh, &da).await;
     assert_eq!(root(&follower), root(&fresh));

@@ -194,6 +194,8 @@ async fn app(network: Network, dir: &Path) -> (Router, Arc<Payouts>, Arc<Lnd>) {
 #[ignore = "runs the VPS preview until stopped"]
 async fn local_fee_preview() {
     let cfg: serde_json::Value = serde_json::from_str(include_str!("network.json")).unwrap();
+    let mut nonce = [0; 32];
+    hex::decode_to_slice(cfg["nonce"].as_str().unwrap(), &mut nonce).unwrap();
     let network = Network {
         publisher: "http://127.0.0.1:17680".into(),
         vrpc: Some("http://127.0.0.1:17681".into()),
@@ -204,8 +206,11 @@ async fn local_fee_preview() {
         validator: Some(cfg["validator"].as_str().unwrap().parse().unwrap()),
         publisher_key: Some(cfg["publisher_key"].as_str().unwrap().parse().unwrap()),
         validator_url: Some("http://127.0.0.1:17683".into()),
+        // The preview network's identity, as its node and wallet take it
+        // from the same file: the nonce is part of it.
         consensus: Consensus::new(100, 200)
-            .with_sequencing(glass_core::parameters::Sequencing::Validator),
+            .with_sequencing(glass_core::parameters::Sequencing::Validator)
+            .with_nonce(nonce),
         marker: cfg["marker"].as_str().unwrap().into(),
         unbound_for_testing: false,
         explorer: None,
