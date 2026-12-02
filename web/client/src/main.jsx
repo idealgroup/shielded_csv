@@ -3809,7 +3809,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // extended view's first row (a refusal Queue answers; Tip on X's).
   const boxMessage = mode === "pad" ? (queueable ? refusal : null) : giftKind === "tip" ? choiceMessage : null;
   const padPane = (
-    <div className="mt-auto flex min-h-0 flex-col gap-2" inert={submitting || undefined}>
+    // Down to the box over the keys at their smallest; under that the pane scrolls.
+    <div className="mt-auto flex min-h-[184px] flex-col gap-2" inert={submitting || undefined}>
       {boxMessage && (
         <div className="shrink-0 overflow-hidden rounded-[12px] border border-black dark:border-white">
           {/* Its row's own line under it is hidden under the box's. */}
