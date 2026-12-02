@@ -4622,6 +4622,10 @@ const CARD_PAD = 36;
 // buttons (Show QR, Share, Ask contact; Back and Ask from a contact): one
 // look, the icon left of its label, with PressDepth's own depth.
 const TILE_BUTTON = "h-14! w-full gap-2! text-[14px]! font-semibold!";
+// Request's three in a row: less padding and gap, one line each (a
+// narrow phone drops the icons before a label would wrap).
+const TILE_ROW3 = `${TILE_BUTTON} gap-1.5! px-2! whitespace-nowrap`;
+const ROW3_ICON = "size-[22px] shrink-0 max-[359px]:hidden";
 const COUNT_WORDS = ["One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten", "Eleven", "Twelve"];
 
 function openRequestsLabel(count) {
@@ -4881,17 +4885,17 @@ export function RequestPanel({ request, shown, checked = null, book, price, draf
                 </div>
               ) : (
                 <div className="grid shrink-0 grid-cols-3 gap-2">
-                  <PressDepth onClick={showCode} wrapperClassName="w-full" className={TILE_BUTTON}>
-                    <Icon path={SHOW_QR_ICON} className="size-[22px] shrink-0" />
+                  <PressDepth onClick={showCode} wrapperClassName="w-full" className={TILE_ROW3}>
+                    <Icon path={SHOW_QR_ICON} className={ROW3_ICON} />
                     Show QR
                   </PressDepth>
-                  <PressDepth onClick={handOutPad} disabled={!present} aria-label={canShare ? "Share the request link" : "Copy the request link"} wrapperClassName="w-full" className={TILE_BUTTON}>
-                    <Icon path={canShare ? SHARE_ICON : status === "copied" ? CHECK_ICON : COPY_ICON} className="size-[22px] shrink-0" />
+                  <PressDepth onClick={handOutPad} disabled={!present} aria-label={canShare ? "Share the request link" : "Copy the request link"} wrapperClassName="w-full" className={TILE_ROW3}>
+                    <Icon path={canShare ? SHARE_ICON : status === "copied" ? CHECK_ICON : COPY_ICON} className={ROW3_ICON} />
                     {canShare ? "Share" : status === "copied" ? "Copied" : "Copy"}
                   </PressDepth>
-                  <PressDepth onClick={() => openList("ask")} aria-label="Ask a contact" wrapperClassName="w-full" className={TILE_BUTTON}>
-                    <Icon path={PERSON_ICON} className="size-[22px] shrink-0" />
-                    Ask contact
+                  <PressDepth onClick={() => openList("ask")} aria-label="Ask a contact" wrapperClassName="w-full" className={TILE_ROW3}>
+                    <Icon path={PERSON_ICON} className={ROW3_ICON} />
+                    Ask
                   </PressDepth>
                 </div>
               )}

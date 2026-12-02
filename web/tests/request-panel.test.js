@@ -389,7 +389,7 @@ test("real RequestPanel: Ask contact lists the contacts, the Faucet and + not am
   const app = await harness({ faucet: { onOpen: () => {} } });
   try {
     await typeAmount(app.host, "Delete"); await typeAmount(app.host, "25");
-    await app.click("Ask contact");
+    await app.click("Ask a contact");
     assert.ok(!app.gear(), "no gear over the list");
     assert.ok(!app.button("Faucet") && !app.button("Ask Faucet"), "no Faucet");
     assert.ok(!app.button("Add contact"), "and no +");
@@ -401,7 +401,7 @@ test("real RequestPanel: Ask contact lists the contacts, the Faucet and + not am
     assert.ok(app.button("Show QR"), "Back: the pad");
     assert.match(app.host.querySelector("header").textContent, /₿ 25/, "which kept the amount");
     assert.equal(app.asks.length, 0, "Back asks nobody");
-    await app.click("Ask contact");
+    await app.click("Ask a contact");
     await app.click("Ask Alice");
     assert.equal(app.asks.length, 1, "asked with no step between");
     assert.equal(app.asks[0][0].name, "Alice"); assert.equal(app.asks[0][0].view, "book-view", "under the book that listed her");
@@ -415,7 +415,7 @@ test("real RequestPanel: Ask contact lists the contacts, the Faucet and + not am
 test("real RequestPanel: a failed ask stays on the list with the reason", async () => {
   const app = await harness({ ask: async () => { throw new Error("Courier unreachable"); } });
   try {
-    await app.click("Ask contact");
+    await app.click("Ask a contact");
     await app.click("Ask Alice");
     assert.match(app.host.textContent, /Courier unreachable/);
     assert.ok(app.button("Ask Alice"), "still on the list");
@@ -485,7 +485,7 @@ test("real RequestPanel: the pad's amount and ₿/$ survive its settings, Ask co
     assert.match(top.textContent, /\$12\.34/);
     await app.click("Request settings"); await app.click("Close settings");
     assert.match(top.textContent, /\$12\.34/, "through the settings");
-    await app.click("Ask contact"); await app.click("Back to the request");
+    await app.click("Ask a contact"); await app.click("Back to the request");
     assert.match(top.textContent, /\$12\.34/, "through Ask contact");
     await app.click("Show QR");
     assert.equal(app.requests.at(-1)[0], 12_340, "the code asks for the amount in ₿");
