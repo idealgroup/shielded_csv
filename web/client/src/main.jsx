@@ -3809,7 +3809,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // extended view's first row (a refusal Queue answers; Tip on X's).
   const boxMessage = mode === "pad" ? (queueable ? refusal : null) : giftKind === "tip" ? choiceMessage : null;
   const padPane = (
-    <div className="mt-auto flex flex-col gap-2" inert={submitting || undefined}>
+    <div className="mt-auto flex min-h-0 flex-col gap-2" inert={submitting || undefined}>
       {boxMessage && (
         <div className="shrink-0 overflow-hidden rounded-[12px] border border-black dark:border-white">
           {/* Its row's own line under it is hidden under the box's. */}
@@ -4571,7 +4571,7 @@ function Keypad({ onPress }) {
   return (
     // The keys are 44 px tall, and give up height (to 28 px) before a short
     // screen would cut the pad or what stands under it.
-    <div ref={pad} className="grid grid-cols-3 grid-rows-[repeat(4,minmax(28px,44px))] gap-2">
+    <div ref={pad} className="grid min-h-[136px] grid-cols-3 grid-rows-[repeat(4,minmax(28px,44px))] gap-2">
       {KEYS.map((key) =>
         key ? (
           <PressDepth
