@@ -1198,10 +1198,12 @@ that line, or one of the events a log could start with before the line
 existed, whole and with every field of its type, refuses the log as such
 before it reads the queue or the index, so nothing is changed, and
 `glass node` exits with status 66. That status takes that evidence and
-nothing less, and it takes an empty ledger beside the log. A real change of
+nothing less, and it takes an empty ledger beside the log: one holding only
+the blocks it builds itself, the genesis block and, under validator
+sequencing, a genesis deposit's block 1. A real change of
 version refuses the ledger first (status 65), and the ledger is rebuilt
 empty before the log is read; a ledger of the node's own version that holds
-blocks beside a log naming another version is no version change but damage
+more beside a log naming another version is no version change but damage
 to one of the two, as one flipped digit in the version line would be. A
 version line without a readable version, an old event with
 a field missing or malformed, an unknown event or anything else in the
@@ -1216,7 +1218,12 @@ Startup then brings the ledger, the log and the queue back in step. The modes
 differ only in what the ledger already holds. Under validator sequencing a
 block is in the ledger from the moment it is sequenced, so startup checks the
 ledger's tip against the indexed signed root and applies missing consecutive
-blocks. A rebuilt ledger still replays all missing signed blocks: rebuilding
+blocks. The log holds signed blocks only, from `Ledger::first_signed_ordinal`
+on (block 2 when a genesis deposit's block 1 is the ledger's own, block 1
+otherwise): a ledger holding nothing beyond its own blocks replays the
+whole log, or starts beside an empty one, and a log holding a block below
+the first signed one, a ledger tip beyond the log, a logged tip under
+another root or a gap before a signed block refuses startup. A rebuilt ledger still replays all missing signed blocks: rebuilding
 history necessarily costs work proportional to that history. Under L1
 sequencing a bundle reaches the ledger only when it is scanned back, so the
 publisher logs each landing before the scan checkpoint and marks each L1
