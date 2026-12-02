@@ -403,6 +403,7 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
       if (name === "react-dom") return require("react-dom");
       if (name === "react-dom/client") return { createRoot: () => ({ render() {} }) };
       if (name === "./contact-book.js") return require("../client/src/contact-book.js");
+      if (name === "./alice.js") return require("../client/src/alice.js");
       if (name === "./wallet-view.js") return require("../client/src/wallet-view.js");
       if (name === "./payment-intent.js") return require("../client/src/payment-intent.js");
       if (name === "./contact-requests.js") return require("../client/src/contact-requests.js");

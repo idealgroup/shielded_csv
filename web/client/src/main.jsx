@@ -21,6 +21,7 @@ import * as wallet from "./client-wallet.js";
 import { isView, keptView, ownerOf, sameView } from "./wallet-view.js";
 import { intentFor, keptIntent, makeIntent } from "./payment-intent.js";
 import { contactAddresses } from "./contact-book.js";
+import { ensureAlice } from "./alice.js";
 import { createRequestActions, createRequestHistory } from "./request-history.js";
 import { FAUCET_WELCOME_KEY } from "./wallet-metadata.js";
 import { createGivenGiftStore } from "./given-gifts.js";
@@ -7405,6 +7406,7 @@ export function App() {
       }
       seenMail.current = { owner, ids: mail };
       setBook((previous) => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
+      ensureAlice({ key: JSON.stringify(view), contacts: listed, add: async (name, card) => { await wallet.contactBook.add(view, name, card); refreshRef.current?.(); } });
       dismissSettled(view, introductions);
       // Another copy of the wallet shown (the same seed and metadata, a new
       // keyfile instance): a switch like any other, which the metadata
