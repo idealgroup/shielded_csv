@@ -87,7 +87,7 @@ jobs:
     environment: staging
     env:
       # The faucet's page, API and OAuth callbacks, apart from the wallet.
-      FAUCET_HOST: dev-faucet.ideal.group
+      FAUCET_HOST: dev-faucet.shieldedcsv.com
     steps:
       - name: Check the Environment's settings
         env:

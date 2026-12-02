@@ -135,10 +135,10 @@ class DeployAutomation(unittest.TestCase):
         self.assertEqual(identity, 'python3 ../deploy/network-identity.py ../deploy/glass_coins.toml client/network.json')
         commands = [bsd(network_sed), configure.replace('python3 ', sys.executable + ' ', 1),
                     identity.replace('python3 ', sys.executable + ' ', 1), bsd(host_sed)]
-        script = '\n'.join(commands).replace('${{ vars.DEPLOY_HOST }}', 'wallet.ideal.group')
+        script = '\n'.join(commands).replace('${{ vars.DEPLOY_HOST }}', 'wallet.shieldedcsv.com')
         script = script.replace('${{ env.FAUCET_HOST }}', faucet_host(self.main))
         self.assertNotIn('${{', script)
-        env = {**os.environ, 'HOST': 'wallet.ideal.group', 'FAUCET_HOST': faucet_host(self.main),
+        env = {**os.environ, 'HOST': 'wallet.shieldedcsv.com', 'FAUCET_HOST': faucet_host(self.main),
                'FAUCET_SOCIAL_ENABLED': enabled}
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -159,12 +159,12 @@ class DeployAutomation(unittest.TestCase):
         for enabled in ['false', 'true']:
             with self.subTest(social_enabled=enabled):
                 network, _, _ = self.build_main(enabled)
-                origin = 'https://faucet.ideal.group' if enabled == 'true' else 'https://wallet.ideal.group'
-                self.assertEqual(network['faucet_wallet_origin'], 'https://wallet.ideal.group')
+                origin = 'https://faucet.shieldedcsv.com' if enabled == 'true' else 'https://wallet.shieldedcsv.com'
+                self.assertEqual(network['faucet_wallet_origin'], 'https://wallet.shieldedcsv.com')
                 self.assertEqual(network['faucet'], origin + '/faucet')
                 self.assertEqual(network['faucet_page'], origin + ('/' if enabled == 'true' else '/faucet-page'))
-                self.assertEqual(network['captcha'], 'https://wallet.ideal.group/create')
-                self.assertEqual(network['metrics'], 'https://wallet.ideal.group/metrics')
+                self.assertEqual(network['captcha'], 'https://wallet.shieldedcsv.com/create')
+                self.assertEqual(network['metrics'], 'https://wallet.shieldedcsv.com/metrics')
                 self.assertEqual(network['chain'], 'test')
                 # The wallet's network identity is the node's: same marker
                 # as the config deployed beside it.
@@ -246,42 +246,42 @@ class DeployAutomation(unittest.TestCase):
                 self.build_main('false', broken, fails=True)
 
     def test_each_workflow_names_its_faucet_host_once(self):
-        main_host = re.compile(r'(?<![\w-])faucet\.ideal\.group')
-        dev_host = re.compile(r'dev-faucet\.ideal\.group')
-        self.assertEqual(faucet_host(self.main), 'faucet.ideal.group')
-        self.assertEqual(faucet_host(self.dev), 'dev-faucet.ideal.group')
+        main_host = re.compile(r'(?<![\w-])faucet\.shieldedcsv\.com')
+        dev_host = re.compile(r'dev-faucet\.shieldedcsv\.com')
+        self.assertEqual(faucet_host(self.main), 'faucet.shieldedcsv.com')
+        self.assertEqual(faucet_host(self.dev), 'dev-faucet.shieldedcsv.com')
         self.assertEqual(len(main_host.findall(self.main)), 1)
         self.assertEqual(len(dev_host.findall(self.main)), 0)
         self.assertEqual(len(dev_host.findall(self.dev)), 1)
         self.assertEqual(len(main_host.findall(self.dev)), 0)
         # Main sets it for the whole workflow; staging in its own job, so
         # that it never depends on what a caller's env does or does not pass.
-        self.assertRegex(block(self.main, 'env'), r'(?m)^  FAUCET_HOST: faucet\.ideal\.group$')
+        self.assertRegex(block(self.main, 'env'), r'(?m)^  FAUCET_HOST: faucet\.shieldedcsv\.com$')
         dev_job = block(block(self.dev, 'jobs'), 'deploy', 2)
-        self.assertRegex(block(dev_job, 'env', 4), r'(?m)^      FAUCET_HOST: dev-faucet\.ideal\.group$')
+        self.assertRegex(block(dev_job, 'env', 4), r'(?m)^      FAUCET_HOST: dev-faucet\.shieldedcsv\.com$')
         for name in ['deploy/Caddyfile', 'deploy/faucet.caddy', 'deploy/glass_coins.toml', 'deploy/staging/site.caddy',
                      'deploy/staging/glass_coins.toml', 'deploy/staging/network-json.py']:
             with self.subTest(file=name):
-                self.assertNotRegex((ROOT / name).read_text(), r'faucet\.ideal\.group',
+                self.assertNotRegex((ROOT / name).read_text(), r'faucet\.shieldedcsv\.com',
                                     'the host comes from the workflow, in place of FAUCET_HOST')
         # Neither placeholder is part of the other or of a host, so the
         # substitutions do not depend on their order.
         for placeholder, other in [('FAUCET_HOST', 'DEPLOY_HOST'), ('DEPLOY_HOST', 'FAUCET_HOST')]:
             self.assertNotIn(placeholder, other)
-            for host in ['faucet.ideal.group', 'dev-faucet.ideal.group', 'wallet.ideal.group']:
+            for host in ['faucet.shieldedcsv.com', 'dev-faucet.shieldedcsv.com', 'wallet.shieldedcsv.com']:
                 self.assertNotIn(placeholder, host)
 
     def test_main_deploy_substitutes_both_hosts_into_caddy_and_config(self):
         for enabled in ['false', 'true']:
             with self.subTest(social_enabled=enabled):
                 _, caddy, config = self.build_main(enabled)
-                origin = 'https://faucet.ideal.group' if enabled == 'true' else 'https://wallet.ideal.group'
-                self.assertEqual(bool(re.search(r'(?m)^https://faucet\.ideal\.group \{$', caddy)), enabled == 'true')
-                self.assertRegex(caddy, r'(?m)^https://wallet\.ideal\.group \{$')
+                origin = 'https://faucet.shieldedcsv.com' if enabled == 'true' else 'https://wallet.shieldedcsv.com'
+                self.assertEqual(bool(re.search(r'(?m)^https://faucet\.shieldedcsv\.com \{$', caddy)), enabled == 'true')
+                self.assertRegex(caddy, r'(?m)^https://wallet\.shieldedcsv\.com \{$')
                 faucet = config.split('\n[faucet]\n', 1)[1].split('\n[', 1)[0]
                 self.assertIn(f'url = "{origin}/faucet"', faucet)
                 self.assertIn(f'app = "{origin + ("/" if enabled == "true" else "/faucet-page")}"', faucet)
-                self.assertIn('issuer = "https://wallet.ideal.group/faucet"', faucet,
+                self.assertIn('issuer = "https://wallet.shieldedcsv.com/faucet"', faucet,
                               'the token issuer keeps the wallet host name in both modes')
                 for text in [caddy, config]:
                     self.assertNotIn('https://FAUCET_HOST', text)
@@ -303,7 +303,7 @@ class DeployAutomation(unittest.TestCase):
         self.assertNotIn('FAUCET_SOCIAL_ENABLED', self.dev, 'main switch must not control staging')
 
     def test_main_https_checks_follow_social_mode_without_requiring_its_domain_when_off(self):
-        script = workflow_step('Check HTTPS').replace('${{ vars.DEPLOY_HOST }}', 'wallet.ideal.group')
+        script = workflow_step('Check HTTPS').replace('${{ vars.DEPLOY_HOST }}', 'wallet.shieldedcsv.com')
         script = script.replace('${{ env.FAUCET_HOST }}', faucet_host(self.main))
         self.assertNotIn('${{', script)
         for enabled in ['false', 'true']:
@@ -319,17 +319,17 @@ class DeployAutomation(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 calls = [json.loads(line) for line in log.read_text().splitlines()]
                 urls = [arg for args in calls for arg in args if arg.startswith('https://')]
-                self.assertIn('https://wallet.ideal.group/faucet/status', urls)
+                self.assertIn('https://wallet.shieldedcsv.com/faucet/status', urls)
                 for health in ['vrpc', 'validator', 'courier']:
-                    self.assertIn(f'https://wallet.ideal.group/{health}/health', urls)
-                for url in ['https://faucet.ideal.group/', 'https://faucet.ideal.group/faucet/status']:
+                    self.assertIn(f'https://wallet.shieldedcsv.com/{health}/health', urls)
+                for url in ['https://faucet.shieldedcsv.com/', 'https://faucet.shieldedcsv.com/faucet/status']:
                     self.assertEqual(url in urls, enabled == 'true')
 
     def test_staging_deploy_substitutes_both_hosts_into_caddy_config_and_app(self):
         step = workflow_step('Build the web app', 'deploy-staging.yml')
         build = re.search(r'(?m)^python3 deploy/staging/network-json\.py .*$', step).group()
         sed = re.search(r'(?ms)^sed -i -e "s#DEPLOY_HOST.*?site\.caddy$', step).group()
-        env = {'PATH': '/usr/bin:/bin', 'DEPLOY_HOST': 'dev-wallet.ideal.group',
+        env = {'PATH': '/usr/bin:/bin', 'DEPLOY_HOST': 'dev-wallet.shieldedcsv.com',
                'FAUCET_HOST': faucet_host(self.dev)}
         import sys
         with tempfile.TemporaryDirectory() as temporary:
@@ -349,21 +349,21 @@ class DeployAutomation(unittest.TestCase):
             network = json.loads((root / 'web/client/network.json').read_text())
             caddy = (root / 'deploy/staging/site.caddy').read_text()
             config = (root / 'deploy/staging/glass_coins.toml').read_text()
-        self.assertEqual(network['faucet'], 'https://dev-faucet.ideal.group/faucet')
-        self.assertEqual(network['faucet_page'], 'https://dev-faucet.ideal.group/')
-        self.assertEqual(network['faucet_wallet_origin'], 'https://dev-wallet.ideal.group')
-        self.assertRegex(caddy, r'(?m)^dev-faucet\.ideal\.group \{$')
-        self.assertRegex(caddy, r'(?m)^dev-wallet\.ideal\.group \{$')
+        self.assertEqual(network['faucet'], 'https://dev-faucet.shieldedcsv.com/faucet')
+        self.assertEqual(network['faucet_page'], 'https://dev-faucet.shieldedcsv.com/')
+        self.assertEqual(network['faucet_wallet_origin'], 'https://dev-wallet.shieldedcsv.com')
+        self.assertRegex(caddy, r'(?m)^dev-faucet\.shieldedcsv\.com \{$')
+        self.assertRegex(caddy, r'(?m)^dev-wallet\.shieldedcsv\.com \{$')
         faucet = config.split('\n[faucet]\n', 1)[1].split('\n[', 1)[0]
-        self.assertIn('url = "https://dev-faucet.ideal.group/faucet"', faucet)
-        self.assertIn('app = "https://dev-faucet.ideal.group/"', faucet)
-        self.assertIn('issuer = "https://dev-wallet.ideal.group/faucet"', faucet,
+        self.assertIn('url = "https://dev-faucet.shieldedcsv.com/faucet"', faucet)
+        self.assertIn('app = "https://dev-faucet.shieldedcsv.com/"', faucet)
+        self.assertIn('issuer = "https://dev-wallet.shieldedcsv.com/faucet"', faucet,
                       'the token issuer keeps the wallet host name')
         # Tips: the names service on the faucet's host, its sign-in back on
         # the wallet's.
-        self.assertEqual(network['names'], 'https://dev-faucet.ideal.group/faucet/names')
+        self.assertEqual(network['names'], 'https://dev-faucet.shieldedcsv.com/faucet/names')
         names = config.split('\n[names]\n', 1)[1].split('\n[', 1)[0]
-        self.assertIn('app = "https://dev-wallet.ideal.group/"', names)
+        self.assertIn('app = "https://dev-wallet.shieldedcsv.com/"', names)
         for text in [caddy, config]:
             self.assertNotIn('FAUCET_HOST', text)
             self.assertNotIn('DEPLOY_HOST', text)

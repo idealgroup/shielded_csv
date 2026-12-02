@@ -133,7 +133,7 @@ class StagingSite(unittest.TestCase):
         self.assertEqual(network['chain'], 'local')
 
     def test_dev_faucet_page_and_api_keep_the_staging_wallet_and_courier(self):
-        result, network = self.build('dev-wallet.ideal.group', 'dev-faucet.ideal.group')
+        result, network = self.build('dev-wallet.shieldedcsv.com', 'dev-faucet.shieldedcsv.com')
         self.assertEqual(result.returncode, 0, result.stderr)
         config = (STAGING / 'glass_coins.toml').read_text()
         faucet = config.split('\n[faucet]\n', 1)[1].split('\n[', 1)[0]
@@ -142,11 +142,11 @@ class StagingSite(unittest.TestCase):
         self.assertIn('issuer = "https://DEPLOY_HOST/faucet"', faucet,
                       'moving the HTTP host must not change seed-derived requests or token challenges')
         self.assertIn('courier = "https://DEPLOY_HOST/courier"', faucet)
-        self.assertEqual(network['courier'], 'https://dev-wallet.ideal.group/courier')
-        self.assertEqual(network['validator_url'], 'https://dev-wallet.ideal.group/validator')
-        self.assertEqual(network['faucet'], 'https://dev-faucet.ideal.group/faucet')
-        self.assertEqual(network['faucet_page'], 'https://dev-faucet.ideal.group/')
-        self.assertEqual(network['faucet_wallet_origin'], 'https://dev-wallet.ideal.group')
+        self.assertEqual(network['courier'], 'https://dev-wallet.shieldedcsv.com/courier')
+        self.assertEqual(network['validator_url'], 'https://dev-wallet.shieldedcsv.com/validator')
+        self.assertEqual(network['faucet'], 'https://dev-faucet.shieldedcsv.com/faucet')
+        self.assertEqual(network['faucet_page'], 'https://dev-faucet.shieldedcsv.com/')
+        self.assertEqual(network['faucet_wallet_origin'], 'https://dev-wallet.shieldedcsv.com')
 
     def test_dev_faucet_origin_serves_only_its_page_assets_and_faucet_api(self):
         site = (STAGING / 'site.caddy').read_text()

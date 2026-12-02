@@ -98,7 +98,7 @@ env:
   # When social login is enabled, its page, API and callbacks use this host.
   # Welcomes-only mode uses DEPLOY_HOST. Caller env does not reach the staging
   # workflow this one calls, which sets its own.
-  FAUCET_HOST: faucet.ideal.group
+  FAUCET_HOST: faucet.shieldedcsv.com
   # One-line activation: keep welcomes on main, enable social login when ready.
   FAUCET_SOCIAL_ENABLED: "false"
 

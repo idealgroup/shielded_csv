@@ -21,7 +21,7 @@ def copy_main_fixture(root):
         shutil.copy2(ROOT / name, target)
 
 
-def render_main(root, enabled, wallet_host='wallet.ideal.group', faucet_host='faucet.ideal.group'):
+def render_main(root, enabled, wallet_host='wallet.shieldedcsv.com', faucet_host='faucet.shieldedcsv.com'):
     return subprocess.run([sys.executable, str(root / 'deploy/configure-main-faucet.py'),
                            wallet_host, faucet_host, enabled], capture_output=True, text=True)
 
@@ -37,11 +37,11 @@ class MainFaucet(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 network_path = root / 'web/client/network.json'
                 network = json.loads(network_path.read_text())
-                origin = 'https://faucet.ideal.group' if enabled == 'true' else 'https://wallet.ideal.group'
+                origin = 'https://faucet.shieldedcsv.com' if enabled == 'true' else 'https://wallet.shieldedcsv.com'
                 page = origin + ('/' if enabled == 'true' else '/faucet-page')
                 self.assertEqual(network['faucet'], origin + '/faucet')
                 self.assertEqual(network['faucet_page'], page)
-                self.assertEqual(network['faucet_wallet_origin'], 'https://wallet.ideal.group')
+                self.assertEqual(network['faucet_wallet_origin'], 'https://wallet.shieldedcsv.com')
                 # The faucet page takes direct claims where its origin is not the wallet's.
                 self.assertEqual(network['faucet'].startswith(network['faucet_wallet_origin'] + '/'), enabled == 'false')
                 for key, value in original.items():
@@ -58,7 +58,7 @@ class MainFaucet(unittest.TestCase):
                 self.assertIn('handle_path /faucet/*', caddy, 'wallet-origin welcome API remains available')
                 self.assertIn('reverse_proxy 127.0.0.1:8140', caddy)
                 self.assertNotIn('127.0.0.1:8141', caddy, 'the unchallenged welcome listener stays private')
-                self.assertEqual('https://faucet.ideal.group {' in caddy, enabled == 'true')
+                self.assertEqual('https://faucet.shieldedcsv.com {' in caddy, enabled == 'true')
                 self.assertNotIn('https://FAUCET_HOST', caddy)
                 self.assertNotIn('FAUCET_APP_URL', config)
                 # Exercise the real browser bootstrap decision: removing social
@@ -76,10 +76,10 @@ class MainFaucet(unittest.TestCase):
         self.assertIn('ExecStart=/usr/local/bin/glass faucet --config /etc/glasscoins/glass_coins.toml', faucet_unit)
 
     def test_invalid_modes_and_hosts_are_rejected_before_any_output_changes(self):
-        cases = [('wallet.ideal.group', 'faucet.ideal.group', mode)
+        cases = [('wallet.shieldedcsv.com', 'faucet.shieldedcsv.com', mode)
                  for mode in ['', 'False', '1', 'yes']]
-        for bad in ['', 'https://wallet.ideal.group', 'wallet.ideal.group/path', 'wallet host']:
-            cases.extend([(bad, 'faucet.ideal.group', 'false'), ('wallet.ideal.group', bad, 'true')])
+        for bad in ['', 'https://wallet.shieldedcsv.com', 'wallet.shieldedcsv.com/path', 'wallet host']:
+            cases.extend([(bad, 'faucet.shieldedcsv.com', 'false'), ('wallet.shieldedcsv.com', bad, 'true')])
         for wallet_host, faucet_host, mode in cases:
             with self.subTest(wallet_host=wallet_host, faucet_host=faucet_host, mode=mode), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
