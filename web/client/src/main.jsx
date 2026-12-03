@@ -1611,9 +1611,103 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
   );
 }
 
+// A request this wallet sent a contact (`request`: its record, `name`
+// the contact's), over the whole card: whom it asked, the amount, its
+// note, when, how it stands in words, and while open Show QR (its code
+// over the whole screen, as Request's) and Copy link, then Cancel request,
+// which asks first ("Keep it" or "Cancel request" again) and stays here,
+// saying Cancelled, once the wallet has cancelled it (`onCancel`). A
+// contact still pending cannot be told of a cancellation: the wallet
+// cancels no request of theirs until they accept (`pending`).
+function RequestDetail({ request, name, pending, price, onCancel }) {
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [cancelled, setCancelled] = useState(false);
+  const [code, setCode] = useState(false);
+  const state = cancelled ? "cancelled" : request.state;
+  const open = state === "open";
+  const amount = request.amount ? formatBtc(request.amount) : "Any amount";
+  const when = typeof request.created === "number" ? timeAgoAt(request.created) : timeAgo(request.created);
+  const status = open ? (pending ? `Waiting for ${name} to accept you and pay` : `Waiting for ${name} to pay`)
+    : state === "paid" ? `${name} paid it` : state === "declined" ? `${name} declined it` : "Cancelled";
+  const link = open && request.request ? payUrl(request.request) : "";
+  const offered = useOffered(link);
+  const { copy, status: copied } = useCopyToClipboard();
+  const copyLink = () => link && handOut(request.request, offered, (checked) => copy(link, offered, checked));
+  const cancel = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      await onCancel();
+      setCancelled(true);
+      setConfirming(false);
+    } catch (e) {
+      setError(uiError(e, "Could not cancel the request"));
+    }
+    setBusy(false);
+  };
+  return (
+    <div className="no-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto">
+      <div className="flex flex-col items-center gap-1 border-b border-black px-4 py-5 text-center dark:border-white">
+        <p className="text-[14px]">You asked {name}</p>
+        <p className={`text-[36px] font-semibold leading-tight tracking-tight tabular-nums ${state === "cancelled" ? "line-through" : ""}`}>{amount}</p>
+        {request.amount ? <p className="text-[13px]">{formatUsd(request.amount, price)}</p> : null}
+      </div>
+      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 border-b border-black px-4 py-3 text-[14px] dark:border-white">
+        {request.memo && <><dt className="font-semibold">Note</dt><dd className="break-words">{request.memo}</dd></>}
+        <dt className="font-semibold">Asked</dt><dd>{when ?? "At an unknown time"}</dd>
+        <dt className="font-semibold">Status</dt><dd role="status">{status}</dd>
+      </dl>
+      {link && (
+        <div className="flex items-center justify-center gap-4 border-b border-black px-2 py-1.5 dark:border-white">
+          <TextAction icon={SHOW_QR_ICON} onClick={() => setCode(true)}>Show QR</TextAction>
+          <TextAction icon={copied === "copied" ? CHECK_ICON : COPY_ICON} onClick={copyLink}>{copied === "copied" ? "Copied" : "Copy link"}</TextAction>
+        </div>
+      )}
+      {open && pending && <p className="px-4 py-3 text-[13px] leading-snug">It can be cancelled once {name} has accepted you as a contact.</p>}
+      {open && !pending && (
+        <div className="flex flex-col gap-2 px-4 py-3">
+          {confirming ? (
+            <>
+              <p className="text-[13px] leading-snug">Cancel this request? {name} can no longer pay it.</p>
+              <div className="grid grid-cols-2 gap-2.5">
+                <PressDepth onClick={() => setConfirming(false)} disabled={busy} wrapperClassName="w-full" className="h-11! w-full">Keep it</PressDepth>
+                <PressDepth onClick={cancel} disabled={busy} aria-label="Confirm cancelling the request" wrapperClassName="w-full" className="h-11! w-full">Cancel request</PressDepth>
+              </div>
+            </>
+          ) : (
+            <PressDepth onClick={() => setConfirming(true)} wrapperClassName="w-full" className="h-11! w-full gap-2!">
+              <Icon path={CLOSE_ICON} className="size-[18px]" />
+              Cancel request
+            </PressDepth>
+          )}
+        </div>
+      )}
+      {error && <p role="alert" className="px-4 pb-3 text-[13px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
+      {createPortal(
+        <AnimatePresence>
+          {code && link && (
+            <FullscreenCard key="sent-request-code" label="Request QR code" onClose={() => setCode(false)}>
+              <div className="flex shrink-0 flex-col items-center gap-1 pb-4">
+                <h2 className="text-[20px] font-medium">You asked {name}</h2>
+                <span className="text-[44px] font-semibold leading-none tracking-tight">{amount}</span>
+              </div>
+              <div className="flex aspect-square w-full flex-col">
+                <QrTile text={link} label="Copy the request link" onClick={copyLink} />
+              </div>
+            </FullscreenCard>
+          )}
+        </AnimatePresence>,
+        document.body,
+      )}
+    </div>
+  );
+}
+
 // A contact: its name, the courier this wallet's cards for it name, and the
 // requests sent it, each to take back.
-function ContactDetail({ contact, contacts, sent, courier, nameField, actions, onBack }) {
+function ContactDetail({ contact, contacts, sent, courier, nameField, actions, onBack, onOpenRequest }) {
   const [name, setName] = useState(contact.name);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -1673,23 +1767,20 @@ function ContactDetail({ contact, contacts, sent, courier, nameField, actions, o
       {sent.length > 0 && (
         <div className="flex flex-col gap-1.5">
           <span className="text-[12px] font-semibold">Requests sent</span>
-          {contact.pending && <p className="text-[12px] leading-snug">They can be cancelled once they have accepted.</p>}
+          {/* A tap shows one, with Cancel request while it is open. */}
           {[...sent].reverse().map((r) => {
             const amount = r.amount ? formatBtc(r.amount) : "Any amount";
             const ended = r.state === "declined" || r.state === "cancelled";
             return (
-              <div key={r.hash} className="flex items-center justify-between gap-2 text-[12px]">
+              <PressDepth key={r.hash} depth={0} onClick={() => onOpenRequest(r)} aria-label={`The request for ${amount}`} wrapperClassName="w-full"
+                className="h-9! w-full justify-between! gap-2! border-0! px-0! text-left text-[12px]! font-normal!">
                 <span className={`min-w-0 truncate ${ended ? "opacity-70" : ""}`}>
                   <span className={ended ? "line-through" : ""}>{amount}</span>
                   {r.memo ? ` · ${r.memo}` : ""}
-                  {r.state !== "open" && ` · ${r.state === "paid" ? "Paid" : r.state === "declined" ? "Declined" : "Cancelled"}`}
+                  {` · ${r.state === "open" ? "Open" : r.state === "paid" ? "Paid" : r.state === "declined" ? "Declined" : "Cancelled"}`}
                 </span>
-                {r.state === "open" && !contact.pending && (
-                  <PressDepth onClick={() => run(() => actions.cancelRequest(contact.id, r.hash), "Could not cancel the request")} disabled={busy} aria-label={`Cancel the request for ${amount}`} className="h-8! shrink-0 px-2! text-[12px]!">
-                    Cancel
-                  </PressDepth>
-                )}
-              </div>
+                <Icon path={CHEVRON_RIGHT_ICON} className="size-[18px] shrink-0" />
+              </PressDepth>
             );
           })}
         </div>
@@ -4583,8 +4674,8 @@ function Keypad({ onPress }) {
 // `shown`: the request asked on show, or null for the any-amount one.
 // `onCloseCode`: where closing the code goes instead of back to the pad.
 // `open`: the open requests sent to contacts (`contactRequestRows`' rows),
-// each listed with who, when and how much; `onOpenRequest` shows one in
-// Activity. `claim`: Claim tips, a page of the settings (`WalletSettings`).
+// each listed with who, when and how much; a tap shows one in its place
+// (`RequestDetail`), Back under it back to the list. `claim`: Claim tips, a page of the settings (`WalletSettings`).
 // The code's tile's padding in its card, the same on every side; the row of
 // Share or Copy sits in the bottom one.
 const CARD_PAD = 36;
@@ -4603,7 +4694,7 @@ function openRequestsLabel(count) {
   return `${COUNT_WORDS[count - 1] ?? count} open request${count === 1 ? "" : "s"}`;
 }
 
-export function RequestPanel({ request, shown, checked = null, book, price, draft = null, header, onToggles, onFull, initialMode, onCloseCode, contact = null, onCreate, onReveal = async () => {}, onShow, onCourier, acceptCards, actions, onAsk, viewRef, name = null, claim = null, open = [], onOpenRequest }) {
+export function RequestPanel({ request, shown, checked = null, book, price, draft = null, header, onToggles, onFull, initialMode, onCloseCode, contact = null, onCreate, onReveal = async () => {}, onShow, onCourier, acceptCards, actions, onAsk, viewRef, name = null, claim = null, open = [] }) {
   // A tab that has started to leave names no request on show.
   const present = useIsPresent();
   const active = useRef(false);
@@ -4797,7 +4888,9 @@ export function RequestPanel({ request, shown, checked = null, book, price, draf
   // The gear (told with `onToggles`) shows on the ordinary pad.
   useFrameToggles(onToggles, { settingsOn: view === "settings", gear: (view === "pad" || view === "show") && !picked }, () => setView("settings"));
   // The lists and the settings take the top section's room as well.
-  const full = view === "ask" || view === "open" || view === "settings";
+  const full = view === "ask" || view === "open" || view === "request" || view === "settings";
+  // The open request shown (`view` "request"), as it was listed.
+  const [openRow, setOpenRow] = useState(null);
   useLayoutEffect(() => { onFull?.(full); }, [full]);
 
   // The lists and the settings come in from the right and the pad back
@@ -4937,7 +5030,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, draf
               <FootButton icon={CHEVRON_LEFT_ICON} label="Back to the request" onClick={() => openList("pad")}>Back</FootButton>
             </Slide>
           ) : view === "open" ? (
-            // The open requests, newest first: a tap shows one in Activity.
+            // The open requests, newest first: a tap shows one in their place.
             <Slide key="open" dir={turn} className="flex min-h-0 flex-1 flex-col gap-2">
               <BoxFrame view="open">
                 <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
@@ -4947,7 +5040,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, draf
                         <li key={row.id} className="border-b border-black last:border-b-0 dark:border-white">
                           <button
                             type="button"
-                            onClick={() => onOpenRequest(row)}
+                            onClick={() => { setOpenRow(row); openList("request"); }}
                             className="flex w-full select-none items-center justify-between gap-3 px-3.5 py-3 text-left outline-none focus-visible:bg-black/5 active:bg-black/5 dark:focus-visible:bg-white/10 dark:active:bg-white/10"
                             style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}
                           >
@@ -4969,6 +5062,16 @@ export function RequestPanel({ request, shown, checked = null, book, price, draf
                 </div>
               </BoxFrame>
               <FootButton icon={CHEVRON_LEFT_ICON} label="Back to the request" onClick={() => openList("pad")}>Back</FootButton>
+            </Slide>
+          ) : view === "request" && openRow ? (
+            // One open request, in the list's place; Back to the list.
+            <Slide key="request" dir={turn} className="flex min-h-0 flex-1 flex-col gap-2">
+              <BoxFrame view="request">
+                <RequestDetail request={openRow} name={openRow.name} price={price}
+                  pending={!!book.contacts.find((c) => c.id === openRow.contact)?.pending}
+                  onCancel={() => actions.cancelRequest(openRow.contact, openRow.hash)} />
+              </BoxFrame>
+              <FootButton icon={CHEVRON_LEFT_ICON} label="Back to the open requests" onClick={() => openList("open")}>Back</FootButton>
             </Slide>
           ) : (
             <Slide key="settings" dir={turn} className="flex min-h-0 flex-1 flex-col gap-2">
@@ -5244,6 +5347,13 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
                   }}
                 />
               </div>
+            ) : view === "request" ? (
+              <RequestDetail
+                request={sent.find((r) => r.hash === panel.hash && r.contact === panel.contact.id) ?? { state: "cancelled", hash: panel.hash }}
+                name={(allContacts.find((c) => c.id === panel.contact.id) ?? panel.contact).name}
+                pending={(allContacts.find((c) => c.id === panel.contact.id) ?? panel.contact).pending}
+                onCancel={() => actions.cancelRequest(panel.contact.id, panel.hash)}
+              />
             ) : view === "contact" ? (
               <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto p-3">
                 <ContactDetail
@@ -5254,6 +5364,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
                   nameField={nameField}
                   actions={actions}
                   onBack={() => onPanel({ view: "list" })}
+                  onOpenRequest={(r) => onPanel({ view: "request", contact: panel.contact, hash: r.hash })}
                 />
               </div>
             ) : (
@@ -9759,10 +9870,6 @@ export function App() {
                         name={settingsName}
                         claim={claimPage}
                         open={openRequests}
-                        onOpenRequest={(row) => {
-                          setOpenedRow(row.id);
-                          showTab("activity");
-                        }}
                       />
                     )}
                     {tab === "send" && renderSend(false)}
@@ -9794,6 +9901,8 @@ export function App() {
                           list back to the tab. */}
                       {people.panel.view === "list" ? (
                         <FootButton icon={CHEVRON_LEFT_ICON} label="Close contacts" onClick={() => setBookOpen(false)}>Back</FootButton>
+                      ) : people.panel.view === "request" ? (
+                        <FootButton icon={CHEVRON_LEFT_ICON} label="Back to the contact" onClick={() => people.setPanel({ view: "contact", contact: people.panel.contact })}>Back</FootButton>
                       ) : (
                         <FootButton icon={CHEVRON_LEFT_ICON} label="Back to the contact list" onClick={() => people.setPanel({ view: "list" })}>Back</FootButton>
                       )}

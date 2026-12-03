@@ -4036,10 +4036,17 @@ test("real App: a request is sent to a contact and taken back", async () => {
     assert.match(app.host.textContent, /1 open request/);
     await app.click("Alice"); await app.click("Edit Alice");
     assert.match(app.host.textContent, /Requests sent/);
-    await app.click("Cancel the request for ₿ 5");
+    await app.click("The request for ₿ 5");
+    assert.match(app.host.textContent, /You asked Alice/, "the request, in the contact's page's place");
+    await app.click("Cancel request");
+    assert.equal(app.contactCalls.some(c => c.name === "cancelRequest"), false, "asked first");
+    assert.ok(app.button("Keep it"));
+    await app.click("Confirm cancelling the request");
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "cancelRequest").args), '[1,"hash-1-5"]');
-    assert.doesNotMatch(app.host.textContent, /Cancel the request/, "a cancelled request cannot be cancelled again");
-    assert.match(app.host.textContent, /Cancelled/);
+    assert.equal(app.button("Cancel request"), undefined, "a cancelled request cannot be cancelled again");
+    assert.match(app.host.textContent, /Cancelled/, "said where it was cancelled");
+    await app.click("Back to the contact");
+    assert.match(app.host.textContent, /Requests sent/, "Back: the contact's page");
   } finally { await app.close(); }
 });
 
@@ -4070,7 +4077,12 @@ test("real App: Request's Ask contact asks with no step between, Activity shows 
     assert.ok(row, "the open request is listed");
     assert.match(row.textContent, /₿ 5/);
     await app.click(row);
-    assert.ok(app.button("Cancel the request for ₿ 5"), "a tap opens its row in Activity");
+    assert.match(app.host.textContent, /You asked Alice/, "a tap shows it in the list's place");
+    assert.ok(app.button("Back to the open requests"), "on Request, not Activity");
+    await app.click("Cancel request");
+    await app.click("Confirm cancelling the request");
+    assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "cancelRequest").args.slice(0, 1)), "[1]", "cancelled from here");
+    assert.match(app.host.textContent, /Cancelled/);
   } finally { await app.close(); }
 });
 

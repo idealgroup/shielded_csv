@@ -357,7 +357,7 @@ test("real RequestPanel: the pad shows no balance, Any amount at ₿ 0, three bu
   } finally { await app.close(); }
 });
 
-test("real RequestPanel: the open requests box counts them in words and lists only them, a tap opening one in Activity", async () => {
+test("real RequestPanel: the open requests box counts them in words and lists only them, a tap showing one in their place", async () => {
   const none = await harness();
   try {
     const box = none.button("No open requests");
@@ -381,7 +381,13 @@ test("real RequestPanel: the open requests box counts them in words and lists on
     assert.ok(app.button("Show QR"), "Back: the pad");
     await app.click("Two open requests");
     await app.click([...app.host.querySelectorAll("li button")][1]);
-    assert.equal(app.openedRows.length, 1); assert.equal(app.openedRows[0].id, "to-c", "the row tapped opens in Activity");
+    assert.equal(app.openedRows.length, 0, "nothing opens in Activity");
+    assert.match(app.host.textContent, /You asked Carol/, "the row tapped, in the list's place");
+    assert.match(app.host.textContent, /Any amount/);
+    assert.match(app.host.textContent, /Waiting for Carol to pay/, "how it stands, in words");
+    assert.ok(!app.gear(), "no gear over it");
+    await app.click("Back to the open requests");
+    assert.equal([...app.host.querySelectorAll("li button")].length, 2, "Back: the list");
   } finally { await app.close(); }
   const one = await harness({ open: open.slice(0, 1) });
   try { assert.ok(one.button("One open request")); } finally { await one.close(); }
