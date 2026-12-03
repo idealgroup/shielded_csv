@@ -1373,7 +1373,7 @@ test("Send: retrying or reopening Scan after a denial makes a fresh camera reque
     const alert = app.scanPage().querySelector('[role="alert"]');
     assert.equal(alert.textContent, "Camera permission denied. If Try again skips the prompt, allow camera access in this site’s browser settings.");
     assert.ok(scanner.contains(alert));
-    assert.ok(app.button("Try again").compareDocumentPosition(alert) & window.Node.DOCUMENT_POSITION_FOLLOWING);
+    assert.ok(alert.compareDocumentPosition(app.button("Try again")) & window.Node.DOCUMENT_POSITION_FOLLOWING, "the reason, then Try again under it, over the camera's room");
     assert.equal(requests, 1, "a denial ends the first attempt");
     await app.click("Try again");
     assert.equal(requests, 2);

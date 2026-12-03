@@ -1341,7 +1341,7 @@ function ScanButton({ onClick, compact = false }) {
   );
 }
 
-function Scanner({ onResult, onCancel, active = true, startOnMount = false }) {
+function Scanner({ onResult, onCancel, active = true, startOnMount = false, fill = false }) {
   const video = useRef(null);
   const result = useRef(onResult);
   result.current = onResult;
@@ -1441,6 +1441,23 @@ function Scanner({ onResult, onCancel, active = true, startOnMount = false }) {
     return stop;
   }, [attempt, present]);
 
+  // Over the whole screen (`fill`): the camera edge to edge, cropped to
+  // fill it, under what the page lays over it; a refusal at its foot.
+  if (fill) return (
+    <section aria-label="QR scanner" className="absolute inset-0 bg-black">
+      {attempt && !error ? (
+        <video ref={video} autoPlay playsInline muted className="absolute inset-0 h-full w-full object-cover" />
+      ) : !error && (
+        <div className="absolute inset-0 grid place-items-center"><ScanButton onClick={start} /></div>
+      )}
+      {error && (
+        <div className="absolute inset-x-4 bottom-[max(64px,calc(env(safe-area-inset-bottom)+48px))] z-30 flex flex-col items-center gap-2 rounded-[12px] bg-white p-3 text-center text-black dark:bg-black dark:text-white">
+          <CardError message={error} />
+          <TextAction icon={SCAN_ICON} onClick={start}>Try again</TextAction>
+        </div>
+      )}
+    </section>
+  );
   return (
     <section aria-label="QR scanner" className="flex min-h-0 flex-1 flex-col items-center">
       <div className="flex min-h-0 w-full flex-1 items-center justify-center">
@@ -1592,15 +1609,8 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
           {createPortal(
             <AnimatePresence>
               {scanning && (
-                <FullscreenCard key="scan-card" label="Scan a contact card" onClose={() => setScanning(false)}>
-                  <div className="flex aspect-square w-full max-w-[280px] flex-col">
-                    <Scanner startOnMount onResult={(value) => { take(value); setScanning(false); }} />
-                  </div>
-                  <div className="flex flex-col items-center gap-1.5 px-4 pt-7 text-center">
-                    <p className="text-[18px] font-semibold">Scan a contact card</p>
-                    <p className="max-w-[260px] text-[13px]">Hold their contact card&apos;s QR code inside the square.</p>
-                  </div>
-                </FullscreenCard>
+                <ScanCard key="scan-card" title="Scan a contact card" text="Hold their contact card's QR code inside the square."
+                  onClose={() => setScanning(false)} onResult={(value) => { take(value); setScanning(false); }} />
               )}
             </AnimatePresence>,
             document.body,
@@ -1899,6 +1909,25 @@ function MyCardDialog({ actions, onClose }) {
   );
 }
 
+// A camera over the whole screen (Send's Scan, Add contact's): the video
+// edge to edge, under the safe areas too, and over it the square to hold
+// a code in, the rest dimmed, and what to do in a box under it; a tap
+// anywhere else, or Escape, closes it, as any page over the whole screen.
+function ScanCard({ title, text, onResult, onClose, active = true }) {
+  return (
+    <FullscreenCard label={title} onClose={onClose}>
+      <Scanner fill startOnMount onResult={onResult} active={active} />
+      <div className="pointer-events-none relative z-10 flex flex-col items-center">
+        <div aria-hidden className="aspect-square w-[min(72vw,280px)] rounded-[16px] border-2 border-white shadow-[0_0_0_100vmax_rgba(0,0,0,0.4)]" />
+        <div className="mt-6 flex max-w-[300px] flex-col items-center gap-1 rounded-[12px] bg-white px-4 py-2.5 text-center text-black dark:bg-black dark:text-white">
+          <p className="text-[17px] font-semibold">{title}</p>
+          <p className="text-[13px] leading-snug">{text}</p>
+        </div>
+      </div>
+    </FullscreenCard>
+  );
+}
+
 // A page over the whole screen (My contact, Request's code): what it holds,
 // centred, and at its foot "Tap to go back", quietly. A tap anywhere but a
 // button, or Escape, closes it, back to whatever was on show.
@@ -1929,7 +1958,9 @@ function FullscreenCard({ label, onClose, children }) {
       className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-white px-4 dark:bg-black"
     >
       <div className="flex w-full max-w-[420px] flex-col items-center">{children}</div>
-      <p className={`absolute inset-x-0 bottom-[max(24px,env(safe-area-inset-bottom))] text-center ${HINT}`}>Tap to go back</p>
+      <p className="pointer-events-none absolute inset-x-0 bottom-[max(24px,env(safe-area-inset-bottom))] z-20 flex justify-center">
+        <span className={`rounded-full bg-white px-3 py-1 dark:bg-black ${HINT}`}>Tap to go back</span>
+      </p>
     </motion.div>
   );
 }
@@ -4069,15 +4100,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       {createPortal(
         <AnimatePresence>
           {mode === "scan" && (
-            <FullscreenCard key={`scan-${scanVisit.current}`} label="Scan a payment request" onClose={() => go(scanFrom.current)}>
-              <div className="flex aspect-square w-full max-w-[280px] flex-col">
-                <Scanner startOnMount onResult={(value) => resolve(value, { scanned: true })} active={present} />
-              </div>
-              <div className="flex flex-col items-center gap-1.5 px-4 pt-7 text-center">
-                <p className="text-[18px] font-semibold">Scan a payment request</p>
-                <p className="max-w-[260px] text-[13px]">Hold its QR code inside the square. It is read as soon as it is in view.</p>
-              </div>
-            </FullscreenCard>
+            <ScanCard key={`scan-${scanVisit.current}`} title="Scan a payment request" text="Hold its QR code inside the square. It is read as soon as it is in view."
+              onClose={() => go(scanFrom.current)} onResult={(value) => resolve(value, { scanned: true })} active={present} />
           )}
         </AnimatePresence>,
         document.body,
