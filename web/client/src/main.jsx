@@ -4752,13 +4752,20 @@ function Keypad({ onPress, decimal = false }) {
 // Share or Copy sits in the bottom one.
 const CARD_PAD = 36;
 // Send's landing tiles (Onboard, Paste, Scan, Contact) and Request's pad
-// buttons (Show QR, Share, Ask contact; Back and Ask from a contact): one
-// look, the icon left of its label, with PressDepth's own depth.
+// buttons (Show QR, Ask; Back and Ask from a contact): one look, the icon left
+// of its label, with PressDepth's own depth.
 const TILE_BUTTON = "h-14! w-full gap-2! text-[14px]! font-semibold!";
-// Request's three in a row: less padding and gap, one line each (a
-// narrow phone drops the icons before a label would wrap).
+// Send's landing three in a row, and Request's Show QR and Ask: less
+// padding and gap, one line each (on Send, a narrow phone drops the icons
+// before a label would wrap).
 const TILE_ROW3 = `${TILE_BUTTON} gap-1.5! px-2! whitespace-nowrap`;
 const ROW3_ICON = "size-[22px] shrink-0 max-[359px]:hidden";
+// Request's row: Share (Copy on a desktop, a check once copied) a key as
+// wide as the nav bar's square buttons, its icon alone; then Show QR, what
+// a request is mostly for (the payer in front of you scans it), filled as
+// the selected tab is, and Ask, the two sharing the rest, one line each.
+const SIDE_KEY = "h-14! w-11 px-0!";
+const FILLED = "border-white! bg-black! text-white! dark:border-black! dark:bg-white! dark:text-black!";
 const COUNT_WORDS = ["One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten", "Eleven", "Twelve"];
 
 function openRequestsLabel(count) {
@@ -5066,17 +5073,16 @@ export function RequestPanel({ request, shown, checked = null, book, price, draf
                   </PressDepth>
                 </div>
               ) : (
-                <div className="grid shrink-0 grid-cols-3 gap-2">
-                  <PressDepth onClick={showCode} wrapperClassName="w-full" className={TILE_ROW3}>
-                    <Icon path={SHOW_QR_ICON} className={ROW3_ICON} />
+                <div className="flex shrink-0 gap-2">
+                  <PressDepth onClick={handOutPad} disabled={!present} aria-label={canShare ? "Share the request link" : "Copy the request link"} wrapperClassName="shrink-0" className={SIDE_KEY}>
+                    <Icon path={canShare ? SHARE_ICON : status === "copied" ? CHECK_ICON : COPY_ICON} className="size-[24px]" />
+                  </PressDepth>
+                  <PressDepth onClick={showCode} wrapperClassName="min-w-0 flex-1" className={`${TILE_ROW3} ${FILLED}`}>
+                    <Icon path={SHOW_QR_ICON} className="size-[22px] shrink-0" />
                     Show QR
                   </PressDepth>
-                  <PressDepth onClick={handOutPad} disabled={!present} aria-label={canShare ? "Share the request link" : "Copy the request link"} wrapperClassName="w-full" className={TILE_ROW3}>
-                    <Icon path={canShare ? SHARE_ICON : status === "copied" ? CHECK_ICON : COPY_ICON} className={ROW3_ICON} />
-                    {canShare ? "Share" : status === "copied" ? "Copied" : "Copy"}
-                  </PressDepth>
-                  <PressDepth onClick={() => openList("ask")} aria-label="Ask a contact" wrapperClassName="w-full" className={TILE_ROW3}>
-                    <Icon path={PERSON_ICON} className={ROW3_ICON} />
+                  <PressDepth onClick={() => openList("ask")} aria-label="Ask a contact" wrapperClassName="min-w-0 flex-1" className={TILE_ROW3}>
+                    <Icon path={PERSON_ICON} className="size-[22px] shrink-0" />
                     Ask
                   </PressDepth>
                 </div>
