@@ -2868,11 +2868,13 @@ test("real App: My contact shows the wallet's public card, and a new card needs 
     assert.equal(dialog.querySelector("h1").textContent, "My contact");
     const instructions = document.getElementById(dialog.getAttribute("aria-describedby"));
     assert.match(instructions.textContent, /Contacts → Add contact/);
-    assert.match(instructions.textContent, /scan this QR or paste the card/);
+    assert.match(instructions.textContent, /scan this QR or paste the link/);
     await app.click(instructions);
     assert.ok(app.host.contains(dialog), "the instructions stay visible when tapped");
     assert.ok(app.button("Add contact"), "Contacts stays mounted behind it");
     assert.ok(app.button("Copy"), "the card's Copy is under its code");
+    await app.click("Copy");
+    assert.match(app.copied.at(-1), /^https:\/\/wallet\.test\/#contact=\S+$/, "Copy gives the card's link to this app");
     assert.equal(JSON.stringify(app.contactCalls.map(c => c.name)), '["publicCard"]');
     await app.click("Close my contact");
     assert.ok(!app.host.querySelector('[role="dialog"]'), "Escape closes it");
@@ -2890,11 +2892,26 @@ test("real App: My contact shows the wallet's public card, and a new card needs 
   } finally { await app.close(); }
 });
 
+test("real App: a contact card's link opens Contacts with its card in Add contact", async () => {
+  window.history.replaceState(null, "", "/#contact=tscsv1bobscard");
+  const app = await harness({ initiallyActive: "wallet-a", openActivity: false });
+  try {
+    assert.equal(window.location.hash, "", "the link is taken out of the address bar as the page loads");
+    await app.activate("wallet-a");
+    assert.equal(app.host.querySelector('textarea[aria-label="Their contact card"]')?.value, "tscsv1bobscard");
+    await app.fill("Name", "Bob");
+    await app.click("Add");
+    assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "add").args), '["Bob","tscsv1bobscard"]');
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
 test("real App: a contact is added from a card and a name, and sends nothing", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   try {
     await contactsMode(app);
     await app.click("Add contact");
+    await app.fill("Their contact card", "https://other.test/#contact=tscsv1carolscard");
+    assert.equal(app.host.querySelector('textarea[aria-label="Their contact card"]').value, "tscsv1carolscard", "a card's link reads as its card");
     await app.fill("Their contact card", "web+scsv:tscsv1bobscard");
     await app.click("Add");
     assert.equal(app.contactCalls.some(c => c.name === "add"), false, "a contact needs a name");
