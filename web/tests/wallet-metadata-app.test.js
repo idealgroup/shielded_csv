@@ -1921,7 +1921,7 @@ test("real App: a tip confirmed for escrow is checked again once the handle's ro
     await app.payTo("@erin");
     await app.amountKey("4");
     assert.match(app.host.textContent, /They can claim this by signing in with X/);
-    assert.equal(app.button("Tip on X")?.getAttribute("aria-pressed"), "true", "the handle opens Gift's row on Tip on X");
+    assert.ok(app.host.querySelector("input[aria-label='X handle']"), "the handle opens Tip on X's pad");
     assert.equal(app.shownAmount(), "4", "with the amount typed on the keypad");
     assert.deepEqual(calls, [["resolve", "erin"]], "a handle entered on Send is shown, not tipped");
     await app.click("Slide to tip @erin");
@@ -1981,9 +1981,7 @@ test("real App: a pasted tip list needs a fresh review after a route change and 
   const openBatch = async (app) => {
     await app.activate("wallet-a");
     await app.click("Send");
-    // Gift opens its row for an amount on the keypad; the list has its own.
-    await app.amountKey("1");
-    await app.click("Onboard");
+    // Tip on X opens its pad; the list has its own amounts.
     await app.click("Tip on X");
     await app.click("Paste a list");
   };

@@ -1983,13 +1983,13 @@ function undecideSendDraft(saved) {
 }
 
 // Send opens on the number pad. With no payee yet the balance is in the top
-// section, and four buttons stand between it and the pad: Contact (the
+// section, and a row of buttons stands between it and the pad: Contact (the
 // contacts over the whole card, a tap paying one, Back under them), Scan
-// (the camera over the whole screen), Paste (the clipboard read at once) and
-// Gift, which makes the payee a gift link for the amount on the pad, funded
-// by its slide; where the network has a tip service, the gift's switch turns
-// it to Tip on X, a tip of the pad's amount to an X handle, checked and
-// then tipped by its slide (`TipRow`). Once
+// (the camera over the whole screen), Paste (the clipboard read at once),
+// Onboard, which makes the payee a gift link for the amount on the pad,
+// funded by its slide, and, where the network has a tip service, Tip on X,
+// the same pad for a tip of its amount to an X handle, checked and then
+// tipped by its slide (`TipRow`). Once
 // there is a payment a box takes the buttons' place, and the top section's
 // room: a row for each payment, its name and amount and its Remove, the one
 // on the pad in bold with its switch under it, a tap putting another there.
@@ -2113,14 +2113,17 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // Tip on X's slide, brought into view once a handle shows: on a short
   // screen the row under the keys scrolls.
   const tipSlide = useRef(null);
-  // The landing's Gift button: focused again when Gift's row closes.
+  // The landing's Onboard and Tip on X buttons: the one that opened the pad
+  // is focused again when it closes (`restoreGiftFocus`, its kind).
   const giftButton = useRef(null);
-  const restoreGiftFocus = useRef(false);
-  // Where the network has a tip service, the row's switch: a gift link
-  // ("link", the funding slide above) or Tip on X ("tip"), a tip of the
-  // keypad's amount to the handle typed (`tipTyped`), once the tip service
-  // has said where it goes (`tipTo`: `{ tip, registered, tipAddress,
-  // tipView }`); `tipError`, why it could not say.
+  const tipButton = useRef(null);
+  const restoreGiftFocus = useRef(null);
+  // What the landing's Onboard or Tip on X opened: a gift link ("link", its
+  // funding slide) or, where the network has a tip service, Tip on X
+  // ("tip"), a tip of the keypad's amount to the handle typed
+  // (`tipTyped`), once the tip service has said where it goes (`tipTo`:
+  // `{ tip, registered, tipAddress, tipView }`); `tipError`, why it could
+  // not say.
   const [giftKind, setGiftKind] = useState(startTip ? "tip" : "link");
   const [tipTyped, setTipTyped] = useState(startTip ?? "");
   const [tipTo, setTipTo] = useState(null);
@@ -2138,12 +2141,12 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   };
   useLayoutEffect(() => {
     if (giftReview && !giftFunding) {
-      // Tip on X focuses its field instead, when the switch is turned to it.
-      // Not the row's close, where it sits beside the switch.
-      if (giftKind !== "tip") giftActions.current?.querySelector('button:not([aria-pressed]):not([aria-label="Close gift"])')?.focus({ preventScroll: true });
+      // Tip on X focuses its field instead.
+      if (giftKind !== "tip") giftActions.current?.querySelector("button")?.focus({ preventScroll: true });
     } else if (restoreGiftFocus.current) {
-      restoreGiftFocus.current = false;
-      giftButton.current?.querySelector("button")?.focus({ preventScroll: true });
+      const kind = restoreGiftFocus.current;
+      restoreGiftFocus.current = null;
+      (kind === "tip" ? tipButton : giftButton).current?.querySelector("button")?.focus({ preventScroll: true });
     }
   }, [giftReview, giftFunding]);
   const given = gift && gifts.find(entry => giftUrl(entry.secret) === gift.link);
@@ -3044,9 +3047,10 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     show(Math.min(at, list.length - 1), list);
   };
 
-  // Gift, on the landing: the pad with a gift link as its payee, alone, from
-  // ₿ 0.
-  const openGift = () => {
+  // Onboard, on the landing: the pad with a gift link as its payee, alone,
+  // from ₿ 0; Tip on X (`kind` "tip"): the same pad with the handle's field
+  // under it, focused.
+  const openGift = (kind = "link") => {
     if (!present || replaced || activeGiftReview.current) return;
     cancelRead();
     setRecipientError("");
@@ -3054,6 +3058,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     amount.set(0, true);
     const review = { amount: 0 };
     activeGiftReview.current = review;
+    if (kind === "tip") focusTip.current = true;
+    setGiftKind(kind);
     setGiftReview(review);
   };
 
@@ -3104,24 +3110,6 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     setTipError("");
     setKeyChanged(null);
     move("amount");
-  };
-
-  // The row's switch. Back on Gift link, the funding slide is for the
-  // keypad's amount as it is now.
-  const switchGift = (kind) => {
-    if (kind === giftKind || giftFunding || submitting) return;
-    cancelRead();
-    setSendError("");
-    setTipError("");
-    setKeyChanged(null);
-    if (kind === "link") {
-      const review = { amount: sats };
-      activeGiftReview.current = review;
-      setGiftReview(review);
-    } else {
-      focusTip.current = true;
-    }
-    setGiftKind(kind);
   };
 
   // The handle typed changed: where it goes is not known until it is
@@ -3260,8 +3248,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // (`keyChanged`): its kept address is forgotten, for the wallet that read
   // it, and the handle checked again, its new route shown for the slide:
   // the user asked to pay the new wallet. Unless the check is cancelled or
-  // superseded meanwhile (the handle edited, the switch turned, Gift
-  // closed). Refused if another wallet is installed: the check again then
+  // superseded meanwhile (the handle edited, or Tip on X closed). Refused if another wallet is installed: the check again then
   // fails as any check does.
   const payNewWallet = () => {
     if (!present || submitting || replaced) return;
@@ -3278,7 +3265,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // Closes Gift's row, back to the landing, cancelling a read it waits on,
   // so a tip entered and not yet sent never goes.
   const closeGift = () => {
-    restoreGiftFocus.current = true;
+    restoreGiftFocus.current = giftKind;
     if (reading) cancelRead();
     cancelGift();
     amount.set(0, true);
@@ -3664,9 +3651,9 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     </div>
   );
 
-  // Gift's extended view: its payee box holds the gift link alone (Tip on X
-  // on that switch), its amount and a bin that drops it, back to the
-  // landing; no + beside it.
+  // Gift's extended view: its payee box holds the gift link (or the tip)
+  // alone, its amount and a bin that drops it, back to the landing; no +
+  // beside it.
   const giftPayee = (
     <div data-payees className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
       {giftKind === "tip" && choiceRows}
@@ -3708,32 +3695,42 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   );
   const latestRows = <ul className="no-scrollbar min-h-0 flex-1 overflow-y-auto">{recent.map(latestRow)}</ul>;
 
-  // The landing: Gift and Paste above Scan and Contact, and under them the
-  // latest sends, newest first, as many as fit; their heading, as Request's
-  // open requests, opens them over the whole card (`latestOpen`). What a
-  // read or a refusal there says is the box's first row.
-  const whoButton = TILE_BUTTON;
+  // The landing: a row of Onboard, Paste, Scan, Contact and, where the
+  // network has a tip service, Tip on X, each its icon over its label, and
+  // under them the latest sends, newest first, as many as fit; their
+  // heading, as Request's open requests, opens them over the whole card
+  // (`latestOpen`). What a read or a refusal there says is the box's first
+  // row.
+  const whoButton = TILE_STACK;
   const landing = (
     <>
-      <div className="grid shrink-0 grid-cols-2 gap-2 [@media(max-height:600px)]:grid-cols-4">
+      <div className={`grid shrink-0 gap-1.5 ${NAMES ? "grid-cols-5" : "grid-cols-4"}`}>
         <div ref={giftButton} className="contents">
-          <PressDepth onClick={openGift} disabled={replaced} aria-label="Onboard: a cash link anyone can redeem" wrapperClassName="w-full" className={whoButton}>
+          <PressDepth onClick={() => openGift()} disabled={replaced} aria-label="Onboard: a cash link anyone can redeem" wrapperClassName="w-full min-w-0" className={whoButton}>
             <Icon path={ONBOARD_ICON} className="size-[22px] shrink-0" />
             Onboard
           </PressDepth>
         </div>
-        <PressDepth onClick={paste} wrapperClassName="w-full" className={whoButton}>
+        <PressDepth onClick={paste} wrapperClassName="w-full min-w-0" className={whoButton}>
           <Icon path={PASTE_ICON} className="size-[22px] shrink-0" />
           Paste
         </PressDepth>
-        <PressDepth onClick={() => go("scan")} wrapperClassName="w-full" className={whoButton}>
+        <PressDepth onClick={() => go("scan")} wrapperClassName="w-full min-w-0" className={whoButton}>
           <Icon path={SCAN_ICON} className="size-[22px] shrink-0" />
           Scan
         </PressDepth>
-        <PressDepth onClick={() => go("to")} aria-label="Pay a contact" wrapperClassName="w-full" className={whoButton}>
+        <PressDepth onClick={() => go("to")} aria-label="Pay a contact" wrapperClassName="w-full min-w-0" className={whoButton}>
           <Icon path={PERSON_ICON} className="size-[22px] shrink-0" />
           Contact
         </PressDepth>
+        {NAMES && (
+          <div ref={tipButton} className="contents">
+            <PressDepth onClick={() => openGift("tip")} disabled={replaced} aria-label="Tip on X" wrapperClassName="w-full min-w-0" className={whoButton}>
+              <XLogo className="size-[18px] shrink-0" />
+              Tip on X
+            </PressDepth>
+          </div>
+        )}
       </div>
       <div data-latest className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
         {choiceRows}
@@ -3767,7 +3764,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const padKeys = requested === null && (!reading || mode === "amount");
   // A request can fix an amount past the balance, which the keys cannot.
   const left = mode !== "pad" || balance === null ? "" : balance < sats + others ? "Not enough balance" : `${formatBtc(balance - sats - others)} left after`;
-  const payeeLine = mode === "pad" ? `To ${label(standing[at])}` : giftKind === "tip" ? "Tip on X" : "Gift link";
+  const payeeLine = mode === "pad" ? `To ${label(standing[at])}` : giftKind === "tip" ? (tipTo ? `Tip to @${shownHandle(tipTo)}` : "Tip on X") : "Gift link";
   const boxText = mode === "pad"
     ? `${payments.length === 1 ? "1 payment" : `${payments.length} payments`} · ${formatBtc(sats + others)}`
     : `${giftKind === "tip" ? "Tip on X" : "Gift link"} · ${formatBtc(sats)}`;
@@ -3881,7 +3878,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     : !sats ? "Enter an amount"
     : `Slide to tip @${shownHandle(tipTo)}`;
   // The slide's place on the pad and Gift's: a withdrawal's fee lines and
-  // the slide, or Gift's switch and slide.
+  // the slide, or Gift's slide (Tip on X's row and slide).
   const slideRow = (
     <div className="flex shrink-0 flex-col gap-1" inert={submitting || undefined}>
       {mode === "pad" ? (
@@ -3906,9 +3903,10 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         </>
       ) : giftReview && (
         <div ref={giftActions} className="contents">
-        <GiftActions
-          switcher={NAMES && <GiftSwitch kind={giftKind} onSwitch={switchGift} disabled={giftFunding || submitting} />}
-          tip={NAMES && giftKind === "tip" && (
+          {/* Tip on X: the handle's field, then its slide, as a payment's:
+              it tips the route the row shows, for the keypad's amount. */}
+          {giftKind === "tip" ? (
+            <div className="flex min-w-0 flex-col gap-1.5 pt-1">
             <TipRow
               fieldRef={tipField}
               typed={tipTyped}
@@ -3926,18 +3924,13 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
               blocked={replaced}
               disabled={submitting}
             />
-          )}
-        >
-          {/* Tip on X's slide, as a payment's: it tips the route its row
-              shows, for the keypad's amount. */}
-          {giftKind === "tip" ? (
             <div ref={tipSlide} className="w-full">
               <SlideToConfirm key={`tip-${tipTo?.tip ?? ""}-${sats}`} onConfirm={() => tipRoute(tipTo, sats)} disabled={replaced || reading || !tipTo || tipTo.profile?.state === "missing" || !sats} label={tipLabel} confirmedLabel="Sending" message={slideMessage} className="w-full" />
+            </div>
             </div>
           ) : (
             <SlideToConfirm key={`gift-link-${giftReview.amount}`} onConfirm={makeGift} disabled={replaced || giftFunding || !giftReview.amount} label="Slide to fund gift" confirmedLabel="Funding" message={slideMessage} className="w-full" />
           )}
-        </GiftActions>
         </div>
       )}
     </div>
@@ -4171,46 +4164,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   );
 }
 
-// Gift's action row where the network has a tip service: its switch
-// (`switcher`) with Gift's close (`close`) at the end of its line, Tip on
-// X's handle and where it goes (`tip`), then the slide, Gift link's or
-// Tip on X's, which is the whole row elsewhere (`children`).
-function GiftActions({ switcher, close, tip, children }) {
-  if (!switcher) return <>{children}</>;
-  return (
-    <div className="flex min-w-0 flex-1 flex-col gap-1.5 pt-1">
-      <div className="flex min-w-0 items-center gap-1">
-        {switcher}
-        {close}
-      </div>
-      {tip}
-      {children && <div className="flex items-center gap-2">{children}</div>}
-    </div>
-  );
-}
-
-// The switch at the top of Gift's row: a gift link, or Tip on X.
-function GiftSwitch({ kind, onSwitch, disabled }) {
-  const option = (value, label) => (
-    <button
-      type="button"
-      aria-pressed={kind === value}
-      disabled={disabled}
-      onClick={() => onSwitch(value)}
-      className={`h-6 min-w-0 flex-1 rounded-[6px] text-[12px] font-semibold ${kind === value ? "bg-black text-white dark:bg-white dark:text-black" : "text-black dark:text-white"}`}
-    >
-      {label}
-    </button>
-  );
-  return (
-    <div role="group" aria-label="Gift type" className="flex min-w-0 flex-1 gap-0.5 rounded-[9px] border border-black p-0.5 dark:border-white">
-      {option("link", "Gift link")}
-      {option("tip", "Tip on X")}
-    </div>
-  );
-}
-
-// Tip on X, in Gift's row: a handle typed after the X mark and `@`, with
+// Tip on X's row, under its pad: a handle typed after the X mark and `@`, with
 // Check beside it. Enter or Check checks the handle (`onCheck`, the handle
 // lowercase): the tip service is asked where it goes, and who it is shows
 // (`to`), for the slide under the row to tip. Before
@@ -4623,6 +4577,8 @@ const CARD_PAD = 36;
 // buttons (Show QR, Share, Ask contact; Back and Ask from a contact): one
 // look, the icon left of its label, with PressDepth's own depth.
 const TILE_BUTTON = "h-14! w-full gap-2! text-[14px]! font-semibold!";
+// Send's landing's five in a row: the icon over the label, one line each.
+const TILE_STACK = "h-16! w-full flex-col! gap-1! px-0! text-[12px]! max-[359px]:text-[11px]! font-semibold! whitespace-nowrap";
 // Request's three in a row: less padding and gap, one line each (a
 // narrow phone drops the icons before a label would wrap).
 const TILE_ROW3 = `${TILE_BUTTON} gap-1.5! px-2! whitespace-nowrap`;
