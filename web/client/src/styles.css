@@ -89,7 +89,13 @@ body {
 /* The amount and keypad share a pane with a fixed action bar. Give the
    keys the available height up to their normal size. */
 .wallet-card-input {
-    padding-block: 12px 16px;
+    padding-block: 24px 16px;
+}
+
+/* Send to multiple recipients' tabs: as far under the title as Send to's
+   field is. */
+.wallet-many-kinds {
+    padding-top: 24px;
 }
 
 .wallet-compact-frame {
@@ -169,9 +175,30 @@ body {
     height: 56px;
 }
 
+/* The window after a slide that moves money (send-window.jsx): its fill
+   drains over the window's length, set on the element. */
+@keyframes send-window-drain {
+    from { transform: scaleX(1); }
+    to { transform: scaleX(0); }
+}
+
+.send-window-drain {
+    animation-name: send-window-drain;
+    animation-timing-function: linear;
+    animation-fill-mode: forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .send-window-drain { animation: none; }
+}
+
 @media (max-height: 480px) {
     .wallet-card-input {
         padding-block: 6px 8px;
+    }
+
+    .wallet-many-kinds {
+        padding-top: 6px;
     }
 
     .wallet-card-action {
@@ -180,7 +207,6 @@ body {
 }
 
 @media (max-height: 500px) {
-    .send-review { --add-payee-height: 24px; }
     .send-review .send-review-receivers { min-height: 72px; }
     .send-review li > button { padding-block: 2px; }
 
@@ -218,7 +244,6 @@ body {
    is the address book until a contact is chosen or it is closed. */
 @media (max-height: 419px) {
     main:has([data-request-card] .wallet-contact-picker) { --wallet-amount-top-padding: 0px; }
-    .wallet-amount-top:has(.wallet-contact-picker) .wallet-send-amount,
     [data-request-card]:has(.wallet-contact-picker) > .wallet-amount-top { display: none; }
     [data-request-card] .wallet-contact-picker { border-top: 0; }
 }
@@ -241,20 +266,6 @@ body {
     [data-request-card] .request-ask { height: 24px !important; }
 }
 
-/* A withdrawal's review, in Activity's card under its heading, has the
-   least room of the pads: it takes the balance's spare room sooner. */
-@media (max-height: 600px) {
-    main:has(.withdraw-review) .wallet-frame-top { max-height: 42px; }
-    main:has(.withdraw-review) .wallet-balance { flex-direction: row; gap: 8px; }
-    main:has(.withdraw-review) .wallet-balance > :first-child { --fit-max: 32; }
-}
-
-/* The payee takes a line of its own over its terms and the amount, so its
-   address does not wrap around the amount and take the pad's room. */
-.withdraw-review-payee { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; row-gap: 2px; }
-.withdraw-review-payee > :first-child { display: contents; }
-.withdraw-review-payee > :first-child > :first-child { grid-column: 1 / -1; }
-
 @media (max-height: 445px) {
     main:has(.send-review-keypad) .wallet-frame-top { max-height: 42px; }
     main:has(.send-review-keypad) .wallet-balance { flex-direction: row; gap: 8px; }
@@ -262,27 +273,13 @@ body {
     main:has(.send-review-keypad) .wallet-balance > :first-child { --fit-max: 32; }
 }
 
-/* A withdrawal's review gives its pad the row of links over the tab bar,
-   and a Lightning address's description two lines of room, then one. */
-@media (max-height: 500px) {
-    main:has(.withdraw-review) .wallet-frame-top ~ .mt-1 { display: none; }
-    .withdraw-review-description { max-height: 2.5em; }
-}
-
-@media (max-height: 480px) {
-    .withdraw-review-description { max-height: 1.25em; }
-}
-
 /* The shortest screens: the frame gives up half its outer padding and the
-   gaps around the top section and under the tab bar, and Request's card and
-   a withdrawal's review, which need the room most, a smaller balance. */
+   gaps around the top section and under the tab bar. */
 @media (max-height: 430px) {
     html { --wallet-frame-top-gap: 4px; }
     main:has(.wallet-frame-top) { padding-top: max(6px, env(safe-area-inset-top)); padding-bottom: max(6px, env(safe-area-inset-bottom)); }
     .wallet-frame-top { margin-bottom: var(--wallet-frame-top-gap) !important; }
     .wallet-frame-top ~ :last-child { margin-top: 4px; }
-    main:has(.withdraw-review) .wallet-frame-top { max-height: 30px; }
-    main:has(.withdraw-review) .wallet-balance > :first-child { --fit-max: 24; }
 }
 
 /* Request's card and a gift's take the smaller balance sooner, and under
@@ -317,14 +314,3 @@ body {
     font-size: clamp(14px, 14cqh, 20px);
 }
 
-@media (max-height: 600px) {
-    .withdraw-review-heading { height: 32px; }
-    .withdraw-review dl {
-        grid-auto-flow: column;
-        grid-template: auto auto / repeat(3, minmax(0, 1fr));
-        column-gap: 4px;
-        line-height: 1.15;
-    }
-    .withdraw-review dt { font-size: 11px; }
-    .withdraw-review dd { text-align: start; }
-}

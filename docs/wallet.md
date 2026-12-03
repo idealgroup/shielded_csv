@@ -2198,6 +2198,17 @@ the browser's saved review. A changed or refused route leaves the batch
 unpaid. The batch token is local wallet history metadata and does not enter
 a coin, sigil or signed request.
 
+Send to multiple recipients in the browser can list contacts and handles
+together, each with its own amount. One confirmation pays them in a fixed
+order. The tip list is saved in the browser first, after the wallet's
+balance and escrow room are checked again for the whole send. Then the
+contacts and addresses are paid in one ordinary payment (`pay`, a batch
+where there are several). Then the handles go as one `tip_many` list. If
+the payment is not made, the saved list is cleared and no tip is sent. If
+the tips fail after the payment went out, the list stays saved, to resume
+from the browser's tip list. The two calls are separate wallet operations,
+so a send can end with the payment made and the tips not.
+
 The service has two roles.
 
 **Registrar.** A wallet registers in two steps, so that nothing in a link

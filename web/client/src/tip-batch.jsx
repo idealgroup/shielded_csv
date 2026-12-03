@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { PressDepth } from "./components/interior/press-depth";
+import { SendWindowBar, useSendWindow } from "./send-window.jsx";
 import { MAX_TIP_RECIPIENTS, parseTipList, tipBatchTotal } from "./tip-batch.js";
 import { namesErrorMessage, noXAccount, tipProfile, tipState } from "./tips.js";
 
@@ -16,6 +17,10 @@ function deliveryLabel(route, row) {
   return "Awaiting delivery";
 }
 
+// A list of X handles tipped at once, each its own amount (this page
+// enters one, "Sats per person", for every handle). It opens on the list
+// saved in this browser (a send from Send to multiple recipients whose
+// tips are still to go), until it is sent or cleared.
 export function TipBatch({ names, onPaid, onActivity }) {
   const [text, setText] = useState("");
   const [amount, setAmount] = useState("");
@@ -31,6 +36,10 @@ export function TipBatch({ names, onPaid, onActivity }) {
   const [delivery, setDelivery] = useState([]);
   const { handles, invalid, overLimit } = parseTipList(text);
   const total = tipBatchTotal(handles.map(() => ({ amount })));
+  // Send tips opens the window (send-window.jsx): nothing is saved or sent
+  // until it reaches zero, and closing the list during it sends nothing.
+  const sendWindow = useSendWindow();
+  const counting = sendWindow.counting;
 
   useEffect(() => {
     let current = true;
@@ -99,14 +108,34 @@ export function TipBatch({ names, onPaid, onActivity }) {
     }
   }
 
-  async function send() {
+  function confirmSend() {
+    if (busy || sendWindow.active()) return;
+    setError("");
+    sendWindow.start(() => send(review));
+  }
+
+  // At zero a list not saved yet is checked again against the wallet's
+  // limits as they are now (`reviewed`, the review Send tips was pressed
+  // on), and refused with the reason the review gives.
+  async function send(reviewed) {
     setBusy("Sending tips…");
     setError("");
     let draft = saved;
     try {
       if (!draft) {
+        const limits = await names.batchLimits();
+        const refusal = tipBatchTotal(reviewed.recipients) > limits.balance
+          ? "Your balance is too low for this list."
+          : reviewed.recipients.filter(({ route }) => route === "escrow").length > limits.escrows
+            ? `This wallet has room for ${limits.escrows} more claimable tips.`
+            : "";
+        if (refusal) {
+          setReview({ ...reviewed, limits });
+          return;
+        }
+
         const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
-        draft = { id, recipients: review.recipients };
+        draft = { id, recipients: reviewed.recipients };
         await names.saveTipBatch(draft);
         setSaved(draft);
       }
@@ -239,12 +268,13 @@ export function TipBatch({ names, onPaid, onActivity }) {
           {limitError && <p role="alert" className="text-center">{limitError}</p>}
           {previousInstall && <p role="alert" className="text-center">This list was saved before the wallet was reinstalled. Check your payment history before creating a new list.</p>}
           <div className="flex flex-wrap gap-2">
-            {!ids.length && !previousInstall && (
-              <PressDepth onClick={send} disabled={!!busy || !!limitError || mustReview}>{saved ? "Resume send" : "Send tips"}</PressDepth>
+            {!ids.length && !previousInstall && (counting
+              ? <SendWindowBar left={sendWindow.left} onCancel={sendWindow.cancel} />
+              : <PressDepth onClick={confirmSend} disabled={!!busy || !!limitError || mustReview}>{saved ? "Resume send" : "Send tips"}</PressDepth>
             )}
             {ids.length > 0 && <PressDepth onClick={refreshDelivery} disabled={!!busy}>Refresh delivery</PressDepth>}
             {ids.length > 0 && <PressDepth onClick={onActivity} disabled={!!busy}>View Activity</PressDepth>}
-            <PressDepth onClick={leaveReview} disabled={!!busy}>{ids.length || previousInstall ? "Clear tip list" : "Edit and review"}</PressDepth>
+            <PressDepth onClick={leaveReview} disabled={!!busy || counting}>{ids.length || previousInstall ? "Clear tip list" : "Edit and review"}</PressDepth>
           </div>
         </>
       )}

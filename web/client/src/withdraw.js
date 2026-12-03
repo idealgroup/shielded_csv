@@ -712,14 +712,3 @@ export const withdrawalMemo = (withdrawal) => WITHDRAWAL_MEMOS[withdrawal.state]
 
 // What Send warns of a Bitcoin address the wallet has already withdrawn to.
 export const ADDRESS_USED_WARNING = "You already withdrew to this address. Payouts are public on Bitcoin, so the two can be linked.";
-
-// What Withdraw asks for when it has no destination: what this network
-// pays out to, Bitcoin through the bridge (`onchain`) and Lightning through
-// the Lightning payout service the bridge names (`lightning`). Withdraw
-// offers both or is not there; a rail's own page asks for that rail's alone.
-export const WITHDRAW_PROMPT = "Enter a Bitcoin address, Lightning invoice or Lightning address";
-export function withdrawPrompt({ onchain = true, lightning = true } = {}) {
-  if (onchain && !lightning) return "Enter a Bitcoin address";
-  if (lightning && !onchain) return "Enter a Lightning invoice or Lightning address";
-  return WITHDRAW_PROMPT;
-}
