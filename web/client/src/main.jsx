@@ -5215,7 +5215,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
                 />
               </div>
             ) : (
-              <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
+              <div className="no-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto">
       {introductions.map((intro) => (
         <div key={intro.mailbox} className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
           <PressDepth
@@ -5271,12 +5271,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
             }}
           />
         </div>
-      ) : !onPick && !onRequestPick && <button type="button" aria-label="Add contact" onClick={() => onPanel({ view: "add" })}
-        className={`flex w-full select-none items-center justify-center gap-1.5 py-3 outline-none focus-visible:bg-black/5 active:bg-black/5 dark:focus-visible:bg-white/10 dark:active:bg-white/10 border-b border-black dark:border-white ${!noMatches && !bottomDivider ? "border-t" : ""}`}
-        style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}>
-        <Icon path={ADD_ICON} className="size-[20px]" />
-        <span aria-hidden className={HINT}>Tap to add contact</span>
-      </button>}
+      ) : !onPick && !onRequestPick && <AddArea label="Add contact" divider={!noMatches && !bottomDivider} onClick={() => onPanel({ view: "add" })} />}
               </div>
             )}
           </Fade>
@@ -5380,6 +5375,22 @@ function ThemeSetting() {
   );
 }
 
+// The add at the end of a list (the contacts, the couriers): the whole
+// room the list leaves under its last row, 96 px at least, is one button,
+// its + in the middle of that room and its label under it, so a tap
+// anywhere there adds; a long list scrolls to it. `divider`: a line over
+// it, where the row above draws none.
+function AddArea({ label, divider = false, disabled = false, onClick }) {
+  return (
+    <button type="button" onClick={onClick} disabled={disabled}
+      className={`flex min-h-24 w-full flex-1 select-none flex-col items-center justify-center gap-1 outline-none focus-visible:bg-black/5 active:bg-black/5 disabled:opacity-50 dark:focus-visible:bg-white/10 dark:active:bg-white/10 ${divider ? "border-t border-black dark:border-white" : ""}`}
+      style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}>
+      <Icon path={ADD_ICON} className="size-6" />
+      <span className={HINT}>{label}</span>
+    </button>
+  );
+}
+
 // The couriers known to this browser, the current one inverted: this
 // network's, any added here, and none, when each payer hands the proof
 // over as a file, for Import. + under the last one opens the form to add
@@ -5430,7 +5441,7 @@ function CourierList({ courier, onPick, onAdd }) {
     );
   };
   return (
-    <div className={`no-scrollbar min-h-0 flex-1 overflow-y-auto ${box}`}>
+    <div className={`no-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto ${box}`}>
       {courier.standard && <Row value={courier.standard} title={hostOf(courier.standard)} hint="This network's" />}
       {others.map((c) => (
         <Row key={c} value={c} title={hostOf(c)} />
@@ -5449,10 +5460,7 @@ function CourierList({ courier, onPick, onAdd }) {
           />
         </div>
       ) : (
-        // A bare + whose tap reaches well below it, the box's width across.
-        <PressDepth depth={0} onClick={openAdd} disabled={busy} aria-label="Add a courier" wrapperClassName="w-full" className="h-20! w-full items-start! border-0! pt-3! font-normal!">
-          <Icon path={ADD_ICON} className="size-6" />
-        </PressDepth>
+        <AddArea label="Add courier" disabled={busy} onClick={openAdd} />
       )}
     </div>
   );

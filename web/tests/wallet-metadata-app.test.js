@@ -3291,7 +3291,7 @@ test("real App: on Activity the Contacts toggle shows the contact book and the g
     assert.ok(app.button("Request settings"), "the gear beside the balance");
     await app.click("Contacts");
     assert.ok(app.button("My contact") && app.button("Add contact"), "the contact book");
-    assert.equal(app.button("Add contact").textContent, "Tap to add contact", "+ says what it does, quietly");
+    assert.equal(app.button("Add contact").textContent, "Add contact", "+ says what it adds, under it");
     assert.equal(app.button("Contacts").getAttribute("aria-pressed"), "true", "the toggle is pressed while they show");
     await app.click("Contacts");
     assert.equal(app.button("Contacts").getAttribute("aria-pressed"), "false", "a second tap goes back to the history");
