@@ -342,8 +342,7 @@ test("real RequestPanel: the pad shows no balance, Any amount at ₿ 0, three bu
     for (const label of ["Show QR", "Copy the request link", "Ask a contact"]) assert.ok(app.button(label), label);
     for (const label of ["Show QR", "Copy the request link", "Ask a contact"]) assert.equal(app.button(label).getAttribute("data-depth"), "2", `${label} has Send's depth`);
     for (const label of ["Show QR", "Ask a contact"]) assert.doesNotMatch(app.button(label).className, /flex-col/, `${label}: the icon left of its label, as on Send`);
-    assert.match(app.button("Show QR").className, /dark:bg-white!/, "Show QR filled, as the selected tab");
-    assert.doesNotMatch(app.button("Ask a contact").className, /bg-white!/, "Ask not filled");
+    for (const label of ["Show QR", "Ask a contact"]) assert.doesNotMatch(app.button(label).className, /bg-white!/, `${label} not filled`);
     assert.match(app.button("Copy the request link").className, /w-11/, "Copy a key as wide as the nav bar's square buttons");
     assert.equal(app.button("Copy the request link").textContent.trim(), "", "its icon alone");
     assert.notEqual(app.host.querySelector('button[aria-label="7"]')?.getAttribute("data-depth"), "0", "the keypad's keys keep their depth");
