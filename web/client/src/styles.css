@@ -1,5 +1,8 @@
 @import "tailwindcss";
 
+/* Dark follows the `dark` class on <html> (theme.js: Light, Dark or System). */
+@custom-variant dark (&:where(.dark, .dark *));
+
 @source "../index.html";
 @source "../explorer.html";
 
@@ -36,10 +39,14 @@
     --font-sans: "Glass Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 
+html.dark {
+    color-scheme: dark;
+}
+
 html {
     --wallet-amount-top-padding: clamp(8px, calc(18dvh - 76px), 36px);
     --wallet-frame-top-gap: 8px;
-    color-scheme: light dark;
+    color-scheme: light;
     font-family: var(--font-sans);
     -webkit-tap-highlight-color: transparent;
     overscroll-behavior: none;
@@ -70,8 +77,8 @@ body {
         color: #000;
     }
 }
-@media (orientation: landscape) and (pointer: coarse) and (max-height: 520px) and (prefers-color-scheme: dark) {
-    body::before {
+@media (orientation: landscape) and (pointer: coarse) and (max-height: 520px) {
+    .dark body::before {
         background: #000;
         color: #fff;
     }

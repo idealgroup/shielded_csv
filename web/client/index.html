@@ -5,6 +5,13 @@
     <meta charset="utf-8">
     {{csp}}
     <title>Shielded CSV wallet</title>
+    <script>
+        // The appearance chosen in Settings (theme.js), before the first paint.
+        try {
+            var theme = localStorage.getItem("glass_theme");
+            if (theme === "dark" || (theme !== "light" && matchMedia("(prefers-color-scheme: dark)").matches)) document.documentElement.classList.add("dark");
+        } catch (e) {}
+    </script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
     <meta name="description" content="A private wallet for Shielded CSV coins">
     <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">

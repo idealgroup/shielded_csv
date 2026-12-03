@@ -80,6 +80,7 @@ async function harness({ preferredMode = "qr", shown = { request: "original", am
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
       if (name === "./lightning.js") return require("../client/src/lightning.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
+      if (name === "./theme.js") return { readTheme: () => "system", saveTheme: () => {}, watchSystemTheme: () => () => {} };
       if (name.includes("request-history")) return require("../client/src/request-history.js");
       if (name.includes("contact-book")) return require("../client/src/contact-book.js");
       if (name === "./wallet-view.js") return require("../client/src/wallet-view.js");

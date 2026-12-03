@@ -181,6 +181,7 @@ async function harness({ passWarnings = true, passWindow = true, props = {}, boo
       if (name === "./tips.js") return require("../client/src/tips.js");
       if (name === "./tip-batch.js") return require("../client/src/tip-batch.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
+      if (name === "./theme.js") return { readTheme: () => "system", saveTheme: () => {}, watchSystemTheme: () => () => {} };
       return {};
     },
   };
