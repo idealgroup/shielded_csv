@@ -13,7 +13,8 @@ export function useKeypadKeyboard(ref, onPress, allowDecimal) {
       if (!pad.isConnected || pad.closest('[inert], [aria-hidden="true"]')) return;
       if (document.querySelector('[aria-modal="true"], dialog[open]')) return;
       if (event.target.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="combobox"], [role="dialog"], [role="menu"]')) return;
-      const key = /^[0-9.]$/.test(event.key) ? event.key : event.key === "Backspace" || event.key === "Delete" ? "del" : null;
+      // A comma is the decimal point too, as many keyboards type it.
+      const key = /^[0-9.]$/.test(event.key) ? event.key : event.key === "," ? "." : event.key === "Backspace" || event.key === "Delete" ? "del" : null;
       if (key === null || (key === "." && !allowDecimal)) return;
       event.preventDefault();
       onPress(key);

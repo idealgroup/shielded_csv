@@ -973,7 +973,7 @@ test("real App: Request keeps its amount and ₿/$ across tabs, and every pad, S
     assert.equal(pressed("Currency: ₿"), "true", "₿ with nothing chosen yet");
     await app.click("Currency: $");
     assert.equal(app.stored.get("glass_currency"), JSON.stringify("usd"), "the choice kept in this browser");
-    await app.amountKey("1234");
+    await app.amountKey("12"); await app.amountKey("Decimal point"); await app.amountKey("34");
     assert.equal(app.shownAmount(), "$12.34");
     await app.click(tab("Activity"));
     assert.ok(!app.button("Currency: $"), "Request's pad is gone meanwhile");

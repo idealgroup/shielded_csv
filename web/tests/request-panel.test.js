@@ -482,6 +482,33 @@ test("real RequestPanel: Show QR puts the code over the whole screen under Reque
   } finally { await app.close(); }
 });
 
+// Dollars take a decimal point, once, and two digits after it, as on
+// upstream's pad: in ₿ there is no decimal point, its place left empty.
+test("real RequestPanel: in dollars the pad has a decimal point, used once, with two digits after it", async () => {
+  const app = await harness({ shown: null, price: 1_000_000, draft: { current: null } });
+  const top = app.host.querySelector("header");
+  try {
+    assert.equal(app.button("Decimal point"), undefined, "none in ₿");
+    await app.click("Currency: $");
+    await typeAmount(app.host, "Decimal point");
+    assert.match(top.textContent, /\$0\./, "a point on an empty pad is 0.");
+    await typeAmount(app.host, "0");
+    await typeAmount(app.host, "Decimal point");
+    await typeAmount(app.host, "7");
+    await typeAmount(app.host, "9");
+    assert.match(top.textContent, /\$0\.07/, "a second point and a third digit after it are refused");
+    await app.click("Show QR");
+    assert.equal(app.requests.at(-1)[0], 7, "7 cents is ₿ 7 at this price");
+    await app.closeCode();
+    await app.click("Currency: ₿");
+    assert.match(top.textContent, /₿ 7/);
+    await app.click("Currency: $");
+    assert.match(top.textContent, /\$0\.07/, "back in dollars, to the cent");
+    await typeAmount(app.host, "Delete"); await typeAmount(app.host, "Delete");
+    assert.match(top.textContent, /\$0\.(?!\d)/, "Delete takes the digits off one by one");
+  } finally { await app.close(); }
+});
+
 test("real RequestPanel: the pad's amount and ₿/$ survive its settings, Ask contact, its code, and another tab and back", async () => {
   const app = await harness({ shown: null, price: 100_000, draft: { current: null } });
   const top = app.host.querySelector("header");
@@ -489,7 +516,7 @@ test("real RequestPanel: the pad's amount and ₿/$ survive its settings, Ask co
   try {
     await app.click("Currency: $");
     assert.equal(app.stored.get("glass_currency"), JSON.stringify("usd"), "the choice kept in this browser");
-    await typeAmount(app.host, "1234");
+    await typeAmount(app.host, "12"); await typeAmount(app.host, "Decimal point"); await typeAmount(app.host, "34");
     assert.match(top.textContent, /\$12\.34/);
     await app.click("Request settings"); await app.click("Close settings");
     assert.match(top.textContent, /\$12\.34/, "through the settings");

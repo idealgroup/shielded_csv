@@ -10,7 +10,7 @@ globalThis.document = dom.window.document;
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const { createRoot } = await import("react-dom/client");
 
-async function harness() {
+async function harness({ decimal = false } = {}) {
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
@@ -21,7 +21,7 @@ async function harness() {
     useKeypadKeyboard(ref, (key) => {
       presses.push([name, key]);
       setValue(key === "del" ? value.slice(0, -1) : value + key);
-    });
+    }, decimal);
     return React.createElement("section", { inert: leaving },
       React.createElement("div", { ref, "data-pad": name }, value),
       React.createElement("button", null, "1"));
@@ -102,6 +102,19 @@ test("shortcuts, composition, handled events and confirmation keys stay untouche
     await app.key("1", {}, app.host);
     app.host.removeEventListener("keydown", handled);
     assert.deepEqual(app.presses, []);
+  } finally { await app.close(); }
+});
+
+// In dollars a point is typed with "." or ",", as keyboards type it.
+test("a pad in dollars takes a decimal point from . or ,", async () => {
+  const app = await harness({ decimal: true });
+  try {
+    await app.key("1");
+    assert.equal(await app.key(","), true);
+    await app.key("5");
+    assert.equal(await app.key("."), true);
+    assert.equal(app.value(), "1.5.", "the pad decides what a second point does");
+    assert.deepEqual(app.presses.map(([, key]) => key), ["1", ".", "5", "."]);
   } finally { await app.close(); }
 });
 

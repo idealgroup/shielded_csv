@@ -142,7 +142,7 @@ const WALLET_FALLBACK_POLL_MS = 60000;
 const NOTICE_MS = 5000;
 const PRICE_POLL_MS = 60000;
 const MAX_SATS_DIGITS = 10;
-const MAX_USD_CENTS_DIGITS = 9;
+const MAX_USD_WHOLE_DIGITS = 7;
 const QR_SIZE = 220;
 
 // Storage
@@ -306,15 +306,20 @@ function formatUsd(sats, price) {
   return "$" + ((sats / 1e8) * price).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
-function formatCurrencyCentsInput(value) {
-  const cents = parseInt(value) || 0;
-  return new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(cents / 100);
+// Dollars as typed on the pad ("12.5"), its decimal point and digits after
+// it shown as typed: "$12.5".
+function formatDollarInput(value) {
+  if (!value) return "$0.00";
+  const [whole, fraction] = value.split(".");
+  return "$" + Number(whole).toLocaleString("en-US") + (fraction === undefined ? "" : "." + fraction);
 }
 
-function formatUsdCentsEntryFromSats(sats, price) {
+// What the pad shows in dollars for an amount in ₿: to the cent, and
+// nothing under a cent.
+function dollarEntryFromSats(sats, price) {
   if (!sats || !price) return "";
   const cents = Math.round((sats / 1e8) * price * 100);
-  return cents ? String(cents) : "";
+  return !cents ? "" : cents % 100 ? (cents / 100).toFixed(2) : String(cents / 100);
 }
 
 function uiError(error, fallback = "Something went wrong") {
@@ -3918,7 +3923,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         <div ref={amount.scope} className="tabular-nums">
           <div ref={figure} className="inline-flex whitespace-nowrap text-[44px] font-semibold leading-none tracking-tight">
             <Swap id={amount.inUsd ? "usd" : "btc"}>
-              <Typed text={amount.inUsd ? formatCurrencyCentsInput(amount.amountStr) : formatBtc(sats)} />
+              <Typed text={amount.inUsd ? formatDollarInput(amount.amountStr) : formatBtc(sats)} />
             </Swap>
           </div>
         </div>
@@ -3950,7 +3955,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         </PressDepth>
         {price ? <CurrencyToggle amount={amount} className="shrink-0" /> : null}
       </div>
-      {padKeys && <Keypad onPress={pressAmount} />}
+      {padKeys && <Keypad onPress={pressAmount} decimal={amount.inUsd} />}
     </div>
   );
 
@@ -4297,7 +4302,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
             {status && <Notice>{status}</Notice>}
             <div inert={submitting || undefined} className="flex min-h-0 flex-1 flex-col">
               <AmountLine amount={amount} price={price} sub={amount.hit ? <Notice>Not enough balance</Notice> : amount.inUsd ? formatBtc(sats) : formatUsd(sats, price) || ""} />
-              {padKeys && <Keypad onPress={pressAmount} />}
+              {padKeys && <Keypad onPress={pressAmount} decimal={amount.inUsd} />}
             </div>
             <div className="shrink-0" inert={submitting || undefined}>
               {paymentTotal}
@@ -4587,19 +4592,32 @@ function useAmount({ price, initial = 0, restored = null, limit = () => false, f
     hitTimer.current = setTimeout(() => setHit(false), 1600);
     return shake();
   };
-  const satsFrom = (value, usd) => (usd ? (price ? Math.round(((parseInt(value) || 0) / 100 / price) * 1e8) : 0) : parseInt(value) || 0);
+  // In dollars the text is dollars, a decimal point and at most two digits
+  // after it ("12.5"), counted to the cent.
+  const satsFrom = (value, usd) => {
+    if (!usd) return parseInt(value) || 0;
+    const cents = Math.round(Number(value || 0) * 100);
+    return price ? Math.round((cents * 1e6) / price) : 0;
+  };
   const press = (key) => {
     if (fixed) return shake();
     if (key === "del") {
-      if ((parseInt(amountStr) || 0) === 0) return shake();
+      if (!amountStr) return shake();
       const value = amountStr.slice(0, -1);
       setAmountStr(value);
       setSats(satsFrom(value, inUsd));
       return;
     }
-    if (amountStr.length >= (inUsd ? MAX_USD_CENTS_DIGITS : MAX_SATS_DIGITS)) return;
+    // A decimal point, in dollars only, and once ("0." on an empty pad).
+    if (key === ".") {
+      if (!inUsd || amountStr.includes(".")) return shake();
+      return setAmountStr((amountStr || "0") + ".");
+    }
+    const [whole, fraction] = amountStr.split(".");
+    if (fraction !== undefined ? fraction.length >= 2 : whole.length >= (inUsd ? MAX_USD_WHOLE_DIGITS : MAX_SATS_DIGITS)) return;
     // No leading zeros: they would show as nothing and count as digits.
-    const value = (amountStr + key).replace(/^0+/, "");
+    const typed = fraction !== undefined ? amountStr + key : (whole + key).replace(/^0+(?=\d)/, "");
+    const value = !inUsd && typed === "0" ? "" : typed;
     const next = satsFrom(value, inUsd);
     if (limit(next)) return overLimit();
     setAmountStr(value);
@@ -4612,7 +4630,7 @@ function useAmount({ price, initial = 0, restored = null, limit = () => false, f
     if (remember) writeJson(CURRENCY_KEY, usd ? "usd" : "btc");
     setInUsd(usd);
     if (!usd) return setAmountStr(sats ? String(sats) : "");
-    const entry = formatUsdCentsEntryFromSats(sats, price);
+    const entry = dollarEntryFromSats(sats, price);
     setAmountStr(entry);
     if (!entry) setSats(0);
   };
@@ -4625,14 +4643,14 @@ function useAmount({ price, initial = 0, restored = null, limit = () => false, f
     const usd = readJson(CURRENCY_KEY, "btc") === "usd";
     // An amount already on the pad that is under a cent stays in ₿: in
     // dollars it would become 0 (`setCurrency`).
-    if (usd && sats && !formatUsdCentsEntryFromSats(sats, price)) return;
+    if (usd && sats && !dollarEntryFromSats(sats, price)) return;
     setCurrency(usd, false);
   }, [price]);
   // Put an amount in ₿ on the pad, or clear it with 0; `keepCurrency`
   // shows it in dollars where the pad is in dollars.
   const set = (value, keepCurrency = false) => {
     const usd = keepCurrency && inUsd && !!price;
-    setAmountStr(usd ? formatUsdCentsEntryFromSats(value, price) : value ? String(value) : "");
+    setAmountStr(usd ? dollarEntryFromSats(value, price) : value ? String(value) : "");
     setInUsd(usd);
     setSats(value);
   };
@@ -4664,7 +4682,7 @@ function AmountLine({ amount, price, side, sub }) {
       <div ref={amount.scope} className="min-w-0 flex-1 tabular-nums">
         <div ref={figure} className="inline-flex whitespace-nowrap text-[34px] font-semibold leading-tight tracking-tight">
           <Swap id={amount.inUsd ? "usd" : "btc"}>
-            <Typed text={amount.inUsd ? formatCurrencyCentsInput(amount.amountStr) : formatBtc(amount.sats)} />
+            <Typed text={amount.inUsd ? formatDollarInput(amount.amountStr) : formatBtc(amount.sats)} />
           </Swap>
         </div>
         {/* One line tall whether or not it has anything to say, so the figure never moves. */}
@@ -4678,23 +4696,24 @@ function AmountLine({ amount, price, side, sub }) {
   );
 }
 
-const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "", "0", "del"];
+const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "0", "del"];
 
-// Digits and delete, the keys 44 px tall wherever the pad shows.
-function Keypad({ onPress }) {
+// Digits and delete, the keys 44 px tall wherever the pad shows, and in
+// dollars (`decimal`) a decimal point left of 0, an empty place in ₿.
+function Keypad({ onPress, decimal = false }) {
   const pad = useRef(null);
-  useKeypadKeyboard(pad, onPress);
+  useKeypadKeyboard(pad, onPress, decimal);
   return (
     // The keys are 44 px tall, and give up height (to 28 px) before a short
     // screen would cut the pad or what stands under it.
     <div ref={pad} className="grid min-h-[136px] grid-cols-3 grid-rows-[repeat(4,minmax(28px,44px))] gap-2">
       {KEYS.map((key) =>
-        key ? (
+        key !== "." || decimal ? (
           <PressDepth
             key={key}
             // The keys alone stand this deep; every other button 2 px.
             depth={4}
-            aria-label={key === "del" ? "Delete" : key}
+            aria-label={key === "del" ? "Delete" : key === "." ? "Decimal point" : key}
             onClick={() => onPress(key)}
             wrapperClassName="h-full"
             className="h-full! w-full text-[20px]! font-normal"
@@ -5003,7 +5022,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, draf
       <div ref={amount.scope} className="tabular-nums">
         <div ref={figure} className="inline-flex whitespace-nowrap text-[44px] font-semibold leading-none tracking-tight">
           <Swap id={amount.inUsd ? "usd" : "btc"}>
-            <Typed text={amount.inUsd ? formatCurrencyCentsInput(amount.amountStr) : formatBtc(amount.sats)} />
+            <Typed text={amount.inUsd ? formatDollarInput(amount.amountStr) : formatBtc(amount.sats)} />
           </Swap>
         </div>
       </div>
@@ -5034,7 +5053,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, draf
                 </PressDepth>
                 {price ? <CurrencyToggle amount={amount} className="shrink-0" /> : null}
               </div>
-              <Keypad onPress={press} />
+              <Keypad onPress={press} decimal={amount.inUsd} />
               {picked ? (
                 <div className="grid shrink-0 grid-cols-2 gap-2">
                   <PressDepth onClick={back} aria-label="Back to the request page" wrapperClassName="w-full" className={TILE_BUTTON}>
