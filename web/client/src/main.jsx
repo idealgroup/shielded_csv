@@ -2986,8 +2986,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     show(i > at ? i - 1 : i, list);
   };
 
-  // Cancel (Withdraw's ×): every payment kept is dropped, and Send asks who
-  // to pay again.
+  // Cancel (Withdraw's ×, and Back under the pad): every payment kept is
+  // dropped, and Send asks who to pay again.
   const abort = () => show(0, [fresh()]);
 
   // Remove: the payment listed is dropped; the pad's own gives way to the
@@ -4020,9 +4020,10 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         )}
         {((shown === "amount" && giftReview) || (shown === "pad" && !inActivity)) && !settings && (
           // The pad at the pane's foot, by the thumb, as Request's (a short
-          // screen scrolls it, Tip on X's rows being tall); the extended view
-          // over the whole card.
-          <Slide key={shown} dir={side} className={`flex min-h-0 flex-1 flex-col gap-2 ${expanded ? "" : "no-scrollbar overflow-y-auto"}`}>
+          // screen scrolls it, Tip on X's rows being tall), the slide under
+          // it and Back last, which stays in view; the extended view over the
+          // whole card.
+          <Slide key={shown} dir={side} className="flex min-h-0 flex-1 flex-col gap-2">
             {expanded ? (
               <>
                 {shown === "pad" ? payees : giftPayee}
@@ -4030,8 +4031,11 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
               </>
             ) : (
               <>
-                {padPane}
-                {slideRow}
+                <div className="no-scrollbar flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto">
+                  {padPane}
+                  {slideRow}
+                </div>
+                <FootButton icon={CHEVRON_LEFT_ICON} label="Back to Send" disabled={submitting || giftFunding} onClick={giftReview ? closeGift : abort}>Back</FootButton>
               </>
             )}
           </Slide>
@@ -5031,9 +5035,9 @@ function Switch({ on, onClick, label, fit, children }) {
 
 // The pad's own button style, full width under a box (the settings, Request's
 // lists): Close, or Back one step.
-function FootButton({ icon, label, onClick, children }) {
+function FootButton({ icon, label, onClick, disabled, children }) {
   return (
-    <PressDepth onClick={onClick} aria-label={label} wrapperClassName="w-full shrink-0" className="h-12! w-full gap-2! text-[14px]! font-semibold!">
+    <PressDepth onClick={onClick} aria-label={label} disabled={disabled} wrapperClassName="w-full shrink-0" className="h-12! w-full gap-2! text-[14px]! font-semibold!">
       <Icon path={icon} className="size-[20px]" />
       {children}
     </PressDepth>

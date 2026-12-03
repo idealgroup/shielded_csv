@@ -2482,6 +2482,23 @@ test("Send: Contact lists the contacts with no + and Back under them, which goes
   } finally { await app.close(); }
 });
 
+test("Send: Back under the pad drops the payment and leaves no draft, and closes a gift the same way", async () => {
+  const app = await harness();
+  try {
+    await app.pay("Alice");
+    await app.amountKey("5");
+    assert.ok(app.draft.current, "the payment is a draft while it shows");
+    await app.click("Back to Send");
+    assert.ok(app.landing(), "back on the landing");
+    assert.equal(app.draft.current, null, "nothing kept for the next Send");
+    await app.click("Onboard");
+    await app.amountKey("3");
+    await app.click("Back to Send");
+    assert.ok(app.landing(), "Back closes the gift too");
+    assert.equal(app.sent.length, 0);
+  } finally { await app.close(); }
+});
+
 test("Send: an empty contact book says so where the contacts would be", async () => {
   const app = await harness({ book: { contacts: [], introductions: [] } });
   try {
