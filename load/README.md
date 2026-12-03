@@ -122,8 +122,10 @@ explorer `/blocks`) ten times a second, a vRPC range proof from the oldest
 root ten times a second, a valid sigil submission twice a second, and five
 times a second a 1 KiB delivery to its own mailbox followed by the signed
 list, fetch and delete (which bounds `--duration` to 200 s: past that the
-canary's posts spend the courier's daily budget for its mailbox). A run in
-which no attack connection opened fails. A timeline line every five seconds shows the
+canary's posts spend the courier's daily budget for its mailbox). Attackers
+start two seconds after the canary, so an attack needs `--conns` of at least 1
+and `--duration` over 2 s. A run fails when no attack connection opened, the
+canary recorded no samples, or an attack recorded no requests. A timeline line every five seconds shows the
 attack's rate and each canary route's p99 and failures; the final table
 gives every route's count, failures, p50/p95/p99/max and status codes. The
 run exits 1 when a canary route fails more than `--canary-err` (1%) of its

@@ -13,7 +13,8 @@
 //! Prints a timeline every five seconds and a table per route at the end;
 //! `--out` writes the table as JSON. Exits 1 when a canary route fails more
 //! than `--canary-err` of its requests or its p99 exceeds `--canary-p99-ms`,
-//! so a flood that harms legitimate clients fails the run. Valid sigils come
+//! so a flood that harms legitimate clients fails the run, and when the
+//! canary or the attack recorded nothing. Valid sigils come
 //! from `load_data`'s `sigils.json` (`--data`); see `load/README.md`.
 
 use std::collections::BTreeMap;
@@ -971,6 +972,9 @@ async fn roots(args: &Args, http: &reqwest::Client) -> Option<(String, String)> 
     (roots.len() >= 2).then(|| (roots[roots.len() - 1].to_string(), roots[0].to_string()))
 }
 
+/// The canary's first rounds before the flood, so its baseline is in the table.
+const CANARY_LEAD: Duration = Duration::from_secs(2);
+
 fn report(stats: &Stats, args: &Args) -> bool {
     let routes = stats.routes.lock().unwrap();
     let mut healthy = true;
@@ -1022,7 +1026,32 @@ fn report(stats: &Stats, args: &Args) -> bool {
     if unreached {
         eprintln!("the attack reached no server: check --base and the service URLs");
     }
-    healthy && !unreached && !stats.unrun.load(Ordering::Relaxed)
+    // A run that recorded nothing measured nothing: the canary must have
+    // sampled the services, and an attack must have sent something.
+    let recorded = |prefix: &str| {
+        routes
+            .iter()
+            .any(|(name, route)| name.starts_with(prefix) && !route.outcomes.is_empty())
+    };
+    let unsampled = runs_canary(args.scenario) && !recorded("canary ");
+    if unsampled {
+        eprintln!("the canary recorded no samples: check --duration");
+    }
+    let idle = is_attack(args.scenario) && !recorded("attack ");
+    if idle {
+        eprintln!("the attack recorded no requests: check --conns and --duration");
+    }
+    healthy && !unreached && !unsampled && !idle && !stats.unrun.load(Ordering::Relaxed)
+}
+
+/// Whether `scenario` runs the canary: every one but `seed` and `users`.
+fn runs_canary(scenario: Scenario) -> bool {
+    !matches!(scenario, Scenario::Seed | Scenario::Users)
+}
+
+/// Whether `scenario` runs attackers beside the canary.
+fn is_attack(scenario: Scenario) -> bool {
+    runs_canary(scenario) && scenario != Scenario::Baseline
 }
 
 #[tokio::main]
@@ -1035,6 +1064,16 @@ async fn main() -> anyhow::Result<()> {
     anyhow::ensure!(
         matches!(args.scenario, Scenario::Seed | Scenario::Users) || args.duration <= 200,
         "--duration is at most 200 s: the canary's courier posts would spend their daily budget"
+    );
+    // Attackers start after the canary's lead, so a shorter run sends nothing.
+    anyhow::ensure!(
+        !is_attack(args.scenario) || (args.conns > 0 && args.duration > CANARY_LEAD.as_secs()),
+        "an attack needs --conns of 1 or more and --duration over {} s",
+        CANARY_LEAD.as_secs()
+    );
+    anyhow::ensure!(
+        !runs_canary(args.scenario) || args.duration > 0,
+        "--duration must be 1 s or more"
     );
     if let Some(base) = args.base.clone() {
         let base = base.trim_end_matches('/');
@@ -1145,8 +1184,7 @@ async fn main() -> anyhow::Result<()> {
         tokio::spawn(canary(ctx.clone(), until)),
         tokio::spawn(timeline(ctx.clone(), start, until)),
     ];
-    // The canary's first rounds before the flood, so its baseline is in the table.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::sleep(CANARY_LEAD).await;
     for n in 0..ctx.args.conns {
         tasks.push(tokio::spawn(attack(ctx.clone(), n, until)));
     }
@@ -1157,7 +1195,7 @@ async fn main() -> anyhow::Result<()> {
     if !healthy {
         eprintln!(
             "a canary route degraded beyond --canary-p99-ms / --canary-err, \
-             or the attack could not run"
+             or the run could not measure the attack"
         );
         std::process::exit(1);
     }
