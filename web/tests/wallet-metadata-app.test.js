@@ -4056,13 +4056,13 @@ test("real App: Request's Ask contact asks with no step between, Activity shows 
     assert.doesNotMatch(app.host.textContent, /Balance/, "Request shows no balance");
     assert.equal(app.button("No open requests").disabled, true);
     await app.amountKey("5");
-    await app.click("Ask contact");
+    await app.click("Ask a contact");
     assert.ok(!app.button("Ask Faucet") && !app.button("Add contact"), "the contacts alone");
     await app.click("Ask Alice");
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "sendRequest").args), '[1,5,""]', "asked at once, for the pad's amount");
     await app.settle(() => {});
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 500)); await tick(); });
-    assert.ok(app.button("Request settings") && !app.button("Ask contact"), "then Activity");
+    assert.ok(app.button("Request settings") && !app.button("Ask a contact"), "then Activity");
     assert.match(app.host.textContent, /You asked Alice/);
     await requestTab(app);
     await app.click("One open request");
