@@ -473,7 +473,7 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
         WalletHome: ({ balance, activity, banner, children, onSend, onReceive, onGetCoins, onActivity }) => React.createElement("section", null,
           React.createElement("p", { "data-balance": "" }, `Balance ${balance}`),
           React.createElement("button", { onClick: onSend }, "Send"),
-          React.createElement("button", { onClick: onReceive }, "Receive"),
+          React.createElement("button", { onClick: onReceive }, "Request"),
           onGetCoins && React.createElement("button", { onClick: onGetCoins }, "Get coins"),
           React.createElement("button", { onClick: onActivity }, "View activity"),
           banner, activity ?? "No activity yet", children),
@@ -636,12 +636,12 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
   return app;
 }
 
-test("real App: Home opens with the balance, Send, Receive and an Activity preview", async () => {
+test("real App: Home opens with the balance, Send, Request and an Activity preview", async () => {
   const app = await harness({ openActivity: false });
   try {
     assert.ok(app.host.querySelector("[data-balance]"));
     assert.match(app.host.textContent, /No activity yet/);
-    assert.ok(app.button("Receive"));
+    assert.ok(app.button("Request"));
     assert.ok(app.button("Send"));
     assert.equal(app.button("Get coins"), undefined, "the faucet link only appears on supported networks");
     await app.click("View activity");
@@ -913,13 +913,13 @@ test("real App: polls an existing Lightning payment with new payouts disabled", 
   } finally { await app.close(); }
 });
 
-test("real App: Copy reuses the QR request and zero returns to Any amount", async () => {
+test("real App: Copy reuses the QR request and zero returns to any amount", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   try {
     await app.activate("wallet-a");
     await app.click("Request");
     assert.equal(app.host.querySelector("textarea"), null);
-    assert.match(app.host.textContent, /Any amount/);
+    assert.equal(app.host.querySelector('output[aria-label="Amount"]').textContent, "any amount");
     await app.click("Copy link");
     const any = app.copied.at(-1);
     assert.match(any, /any-wallet-a/);
@@ -3208,8 +3208,9 @@ test("real App: a contact's actions are the same on every tab, and Activity's Re
     await app.click("Alice");
     for (const action of ["Send to Alice", "Request from Alice", "Edit Alice"]) assert.ok(app.button(action), action);
     await app.click("Request from Alice");
-    assert.ok(app.button("Ask Alice"), "Request opens on the pad for Alice");
-    await app.amountKey("5"); await app.click("Ask Alice");
+    assert.ok(app.host.querySelector('[aria-label="Number pad"]'), "Request opens on the pad for Alice");
+    assert.equal(app.host.querySelector('output[aria-label="From"]').textContent, "Alice");
+    await app.amountKey("5"); await app.click("Done"); await app.click("Ask Alice");
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "sendRequest").args), '[1,5,""]');
     await app.click("Activity"); await app.click("Contacts");
     await app.click("Faucet");
@@ -3539,15 +3540,15 @@ test("real App: a name form in the history is focused in the tap that opens it",
   } finally { await app.close(); }
 });
 
-test("real App: only the bottom navigation opens wallet Settings from Receive", async () => {
+test("real App: only the bottom navigation opens wallet Settings from Request", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   try {
     await app.activate("wallet-a");
     await app.click("Home");
-    await app.click("Receive");
-    assert.equal(app.host.querySelector("h1").textContent, "Receive");
+    await app.click("Request");
+    assert.equal(app.host.querySelector("h1").textContent, "Request");
     assert.ok(app.button("Copy link"));
-    assert.ok(app.button("Ask a contact"));
+    assert.ok(app.button("Choose a contact to ask"));
     assert.equal(app.button("Request settings"), undefined);
     assert.equal(app.button("Hold for backup"), undefined);
     const settings = [...app.host.querySelectorAll("button")].filter(button => button.textContent === "Settings");
@@ -3561,7 +3562,7 @@ test("real App: only the bottom navigation opens wallet Settings from Receive", 
   } finally { await app.close(); }
 });
 
-test("real App: Settings can add a courier, and Receive uses the updated request", async () => {
+test("real App: Settings can add a courier, and Request uses the updated request", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   let courier = app.wallet.courier();
   app.wallet.courier = () => courier;
@@ -3573,7 +3574,7 @@ test("real App: Settings can add a courier, and Receive uses the updated request
   try {
     await app.activate("wallet-a");
     await app.click("Home");
-    await app.click("Receive");
+    await app.click("Request");
     await app.click("Copy link");
     assert.match(app.copied.at(-1), /any-wallet-a$/);
     await app.click("Settings");
@@ -3600,7 +3601,7 @@ test("real App: Settings can add a courier, and Receive uses the updated request
     await app.click("Close courier settings");
     assert.ok(app.button("Hold for backup"));
     await app.click("Home");
-    await app.click("Receive");
+    await app.click("Request");
     await app.click("Copy link");
     assert.match(app.copied.at(-1), /any-wallet-a-at-other\.test$/);
   } finally { await app.close(); }
@@ -3918,7 +3919,7 @@ test("real App: a request is sent to a contact and taken back", async () => {
     await app.activate("wallet-a");
     await app.click("Request"); await app.click("Add amount"); await app.amountKey("5");
     await app.click("Done");
-    await app.click("Ask a contact");
+    await app.click("Choose a contact to ask");
     await app.click("Alice");
     await app.click("Ask Alice");
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "sendRequest").args), '[1,5,""]');
@@ -3961,7 +3962,7 @@ test("real App: Ask Alice, picked before another copy of the wallet replaced thi
   try {
     await contactsMode(app);
     await app.click("Alice"); await app.click("Request from Alice");
-    await app.amountKey("5");
+    await app.amountKey("5"); await app.click("Done");
     // Another tab restores an older backup of the same words, where contact
     // 1 is Bob, and Ask Alice is pressed before this tab has read it: the
     // wallet refuses it.
@@ -3970,10 +3971,10 @@ test("real App: Ask Alice, picked before another copy of the wallet replaced thi
     await app.click("Ask Alice");
     assert.equal(app.contactCalls.some(c => c.name === "sendRequest"), false, "Bob is not asked");
     assert.deepEqual(refusedCalls(app), ["sendRequest"]);
-    // Once read, the screen is the other copy's: the pad that named Alice
+    // Once read, the screen is the other copy's: the card that named Alice
     // is gone, and nothing it held can be asked again.
     await app.emit();
-    assert.equal(Boolean(app.button("Ask Alice")), false, "the pad is retired with the copy it was read from");
+    assert.equal(Boolean(app.button("Ask Alice")), false, "the card is retired with the copy it was read from");
     assert.equal(app.contactCalls.some(c => c.name === "sendRequest"), false);
   } finally { await app.close(); }
 });

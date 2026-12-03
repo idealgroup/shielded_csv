@@ -109,12 +109,12 @@ body {
     padding-bottom: clamp(0px, calc(16dvh - 72px), 16px);
 }
 
-/* Center the balance from the title row to the first request control. */
-.wallet-receive-balance {
+/* Center the balance from the title row to the first control under it. */
+.wallet-titled-balance {
     bottom: calc(0px - var(--wallet-frame-top-gap) - var(--wallet-amount-top-padding));
 }
 
-.wallet-receive-balance .wallet-balance {
+.wallet-titled-balance .wallet-balance {
     padding-bottom: 0;
 }
 
@@ -158,9 +158,11 @@ body {
     max-width: 45%;
 }
 
+/* Request's address book takes the code's place in its card, under a rule. */
 [data-request-card] .wallet-contact-picker {
     flex: 1;
     margin-block: 0;
+    border-top: 1px solid currentColor;
 }
 
 .wallet-card-action {
@@ -197,8 +199,8 @@ body {
 }
 
 /* Request's card takes it sooner: its code is only drawn at a size a camera
-   can read (`QR_MIN`), with room left for a saved request's memo, and its
-   picker takes the code's margins. A funded gift's card takes it too. */
+   can read (`QR_MIN`), with room left for a saved request's memo. A funded
+   gift's card takes it too. */
 @media (max-height: 600px) {
     main:has(.gift-qr) .wallet-frame-top { max-height: 42px; }
     main:has(.gift-qr) .wallet-balance { flex-direction: row; gap: 8px; }
@@ -209,20 +211,16 @@ body {
     main:has([data-request-card]) .wallet-frame-top { max-height: 42px; }
     main:has([data-request-card]) .wallet-balance { flex-direction: row; gap: 8px; }
     main:has([data-request-card]) .wallet-balance > :first-child { --fit-max: 32; }
-    [data-request-card] > :has(> .wallet-contact-picker) { padding-block: 4px !important; }
-    [data-request-card] > .wallet-qr-panel:not(:has(> .wallet-contact-picker, > .wallet-keypad-slot)) { padding-block: 8px 4px !important; }
+    [data-request-card] > .wallet-qr-panel:not(:has(> .wallet-keypad-slot)) { padding-block: 8px 4px !important; }
 }
 
-@media (max-height: 445px) {
-    .wallet-amount-top:has(.wallet-contact-picker) .wallet-amount-sub { display: none; }
-}
-
-/* Shorter still, the picker takes the amount's room too: the pane is the
-   picker until a contact is chosen or it is closed. */
+/* Shorter still, the address book takes the sentence's room too: the card
+   is the address book until a contact is chosen or it is closed. */
 @media (max-height: 419px) {
     main:has([data-request-card] .wallet-contact-picker) { --wallet-amount-top-padding: 0px; }
     .wallet-amount-top:has(.wallet-contact-picker) .wallet-send-amount,
     [data-request-card]:has(.wallet-contact-picker) > .wallet-amount-top { display: none; }
+    [data-request-card] .wallet-contact-picker { border-top: 0; }
 }
 
 /* Shorter, the code also takes the line under the amount, the rest of its
@@ -238,8 +236,9 @@ body {
 
     [data-request-card] .wallet-amount-sub { display: none; }
     main:has([data-request-card]) { --wallet-amount-top-padding: 4px; }
-    [data-request-card] > .wallet-qr-panel:not(:has(> .wallet-contact-picker, > .wallet-keypad-slot)) { padding-block: 2px !important; }
-    [data-request-card] > .wallet-qr-panel:not(:has(> .wallet-contact-picker, > .wallet-keypad-slot)) > :last-child { height: 24px !important; }
+    [data-request-card] > .wallet-qr-panel:not(:has(> .wallet-keypad-slot)) { padding-block: 2px !important; }
+    [data-request-card] > .wallet-qr-panel:not(:has(> .wallet-keypad-slot)) > :last-child { height: 24px !important; }
+    [data-request-card] .request-ask { height: 24px !important; }
 }
 
 /* A withdrawal's review, in Activity's card under its heading, has the

@@ -1177,12 +1177,12 @@ function QrTile({ text, label, disabled, onClick, min = 64 }) {
 
 // The bottom inset uses part of the top padding so the code and its
 // actions can sit higher without changing the room available to the code.
-function QrPanel({ text, label, disabled, onClick, children, bottomInset = 0, picker, keypad, min }) {
+function QrPanel({ text, label, disabled, onClick, children, bottomInset = 0, keypad, min }) {
   return (
     <div className="wallet-qr-panel flex min-h-0 flex-1 flex-col" style={{ padding: `${keypad ? 4 : CARD_PAD - bottomInset}px ${CARD_PAD}px ${keypad ? 4 : bottomInset}px` }}>
-      {picker || (keypad
+      {keypad
         ? <div className="wallet-keypad-slot">{keypad}</div>
-        : <QrTile text={text} label={label} disabled={disabled} onClick={onClick} min={min} />)}
+        : <QrTile text={text} label={label} disabled={disabled} onClick={onClick} min={min} />}
       <div className="flex shrink-0 items-center justify-center gap-3 whitespace-nowrap text-[12px]" style={{ height: CARD_PAD }}>
         {children}
       </div>
@@ -1821,7 +1821,9 @@ function undecideSendDraft(saved) {
 // Send's refusal once the wallet it was opened for is no longer the one open.
 const SEND_WALLET_REPLACED = "This wallet was replaced: close Send and review the payment again";
 // The code shares or copies the request. Older requests can carry a saved message.
-function QrCard({ uri: current, memo, message, heading, editor, pad, canShare, copied, onHandOut, onCopy, renderContacts, onPick, choosing, onChoose, onCancel }) {
+// `cover` (the address book) takes the code's place; `ask` (Ask for a chosen
+// contact) sits beside Copy link under it.
+function QrCard({ uri: current, memo, message, heading, editor, pad, cover, ask, canShare, copied, onHandOut, onCopy }) {
   // A card fading out keeps the request it last rendered: no code to scan.
   const uri = useIsPresent() ? current : "";
   const box = useBox();
@@ -1829,17 +1831,20 @@ function QrCard({ uri: current, memo, message, heading, editor, pad, canShare, c
     <div data-request-card className={`flex min-h-0 flex-1 flex-col overflow-hidden ${box}`}>
       {heading}
       {message}
-      <QrPanel text={uri} label={canShare ? "Share the request" : "Copy the request"}
-        disabled={!uri || !!editor} onClick={onHandOut} bottomInset={16} min={QR_MIN}
-        picker={choosing && <InlineContactPicker onClose={onCancel}>{filter => renderContacts(filter, onPick)}</InlineContactPicker>}
-        keypad={pad}>
-        {editor || <>
-          <TextAction icon={copied ? CHECK_ICON : COPY_ICON} onClick={onCopy} disabled={!uri}>
-            {copied ? "Copied" : "Copy link"}
-          </TextAction>
-          <TextAction icon={PERSON_ICON} onClick={choosing ? onCancel : onChoose}>Ask a contact</TextAction>
-        </>}
-      </QrPanel>
+      {cover || (
+        <QrPanel text={uri} label={canShare ? "Share the request" : "Copy the request"}
+          disabled={!uri || !!editor} onClick={onHandOut} bottomInset={16} min={QR_MIN}
+          keypad={pad}>
+          {editor || (
+            <>
+              <TextAction icon={copied ? CHECK_ICON : COPY_ICON} onClick={onCopy} disabled={!uri}>
+                {copied ? "Copied" : "Copy link"}
+              </TextAction>
+              {ask}
+            </>
+          )}
+        </QrPanel>
+      )}
       {memo && <p className="request-memo shrink-0 border-t border-black px-3 py-2 text-[13px] dark:border-white">{memo}</p>}
     </div>
   );
@@ -1942,7 +1947,8 @@ function WithdrawalPrivacy({ rail }) {
   );
 }
 
-function InlineContactPicker({ onClose, showClose = true, children }) {
+// Request's address book: a filter over the rows (`children`, given it).
+function InlineContactPicker({ children }) {
   const [query, setQuery] = useState("");
   return (
     <div className="wallet-contact-picker my-2 flex min-h-0 w-full flex-col overflow-hidden">
@@ -1953,12 +1959,9 @@ function InlineContactPicker({ onClose, showClose = true, children }) {
             if (event.key === "Enter" && !event.nativeEvent.isComposing) {
               event.preventDefault();
               event.currentTarget.blur();
-            } else if (event.key === "Escape") {
-              onClose();
             }
           }}
           className="h-8 min-w-0 flex-1 bg-transparent text-[13px]" />
-        {showClose && <FlatClose label="Close contact picker" onClick={onClose} />}
       </div>
       {children(query.trim().toLowerCase())}
     </div>
@@ -4511,7 +4514,28 @@ function AmountLine({ amount, price, sub, large = false, centered = false }) {
 // Share or Copy sits in the bottom one.
 const CARD_PAD = 36;
 
-export function RequestPanel({ request, shown, checked = null, book, price, balance = null, header, onFull, foot, initialMode, contact = null, onFoot, onCreate, onReveal = async () => {}, onShow, actions, onAsk, onPay, faucet, viewRef, closeRef }) {
+// A blank in Request's sentence, "Ask [amount] from [contact]": its value,
+// or, dimmed, what it means left blank. A tap opens what fills it in the
+// card under the sentence; `open` marks the blank whose filling is on show.
+// `clear`: a control at its end that empties it.
+function AskBlank({ label, open, onOpen, clear, children }) {
+  return (
+    <div className={`relative flex h-9 min-w-24 max-w-44 items-center gap-1 rounded-lg border border-current px-2 ${open ? "shadow-[inset_0_0_0_1px_currentColor]" : ""}`}>
+      <button type="button" aria-label={label} aria-expanded={open} onClick={onOpen} className="absolute inset-0 rounded-lg" />
+      <span className="pointer-events-none relative flex min-w-0 flex-1 items-baseline justify-center gap-1 whitespace-nowrap">{children}</span>
+      {clear && <span className="relative shrink-0">{clear}</span>}
+    </div>
+  );
+}
+
+// Request: one sentence over the card, "Ask [amount] from [contact]", both
+// blank at first: any amount, from anyone. The card under it shows the code
+// of the request for the amount entered with Copy link under it, and, once a
+// contact is chosen, Ask <name> beside Copy link, for that same amount; the
+// number pad while the amount is being entered; the address book while a
+// contact is being chosen. The frame's × steps back: from the pad or the
+// address book to the card, and from the card it closes Request.
+export function RequestPanel({ request, shown, checked = null, book, price, balance = null, header, contact = null, onCreate, onReveal = async () => {}, onShow, actions, onAsk, viewRef, closeRef }) {
   const present = useIsPresent();
   const active = useRef(false);
   useLayoutEffect(() => {
@@ -4521,19 +4545,22 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
   const setShown = (entry) => {
     if (active.current) onShow(entry?.request ?? null);
   };
-  const [mode, setMode] = useState(initialMode ?? "qr");
+  // What the card shows under the sentence: "show" (the code, with Ask for
+  // a chosen contact), "pad" or "book" (the address book). One asked from
+  // another tab (`contact`) opens on the pad, its amount still to enter.
   const [view, setViewState] = useState(contact ? "pad" : "show");
-  const page = useRef({ mode, view });
-  page.current.mode = mode;
+  // The contact the sentence names, asked by Ask <name>; the code asks
+  // anyone either way.
+  const [picked, setPicked] = useState(contact);
+  const page = useRef({ view, picked });
+  page.current.picked = picked;
   const setView = (next) => {
     page.current.view = next;
     setViewState(next);
   };
-  // The contact picked in contacts mode, on the pad, or the one another
-  // tab's contacts card asked (`contact`).
-  const [picked, setPicked] = useState(contact);
   const current = shown ? shown.request : request;
-  if (viewRef) viewRef.current = { view, mode };
+  // `mode` "qr": the code is the request on show whenever the card shows it.
+  if (viewRef) viewRef.current = { view, mode: "qr" };
   const { copy, status } = useCopyToClipboard();
   const share = async () => {
     try {
@@ -4574,7 +4601,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
     amount.enter(text);
   };
   // What the code asks while the wallet makes the request for it: shown
-  // at once, in the tag, with the placeholder in place of the code.
+  // at once, in the sentence, with the placeholder in place of the code.
   const [taking, setTaking] = useState(null);
   const takeVersion = useRef(0);
   const [error, setError] = useState("");
@@ -4592,15 +4619,16 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
   const askedAmount = taking?.amount ?? shown?.amount ?? 0;
   const askedMemo = taking ? "" : shown?.memo ?? "";
   const sameTerms = amount.sats === askedAmount;
-  const onPad = present && view === "pad" && !picked;
-  const offersLink = view === "show" && (mode === "qr" || mode === "pick");
-  const displayedAmount = view === "show" && mode !== "contacts" && !sameTerms ? {
+  // The code is on show: the sentence says what it asks, whatever was
+  // typed on the pad and left without Done.
+  const onCode = view === "show";
+  const displayedAmount = onCode && !sameTerms ? {
     ...amount,
     sats: askedAmount,
-    amountStr: amount.inUsd ? dollarEntryFromSats(askedAmount, price) : String(askedAmount),
+    amountStr: !askedAmount ? "" : amount.inUsd ? dollarEntryFromSats(askedAmount, price) : String(askedAmount),
   } : amount;
-  const savedNote = onPad && sameTerms ? askedMemo : "";
-  const offered = useOffered(uri && offersLink ? uri : "", checked);
+  const savedNote = view === "pad" && sameTerms ? askedMemo : "";
+  const offered = useOffered(uri && onCode ? uri : "", checked);
   const copyCurrent = () => {
     if (uri) handOut(current, offered, (check) => copy(uri, offered, check));
   };
@@ -4609,19 +4637,27 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
     else copyCurrent();
   };
   const openPad = () => {
-    if (mode !== "contacts" && !sameTerms) amount.set(askedAmount, true);
-    setPicked(null);
-    setError("");
-    setMode("qr");
-    setView("pad");
-  };
-  const pickContact = (person) => {
-    setPicked({ ...person, view: book.view });
+    if (onCode && !sameTerms) amount.set(askedAmount, true);
     setError("");
     setView("pad");
   };
+  // Back from the pad to the card: the code keeps what it asks, and so does
+  // Ask <name>.
+  const closePad = () => {
+    amount.set(askedAmount, true);
+    setView("show");
+  };
+  const openBook = () => {
+    people.setPanel({ view: "list" });
+    setError("");
+    setView("book");
+  };
+  // Back from the address book: to the pad when it holds an amount the code
+  // does not ask yet, otherwise to the card.
+  const closeBook = () => setView(!sameTerms ? "pad" : "show");
+  // The card again, its code the request for the amount entered: made now
+  // where the code asks another amount.
   const openRequest = () => {
-    setMode("qr");
     setView("show");
     setError("");
     if (sameTerms) return;
@@ -4631,191 +4667,142 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
       .catch((e) => {
         if (takeVersion.current !== version) return;
         setError(uiError(e, "Could not save request"));
-        if (page.current.view === "show" && page.current.mode === "qr") setView("pad");
+        if (page.current.view === "show") setView("pad");
       })
       .finally(() => {
         if (takeVersion.current === version) setTaking(null);
       });
+  };
+  // Choosing a contact keeps the amount entered and shows the card, its code
+  // the request for that amount, as Done does; the pad opens only from the
+  // amount's blank.
+  const pickContact = (person) => {
+    const next = { ...person, view: book.view };
+    page.current.picked = next;
+    setPicked(next);
+    openRequest();
+  };
+  // The contact's blank emptied: the code stays, for the amount entered,
+  // without Ask <name>.
+  const clearContact = () => {
+    page.current.picked = null;
+    setPicked(null);
+    if (view === "pad") setError("");
+    else openRequest();
   };
   const [busy, setBusy] = useState(false);
   const askContact = async () => {
     setBusy(true);
     setError("");
     try {
-      await onAsk(picked, amount.sats, "");
+      await onAsk(picked, askedAmount, "");
       setAsked(true);
     } catch (e) {
       setError(uiError(e, `Could not ask ${picked.name}`));
     }
     setBusy(false);
   };
-  const showContacts = () => {
-    setPicked(null);
-    setError("");
-    setMode("contacts");
-    people.setPanel({ view: "list" });
-    setView("show");
-  };
   // Contact details use the same contact book as the Contacts tab.
   const people = usePeople(book.view);
-  const backFromContact = () => {
-    setPicked(null);
-    setMode("pick");
-    setView("show");
-  };
   useLayoutEffect(() => {
     if (!closeRef || !present) return;
-    const back = picked && !contact ? backFromContact
-      : view === "pad" && !picked ? () => { amount.set(askedAmount, true); setView("show"); }
-      : view === "show" && people.panel.view !== "list" ? () => people.setPanel({ view: "list" })
-      : view === "show" && mode !== "qr" ? () => setMode("qr") : null;
+    const back = view === "book" && people.panel.view !== "list" ? () => people.setPanel({ view: "list" })
+      : view === "book" ? closeBook
+      : view === "pad" ? closePad
+      : null;
     closeRef.current = back;
     return () => { if (closeRef.current === back) closeRef.current = null; };
   });
-  // Where the network has a faucet it is a row of its own, not the contact
-  // kept for the address it pays: first while it has something to pay.
-  const welcomedAgo = faucet?.welcomed ? timeAgo(faucet.welcomed) : "";
-  const faucetRow = faucet ? { first: faucetPays(faucet), line: faucetLine({ ...faucet, welcomedAgo }) } : null;
 
-  const backToQr = view === "show" && mode === "contacts";
-  const hasFoot = !!picked || backToQr;
-  useLayoutEffect(() => { onFoot?.(hasFoot); }, [hasFoot, onFoot]);
-
-  const field = picked ? (
-      <FloatingLabelInput
-        label="Request from"
-        value={picked.name}
-        readOnly
-        hintRow={false}
-        trailing={
-          <PressDepth depth={2} aria-label="Choose another contact" onClick={showContacts} className="h-6! w-6! px-0!">
-            <Icon path={CLOSE_ICON} className="size-[12px]" />
-          </PressDepth>
-        }
-        className="min-w-0 flex-1"
-      />
-    ) : null;
-  const amountLine = (
-    <AmountField amount={displayedAmount} price={price}
-      onEdit={view === "pad" ? undefined : openPad} sub={<>
-        {displayedAmount.sats ? (displayedAmount.inUsd ? formatBtc(displayedAmount.sats) : formatUsd(displayedAmount.sats, price)) : "Any amount"}
-        {savedNote && <span> · {savedNote}</span>}
-      </>} />
+  const blankAmount = !displayedAmount.amountStr || (view !== "pad" && !displayedAmount.sats);
+  const equivalent = blankAmount ? "" : displayedAmount.inUsd ? formatBtc(displayedAmount.sats) : formatUsd(displayedAmount.sats, price);
+  const sub = [equivalent, savedNote].filter(Boolean).join(" · ");
+  const heading = (
+    <div role="group" aria-label={view === "pad" ? "Edit requested amount" : `Requested amount, ${displayedAmount.sats ? formatBtc(displayedAmount.sats) : "any amount"}${onCode && askedMemo ? `, ${askedMemo}` : ""}${picked ? `, from ${picked.name}` : ""}`}
+      className="wallet-amount-top shrink-0 px-2 pb-2">
+      {/* Two rows, "Ask [amount]" over "from [contact]", where one is too
+          narrow. The rows' tops line up, so the line under the amount's
+          blank (its other currency, a saved message) hangs below it alone,
+          centred on it, and never moves "from [contact]". */}
+      <div className="flex flex-wrap items-start justify-center gap-x-2 gap-y-1.5 text-[15px]">
+        <div ref={amount.scope} className="flex items-start gap-2">
+          <span className="flex h-9 items-center">Ask</span>
+          <div className="flex min-w-0 flex-col items-center">
+            <AskBlank label={displayedAmount.sats ? "Edit amount" : "Add amount"} open={view === "pad"} onOpen={view === "pad" ? undefined : openPad}>
+              {!blankAmount && <span>{displayedAmount.inUsd ? "$" : "₿"}</span>}
+              {/* Typed on the wallet's own number pad, never the system keyboard. */}
+              <output aria-label="Amount" className={`min-w-0 truncate tabular-nums ${blankAmount ? "opacity-50" : ""}`}>{blankAmount ? "any amount" : displayedAmount.amountStr}</output>
+            </AskBlank>
+            {sub && <div className="wallet-amount-sub mt-1 max-w-44 truncate text-center text-xs">{sub}</div>}
+          </div>
+        </div>
+        <div className="flex min-w-0 items-center gap-2">
+          <span>from</span>
+          <AskBlank label={picked ? "Choose another contact" : "Choose a contact to ask"} open={view === "book"} onOpen={view === "book" ? undefined : openBook}
+            clear={picked && (
+              // A flat ×, inside the blank. Not `FlatClose`: Escape steps
+              // back (the frame's ×), it does not clear the contact.
+              <PressDepth depth={0} aria-label="Clear contact" onClick={clearContact} className="h-7! w-7! border-0! px-0!">
+                <Icon path={CLOSE_ICON} className="size-[12px]" />
+              </PressDepth>
+            )}>
+            <output aria-label="From" className={`min-w-0 truncate ${picked ? "" : "opacity-50"}`}>{picked ? picked.name : "anyone"}</output>
+          </AskBlank>
+        </div>
+      </div>
+    </div>
   );
-  // Give the contact list the top section's room. The request amount pad
-  // uses the top section for the chosen contact or the balance.
-  const full = !field && mode === "contacts";
-  useLayoutEffect(() => { onFull?.(full); }, [onFull, full]);
+  // The address book lists only who can be asked: no contact requests, and
+  // no Add contact.
+  const addressBook = (
+    <InlineContactPicker>
+      {filter => (
+        <ContactRows inline bottomDivider contacts={book.contacts.filter(c => c.name.toLowerCase().includes(filter))}
+          allContacts={book.contacts} sent={book.sent} empty={!filter && !book.contacts.length}
+          panel={people.panel} onPanel={people.setPanel} nameField={people.nameField} actions={actions} onRequestPick={pickContact} />
+      )}
+    </InlineContactPicker>
+  );
+  // Under the code, beside Copy link: the same request, sent to the contact.
+  const askButton = picked && (
+    <PressDepth tilt={0} onClick={askContact} disabled={busy || asked} wrapperClassName="min-w-0 shrink" className="request-ask h-8! max-w-full min-w-0 px-3! text-[13px]!">
+      <Swap id={asked ? "asked" : "ask"} className="min-w-0 max-w-full gap-1.5">
+        <Icon path={asked ? CHECK_ICON : PERSON_ICON} className="size-[16px] shrink-0" />
+        <span className="min-w-0 truncate">{asked ? "Asked" : `Ask ${picked.name}`}</span>
+      </Swap>
+    </PressDepth>
+  );
   return (
     <>
       {header &&
         createPortal(
-          <AnimatePresence initial={false} mode="popLayout">
-            {field ? (
-              <Fade instantExit key="field" className="absolute inset-0">
-                {field}
-              </Fade>
-            ) : (
-              <Fade instantExit key="balance" className="wallet-receive-balance absolute inset-x-0 top-0">
-                <Balance balance={balance} usd={formatUsd(balance, price)} />
-              </Fade>
-            )}
+          <AnimatePresence initial={false}>
+            <Fade instantExit key="balance" className="wallet-titled-balance absolute inset-x-0 top-0">
+              <Balance balance={balance} usd={formatUsd(balance, price)} />
+            </Fade>
           </AnimatePresence>,
           header,
         )}
-      {foot &&
-        createPortal(
-          <AnimatePresence initial={false} mode="popLayout">
-            {hasFoot && (
-              <Fade instantExit as="span" key="back" className="flex w-full min-w-0 items-center">
-                <CardAction>
-                  {picked ? <BackAction label="Back to contacts" onClick={backFromContact} />
-                    : <BackAction label="Back to QR" onClick={() => setMode("qr")} />}
-                </CardAction>
-              </Fade>
-            )}
-          </AnimatePresence>,
-          foot,
-        )}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden">
         <CardError message={error} />
-        <AnimatePresence initial={false} mode="popLayout">
-          {view === "pad" && picked ? (
-            <Fade instantExit key="pad" className="flex min-h-0 flex-1 flex-col">
-                <div className="flex min-h-0 flex-1 flex-col py-1">
-                  <div className="shrink-0">{amountLine}</div>
-                  <div className="wallet-keypad-slot">
-                    <NumberPad amount={amount} onChange={enterAmount} />
-                  </div>
-                  <PressDepth onClick={askContact} disabled={busy || asked} wrapperClassName="mt-1 w-full shrink-0" className="h-10! w-full">
-                    <Swap id={asked ? "asked" : "ask"} className="gap-2">
-                      <Icon path={asked ? CHECK_ICON : PERSON_ICON} className="size-[20px]" />
-                      {asked ? "Asked" : `Ask ${picked.name}`}
-                    </Swap>
-                  </PressDepth>
-                </div>
-            </Fade>
-          ) : (
-            // The QR code and the contacts share the same frame.
-            <Fade instantExit key="card" className="flex min-h-0 flex-1 flex-col">
-            <BoxFrame flat view={mode === "contacts" ? "contacts" : "code"}>
-          {mode === "contacts" ? (
-            <>
-              <div className="wallet-card-input shrink-0 border-b border-black px-2 pb-0! dark:border-white">
-                {amountLine}
-              </div>
-              <ContactRows
-                bottomDivider
-                contacts={book.contacts}
-                introductions={book.introductions}
-                sent={book.sent}
-                empty={book.contacts.length === 0}
-                faucet={faucetRow && { ...faucetRow, onSend: faucet.request ? () => onPay(faucet.request) : null, onRequest: () => faucet.onOpen() }}
-                allContacts={book.contacts}
-                panel={people.panel}
-                onPanel={people.setPanel}
-                nameField={people.nameField}
-                actions={actions}
-                onSend={(c) => onPay(c.card)}
-                onRequest={pickContact}
-              />
-            </>
-          ) : (
-              <QrCard
-                uri={uri}
-                canShare={canShare}
-                copied={status === "copied"}
-                choosing={mode === "pick"}
-                onChoose={() => {
-                  people.setPanel({ view: "list" });
-                  setMode("pick");
-                }}
-                onCancel={() => setMode("qr")}
-                renderContacts={(filter, pick) => (
-                  <ContactRows inline bottomDivider contacts={book.contacts.filter(c => c.name.toLowerCase().includes(filter))}
-                    allContacts={book.contacts} introductions={filter ? [] : book.introductions} sent={book.sent} empty={!filter && !book.contacts.length}
-                    faucet={faucetRow && "faucet".includes(filter) && { ...faucetRow, onRequest: faucet.onOpen }}
-                    panel={people.panel} onPanel={people.setPanel} nameField={people.nameField} actions={actions} onRequestPick={pick} />
-                )}
-                onPick={(person) => {
-                  if (!sameTerms) amount.set(askedAmount, true);
-                  pickContact(person);
-                }}
-                onCopy={copyCurrent}
-                onHandOut={handOutCode}
-                editor={view === "pad" && (
-                  <TextAction icon={CHECK_ICON} onClick={openRequest}>Done</TextAction>
-                )}
-                pad={view === "pad" && <NumberPad amount={amount} onChange={enterAmount} />}
-                memo={view === "pad" ? "" : askedMemo}
-                heading={<div role="group" aria-label={view === "pad" ? "Edit requested amount" : `Requested amount, ${askedAmount ? formatBtc(askedAmount) : "any amount"}${askedMemo ? `, ${askedMemo}` : ""}`} className="wallet-amount-top shrink-0 px-2">{amountLine}</div>}
-                message={<CardNotice />}
-              />
-          )}
-            </BoxFrame>
-            </Fade>
-          )}
-        </AnimatePresence>
+        <BoxFrame flat view="code">
+          <QrCard
+            uri={uri}
+            canShare={canShare}
+            copied={status === "copied"}
+            onCopy={copyCurrent}
+            onHandOut={handOutCode}
+            cover={view === "book" ? addressBook : null}
+            ask={view === "show" ? askButton : null}
+            editor={view === "pad" && (
+              <TextAction icon={CHECK_ICON} onClick={openRequest}>Done</TextAction>
+            )}
+            pad={view === "pad" && <NumberPad amount={amount} onChange={enterAmount} />}
+            memo={onCode ? askedMemo : ""}
+            heading={heading}
+            message={<CardNotice />}
+          />
+        </BoxFrame>
       </div>
     </>
   );
@@ -4946,7 +4933,9 @@ const NAMED_VIEWS = ["add", "intro", "contact"];
 // `cover` (Send's typed request) takes the place of the card's content.
 function ContactRows({ contacts, allContacts, inline = false, bottomDivider = false, showListAdd = true, introductions: all = [], sent = [], empty, faucet, message, panel, onPanel, nameField, actions, onSend, onRequest, onPick, onRequestPick, cover }) {
   // An introduction that carries a request is Activity's, among the history.
-  const introductions = all.filter((intro) => !intro.requests.length);
+  // Request's address book (`onRequestPick`) lists only who can be asked: a
+  // contact request, which is nobody's contact yet, is not among them.
+  const introductions = onRequestPick ? [] : all.filter((intro) => !intro.requests.length);
   const [own, setOwn] = useState(null);
   const box = useBox();
   const [openId, setOpenId] = useState(null);
@@ -4969,8 +4958,46 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
   );
   const toggle = (id) => () => setOpenId((now) => (now === id ? null : id));
   // Requests sent to a contact stay listed once settled; only open ones are counted.
-  const openTo = (c) => sent.filter((r) => r.contact === c.id && r.state === "open").length;
-  const picked = (key, title, meta, onClick) => (
+  const openRequests = (c) => sent.filter((r) => r.contact === c.id && r.state === "open");
+  const openTo = (c) => openRequests(c).length;
+  // The request being cancelled from a contact's row, by its hash.
+  const [cancelling, setCancelling] = useState(null);
+  // A contact's open requests, in its row's expansion: what each asks for,
+  // with Cancel once the contact has accepted (a request sent before that
+  // travelled in an introduction, which cannot be withdrawn).
+  const openRequestNotes = (c) => openTo(c) > 0 && (
+    <div className="flex flex-col gap-1">
+      <span className="text-[12px] font-semibold">{openTo(c) === 1 ? "Open request" : "Open requests"}</span>
+      {c.pending && <p className="text-[12px] leading-snug">They can be cancelled once they have accepted.</p>}
+      {[...openRequests(c)].reverse().map((r) => {
+        const amount = r.amount ? formatBtc(r.amount) : "Any amount";
+        return (
+          <div key={r.hash} className="flex items-center justify-between gap-2 text-[12px]">
+            <span className="min-w-0 truncate">{amount}{r.memo ? ` · ${r.memo}` : ""}</span>
+            {!c.pending && (
+              <PressDepth disabled={cancelling !== null} aria-label={`Cancel the request for ${amount}`} className="h-8! shrink-0 px-2! text-[12px]!"
+                onClick={async () => {
+                  setCancelling(r.hash);
+                  try {
+                    await actions.cancelRequest(c.id, r.hash);
+                  } catch (e) {
+                    const text = uiError(e, "Could not cancel the request");
+                    setOwn({ key: text, text, error: true, onDismiss: () => setOwn(null) });
+                  } finally {
+                    setCancelling(null);
+                  }
+                }}>
+                Cancel
+              </PressDepth>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+  // With `namesOnly` (Send to) a row shows the name alone, its line under it
+  // kept for screen readers; `dim` greys the name.
+  const picked = (key, title, meta, onClick, dim = false) => (
     <li key={key} className="border-b border-black last:border-b-0 dark:border-white">
       <button
         type="button"
@@ -5076,8 +5103,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
       ))}
       <ul className={`relative ${bottomDivider ? "border-current not-empty:border-b" : ""}`}>
         <AnimatePresence initial={false}>
-          {faucet?.first && faucetRow}
-          {contacts.map((c) => onRequestPick ? picked(c.id, c.name, c.card_courier ? hostOf(c.card_courier) : "Pays directly only: no requests", c.card_courier && (() => onRequestPick(c))) : onPick ? picked(c.id, c.name, !c.card_courier ? "Pays directly only: no requests" : openTo(c) ? `${openTo(c)} open request${openTo(c) === 1 ? "" : "s"}` : c.pending ? "Added" : hostOf(c.card_courier), () => onPick(c)) : (
+          {contacts.map((c) => onRequestPick ? picked(c.id, c.name, c.card_courier ? hostOf(c.card_courier) : "No courier: requests cannot reach them", c.card_courier && (() => onRequestPick(c))) : onPick ? picked(c.id, c.name, !c.card_courier ? "Pays directly only: no requests" : openTo(c) ? `${openTo(c)} open request${openTo(c) === 1 ? "" : "s"}` : c.pending ? "Added" : hostOf(c.card_courier), () => onPick(c), namesOnly && !c.card_courier) : (
             <HistoryRow
               key={c.id}
               title={c.name}
@@ -5085,6 +5111,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
               label={c.name}
               open={openId === c.id}
               onToggle={toggle(c.id)}
+              notes={openRequestNotes(c)}
               actions={
                 <>
                   <BarAction icon={SEND_ICON} label="Send" name={`Send to ${c.name}`} onClick={() => onSend(c)} />
@@ -5104,10 +5131,12 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
       ))}
       {!inline && showListAdd && addContact}
               </div>
-              {inline && (
+              {/* Request's address book only chooses among the contacts
+                  there are: it offers no Add contact. */}
+              {inline && (!onRequestPick || noMatches) && (
                 <div className="flex shrink-0 items-center border-t border-black dark:border-white">
-                  {noMatches && <p className="flex-1 px-3 text-[12px]">{empty ? "No contacts yet" : "No contact by that name"}</p>}
-                  {addContact}
+                  {noMatches && <p className="flex-1 px-3 py-1.5 text-[12px]">{empty ? "No contacts yet" : "No contact by that name"}</p>}
+                  {!onRequestPick && addContact}
                 </div>
               )}
               </>
@@ -6675,8 +6704,6 @@ export function App() {
   };
   // A payment came in since the request was taken: it may have paid it.
   const requestUsed = useRef(false);
-  // Activity opens a code for this visit without changing the preferred mode.
-  const [requestInitialMode, setRequestInitialMode] = useState(null);
   // A contact Send's or Activity's contacts card asked: Request opens on the
   // pad for it, for this visit.
   const [requestContact, setRequestContact] = useState(null);
@@ -6684,16 +6711,11 @@ export function App() {
   const [sendTop, setSendTop] = useState(null);
   // Request's top section: the amount it asks, which Request puts there.
   const [requestTop, setRequestTop] = useState(null);
-  // Whether Send's and Request's cards take the top section's room too.
+  // Whether Send's card takes the top section's room too.
   const [sendFull, setSendFull] = useState(false);
-  const [requestFull, setRequestFull] = useState(false);
-  // Request's foot above the tab bar, which Request fills by view: none on
-  // its pad, whose room then goes to the pane, as on Send.
-  const [requestFoot, setRequestFoot] = useState(null);
   // Send's scanner footer above the tab bar.
   const [sendFoot, setSendFoot] = useState(null);
   const [sendHasFoot, setSendHasFoot] = useState(false);
-  const [requestHasFoot, setRequestHasFoot] = useState(false);
   const [failure, setFailure] = useState(null);
   const [metadataFailures, setMetadataFailures] = useState({});
   const updateSavedList = (set, key, operation, change, onSaved, view = null) => {
@@ -8091,9 +8113,9 @@ export function App() {
   // verified to be stored now (the amount and message cleared on the pad).
   const revealHeld = () => showChecked(requestNow.current && !requestUsed.current ? requestNow.current : "", ++requestOpening.current);
 
-  const openRequest = (initialMode = null, contact = null) => {
-    setDisplaySelectedRequest(initialMode === "qr");
-    setRequestInitialMode(initialMode);
+  // `selected`: Activity opens the saved request it shows for this visit.
+  const openRequest = (selected = false, contact = null) => {
+    setDisplaySelectedRequest(selected);
     // Asked under the view of the book that listed it.
     setRequestContact(contact && { ...contact, view: contact.view ?? book.view });
     // The request shown last time stays until a payment comes in: each
@@ -8956,7 +8978,7 @@ export function App() {
     if (tab === "activity") setActivityView("history");
   };
   const close = tab === "send" || tab === "request"
-    ? { label: tab === "send" ? "Close Send" : "Close Receive", onClick: () => {
+    ? { label: tab === "send" ? "Close Send" : "Close Request", onClick: () => {
       const back = tab === "send" ? sendClose.current : requestClose.current;
       if (back) {
         back();
@@ -9137,7 +9159,7 @@ export function App() {
       balance={balance}
       price={price}
       onSend={send}
-      onRequest={(c) => openRequest("contacts", c)}
+      onRequest={(c) => openRequest(false, c)}
       onGift={sendGift}
       gifts={gifts}
       onTakeBackGift={(entry, view) => {
@@ -9238,7 +9260,7 @@ export function App() {
       onTakeBackGift={(gift) => takeBackGift(gift, walletView)}
       onShowRequest={(entry) => {
         showRequest(entry.request);
-        openRequest("qr");
+        openRequest(true);
       }}
       onDismissRequested={(entry) => {
         // Every contact's open request of that hash is dismissed.
@@ -9274,7 +9296,7 @@ export function App() {
       nameField={people.nameField}
       actions={contactActions}
       onSend={(c) => openSend(c.card)}
-      onRequest={(c) => openRequest("contacts", c)}
+      onRequest={(c) => openRequest(false, c)}
     />
   );
 
@@ -9329,13 +9351,11 @@ export function App() {
               tab={tab}
               viewKey={tab === "send" ? `send-${sendStart.key}` : tab}
               onSelect={selectTab}
-              title={tab === "send" ? "Send" : tab === "request" ? "Receive" : undefined}
+              title={tab === "send" ? "Send" : tab === "request" ? "Request" : undefined}
               close={close}
-              full={tab === "request" ? requestFull : tab === "send" ? sendFull : true}
+              full={tab === "send" ? sendFull : tab !== "request"}
               foot={
-                tab === "request" && requestHasFoot ? (
-                  <div ref={(el) => el && setRequestFoot(el)} className="contents" />
-                ) : tab === "send" && sendHasFoot ? (
+                tab === "send" && sendHasFoot ? (
                   <div ref={(el) => el && setSendFoot(el)} className="contents" />
                 ) : null
               }
@@ -9422,21 +9442,15 @@ export function App() {
                       shown={(displaySelectedRequest && requestCheck?.owner && requestCheck.owner === metadataIdentity && requests.find((entry) => entry.request === shownRequest && requestCheck.holds(entry.request))) || null}
                       book={book}
                       price={price}
-                      initialMode={requestInitialMode}
                       contact={requestContact}
                       header={requestTop}
-                      onFull={setRequestFull}
-                      foot={requestHasFoot ? requestFoot : null}
-                      onFoot={setRequestHasFoot}
                       onCreate={createRequest}
                       onReveal={revealHeld}
                       onShow={showRequest}
                       actions={contactActions}
                       onAsk={askContact}
-                      onPay={(request) => openSend(request)}
                       viewRef={requestView}
                       closeRef={requestClose}
-                      faucet={wallet.FAUCET ? { address: faucetContactAddress, request: faucetPayRequest, offers, asks: faucetAsks, welcomed, busy: faucetBusy, onOpen: openFaucet, notice: faucetNotice, coordinationAvailable: canCoordinateFaucet, claims: faucetClaims } : null}
                     />
                   )}
                   {tab === "send" && renderSend(false)}

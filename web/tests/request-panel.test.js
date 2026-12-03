@@ -27,15 +27,16 @@ const element = tag => ({ children, className, ref }) => React.createElement(tag
 const wrapper = ({ children }) => React.createElement(React.Fragment, null, children);
 const motion = new Proxy({}, { get: (_, tag) => element(tag) });
 
-async function harness({ initialMode, preferredMode = "qr", shown = { request: "original", amount: 5, memo: "existing message" }, price = 0, create, faucet } = {}) {
+async function harness({ preferredMode = "qr", shown = { request: "original", amount: 5, memo: "existing message" }, price = 0, create, contact = null, introductions = [] } = {}) {
   const copied = [];
   const stored = new Map([["glass_request_mode", JSON.stringify(preferredMode)]]);
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
   const metadata = createWalletMetadata({ storage, scope: ["test"] });
   metadata.activate("test-wallet");
   const alice = { id: 1, name: "Alice", card: "alice-card", pending: false, courier: null, card_courier: "https://courier.test", applied_at: 0, sent_at: 0, requests: [] };
-  const book = { contacts: [alice], introductions: [], requested: [], sent: [], received: [], addresses: {} };
-  const paid = [];
+  const book = { contacts: [alice], introductions, requested: [], sent: [], received: [], addresses: {} };
+  const asked = [];
+  const closeRef = { current: null };
   const wallet = {
     subscribeEvents: () => () => {},
     handOutRequest: async (request, start) => { start(); },
@@ -75,7 +76,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
           React.createElement("button", { key: option.value, "aria-pressed": value === option.value, onClick: () => onValueChange(option.value) }, option.label))) };
       if (name === "./motion.jsx") return { Fade: element("div"), Swap: element("span"), Collapse: wrapper, Pane: wrapper };
       if (name === "./shell.jsx") return { ...shellActions(React), EmptyState: wrapper, formatBtc: amount => `₿ ${amount}`, useFit: () => () => {}, TEXT_ACTION: "", Balance: ({ balance, text }) => React.createElement("span", null, text ?? `₿ ${balance}`) };
-      if (name === "./faucet.jsx") return { faucetLine: () => "Ask for coins", faucetPays: () => false, useFaucetOffers: () => ({}), useFaucetStalled: () => false };
+      if (name === "./faucet.jsx") return { useFaucetOffers: () => ({}), useFaucetStalled: () => false };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
       if (name === "./lightning.js") return require("../client/src/lightning.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
@@ -100,7 +101,8 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
     rerender = React.useReducer(n => n + 1, 0)[1];
     return React.createElement(context.module.exports.RequestPanel, {
       request: "any-amount", shown: entry, book, price,
-      header, foot, initialMode, onFoot() {}, faucet, actions: {}, onAsk: async () => {}, onPay: request => paid.push(request),
+      header, foot, onFoot() {}, actions: {}, contact: contact && (contact === true ? alice : contact), closeRef,
+      onAsk: async (...args) => { asked.push(args); },
       onCreate: async (...args) => {
         requests.push(args);
         return create ? create(...args) : { request: `new-${requests.length}`, amount: args[0], memo: args[1] };
@@ -110,7 +112,17 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
   }
   await act(async () => { root.render(React.createElement(App)); await tick(); });
   return {
-    host, stored, requests, copied, paid,
+    host, stored, requests, copied, asked,
+    output(label) { return host.querySelector(`output[aria-label="${label}"]`)?.textContent; },
+    pad() { return host.querySelector('[aria-label="Number pad"]'); },
+    book() { return host.querySelector('input[aria-label="Find a contact"]'); },
+    // The frame's ×: one step back, or none left (it closes Request).
+    async back() {
+      const step = closeRef.current;
+      if (!step) return false;
+      await act(async () => { step(); await tick(); });
+      return true;
+    },
     async fill(label, value) {
       const input = host.querySelector(`input[aria-label="${label}"]`); assert.ok(input, `input ${label}`);
       await act(async () => {
@@ -137,7 +149,7 @@ test("real RequestPanel: the single Request action opens a QR with Copy disabled
     return { request: "saved-draft", amount, memo };
   } });
   try {
-    assert.ok(app.button("Ask a contact"));
+    assert.ok(app.button("Choose a contact to ask"));
     assert.equal(app.button("Request settings"), undefined);
     assert.equal(app.button("Settings"), undefined);
     await app.click("Add amount");
@@ -153,50 +165,82 @@ test("real RequestPanel: the single Request action opens a QR with Copy disabled
   } finally { gate.resolve(); await app.close(); }
 });
 
-test("real RequestPanel: Show QR keeps the tappable amount inside the card", async () => {
+test("real RequestPanel: Show QR keeps the tappable amount inside the card, with no currency toggle", async () => {
   const app = await harness({ shown: null, price: 1_000_000 });
   try {
-    assert.match(app.card().textContent, /Any amount/);
+    assert.equal(app.output("Amount"), "any amount");
     assert.ok(app.card().contains(app.button("Add amount")));
     await app.click("Add amount");
-    await app.click("$");
-    await app.amountKey("Decimal point");
-    await app.amountKey("0");
-    await app.amountKey("Decimal point");
+    assert.ok(!app.button("$") && !app.button("₿"), "the sentence has no ₿/$ toggle");
     await app.amountKey("7");
-    await app.amountKey("9");
     await app.click("Done");
-    assert.equal(app.card().querySelector('output[aria-label="Amount"]').value, "0.07");
-    assert.equal(app.requests[0][0], 7);
-    await app.click("₿");
     assert.equal(app.card().querySelector('output[aria-label="Amount"]').value, "7");
-    assert.equal(app.requests.length, 1, "switching currency only changes the display");
+    assert.equal(app.requests[0][0], 7);
+    assert.ok(!app.button("$") && !app.button("₿"), "nor on the code");
+    assert.match(app.card().querySelector(".wallet-amount-sub").textContent, /\$/, "the other currency shows under the amount");
   } finally { await app.close(); }
 });
 
-test("real RequestPanel: find a contact on the QR and review the same amount", async () => {
-  const app = await harness({ shown: null });
+test("real RequestPanel: the other currency sits under the amount's blank, not the contact's", async () => {
+  const app = await harness({ shown: null, price: 1_000_000 });
   try {
     await app.click("Add amount");
     await app.amountKey("7");
     await app.click("Done");
-    const copy = app.button("Copy link");
-    const choose = app.button("Ask a contact");
-    await app.click(choose);
-    assert.ok(app.button("Alice"));
-    assert.ok(app.button("Add contact"), "the list ends in +");
-    assert.equal(app.button("Ask a contact"), choose);
-    assert.equal(app.button("Copy link"), copy);
-    await app.click(copy);
-    assert.match(app.copied[0], /new-1/);
-    await app.fill("Find a contact", "unknown");
-    assert.ok(app.button("Add contact"));
-    assert.ok(!app.button("Alice"));
-    await app.click("Close contact picker");
+    await app.click("Choose a contact to ask");
+    await app.click("Alice");
+    const sub = app.card().querySelector(".wallet-amount-sub");
+    assert.ok(sub.parentElement.contains(app.button("Edit amount")), "in the amount blank's own column");
+    assert.ok(!sub.parentElement.contains(app.button("Choose another contact")), "never under the contact's blank");
+  } finally { await app.close(); }
+});
+
+test("real RequestPanel: the sentence starts blank, any amount from anyone, over the code", async () => {
+  const app = await harness({ shown: null });
+  try {
+    assert.equal(app.output("Amount"), "any amount");
+    assert.equal(app.output("From"), "anyone");
+    assert.match(app.card().getAttribute("aria-label"), /^Requested amount, any amount$/);
     assert.ok(app.button("Copy link"));
-    await app.click("Ask a contact");
+    assert.ok(!app.pad(), "no pad until the amount is tapped");
+    assert.ok(!app.book(), "no address book until the contact is tapped");
+    assert.ok(!app.button("Clear contact"), "nothing to clear");
+    assert.ok(!app.button("Ask a contact"), "the contact's blank asks a contact");
+    assert.ok(!/Ask Alice/.test(app.host.textContent));
+  } finally { await app.close(); }
+});
+
+test("real RequestPanel: the amount's blank opens the pad and the contact's the address book, each hiding Copy link", async () => {
+  const app = await harness({ shown: null });
+  try {
+    await app.click("Add amount");
+    assert.ok(app.pad());
+    assert.ok(app.button("Done"));
+    assert.ok(!app.button("Copy link"));
+    assert.ok(!app.book());
+    await app.click("Choose a contact to ask");
+    assert.ok(app.book());
+    assert.ok(!app.pad());
+    assert.ok(!app.button("Copy link"));
+    assert.ok(!app.button("Done"));
+    assert.ok(!app.button("Close contact picker"), "the frame's × closes it");
+  } finally { await app.close(); }
+});
+
+test("real RequestPanel: the address book finds a contact, with no contact requests and no Add contact", async () => {
+  const introductions = [{ mailbox: "mailbox-1", requests: [], timestamp: 0 }];
+  const app = await harness({ shown: null, introductions });
+  try {
+    await app.click("Choose a contact to ask");
+    assert.ok(app.button("Alice"));
+    assert.ok(!app.button("Add contact"));
+    assert.ok(!/Contact request from/.test(app.host.textContent));
+    await app.fill("Find a contact", "unknown");
+    assert.match(app.host.textContent, /No contact by that name/);
+    assert.ok(!app.button("Alice"));
+    assert.ok(!app.button("Add contact"));
     await app.fill("Find a contact", "LiC");
-    const search = app.host.querySelector('input[aria-label="Find a contact"]');
+    const search = app.book();
     assert.equal(search.getAttribute("enterkeyhint"), "done");
     await act(async () => {
       search.focus();
@@ -206,13 +250,153 @@ test("real RequestPanel: find a contact on the QR and review the same amount", a
     });
     assert.notEqual(document.activeElement, search);
     assert.equal(search.value, "LiC", "Done keeps the search query");
-    assert.ok(app.button("Add contact"), "the list ends in +");
-    await app.click("Alice");
-    assert.ok(app.button("Ask Alice"));
-    assert.equal(app.host.querySelector('output[aria-label="Amount"]').value, "7");
+    assert.ok(app.button("Alice"));
   } finally { await app.close(); }
 });
 
+test("real RequestPanel: choosing a contact keeps the amount and shows Ask <name> under the code, beside Copy link", async () => {
+  const app = await harness({ shown: null });
+  try {
+    await app.click("Add amount");
+    await app.amountKey("7");
+    await app.click("Done");
+    assert.equal(app.requests.length, 1);
+    await app.click("Choose a contact to ask");
+    await app.click("Alice");
+    assert.equal(app.output("From"), "Alice");
+    assert.equal(app.output("Amount"), "7");
+    assert.ok(app.button("Ask Alice"));
+    assert.ok(!app.pad(), "choosing a contact does not open the pad");
+    assert.ok(app.button("Copy link"), "the code stays for a chosen contact");
+    const panel = app.host.querySelector("[data-request-card] .wallet-qr-panel");
+    assert.ok(panel, "the code's panel");
+    const row = panel.lastElementChild;
+    assert.ok(row.contains(app.button("Copy link")) && row.contains(app.button("Ask Alice")), "Ask sits under the code, in Copy link's row");
+    assert.match(app.card().getAttribute("aria-label"), /₿ 7, from Alice$/);
+    await app.click("Copy link");
+    assert.match(app.copied[0], /new-1/, "the code is the request for the amount entered");
+    await app.click("Ask Alice");
+    assert.equal(app.asked.length, 1);
+    assert.equal(app.asked[0][0].name, "Alice");
+    assert.deepEqual(app.asked[0].slice(1), [7, ""]);
+    assert.equal(app.requests.length, 1, "asking a contact makes no other code");
+  } finally { await app.close(); }
+});
+
+test("real RequestPanel: an amount typed and left for the address book is the one asked of the contact", async () => {
+  const app = await harness({ shown: null });
+  try {
+    await app.click("Add amount");
+    await app.amountKey("9");
+    await app.click("Choose a contact to ask");
+    await app.click("Alice");
+    assert.equal(app.output("Amount"), "9");
+    assert.ok(!app.pad());
+    assert.deepEqual(app.requests.map(r => r[0]), [9], "choosing the contact makes the code for it, as Done does");
+    assert.ok(app.button("Copy link") && app.button("Ask Alice"));
+    await app.click("Edit amount");
+    assert.ok(app.pad(), "the amount's blank opens the pad");
+    await app.amountKey("1");
+    await app.click("Done");
+    assert.equal(app.output("Amount"), "91");
+    assert.deepEqual(app.requests.map(r => r[0]), [9, 91], "Done makes the code for the new amount");
+    await app.click("Ask Alice");
+    assert.deepEqual(app.asked[0].slice(1), [91, ""], "Ask asks the code's amount");
+  } finally { await app.close(); }
+});
+
+test("real RequestPanel: a contact can be asked for any amount", async () => {
+  const app = await harness({ shown: null });
+  try {
+    await app.click("Choose a contact to ask");
+    await app.click("Alice");
+    assert.equal(app.output("Amount"), "any amount");
+    assert.ok(app.button("Copy link"), "the any-amount code stays");
+    await app.click("Ask Alice");
+    assert.deepEqual(app.asked[0].slice(1), [0, ""]);
+  } finally { await app.close(); }
+});
+
+test("real RequestPanel: clearing the contact keeps the code, for the amount entered, without Ask", async () => {
+  const app = await harness({ shown: null });
+  try {
+    await app.click("Choose a contact to ask");
+    await app.click("Alice");
+    await app.click("Add amount");
+    await app.amountKey("4");
+    await app.click("Done");
+    assert.ok(app.button("Ask Alice"));
+    assert.ok(app.button("Copy link"));
+    const clear = app.button("Clear contact");
+    assert.ok(!clear.closest("[data-esc-close]"), "Escape steps back; it does not clear the contact");
+    assert.match(clear.className, /border-0/, "a flat ×");
+    await app.click("Clear contact");
+    assert.equal(app.output("From"), "anyone");
+    assert.ok(!app.button("Ask Alice"));
+    assert.ok(!app.button("Clear contact"));
+    assert.ok(app.button("Copy link"));
+    assert.equal(app.output("Amount"), "4");
+    assert.equal(app.requests.length, 1);
+    assert.equal(app.requests[0][0], 4, "the code asks the amount the contact was to be asked");
+    await app.click("Copy link");
+    assert.match(app.copied[0], /new-1/);
+  } finally { await app.close(); }
+});
+
+test("real RequestPanel: opened for a contact, the sentence names them and the pad is open", async () => {
+  const app = await harness({ contact: true });
+  try {
+    assert.equal(app.output("From"), "Alice");
+    assert.equal(app.output("Amount"), "any amount");
+    assert.ok(app.pad());
+    assert.ok(!app.button("Copy link"));
+    assert.ok(!app.button("Ask Alice"), "Done first");
+    await app.amountKey("6");
+    await app.click("Done");
+    assert.ok(!app.pad());
+    assert.ok(app.button("Ask Alice"));
+    assert.ok(app.button("Copy link"), "the code shows with Ask");
+    assert.equal(app.output("Amount"), "6");
+    assert.deepEqual(app.requests.map(r => r[0]), [6], "Done makes the code for the amount, contact or not");
+    await app.click("Ask Alice");
+    assert.deepEqual(app.asked[0].slice(1), [6, ""]);
+  } finally { await app.close(); }
+});
+
+test("real RequestPanel: the frame's × steps back to the card, then closes Request", async () => {
+  const app = await harness({ shown: null });
+  try {
+    await app.click("Add amount");
+    await app.amountKey("3");
+    assert.ok(await app.back(), "the × closes the pad");
+    assert.ok(!app.pad());
+    assert.ok(app.button("Copy link"));
+    assert.equal(app.output("Amount"), "any amount", "the code keeps what it asks");
+    assert.equal(app.requests.length, 0);
+    await app.click("Choose a contact to ask");
+    assert.ok(await app.back(), "the × closes the address book");
+    assert.ok(!app.book());
+    assert.ok(app.button("Copy link"));
+    await app.click("Add amount");
+    await app.amountKey("3");
+    await app.click("Choose a contact to ask");
+    assert.ok(await app.back());
+    assert.ok(app.pad(), "back to the pad that holds an amount the code does not ask yet");
+    assert.equal(app.output("Amount"), "3");
+    assert.ok(await app.back());
+    assert.equal(await app.back(), false, "from the card, the × closes Request");
+  } finally { await app.close(); }
+  const asked = await harness({ contact: true });
+  try {
+    assert.ok(await asked.back(), "the × closes the pad");
+    assert.ok(asked.button("Ask Alice"));
+    await asked.click("Choose another contact");
+    assert.ok(asked.book());
+    assert.ok(await asked.back());
+    assert.ok(asked.button("Ask Alice"), "the contact stays chosen");
+    assert.equal(await asked.back(), false);
+  } finally { await asked.close(); }
+});
 test("real RequestPanel: reopening an in-flight QR edit preserves its terms and does not queue the old request", async () => {
   const gate = deferred();
   const app = await harness({ create: async (amount, memo) => { await gate.promise; return { request: "new", amount, memo }; } });
@@ -265,50 +449,18 @@ test("real RequestPanel: an older QR save result cannot replace a newer pending 
   }
 });
 
-test("real RequestPanel: Activity can open a QR directly and a normal visit opens the any-amount QR despite a legacy contacts preference", async () => {
-  const app = await harness({ initialMode: "qr", preferredMode: "contacts" });
+test("real RequestPanel: a saved request opens on its code, and a normal visit on the any-amount code despite a legacy contacts preference", async () => {
+  const app = await harness({ preferredMode: "contacts" });
   try {
     assert.ok(app.card());
+    assert.ok(app.button("Copy link"));
+    assert.equal(app.output("Amount"), "5");
     assert.equal(app.stored.get("glass_request_mode"), '"contacts"');
   } finally { await app.close(); }
   const nextVisit = await harness({ preferredMode: "contacts", shown: null });
-  try { assert.ok(nextVisit.button("Add amount")); assert.match(nextVisit.card().textContent, /Any amount/); }
+  try { assert.ok(nextVisit.button("Add amount")); assert.equal(nextVisit.output("Amount"), "any amount"); }
   finally { await nextVisit.close(); }
 });
-
-test("real RequestPanel: a contact's page opens in the contacts card, and Contact list returns to the rows", async () => {
-  const app = await harness({ preferredMode: "contacts", shown: null, price: 1_000_000 });
-  try {
-    await app.click("Add amount");
-    await app.click("$");
-    await app.amountKey("1");
-    await app.amountKey("Decimal point");
-    await app.amountKey("7");
-    await app.click("Done");
-    await app.click("Ask a contact");
-    await app.click("Alice");
-    await app.click("Choose another contact");
-    const currency = app.button("$");
-    const heading = currency.closest(".wallet-card-input");
-    const card = app.button("Alice").closest("[data-card]");
-    assert.equal(heading.querySelector('output[aria-label="Amount"]').value, "1.7");
-    assert.ok(card.contains(heading));
-    assert.ok(heading.classList.contains("border-b"));
-    assert.ok(!app.host.querySelector('input[aria-label="Request from"]'));
-    await app.click("Alice");
-    await app.click("Edit Alice");
-    assert.equal(app.host.querySelector('input[aria-label="Name"]').value, "Alice");
-    await app.click("Contact list");
-    assert.ok(app.button("Alice"), "the rows again");
-    await app.click("Alice");
-    await app.click("Request from Alice");
-    assert.ok(app.button("Ask Alice"));
-    assert.equal(app.host.querySelector('input[aria-label="Request from"]').value, "Alice");
-    assert.equal(app.host.querySelector('output[aria-label="Amount"]').value, "1.7");
-    assert.equal(app.button("$").getAttribute("aria-pressed"), "true", "still in dollars");
-  } finally { await app.close(); }
-});
-
 test("real RequestPanel: a QR save failure returns to the pad with its draft and error", async () => {
   let blocked = true;
   const app = await harness({ create: async (amount, memo) => {
@@ -330,41 +482,35 @@ test("real RequestPanel: a QR save failure returns to the pad with its draft and
   } finally { await app.close(); }
 });
 
-test("real RequestPanel: a delayed QR save failure keeps the contact picker open", async () => {
+test("real RequestPanel: a delayed QR save failure keeps the chosen contact and returns to the pad", async () => {
   let failSave;
-  const save = new Promise((resolve, reject) => { failSave = reject; });
+  let save = new Promise((resolve, reject) => { failSave = reject; });
   const app = await harness({ create: async () => save });
   try {
     await app.click("Edit amount");
     await app.amountKey("Delete"); await app.amountKey("7"); await app.click("Done");
-    await app.click("Ask a contact");
+    await app.click("Choose a contact to ask");
     await app.click("Alice");
+    assert.equal(app.requests.length, 1, "the amount's code is already being made");
     await app.settle(() => failSave(new DOMException("Storage full", "QuotaExceededError")));
-    assert.ok(!app.button("Done"), "a late failure must not force the pad back on screen");
+    assert.ok(app.button("Done"), "the code shown must not be an old one: the pad comes back to retry");
     assert.match(app.host.querySelector('[role="alert"]').textContent, /Storage full/);
-    assert.ok(app.button("Ask Alice"));
+    assert.equal(app.output("From"), "Alice", "the contact stays chosen");
+    save = Promise.resolve({ request: "saved-retry", amount: 7, memo: "" });
+    await app.click("Done");
+    assert.ok(app.button("Ask Alice") && app.button("Copy link"));
   } finally { await app.close(); }
 });
 
 test("real RequestPanel: Get coins is not on the code or in the foot", async () => {
-  const app = await harness({ faucet: { onOpen: () => {} } });
+  const app = await harness();
   try { assert.ok(!app.button("Get coins")); } finally { await app.close(); }
 });
 
-test("real RequestPanel: the Faucet is a contact with no Edit, whose Request opens its page and whose Send needs its request", async () => {
-  for (const request of [null, "faucet-request"]) {
-    let opened = 0;
-    const app = await harness({ initialMode: "contacts", faucet: { request, onOpen: () => { opened++; } } });
-    try {
-      await app.click("Faucet");
-      assert.ok(!app.button("Edit Faucet"), "no page to edit");
-      assert.equal(app.button("Send to Faucet").disabled, !request, "Send is greyed while the faucet names no request");
-      await app.click("Request from Faucet");
-      assert.equal(opened, 1, "Request opens the faucet's page");
-      if (request) {
-        await app.click("Send to Faucet");
-        assert.deepEqual(app.paid, ["faucet-request"]);
-      }
-    } finally { await app.close(); }
-  }
+test("real RequestPanel: the address book does not list the Faucet", async () => {
+  const app = await harness();
+  try {
+    await app.click("Choose a contact to ask");
+    assert.ok(!app.button("Faucet"), "the faucet is not a contact");
+  } finally { await app.close(); }
 });

@@ -12,7 +12,7 @@ export const TABS = [
   { value: "activity", label: "Activity", icon: "M3 12h4l3-7 4 14 3-7h4" },
   { value: "contacts", label: "Contacts", icon: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m20 0v-2a4 4 0 0 0-3-4m-3-12a4 4 0 0 1 0 8M13 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z" },
   { value: "settings", label: "Settings", icon: "M4 7h16M4 17h16M9 4v6m6 4v6" },
-  { value: "request", label: "Receive" },
+  { value: "request", label: "Request" },
   { value: "send", label: "Send" },
 ];
 
@@ -380,7 +380,7 @@ export function WalletHome({ balance, balanceRead, usd, onSend, onReceive, onGet
           </PressDepth>
           <PressDepth depth={0} onClick={onReceive} className="h-12! w-full rounded-xl! text-sm! font-bold!">
             <WalletIcon path="M18 6 6 18m0-10v10h10" className="size-5" />
-            Receive
+            Request
           </PressDepth>
         </div>
         {onGetCoins && (
