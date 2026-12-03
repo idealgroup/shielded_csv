@@ -3834,7 +3834,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   );
   const latestRows = <ul className="no-scrollbar min-h-0 flex-1 overflow-y-auto">{recent.map(latestRow)}</ul>;
 
-  // The landing: Onboard, Paste and Scan in a row, Contact and, where the
+  // The landing: Onboard, Paste and Scan in a row (Onboard, the longest
+  // label, the wider, 4:3:3), Contact and, where the
   // network has a tip service, Tip on X in a row under them (Contact alone
   // across it without one), each its icon beside its label as Request's
   // buttons (all drop their icons on a narrow phone, as the three must to
@@ -3845,7 +3846,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const landing = (
     <>
       <div className="flex shrink-0 flex-col gap-2">
-        <div className="grid grid-cols-3 gap-2">
+        <div className="grid grid-cols-[4fr_3fr_3fr] gap-2">
           <div ref={giftButton} className="contents">
             <PressDepth onClick={() => openGift()} disabled={replaced} aria-label="Onboard: a cash link anyone can redeem" wrapperClassName="w-full" className={TILE_ROW3}>
               <Icon path={ONBOARD_ICON} className={ROW3_ICON} />
