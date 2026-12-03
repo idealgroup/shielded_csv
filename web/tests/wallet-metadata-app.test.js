@@ -3354,6 +3354,7 @@ test("real App: My contact shows the wallet's public card, and a new card needs 
     assert.ok(app.button("Copy"), "the card's Copy is under its code");
     assert.ok(app.host.textContent.includes("Your contact card"), "its heading");
     assert.ok(app.host.textContent.includes("Let others scan this to add you to their contacts."), "what it is for, the first time");
+    assert.ok(app.host.querySelector('[role="dialog"]').textContent.includes("Tap to go back"), "and how to leave it, at its foot");
     assert.equal(JSON.stringify(app.contactCalls.map(c => c.name)), '["publicCard"]');
     await app.click("Close my contact");
     assert.equal(app.host.querySelector('[role="dialog"]'), null, "Escape closes it");

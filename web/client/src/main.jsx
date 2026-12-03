@@ -1809,8 +1809,12 @@ function MyCardDialog({ actions, onClose }) {
 }
 
 // A page over the whole screen (My contact, Request's code): what it holds,
-// centred, and nothing else. A tap anywhere but a button, or Escape, closes
-// it, back to whatever was on show.
+// centred, and at its foot "Tap to go back", quietly. A tap anywhere but a
+// button, or Escape, closes it, back to whatever was on show.
+// A quiet line that says what a first tap does: small, and lighter than
+// the text around it.
+const HINT = "text-[12px] text-black/60 dark:text-white/60";
+
 function FullscreenCard({ label, onClose, children }) {
   useEffect(() => {
     const onKey = (event) => event.key === "Escape" && onClose();
@@ -1834,6 +1838,7 @@ function FullscreenCard({ label, onClose, children }) {
       className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-white px-4 dark:bg-black"
     >
       <div className="flex w-full max-w-[420px] flex-col items-center">{children}</div>
+      <p className={`absolute inset-x-0 bottom-[max(24px,env(safe-area-inset-bottom))] text-center ${HINT}`}>Tap to go back</p>
     </motion.div>
   );
 }
