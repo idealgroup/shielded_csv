@@ -11,11 +11,6 @@ import { SegmentedControl } from "./components/interior/segmented-control";
 import { ValueFlash } from "./components/interior/value-flash";
 import { Fade, IN, SPRING, Swap } from "./motion.jsx";
 
-export const TABS = [
-  { value: "activity", label: "Activity" },
-  { value: "request", label: "Request" },
-  { value: "send", label: "Send" },
-];
 
 export function formatDigits(amount) {
   return Number(amount).toLocaleString("en-US").replace(/,/g, "\u2009");
@@ -332,6 +327,22 @@ export function WithdrawButton({ onClick }) {
 }
 
 const WITHDRAW_ICON = "m216-160-56-56 464-464H360v-80h400v400h-80v-264L216-160Z";
+// The arrow in, down to the left: what comes to this wallet.
+const RECEIVE_ICON = "M200-200v-400h80v264l464-464 56 56-464 464h264v80H200Z";
+
+// The tab bar's tabs. Under 360 px wide each shows its icon in place of its
+// name, which stays its accessible name: the history's clock, the arrow in
+// for Request and the arrow out, Withdraw's, for Send.
+const tabIcon = (path) => (
+  <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="mx-auto block size-[18px]">
+    <path d={path} />
+  </svg>
+);
+export const TABS = [
+  { value: "activity", label: "Activity", icon: tabIcon(HISTORY_ICON) },
+  { value: "request", label: "Request", icon: tabIcon(RECEIVE_ICON) },
+  { value: "send", label: "Send", icon: tabIcon(WITHDRAW_ICON) },
+];
 
 export const EXPLORE_ICON =
   "m300-300 280-80 80-280-280 80-80 280Zm180-120q-25 0-42.5-17.5T420-480q0-25 17.5-42.5T480-540q25 0 42.5 17.5T540-480q0 25-17.5 42.5T480-420Zm0 340q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Zm0-80q133 0 226.5-93.5T800-480q0-133-93.5-226.5T480-800q-133 0-226.5 93.5T160-480q0 133 93.5 226.5T480-160Zm0-320Z";

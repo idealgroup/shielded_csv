@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   animate,
   motion,
@@ -17,8 +17,21 @@ const SEG =
 export type SegmentedOption = {
   value: string;
   label: string;
+  // Shown in place of the label under 360 px wide, the label staying its
+  // accessible name.
+  icon?: ReactNode;
   disabled?: boolean;
 };
+
+function Face({ option }: { option: SegmentedOption }) {
+  if (!option.icon) return <>{option.label}</>;
+  return (
+    <>
+      <span className="min-[360px]:hidden">{option.icon}</span>
+      <span className="max-[359px]:hidden">{option.label}</span>
+    </>
+  );
+}
 
 export type SegmentedControlProps = {
   options: SegmentedOption[];
@@ -136,7 +149,7 @@ export function SegmentedControl({
                   : "text-black dark:text-white"
             }`}
           >
-            {option.label}
+            <Face option={option} />
           </span>
         ))}
 
@@ -160,7 +173,7 @@ export function SegmentedControl({
                   key={option.value}
                   className={`${SEG} text-white dark:text-black`}
                 >
-                  {option.label}
+                  <Face option={option} />
                 </span>
               ))}
             </div>
