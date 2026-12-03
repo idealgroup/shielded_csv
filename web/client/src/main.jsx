@@ -1627,83 +1627,26 @@ function ContactDetail({ contact, contacts, sent, courier, nameField, actions, o
   );
 }
 
-// My contact's button: the QR icon, in the tab bar's style. Its hint,
-// "Display your contact card QR code", shows while a mouse is over it, or
-// while a finger holds it (a hold that showed the hint opens nothing).
-const MY_CONTACT_HINT = "Display your contact card QR code";
-function MyContactButton({ onOpen }) {
-  const [hint, setHint] = useState(false);
-  const hold = useRef(null);
-  const held = useRef(false);
-  const release = () => {
-    clearTimeout(hold.current);
-    hold.current = null;
-  };
-  useEffect(() => release, []);
-  return (
-    <div className="relative flex shrink-0">
-      <AnimatePresence>
-        {hint && (
-          <motion.span key="hint" {...FADE} role="tooltip" id="my-contact-hint"
-            className="pointer-events-none absolute bottom-full right-0 mb-2 whitespace-nowrap rounded-[9px] border border-black bg-white px-2.5 py-1.5 text-[12px] dark:border-white dark:bg-black">
-            {MY_CONTACT_HINT}
-          </motion.span>
-        )}
-      </AnimatePresence>
-      <button type="button" aria-label="My contact" aria-describedby="my-contact-hint" aria-haspopup="dialog"
-        onClick={() => {
-          if (held.current) return void (held.current = false);
-          setHint(false);
-          onOpen();
-        }}
-        onPointerEnter={(event) => event.pointerType === "mouse" && setHint(true)}
-        onPointerLeave={(event) => event.pointerType === "mouse" && setHint(false)}
-        onPointerDown={(event) => {
-          if (event.pointerType === "mouse") return;
-          held.current = false;
-          release();
-          hold.current = setTimeout(() => {
-            held.current = true;
-            setHint(true);
-          }, 500);
-        }}
-        onPointerUp={(event) => {
-          if (event.pointerType === "mouse") return;
-          release();
-          setHint(false);
-        }}
-        onPointerCancel={() => {
-          release();
-          setHint(false);
-        }}
-        onContextMenu={(event) => event.preventDefault()}
-        className="grid w-11 select-none place-items-center rounded-[9px] border border-black bg-white shadow-[inset_0_1px_2px_rgba(28,25,23,0.07)] outline-none [-webkit-touch-callout:none] focus-visible:bg-black/5 active:bg-black/5 dark:border-white dark:bg-black dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.45)] dark:focus-visible:bg-white/10 dark:active:bg-white/10"
-        style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}>
-        <Icon path={QR_ICON} className="size-[24px]" />
-      </button>
-    </div>
-  );
-}
-
-// My contact, over the whole screen: the card's code with Copy and New card,
-// nothing else. A tap anywhere but those three, or Escape, closes it, back to
-// whatever was on show.
 function MyCardDialog({ actions, onClose }) {
   const [message, setMessage] = useState(null);
+  const helpId = useId();
   return (
-    <FullscreenCard label="My contact" onClose={onClose}>
-      <div className="flex aspect-[10/11] w-full flex-col">
+    <FullscreenCard label="My contact" descriptionId={helpId} onClose={onClose}>
+      <h1 className="text-xl font-bold">My contact</h1>
+      <p id={helpId} className="mt-2 max-w-[36ch] text-center text-sm leading-snug">
+        Share this card so someone can add you and send or request payments.
+        In Glass Coins, they open <strong>Contacts → Add contact</strong> and scan this QR or paste the card you copy.
+      </p>
+      <div className="flex aspect-[10/11] min-h-[220px] max-h-[min(22rem,calc(100dvh-13rem))] w-full flex-col">
         <MyCardView actions={actions} onMessage={setMessage} />
       </div>
-      <p role={message?.error ? "alert" : "status"} className={`min-h-10 px-4 text-center text-[13px] ${message?.error ? "text-red-600 dark:text-red-400" : ""}`}>{message?.text}</p>
+      <p role={message?.error ? "alert" : "status"} className={`min-h-8 px-4 text-center text-[13px] ${message?.error ? "text-red-600 dark:text-red-400" : ""}`}>{message?.text}</p>
     </FullscreenCard>
   );
 }
 
-// A page over the whole screen (My contact): what it holds,
-// centred, and nothing else. A tap anywhere but a button, or Escape, closes
-// it, back to whatever was on show.
-function FullscreenCard({ label, onClose, children }) {
+// Close the card with the close button, a tap outside its content or Escape.
+function FullscreenCard({ label, descriptionId, onClose, children }) {
   useEffect(() => {
     const onKey = (event) => event.key === "Escape" && onClose();
     addEventListener("keydown", onKey);
@@ -1722,10 +1665,14 @@ function FullscreenCard({ label, onClose, children }) {
       role="dialog"
       aria-modal="true"
       aria-label={label}
-      onClick={(event) => !event.target.closest("button") && onClose()}
-      className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-white px-4 dark:bg-black"
+      aria-describedby={descriptionId}
+      onClick={(event) => event.target === event.currentTarget && onClose()}
+      className="fixed inset-0 z-50 flex flex-col items-center overflow-y-auto bg-white px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(48px,calc(env(safe-area-inset-top)+36px))] dark:bg-black"
     >
-      <div className="flex w-full max-w-[420px] flex-col items-center">{children}</div>
+      <div className="fixed right-4 top-[max(12px,env(safe-area-inset-top))]">
+        <FlatClose label={`Close ${label.toLowerCase()}`} onClick={onClose} />
+      </div>
+      <div className="my-auto flex w-full max-w-[420px] shrink-0 flex-col items-center">{children}</div>
     </motion.div>
   );
 }
@@ -4997,7 +4944,7 @@ const NAMED_VIEWS = ["add", "intro", "contact"];
 // the card's first row; a view's own takes its place while it shows.
 // `allContacts`: every contact, which the form checks a new name against.
 // `cover` (Send's typed request) takes the place of the card's content.
-function ContactRows({ contacts, allContacts, inline = false, bottomDivider = false, introductions: all = [], sent = [], empty, faucet, message, panel, onPanel, nameField, actions, onSend, onRequest, onPick, onRequestPick, cover }) {
+function ContactRows({ contacts, allContacts, inline = false, bottomDivider = false, showListAdd = true, introductions: all = [], sent = [], empty, faucet, message, panel, onPanel, nameField, actions, onSend, onRequest, onPick, onRequestPick, cover }) {
   // An introduction that carries a request is Activity's, among the history.
   const introductions = all.filter((intro) => !intro.requests.length);
   const [own, setOwn] = useState(null);
@@ -5155,7 +5102,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
       ) : (
         <EmptyState icon={PERSON_ICON}>No contact by that name</EmptyState>
       ))}
-      {!inline && addContact}
+      {!inline && showListAdd && addContact}
               </div>
               {inline && (
                 <div className="flex shrink-0 items-center border-t border-black dark:border-white">
@@ -9313,8 +9260,9 @@ export function App() {
       profiles={xProfiles}
     />
   );
-  const renderContacts = () => (
+  const renderContacts = (showListAdd = true) => (
     <ContactRows
+      showListAdd={showListAdd}
       contacts={book.contacts}
       introductions={book.introductions}
       sent={book.sent}
@@ -9413,11 +9361,20 @@ export function App() {
                   )}
                   {tab === "contacts" && (
                     <BoxFrame flat view="contacts">
-                      {!nestedContact && <header className="flex shrink-0 items-center justify-between pb-2">
-                        <h1 className="text-xl font-bold">Contacts</h1>
-                        <MyContactButton onOpen={() => setCardOwner({ view: walletView })} />
+                      {!nestedContact && <header className="mb-4 shrink-0">
+                        <h1 className="pb-4 text-xl font-bold">Contacts</h1>
+                        <div className="grid grid-cols-2 gap-2.5 px-0.5">
+                          <PressDepth depth={0} aria-haspopup="dialog" onClick={() => setCardOwner({ view: walletView })} className="min-h-12 h-auto! w-full gap-1.5! rounded-xl! bg-black! px-2! py-1! font-bold! text-white! dark:bg-white! dark:text-black!">
+                            <Icon path={QR_ICON} className="size-4 shrink-0" />
+                            <span>Share my contact</span>
+                          </PressDepth>
+                          <PressDepth depth={0} onClick={() => people.setPanel({ view: "add" })} className="min-h-12 h-auto! w-full gap-1.5! rounded-xl! px-2! py-1! font-bold!">
+                            <Icon path={ADD_ICON} className="size-4 shrink-0" />
+                            <span>Add contact</span>
+                          </PressDepth>
+                        </div>
                       </header>}
-                      {renderContacts()}
+                      {renderContacts(false)}
                     </BoxFrame>
                   )}
                   {tab === "settings" && (

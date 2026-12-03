@@ -647,7 +647,7 @@ test("real App: Home opens with the balance, Send, Receive and an Activity previ
     await app.click("View activity");
     assert.match(app.host.textContent, /No transactions yet/);
     await app.click("Contacts");
-    assert.ok(app.button("My contact"));
+    assert.ok(app.button("Share my contact"));
   } finally { await app.close(); }
 });
 
@@ -3227,7 +3227,9 @@ test("real App: the bottom bar opens Contacts and Settings directly", async () =
     assert.ok(nav.contains(app.button("Contacts")));
     assert.ok(nav.contains(app.button("Settings")));
     await app.click("Contacts");
-    assert.ok(app.button("My contact") && app.button("Add contact"));
+    const actions = [...app.host.querySelectorAll("header button")];
+    assert.deepEqual(actions.map(button => button.textContent), ["Share my contact", "Add contact"]);
+    assert.equal(app.host.querySelector('button[aria-label="Add contact"]'), null);
     await app.click("Settings");
     assert.ok(app.button("Hold for backup"));
     assert.match(app.host.textContent, /Courier/);
@@ -3241,15 +3243,21 @@ test("real App: My contact shows the wallet's public card, and a new card needs 
   try {
     await app.activate("wallet-a");
     await app.click("Contacts");
-    await app.click("My contact");
-    assert.ok(app.host.querySelector('[role="dialog"][aria-label="My contact"]'));
+    await app.click("Share my contact");
+    const dialog = app.host.querySelector('[role="dialog"][aria-label="My contact"]');
+    assert.equal(dialog.querySelector("h1").textContent, "My contact");
+    const instructions = document.getElementById(dialog.getAttribute("aria-describedby"));
+    assert.match(instructions.textContent, /Contacts → Add contact/);
+    assert.match(instructions.textContent, /scan this QR or paste the card/);
+    await app.click(instructions);
+    assert.ok(app.host.contains(dialog), "the instructions stay visible when tapped");
     assert.ok(app.button("Add contact"), "Contacts stays mounted behind it");
     assert.ok(app.button("Copy"), "the card's Copy is under its code");
     assert.equal(JSON.stringify(app.contactCalls.map(c => c.name)), '["publicCard"]');
     await app.click("Close my contact");
     assert.ok(!app.host.querySelector('[role="dialog"]'), "Escape closes it");
     assert.ok(app.button("Add contact"), "returns to Contacts");
-    await app.click("My contact");
+    await app.click("Share my contact");
     await app.click("New card");
     assert.equal(app.contactCalls.some(c => c.name === "rotatePublicCard"), false, "replacing a card the world holds asks first");
     assert.ok(app.host.textContent.includes("Share the new QR with anyone who wants to add you. Your existing contacts stay connected."));

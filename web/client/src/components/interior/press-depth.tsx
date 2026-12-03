@@ -149,6 +149,7 @@ export type PressDepthProps = {
   wrapperClassName?: string;
   "aria-label"?: string;
   "aria-expanded"?: boolean;
+  "aria-haspopup"?: React.AriaAttributes["aria-haspopup"];
   "aria-pressed"?: boolean;
 };
 
@@ -163,6 +164,7 @@ export function PressDepth({
   wrapperClassName = "",
   "aria-label": ariaLabel,
   "aria-expanded": ariaExpanded,
+  "aria-haspopup": ariaHasPopup,
   "aria-pressed": ariaPressed,
 }: PressDepthProps) {
   const reduced = useReducedMotion();
@@ -177,6 +179,7 @@ export function PressDepth({
       disabled={disabled}
       aria-label={ariaLabel}
       aria-expanded={ariaExpanded}
+      aria-haspopup={ariaHasPopup}
       aria-pressed={ariaPressed}
       data-pressed={pressed ? "" : undefined}
       onClick={onClick}
