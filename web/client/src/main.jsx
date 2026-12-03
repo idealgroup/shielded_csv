@@ -4792,11 +4792,34 @@ export function RequestPanel({ request, shown, checked = null, book, price, draf
   const reduced = useReducedMotion();
   const turn = reduced ? 0 : view === "pad" || view === "show" ? -1 : 1;
   // The amount asked, kept clear of the gear in its corner: it shrinks
-  // rather than run under it. With "Requesting" over it, it is centred
-  // between the gear's row and the pad's first row, moved down (`drop`) by
-  // half the room the pad leaves above itself (`spare`, under the top
-  // section's 8 px margin and over the pad's 8 px gap).
-  const figure = useFit(44, (el) => el.parentElement.parentElement, 84);
+  // rather than run under it. It is centred between the gear's row and the
+  // pad's first row, moved down (`drop`) by half the room the pad leaves
+  // above itself (`spare`, under the top section's 8 px margin and over the
+  // pad's 8 px gap). "Requesting" stands well above it, off the centring,
+  // at 22 px on one line, down to 16 px where a contact's long name needs
+  // it; a name longer still wraps onto two balanced lines at 15 px, closer
+  // to the amount, which keeps it under the gear's row on a short screen.
+  const figure = useFit(44, (el) => el.closest("section"), 84);
+  const labelText = picked ? `Requesting from ${picked.name}` : "Requesting";
+  // Set once the top section is in the frame's header, which may come later.
+  const [label, setLabel] = useState(null);
+  useLayoutEffect(() => {
+    const el = label;
+    if (!el) return;
+    const fit = () => {
+      const room = el.closest("section").clientWidth - 32;
+      Object.assign(el.style, { fontSize: "22px", whiteSpace: "nowrap", marginBottom: "", maxWidth: `${room}px` });
+      const size = Math.floor((22 * room * 10) / el.scrollWidth) / 10;
+      if (size >= 22) return;
+      if (size >= 16) el.style.fontSize = `${size}px`;
+      else Object.assign(el.style, { fontSize: "15px", whiteSpace: "normal", marginBottom: "8px" });
+    };
+    fit();
+    document.fonts?.ready.then(fit);
+    const watch = new ResizeObserver(fit);
+    watch.observe(el.closest("section"));
+    return () => watch.disconnect();
+  }, [label, labelText]);
   const [spare, setSpare] = useState(null);
   const [drop, setDrop] = useState(0);
   useLayoutEffect(() => {
@@ -4809,17 +4832,22 @@ export function RequestPanel({ request, shown, checked = null, book, price, draf
   }, [spare]);
   const top = (
     <section style={{ transform: `translateY(${drop}px)` }} className="absolute inset-0 flex flex-col items-center justify-center gap-1">
-      {/* What the amount is, a label in full ink, smaller and lighter than
-          the amount, where Send says whom it pays. */}
-      <div className="flex h-5 max-w-full items-center px-4 text-[15px]">
-        <span className="truncate">{picked ? `Requesting from ${picked.name}` : "Requesting"}</span>
-      </div>
+      {/* As high as the line under the amount is low, so the amount is the
+          centre. */}
+      <div className="h-5" />
+      <div className="relative">
+        {/* What the amount is, a label in full ink, smaller and lighter
+            than the amount, where Send says whom it pays. */}
+        <div ref={setLabel} className="absolute bottom-full left-1/2 mb-4 w-max -translate-x-1/2 text-center text-[22px] leading-tight text-balance">
+          {labelText}
+        </div>
       <div ref={amount.scope} className="tabular-nums">
         <div ref={figure} className="inline-flex whitespace-nowrap text-[44px] font-semibold leading-none tracking-tight">
           <Swap id={amount.inUsd ? "usd" : "btc"}>
             <Typed text={amount.inUsd ? formatCurrencyCentsInput(amount.amountStr) : formatBtc(amount.sats)} />
           </Swap>
         </div>
+      </div>
       </div>
       <div className="flex h-5 max-w-full items-center px-4 text-[14px]">
         <span className="truncate">
