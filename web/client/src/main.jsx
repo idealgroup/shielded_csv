@@ -46,11 +46,11 @@ import { useFaucetTab } from "./use-faucet-tab.js";
 import { isoTime, timeAgo, timeAgoAt } from "./time-ago.js";
 import { contactRequestRows, requestMeta, requestTitle } from "./contact-requests.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
-import { Collapse, FADE, Fade, IN, OUT, Pane, SPRING, Slide, Swap } from "./motion.jsx";
+import { Collapse, FADE, Fade, IN, OUT, SPRING, Swap } from "./motion.jsx";
 import { claimWithdrawals, createWithdrawalTokens, isPostAddress, ADDRESS_USED_WARNING, withdrawPrompt, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
 import { LIGHTNING_CHECK_MS, isLightningInvoice, lightningAddress, lightningAddressRange, lightningLabel, lightningMemo, lightningRefusal, openLightning } from "./lightning.js";
 import { routeReceived } from "./received-notice.js";
-import { ActivityFoot, ActivityLayout, Balance, BackupWordsButton, BoxFrame, CARD_AMOUNT_SIZE, CLOSE_ICON, EXPLORE_ICON, EmptyState, GetCoinsLink, HISTORY_ICON, NoTransactions, PERSON_ICON, PeopleToggles, SETTINGS_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WithdrawButton, formatBtc, pickFile, useBox, useFit } from "./shell.jsx";
+import { ActivityLayout, Balance, BackupWordsButton, BoxFrame, CARD_AMOUNT_SIZE, CLOSE_ICON, EXPLORE_ICON, EmptyState, ExplorerLink, FlatClose, NoTransactions, PERSON_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WalletHome, formatBtc, pickFile, useBox, useFit } from "./shell.jsx";
 
 const CardActionHost = createContext(null);
 const MyCardOpen = createContext(false);
@@ -938,15 +938,6 @@ const MESSAGE_ICON = "M80-80v-720q0-33 23.5-56.5T160-880h640q33 0 56.5 23.5T880-
 const COURIER_ICON = "M240-160q-50 0-85-35t-35-85H40v-440q0-33 23.5-56.5T120-800h560v160h120l120 160v200h-80q0 50-35 85t-85 35q-50 0-85-35t-35-85H360q0 50-35 85t-85 35Zm0-80q17 0 28.5-11.5T280-280q0-17-11.5-28.5T240-320q-17 0-28.5 11.5T200-280q0 17 11.5 28.5T240-240ZM120-360h32q17-18 39-29t49-11q27 0 49 11t39 29h272v-360H120v360Zm600 120q17 0 28.5-11.5T760-280q0-17-11.5-28.5T720-320q-17 0-28.5 11.5T680-280q0 17 11.5 28.5T720-240Zm-40-200h170l-90-120h-80v120ZM360-540Z";
 const CHEVRON_LEFT_ICON = "M560-240 320-480l240-240 56 56-184 184 184 184-56 56Z";
 
-function CardClose({ label, onClick, disabled }) {
-  return (
-    <PressDepth depth={0} aria-label={label} onClick={onClick} disabled={disabled}
-      className="h-7! w-11! justify-end! border-0! pl-0! pr-1!">
-      <Icon path={CLOSE_ICON} className="size-5" />
-    </PressDepth>
-  );
-}
-
 function BackAction({ onClick, label }) {
   return <TextAction icon={CHEVRON_LEFT_ICON} label={label} onClick={onClick}>Back</TextAction>;
 }
@@ -1310,7 +1301,6 @@ function Scanner({ close, onResult, onCancel, instruction, active = true, startO
   const visible = useIsPresent();
   const cardOpen = useContext(MyCardOpen);
   const present = active && visible && !cardOpen;
-  const box = useBox();
   // Withdraw can mount the scanner in response to its own ScanButton.
   const [attempt, setAttempt] = useState(startOnMount ? 1 : 0);
   const [error, setError] = useState("");
@@ -1381,7 +1371,7 @@ function Scanner({ close, onResult, onCancel, instruction, active = true, startO
               const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
               value = jsQR(frame.data, frame.width, frame.height, { inversionAttempts: "attemptBoth" })?.data ?? null;
             }
-            // Once: the scanner stays mounted while it slides away.
+            // Once: the scanner stays mounted while it fades out.
             if (value && !stopped) {
               stop();
               result.current(value);
@@ -1405,7 +1395,7 @@ function Scanner({ close, onResult, onCancel, instruction, active = true, startO
   }, [attempt, present]);
 
   return (
-    <section aria-label="QR scanner" className={instruction ? `relative flex min-h-0 flex-1 flex-col gap-3 p-3 ${box}` : "flex min-h-0 flex-1 flex-col items-center"}>
+    <section aria-label="QR scanner" className={instruction ? "relative flex min-h-0 flex-1 flex-col gap-3 p-3" : "flex min-h-0 flex-1 flex-col items-center"}>
       {close && <div className="absolute right-1 top-1">{close}</div>}
       {instruction && <div className="min-h-5 shrink-0 px-8 text-center text-[14px]">{!error && instruction}</div>}
       <div className="flex min-h-0 w-full flex-1 items-center justify-center">
@@ -1837,15 +1827,11 @@ const RAILS = {
 // pool of lookups; an aborted fetch does not stop that work, so a quote per
 // keypress could crowd out the one for the amount finally typed.
 const QUOTE_SETTLE_MS = 350;
-// A mode's place in Send, so a change of mode slides forward (from the
-// right) or back.
 // A checked tip's handle as Tip on X shows it: in X's case once its
 // profile is found, else as typed, lowercase.
 function shownHandle(recipient) {
   return recipient?.profile?.state === "found" ? recipient.profile.handle : recipient?.tip;
 }
-
-const SEND_ORDER = { amount: -1, rail: -1, to: 0, pad: 1, scan: 2, unlock: 2, link: 3 };
 
 // Filtering a draft keeps its selected survivor, or the next surviving
 // payment when that selection was removed. An empty draft starts afresh.
@@ -1882,10 +1868,7 @@ function undecideSendDraft(saved) {
 // link for the amount on the pad, funded by its slide; where the network
 // has a tip service, the
 // row's switch turns it to Tip on X, a tip of the pad's amount to an X
-// handle (`TipRow`). The row above the tab bar (`foot`, asked for with
-// `onFoot`) holds Settings at its right, and Back at its left in the picker.
-// Settings take the card's place: whether a payment to a payee that is no
-// contact carries this wallet's card.
+// handle (`TipRow`). The scanner can use the footer above the tab bar.
 // The payments scheduled when Send last closed (`draft`, a ref the App
 // keeps) come back, unless Send opens with a request of its own.
 // Send's refusal once the wallet it was opened for is no longer the one open.
@@ -1940,14 +1923,13 @@ function AmountField({ amount, price, label = "Amount", compact = false, current
 
 // The amount and action bar reserve their space. The keypad fits between them.
 function AmountCard({ heading, close, confirmation, locked, actionsRef, children }) {
-  const box = useBox();
   return (
-    <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${box}`}>
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       {close && <div className="flex shrink-0 justify-end px-1 pt-1">{close}</div>}
       <div inert={locked || undefined} className={`flex min-h-0 flex-1 flex-col px-3 ${close ? "" : "wallet-amount-top"}`}>
         {heading}
       </div>
-      {(confirmation || children) && <div ref={actionsRef} className={`shrink-0 gap-2 border-t border-black px-1.5 py-1 dark:border-white ${confirmation ? "flex items-center" : "grid auto-cols-fr grid-flow-col"}`}>
+      {(confirmation || children) && <div ref={actionsRef} className={`shrink-0 gap-2 px-1.5 py-1 ${confirmation ? "flex items-center" : "grid auto-cols-fr grid-flow-col"}`}>
         {confirmation || children}
       </div>}
     </div>
@@ -1988,20 +1970,35 @@ function KeptAmountField({ payment, price, balanceLeft, label, onChange }) {
   }} />;
 }
 
-// The action row under the Send and Request keypads.
-function PadAction({ icon, onClick, label, disabled, children }) {
+function SendOption({ icon, onClick, disabled, label, description, children }) {
   return (
-    <PressDepth depth={0} aria-label={label} onClick={onClick} disabled={disabled} className="wallet-card-action w-full flex-col gap-1! border-0! px-1!">
-      <Icon path={icon} className="size-[18px]" />
-      {children}
+    <PressDepth depth={0} aria-label={label} onClick={onClick} disabled={disabled}
+      wrapperClassName="w-full rounded-none! border-b border-black/15 last:border-b-0 dark:border-white/20"
+      className="h-auto! min-h-11 w-full justify-start! gap-3! rounded-none! border-0! px-2! py-2! text-left">
+      <Icon path={icon} className="size-5 shrink-0" />
+      <span className="min-w-0 flex-1">
+        <span className="block font-semibold">{children}</span>
+        {description && <span className="block text-xs font-normal">{description}</span>}
+      </span>
+      <Icon path={CHEVRON_RIGHT_ICON} className="size-5 shrink-0" />
     </PressDepth>
   );
 }
 
-function InlineContactPicker({ onClose, children }) {
+function WithdrawalPrivacy({ rail }) {
+  return (
+    <p className="shrink-0 px-2 py-2 text-xs leading-snug">
+      <strong>You’re leaving the private pool.</strong>{" "}
+      {rail !== "lightning" && "Bitcoin withdrawals make the payout amount and destination publicly visible on-chain. "}
+      {rail !== "bitcoin" && "For Lightning, the payout service can see the amount and destination."}
+    </p>
+  );
+}
+
+function InlineContactPicker({ onClose, showClose = true, children }) {
   const [query, setQuery] = useState("");
   return (
-    <div className="wallet-contact-picker my-2 flex min-h-0 w-full flex-col overflow-hidden rounded-lg border border-current">
+    <div className="wallet-contact-picker my-2 flex min-h-0 w-full flex-col overflow-hidden">
       <div className="flex shrink-0 items-center gap-2 border-b border-current px-2">
         <input type="text" aria-label="Find a contact" placeholder="Find a contact" autoComplete="off" enterKeyHint="done"
           value={query} onChange={event => setQuery(event.target.value)}
@@ -2014,7 +2011,7 @@ function InlineContactPicker({ onClose, children }) {
             }
           }}
           className="h-8 min-w-0 flex-1 bg-transparent text-[13px]" />
-        <CardClose label="Close contact picker" onClick={onClose} />
+        {showClose && <FlatClose label="Close contact picker" onClick={onClose} />}
       </div>
       {children(query.trim().toLowerCase())}
     </div>
@@ -2035,8 +2032,7 @@ function dollarEntryFromSats(sats, price) {
 const MAX_USD_WHOLE_DIGITS = 7;
 const SEND_AMOUNT_REQUIRED = "Choose an amount";
 
-function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, draft, balance, price, header, onFull, foot, onFoot, book, nameAtMailbox, actions, faucet, onSend, onRequest, onGift, gifts = [], onTakeBackGift, onGiftLink, onDone, onUnlocked, onTipBatch, tipped = [], profiles = {} }) {
-  const reduced = useReducedMotion();
+function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, header, onFull, foot, onFoot, book, nameAtMailbox, actions, faucet, onSend, onRequest, onGift, gifts = [], onTakeBackGift, onGiftLink, onDone, onClose = onDone, onUnlocked, onTipBatch, tipped = [], profiles = {} }) {
   // The wallet the screen shows.
   const walletView = useWalletView();
   // The wallet this Send is of (`sendView`): the one whose screen opened
@@ -2070,8 +2066,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // opens.
   const [startTip] = useState(() => (NAMES && !start.withdraw && !start.unlock && start.address ? handleFromInput(start.address) ?? tipFromLink(start.address, location.href) : null));
   // The amount keypad, recipient selection, payment review, scanner, gift
-  // link or withdrawal unlock, and the direction its pane slides in from.
-  // Withdraw in the Activity card: where the network pays out to both
+  // link or withdrawal unlock.
+  // In the withdrawal flow, where the network pays out to both
   // Bitcoin and Lightning the rail is chosen first, and its page then asks
   // for that rail's destination; with one rail its page opens at once.
   const rails = [wallet.withdrawals.available && "bitcoin", wallet.lightning.available && "lightning"].filter(Boolean);
@@ -2082,10 +2078,11 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const withdrawEntry = rails.length > 1 ? "rail" : "to";
   // Start the withdrawal camera only after the user chooses to scan.
   const [withdrawInput, setWithdrawInput] = useState("idle");
-  const [view, setView] = useState({ mode: start.unlock ? "unlock" : startTip ? "amount" : start.address || restored?.list[restored.at].address ? "pad" : inActivity ? withdrawEntry : start.withdraw || restored?.list.length > 1 ? "to" : "amount", side: 1 });
-  const { mode, side } = view;
-  const [inlinePicker, setInlinePicker] = useState(false);
-  const entryAmount = useRef(restored?.list[restored.at].amount ?? 0);
+  const [mode, setMode] = useState(() => start.unlock ? "unlock" : startTip ? "amount"
+    : start.address || restored?.list[restored.at].address ? "pad"
+    : inActivity ? withdrawEntry : start.withdraw || restored?.list.length > 1 ? "to" : "amount");
+  const entryAmount = useRef(restored?.list[restored.at].amount ?? (inActivity ? start.amount ?? 0 : 0));
+  const giftFromOptions = useRef(false);
   const scanFrom = useRef("amount");
   const scanVisit = useRef(0);
   // The withdrawal waiting on the post step, as an attempt of its own
@@ -2096,8 +2093,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const awaitingPost = useRef(start.unlock ? {} : null);
   const move = (next) => {
     if (inActivity && next !== "to") setWithdrawInput("idle");
-    if (next !== "scan" && !(mode === "scan" && next === "amount")) setInlinePicker(false);
-    setView((v) => ({ mode: next, side: reduced ? 0 : SEND_ORDER[next] < SEND_ORDER[v.mode] ? -1 : 1 }));
+    setMode(next);
   };
   // Navigation abandons the read that belonged to the previous view.
   const cancelRead = () => {
@@ -2140,6 +2136,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const activeGiftReview = useRef(giftReview);
   const giftFunding = giftReview?.funding === true;
   const giftActions = useRef(null);
+  const sendOptions = useRef(null);
   const restoreGiftFocus = useRef(false);
   // Where the network has a tip service, the row's switch: a gift link
   // ("link", the funding slide above) or Tip on X ("tip"), a tip of the
@@ -2171,7 +2168,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       if (giftKind !== "tip") giftActions.current?.querySelector('button:not([aria-pressed]):not([aria-label="Close gift"])')?.focus({ preventScroll: true });
     } else if (restoreGiftFocus.current) {
       restoreGiftFocus.current = false;
-      giftActions.current?.querySelector('button[aria-label="Gift"]')?.focus({ preventScroll: true });
+      const target = giftFromOptions.current ? sendOptions.current?.querySelector('button[aria-label="Gift"]') : giftActions.current?.querySelector("button");
+      target?.focus({ preventScroll: true });
     }
   }, [giftReview, giftFunding]);
   const given = gift && gifts.find(entry => giftUrl(entry.secret) === gift.link);
@@ -2222,22 +2220,15 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // Whether this payment carries this wallet's card, for a payee that is
   // no accepted contact; null until switched, which is the setting below.
   const [attach, setAttach] = useState(() => restored?.list[restored.at].attach ?? start.attach ?? null);
-  // Whether payments to non-contacts carry this wallet's card unless their
-  // switch says otherwise (a wallet setting; null until read), and whether
-  // Send's settings are open in the contacts card's place.
+  // The review shows the wallet's current default for attaching a card.
+  // A change elsewhere applies when the next review opens.
   const [shareCard, setShareCard] = useState(null);
-  const [settings, setSettings] = useState(false);
-  // Read again whenever the pad or Send's settings open: the setting may
-  // change in another tab. The pad sends what its
-  // switch shows (`attachChoice`), so a change made elsewhere after this
-  // read applies from the next one; the settings toggle flips what it shows,
-  // and does nothing until the setting is read.
   useEffect(() => {
     if (mode !== "pad") return;
     let live = true;
     Promise.resolve(actions.shareCard()).then((on) => { if (live) setShareCard(!!on); }, () => {});
     return () => { live = false; };
-  }, [mode, settings]);
+  }, [mode]);
   // A handle whose wallet changed since this wallet kept its address: Tip
   // on X offers to pay the new one, once the user has checked.
   // `{ handle, view }`: the forget is made only for the wallet that read it
@@ -2685,7 +2676,6 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   useEffect(() => {
     if (mode !== "to") {
       setPanel({ view: "list" });
-      setSettings(false);
       setTyping(false);
     }
   }, [mode]);
@@ -2839,12 +2829,12 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
 
   // What Send leaves behind for next time: the payments as they stand,
   // unless they were sent or none has a payee yet. Kept current after every
-  // render, since a Send opened again while this one slides away reads it
+  // render, since a Send opened again while this one fades out reads it
   // during its first render, before this one is gone.
   useEffect(() => {
     if (!present || !draft) return;
     const leaving = submitting || queued ? null : { list: withPad(), at };
-    const hasAmount = sats > 0 && !start.withdraw && !giftFunding && ["amount", "to", "scan"].includes(mode);
+    const hasAmount = sats > 0 && !start.withdraw && !giftFunding && ["amount", "options", "to", "scan", "withdraw"].includes(mode);
     draft.current = leaving && (hasAmount || leaving.list.some((p) => p.address)) ? leaving : null;
   });
 
@@ -3066,6 +3056,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
 
   const openGift = () => {
     if (!present || replaced || activeGiftReview.current) return;
+    giftFromOptions.current = mode === "options";
+    if (giftFromOptions.current) move("amount");
     if (!sats || exceeds(sats)) {
       setSendError(!sats ? SEND_AMOUNT_REQUIRED : "Not enough balance");
       shake();
@@ -3346,14 +3338,15 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
 
   // Closes Gift's row, cancelling a read it waits on, so a tip entered
   // and not yet sent never goes.
-  const closeGift = giftReview && (
-    <CardClose label="Close gift" disabled={giftFunding || submitting} onClick={() => {
-      restoreGiftFocus.current = true;
-      if (reading) cancelRead();
-      cancelGift();
-      setSendError("");
-    }} />
-  );
+  const leaveGift = () => {
+    if (giftFunding || submitting) return;
+    restoreGiftFocus.current = true;
+    if (reading) cancelRead();
+    cancelGift();
+    setSendError("");
+    if (giftFromOptions.current) move("options");
+  };
+  const closeGift = !closeRef && giftReview && <FlatClose label="Close gift" disabled={giftFunding || submitting} onClick={leaveGift} />;
 
   // Under the warning for a Bitcoin address withdrawn to before: take a
   // new one, or go on to the amount with this one all the same.
@@ -3693,7 +3686,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
 
   // The payments listed, in Activity's frame.
   const paymentList = (
-    <div inert={submitting || undefined} className="flex h-full flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
+    <div inert={submitting || undefined} className="flex h-full flex-col overflow-hidden">
       <div className="flex min-h-0 flex-1 flex-col">
         <div className="no-scrollbar min-w-0 flex-1 overflow-y-auto">
         {paymentError}
@@ -3745,17 +3738,39 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     </div>
   );
 
-  const toggleContactPicker = () => {
-    cancelRead();
-    if (inlinePicker && reading) setAddress("");
-    entryAmount.current = amount.sats;
-    setInlinePicker(!inlinePicker);
+  const hasFoot = mode === "scan" && !start.withdraw;
+  useLayoutEffect(() => { onFoot?.(hasFoot); }, [hasFoot, onFoot]);
+  const contactFormOpen = !start.withdraw && mode === "to" && NAMED_VIEWS.includes(panel.view);
+  const closeWithdrawal = () => {
+    if (submitting) return;
+    if (mode === "unlock" && !start.unlock) {
+      go("pad");
+    } else if (mode !== withdrawEntry && mode !== "unlock") {
+      if (mode === "pad") abort();
+      setTyped("");
+      setCrossed(null);
+      setRecipientError("");
+      go(withdrawEntry);
+    } else {
+      cancelRead();
+      onClose();
+    }
   };
-  const contactReview = mode === "pad" && !!address && contacts.some(c => normalizeScannedPayment(c.card) === address);
-  const hasFootActions = mode === "link" || mode === "scan" || ((mode === "amount" || mode === "to") && !start.withdraw);
-  const footerMode = contactReview ? "hidden" : mode === "to" && !start.withdraw ? "picker" : hasFootActions ? "actions" : "contacts";
-  useLayoutEffect(() => { onFoot?.(footerMode); }, [footerMode, onFoot]);
-  const contactFormOpen = !start.withdraw && (inlinePicker || mode === "to") && NAMED_VIEWS.includes(panel.view);
+  const closeRecipient = () => listed.length ? pick(listed[listed.length - 1].i) : go("options");
+  useLayoutEffect(() => {
+    if (!closeRef || !present || mode === "withdraw") return;
+    const back = inActivity ? closeWithdrawal
+      : giftReview ? leaveGift
+      : mode === "options" ? () => go("amount")
+      : mode === "scan" ? () => go(scanFrom.current)
+      : mode === "link" ? () => go("amount")
+      : contactFormOpen ? () => setContactPanel({ view: "list" })
+      : mode === "to" && !start.withdraw ? closeRecipient
+      : null;
+    closeRef.current = back;
+    return () => { if (closeRef.current === back) closeRef.current = null; };
+  });
+
   const chooseContact = (filter, inline = true) => (
     <ContactRows inline={inline} bottomDivider contacts={contacts.filter(c => c.name.toLowerCase().includes(filter))}
       allContacts={contacts} introductions={filter ? [] : book.introductions} sent={book.sent}
@@ -3777,29 +3792,28 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     </div>
   );
 
-  // The contacts and the settings take the top section's room as well
-  // (`onFull`); elsewhere it shows the balance.
-  const full = !start.withdraw && (mode === "to" || settings);
-  const needsAmount = mode === "amount" && !settings && sendError === SEND_AMOUNT_REQUIRED;
+  // Give recipient selection and withdrawal reviews the balance header's room.
+  const full = mode === "options" || mode === "withdraw" || (!start.withdraw && mode === "to") || (mode === "pad" && !!recipient?.withdraw);
+  const needsAmount = mode === "amount" && sendError === SEND_AMOUNT_REQUIRED;
   useLayoutEffect(() => { onFull?.(full); }, [onFull, full]);
   const top =
     mode === "pad" || mode === "amount" || mode === "link" || mode === "scan" || (mode === "to" && !start.withdraw) ? (
-      <Slide key="balance" dir={side} className="absolute inset-0">
+      <Fade instantExit key="balance" className="absolute inset-0">
         <Balance balance={balance} usd={formatUsd(balance, price)} />
-      </Slide>
+      </Fade>
     ) : mode === "to" ? (
-        <Slide key="balance" dir={side} className="absolute inset-0">
+        <Fade instantExit key="balance" className="absolute inset-0">
           <section className="flex h-full flex-col items-center justify-center gap-1 pb-4">
-            <h1 className="text-[24px] font-semibold leading-none">Withdraw</h1>
+            <h2 className="text-[24px] font-semibold leading-none">Withdraw</h2>
           </section>
           <div className="absolute left-0 top-0 z-10">
             <BackAction onClick={() => { cancelRead(); onDone(); }} />
           </div>
-        </Slide>
+        </Fade>
     ) : (
       // Above the body: on a short screen the steps and Back reach past
       // the header's box, and the pad below would take Back's presses.
-      <Slide key={mode} dir={side} className="absolute inset-0 z-10 grid place-items-center pb-4">
+      <Fade instantExit key={mode} className="absolute inset-0 z-10 grid place-items-center pb-4">
         <div className="flex flex-col items-center gap-3">
           <Steps
             items={["Post on X with your code in it", "Paste the post's link below", start.unlock ? "Your waiting withdrawal is claimed" : "Your withdrawal goes out"]}
@@ -3809,32 +3823,25 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
             else go("pad");
           }} />}
         </div>
-      </Slide>
+      </Fade>
     );
 
   return (
     <>
       {inActivity && (mode === "rail" || mode === "to" || mode === "pad") && (
-        <div className={`relative flex h-12 shrink-0 items-center justify-center border-b border-current ${mode === "pad" ? "withdraw-review-heading" : ""}`}>
-          <h1 className="font-semibold">{mode !== "rail" && RAILS[rail] ? `Withdraw to ${RAILS[rail].name}` : "Withdraw"}</h1>
-          <div className="absolute right-1"><CardClose disabled={submitting} label={mode === withdrawEntry ? "Close withdrawal" : "Return to Withdraw"} onClick={() => {
-            if (mode !== withdrawEntry) {
-              if (mode === "pad") abort();
-              setTyped("");
-              setCrossed(null);
-              setRecipientError("");
-              go(withdrawEntry);
-            } else {
-              cancelRead();
-              onDone();
-            }
-          }} /></div>
-        </div>
+        <header className="shrink-0 border-b border-black/15 dark:border-white/20">
+          <div className={`relative flex h-12 items-center justify-center ${mode === "pad" ? "withdraw-review-heading" : ""}`}>
+            <h2 className="font-semibold">{mode !== "rail" && RAILS[rail] ? `Withdraw to ${RAILS[rail].name}` : "Withdraw"}</h2>
+            {!closeRef && <div className="absolute right-1"><FlatClose disabled={submitting}
+              label={mode === withdrawEntry ? "Close withdrawal" : "Return to Withdraw"} onClick={closeWithdrawal} /></div>}
+          </div>
+          <WithdrawalPrivacy rail={mode === "rail" ? null : rail ?? (recipient?.lightning ? "lightning" : "bitcoin")} />
+        </header>
       )}
       {inActivity && mode === "unlock" && <div className="relative h-24 shrink-0">{top}</div>}
       {!inActivity && header &&
         createPortal(
-          <AnimatePresence initial={false} custom={side}>
+          <AnimatePresence initial={false}>
             {top}
           </AnimatePresence>,
           header,
@@ -3843,45 +3850,21 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         createPortal(
           <AnimatePresence initial={false} mode="popLayout">
             {mode === "scan" && (
-              <Fade as="span" key={mode} className="flex w-full items-center justify-between gap-1">
+              <Fade instantExit as="span" key={mode} className="flex w-full items-center justify-between gap-1">
                 <CardAction>{!start.withdraw && <span className="ml-auto"><TextAction icon={EDIT_ICON} onClick={openEditor}>Enter payment request</TextAction></span>}</CardAction>
-              </Fade>
-            )}
-            {(mode === "amount" || mode === "to" || mode === "link") && !start.withdraw && (
-              <Fade as="span" key="toggles" className="flex w-full min-w-0 items-center justify-end gap-1">
-                <TextAction
-                  icon={settings ? CLOSE_ICON : SETTINGS_ICON}
-                  label={settings ? "Close settings" : "Send settings"}
-                  pressed={settings}
-                  disabled={giftFunding}
-                  onClick={() => {
-                    cancelRead();
-                    cancelGift();
-                    setPanel({ view: "list" });
-                    setTyping(false);
-                    setSettings(!settings);
-                  }}
-                >
-                  {settings ? "Close" : "Settings"}
-                </TextAction>
               </Fade>
             )}
           </AnimatePresence>,
           foot,
         )}
-      <AnimatePresence initial={false} mode="popLayout" custom={side}>
-        {(mode === "amount" || mode === "link") && settings && (
-          <Slide key="settings" dir={side} className="flex min-h-0 flex-1 flex-col">
-            <BoxFrame view="settings"><WalletSettings actions={actions} acceptCards={acceptCards} onCourierChanged={onCourierChanged} /></BoxFrame>
-          </Slide>
+      <AnimatePresence initial={false} mode="popLayout">
+        {contactFormOpen && (
+          <Fade instantExit key="contact-form" className="flex min-h-0 flex-1 flex-col">
+            <BoxFrame flat view="contacts">{chooseContact("", false)}</BoxFrame>
+          </Fade>
         )}
-        {contactFormOpen && !settings && (
-          <Slide key="contact-form" dir={side} className="flex min-h-0 flex-1 flex-col">
-            <BoxFrame view="contacts">{chooseContact("", false)}</BoxFrame>
-          </Slide>
-        )}
-        {mode === "amount" && !settings && !contactFormOpen && (
-          <Slide key="amount" dir={side} className="flex min-h-0 flex-1 flex-col">
+        {mode === "amount" && !contactFormOpen && (
+          <Fade instantExit key="amount" className="flex min-h-0 flex-1 flex-col">
             {!needsAmount && <CardError message={sendError} />}
             <AmountCard
               // Gift's close: in the action row beside its switch where the
@@ -3927,12 +3910,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
                 {needsAmount && <p role="alert" className="absolute inset-x-0 bottom-full mb-1 text-center text-xs leading-none text-red-600 dark:text-red-400">{sendError}</p>}
                 <AmountField amount={amount} price={price} pad sub={amount.inUsd ? formatBtc(amount.sats) : formatUsd(amount.sats, price)} />
               </div>
-              <div className="wallet-send-input-slot wallet-keypad-slot">
-                {inlinePicker ? (
-                  <InlineContactPicker onClose={toggleContactPicker}>
-                    {chooseContact}
-                  </InlineContactPicker>
-                ) : <NumberPad amount={amount} onChange={text => {
+              <div className="wallet-keypad-slot">
+                <NumberPad amount={amount} onChange={text => {
                   // Locked while a tip waits on its handle's read: it tips
                   // the amount shown when the handle was entered.
                   if (activeGiftReview.current?.funding || submitting || tipLocked) return;
@@ -3942,39 +3921,62 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
                   if (giftReview && giftKind !== "tip") cancelGift();
                   setSendError("");
                   amount.enter(text);
-                }} />}
+                }} />
               </div></>}
             >
-              <PadAction icon={PERSON_ICON} onClick={toggleContactPicker}>Contact</PadAction>
-              <PadAction icon={SCAN_ICON} onClick={() => go("scan")}>Scan</PadAction>
-              <PadAction icon={REDEEM_ICON} onClick={() => {
-                setInlinePicker(false);
-                openGift();
-              }} label="Gift" disabled={replaced}>Gift</PadAction>
+              <SlideToConfirm
+                label="Slide to continue"
+                confirmedLabel="Payment options"
+                disabled={replaced}
+                onConfirm={() => {
+                  if (!present || replaced) return false;
+                  go("options");
+                }}
+              />
             </AmountCard>
-          </Slide>
+          </Fade>
+        )}
+        {mode === "options" && (
+          <Fade instantExit key="options" ref={sendOptions} className="no-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto">
+            <header className="flex shrink-0 items-center justify-between gap-2 border-b border-black/15 pb-2 dark:border-white/20">
+              <h2 className="text-xl font-bold">How to send</h2>
+              {sats > 0 && <span className="shrink-0 text-sm tabular-nums">{formatBtc(sats)}</span>}
+            </header>
+            <SendOption icon={PERSON_ICON} onClick={() => go("to")}>Contact</SendOption>
+            <SendOption icon={SCAN_ICON} onClick={() => go("scan")}>Scan</SendOption>
+            <SendOption icon={PASTE_ICON} onClick={openEditor}>Enter payment request</SendOption>
+            <SendOption icon={REDEEM_ICON} label="Gift" onClick={openGift} disabled={replaced}>Gift</SendOption>
+            {rails.length > 0 && (
+              <SendOption icon={BITCOIN_ICON} onClick={() => go("withdraw")} disabled={replaced}>Withdraw</SendOption>
+            )}
+          </Fade>
+        )}
+        {mode === "withdraw" && (
+          <Fade instantExit key="withdraw" className="flex min-h-0 flex-1 flex-col">
+            <SendFlow inActivity closeRef={closeRef} start={{ withdraw: true, amount: entryAmount.current }}
+              book={book} actions={actions} balance={balance} price={price} onSend={onSend}
+              onDone={() => { if (draft) draft.current = null; onDone(); }}
+              onClose={() => go("options")} onUnlocked={onUnlocked} />
+          </Fade>
         )}
         {mode === "rail" && (
-          <Slide key="rail" dir={side} className="flex min-h-0 flex-1 flex-col gap-3 p-3">
+          <Fade instantExit key="rail" className="no-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto">
             {rails.map(name => (
-              <PressDepth key={name} wrapperClassName="min-h-0 flex-1" className="h-full! w-full flex-col gap-1! px-3!" onClick={() => {
+              <SendOption key={name} icon={RAILS[name].icon} description={`${RAILS[name].takes}. ${RAILS[name].fee}.`} onClick={() => {
                 setRail(name);
                 setWithdrawInput("idle");
                 go("to");
               }}>
-                <Icon path={RAILS[name].icon} className="size-6" />
-                <span className="font-semibold">{RAILS[name].name}</span>
-                <span className="text-[12px] font-normal">{RAILS[name].takes}</span>
-                <span className="text-[12px] font-normal">{RAILS[name].fee}</span>
-              </PressDepth>
+                {RAILS[name].name}
+              </SendOption>
             ))}
-          </Slide>
+          </Fade>
         )}
-        {mode === "to" && (!contactFormOpen || settings) && (
-          <Slide key="to" dir={side} className="relative flex min-h-0 flex-1 flex-col">
+        {mode === "to" && !contactFormOpen && (
+          <Fade instantExit key="to" className="relative flex min-h-0 flex-1 flex-col">
             {start.withdraw && !inActivity && <div className="px-2 pt-2">{recipientTools}</div>}
             <AnimatePresence initial={false}>
-              {(start.withdraw || !typing) && !settings && (recipientError || sendError) && (
+              {(start.withdraw || !typing) && (recipientError || sendError) && (
                 // The text keeps most of the row: a choice it comes with
                 // (another address, the other rail) wraps under it.
                 <motion.div key={recipientError || sendError} {...FADE} className={`flex shrink-0 flex-wrap items-center gap-x-2 ${inActivity ? "px-3 pt-2" : "mb-2 px-2"}`}>
@@ -4003,24 +4005,22 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
                 <div className="shrink-0">{typedForm}</div>
               </div>
             ) : typing && start.withdraw ? (
-              <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto rounded-[12px] border border-black p-3 dark:border-white">
+              <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto p-3">
                 {typedForm}
               </div>
             ) : !start.withdraw && (
-              <BoxFrame view={settings ? "settings" : "contacts"}>
-                {settings ? (
-                  <WalletSettings actions={actions} acceptCards={acceptCards} onCourierChanged={onCourierChanged} />
-                ) : listed.length > 0 && !typing && !recipientError && !sendError ? (
+              <BoxFrame flat view="contacts">
+                {listed.length > 0 && !typing && !recipientError && !sendError ? (
                   <div className="mx-3 flex min-h-0 flex-1 flex-col [&>.wallet-contact-picker]:flex-1">
-                    <InlineContactPicker onClose={() => pick(listed[listed.length - 1].i)}>{chooseContact}</InlineContactPicker>
+                    <InlineContactPicker showClose={!closeRef} onClose={closeRecipient}>{chooseContact}</InlineContactPicker>
                     <TextAction icon={EDIT_ICON} onClick={openEditor}>Enter payment request</TextAction>
                   </div>
                 ) : (
                   <>
-                    <div className="wallet-card-input relative shrink-0 border-b border-black pl-2 pr-14 pb-0! dark:border-white">
-                      <div className="absolute right-1 top-1">
-                        <CardClose label="Close contact picker" onClick={() => listed.length ? pick(listed[listed.length - 1].i) : go("amount")} />
-                      </div>
+                    <div className={`wallet-card-input relative shrink-0 border-b border-black pl-2 pb-0! dark:border-white ${closeRef ? "" : "pr-14"}`}>
+                      {!closeRef && <div className="absolute right-1 top-1">
+                        <FlatClose label="Close contact picker" onClick={closeRecipient} />
+                      </div>}
                       <AmountLine amount={amount} price={price} large />
                     </div>
                     {recipientTools}
@@ -4045,38 +4045,38 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
                 )}
               </BoxFrame>
             )}
-          </Slide>
+          </Fade>
         )}
         {mode === "scan" && (
-          <Slide key={`scan-${scanVisit.current}`} dir={side} className="flex min-h-0 flex-1 flex-col">
-            <Scanner close={<CardClose label="Close scanner" onClick={() => go(scanFrom.current)} />} onResult={(value) => resolve(value, { scanned: true })} instruction="Point the camera at a payment QR" active={present} />
-          </Slide>
+          <Fade instantExit key={`scan-${scanVisit.current}`} className="flex min-h-0 flex-1 flex-col">
+            <Scanner close={!closeRef && <FlatClose label="Close scanner" onClick={() => go(scanFrom.current)} />} onResult={(value) => resolve(value, { scanned: true })} instruction="Point the camera at a payment QR" active={present} />
+          </Fade>
         )}
-        {mode === "link" && !settings && (
-          <Slide key="link" dir={side} className="flex min-h-0 flex-1 flex-col">
-            <GiftQr onClose={() => go("amount")} link={gift.link} amount={gift.amount} claimed={given?.status === "claimed"}
+        {mode === "link" && (
+          <Fade instantExit key="link" className="flex min-h-0 flex-1 flex-col">
+            <GiftQr onClose={closeRef ? undefined : () => go("amount")} link={gift.link} amount={gift.amount} claimed={given?.status === "claimed"}
               onTakeBack={given && !replaced && given.owner === sendView?.identity && wallet.givenHere(given) === true
                 ? () => onTakeBackGift(given, sendView) : undefined} />
-          </Slide>
+          </Fade>
         )}
         {mode === "unlock" && bridge?.gate && (
-          <Slide key="unlock" dir={side} className="flex flex-1 flex-col">
+          <Fade instantExit key="unlock" className="flex flex-1 flex-col">
             {/* Its checks answer for the attempt it was opened for. */}
             <UnlockWithdrawals bridge={bridge} onUnlocked={unlockFor(awaitingPost.current)} />
-          </Slide>
+          </Fade>
         )}
         {mode === "unlock" && !bridge?.gate && (
-          <Slide key="unlock-loading" dir={side} className="flex flex-1 flex-col items-center justify-center gap-3">
+          <Fade instantExit key="unlock-loading" className="flex flex-1 flex-col items-center justify-center gap-3">
             {recipientError ? (
               <>
                 <p role="alert" className="text-[12px] text-red-600 dark:text-red-400">{recipientError}</p>
                 <PressDepth onClick={loadUnlock}>Retry</PressDepth>
               </>
             ) : <p role="status">Checking the bridge</p>}
-          </Slide>
+          </Fade>
         )}
         {mode === "pad" && inActivity && (
-          <Slide key="withdraw-review" dir={side} className="withdraw-review flex min-h-0 flex-1 flex-col gap-1 px-3 pb-3 pt-[clamp(8px,calc(8dvh_-_30px),16px)]">
+          <Fade instantExit key="withdraw-review" className="withdraw-review flex min-h-0 flex-1 flex-col gap-1 px-3 pb-3 pt-[clamp(8px,calc(8dvh_-_30px),16px)]">
             <div className="withdraw-review-payee flex items-center justify-between gap-2" inert={submitting || undefined}>
               <div className="min-w-0">
                 <p className="break-words text-sm font-semibold leading-tight">{label(standing[at])}</p>
@@ -4099,13 +4099,14 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
               {paymentTotal}
               {sendSlider}
             </div>
-          </Slide>
+          </Fade>
         )}
         {mode === "pad" && !inActivity && fixedScan && (
-          <Slide key="fixed-review" dir={side} className="flex min-h-0 flex-1 flex-col">
-            <BoxFrame view="fixed-review">
+          <Fade instantExit key="fixed-review" className="flex min-h-0 flex-1 flex-col">
+            <BoxFrame flat view="fixed-review">
               <div className="min-h-0 flex-1 overflow-y-auto p-3" inert={submitting || undefined}>
                 {paymentError}
+                {recipient?.withdraw && <WithdrawalPrivacy rail={recipient.lightning ? "lightning" : "bitcoin"} />}
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
                     <p className="text-xs">Recipient</p>
@@ -4128,11 +4129,12 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
                 {sendSlider}
               </div>
             </BoxFrame>
-          </Slide>
+          </Fade>
         )}
         {mode === "pad" && !inActivity && !fixedScan && (
-          <Slide key="pad" dir={side} className="send-review flex min-h-0 flex-1 flex-col gap-1 overflow-hidden">
+          <Fade instantExit key="pad" className="send-review flex min-h-0 flex-1 flex-col gap-1 overflow-hidden">
             <div className="send-review-receivers min-h-[100px] flex-1">{paymentList}</div>
+            {recipient?.withdraw && <WithdrawalPrivacy rail={recipient.lightning ? "lightning" : "bitcoin"} />}
             {reading && <p role="status">Reading request…</p>}
             {/* The pad shrinks to its floor first; then the notes scroll under
                 the switches and Cancel, which stay in view. */}
@@ -4174,7 +4176,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
               {paymentTotal}
               {sendSlider}
             </div>
-          </Slide>
+          </Fade>
         )}
       </AnimatePresence>
     </>
@@ -4562,7 +4564,7 @@ function AmountLine({ amount, price, sub, large = false, centered = false }) {
 // Share or Copy sits in the bottom one.
 const CARD_PAD = 36;
 
-export function RequestPanel({ request, shown, checked = null, book, price, balance = null, header, onFull, foot, initialMode, contact = null, onFoot, onCreate, onReveal = async () => {}, onShow, onCourier, acceptCards, actions, onAsk, onPay, faucet, viewRef, name = null }) {
+export function RequestPanel({ request, shown, checked = null, book, price, balance = null, header, onFull, foot, initialMode, contact = null, onFoot, onCreate, onReveal = async () => {}, onShow, actions, onAsk, onPay, faucet, viewRef, closeRef }) {
   const present = useIsPresent();
   const active = useRef(false);
   useLayoutEffect(() => {
@@ -4601,10 +4603,6 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
   // succession leave one request, not one each.
   const made = useRef(undefined);
   const asking = useRef(Promise.resolve());
-  const showOnly = (entry) => {
-    made.current = undefined;
-    setShown(entry);
-  };
   const ask = (amount) => {
     const replaces = made.current === undefined ? shown?.request : made.current;
     const run = asking.current.then(async () => {
@@ -4711,50 +4709,32 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
     people.setPanel({ view: "list" });
     setView("show");
   };
-  // The gear opens the settings over whatever is on show, and closing them
-  // goes back to it: the pad keeps what was typed.
-  const [under, setUnder] = useState(view);
-  const closeSettings = () => setView(under);
-  const gear = () => {
-    if (view === "settings") return closeSettings();
-    setUnder(view);
-    setView("settings");
-  };
-
-  // The contacts card's view and the courier, shared with Activity.
+  // Contact details use the same contact book as the Contacts tab.
   const people = usePeople(book.view);
+  const backFromContact = () => {
+    setPicked(null);
+    setMode("pick");
+    setView("show");
+  };
+  useLayoutEffect(() => {
+    if (!closeRef || !present) return;
+    const back = picked && !contact ? backFromContact
+      : view === "pad" && !picked ? () => { amount.set(askedAmount, true); setView("show"); }
+      : view === "show" && people.panel.view !== "list" ? () => people.setPanel({ view: "list" })
+      : view === "show" && mode !== "qr" ? () => setMode("qr") : null;
+    closeRef.current = back;
+    return () => { if (closeRef.current === back) closeRef.current = null; };
+  });
   // Where the network has a faucet it is a row of its own, not the contact
   // kept for the address it pays: first while it has something to pay.
   const welcomedAgo = faucet?.welcomed ? timeAgo(faucet.welcomed) : "";
   const faucetRow = faucet ? { first: faucetPays(faucet), line: faucetLine({ ...faucet, welcomedAgo }) } : null;
 
-  const settingsOn = view === "settings";
-  const footContent = (
-    <>
-      <CardAction>
-        {!settingsOn && picked && (
-          <BackAction label="Back to contacts" onClick={() => {
-            setPicked(null);
-            setMode("pick");
-            setView("show");
-          }} />
-        )}
-        {!settingsOn && view === "show" && mode === "contacts" && (
-          <BackAction label="Back to QR" onClick={() => setMode("qr")} />
-        )}
-      </CardAction>
-      <TextAction icon={settingsOn ? CLOSE_ICON : SETTINGS_ICON} label={settingsOn ? "Close settings" : "Request settings"} pressed={settingsOn} onClick={gear}>
-        {settingsOn ? "Close" : "Settings"}
-      </TextAction>
-    </>
-  );
-  useEffect(() => onFoot(true), []);
+  const backToQr = view === "show" && mode === "contacts";
+  const hasFoot = !!picked || backToQr;
+  useLayoutEffect(() => { onFoot?.(hasFoot); }, [hasFoot, onFoot]);
 
-  // The pad comes in from the right and the code or list back from the
-  // left; with reduced motion they only fade.
-  const reduced = useReducedMotion();
-  const turn = reduced ? 0 : view === "show" ? -1 : 1;
-  const field = !settingsOn && picked ? (
+  const field = picked ? (
       <FloatingLabelInput
         label="Request from"
         value={picked.name}
@@ -4775,9 +4755,9 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
         {savedNote && <span> · {savedNote}</span>}
       </>} />
   );
-  // The contacts and the settings take the top section's room as well
-  // (`onFull`); elsewhere it shows the balance, or the contact asked.
-  const full = !field && (view === "settings" || mode === "contacts");
+  // Give the contact list the top section's room. The request amount pad
+  // uses the top section for the chosen contact or the balance.
+  const full = !field && mode === "contacts";
   useLayoutEffect(() => { onFull?.(full); }, [onFull, full]);
   return (
     <>
@@ -4785,11 +4765,11 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
         createPortal(
           <AnimatePresence initial={false} mode="popLayout">
             {field ? (
-              <Fade key="field" className="absolute inset-0">
+              <Fade instantExit key="field" className="absolute inset-0">
                 {field}
               </Fade>
             ) : (
-              <Fade key="balance" className="absolute inset-0">
+              <Fade instantExit key="balance" className="wallet-receive-balance absolute inset-x-0 top-0">
                 <Balance balance={balance} usd={formatUsd(balance, price)} />
               </Fade>
             )}
@@ -4799,9 +4779,12 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
       {foot &&
         createPortal(
           <AnimatePresence initial={false} mode="popLayout">
-            {footContent && (
-              <Fade as="span" key="toggles" className="flex w-full min-w-0 items-center justify-end gap-1">
-                {footContent}
+            {hasFoot && (
+              <Fade instantExit as="span" key="back" className="flex w-full min-w-0 items-center">
+                <CardAction>
+                  {picked ? <BackAction label="Back to contacts" onClick={backFromContact} />
+                    : <BackAction label="Back to QR" onClick={() => setMode("qr")} />}
+                </CardAction>
               </Fade>
             )}
           </AnimatePresence>,
@@ -4809,9 +4792,9 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
         )}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden">
         <CardError message={error} />
-        <AnimatePresence initial={false} mode="popLayout" custom={turn}>
+        <AnimatePresence initial={false} mode="popLayout">
           {view === "pad" && picked ? (
-            <Slide key="pad" dir={turn} className="flex min-h-0 flex-1 flex-col">
+            <Fade instantExit key="pad" className="flex min-h-0 flex-1 flex-col">
                 <div className="flex min-h-0 flex-1 flex-col py-1">
                   <div className="shrink-0">{amountLine}</div>
                   <div className="wallet-keypad-slot">
@@ -4824,14 +4807,12 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
                     </Swap>
                   </PressDepth>
                 </div>
-            </Slide>
+            </Fade>
           ) : (
-            // The code, the contacts and the settings: one card whose content changes.
-            <Slide key="card" dir={turn} className="flex min-h-0 flex-1 flex-col">
-            <BoxFrame view={view === "settings" ? view : mode === "contacts" ? "contacts" : "code"}>
-          {view === "settings" ? (
-            <WalletSettings actions={actions} acceptCards={acceptCards} onCourierChanged={async () => { await onCourier(); showOnly(null); }} handles={name} />
-          ) : mode === "contacts" ? (
+            // The QR code and the contacts share the same frame.
+            <Fade instantExit key="card" className="flex min-h-0 flex-1 flex-col">
+            <BoxFrame flat view={mode === "contacts" ? "contacts" : "code"}>
+          {mode === "contacts" ? (
             <>
               <div className="wallet-card-input shrink-0 border-b border-black px-2 pb-0! dark:border-white">
                 {amountLine}
@@ -4885,7 +4866,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
               />
           )}
             </BoxFrame>
-            </Slide>
+            </Fade>
           )}
         </AnimatePresence>
       </div>
@@ -4893,16 +4874,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
   );
 }
 
-// What Request and Activity share of the contact book and the settings: the
-// courier, and which view the contacts card shows. `onCourier` names the
-// courier in the request on show; `onCourierChanged` runs once a new courier
-// is taken.
-//
-// `wallet` is the view of the wallet whose contacts and settings show: what
-// the contacts card shows is kept for the view it was opened under (a
-// contact's page, an introduction or a form names that wallet's contacts),
-// so another wallet installed starts at the list, and the courier is set
-// for that wallet.
+// A contact page or form is bound to the wallet whose contacts it shows.
 function usePeople(view) {
   const nameField = useRef(null);
   // What the contacts card shows (`ContactRows`); the form's name field is
@@ -4934,8 +4906,7 @@ function Switch({ on, onClick, label, fit, children }) {
   );
 }
 
-// All three tabs mount the same menu within their own card. `handles`: the
-// X handles linked, which the settings list (`SettingsList`'s `name`).
+// `handles` supplies the linked X handles shown in Settings.
 function WalletSettings({ actions, acceptCards, onCourierChanged, handles = null }) {
   const view = useWalletView();
   const [page, setPage] = useState({ name: "settings", view });
@@ -4955,7 +4926,10 @@ function WalletSettings({ actions, acceptCards, onCourierChanged, handles = null
     actions.setShareCard(next).catch(() => setShareCard(!next));
   };
   if (name === "backup") return (
-    <ActivityLayout history={<BackupWords />} foot={<TextAction icon={CLOSE_ICON} label="Close the backup words" onClick={() => open("settings")}>Close</TextAction>} />
+    <>
+      <div className="flex shrink-0 justify-end"><FlatClose label="Close the backup words" onClick={() => open("settings")} /></div>
+      <ActivityLayout history={<BackupWords />} />
+    </>
   );
   if (name === "courier") {
     const take = async (url) => {
@@ -5088,7 +5062,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
       <CardNotice />
       <div className="relative min-h-0 flex-1">
         <AnimatePresence initial={false}>
-          <Fade key={cover ? "cover" : view} className="absolute inset-0 flex flex-col">
+          <Fade key={cover ? "cover" : view} instantExit className="absolute inset-0 flex flex-col">
             {cover ? (
               <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto p-3">{cover}</div>
             ) : view === "intro" ? (
@@ -5210,7 +5184,7 @@ function SettingsList({ courier, onCourier, acceptCards, onBackup, shareCard, on
   return (
     <div className={`no-scrollbar min-h-0 flex-1 overflow-y-auto ${box}`}>
       <CardNotice />
-      <div className="border-b border-black dark:border-white"><BackupWordsButton onClick={onBackup} /></div>
+      <div className="pb-2"><BackupWordsButton onClick={onBackup} /></div>
       {name && (
         // A column, so the rows' inline-flex faces sit on no line box and
         // stay clear of the divider under them.
@@ -5326,8 +5300,8 @@ function CourierList({ courier, onPick, onAdd, onBack }) {
   return (
     <div className={`no-scrollbar min-h-0 flex-1 overflow-y-auto ${box}`}>
       {onBack && (
-        <div className="border-b border-black p-2 dark:border-white">
-          <BackAction label="Back to settings" onClick={onBack} />
+        <div className="flex justify-end">
+          <FlatClose label={adding ? "Close the courier form" : "Close courier settings"} onClick={adding ? () => setAdding(false) : onBack} />
         </div>
       )}
       {adding ? (
@@ -5350,12 +5324,13 @@ function CourierList({ courier, onPick, onAdd, onBack }) {
           {error && <p className="px-3 py-2 text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
         </>
       )}
-      {/* + opens the form in the list's place, and closes it as ×. */}
-      <div className="border-b border-black last:border-b-0 dark:border-white">
-        <PressDepth depth={0} onClick={adding ? () => setAdding(false) : openAdd} disabled={busy} aria-label={adding ? "Close the courier form" : "Add a courier"} wrapperClassName="w-full" className="h-12! w-full border-0! font-normal!">
-          <Icon path={adding ? CLOSE_ICON : ADD_ICON} className={adding ? "size-[20px]" : "size-6"} />
-        </PressDepth>
-      </div>
+      {(!adding || !onBack) && (
+        <div className="border-b border-black last:border-b-0 dark:border-white">
+          <PressDepth depth={0} onClick={adding ? () => setAdding(false) : openAdd} disabled={busy} aria-label={adding ? "Close the courier form" : "Add a courier"} wrapperClassName="w-full" className="h-12! w-full border-0! font-normal!">
+            <Icon path={adding ? CLOSE_ICON : ADD_ICON} className={adding ? "size-[20px]" : "size-6"} />
+          </PressDepth>
+        </div>
+      )}
     </div>
   );
 }
@@ -5421,9 +5396,9 @@ function GiftQr({ link, amount, claimed, onTakeBack, onClose }) {
   };
   const copyLink = () => copy(link);
   return (
-    <BoxFrame view="gift">
+    <BoxFrame flat view="gift">
       <div className="gift-heading relative shrink-0 px-12 pt-3 text-center tabular-nums">
-        <div className="absolute right-1 top-1"><CardClose label="Close gift" onClick={onClose} /></div>
+        {onClose && <div className="absolute right-1 top-1"><FlatClose label="Close gift" onClick={onClose} /></div>}
         <h2>
         <span className="text-[13px]">Gift of </span>
         <span ref={figure} className="block whitespace-nowrap text-[32px] font-semibold leading-none tracking-tight">{formatBtc(amount)}</span>
@@ -5866,7 +5841,7 @@ function NameForm({ current, field, onSave, onDone }) {
 // row can be paid at once. A row with nothing to do is not tappable. The
 // expansion's height animates, and the row comes into view if it opened
 // below the history's edge.
-function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, open, onToggle, onPress, notes, actions, sideActions, form, slide }) {
+function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, open, onToggle, onPress, notes, actions, sideActions, form, slide, compact = false }) {
   const li = useRef(null);
   const setRef = (el) => {
     li.current = el;
@@ -5882,7 +5857,7 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
         <div className={`truncate text-[14px] font-medium transition-opacity ${muted ? "opacity-60" : ""}`}>{title}</div>
         <div className={`truncate text-[12px] transition-opacity ${muted ? "opacity-80" : ""}`}>{meta || " "}</div>
       </div>
-      {!sideActions && <div className={`shrink-0 text-right tabular-nums transition-opacity ${muted ? "opacity-60" : ""}`}>{right}</div>}
+      {(!sideActions || compact) && <div className={`shrink-0 text-right tabular-nums transition-opacity ${muted ? "opacity-60" : ""}`}>{right}</div>}
     </>
   );
   const reveal = (behavior = "smooth") => {
@@ -5903,6 +5878,11 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
     if (height > (heights.current[part] ?? 0)) reveal("instant");
     heights.current[part] = height || 0;
   };
+  if (compact) return (
+    <li className="border-b border-black/15 last:border-b-0 dark:border-white/20">
+      <div className="flex items-start justify-between gap-3 px-3.5 py-2">{content}</div>
+    </li>
+  );
   return (
     <motion.li
       ref={setRef}
@@ -5911,7 +5891,7 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
       initial={{ opacity: 0, height: 0, overflow: "hidden" }}
       animate={{ opacity: 1, height: "auto", transition: { height: SPRING, opacity: IN }, transitionEnd: { overflow: "visible" } }}
       exit={{ opacity: 0, height: 0, overflow: "hidden", transition: { height: SPRING, opacity: OUT } }}
-      className={`border-b border-black last:border-b-0 dark:border-white ${sideActions ? "flex items-center" : ""}`}
+      className={`border-b border-black/15 last:border-b-0 dark:border-white/20 ${sideActions ? "flex items-center" : ""}`}
     >
       {expandable || onPress ? (
         <button
@@ -6346,7 +6326,7 @@ function ClaimTips({ state, faucet = false, onSignIn, onLink, onReplace, onDecli
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order). A tap opens a row's actions; one row at a time.
-function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), takingBackGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], contacts = [], rowPayments = {}, balance = null, paidRequests, price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onPayNow, onAcceptIntroduction, onDismissIntroduction, onResend, onTakeBackGift, onShowRequest, onDismissRequested, onCancelRequested, onRetryFaucet, onUnlockWithdrawals, onName, onTakeBack, profiles = {} }) {
+function History({ compact = false, transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), takingBackGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], contacts = [], rowPayments = {}, balance = null, paidRequests, price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onPayNow, onAcceptIntroduction, onDismissIntroduction, onResend, onTakeBackGift, onShowRequest, onDismissRequested, onCancelRequested, onRetryFaucet, onUnlockWithdrawals, onName, onTakeBack, profiles = {} }) {
   const [openId, setOpenId] = useState(null);
   const [naming, setNaming] = useState(null);
   // A name form's field, focused in the tap that opens it, keyboard and all
@@ -6443,12 +6423,13 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
     setConfirming(null);
     setOpenId((now) => (now === id ? null : id));
   };
+  const history = [...waiting, ...rows];
   return (
     <section>
       <ul className="relative">
         <AnimatePresence initial={false}>
-          {[...waiting, ...rows].map((tx) => {
-            const common = { open: openId === tx.id, onToggle: toggle(tx.id) };
+          {(compact ? history.slice(0, 3) : history).map((tx) => {
+            const common = { compact, open: openId === tx.id, onToggle: toggle(tx.id) };
             if (tx.asked?.faucet) {
               const context = { busy: faucetBusy, welcomeAvailable, coordinationAvailable, onRetry: () => onRetryFaucet(tx.asked) };
               return <FaucetHistoryRow key={tx.id} {...common} entry={tx.asked} context={context} />;
@@ -6672,10 +6653,12 @@ export function App() {
   const shownView = useRef(walletView);
   shownView.current = walletView;
   const [price, setPrice] = useState(cache.price ?? 0);
-  // `dir` is the side the pane comes in from: 1 from the right, -1 from the left.
-  const [{ tab, dir }, setView] = useState({ tab: "activity", dir: 1 });
-  // Reduced motion: panes only fade.
-  const shift = useReducedMotion() ? 0 : dir;
+  const [tab, showTab] = useState("home");
+  const currentTab = useRef(tab);
+  currentTab.current = tab;
+  const flowOrigins = useRef({ send: "home", request: "home" });
+  const sendClose = useRef(null);
+  const requestClose = useRef(null);
   const [sendStart, setSendStart] = useState({ address: "", key: 0 });
   // Each wallet session owns a draft holder. Exiting panes retain the old
   // holder, so their late effects cannot restore the replaced wallet's draft.
@@ -6760,11 +6743,10 @@ export function App() {
   // Request's foot above the tab bar, which Request fills by view: none on
   // its pad, whose room then goes to the pane, as on Send.
   const [requestFoot, setRequestFoot] = useState(null);
-  // Send's foot above the tab bar: its settings toggle, which Send puts there while it asks who to pay.
+  // Send's scanner footer above the tab bar.
   const [sendFoot, setSendFoot] = useState(null);
-  const [sendFooterMode, setSendFooterMode] = useState("contacts");
-  const sendHasFoot = sendFooterMode === "actions" || sendFooterMode === "picker";
-  const [requestHasFoot, setRequestHasFoot] = useState(true);
+  const [sendHasFoot, setSendHasFoot] = useState(false);
+  const [requestHasFoot, setRequestHasFoot] = useState(false);
   const [failure, setFailure] = useState(null);
   const [metadataFailures, setMetadataFailures] = useState({});
   const updateSavedList = (set, key, operation, change, onSaved, view = null) => {
@@ -7044,7 +7026,8 @@ export function App() {
     requestOwner.current = null;
     requestOpening.current++;
     setSendStart((prev) => ({ address: "", key: prev.key + 1 }));
-    setView({ tab: "activity", dir: 1 });
+    flowOrigins.current = { send: "home", request: "home" };
+    showTab(currentTab.current === "home" ? "home" : "activity");
     setFailure(null);
     setMetadataFailures({});
     // The claim and everything it offers (its Retry, Link, a code from a
@@ -7966,14 +7949,8 @@ export function App() {
     };
   }, [screen, refresh]);
 
-  // Panes slide in from the side of the tab they belong to.
-  const showTab = useCallback((next) => {
-    const order = (value) => TABS.findIndex((t) => t.value === value);
-    setView((prev) => ({ tab: next, dir: order(next) < order(prev.tab) ? -1 : 1 }));
-  }, []);
-
   // `amount` and `queued` (its id) when a queued payment is sent again.
-  // `withdraw`: Send opened for a Bitcoin address, from Activity's Withdraw.
+  // `withdraw`: Send opened to read a withdrawal destination.
   // `unlock`: straight to the post that unlocks withdrawals, for a claim
   // waiting on a token.
   // `choices`: the disclosure switches as a payment being made again had
@@ -7988,6 +7965,7 @@ export function App() {
     // the selected survivor keep their place in Send.
     sendDraft.current.current = filterSendDraft(sendDraft.current.current, (p) => !p.queued || !removedQueued.current.has(p.queued));
     setSendStart((prev) => ({ address, amount, queued, withdraw, unlock, tell: choices.tell ?? null, attach: choices.attach ?? null, reviewed: choices.reviewed ?? null, requireUnpaid: choices.requireUnpaid === true, listed: choices.listed ?? null, key: prev.key + 1 }));
+    if (currentTab.current !== "send") flowOrigins.current.send = currentTab.current;
     showTab("send");
   }, [showTab]);
 
@@ -8179,6 +8157,7 @@ export function App() {
     const held = request && !requestUsed.current ? request : "";
     const opening = ++requestOpening.current;
     setCheck(null);
+    if (currentTab.current !== "request") flowOrigins.current.request = currentTab.current;
     showTab("request");
     showChecked(held, opening);
   };
@@ -8890,7 +8869,7 @@ export function App() {
 
   // Taps on the prerendered screens before the app took over (index.html).
   useEffect(() => {
-    const early = TABS.find((t) => t.label === globalThis.__earlyTab);
+    const early = TABS.find((t) => t.label === globalThis.__earlyTab || (t.value === "activity" && globalThis.__earlyTab === "View activity"));
     if (early) selectTab(early.value);
   }, []);
 
@@ -8983,9 +8962,6 @@ export function App() {
     setScreen("wallet");
   };
 
-  // Activity's second views, as Request has them: the contacts card, and the
-  // settings pages (with the courier deeper), shown in place of the history
-  // card by the toggles in the foot row. They end with the tab.
   // What Activity's card shows, kept for the view it was opened under: the
   // backup words and a contact's page are that wallet's, so another wallet
   // installed starts at its history.
@@ -9014,15 +8990,39 @@ export function App() {
   // The X handles linked, listed in the settings (`SettingsList`).
   const settingsName = NAMES ? { links: tipEntries.links, onOpen: openClaim, full: tipEntries.links.length >= MAX_LINKED_HANDLES } : null;
   const people = usePeople(walletView);
-  const activityWithdraw = activityView === "withdraw" || activityView === "unlock";
-  const activitySettings = activityView === "settings";
+  const activityBackup = activityView === "backup";
   const courierChanged = async () => { await changeCourier(); showRequest(null); };
 
   const selectTab = (next) => {
     if (next === "request") openRequest();
     else if (next === "send") openSend();
-    else showTab(next);
+    else {
+      setActivityView("history");
+      people.setPanel({ view: "list" });
+      showTab(next);
+    }
   };
+
+  const nestedContact = people.panel.view !== "list";
+  const closeContact = () => {
+    people.setPanel({ view: "list" });
+    if (tab === "activity") setActivityView("history");
+  };
+  const close = tab === "send" || tab === "request"
+    ? { label: tab === "send" ? "Close Send" : "Close Receive", onClick: () => {
+      const back = tab === "send" ? sendClose.current : requestClose.current;
+      if (back) {
+        back();
+        return;
+      }
+      const origin = flowOrigins.current[tab];
+      flowOrigins.current[tab] = "home";
+      showTab(origin);
+    } }
+    : tab === "activity" && activityBackup
+      ? { label: "Close the backup words", onClick: () => setActivityView("history") }
+      : (tab === "contacts" && nestedContact) || (tab === "activity" && activityView === "contacts")
+        ? { label: "Close contact details", onClick: closeContact } : null;
 
   // Activity shows one banner at a time: the newest raised takes the place
   // of the one on show, which shows again once the newer one is gone, so no
@@ -9155,7 +9155,8 @@ export function App() {
   const picked = bannerPick && bannerPick.raises === bannerRaises.current ? turns.find((b) => String(b.key) === bannerPick.key) : null;
   const banner = picked ?? turns[0] ?? null;
   const bannerBody = useRef(null);
-  const visibleBannerKey = tab === "activity" && activityView === "history" ? banner?.key : null;
+  const showBanner = tab === "home" || (tab === "activity" && activityView === "history");
+  const visibleBannerKey = showBanner ? banner?.key : null;
   useLayoutEffect(() => {
     if (bannerBody.current) bannerBody.current.scrollTop = 0;
   }, [visibleBannerKey]);
@@ -9165,29 +9166,23 @@ export function App() {
     next: () => setBannerPick({ key: String(turns[(turns.indexOf(banner) + 1) % turns.length].key), raises: bannerRaises.current }),
   };
 
-  // A pad's foot is its slide or Ask button, which a notice must not cover:
-  // there the notice waits, as Send and Request have a foot row only off
-  // their pads.
-  const shownNotice = notice && (tab === "activity" ? notice.anywhere : tab === "send" ? sendHasFoot : requestHasFoot) ? notice : null;
+  // Wait for Send's footer so the notice does not cover its confirmation.
+  const shownNotice = notice && (tab === "send" ? sendHasFoot : tab === "request" || notice.anywhere) ? notice : null;
   const noticeMessage = shownNotice && { key: shownNotice.key, text: shownNotice.text, onOpen: shownNotice.plain ? undefined : () => { setNotice(null); setActivityView("history"); showTab("activity"); }, onDismiss: () => setNotice(null) };
   // The banner takes space in the frame above the card; one opened tall
   // scrolls there so the Activity rows and footer still have room.
   const cardOpen = !!cardOwner && sameShown(cardOwner.view, walletView);
-  // My contact, beside the tab bar on every tab and in its style: its
-  // card, fullscreen.
-  const myContactButton = <MyContactButton onOpen={() => setCardOwner({ view: walletView })} />;
 
   const renderSend = (inActivity) => (
     <SendFlow
-      acceptCards={acceptCards}
-      onCourierChanged={courierChanged}
       inActivity={inActivity}
-      start={inActivity ? { withdraw: true, unlock: activityView === "unlock" && { payment: activityShown.payment } } : sendStart}
+      closeRef={inActivity ? undefined : sendClose}
+      start={inActivity ? { withdraw: true, unlock: { payment: activityShown.payment } } : sendStart}
       draft={inActivity ? null : sendDraft.current}
       header={sendTop}
       onFull={inActivity ? undefined : setSendFull}
       foot={!inActivity && sendHasFoot ? sendFoot : null}
-      onFoot={inActivity ? undefined : setSendFooterMode}
+      onFoot={inActivity ? undefined : setSendHasFoot}
       book={book}
       nameAtMailbox={nameAtMailbox}
       actions={contactActions}
@@ -9216,15 +9211,132 @@ export function App() {
     />
   );
 
-  // The login and the wallet cross-fade, as do the top sections; a pane
-  // slides in from its tab's side while the one it replaces fades out toward
-  // the other (popLayout takes the leaving one out of the layout at once).
+  // Give the banner and pager a shared height limit so history has room.
+  const renderBanner = () => (
+    <div className="flex max-h-[min(200px,32dvh)] shrink-0 flex-col">
+      <div ref={bannerBody} className="no-scrollbar min-h-0 overflow-y-auto [overflow-anchor:none]">
+        <AnimatePresence initial={false}>
+          {banner && (
+            <Collapse key={banner.key}>
+              <div className={bannerTurn ? "pb-1" : "pb-3"}>{banner}</div>
+            </Collapse>
+          )}
+        </AnimatePresence>
+      </div>
+      {banner && bannerTurn && (
+        <div className="flex shrink-0 items-center justify-end gap-1 pb-2 text-[12px]">
+          <span aria-live="polite">{bannerTurn.at} of {bannerTurn.of}</span>
+          <TextAction icon={CHEVRON_RIGHT_ICON} label="Show the next notice" onClick={bannerTurn.next}>Next</TextAction>
+        </div>
+      )}
+    </div>
+  );
+  const haveHistory = Boolean(transfers.length || shownQueued.length || gifts.length || requests.length || contactRequests.rows.length || introduced.length);
+  const renderHistory = (compact = false) => (
+    <History
+      compact={compact}
+      transfers={shownTransfers}
+      onUnlockWithdrawals={(tx) => setActivityView("unlock", tx.id)}
+      queued={shownQueued}
+      gifts={gifts}
+      giftFunding={giftFunding}
+      givingGifts={givingGifts}
+      takingBackGifts={takingBackGifts}
+      walletIdentity={walletView?.identity ?? null}
+      walletInstance={walletView?.instance ?? null}
+      requests={requests}
+      requestStatus={requestStatus}
+      contactRows={contactRequests.rows}
+      introduced={introduced}
+      contacts={book.contacts}
+      rowPayments={rowPayments}
+      balance={balanceRead ? balance : null}
+      paidRequests={contactRequests.paid}
+      price={price}
+      nameOf={nameOfTransfer}
+      labelOf={labelOfTransfer}
+      onName={(tx, name) => rememberPayees({ [`mailbox:${tx.recipientMailbox}`]: name ? LABEL_PREFIX + name : null })}
+      contactOf={contactOfTransfer}
+      payAgainOf={payAgainOf}
+      contactCards={new Set(book.contacts.map((c) => c.card))}
+      // The wallet cancels no request sent to a contact still pending.
+      pendingContacts={new Set(book.contacts.filter((c) => c.pending).map((c) => c.id))}
+      acceptCards={acceptCards.on}
+      onAddContact={(card) => {
+        setActivityView("contacts");
+        people.setPanel({ view: "add", card });
+      }}
+      // A request paid from its row must still be open when the wallet pays it.
+      // Where it was listed goes with it (`listed`): that listing must still hold it.
+      onPay={(request, { requireUnpaid = false, listed = null } = {}) => openSend(request, 0, null, false, false, { requireUnpaid, listed })}
+      // Paid from its row, by its slide: false when nothing was sent.
+      onPayNow={(request, amount, to) => payFromRow(book.view, request, amount, to)}
+      // Added and paid: anonymously, as the wallet pays a contact
+      // whose acceptance it has not heard confirmed (`attribution`
+      // names nobody until then), so nothing claims to tell them.
+      // Both in the wallet the book that listed it was read under.
+      onAcceptIntroduction={async (introduction, request, name, pay) => {
+        const { view } = book;
+        const contact = await contactActions.acceptIntroduction(introduction.mailbox, name);
+        if (!pay) return;
+        // Accepted, the request is the contact's (its record, by the
+        // contact's id and its hash): that record must still be open
+        // when the wallet pays it, so a cancellation since is not paid.
+        const listed = Number.isSafeInteger(contact) ? { received: { contact, hash: request.hash } } : null;
+        if (request.amount) payFromRow(view, request.request, request.amount, { listed });
+        else openSend(request.request, 0, null, false, false, { requireUnpaid: true, listed });
+      }}
+      onDismissIntroduction={(introduction) => contactActions.dismissIntroduction(introduction.mailbox, introduction.requests.map((r) => r.hash)).catch(() => refreshRef.current?.())}
+      onResend={(q) => openSend(q.address, q.amount, q.id, false, false, choicesOf(q))}
+      onTakeBackGift={(gift) => takeBackGift(gift, walletView)}
+      onShowRequest={(entry) => {
+        showRequest(entry.request);
+        openRequest("qr");
+      }}
+      onDismissRequested={(entry) => {
+        // Every contact's open request of that hash is dismissed.
+        setBook((previous) => ({ ...previous, requested: previous.requested.filter((r) => r.hash !== entry.hash), received: previous.received.map((r) => (r.hash === entry.hash && r.state === "open" ? { ...r, state: "dismissed" } : r)) }));
+        contactActions.dismissRequest(entry.hash).catch(() => refreshRef.current?.());
+      }}
+      onCancelRequested={(entry) => {
+        setBook((previous) => ({ ...previous, sent: previous.sent.map((r) => (r.hash === entry.hash ? { ...r, state: "cancelled" } : r)) }));
+        contactActions.cancelRequest(entry.contact, entry.hash).catch((e) => {
+          setFailure({ key: Date.now(), title: "Could not cancel the request", detail: uiError(e, "Could not cancel the request") });
+          refreshRef.current?.();
+        });
+      }}
+      faucetBusy={faucetBusy}
+      welcomeAvailable={offers.welcome}
+      coordinationAvailable={canCoordinateFaucet}
+      onRetryFaucet={openFaucet}
+      onTakeBack={takeBackTip}
+      profiles={xProfiles}
+    />
+  );
+  const renderContacts = () => (
+    <ContactRows
+      contacts={book.contacts}
+      introductions={book.introductions}
+      sent={book.sent}
+      empty={book.contacts.length === 0}
+      faucet={faucetContact}
+      allContacts={book.contacts}
+      panel={people.panel}
+      onPanel={people.setPanel}
+      nameField={people.nameField}
+      actions={contactActions}
+      onSend={(c) => openSend(c.card)}
+      onRequest={(c) => openRequest("contacts", c)}
+    />
+  );
+
+  // End the outgoing screen's fade before showing the next screen.
   return (
     <WalletViewContext.Provider value={walletView}>
     <div className="relative">
-      <AnimatePresence initial={false} mode="popLayout">
+      <AnimatePresence initial={false} mode="wait">
         {screen === "gift" ? (
-          <motion.div key="gift" {...FADE}>
+          <Fade key="gift">
             <GiftLanding
               secret={giftLink.secret}
               onCreate={() => {
@@ -9233,9 +9345,9 @@ export function App() {
                 setScreen("wallet");
               }}
             />
-          </motion.div>
+          </Fade>
         ) : screen === "login" ? (
-          <motion.div key="login" {...FADE}>
+          <Fade key="login">
             <Login
               error={loginError}
               restoring={earlyTap === "I already have a wallet"}
@@ -9259,47 +9371,28 @@ export function App() {
                 }
               }}
             />
-          </motion.div>
+          </Fade>
         ) : (
-          <motion.div key="wallet" {...FADE}>
+          <Fade key="wallet">
             <NoticeContext.Provider value={{ message: noticeMessage, claim: claimNotice }}>
             <MyCardOpen.Provider value={cardOpen}>
             <WalletFrame
               key={walletFrameKey}
               tab={tab}
-              dir={shift}
+              viewKey={tab === "send" ? `send-${sendStart.key}` : tab}
               onSelect={selectTab}
-              action={myContactButton}
-              full={tab === "activity" ? activityView === "contacts" || activitySettings : tab === "request" ? requestFull : sendFull}
+              title={tab === "send" ? "Send" : tab === "request" ? "Receive" : undefined}
+              close={close}
+              full={tab === "request" ? requestFull : tab === "send" ? sendFull : true}
               foot={
-                tab === "activity" ? (
-                  <PeopleToggles
-                    contacts={activityView === "contacts"}
-                    back={{ icon: HISTORY_ICON, label: "History", aria: "Show the history" }}
-                    settingsOn={activitySettings}
-                    onContacts={() => {
-                      setActivityView(activityView === "contacts" ? "history" : "contacts");
-                      people.setPanel({ view: "list" });
-                    }}
-                    onSettings={() => setActivityView(activitySettings ? "history" : "settings")}
-                  />
-                ) : tab === "request" && requestHasFoot ? (
+                tab === "request" && requestHasFoot ? (
                   <div ref={(el) => el && setRequestFoot(el)} className="contents" />
                 ) : tab === "send" && sendHasFoot ? (
                   <div ref={(el) => el && setSendFoot(el)} className="contents" />
                 ) : null
               }
-              top={
-                <AnimatePresence initial={false} custom={shift}>
-                  <Slide
-                    key={tab === "send" ? `send-${sendStart.key}` : tab === "request" ? "request" : "balance"}
-                    ref={tab === "send" ? (el) => el && setSendTop(el) : tab === "request" ? (el) => el && setRequestTop(el) : undefined}
-                    dir={shift}
-                    className="absolute inset-0"
-                  >
-                    {tab === "activity" && <Balance key={balanceRead} balance={balance} usd={formatUsd(balance, price)} />}
-                  </Slide>
-                </AnimatePresence>
+              top={(tab === "send" || tab === "request") &&
+                <div ref={tab === "send" ? setSendTop : setRequestTop} className="absolute inset-0" />
               }
             >
               <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -9309,179 +9402,88 @@ export function App() {
                     <ReceivedNotice key={shownNotice.key} text={shownNotice.text} onOpen={noticeMessage.onOpen} onDismiss={noticeMessage.onDismiss} />
                   )}
                 </AnimatePresence>
-                <AnimatePresence initial={false} mode="popLayout" custom={shift}>
-                  <Pane key={tab === "send" ? `send-${sendStart.key}` : tab} dir={shift}>
-                    {tab === "activity" && (
-                      <div className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden">
-                      {/* The banner stands over the history; the contacts, the
-                          settings and Withdraw take the card without it. */}
-                      {/* The body and pager share the height limit so the
-                          history keeps its room. Only the body scrolls and
-                          animates, so Next stays visible and keeps focus. */}
-                      <div className="flex max-h-[min(200px,32dvh)] shrink-0 flex-col">
-                        <div ref={bannerBody} className="no-scrollbar min-h-0 overflow-y-auto [overflow-anchor:none]">
-                          <AnimatePresence initial={false}>
-                            {activityView === "history" && banner && (
-                              <Collapse key={banner.key}>
-                                <div className={bannerTurn ? "pb-1" : "pb-3"}>{banner}</div>
-                              </Collapse>
+                <div className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto">
+                  {tab === "home" && (
+                    <WalletHome balance={balance} balanceRead={balanceRead} usd={formatUsd(balance, price)}
+                      onSend={() => openSend()} onReceive={() => openRequest()} onActivity={() => selectTab("activity")}
+                      onGetCoins={wallet.FAUCET ? openFaucet : undefined}
+                      activity={haveHistory ? renderHistory(true) : null} banner={renderBanner()}>
+                      <CardNotice />
+                    </WalletHome>
+                  )}
+                  {tab === "contacts" && (
+                    <BoxFrame flat view="contacts">
+                      {!nestedContact && <header className="flex shrink-0 items-center justify-between pb-2">
+                        <h1 className="text-xl font-bold">Contacts</h1>
+                        <MyContactButton onOpen={() => setCardOwner({ view: walletView })} />
+                      </header>}
+                      {renderContacts()}
+                    </BoxFrame>
+                  )}
+                  {tab === "settings" && (
+                    <BoxFrame flat view="settings">
+                      <h1 className="shrink-0 pb-4 text-xl font-bold">Settings</h1>
+                      <WalletSettings actions={contactActions} acceptCards={acceptCards} onCourierChanged={courierChanged} handles={settingsName} />
+                    </BoxFrame>
+                  )}
+                  {tab === "activity" && (
+                    <div className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden">
+                    {activityView === "history" && <header className="flex shrink-0 items-center justify-between pb-2">
+                      <h1 className="text-xl font-bold">Activity</h1>
+                      <ExplorerLink />
+                    </header>}
+                    {activityView === "history" && renderBanner()}
+                    <BoxFrame flat view={activityView}>
+                    {activityView === "unlock" ? renderSend(true) : activityView === "contacts" ? (
+                      renderContacts()
+                    ) : activityBackup ? (
+                      <ActivityLayout history={<BackupWords />} />
+                    ) : (
+                    <ActivityLayout
+                      message={<CardNotice />}
+                      history={
+                        <AnimatePresence initial={false} mode="wait">
+                          <motion.div key={haveHistory ? "history" : "empty"} {...FADE}>
+                            {haveHistory ? (
+                              renderHistory()
+                            ) : (
+                              <NoTransactions />
                             )}
-                          </AnimatePresence>
-                        </div>
-                        {activityView === "history" && banner && bannerTurn && (
-                          <div className="flex shrink-0 items-center justify-end gap-1 pb-2 text-[12px]">
-                            <span aria-live="polite">{bannerTurn.at} of {bannerTurn.of}</span>
-                            <TextAction icon={CHEVRON_RIGHT_ICON} label="Show the next notice" onClick={bannerTurn.next}>Next</TextAction>
-                          </div>
-                        )}
-                      </div>
-                      <BoxFrame view={activityView === "contacts" || activitySettings || activityWithdraw ? activityView : "history"}>
-                      {activityWithdraw ? renderSend(true) : activityView === "contacts" ? (
-                          <ContactRows
-                            contacts={book.contacts}
-                            introductions={book.introductions}
-                            sent={book.sent}
-                            empty={book.contacts.length === 0}
-                            faucet={faucetContact}
-                            allContacts={book.contacts}
-                            panel={people.panel}
-                            onPanel={people.setPanel}
-                            nameField={people.nameField}
-                            actions={contactActions}
-                            onSend={(c) => openSend(c.card)}
-                            onRequest={(c) => openRequest("contacts", c)}
-                          />
-                      ) : activitySettings ? (
-                        <WalletSettings actions={contactActions} acceptCards={acceptCards} onCourierChanged={courierChanged} handles={settingsName} />
-                      ) : (
-                      <ActivityLayout
-                        message={<CardNotice />}
-                        foot={(wallet.withdrawals.available || wallet.lightning.available || wallet.FAUCET) && (
-                          <ActivityFoot withdraw={wallet.withdrawals.available || wallet.lightning.available ? <WithdrawButton onClick={() => setActivityView("withdraw")} /> : null} more={wallet.FAUCET ? <GetCoinsLink onClick={openFaucet} /> : null} />
-                        )}
-                        history={
-                          <AnimatePresence initial={false} mode="wait">
-                            <motion.div key={transfers.length || shownQueued.length || gifts.length || requests.length || contactRequests.rows.length || introduced.length ? "history" : "empty"} {...FADE}>
-                              {transfers.length || shownQueued.length || gifts.length || requests.length || contactRequests.rows.length || introduced.length ? (
-                                <History
-                                  transfers={shownTransfers}
-                                  onUnlockWithdrawals={(tx) => setActivityView("unlock", tx.id)}
-                                  queued={shownQueued}
-                                  gifts={gifts}
-                                  giftFunding={giftFunding}
-                                  givingGifts={givingGifts}
-                                  takingBackGifts={takingBackGifts}
-                                  walletIdentity={walletView?.identity ?? null}
-                                  walletInstance={walletView?.instance ?? null}
-                                  requests={requests}
-                                  requestStatus={requestStatus}
-                                  contactRows={contactRequests.rows}
-                                  introduced={introduced}
-                                  contacts={book.contacts}
-                                  rowPayments={rowPayments}
-                                  balance={balanceRead ? balance : null}
-                                  paidRequests={contactRequests.paid}
-                                  price={price}
-                                  nameOf={nameOfTransfer}
-                                  labelOf={labelOfTransfer}
-                                  onName={(tx, name) => rememberPayees({ [`mailbox:${tx.recipientMailbox}`]: name ? LABEL_PREFIX + name : null })}
-                                  contactOf={contactOfTransfer}
-                                  payAgainOf={payAgainOf}
-                                  contactCards={new Set(book.contacts.map((c) => c.card))}
-                                  // The wallet cancels no request sent to a contact still pending.
-                                  pendingContacts={new Set(book.contacts.filter((c) => c.pending).map((c) => c.id))}
-                                  acceptCards={acceptCards.on}
-                                  onAddContact={(card) => {
-                                    setActivityView("contacts");
-                                    people.setPanel({ view: "add", card });
-                                  }}
-                                  // A request paid from its row must still be open when the wallet pays it.
-                                  // Where it was listed goes with it (`listed`): that listing must still hold it.
-                                  onPay={(request, { requireUnpaid = false, listed = null } = {}) => openSend(request, 0, null, false, false, { requireUnpaid, listed })}
-                                  // Paid from its row, by its slide: false when nothing was sent.
-                                  onPayNow={(request, amount, to) => payFromRow(book.view, request, amount, to)}
-                                  // Added and paid: anonymously, as the wallet pays a contact
-                                  // whose acceptance it has not heard confirmed (`attribution`
-                                  // names nobody until then), so nothing claims to tell them.
-                                  // Both in the wallet the book that listed it was read under.
-                                  onAcceptIntroduction={async (introduction, request, name, pay) => {
-                                    const { view } = book;
-                                    const contact = await contactActions.acceptIntroduction(introduction.mailbox, name);
-                                    if (!pay) return;
-                                    // Accepted, the request is the contact's (its record, by the
-                                    // contact's id and its hash): that record must still be open
-                                    // when the wallet pays it, so a cancellation since is not paid.
-                                    const listed = Number.isSafeInteger(contact) ? { received: { contact, hash: request.hash } } : null;
-                                    if (request.amount) payFromRow(view, request.request, request.amount, { listed });
-                                    else openSend(request.request, 0, null, false, false, { requireUnpaid: true, listed });
-                                  }}
-                                  onDismissIntroduction={(introduction) => contactActions.dismissIntroduction(introduction.mailbox, introduction.requests.map((r) => r.hash)).catch(() => refreshRef.current?.())}
-                                  onResend={(q) => openSend(q.address, q.amount, q.id, false, false, choicesOf(q))}
-                                  onTakeBackGift={(gift) => takeBackGift(gift, walletView)}
-                                  onShowRequest={(entry) => {
-                                    showRequest(entry.request);
-                                    openRequest("qr");
-                                  }}
-                                  onDismissRequested={(entry) => {
-                                    // Every contact's open request of that hash is dismissed.
-                                    setBook((previous) => ({ ...previous, requested: previous.requested.filter((r) => r.hash !== entry.hash), received: previous.received.map((r) => (r.hash === entry.hash && r.state === "open" ? { ...r, state: "dismissed" } : r)) }));
-                                    contactActions.dismissRequest(entry.hash).catch(() => refreshRef.current?.());
-                                  }}
-                                  onCancelRequested={(entry) => {
-                                    setBook((previous) => ({ ...previous, sent: previous.sent.map((r) => (r.hash === entry.hash ? { ...r, state: "cancelled" } : r)) }));
-                                    contactActions.cancelRequest(entry.contact, entry.hash).catch((e) => {
-                                      setFailure({ key: Date.now(), title: "Could not cancel the request", detail: uiError(e, "Could not cancel the request") });
-                                      refreshRef.current?.();
-                                    });
-                                  }}
-                                  faucetBusy={faucetBusy}
-                                  welcomeAvailable={offers.welcome}
-                                  coordinationAvailable={canCoordinateFaucet}
-                                  onRetryFaucet={openFaucet}
-                                  onTakeBack={takeBackTip}
-                                  profiles={xProfiles}
-                                />
-                              ) : (
-                                <NoTransactions />
-                              )}
-                            </motion.div>
-                          </AnimatePresence>
-                        }
-                      />
-                      )}
-                      </BoxFrame>
-                      </div>
+                          </motion.div>
+                        </AnimatePresence>
+                      }
+                    />
                     )}
-                    {tab === "request" && (
-                      <RequestPanel
-                        request={requestCheck ? request : ""}
-                        acceptCards={acceptCards}
-                        checked={requestCheck}
-                        balance={balance}
-                        shown={(displaySelectedRequest && requestCheck?.owner && requestCheck.owner === metadataIdentity && requests.find((entry) => entry.request === shownRequest && requestCheck.holds(entry.request))) || null}
-                        book={book}
-                        price={price}
-                        initialMode={requestInitialMode}
-                        contact={requestContact}
-                        header={requestTop}
-                        onFull={setRequestFull}
-                        foot={requestHasFoot ? requestFoot : null}
-                        onFoot={setRequestHasFoot}
-                        onCreate={createRequest}
-                        onReveal={revealHeld}
-                        onShow={showRequest}
-                        onCourier={changeCourier}
-                        actions={contactActions}
-                        onAsk={askContact}
-                        onPay={(request) => openSend(request)}
-                        viewRef={requestView}
-                        faucet={wallet.FAUCET ? { address: faucetContactAddress, request: faucetPayRequest, offers, asks: faucetAsks, welcomed, busy: faucetBusy, onOpen: openFaucet, notice: faucetNotice, coordinationAvailable: canCoordinateFaucet, claims: faucetClaims } : null}
-                        name={NAMES ? { links: tipEntries.links, onOpen: openClaim, full: tipEntries.links.length >= MAX_LINKED_HANDLES } : null}
-                      />
-                    )}
-                    {tab === "send" && renderSend(false)}
-                  </Pane>
-                </AnimatePresence>
+                    </BoxFrame>
+                    </div>
+                  )}
+                  {tab === "request" && (
+                    <RequestPanel
+                      request={requestCheck ? request : ""}
+                      checked={requestCheck}
+                      balance={balance}
+                      shown={(displaySelectedRequest && requestCheck?.owner && requestCheck.owner === metadataIdentity && requests.find((entry) => entry.request === shownRequest && requestCheck.holds(entry.request))) || null}
+                      book={book}
+                      price={price}
+                      initialMode={requestInitialMode}
+                      contact={requestContact}
+                      header={requestTop}
+                      onFull={setRequestFull}
+                      foot={requestHasFoot ? requestFoot : null}
+                      onFoot={setRequestHasFoot}
+                      onCreate={createRequest}
+                      onReveal={revealHeld}
+                      onShow={showRequest}
+                      actions={contactActions}
+                      onAsk={askContact}
+                      onPay={(request) => openSend(request)}
+                      viewRef={requestView}
+                      closeRef={requestClose}
+                      faucet={wallet.FAUCET ? { address: faucetContactAddress, request: faucetPayRequest, offers, asks: faucetAsks, welcomed, busy: faucetBusy, onOpen: openFaucet, notice: faucetNotice, coordinationAvailable: canCoordinateFaucet, claims: faucetClaims } : null}
+                    />
+                  )}
+                  {tab === "send" && renderSend(false)}
+                </div>
               </div>
             </WalletFrame>
             <AnimatePresence>{cardOpen && <MyCardDialog key="my-card" actions={contactActions} onClose={() => setCardOwner(null)} />}</AnimatePresence>
@@ -9526,7 +9528,7 @@ export function App() {
             )}
             </MyCardOpen.Provider>
             </NoticeContext.Provider>
-          </motion.div>
+          </Fade>
         )}
       </AnimatePresence>
     </div>

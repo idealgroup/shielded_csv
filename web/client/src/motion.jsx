@@ -1,5 +1,5 @@
-// Fades for views that change in place, and the interior components'
-// spring for controls, panes, expanding rows and notices.
+// Screen changes fade in place. Other motion uses the interior components'
+// spring for controls, expanding rows and notices.
 
 import { AnimatePresence, motion, useIsPresent } from "motion/react";
 
@@ -57,36 +57,6 @@ export function Collapse({ children }) {
     >
       {/* flow-root: a child's margin counts in the height, not past it. */}
       <div className="flow-root">{children}</div>
-    </motion.div>
-  );
-}
-
-// One view giving way to the next, as a swipe: the new one comes in from
-// the side of `dir` (1 from the right, -1 from the left) as the old one goes
-// out the other, on the snap carousel's spring, both fading a little. Its
-// AnimatePresence takes `custom={dir}` and mode="popLayout", so the old one
-// leaves with the newest direction and out of the layout. Only the part
-// that changes slides; its frame clips it. A leaving view takes no taps.
-const SLIDE = {
-  enter: (dir) => ({ opacity: 0, x: `${dir * 100}%` }),
-  shown: { opacity: 1, x: 0, transition: { x: SPRING, opacity: { duration: 0.22 } } },
-  gone: (dir) => ({ opacity: 0, x: `${dir * -100}%`, transition: { x: SPRING, opacity: { duration: 0.22 } } }),
-};
-
-export function Slide({ ref, dir, className = "", children }) {
-  const present = useIsPresent();
-  return (
-    <motion.div
-      ref={ref}
-      custom={dir}
-      variants={SLIDE}
-      initial="enter"
-      animate="shown"
-      exit="gone"
-      inert={!present}
-      className={className}
-    >
-      {children}
     </motion.div>
   );
 }

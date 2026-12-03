@@ -37,7 +37,7 @@ const element = tag => ({ children, className, ref }) => React.createElement(tag
 const motionTags = new Map();
 // A motion element keeps what a screen reader and a tap meet (its role,
 // label and click), and drops the animation.
-const motionElement = tag => ({ children, className, ref, role, onClick, ...props }) => React.createElement(tag, { className, ref, role, onClick, "aria-label": props["aria-label"], "aria-modal": props["aria-modal"] }, children);
+const motionElement = tag => ({ children, className, ref, role, onClick, ...props }) => React.createElement(tag, { className, ref, role, onClick, "aria-label": props["aria-label"], "aria-describedby": props["aria-describedby"], "aria-modal": props["aria-modal"] }, children);
 const motion = new Proxy({}, { get: (_, tag) => {
   if (!motionTags.has(tag)) motionTags.set(tag, motionElement(tag));
   return motionTags.get(tag);
@@ -217,6 +217,8 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     pay: async () => {}, payMany: async () => {}, deliverPending: async () => {},
     subscribeEvents(listener) { subscriptions.add(listener); return () => subscriptions.delete(listener); },
     courier: () => ({ current: "https://courier.test", standard: "https://courier.test", known: [] }),
+    checkCourier: async () => {},
+    nameCourier: async request => request,
     createRequest: async (amount, memo) => `request-${metadata.identity}-${++issued}`,
     parseRequest: async request => ({ address: request, mailbox: `mailbox-of-${request}`, courier: "https://courier.test", card: !String(request).includes("anyamountrequest") }),
     takeIssuedRequest: async () => (await wallet.checkStored()).take(),
@@ -378,7 +380,7 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     ownKeys: () => [...new Set([...Reflect.ownKeys(wallet), ...BOUND])],
     getOwnPropertyDescriptor: (_, name) => ({ configurable: true, enumerable: true, writable: true, value: undefined }),
   });
-  const tabs = ["Activity", "Request", "Send"].map(label => ({ label, value: label.toLowerCase() }));
+  const tabs = ["Home", "Activity", "Contacts", "Settings", "Request", "Send"].map(label => ({ label, value: label.toLowerCase() }));
   const context = {
     module: { exports: {} }, h: React.createElement, React,
     window, document, crypto: webcrypto, btoa: window.btoa.bind(window), location: window.location, history: window.history,
@@ -461,18 +463,26 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
           onClick: () => { if (onConfirm() !== false) setConfirmed(true); },
         }, confirmed ? confirmedLabel : label);
       } };
-      if (name === "./motion.jsx") return { FADE: { exit: {} }, Fade: element("div"), Slide: element("div"), Swap: element("span"), Collapse: wrapper, Pane: element("div") };
+      if (name === "./motion.jsx") return { FADE: { exit: {} }, Fade: element("div"), Swap: element("span"), Collapse: wrapper };
       if (name === "./shell.jsx") return {
         ...shellActions(React), TABS: tabs, formatBtc: amount => `₿ ${amount}`, useFit: () => () => {},
-        WalletFrame: ({ top, action, foot, children, onSelect }) => React.createElement("main", null, top, action, children, foot,
+        WalletFrame: ({ title, top, close, foot, children, onSelect }) => React.createElement("main", null,
+          title && React.createElement("h1", null, title), top,
+          close && React.createElement("button", { "aria-label": close.label, onClick: close.onClick }), children, foot,
           React.createElement("nav", null, tabs.map(tab => React.createElement("button", { key: tab.value, onClick: () => onSelect(tab.value) }, tab.label)))),
+        WalletHome: ({ balance, activity, banner, children, onSend, onReceive, onGetCoins, onActivity }) => React.createElement("section", null,
+          React.createElement("p", { "data-balance": "" }, `Balance ${balance}`),
+          React.createElement("button", { onClick: onSend }, "Send"),
+          React.createElement("button", { onClick: onReceive }, "Receive"),
+          onGetCoins && React.createElement("button", { onClick: onGetCoins }, "Get coins"),
+          React.createElement("button", { onClick: onActivity }, "View activity"),
+          banner, activity ?? "No activity yet", children),
         ActivityLayout: ({ message, history, foot }) => React.createElement("section", null, message, history, foot),
-        GetCoinsLink: ({ onClick }) => React.createElement("button", { onClick }, "Get coins"),
         Balance: ({ balance, text }) => React.createElement("p", { "data-balance": "" }, text ?? `Balance ${balance}`),
         NoTransactions: () => React.createElement("p", null, "No transactions yet"),
         EmptyState: ({ children }) => React.createElement("p", null, children),
-        ActivityFoot: ({ withdraw, more }) => React.createElement(React.Fragment, null, more, withdraw), HISTORY_ICON: "", ExplorerLink: () => null, EXPLORE_ICON: "",
-        BackupWordsButton: ({ onClick }) => React.createElement("button", { onClick }, "Hold for backup"), WithdrawButton: ({ onClick }) => React.createElement("button", { onClick }, "Withdraw"),
+        HISTORY_ICON: "", ExplorerLink: () => null, EXPLORE_ICON: "",
+        BackupWordsButton: ({ onClick }) => React.createElement("button", { onClick }, "Hold for backup"),
       };
       if (name === "./mnemonic-input.jsx") return { MnemonicInput: ({ words }) => React.createElement("ol", null, words.map((word, i) => React.createElement("li", { key: i }, word))) };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
@@ -561,8 +571,16 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     expandable(text) { return [...host.querySelectorAll("button[aria-expanded]")].some(button => button.textContent.includes(text)); },
     tappable(text) { return [...host.querySelectorAll("li > button")].some(button => button.textContent.includes(text)); },
     amountKey(key) { return typeAmount(host, key); },
+    async openWithdraw() {
+      await this.click("Send");
+      await this.click("Slide to continue");
+      await this.click("Withdraw");
+    },
     async click(label) {
-      if (typeof label === "string" && PAY.test(label) && this.button("Contact") && !this.button("Close contact picker")) await this.click("Contact");
+      if (typeof label === "string" && PAY.test(label)) {
+        if (!this.button(label) && this.button("Slide to continue")) await this.click("Slide to continue");
+        if (this.button("Contact") && !this.button("Close contact picker")) await this.click("Contact");
+      }
       if (typeof label === "string" && PAYEE_ACTION.test(label) && this.button(label)?.getAttribute("aria-label") !== label) await this.click(`Payment to ${label.match(PAYEE_ACTION)[1]}`);
       if (typeof label === "string" && PAY.test(label) && this.button(label)?.hasAttribute("aria-expanded")) await this.click(this.button(label));
       // My contact closes with Escape, or a tap outside its code.
@@ -577,8 +595,17 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
         await tick();
       });
     },
-    // Manual entry is available alongside the contact list.
-    async payTo(value) { if (!this.button("Enter payment request")) await this.click("Scan"); await this.click("Enter payment request"); await this.fill(wallet.withdrawals.available ? "Request or address" : "Payment request", value); await this.click("Done"); },
+    async chooseSendOption(label) {
+      if (!this.button(label) && this.button("Slide to continue")) await this.click("Slide to continue");
+      await this.click(label);
+    },
+    async payTo(value) {
+      if (!this.button("Enter payment request") && this.button("Slide to continue")) await this.click("Slide to continue");
+      if (!this.button("Enter payment request")) await this.click("Scan");
+      await this.click("Enter payment request");
+      await this.fill(wallet.withdrawals.available ? "Request or address" : "Payment request", value);
+      await this.click("Done");
+    },
     pendingSendTransitions: () => sendTransitions.size,
     async finishSendTransition() {
       await act(async () => {
@@ -609,14 +636,50 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
   return app;
 }
 
-test("real App: the wallet opens on Activity with its balance over the card and My contact at the top", async () => {
+test("real App: Home opens with the balance, Send, Receive and an Activity preview", async () => {
   const app = await harness({ openActivity: false });
   try {
-    const balance = app.host.querySelector("[data-balance]");
-    assert.ok(balance);
+    assert.ok(app.host.querySelector("[data-balance]"));
+    assert.match(app.host.textContent, /No activity yet/);
+    assert.ok(app.button("Receive"));
+    assert.ok(app.button("Send"));
+    assert.equal(app.button("Get coins"), undefined, "the faucet link only appears on supported networks");
+    await app.click("View activity");
     assert.match(app.host.textContent, /No transactions yet/);
-    assert.ok(balance.compareDocumentPosition(app.button("My contact")) & window.Node.DOCUMENT_POSITION_FOLLOWING);
-    assert.ok(app.button("Contacts"), "Activity's foot");
+    await app.click("Contacts");
+    assert.ok(app.button("My contact"));
+  } finally { await app.close(); }
+});
+
+test("real App: Send continues from the keypad to payment options without confirming a payment", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", lightning: payoutRails });
+  let payments = 0;
+  app.wallet.pay = app.wallet.payMany = async () => { payments++; };
+  try {
+    await app.activate("wallet-a");
+    await app.click("Send");
+    assert.equal(app.host.querySelector("h1").textContent, "Send");
+    assert.ok(app.host.querySelector('output[aria-label="Amount"]'));
+    assert.equal(app.button("Contact"), undefined);
+    assert.equal(app.button("Withdraw"), undefined);
+    assert.equal(app.button("Slide to send"), undefined);
+    assert.equal(app.button("Send settings"), undefined);
+    await app.amountKey("3");
+    await app.click("Slide to continue");
+    for (const label of ["Contact", "Scan", "Enter payment request", "Gift", "Withdraw"]) assert.ok(app.button(label), label);
+    assert.equal(app.button("Send settings"), undefined);
+    assert.equal(app.button("Slide to send"), undefined);
+    assert.equal(payments, 0);
+    await app.click("Withdraw");
+    assert.match(app.host.textContent, /Withdraw to Lightning/);
+    assert.match(app.host.textContent, /leaving the private pool/i);
+    assert.match(app.host.textContent, /payout service can see the amount and destination/i);
+    await enterDestination(app, app.host, "lntbs1amountless");
+    assert.equal(app.host.querySelector('output[data-current-amount]')?.textContent, "3");
+    await app.click("Close Send");
+    assert.ok(app.host.querySelector("textarea"), "closing the review returns to the withdrawal destination");
+    await app.click("Close Send");
+    assert.ok(app.button("Contact"), "closing Withdraw returns to Send options");
   } finally { await app.close(); }
 });
 
@@ -640,12 +703,12 @@ test("real App: identity activation hydrates its stored requests and selected QR
   } finally { await app.close(); }
 });
 
-test("real App: Withdraw with one rail opens its page inside the Activity card", async () => {
+test("real App: Withdraw with one rail opens its page from Send", async () => {
   const app = await harness({ initiallyActive: "wallet-a", lightning: payoutRails });
   try {
     await app.activate("wallet-a");
-    const card = app.button("Withdraw").closest("[data-card]");
-    await app.click("Withdraw");
+    await app.openWithdraw();
+    const card = app.host;
     assert.match(card.textContent, /Withdraw to Lightning/);
     assert.equal(app.button("Back to Bitcoin or Lightning"), undefined, "one rail leaves nothing to go back to");
     assert.equal(card.querySelector('[aria-label="QR scanner"]'), null);
@@ -661,21 +724,19 @@ test("real App: Withdraw with one rail opens its page inside the Activity card",
     assert.ok(card.querySelector('[aria-label="QR scanner"]'));
     // The rail's page is where Withdraw opens, so its close control closes
     // the flow in one press: there is no chooser of one tile to pass.
-    assert.equal(app.button("Return to Withdraw"), undefined);
-    await app.click("Close withdrawal");
-    assert.ok(card.contains(app.button("Withdraw")), "back to history");
+    await app.click("Close Send");
+    assert.ok(card.contains(app.button("Withdraw")), "back to Send options");
     assert.equal(card.querySelector("textarea"), null);
     assert.equal(card.querySelector('[aria-label="QR scanner"]'), null);
     // From the review it returns to the rail's page, then closes.
     await app.click("Withdraw");
     await enterDestination(app, card, "lntbs1amountless");
     assert.equal(card.querySelector("textarea"), null, "on to the review");
-    await app.click("Return to Withdraw");
-    assert.equal(card.querySelector("h1").textContent, "Withdraw to Lightning", "the rail's page, not a chooser");
+    await app.click("Close Send");
+    assert.equal(card.querySelector("h2").textContent, "Withdraw to Lightning", "the rail's page, not a chooser");
     assert.equal(card.querySelector("textarea")?.value, "", "the destination typed is cleared");
-    assert.ok(app.button("Close withdrawal"));
-    await app.click("Close withdrawal");
-    assert.ok(card.contains(app.button("Withdraw")), "back to history");
+    await app.click("Close Send");
+    assert.ok(card.contains(app.button("Withdraw")), "back to Send options");
     assert.equal(card.querySelector("textarea"), null);
   } finally { await app.close(); }
 });
@@ -685,8 +746,8 @@ test("real App: Withdraw with two rails asks which first", async () => {
   try {
     app.wallet.withdrawals.available = true;
     await app.activate("wallet-a");
-    const card = app.button("Withdraw").closest("[data-card]");
-    await app.click("Withdraw");
+    await app.openWithdraw();
+    const card = app.host;
     assert.equal(card.querySelector('[aria-label="QR scanner"]'), null, "no camera before a rail is chosen");
     assert.equal(card.querySelector("textarea"), null);
     const tile = name => [...card.querySelectorAll("button")].find(button => button.textContent.startsWith(name));
@@ -697,17 +758,17 @@ test("real App: Withdraw with two rails asks which first", async () => {
     assert.ok(card.querySelector('[aria-label="QR scanner"]'));
     assert.match(card.querySelector("textarea").closest("label").textContent, /Bitcoin address/);
     assert.equal(app.button("Back to Bitcoin or Lightning"), undefined);
-    await app.click("Return to Withdraw");
+    await app.click("Close Send");
     assert.equal(card.querySelector("textarea"), null);
     await app.click(tile("Lightning"));
     assert.match(card.textContent, /Withdraw to Lightning/);
     assert.equal(card.querySelector('[aria-label="QR scanner"]'), null);
     assert.ok(card.contains(app.button("Click to scan")));
     assert.match(card.querySelector("textarea").closest("label").textContent, /Invoice or name@domain/);
-    await app.click("Return to Withdraw");
-    assert.equal(card.querySelector("h1").textContent, "Withdraw");
+    await app.click("Close Send");
+    assert.equal(card.querySelector("h2").textContent, "Withdraw");
     assert.equal(card.querySelector("textarea"), null);
-    await app.click("Close withdrawal");
+    await app.click("Close Send");
     assert.ok(card.contains(app.button("Withdraw")));
   } finally { await app.close(); }
 });
@@ -717,12 +778,13 @@ test("real App: each Withdraw tile says whether a fee comes out of the amount", 
   try {
     app.wallet.withdrawals.available = true;
     await app.activate("wallet-a");
-    const card = app.button("Withdraw").closest("[data-card]");
-    await app.click("Withdraw");
+    await app.openWithdraw();
+    const card = app.host;
     const tile = name => [...card.querySelectorAll("button")].find(button => button.textContent.startsWith(name));
-    const lines = name => [...tile(name).querySelectorAll("span.text-\\[12px\\]")].map(line => line.textContent);
-    assert.deepEqual(lines("Bitcoin"), ["To a Bitcoin address", "Network fee taken from the amount"]);
-    assert.deepEqual(lines("Lightning"), ["To an invoice or name@domain", "Routing fee shown before you pay"]);
+    assert.match(tile("Bitcoin").textContent, /To a Bitcoin address.*Network fee taken from the amount/);
+    assert.match(tile("Lightning").textContent, /To an invoice or name@domain.*Routing fee shown before you pay/);
+    assert.match(card.textContent, /leaving the private pool/i);
+    assert.match(card.textContent, /payout amount and destination publicly visible on-chain/i);
   } finally { await app.close(); }
 });
 
@@ -764,8 +826,8 @@ test("real App: a Lightning invoice on the Bitcoin page warns and offers Lightni
   try {
     Object.assign(app.wallet.withdrawals, bridgeRail);
     await app.activate("wallet-a");
-    const card = app.button("Withdraw").closest("[data-card]");
-    await app.click("Withdraw");
+    await app.openWithdraw();
+    const card = app.host;
     await app.click([...card.querySelectorAll("button")].find(button => button.textContent.startsWith("Bitcoin")));
     await enterDestination(app, card, "lntbs1amountless");
     assert.match(card.querySelector('[role="alert"]').textContent, /That is a Lightning invoice, not a Bitcoin address/);
@@ -792,8 +854,8 @@ test("real App: a Lightning invoice on the Bitcoin page warns and offers Lightni
     assert.equal(card.querySelector("textarea"), null, "on to the review");
     assert.match(app.host.textContent, /Lightning ·/);
     assert.equal(app.button("Cancel the payment"), undefined);
-    await app.click("Return to Withdraw");
-    assert.equal(card.querySelector("h1").textContent, "Withdraw");
+    await app.click("Close Send");
+    assert.equal(card.querySelector("h2").textContent, "Withdraw");
     assert.equal(card.querySelector("textarea"), null);
   } finally { await app.close(); }
 });
@@ -803,8 +865,8 @@ test("real App: a Bitcoin address on the Lightning page warns and offers Bitcoin
   try {
     Object.assign(app.wallet.withdrawals, bridgeRail, { addressUsed: async () => assert.fail("nothing is asked of the bridge until Bitcoin is chosen") });
     await app.activate("wallet-a");
-    const card = app.button("Withdraw").closest("[data-card]");
-    await app.click("Withdraw");
+    await app.openWithdraw();
+    const card = app.host;
     await app.click([...card.querySelectorAll("button")].find(button => button.textContent.startsWith("Lightning")));
     await enterDestination(app, card, "bitcoin-destination");
     assert.match(card.querySelector('[role="alert"]').textContent, /That is a Bitcoin address, not a Lightning invoice or address/);
@@ -813,8 +875,8 @@ test("real App: a Bitcoin address on the Lightning page warns and offers Bitcoin
     assert.equal(card.querySelector("textarea"), null, "on to the review");
     assert.ok(app.button("Slide to withdraw"));
     assert.equal(app.button("Cancel the payment"), undefined);
-    await app.click("Return to Withdraw");
-    assert.equal(card.querySelector("h1").textContent, "Withdraw");
+    await app.click("Close Send");
+    assert.equal(card.querySelector("h2").textContent, "Withdraw");
     assert.equal(card.querySelector("textarea"), null);
   } finally { await app.close(); }
 });
@@ -823,8 +885,8 @@ test("real App: with one rail its page reads its destination as before", async (
   const app = await harness({ initiallyActive: "wallet-a", lightning: payoutRails });
   try {
     await app.activate("wallet-a");
-    const card = app.button("Withdraw").closest("[data-card]");
-    await app.click("Withdraw");
+    await app.openWithdraw();
+    const card = app.host;
     await enterDestination(app, card, "lntbs1amountless");
     assert.equal(card.querySelector("textarea"), null, "on to the review");
     assert.match(app.host.textContent, /Lightning ·/);
@@ -1495,6 +1557,8 @@ test("real App: withdrawals already made are claimed while Withdraw is not offer
     assert.ok(listed.length >= 1, "Activity asked the bridge about the withdrawal and claimed it");
     assert.equal(app.button("Withdraw"), undefined, "no Withdraw in Activity");
     await app.click("Send");
+    await app.click("Slide to continue");
+    assert.equal(app.button("Withdraw"), undefined, "Send offers no withdrawal options");
     await app.payTo("bitcoin-destination");
     assert.equal(Boolean(app.button("Slide to withdraw")), false, "a Bitcoin address does not start a withdrawal");
     assert.equal(withdrawn, 0);
@@ -1719,7 +1783,7 @@ for (const replacement of ["identity", "generation"]) {
         await app.activate(replacement === "identity" ? "wallet-b" : "wallet-a");
         await app.click("Send");
         assert.equal(Boolean(app.button("Change the payment to old-payee…old-payee")), false, "the previous wallet lifetime's payment must not be restored");
-        assert.ok(app.button("Contact"));
+        assert.ok(app.button("Slide to continue"));
         assert.ok(app.host.querySelector('output[aria-label="Amount"]'), "the replacement starts on the amount keypad");
       } finally { await app.close(); }
     });
@@ -1754,7 +1818,7 @@ test("real App: an earlier tip to @dave keeps its label after paying @dave's new
     await app.activate("wallet-a"); await app.emit();
     assert.match(app.host.textContent, /Tip to @dave/);
     await app.click("Send");
-    await app.click("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@dave"); await app.click("Done");
+    await app.chooseSendOption("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@dave"); await app.click("Done");
     assert.match(app.host.textContent, /@dave's wallet changed since you last tipped them/);
     await app.amountKey("2");
     await app.click("Pay @dave's new wallet");
@@ -1792,7 +1856,7 @@ test("real App: a tip confirmed for escrow is checked again once the handle's ro
   try {
     await app.activate("wallet-a"); await app.click("Send");
     await app.amountKey("4");
-    await app.click("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@erin"); await app.click("Done");
+    await app.chooseSendOption("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@erin"); await app.click("Done");
     assert.match(app.host.textContent, /They can claim this by signing in with X/);
     assert.equal(app.button("Tip on X")?.getAttribute("aria-pressed"), "true", "the handle opens Gift's row on Tip on X");
     assert.equal(app.host.querySelector('output[aria-label="Amount"]')?.value, "4", "with the amount typed on the keypad");
@@ -1856,7 +1920,7 @@ test("real App: a pasted tip list needs a fresh review after a route change and 
     await app.click("Send");
     // Gift opens its row for an amount on the keypad; the list has its own.
     await app.amountKey("1");
-    await app.click("Gift");
+    await app.chooseSendOption("Gift");
     await app.click("Tip on X");
     await app.click("Paste a list");
   };
@@ -1914,7 +1978,7 @@ test("real App: a tipped handle's X profile is kept in its own wallet and pictur
   app.wallet.getBalance = async () => ({ available: 20 });
   try {
     await app.activate("wallet-a"); await app.click("Send");
-    await app.click("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@erin_x"); await app.click("Done");
+    await app.chooseSendOption("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@erin_x"); await app.click("Done");
     assert.match(app.host.textContent, /@Erin_X/);
     await app.click("4");
     await app.click("Tip");
@@ -1955,7 +2019,7 @@ test("real App: a tip that failed unpaid keeps no X profile", async () => {
   app.wallet.getBalance = async () => ({ available: 20 });
   try {
     await app.activate("wallet-a"); await app.click("Send");
-    await app.click("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@erin_x"); await app.click("Done");
+    await app.chooseSendOption("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@erin_x"); await app.click("Done");
     await app.click("4");
     await app.click("Tip");
     await act(async () => { await tick(); await tick(); });
@@ -2044,6 +2108,7 @@ test("real App: cleanup hydration does not restore the replaced wallet's cached 
   let finishBalance;
   try {
     await app.activate("wallet-a");
+    await app.click("Home");
     assert.match(app.host.textContent, /Balance 5/);
     app.wallet.getBalance = () => new Promise(resolve => { finishBalance = resolve; });
     await app.activate("wallet-b");
@@ -2227,7 +2292,7 @@ for (const batch of [false, true]) {
       await app.click("Send");
       assert.equal(Boolean(app.button("Change the payment to alice…alice")), false,
         "a saved queue intent cannot also remain as an independently sendable draft");
-      assert.ok(app.button("Contact"));
+      assert.ok(app.button("Slide to continue"));
       assert.ok(app.host.querySelector('output[aria-label="Amount"]'));
       refusing = false;
       for (const _ of saved) {
@@ -2707,7 +2772,9 @@ for (const { restoredDraft, lostReply } of [
       await app.click("Slide to send");
       await app.click("Activity");
       assert.equal(paid, 1);
+      await app.click("Home");
       assert.match(app.host.textContent, /Balance 15/);
+      await app.click("Activity");
       assert.match(app.host.textContent, /Could not save wallet data/);
       assert.equal(app.button("Queued payment"), undefined, "a completed queue item cannot be paid again");
       assert.deepEqual(JSON.parse(app.metadata.getItem("glass_queued")), [payment], "the failure leaves durable cleanup pending");
@@ -2850,17 +2917,18 @@ test("real App faucet: the first welcome waits for the newly created wallet cont
 });
 
 
-test("real App faucet: Get coins opens the faucet and says so in the Activity card, under the balance", async () => {
-  const app = await harness({ faucet: { submit: async () => "new" }, seed({ metadata }) { metadata.activate("wallet-a"); } });
+test("real App: Get coins opens the faucet from Home and Activity omits both entry points", async () => {
+  const app = await harness({ faucet: { submit: async () => "new" }, lightning: { available: true }, seed({ metadata }) { metadata.activate("wallet-a"); } });
   try {
     await app.activate("wallet-a");
+    await app.click("Home");
     await app.click("Get coins");
     assert.equal(app.faucetPages.length, 1);
-    const balance = app.host.querySelector("[data-balance]");
-    const card = app.button("Get coins").closest("[data-card]");
-    assert.ok(balance.compareDocumentPosition(card) & window.Node.DOCUMENT_POSITION_FOLLOWING);
-    assert.ok(!card.contains(balance));
-    assert.match(card.textContent, /Faucet opened in a new tab/, "the notice is the card's first row");
+    assert.match(app.host.textContent, /Faucet opened in a new tab/);
+    await app.click("Activity");
+    assert.equal(app.button("Get coins"), undefined);
+    assert.equal(app.button("Withdraw"), undefined);
+    assert.equal(app.faucetPages.length, 1);
     assert.deepEqual(app.faucetSubmissions, [], "opening the page does not submit a payment");
   } finally { await app.close(); }
 });
@@ -2982,8 +3050,9 @@ test("real App faucet: a delayed welcome keeps its label and ownership after a c
     const labels = JSON.parse(app.metadata.getItem("glass_payees"));
     assert.equal(labels[welcome.address], "faucet");
     assert.equal(labels[claim.address], "faucet", "the separate claim address retains its Activity label");
-    await app.click("Send"); await app.click("Contact");
-    assert.equal(app.button("Pay Faucet").disabled, true, "the Faucet labels this wallet's own addresses; with no request of its own it cannot be paid");
+    await app.click("Send"); await app.chooseSendOption("Contact");
+    await app.click("Faucet");
+    assert.equal(app.button("Send to Faucet").disabled, true, "the Faucet labels this wallet's own addresses; with no request of its own it cannot be paid");
     assert.doesNotMatch(app.host.textContent, new RegExp(claim.address));
   } finally { globalThis.fetch = priorFetch; await app.close(); }
 });
@@ -3151,21 +3220,18 @@ test("real App: a contact's actions are the same on every tab, and Activity's Re
   } finally { await app.close(); }
 });
 
-test("real App: Activity's Contacts and Settings toggles show the contacts card and the settings, and go back", async () => {
+test("real App: the bottom bar opens Contacts and Settings directly", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   try {
-    await app.click("Activity");
-    assert.ok(app.button("Contacts"), "the foot's left toggle");
-    assert.ok(app.button("Request settings"), "the foot's right toggle");
+    const nav = app.host.querySelector("nav");
+    assert.ok(nav.contains(app.button("Contacts")));
+    assert.ok(nav.contains(app.button("Settings")));
     await app.click("Contacts");
-    assert.ok(app.button("My contact") && app.button("Add contact"), "the shared contacts card");
-    assert.ok(app.button("Show the history"), "the toggle now says how to go back");
-    await app.click("Show the history");
-    assert.ok(app.button("My contact"), "available beside the balance");
-    await app.click("Request settings");
-    assert.ok(app.button("Close settings"), "Settings reads Close");
+    assert.ok(app.button("My contact") && app.button("Add contact"));
+    await app.click("Settings");
+    assert.ok(app.button("Hold for backup"));
     assert.match(app.host.textContent, /Courier/);
-    await app.click("Close settings");
+    await app.click("Activity");
     assert.doesNotMatch(app.host.textContent, /Courier/);
   } finally { await app.close(); }
 });
@@ -3174,18 +3240,15 @@ test("real App: My contact shows the wallet's public card, and a new card needs 
   const app = await harness({ initiallyActive: "wallet-a" });
   try {
     await app.activate("wallet-a");
-    for (const tab of ["Request", "Send"]) {
-      await app.click(tab);
-      assert.ok(app.button("My contact"));
-    }
+    await app.click("Contacts");
     await app.click("My contact");
     assert.ok(app.host.querySelector('[role="dialog"][aria-label="My contact"]'));
-    assert.ok(app.button("Contact"), "Send stays mounted behind it");
+    assert.ok(app.button("Add contact"), "Contacts stays mounted behind it");
     assert.ok(app.button("Copy"), "the card's Copy is under its code");
     assert.equal(JSON.stringify(app.contactCalls.map(c => c.name)), '["publicCard"]');
     await app.click("Close my contact");
     assert.ok(!app.host.querySelector('[role="dialog"]'), "Escape closes it");
-    assert.ok(app.button("Contact"), "returns to Send");
+    assert.ok(app.button("Add contact"), "returns to Contacts");
     await app.click("My contact");
     await app.click("New card");
     assert.equal(app.contactCalls.some(c => c.name === "rotatePublicCard"), false, "replacing a card the world holds asks first");
@@ -3195,7 +3258,7 @@ test("real App: My contact shows the wallet's public card, and a new card needs 
     assert.ok(app.host.querySelector('[role="dialog"]'), "its buttons leave it open");
     await app.settle(() => app.host.querySelector('[role="dialog"]').click());
     assert.ok(!app.host.querySelector('[role="dialog"]'), "a tap outside the code and its buttons closes it");
-    assert.ok(app.button("Contact"));
+    assert.ok(app.button("Add contact"));
   } finally { await app.close(); }
 });
 
@@ -3286,7 +3349,7 @@ test("real App: a request an introduction carried is Activity's: paid as is, add
     try {
       await contactsMode(app);
       assert.doesNotMatch(app.host.textContent, /Someone/, "not among the contacts");
-      await app.click("Show the history");
+      await app.click("Activity");
       assert.match(app.host.textContent, /Someone requests/);
       assert.match(app.host.textContent, /lunch/);
       await app.expand("Someone requests");
@@ -3468,22 +3531,70 @@ test("real App: a name form in the history is focused in the tap that opens it",
   } finally { await app.close(); }
 });
 
-test("real App: Activity, Send and Request expose the same wallet settings", async () => {
+test("real App: only the bottom navigation opens wallet Settings from Receive", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   try {
     await app.activate("wallet-a");
-    let expected;
-    for (const tab of ["Activity", "Send", "Request"]) {
-      await app.click(tab);
-      await app.click("Settings");
-      const card = app.button("Hold for backup").closest("[data-card]");
-      const labels = [...card.querySelectorAll("button")].map(button => button.textContent);
-      if (!expected) expected = labels;
-      assert.deepEqual(labels, expected);
-      assert.ok(app.button("Attach my card by default"));
-      assert.ok(app.button("Accept contact cards with payments"));
-      await app.click("Close settings");
-    }
+    await app.click("Home");
+    await app.click("Receive");
+    assert.equal(app.host.querySelector("h1").textContent, "Receive");
+    assert.ok(app.button("Copy link"));
+    assert.ok(app.button("Ask a contact"));
+    assert.equal(app.button("Request settings"), undefined);
+    assert.equal(app.button("Hold for backup"), undefined);
+    const settings = [...app.host.querySelectorAll("button")].filter(button => button.textContent === "Settings");
+    assert.equal(settings.length, 1);
+    assert.ok(settings[0].closest("nav"));
+    await app.click(settings[0]);
+    assert.ok(app.button("Hold for backup"));
+    assert.ok(app.button("Attach my card by default"));
+    assert.ok(app.button("Accept contact cards with payments"));
+    assert.match(app.host.textContent, /Courier.*Import a handoff file/);
+  } finally { await app.close(); }
+});
+
+test("real App: Settings can add a courier, and Receive uses the updated request", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  let courier = app.wallet.courier();
+  app.wallet.courier = () => courier;
+  app.wallet.checkCourier = async url => { if (url === "https://down.test") throw new Error("That courier did not answer"); };
+  app.wallet.setCourier = async url => { courier = { ...courier, current: url, known: [...courier.known, url] }; };
+  app.wallet.nameCourier = async request => `${request}-at-${new URL(courier.current).host}`;
+  const row = text => [...app.host.querySelectorAll("button")].find(button => button.textContent.includes(text));
+  const field = () => app.host.querySelector('input[aria-label="Courier URL"]');
+  try {
+    await app.activate("wallet-a");
+    await app.click("Home");
+    await app.click("Receive");
+    await app.click("Copy link");
+    assert.match(app.copied.at(-1), /any-wallet-a$/);
+    await app.click("Settings");
+    await app.click(row("Where your requests say the proof should go"));
+    assert.ok(row("No courier"), "the courier list is visible");
+    await app.click("Add a courier");
+    assert.ok(field());
+    assert.equal(document.activeElement, field());
+    assert.equal(row("No courier"), undefined);
+    assert.equal(app.button("Add a courier"), undefined);
+    await app.click("Close the courier form");
+    assert.equal(Boolean(field()), false);
+    assert.ok(row("No courier") && app.button("Add a courier"));
+    await app.click("Add a courier");
+    await app.fill("Courier URL", "https://down.test");
+    await app.click("Add");
+    assert.ok(field(), "a courier that does not answer leaves the form open");
+    assert.match(app.host.textContent, /That courier did not answer/);
+    await app.fill("Courier URL", "https://other.test/");
+    await app.click("Add");
+    assert.equal(Boolean(field()), false);
+    assert.equal(row("other.test")?.getAttribute("aria-pressed"), "true");
+    assert.deepEqual(app.boundCalls.filter(call => call.name === "setCourier"), [{ name: "setCourier", held: true }]);
+    await app.click("Close courier settings");
+    assert.ok(app.button("Hold for backup"));
+    await app.click("Home");
+    await app.click("Receive");
+    await app.click("Copy link");
+    assert.match(app.copied.at(-1), /any-wallet-a-at-other\.test$/);
   } finally { await app.close(); }
 });
 
@@ -3565,7 +3676,7 @@ test("real App: an introduced request's notice opens Activity's history, and one
     assert.match(app.host.textContent, /Someone requests ₿ 5/);
     await app.click([...app.host.querySelectorAll("button")].find(b => b.textContent.includes("Someone requests ₿ 5")));
     assert.match(app.host.textContent, /Someone requests/);
-    assert.ok(app.button("Request settings"), "on Activity");
+    assert.equal(app.host.querySelector("h1").textContent, "Activity");
     app.wallet.getHistory = async () => ({ transfers: [{ id: "9", coin: "e", direction: "OUTGOING", counterparty: "asking-address", recipientMailbox: "asking-mailbox", status: "COMPLETED", amount: 5, created: "2026-11-16T00:00:00.000Z" }],
       requested: [], contacts: [], introductions: [{ card: "tscsv1introducer", mailbox: "7ae2344dc7acd77044bf683ca830988770965d61a8dadbb9b40dc5fa5c6bcf3e", timestamp: 1_800_000_000, requests: [{ ...asking, paid: true, settled: true }] }], publicationFailure: null });
     await app.emit();
@@ -3594,17 +3705,17 @@ test("real App: with contact cards not accepted, a received payment that carries
   app.wallet.getHistory = async () => ({ transfers: [payment], requested: [], contacts: app.book.contacts, introductions: [], publicationFailure: null });
   try {
     await app.activate("wallet-a");
-    await app.click("Request settings");
+    await app.click("Settings");
     await app.click("Accept contact cards with payments");
+    await app.click("Activity");
     await app.settle(() => {});
     assert.equal(app.metadata.getItem("glass_accept_cards"), "false", "kept with this wallet's metadata");
-    await app.click("Close settings");
     assert.match(app.host.textContent, /Received/);
     assert.equal(app.host.querySelector("button[aria-expanded]"), null, "the card is not surfaced: the row has nothing to open");
     assert.equal(app.button("Add as contact"), undefined);
-    await app.click("Request settings");
+    await app.click("Settings");
     await app.click("Accept contact cards with payments");
-    await app.click("Close settings");
+    await app.click("Activity");
     await app.expand("Received");
     assert.ok(app.button("Add as contact"), "offered again once accepted");
   } finally { await app.close(); }
@@ -4008,7 +4119,7 @@ test("real App: a backup warning raised after a paused publication leaves Retry 
     await app.click(next);
     assert.equal(bannerBody.scrollTop, 0, "Next starts the new notice at the top");
     assert.equal(document.activeElement, next, "Next keeps focus when the banner changes");
-    assert.equal(next.closest(".overflow-y-auto"), null, "Next stays outside the scrolling banner");
+    assert.equal(bannerBody.contains(next), false, "Next stays outside the scrolling banner");
     assert.match(app.host.textContent, /Not backed up/);
     assert.match(app.host.textContent, /2 of 2/);
     assert.equal(Boolean(app.button("Retry publication")), false);
@@ -4685,7 +4796,7 @@ test("real App: a Gift confirmed from Send opened for one copy of the wallet is 
   try {
     await app.activate("wallet-a"); await app.click("Send");
     await app.amountKey("5");
-    await app.click("Gift");
+    await app.chooseSendOption("Gift");
     // Another copy replaces the one this Send was opened for.
     app.replaceCopy();
     await app.click("Slide to fund gift");
@@ -4916,7 +5027,7 @@ test("real App: Gift QR opens with Copy and Share after funding returns the link
   };
   try {
     await app.activate("wallet-a");
-    await app.click("Send"); await app.amountKey("5"); await app.click("Gift");
+    await app.click("Send"); await app.amountKey("5"); await app.chooseSendOption("Gift");
     assert.equal(complete, undefined);
     await app.click("Slide to fund gift");
     assert.equal(app.button("Copy link"), undefined);
@@ -4949,7 +5060,7 @@ test("real App: a gift's row says what the wallet's history says: sending, not f
     app.wallet.giveGift = (_amount, keep) => { keep(secret); return new Promise((resolve, reject) => { finish = () => (made ? resolve(secret) : reject(Object.assign(new Error("The gift could not be sent"), { paymentOutcome: "not-made" }))); }); };
     try {
       await app.activate("wallet-a"); await app.click("Send");
-      await app.amountKey("5"); await app.click("Gift");
+      await app.amountKey("5"); await app.chooseSendOption("Gift");
       await app.click("Slide to fund gift");
       await app.click("Activity");
       assert.match(app.host.textContent, /Sending the gift's payment/, "being paid here: neither funded nor refused yet");
@@ -5305,8 +5416,7 @@ test("real App: a handle entered after a restore recovers until it succeeds, acr
     assert.equal(reloaded.metadata.getItem("glass_x_handle"), entries("max"), "linked: the key holds it");
     assert.ok(calls.some(([call, handle]) => call === "collect" && handle === "max"), "collected for");
     assert.ok(calls.some(([call, handle]) => call === "topUp" && handle === "max"), "and topped up");
-    await reloaded.click("Request");
-    await reloaded.click("Request settings");
+    await reloaded.click("Settings");
     assert.match(reloaded.host.textContent, /@max/, "shown as linked");
     const before = recovers(calls);
     await reloaded.emit({ type: "balance_update" }, 310);
@@ -5902,8 +6012,7 @@ test("real App: Settings lists each linked handle and offers another until the c
     } });
     try {
       await app.activate("wallet-a"); await app.emit();
-      await app.click("Request");
-      await app.click("Request settings");
+      await app.click("Settings");
       assert.match(app.host.textContent, /X handles/);
       for (const handle of five.slice(0, count)) assert.match(app.host.textContent, new RegExp(`Tips to @${handle} arrive here`));
       assert.equal(!!app.button("Link another handle"), offered, `${count} linked`);
@@ -5920,7 +6029,7 @@ test("real App: Settings lists each linked handle and offers another until the c
 // Linking pays nothing by itself (web/README.md, Claim): the outcome of a
 // link points to the faucet while its campaign takes X sign-ins, for a
 // wallet with no faucet claim of its own, with Get coins doing what
-// Activity's does.
+// Home’s does.
 const CAMPAIGN = { issuer: "https://faucet.test", today: 20771, campaign: { start: 20771, days: 14 }, places: 3, token_keys: [{ day: 0, key: "k0" }, { day: 20772, key: "k1" }] };
 const campaignFaucet = (status = CAMPAIGN) => ({ status, providers: ["github", "x"] });
 const faucetPrompt = app => [...app.host.querySelectorAll("section")].find(section => section.textContent.includes(FAUCET_AFTER_LINK));
@@ -5942,7 +6051,7 @@ test("real App: a link's outcome offers the faucet while a campaign runs, and it
       assert.ok(prompt, `the prompt shows: ${app.host.textContent}`);
       assert.equal(app.faucetPages.length, 0);
       await app.click([...prompt.querySelectorAll("button")].find(button => button.textContent === "Get coins"));
-      assert.equal(app.faucetPages.length, 1, "Get coins opens the faucet page, as Activity's does");
+      assert.equal(app.faucetPages.length, 1, "Get coins opens the faucet page, as Home’s does");
       assert.match(app.host.textContent, /Faucet opened in a new tab/);
       assert.equal(app.button("Close Claim tips"), undefined, "and closes the dialog");
       assert.deepEqual(app.faucetSubmissions, [], "it pays nothing by itself");
@@ -5989,8 +6098,7 @@ test("real App: a linked handle's Settings check does not offer the faucet", asy
     await app.activate("wallet-a"); await app.emit();
     await app.faucetStatus(CAMPAIGN); await app.emit();
     assert.equal(app.faucetState().claims?.enrolled, false, "a wallet with no claim");
-    await app.click("Request");
-    await app.click("Request settings");
+    await app.click("Settings");
     await app.click("@max");
     await app.emit();
     assert.match(app.host.textContent, /No tips are waiting for @max\./);
@@ -6006,8 +6114,7 @@ test("real App: the linked handle's settings row and the settled claim point to 
     await app.activate("wallet-a"); await app.emit();
     assert.match(app.host.textContent, /No tips are waiting for @max\..*Received tips show in Activity\./);
     await app.click("Close Claim tips");
-    await app.click("Request");
-    await app.click("Request settings");
+    await app.click("Settings");
     assert.match(app.host.textContent, /Tips to @max arrive here/);
     assert.doesNotMatch(app.host.textContent, /check for waiting ones/);
   } finally { await app.close(); window.history.replaceState(null, "", "/"); }

@@ -37,6 +37,8 @@
 }
 
 html {
+    --wallet-amount-top-padding: clamp(8px, calc(18dvh - 76px), 36px);
+    --wallet-frame-top-gap: 8px;
     color-scheme: light dark;
     font-family: var(--font-sans);
     -webkit-tap-highlight-color: transparent;
@@ -96,7 +98,7 @@ body {
 }
 
 .wallet-amount-top {
-    padding-top: clamp(8px, calc(18dvh - 76px), 36px);
+    padding-top: var(--wallet-amount-top-padding);
 }
 
 .wallet-frame-top {
@@ -105,6 +107,15 @@ body {
 
 .wallet-balance {
     padding-bottom: clamp(0px, calc(16dvh - 72px), 16px);
+}
+
+/* Center the balance from the title row to the first request control. */
+.wallet-receive-balance {
+    bottom: calc(0px - var(--wallet-frame-top-gap) - var(--wallet-amount-top-padding));
+}
+
+.wallet-receive-balance .wallet-balance {
+    padding-bottom: 0;
 }
 
 .wallet-keypad-slot {
@@ -121,17 +132,6 @@ body {
     --key-height-limit: calc((100cqh - 4px - 3 * var(--key-row-gap)) / 4);
     margin-block: 0;
     row-gap: var(--key-row-gap);
-}
-
-.wallet-send-input-slot:has(> .wallet-contact-picker) {
-    margin-bottom: 4px;
-}
-
-.wallet-send-input-slot > .wallet-contact-picker {
-    width: calc(100% - 16px);
-    height: max(112px, calc(100% - 16px));
-    max-height: 100%;
-    margin: 0 auto;
 }
 
 /* The pad gives up its room before the notes above it do, down to two
@@ -196,15 +196,6 @@ body {
     }
 }
 
-/* Send's inline contact picker takes the balance's spare room on a short
-   screen, so at least one whole contact row shows between its field and
-   its +. */
-@media (max-height: 500px) {
-    main:has(.wallet-send-input-slot > .wallet-contact-picker) .wallet-frame-top { max-height: 42px; }
-    main:has(.wallet-send-input-slot > .wallet-contact-picker) .wallet-balance { flex-direction: row; gap: 8px; }
-    main:has(.wallet-send-input-slot > .wallet-contact-picker) .wallet-balance > :first-child { --fit-max: 32; }
-}
-
 /* Request's card takes it sooner: its code is only drawn at a size a camera
    can read (`QR_MIN`), with room left for a saved request's memo, and its
    picker takes the code's margins. A funded gift's card takes it too. */
@@ -229,6 +220,7 @@ body {
 /* Shorter still, the picker takes the amount's room too: the pane is the
    picker until a contact is chosen or it is closed. */
 @media (max-height: 419px) {
+    main:has([data-request-card] .wallet-contact-picker) { --wallet-amount-top-padding: 0px; }
     .wallet-amount-top:has(.wallet-contact-picker) .wallet-send-amount,
     [data-request-card]:has(.wallet-contact-picker) > .wallet-amount-top { display: none; }
 }
@@ -245,7 +237,7 @@ body {
     .gift-qr { padding-block: 2px; }
 
     [data-request-card] .wallet-amount-sub { display: none; }
-    [data-request-card] > .wallet-amount-top { padding-top: 4px; }
+    main:has([data-request-card]) { --wallet-amount-top-padding: 4px; }
     [data-request-card] > .wallet-qr-panel:not(:has(> .wallet-contact-picker, > .wallet-keypad-slot)) { padding-block: 2px !important; }
     [data-request-card] > .wallet-qr-panel:not(:has(> .wallet-contact-picker, > .wallet-keypad-slot)) > :last-child { height: 24px !important; }
 }
@@ -286,8 +278,9 @@ body {
    gaps around the top section and under the tab bar, and Request's card and
    a withdrawal's review, which need the room most, a smaller balance. */
 @media (max-height: 430px) {
-    main:has(> div > .wallet-frame-top) { padding-top: max(6px, env(safe-area-inset-top)); padding-bottom: max(6px, env(safe-area-inset-bottom)); }
-    .wallet-frame-top { margin-bottom: 4px !important; }
+    html { --wallet-frame-top-gap: 4px; }
+    main:has(.wallet-frame-top) { padding-top: max(6px, env(safe-area-inset-top)); padding-bottom: max(6px, env(safe-area-inset-bottom)); }
+    .wallet-frame-top { margin-bottom: var(--wallet-frame-top-gap) !important; }
     .wallet-frame-top ~ :last-child { margin-top: 4px; }
     main:has(.withdraw-review) .wallet-frame-top { max-height: 30px; }
     main:has(.withdraw-review) .wallet-balance > :first-child { --fit-max: 24; }

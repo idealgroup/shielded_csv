@@ -27,7 +27,7 @@ const element = tag => ({ children, className, ref }) => React.createElement(tag
 const wrapper = ({ children }) => React.createElement(React.Fragment, null, children);
 const motion = new Proxy({}, { get: (_, tag) => element(tag) });
 
-async function harness({ initialMode, preferredMode = "qr", shown = { request: "original", amount: 5, memo: "existing message" }, price = 0, create, faucet, checkCourier = async () => {} } = {}) {
+async function harness({ initialMode, preferredMode = "qr", shown = { request: "original", amount: 5, memo: "existing message" }, price = 0, create, faucet } = {}) {
   const copied = [];
   const stored = new Map([["glass_request_mode", JSON.stringify(preferredMode)]]);
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
@@ -35,15 +35,13 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
   metadata.activate("test-wallet");
   const alice = { id: 1, name: "Alice", card: "alice-card", pending: false, courier: null, card_courier: "https://courier.test", applied_at: 0, sent_at: 0, requests: [] };
   const book = { contacts: [alice], introductions: [], requested: [], sent: [], received: [], addresses: {} };
-  let couriers = { current: "https://courier.test", standard: "https://courier.test", known: [] };
   const paid = [];
   const wallet = {
     subscribeEvents: () => () => {},
     handOutRequest: async (request, start) => { start(); },
     metadata,
     pendingGifts: () => [], hasStoredWallet: () => false, hasTakenWallet: () => false, isGiftSecret: () => false,
-    createWallet: async () => {}, courier: () => couriers,
-    checkCourier, setCourier: async (_view, url) => { couriers = { ...couriers, current: url, known: [...new Set([...couriers.known, url])] }; },
+    createWallet: async () => {}, courier: () => ({ current: "https://courier.test", standard: "https://courier.test", known: [] }),
   };
   const context = {
     module: { exports: {} }, h: React.createElement, React,
@@ -75,7 +73,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
       if (name.includes("segmented-control")) return { SegmentedControl: ({ label, options, value, onValueChange }) =>
         React.createElement("div", { "aria-label": label }, options.map(option =>
           React.createElement("button", { key: option.value, "aria-pressed": value === option.value, onClick: () => onValueChange(option.value) }, option.label))) };
-      if (name === "./motion.jsx") return { Fade: element("div"), Slide: element("div"), Swap: element("span"), Collapse: wrapper, Pane: wrapper };
+      if (name === "./motion.jsx") return { Fade: element("div"), Swap: element("span"), Collapse: wrapper, Pane: wrapper };
       if (name === "./shell.jsx") return { ...shellActions(React), EmptyState: wrapper, formatBtc: amount => `₿ ${amount}`, useFit: () => () => {}, TEXT_ACTION: "", Balance: ({ balance, text }) => React.createElement("span", null, text ?? `₿ ${balance}`) };
       if (name === "./faucet.jsx") return { faucetLine: () => "Ask for coins", faucetPays: () => false, useFaucetOffers: () => ({}), useFaucetStalled: () => false };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
@@ -102,7 +100,7 @@ async function harness({ initialMode, preferredMode = "qr", shown = { request: "
     rerender = React.useReducer(n => n + 1, 0)[1];
     return React.createElement(context.module.exports.RequestPanel, {
       request: "any-amount", shown: entry, book, price,
-      header, foot, initialMode, onFoot() {}, faucet, actions: { shareCard: async () => false }, acceptCards: { on: true, toggle() {} }, onCourier() {}, onAsk: async () => {}, onPay: request => paid.push(request),
+      header, foot, initialMode, onFoot() {}, faucet, actions: {}, onAsk: async () => {}, onPay: request => paid.push(request),
       onCreate: async (...args) => {
         requests.push(args);
         return create ? create(...args) : { request: `new-${requests.length}`, amount: args[0], memo: args[1] };
@@ -140,6 +138,8 @@ test("real RequestPanel: the single Request action opens a QR with Copy disabled
   } });
   try {
     assert.ok(app.button("Ask a contact"));
+    assert.equal(app.button("Request settings"), undefined);
+    assert.equal(app.button("Settings"), undefined);
     await app.click("Add amount");
     assert.ok(app.host.querySelector('[aria-label="Number pad"]'), "the wallet's pad, in the code's place");
     assert.ok(!app.host.querySelector('input[aria-label="Amount"]'), "no field for the system keyboard");
@@ -330,31 +330,23 @@ test("real RequestPanel: a QR save failure returns to the pad with its draft and
   } finally { await app.close(); }
 });
 
-for (const destination of ["Ask a contact", "Request settings"]) {
-  test(`real RequestPanel: a delayed QR save failure preserves navigation to ${destination}`, async () => {
-    let failSave;
-    const save = new Promise((resolve, reject) => { failSave = reject; });
-    const app = await harness({ create: async () => save });
-    try {
-      await app.click("Edit amount");
-      await app.amountKey("Delete"); await app.amountKey("7"); await app.click("Done");
-      if (destination === "Ask a contact") {
-        await app.click("Ask a contact");
-        await app.click("Alice");
-      } else await app.click(destination);
-      await app.settle(() => failSave(new DOMException("Storage full", "QuotaExceededError")));
-      assert.ok(!app.button("Done"), "a late failure must not force the pad back on screen");
-      assert.match(app.host.querySelector('[role="alert"]').textContent, /Storage full/);
-      if (destination === "Ask a contact") assert.ok(app.button("Ask Alice"));
-      else {
-        assert.ok(app.button("Close settings"));
-        assert.ok(!app.host.querySelector('input[aria-label="Request"]'));
-      }
-    } finally { await app.close(); }
-  });
-}
+test("real RequestPanel: a delayed QR save failure keeps the contact picker open", async () => {
+  let failSave;
+  const save = new Promise((resolve, reject) => { failSave = reject; });
+  const app = await harness({ create: async () => save });
+  try {
+    await app.click("Edit amount");
+    await app.amountKey("Delete"); await app.amountKey("7"); await app.click("Done");
+    await app.click("Ask a contact");
+    await app.click("Alice");
+    await app.settle(() => failSave(new DOMException("Storage full", "QuotaExceededError")));
+    assert.ok(!app.button("Done"), "a late failure must not force the pad back on screen");
+    assert.match(app.host.querySelector('[role="alert"]').textContent, /Storage full/);
+    assert.ok(app.button("Ask Alice"));
+  } finally { await app.close(); }
+});
 
-test("real RequestPanel: Get coins is not on the code or in the foot (it is in Activity's card)", async () => {
+test("real RequestPanel: Get coins is not on the code or in the foot", async () => {
   const app = await harness({ faucet: { onOpen: () => {} } });
   try { assert.ok(!app.button("Get coins")); } finally { await app.close(); }
 });
@@ -375,29 +367,4 @@ test("real RequestPanel: the Faucet is a contact with no Edit, whose Request ope
       }
     } finally { await app.close(); }
   }
-});
-
-test("real RequestPanel: + puts the courier form in the courier box, × closes it, and a courier added returns to the list", async () => {
-  const app = await harness({ checkCourier: async url => { if (url.includes("down")) throw new Error("That courier did not answer"); } });
-  const row = text => [...app.host.querySelectorAll("button")].find(button => button.textContent.includes(text));
-  try {
-    await app.click("Request settings");
-    await app.click(row("Courier"));
-    assert.ok(row("No courier"), "the couriers are listed");
-    await app.click("Add a courier");
-    const field = app.host.querySelector('input[aria-label="Courier URL"]');
-    assert.ok(field, "the form is in the box");
-    assert.equal(document.activeElement, field, "focused in the tap that opened it");
-    assert.equal(row("No courier"), undefined, "in place of the list");
-    assert.ok(!app.button("Add a courier"), "+ reads × while the form shows");
-    await app.click("Close the courier form");
-    assert.ok(!app.host.querySelector('input[aria-label="Courier URL"]'));
-    assert.ok(row("No courier") && app.button("Add a courier"), "the list again");
-    await app.click("Add a courier");
-    await app.fill("Courier URL", "https://down.test"); await app.click("Add");
-    assert.ok(app.host.querySelector('input[aria-label="Courier URL"]'), "a courier that does not answer keeps the form");
-    await app.fill("Courier URL", "https://other.test/"); await app.click("Add");
-    assert.ok(!app.host.querySelector('input[aria-label="Courier URL"]'), "added: the list again");
-    assert.equal(row("other.test")?.getAttribute("aria-pressed"), "true", "and it is the courier now");
-  } finally { await app.close(); }
 });
