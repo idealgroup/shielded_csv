@@ -25,7 +25,7 @@ request would exceed one of its budgets, before any work is done for it
 | Signed courier reads and deletes | 200 | 30/s |
 | Mailboxes in `POST /list` | 512 | 64/s |
 | `POST /tx` | 20 | 2/s |
-| Other writes (courier posts, backups, bridge, faucet and its sign-ins' `GET`s) | 30 | 2/s |
+| Other writes (courier posts, backups, bridge, faucet and its sign-ins' `GET`s and `HEAD`s) | 30 | 2/s |
 | Bytes stored at the courier (at least 4 KiB a post) | 32 MiB | 32 MiB/hour |
 | Posts to one mailbox | 8 | 1 per 5 s |
 | Posts to one mailbox, daily | 32 | 32 a day |

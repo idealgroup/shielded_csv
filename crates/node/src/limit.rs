@@ -203,8 +203,9 @@ fn costs(method: &Method, path: &str, headers: &HeaderMap) -> Vec<Cost> {
         // it hands out one of the handle's addresses.
         (&Method::POST, ["names", "key"]) => vec![(Budget::Reads, None, 1)],
         // The faucet's sign-ins: each starts or finishes a login, which the
-        // faucet holds (10,000 at most, the oldest dropped).
-        (&Method::GET, ["login" | "callback", _] | ["names", "login", _]) => {
+        // faucet holds (10,000 at most, the oldest dropped). Its `GET`
+        // routes serve `HEAD` too, which runs the same handler.
+        (&Method::GET | &Method::HEAD, ["login" | "callback", _] | ["names", "login", _]) => {
             vec![(Budget::Writes, None, 1)]
         }
         // A time, then 128 bytes per mailbox.
@@ -392,12 +393,15 @@ mod tests {
             vec![(Budget::Writes, None, 1)]
         );
         for login in ["/login/x", "/callback/x", "/names/login/x"] {
-            assert_eq!(
-                costs(&Method::GET, login, &headers),
-                vec![(Budget::Writes, None, 1)]
-            );
+            for method in [Method::GET, Method::HEAD] {
+                assert_eq!(
+                    costs(&method, login, &headers),
+                    vec![(Budget::Writes, None, 1)]
+                );
+            }
         }
-        // A chunked body is charged as the largest, whatever its length says.
+        // A chunked body is charged as the largest its endpoint takes,
+        // whatever its length says.
         headers.remove(header::AUTHORIZATION);
         headers.insert(header::TRANSFER_ENCODING, "chunked".parse().unwrap());
         assert_eq!(
