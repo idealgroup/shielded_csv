@@ -4877,6 +4877,10 @@ export function RequestPanel({ request, shown, checked = null, book, price, draf
   const figure = useFit(44, (el) => el.parentElement.parentElement, 84);
   const top = (
     <section className="absolute inset-0 flex flex-col items-center justify-center gap-1 pb-4">
+      {/* What the amount is, quietly, where Send says whom it pays. */}
+      <div className={`flex h-4 max-w-full items-center px-4 ${HINT}`}>
+        <span className="truncate">{picked ? `Requesting from ${picked.name}` : "Requesting"}</span>
+      </div>
       <div ref={amount.scope} className="tabular-nums">
         <div ref={figure} className="inline-flex whitespace-nowrap text-[44px] font-semibold leading-none tracking-tight">
           <Swap id={amount.inUsd ? "usd" : "btc"}>
@@ -5335,9 +5339,10 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
           />
         </div>
       ) : !onPick && !onRequestPick && <button type="button" aria-label="Add contact" onClick={() => onPanel({ view: "add" })}
-        className={`flex w-full select-none items-center justify-center py-3 outline-none focus-visible:bg-black/5 active:bg-black/5 dark:focus-visible:bg-white/10 dark:active:bg-white/10 border-b border-black dark:border-white ${!noMatches && !bottomDivider ? "border-t" : ""}`}
+        className={`flex w-full select-none items-center justify-center gap-1.5 py-3 outline-none focus-visible:bg-black/5 active:bg-black/5 dark:focus-visible:bg-white/10 dark:active:bg-white/10 border-b border-black dark:border-white ${!noMatches && !bottomDivider ? "border-t" : ""}`}
         style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}>
         <Icon path={ADD_ICON} className="size-[20px]" />
+        <span aria-hidden className={HINT}>Tap to add contact</span>
       </button>}
               </div>
             )}

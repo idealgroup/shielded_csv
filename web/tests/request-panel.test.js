@@ -236,6 +236,7 @@ test("real RequestPanel: a contact's Request opens the pad with Back and Ask Ali
     assert.ok(!app.button("Show QR") && !app.button("Ask a contact"), "in place of the three");
     assert.ok(!app.host.querySelector('input[aria-label="Request from"]'), "no contact field");
     assert.ok(!app.gear(), "no gear on a contact's pad");
+    assert.match(app.host.querySelector("header").textContent, /^Requesting from Alice/, "whom it asks, over the amount");
     await typeAmount(app.host, "25");
     await app.click("Back to the request page");
     assert.ok(app.button("Show QR") && app.button("Copy the request link") && app.button("Ask a contact"), "the ordinary pad");
@@ -336,6 +337,7 @@ test("real RequestPanel: the pad shows no balance, Any amount at ₿ 0, three bu
   try {
     const top = app.host.querySelector("header");
     assert.match(top.textContent, /₿ 0/); assert.match(top.textContent, /Any amount/);
+    assert.match(top.textContent, /^Requesting/, "what the amount is, over it");
     assert.doesNotMatch(app.host.textContent, /Balance/, "Request never shows the balance");
     for (const label of ["Show QR", "Copy the request link", "Ask a contact"]) assert.ok(app.button(label), label);
     for (const label of ["Show QR", "Copy the request link", "Ask a contact"]) {
