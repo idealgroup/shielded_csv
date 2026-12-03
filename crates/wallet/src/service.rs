@@ -7159,6 +7159,10 @@ impl<P: AccountProver> WalletService<P> {
     /// Deliver with a hook immediately before each courier HTTP upload.
     /// Preparation failures or a caller stopping after wallet-lock acquisition
     /// never invoke the hook, so callers can account for actual uploads only.
+    /// Like the other automatic passes, a transfer whose courier refused it
+    /// for a full mailbox or a rate limit is skipped until its delivery is
+    /// due again ([`Self::delivery_due`]): neither uploaded nor reported, it
+    /// stays in the batch for a later pass.
     pub async fn deliver_shared_observed<L, F, G, C, U>(
         lock: L,
         batch: &mut DeliveryBatch<P>,
@@ -7180,6 +7184,9 @@ impl<P: AccountProver> WalletService<P> {
             }
             if batch.pending[&id].is_none() {
                 let wallet = lock().await;
+                if !wallet.delivery_due(id) {
+                    continue;
+                }
                 let prepared = (|| {
                     let transfer = wallet.transfer(id);
                     let courier = transfer
@@ -7217,6 +7224,12 @@ impl<P: AccountProver> WalletService<P> {
                         continue;
                     }
                 }
+            } else {
+                // A short lock: the upload runs with none held.
+                let due = lock().await.delivery_due(id);
+                if !due {
+                    continue;
+                }
             }
             if !may_upload() {
                 break;
@@ -7232,7 +7245,13 @@ impl<P: AccountProver> WalletService<P> {
                 .client
                 .send(&prepared.opening, prepared.sender.as_ref(), &message)
                 .await;
-            let recorded = lock().await.record_delivery(id, result.is_ok()).await;
+            let recorded = {
+                let mut wallet = lock().await;
+                if let Err(e) = &result {
+                    wallet.record_refusal(id, e);
+                }
+                wallet.record_delivery(id, result.is_ok()).await
+            };
             match (result, recorded) {
                 (_, Err(e)) => failures.push((id, e)),
                 (Err(e), _) => failures.push((id, e.into())),

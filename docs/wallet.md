@@ -1022,7 +1022,10 @@ wallet shows instead of "retrying"; after such a refusal, or a courier's
 `429`, the automatic passes back off, 15 s doubling to an hour,
 `WalletService::delivery_due`, so that retrying does not spend the courier's
 per-mailbox budget for this address, and a failure of any other kind keeps
-the refusal until a delivery lands); `deliver_pending` retries a pending coin's on its next
+the refusal until a delivery lands; the shared passes the faucet's delivery
+worker runs, `deliver_shared_observed`, record such refusals and skip a
+transfer not yet due, leaving it in the batch without an upload or a
+reported failure); `deliver_pending` retries a pending coin's on its next
 call, and the service does not retry a proof's on its own — the caller
 delivers again (the web app's background cycle does so every cycle until it
 lands; the faucet's separate delivery worker retries its finalised proofs)
@@ -4672,8 +4675,9 @@ rescan recovery maps. A cheap generation check yields to newly admitted
 requests without another scan, after finishing any in-flight upload. Pending, Confirmed and DeliveryFailed payouts always use normal
 delivery, even when their recipient has queued recovery. Recovery selects only
 already Delivered transfers. Waiting for a wallet lock, building a proof, or
-skipping an upload when the turn ends spends no upload round and starts no
-execution deadline. A round counts only if at least one HTTP upload begins.
+skipping an upload when the turn ends, or while its courier's backoff after a
+full mailbox or a `429` runs (`WalletService::delivery_due`), spends no upload
+round and starts no execution deadline. A round counts only if at least one HTTP upload begins.
 Proof preparation has a separate failure limit: twelve failed preparation-only
 rounds or two minutes from the first actual preparation error, whichever comes
 first. Such failures remove the recovery when that limit is reached and do not

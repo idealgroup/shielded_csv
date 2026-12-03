@@ -14539,6 +14539,84 @@ async fn landed_gift_sweeps_resume_before_at_and_after_anchor_expiry() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A shared delivery pass refused for a full mailbox backs the transfer off:
+/// the next pass neither uploads it nor reports it, and leaves it in the
+/// batch, until its delivery is due again.
+#[tokio::test]
+async fn shared_delivery_backs_off_a_full_mailbox_until_due() {
+    use glass_wallet::service::DeliveryBatch;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    let mut nodes = Nodes::start().await;
+    let (url, courier, dir) = nodes.courier_url().await;
+    nodes.network.courier = Some(url);
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    let ahead = Arc::new(AtomicU64::new(0));
+    let clock = ahead.clone();
+    alice.set_clock(Box::new(move || unix_now() + clock.load(Ordering::SeqCst)));
+    let request = bob.new_request(None, None).await.unwrap();
+    alice.mint(Value(10)).await.unwrap();
+    let paid = alice
+        .pay_deferred(vec![recipient(&request, Some(3), None)])
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let payment = paid.ids[0];
+    let mailbox = request.mailbox();
+    for n in 0..CourierLimits::default().mailbox_cap {
+        courier.post(&mailbox, &[n as u8; 32], unix_now()).unwrap();
+    }
+    let alice = Mutex::new(alice);
+    let mut batch = DeliveryBatch::new(paid.ids);
+    let uploads = AtomicUsize::new(0);
+    let pass = async |batch: &mut DeliveryBatch<_>| {
+        WalletService::deliver_shared_observed(
+            || alice.lock(),
+            batch,
+            || true,
+            || {
+                uploads.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await
+    };
+    let failures = pass(&mut batch).await;
+    assert!(
+        matches!(&failures[..], [(id, Error::Courier(e))] if *id == payment && e.is_mailbox_full())
+    );
+    assert_eq!(uploads.load(Ordering::SeqCst), 1);
+    assert!(alice.lock().await.mailbox_full(payment));
+    // Room is made, but the next pass waits out the backoff: no upload, no
+    // failure, and the transfer stays in the batch.
+    for entry in courier.list(&mailbox, unix_now()).unwrap() {
+        courier.delete(&mailbox, &entry.id, unix_now()).unwrap();
+    }
+    assert!(!alice.lock().await.delivery_due(payment));
+    assert!(pass(&mut batch).await.is_empty());
+    assert_eq!(uploads.load(Ordering::SeqCst), 1);
+    assert!(!batch.is_empty());
+    // Once due, the next pass delivers it.
+    ahead.store(15, Ordering::SeqCst);
+    assert!(alice.lock().await.delivery_due(payment));
+    assert!(pass(&mut batch).await.is_empty());
+    assert_eq!(uploads.load(Ordering::SeqCst), 2);
+    assert!(batch.is_empty());
+    let alice = alice.into_inner();
+    assert!(!alice.mailbox_full(payment));
+    assert_eq!(
+        alice
+            .history()
+            .iter()
+            .find(|t| t.id == payment)
+            .unwrap()
+            .status,
+        Status::Delivered
+    );
+    assert_eq!(courier.list(&mailbox, unix_now()).unwrap().len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A failed transfer retains its bytes across a later ratchet, while the
 /// successful transfer to the same address is removed from the batch.
 #[tokio::test]
@@ -14649,8 +14727,9 @@ async fn shared_delivery_retries_only_failed_transfer_with_prepared_bytes() {
     );
     assert_eq!(
         acquisitions.load(std::sync::atomic::Ordering::SeqCst),
-        1,
-        "a prepared transfer carries its courier client: only recording needs the wallet"
+        2,
+        "a prepared transfer carries its courier client: the wallet is needed only \
+         to check its backoff and record the result"
     );
     assert_eq!(uploads.lock().unwrap().len(), 1);
     assert!(!batch.is_empty());
