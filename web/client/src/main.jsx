@@ -3695,42 +3695,47 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   );
   const latestRows = <ul className="no-scrollbar min-h-0 flex-1 overflow-y-auto">{recent.map(latestRow)}</ul>;
 
-  // The landing: a row of Onboard, Paste, Scan, Contact and, where the
-  // network has a tip service, Tip on X, each its icon over its label, and
-  // under them the latest sends, newest first, as many as fit; their
-  // heading, as Request's open requests, opens them over the whole card
-  // (`latestOpen`). What a read or a refusal there says is the box's first
-  // row.
-  const whoButton = TILE_STACK;
+  // The landing: Onboard, Paste and Scan in a row, Contact and, where the
+  // network has a tip service, Tip on X in a row under them (Contact alone
+  // across it without one), each its icon beside its label as Request's
+  // buttons (all drop their icons on a narrow phone, as the three must to
+  // keep their labels on one line); under them the
+  // latest sends, newest first, as many as fit; their heading, as Request's
+  // open requests, opens them over the whole card (`latestOpen`). What a
+  // read or a refusal there says is the box's first row.
   const landing = (
     <>
-      <div className={`grid shrink-0 gap-1.5 ${NAMES ? "grid-cols-5" : "grid-cols-4"}`}>
-        <div ref={giftButton} className="contents">
-          <PressDepth onClick={() => openGift()} disabled={replaced} aria-label="Onboard: a cash link anyone can redeem" wrapperClassName="w-full min-w-0" className={whoButton}>
-            <Icon path={ONBOARD_ICON} className="size-[22px] shrink-0" />
-            Onboard
-          </PressDepth>
-        </div>
-        <PressDepth onClick={paste} wrapperClassName="w-full min-w-0" className={whoButton}>
-          <Icon path={PASTE_ICON} className="size-[22px] shrink-0" />
-          Paste
-        </PressDepth>
-        <PressDepth onClick={() => go("scan")} wrapperClassName="w-full min-w-0" className={whoButton}>
-          <Icon path={SCAN_ICON} className="size-[22px] shrink-0" />
-          Scan
-        </PressDepth>
-        <PressDepth onClick={() => go("to")} aria-label="Pay a contact" wrapperClassName="w-full min-w-0" className={whoButton}>
-          <Icon path={PERSON_ICON} className="size-[22px] shrink-0" />
-          Contact
-        </PressDepth>
-        {NAMES && (
-          <div ref={tipButton} className="contents">
-            <PressDepth onClick={() => openGift("tip")} disabled={replaced} aria-label="Tip on X" wrapperClassName="w-full min-w-0" className={whoButton}>
-              <XLogo className="size-[18px] shrink-0" />
-              Tip on X
+      <div className="flex shrink-0 flex-col gap-2">
+        <div className="grid grid-cols-3 gap-2">
+          <div ref={giftButton} className="contents">
+            <PressDepth onClick={() => openGift()} disabled={replaced} aria-label="Onboard: a cash link anyone can redeem" wrapperClassName="w-full" className={TILE_ROW3}>
+              <Icon path={ONBOARD_ICON} className={ROW3_ICON} />
+              Onboard
             </PressDepth>
           </div>
-        )}
+          <PressDepth onClick={paste} wrapperClassName="w-full" className={TILE_ROW3}>
+            <Icon path={PASTE_ICON} className={ROW3_ICON} />
+            Paste
+          </PressDepth>
+          <PressDepth onClick={() => go("scan")} wrapperClassName="w-full" className={TILE_ROW3}>
+            <Icon path={SCAN_ICON} className={ROW3_ICON} />
+            Scan
+          </PressDepth>
+        </div>
+        <div className={`grid gap-2 ${NAMES ? "grid-cols-2" : "grid-cols-1"}`}>
+          <PressDepth onClick={() => go("to")} aria-label="Pay a contact" wrapperClassName="w-full" className={TILE_BUTTON}>
+            <Icon path={PERSON_ICON} className={ROW3_ICON} />
+            Contact
+          </PressDepth>
+          {NAMES && (
+            <div ref={tipButton} className="contents">
+              <PressDepth onClick={() => openGift("tip")} disabled={replaced} aria-label="Tip on X" wrapperClassName="w-full" className={TILE_BUTTON}>
+                <XLogo className="size-[18px] shrink-0 max-[359px]:hidden" />
+                Tip on X
+              </PressDepth>
+            </div>
+          )}
+        </div>
       </div>
       <div data-latest className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px] border border-black dark:border-white">
         {choiceRows}
@@ -4577,8 +4582,6 @@ const CARD_PAD = 36;
 // buttons (Show QR, Share, Ask contact; Back and Ask from a contact): one
 // look, the icon left of its label, with PressDepth's own depth.
 const TILE_BUTTON = "h-14! w-full gap-2! text-[14px]! font-semibold!";
-// Send's landing's five in a row: the icon over the label, one line each.
-const TILE_STACK = "h-16! w-full flex-col! gap-1! px-0! text-[12px]! max-[359px]:text-[11px]! font-semibold! whitespace-nowrap";
 // Request's three in a row: less padding and gap, one line each (a
 // narrow phone drops the icons before a label would wrap).
 const TILE_ROW3 = `${TILE_BUTTON} gap-1.5! px-2! whitespace-nowrap`;
