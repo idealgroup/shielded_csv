@@ -454,7 +454,11 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
         trigger && React.cloneElement(trigger, { onClick: () => onOpenChange(!open) }), open ? React.createElement("section", null, children) : null) };
       if (name.includes("collapsible-banner")) return { CollapsibleBanner: ({ title, description, action, onDismiss, dismissLabel, dismissible = true }) => React.createElement("section", { role: "alert" }, title, description, action,
         dismissible && onDismiss && React.createElement("button", { onClick: onDismiss }, dismissLabel ?? "Dismiss notice")) };
-      if (name.includes("segmented-control")) return { SegmentedControl: () => null };
+      // Radios named by their options, with no text of their own, so a
+      // row's text is all a test reads from the list.
+      if (name.includes("segmented-control")) return { SegmentedControl: ({ label, options, value, onValueChange }) =>
+        React.createElement("div", { role: "radiogroup", "aria-label": label }, options.map(option =>
+          React.createElement("input", { key: option.value, type: "radio", "aria-label": option.label, checked: value === option.value, onChange: () => onValueChange(option.value) }))) };
       if (name.includes("slide-to-confirm")) return { SlideToConfirm: ({ onConfirm, label, confirmedLabel }) => {
         const [confirmed, setConfirmed] = React.useState(false);
         return React.createElement("button", {
@@ -477,7 +481,7 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
           onGetCoins && React.createElement("button", { onClick: onGetCoins }, "Get coins"),
           React.createElement("button", { onClick: onActivity }, "View activity"),
           banner, activity ?? "No activity yet", children),
-        ActivityLayout: ({ message, history, foot }) => React.createElement("section", null, message, history, foot),
+        ActivityLayout: ({ filter, message, history, foot }) => React.createElement("section", null, filter, message, history, foot),
         Balance: ({ balance, text }) => React.createElement("p", { "data-balance": "" }, text ?? `Balance ${balance}`),
         NoTransactions: () => React.createElement("p", null, "No transactions yet"),
         EmptyState: ({ children }) => React.createElement("p", null, children),
@@ -4405,6 +4409,113 @@ test("real App: pending outgoing rows show each recipient and amount", async () 
   } finally { await app.close(); }
 });
 
+// Activity's filter: the radio named `label` in its "Filter activity" group.
+const activityFilter = (app) => app.host.querySelector('[role="radiogroup"][aria-label="Filter activity"]');
+const filterRadio = (app, label) => activityFilter(app)?.querySelector(`input[aria-label="${label}"]`);
+const chosenFilter = (app) => [...(activityFilter(app)?.querySelectorAll("input") ?? [])].find(input => input.checked)?.getAttribute("aria-label");
+async function filterActivity(app, label) {
+  const radio = filterRadio(app, label); assert.ok(radio, `filter ${label}`);
+  await act(async () => { radio.click(); await tick(); });
+}
+
+// A wallet with one of each: a payment received, a payment sent, a gift and
+// a payment link of its own, the payments newest.
+async function filterHarness() {
+  const secret = "d".repeat(32);
+  const givenGifts = [{ id: "gift-1", secret, address: `addr-${secret}`, amount: 5, created: "2026-11-10T00:00:00.000Z" }];
+  const app = await harness({ initiallyActive: "wallet-a", givenGifts, seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_requests", JSON.stringify([request("own-ask", "OWN PAYMENT LINK")]));
+  } });
+  const transfers = [
+    { id: "1", coin: "in", direction: "INCOMING", counterparty: "someone", amount: 4, status: "COMPLETED", memo: "INCOMING PAYMENT", created: "2026-11-20T00:00:00.000Z" },
+    { id: "2", coin: "out", direction: "OUTGOING", counterparty: "payee-x", amount: 3, status: "COMPLETED", memo: "OUTGOING PAYMENT", created: "2026-11-19T00:00:00.000Z" },
+  ];
+  app.wallet.getHistory = async () => ({ transfers, requested: [], contacts: [], introductions: [], publicationFailure: null });
+  await app.activate("wallet-a");
+  await app.emit();
+  return app;
+}
+const listed = (app) => ["INCOMING PAYMENT", "OUTGOING PAYMENT", "Gift", "OWN PAYMENT LINK"].filter(text => app.host.textContent.includes(text));
+
+test("real App: Activity's filter lists all, sent, received or requests, with a line where one leaves nothing", async () => {
+  const app = await filterHarness();
+  try {
+    await app.click("Activity");
+    assert.ok(activityFilter(app), "the filter row heads Activity");
+    assert.equal(chosenFilter(app), "All", "All by default");
+    assert.deepEqual(listed(app), ["INCOMING PAYMENT", "OUTGOING PAYMENT", "Gift", "OWN PAYMENT LINK"]);
+    await filterActivity(app, "Sent");
+    assert.deepEqual(listed(app), ["OUTGOING PAYMENT", "Gift"], "payments and gifts sent");
+    await filterActivity(app, "Received");
+    assert.deepEqual(listed(app), ["INCOMING PAYMENT"]);
+    await filterActivity(app, "Requests");
+    assert.deepEqual(listed(app), ["OWN PAYMENT LINK"], "the wallet's own payment link");
+    assert.doesNotMatch(app.host.textContent, /No requests yet/);
+    // The choice lasts across tabs.
+    await app.click("Contacts");
+    await app.click("Activity");
+    assert.equal(chosenFilter(app), "Requests");
+    assert.deepEqual(listed(app), ["OWN PAYMENT LINK"]);
+    await filterActivity(app, "All");
+    assert.deepEqual(listed(app), ["INCOMING PAYMENT", "OUTGOING PAYMENT", "Gift", "OWN PAYMENT LINK"]);
+  } finally { await app.close(); }
+});
+
+test("real App: a filter that leaves nothing says so", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  const transfers = [{ id: "1", coin: "in", direction: "INCOMING", counterparty: "someone", amount: 4, status: "COMPLETED", memo: "INCOMING PAYMENT", created: "2026-11-20T00:00:00.000Z" }];
+  app.wallet.getHistory = async () => ({ transfers, requested: [], contacts: [], introductions: [], publicationFailure: null });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Activity");
+    for (const [label, line] of [["Sent", "No sent payments yet"], ["Requests", "No requests yet"]]) {
+      await filterActivity(app, label);
+      assert.match(app.host.textContent, new RegExp(line));
+      assert.doesNotMatch(app.host.textContent, /INCOMING PAYMENT/);
+    }
+    await filterActivity(app, "Received");
+    assert.match(app.host.textContent, /INCOMING PAYMENT/);
+    assert.doesNotMatch(app.host.textContent, /No (sent|received) payments yet|No requests yet/);
+  } finally { await app.close(); }
+});
+
+test("real App: Home's recent activity is never filtered and has no filter row", async () => {
+  const app = await filterHarness();
+  try {
+    await app.click("Activity");
+    await filterActivity(app, "Requests");
+    await app.click("Home");
+    assert.equal(activityFilter(app), null, "no filter row on Home");
+    assert.deepEqual(listed(app), ["INCOMING PAYMENT", "OUTGOING PAYMENT", "OWN PAYMENT LINK"], "the three latest rows, whatever Activity's filter");
+    await app.click("View activity");
+    assert.equal(chosenFilter(app), "Requests", "opened from Home, Activity keeps its filter");
+  } finally { await app.close(); }
+});
+
+test("real App: Activity opened to show a payment just sent sets a filter that lists it", async () => {
+  const app = await filterHarness();
+  app.wallet.pay = async () => {};
+  const send = async () => {
+    await app.click("Send");
+    await app.payTo("payee");
+    await app.amountKey("2");
+    await app.click("Slide to send");
+    // Send hands over to Activity after its short transition.
+    await app.emit({ type: "balance_update" }, 600);
+  };
+  try {
+    await app.click("Activity");
+    await filterActivity(app, "Requests");
+    await send();
+    assert.equal(chosenFilter(app), "All", "Requests would hide it");
+    assert.match(app.host.textContent, /OUTGOING PAYMENT/);
+    await filterActivity(app, "Sent");
+    await send();
+    assert.equal(chosenFilter(app), "Sent", "Sent lists it");
+  } finally { await app.close(); }
+});
+
 test("real App: a payment to a contact's card is paid again at the card the contact holds now", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   app.book.contacts = [alice];
@@ -4452,6 +4563,7 @@ test("real App: a contact id an earlier version remembered at a mailbox names no
     again = Boolean(app.button("Pay again"));
   } finally { await app.close(); }
   assert.doesNotMatch(shown, /Carol/);
+  assert.match(shown, /Sent to settled-forwarded/, "a payment to nobody the wallet can name says the address it paid");
   assert.equal(again, false, "no Pay again opens Carol's card");
 });
 
@@ -4562,7 +4674,7 @@ test("real App: a payment to a contact's address through another mailbox is not 
     await app.emit();
     await app.click("Activity");
     assert.doesNotMatch(app.host.textContent, /Paid Alice/);
-    assert.match(app.host.textContent, /Sent/);
+    assert.match(app.host.textContent, /Sent to alice-card/);
     assert.equal(app.button("Pay again"), undefined);
   } finally { await app.close(); }
 });
@@ -5108,6 +5220,19 @@ test("real App: a saved gift after a reload offers its link only as the wallet's
       if (answer === "paid") await app.expand("Gift");
       assert.equal(giftLink(app), answer === "paid", `${answer}: its link only once the wallet says it was paid`);
       assert.equal(givenGifts.length, 1, "its record stays");
+      // Its amount: with a minus sign in the sent colour once its payment
+      // left the wallet; with no sign, the row dimmed, until then.
+      const amount = [...app.host.querySelectorAll("div.text-\\[14px\\].font-medium")].find((el) => /^-?₿/.test(el.textContent) && el.textContent.replace(/\s/g, "").endsWith("₿5"));
+      assert.ok(amount, `${answer}: the gift's amount`);
+      if (answer === "paid") {
+        assert.match(amount.textContent, /^-₿/, "a funded gift counts as sent");
+        assert.match(amount.className, /text-red-600/);
+        assert.doesNotMatch(amount.parentElement.className, /opacity-60/);
+      } else {
+        assert.doesNotMatch(amount.textContent, /^-/, `${answer}: no sign`);
+        assert.doesNotMatch(amount.className, /text-red-600|text-green-700/);
+        assert.match(amount.parentElement.className, /opacity-60/, `${answer}: dimmed`);
+      }
     } finally { await app.close(); }
   }
 });

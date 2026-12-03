@@ -50,7 +50,7 @@ import { Collapse, FADE, Fade, IN, OUT, SPRING, Swap } from "./motion.jsx";
 import { claimWithdrawals, createWithdrawalTokens, isPostAddress, ADDRESS_USED_WARNING, withdrawPrompt, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
 import { LIGHTNING_CHECK_MS, isLightningInvoice, lightningAddress, lightningAddressRange, lightningLabel, lightningMemo, lightningRefusal, openLightning } from "./lightning.js";
 import { routeReceived } from "./received-notice.js";
-import { ActivityLayout, Balance, BackupWordsButton, BoxFrame, CARD_AMOUNT_SIZE, CLOSE_ICON, EXPLORE_ICON, EmptyState, ExplorerLink, FlatClose, NoTransactions, PERSON_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WalletHome, formatBtc, pickFile, useBox, useFit } from "./shell.jsx";
+import { ActivityLayout, Balance, BackupWordsButton, BoxFrame, CARD_AMOUNT_SIZE, CLOSE_ICON, EXPLORE_ICON, EmptyState, ExplorerLink, FlatClose, HISTORY_ICON, NoTransactions, PERSON_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WalletHome, formatBtc, pickFile, useBox, useFit } from "./shell.jsx";
 
 const CardActionHost = createContext(null);
 const MyCardOpen = createContext(false);
@@ -560,7 +560,13 @@ function historyDescription(tx) {
 
 // `nameOf(tx)`: the name of whom a transfer paid or came to, if known.
 function historyLabel(tx, nameOf) {
-  if (tx.status === "QUEUED") return "Queued";
+  // A queued row is a payment not sent yet: it says so, and to whom (the
+  // contact whose card it pays, else the start and end of its request).
+  if (tx.status === "QUEUED") {
+    const address = tx.queued?.address;
+    const to = tx.queuedTo || (address?.length > 21 ? shortAddress(address) : address);
+    return to ? `Queued payment to ${to}` : "Queued payment";
+  }
   if (tx.tip) return tipLabel(tx.tip);
   if (tx.receivedTip) return receivedTipLabel(tx.receivedTip);
   if (tx.status === "GIFT") return tx.gift.status === "claimed" ? "Gift received" : tx.giftHere === false ? "Gift from before a restart" : tx.gift.status === "not_ready" ? "Gift on its way" : "Gift link";
@@ -579,7 +585,36 @@ function historyLabel(tx, nameOf) {
   if (tx.status === "PENDING") return "Pending";
   if (tx.ownRequest) return "Request paid";
   if (recipient) return tx.direction === "INCOMING" ? `Received from ${recipient}` : `Paid ${recipient}`;
-  return tx.direction === "INCOMING" ? "Received" : "Sent";
+  if (tx.direction === "INCOMING") return "Received";
+  // A payment to nobody the wallet can name says the address it paid.
+  return tx.counterparty ? `Sent to ${tx.counterparty.length > 21 ? shortAddress(tx.counterparty) : tx.counterparty}` : "Sent";
+}
+
+// Which of Activity's filters lists a row (`History`'s rows): "requests" for
+// a request this wallet made (a payment link or QR, an ask to a contact, a
+// faucet ask) or one a contact or an introduction sent it; otherwise its
+// payment's direction, "received" for one that came in, "sent" for every
+// other (payments, queued payments, withdrawals, gifts, tips).
+export function activityKind(tx) {
+  if (tx.asked || tx.contactRequest || tx.introduced) return "requests";
+  return tx.direction === "INCOMING" ? "received" : "sent";
+}
+
+// Activity's filters, and what each says when it leaves nothing.
+const ACTIVITY_FILTERS = [
+  { value: "all", label: "All" },
+  { value: "sent", label: "Sent", empty: "No sent payments yet" },
+  { value: "received", label: "Received", empty: "No received payments yet" },
+  { value: "requests", label: "Requests", empty: "No requests yet" },
+];
+
+// The filter row above Activity's list.
+function ActivityFilter({ value, onChange }) {
+  return (
+    <div className="shrink-0 pb-2">
+      <SegmentedControl label="Filter activity" options={ACTIVITY_FILTERS} value={value} onValueChange={onChange} className="w-full" />
+    </div>
+  );
 }
 
 function receiveTransferId(tx) {
@@ -5816,7 +5851,8 @@ function NameForm({ current, field, onSave, onDone }) {
 // first, then an action bar, and under it `slide`, the slide that pays where a
 // row can be paid at once. A row with nothing to do is not tappable. The
 // expansion's height animates, and the row comes into view if it opened
-// below the history's edge.
+// below the history's edge. `compact` (Home's recent activity) is the same
+// row with less padding.
 function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, open, onToggle, onPress, notes, actions, sideActions, form, slide, compact = false }) {
   const li = useRef(null);
   const setRef = (el) => {
@@ -5833,7 +5869,7 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
         <div className={`truncate text-[14px] font-medium transition-opacity ${muted ? "opacity-60" : ""}`}>{title}</div>
         <div className={`truncate text-[12px] transition-opacity ${muted ? "opacity-80" : ""}`}>{meta || " "}</div>
       </div>
-      {(!sideActions || compact) && <div className={`shrink-0 text-right tabular-nums transition-opacity ${muted ? "opacity-60" : ""}`}>{right}</div>}
+      {!sideActions && <div className={`shrink-0 text-right tabular-nums transition-opacity ${muted ? "opacity-60" : ""}`}>{right}</div>}
     </>
   );
   const reveal = (behavior = "smooth") => {
@@ -5854,11 +5890,7 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
     if (height > (heights.current[part] ?? 0)) reveal("instant");
     heights.current[part] = height || 0;
   };
-  if (compact) return (
-    <li className="border-b border-black/15 last:border-b-0 dark:border-white/20">
-      <div className="flex items-start justify-between gap-3 px-3.5 py-2">{content}</div>
-    </li>
-  );
+  const pad = compact ? "py-2" : "py-3";
   return (
     <motion.li
       ref={setRef}
@@ -5879,13 +5911,13 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
           aria-expanded={expandable ? open : undefined}
           aria-label={label}
           aria-current={current ? "true" : undefined}
-          className="flex min-w-0 w-full select-none items-start justify-between gap-3 px-3.5 py-3 text-left outline-none focus-visible:bg-black/5 active:bg-black/5 dark:focus-visible:bg-white/10 dark:active:bg-white/10"
+          className={`flex min-w-0 w-full select-none items-start justify-between gap-3 px-3.5 ${pad} text-left outline-none focus-visible:bg-black/5 active:bg-black/5 dark:focus-visible:bg-white/10 dark:active:bg-white/10`}
           style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}
         >
           {content}
         </button>
       ) : (
-        <div className="flex items-start justify-between gap-3 px-3.5 py-3">{content}</div>
+        <div className={`flex items-start justify-between gap-3 px-3.5 ${pad}`}>{content}</div>
       )}
       {!open && sideActions && right}
       {open && sideActions && <div className="flex w-24 shrink-0 gap-1 pr-1">{sideActions}</div>}
@@ -6302,7 +6334,9 @@ function ClaimTips({ state, faucet = false, onSignIn, onLink, onReplace, onDecli
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order). A tap opens a row's actions; one row at a time.
-function History({ compact = false, transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), takingBackGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], contacts = [], rowPayments = {}, balance = null, paidRequests, price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onPayNow, onAcceptIntroduction, onDismissIntroduction, onResend, onTakeBackGift, onShowRequest, onDismissRequested, onCancelRequested, onRetryFaucet, onUnlockWithdrawals, onName, onTakeBack, profiles = {} }) {
+// `filter`: which of Activity's filters lists rows (`activityKind`), "all"
+// for every row. Home's preview (`compact`) lists every row.
+function History({ compact = false, filter = "all", transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), takingBackGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], contacts = [], rowPayments = {}, balance = null, paidRequests, price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onPayNow, onAcceptIntroduction, onDismissIntroduction, onResend, onTakeBackGift, onShowRequest, onDismissRequested, onCancelRequested, onRetryFaucet, onUnlockWithdrawals, onName, onTakeBack, profiles = {} }) {
   const [openId, setOpenId] = useState(null);
   const [naming, setNaming] = useState(null);
   // A name form's field, focused in the tap that opens it, keyboard and all
@@ -6321,6 +6355,7 @@ function History({ compact = false, transfers: paying, queued, gifts, giftFundin
     status: "QUEUED",
     created: q.created,
     queued: q,
+    queuedTo: contacts.find((c) => c.card === q.address)?.name,
   }));
   // A gift made on another network (before a restart of this one) keeps its
   // row, but its link is not offered: opened here it names another address
@@ -6400,11 +6435,14 @@ function History({ compact = false, transfers: paying, queued, gifts, giftFundin
     setOpenId((now) => (now === id ? null : id));
   };
   const history = [...waiting, ...rows];
+  const shown = compact ? history.slice(0, 3) : filter === "all" ? history : history.filter((tx) => activityKind(tx) === filter);
+  const empty = !compact && !shown.length && ACTIVITY_FILTERS.find((f) => f.value === filter)?.empty;
   return (
     <section>
+      {empty && <EmptyState icon={HISTORY_ICON}>{empty}</EmptyState>}
       <ul className="relative">
         <AnimatePresence initial={false}>
-          {(compact ? history.slice(0, 3) : history).map((tx) => {
+          {shown.map((tx) => {
             const common = { compact, open: openId === tx.id, onToggle: toggle(tx.id) };
             if (tx.asked?.faucet) {
               const context = { busy: faucetBusy, welcomeAvailable, coordinationAvailable, onRetry: () => onRetryFaucet(tx.asked) };
@@ -6506,10 +6544,11 @@ function History({ compact = false, transfers: paying, queued, gifts, giftFundin
               <>
                 {amountOf(
                   <>
-                    {tx.gift ? "" : incoming ? "+" : "-"}
+                    {/* A gift counts as sent once its payment left the wallet. */}
+                    {tx.gift && !tx.giftFunded ? "" : incoming ? "+" : "-"}
                     {formatBtc(tx.amount)}
                   </>,
-                  tx.queued || tx.gift ? "" : incoming ? "text-green-700 dark:text-[#4caf50]" : "text-red-600 dark:text-[#f44336]",
+                  tx.queued || (tx.gift && !tx.giftFunded) ? "" : incoming ? "text-green-700 dark:text-[#4caf50]" : "text-red-600 dark:text-[#f44336]",
                 )}
                 {subOf(formatUsd(tx.amount, price))}
               </>
@@ -6530,6 +6569,8 @@ function History({ compact = false, transfers: paying, queued, gifts, giftFundin
                   />
                 )}
                 label={tx.queued ? "Queued payment" : undefined}
+                // Not sent yet: dimmed beside the payments that were.
+                muted={!!tx.queued || (!!tx.gift && !tx.giftFunded)}
                 title={<Swap id={label}>{label}</Swap>}
                 meta={[tx.created && timeAgo(tx.created), desc, tx.tip && tipExpiry(tx.tip)].filter(Boolean).join(" · ")}
                 right={right}
@@ -7159,7 +7200,7 @@ export function App() {
         const text = requests.length === 1
           ? `${requests[0].fromName ?? "A contact"} requests ${requests[0].amount ? formatBtc(requests[0].amount) : "a payment"}`
           : requests.length ? `${requests.length} new payment requests` : fresh.length ? "Someone wants to be your contact" : null;
-        if (text && live.current.tab !== "activity") setNotice({ text, key: Date.now(), plain: !requests.length });
+        if (text && live.current.tab !== "activity") setNotice({ text, key: Date.now(), plain: !requests.length, kind: "requests" });
       }
       seenMail.current = { owner, ids: mail };
       setBook((previous) => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
@@ -7194,8 +7235,8 @@ export function App() {
         const address = at === "request" && shown ? (await wallet.parseRequest(shown).catch(() => null))?.address : null;
         const { activity, notice: text } = routeReceived(fresh, { tab: at, ...requestView.current, address }, nameNow);
         if (address && fresh.some((tx) => tx.counterparty === address)) requestUsed.current = true;
-        if (activity) showTab("activity");
-        if (text) setNotice({ text, key: Date.now() });
+        if (activity) showActivity("received");
+        if (text) setNotice({ text, key: Date.now(), kind: "received" });
       }
     } catch {
     } finally {
@@ -8139,7 +8180,7 @@ export function App() {
   // by that book's wallet (`contact.view`): never another's contact of
   // that id.
   const askContact = async (contact, amount, memo) => {
-    if (!contact) return showTab("activity");
+    if (!contact) return showActivity("requests");
     await opened;
     await wallet.contactBook.sendRequest(contact.view, contact.id, amount || null, memo);
     await refreshRef.current?.();
@@ -8939,6 +8980,15 @@ export function App() {
   // `payment`: for the "unlock" panel, the waiting withdrawal it unlocks,
   // whose bridge's gate the post's tokens are claimed under.
   const setActivityView = (panel, payment = null) => setActivityShown({ panel, wallet: walletView, payment });
+  // Activity's filter (`ActivityFilter`), kept while the page is open, so it
+  // survives a change of tab; a reload starts at All.
+  const [activityFilter, setActivityFilter] = useState("all");
+  // Activity opened to show an entry of `kind` (`activityKind`; null where
+  // it may be any): a filter that hides it gives way to All.
+  const showActivity = (kind = null) => {
+    setActivityFilter((now) => (now === kind ? now : "all"));
+    showTab("activity");
+  };
   // The backup words, in Activity's card, as Hold for backup shows them:
   // what a claim's tips ask for once they are in.
   const showBackup = () => {
@@ -9137,7 +9187,7 @@ export function App() {
 
   // Wait for Send's footer so the notice does not cover its confirmation.
   const shownNotice = notice && (tab === "send" ? sendHasFoot : tab === "request" || notice.anywhere) ? notice : null;
-  const noticeMessage = shownNotice && { key: shownNotice.key, text: shownNotice.text, onOpen: shownNotice.plain ? undefined : () => { setNotice(null); setActivityView("history"); showTab("activity"); }, onDismiss: () => setNotice(null) };
+  const noticeMessage = shownNotice && { key: shownNotice.key, text: shownNotice.text, onOpen: shownNotice.plain ? undefined : () => { setNotice(null); setActivityView("history"); showActivity(shownNotice.kind); }, onDismiss: () => setNotice(null) };
   // The banner takes space in the frame above the card; one opened tall
   // scrolls there so the Activity rows and footer still have room.
   const cardOpen = !!cardOwner && sameShown(cardOwner.view, walletView);
@@ -9164,11 +9214,11 @@ export function App() {
       gifts={gifts}
       onTakeBackGift={(entry, view) => {
         setActivityView("history");
-        showTab("activity");
+        showActivity("sent");
         takeBackGift(entry, view);
       }}
       onGiftLink={takeGift}
-      onDone={() => { setActivityView("history"); showTab("activity"); }}
+      onDone={() => { setActivityView("history"); showActivity("sent"); }}
       onUnlocked={claimAfterUnlock}
       tipped={tipped}
       profiles={xProfiles}
@@ -9204,6 +9254,7 @@ export function App() {
   const renderHistory = (compact = false) => (
     <History
       compact={compact}
+      filter={activityFilter}
       transfers={shownTransfers}
       onUnlockWithdrawals={(tx) => setActivityView("unlock", tx.id)}
       queued={shownQueued}
@@ -9417,6 +9468,7 @@ export function App() {
                       <ActivityLayout history={<BackupWords />} />
                     ) : (
                     <ActivityLayout
+                      filter={haveHistory && <ActivityFilter value={activityFilter} onChange={setActivityFilter} />}
                       message={<CardNotice />}
                       history={
                         <AnimatePresence initial={false} mode="wait">
@@ -9466,7 +9518,7 @@ export function App() {
                     tipsChecked.current.checked = 0;
                     refresh().then(() => renderedGeneration === walletGeneration.current && wallet.deliverPending());
                   }}
-                  onActivity={() => { setTipBatch(null); showTab("activity"); }} />
+                  onActivity={() => { setTipBatch(null); showActivity("sent"); }} />
               </Modal>
             )}
             {NAMES && (

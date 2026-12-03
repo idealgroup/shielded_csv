@@ -219,12 +219,14 @@ export function BoxFrame({ view, flat = false, children }) {
   );
 }
 
-// The Activity pane scrolls its rows below the message.
-export function ActivityLayout({ message, history }) {
+// The Activity pane scrolls its rows below its filter row and the message,
+// which stay put.
+export function ActivityLayout({ filter, message, history }) {
   const box = useBox();
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${box}`}>
+        {filter}
         {message}
         <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">{history}</div>
       </div>
