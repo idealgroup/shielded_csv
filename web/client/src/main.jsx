@@ -3019,7 +3019,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     setAddress(payment.address);
     setTell(payment.tell ?? null);
     setAttach(payment.attach ?? null);
-    amount.set(payment.amount);
+    amount.set(payment.amount, true);
     move(payment.address ? "pad" : start.withdraw || list.length > 1 ? "to" : "amount");
     setConfirmation((value) => value + 1);
     if (payment.pasted && payment.recipient) {

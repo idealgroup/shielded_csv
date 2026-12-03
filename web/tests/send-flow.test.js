@@ -988,6 +988,9 @@ test("Send: a currency toggle is kept in this browser, and the next pad opens in
   try {
     await app.pay("Alice");
     assert.equal(app.shownAmount(), "$0.00", "a new pad opens in dollars");
+    await app.click("Back to Send");
+    await app.pay("Alice");
+    assert.equal(app.shownAmount(), "$0.00", "and after Back, the next one too");
     await app.click("Currency: ₿");
     assert.equal(stored.get("glass_currency"), JSON.stringify("btc"));
   } finally { await app.close(); }
