@@ -3294,6 +3294,12 @@ test("real App: on Activity the Contacts toggle shows the contact book and the g
     await app.click("Contacts");
     assert.equal(app.button("Contacts").getAttribute("aria-pressed"), "false", "a second tap goes back to the history");
     assert.ok(app.button("My contact"), "available beside the balance");
+    await app.click("Contacts");
+    await app.click("Add contact");
+    await app.click("Back to the contact list");
+    assert.ok(app.button("Add contact"), "Back under the book goes from a form to the list");
+    await app.click("Close contacts");
+    assert.equal(app.button("Contacts").getAttribute("aria-pressed"), "false", "and from the list back to the history");
     await app.click("Request settings");
     assert.ok(app.button("Close settings"), "Close under the settings");
     assert.ok(!app.button("Request settings"), "and no gear while they show");

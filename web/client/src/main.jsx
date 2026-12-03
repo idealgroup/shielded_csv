@@ -922,7 +922,6 @@ const PASTE_ICON = "M200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840
 const UPLOAD_ICON = "M440-320v-326L336-542l-56-58 200-200 200 200-56 58-104-104v326h-80ZM240-160q-33 0-56.5-23.5T160-240v-120h80v120h480v-120h80v120q0 33-23.5 56.5T720-160H240Z";
 const CHECK_ICON = "M382-240 154-468l57-57 171 171 367-367 57 57-424 424Z";
 const DOWNLOAD_ICON = "M480-320 280-520l56-58 104 104v-326h80v326l104-104 56 58-200 200ZM240-160q-33 0-56.5-23.5T160-240v-120h80v120h480v-120h80v120q0 33-23.5 56.5T720-160H240Z";
-const LIST_ICON = "M120-240v-80h720v80H120Zm0-200v-80h720v80H120Zm0-200v-80h720v80H120Z";
 const ADD_ICON = "M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z";
 const MESSAGE_ICON = "M80-80v-720q0-33 23.5-56.5T160-880h640q33 0 56.5 23.5T880-800v480q0 33-23.5 56.5T800-240H240L80-80Zm126-240h594v-480H160v525l46-45Zm-46 0v-480 480Z";
 const COURIER_ICON = "M240-160q-50 0-85-35t-35-85H40v-440q0-33 23.5-56.5T120-800h560v160h120l120 160v200h-80q0 50-35 85t-85 35q-50 0-85-35t-35-85H360q0 50-35 85t-85 35Zm0-80q17 0 28.5-11.5T280-280q0-17-11.5-28.5T240-320q-17 0-28.5 11.5T200-280q0 17 11.5 28.5T240-240ZM120-360h32q17-18 39-29t49-11q27 0 49 11t39 29h272v-360H120v360Zm600 120q17 0 28.5-11.5T760-280q0-17-11.5-28.5T720-320q-17 0-28.5 11.5T680-280q0 17 11.5 28.5T720-240Zm-40-200h170l-90-120h-80v120ZM360-540Z";
@@ -5164,11 +5163,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
     setOpenId(null);
   }, [panel.view]);
   const view = panel.view;
-  const away = NAMED_VIEWS.includes(view);
   const noMatches = !contacts.length && !introductions.length && !faucet;
-  // The list ends in + (Add contact); a form or a contact's page has a foot
-  // of its own, Contact list, back to the list.
-  const showFooter = away;
   const toggle = (id) => () => setOpenId((now) => (now === id ? null : id));
   // Requests sent to a contact stay listed once settled; only open ones are counted.
   const openTo = (c) => sent.filter((r) => r.contact === c.id && r.state === "open").length;
@@ -5311,11 +5306,6 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
           </Fade>
         </AnimatePresence>
       </div>
-      {showFooter && <div className="flex shrink-0 items-center justify-between border-t border-black px-1.5 py-1 dark:border-white">
-        <div className="ml-auto">
-          <TextAction icon={LIST_ICON} onClick={() => onPanel({ view: "list" })}>Contact list</TextAction>
-        </div>
-      </div>}
     </div>
   );
 }
@@ -9756,7 +9746,7 @@ export function App() {
                 {/* The contact book over the tab's pane, which keeps its state under it. */}
                 <AnimatePresence initial={false}>
                   {bookOpen && (
-                    <motion.div key="book" {...FADE} className="absolute inset-0 z-20 flex flex-col bg-white dark:bg-black">
+                    <motion.div key="book" {...FADE} className="absolute inset-0 z-20 flex flex-col gap-2 bg-white dark:bg-black">
                       <BoxFrame view="contacts">
                         <ContactRows
                           contacts={book.contacts}
@@ -9773,6 +9763,14 @@ export function App() {
                           onRequest={(c) => openRequest(null, c)}
                         />
                       </BoxFrame>
+                      {/* Back, as under the settings: from a contact's page,
+                          an introduction or a form to the list, from the
+                          list back to the tab. */}
+                      {people.panel.view === "list" ? (
+                        <FootButton icon={CHEVRON_LEFT_ICON} label="Close contacts" onClick={() => setBookOpen(false)}>Back</FootButton>
+                      ) : (
+                        <FootButton icon={CHEVRON_LEFT_ICON} label="Back to the contact list" onClick={() => people.setPanel({ view: "list" })}>Back</FootButton>
+                      )}
                     </motion.div>
                   )}
                 </AnimatePresence>
