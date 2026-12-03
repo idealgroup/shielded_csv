@@ -34,8 +34,8 @@ use glass_wallet::publisher::PublisherStatus;
 use glass_wallet::request::{Chain, PaymentRequest};
 use glass_wallet::service::{
     Binding, Delivered, Destination, Disclosure, Error, Event, Gift, GiftStatus, Handoff,
-    LedgerStateAdvance, Listed, Origin, PaymentOutcome, RatchetOutcome, Recipient, RequestPaid,
-    Source,
+    LedgerStateAdvance, Listed, Origin, PartialPull, PaymentOutcome, RatchetOutcome, Receipts,
+    Recipient, RequestPaid, Source,
 };
 use glass_wallet::storage::{MemoryStorage, Storage};
 use glass_wallet::transport::ReqwestTransport;
@@ -4384,6 +4384,618 @@ async fn a_pull_lists_every_issued_address_in_one_request() {
     assert_eq!(bob.balance(), Value(3));
     assert_eq!(lists.load(Ordering::SeqCst), 2);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A courier over `courier` that answers a request `refuse` picks, by its
+/// method and path, with the status `refuse` gives, and passes every other
+/// request on.
+async fn courier_refusing(
+    courier: Arc<CourierStore>,
+    refuse: impl Fn(&axum::http::Method, &str) -> Option<axum::http::StatusCode>
+    + Clone
+    + Send
+    + Sync
+    + 'static,
+) -> String {
+    glass_node::testing::spawn_courier_with(courier, move |router| {
+        router.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let refused = refuse(req.method(), req.uri().path());
+                async move {
+                    match refused {
+                        Some(status) => axum::response::IntoResponse::into_response((
+                            status,
+                            "refused by the test courier",
+                        )),
+                        None => next.run(req).await,
+                    }
+                }
+            },
+        ))
+    })
+    .await
+}
+
+/// A refusal of the `/list` requests `refuse` picks by their number (from
+/// 0) with a `429`, the requests counted in `lists`.
+fn refusing_lists(
+    lists: Arc<std::sync::atomic::AtomicUsize>,
+    refuse: fn(usize) -> bool,
+) -> impl Fn(&axum::http::Method, &str) -> Option<axum::http::StatusCode> + Clone + Send + Sync + 'static
+{
+    move |method, path| {
+        (*method == axum::http::Method::POST && path == "/list")
+            .then(|| lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+            .filter(|&n| refuse(n))
+            .map(|_| axum::http::StatusCode::TOO_MANY_REQUESTS)
+    }
+}
+
+/// A refusal of the first fetch of an entry of `mailbox` with `status`.
+fn refusing_a_fetch(
+    mailbox: glass_core::resource::id::MailboxId,
+    status: axum::http::StatusCode,
+) -> impl Fn(&axum::http::Method, &str) -> Option<axum::http::StatusCode> + Clone + Send + Sync + 'static
+{
+    let prefix = format!("/{}/", hex::encode(mailbox.0));
+    let refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    move |method, path| {
+        (*method == axum::http::Method::GET
+            && path.starts_with(&prefix)
+            && !refused.swap(true, std::sync::atomic::Ordering::SeqCst))
+        .then_some(status)
+    }
+}
+
+/// Bob, with `addresses` addresses, paid 1 by Alice on the third and 2 on
+/// the last, both delivered to his courier and published.
+async fn bob_paid_twice(
+    nodes: &mut Nodes,
+    network: &Network,
+    addresses: usize,
+) -> (WalletService, Vec<PaymentRequest>) {
+    let mut alice = fresh_wallet(network).await;
+    let mut bob = fresh_wallet(network).await;
+    alice.mint(Value(10)).await.unwrap();
+    let mut requests = Vec::new();
+    for _ in 0..addresses {
+        requests.push(bob.new_request(None, None).await.unwrap());
+    }
+    let paid = alice
+        .pay(
+            vec![
+                recipient(&requests[2], Some(1), None),
+                recipient(&requests[addresses - 1], Some(2), None),
+            ],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert!(paid.deliveries.iter().all(|(_, d)| d.is_ok()));
+    nodes.flush_and_scan().await;
+    (bob, requests)
+}
+
+fn amounts(receipts: &Receipts) -> Vec<Value> {
+    receipts.received.iter().map(|r| r.amount).collect()
+}
+
+/// A courier that refuses a pull's listing partway (a `429` once the address
+/// has listed its budget of mailboxes) still has the mailboxes listed before
+/// the refusal pulled, and the pull returns what it took, naming the courier
+/// as unfinished with the mailboxes it listed; the next pull lists from the
+/// first mailbox left unlisted to the last.
+#[tokio::test]
+async fn a_pull_refused_partway_takes_what_was_listed_and_resumes_there() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut nodes = Nodes::start().await;
+    let (_, courier, dir) = nodes.courier_url().await;
+    // The second listing request, and every other one after it, is refused.
+    let lists = Arc::new(AtomicUsize::new(0));
+    let url = courier_refusing(
+        courier.clone(),
+        refusing_lists(lists.clone(), |n| n % 2 == 1),
+    )
+    .await;
+    let network = Network {
+        courier: Some(url.clone()),
+        ..nodes.network.clone()
+    };
+    // More addresses than one listing request names (32): one payment in
+    // the first request's mailboxes, one past them.
+    let (mut bob, _) = bob_paid_twice(&mut nodes, &network, 41).await;
+    assert!(bob.wallet().addresses_issued() > 32);
+
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(lists.load(Ordering::SeqCst), 2);
+    let [partial] = &receipts.partial[..] else {
+        panic!("one unfinished courier: {:?}", receipts.partial);
+    };
+    assert_eq!((&partial.courier, partial.listed), (&url, 32));
+    // The payment's entries in the mailboxes listed were fetched.
+    assert!(partial.fetched > 0);
+    assert!(receipts.unreachable.is_empty());
+    assert_eq!(amounts(&receipts), [Value(1)]);
+    assert_eq!(bob.balance(), Value(1));
+    // The next pull lists from the refused request's mailboxes to the last,
+    // in the one request it takes, so it lists everything left.
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(lists.load(Ordering::SeqCst), 3);
+    assert!(receipts.partial.is_empty() && receipts.unreachable.is_empty());
+    assert_eq!(amounts(&receipts), [Value(2)]);
+    assert_eq!(bob.balance(), Value(3));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A courier that refuses a pull's first listing request for the rate limit
+/// lists nothing: the pull returns, crediting nothing, with the courier
+/// unfinished, none of its mailboxes listed, and the next pull lists them.
+#[tokio::test]
+async fn a_pull_refused_at_its_first_listing_is_unfinished() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut nodes = Nodes::start().await;
+    let (_, courier, dir) = nodes.courier_url().await;
+    let lists = Arc::new(AtomicUsize::new(0));
+    let url = courier_refusing(courier.clone(), refusing_lists(lists.clone(), |n| n == 0)).await;
+    let network = Network {
+        courier: Some(url.clone()),
+        ..nodes.network.clone()
+    };
+    let (mut bob, _) = bob_paid_twice(&mut nodes, &network, 4).await;
+
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(
+        receipts.partial,
+        [PartialPull {
+            courier: url.clone(),
+            listed: 0,
+            fetched: 0,
+        }]
+    );
+    assert!(receipts.received.is_empty() && receipts.unreachable.is_empty());
+    assert_eq!(lists.load(Ordering::SeqCst), 1);
+    assert_eq!(bob.balance(), Value(0));
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert!(receipts.partial.is_empty() && receipts.unreachable.is_empty());
+    assert_eq!(lists.load(Ordering::SeqCst), 2);
+    assert_eq!(bob.balance(), Value(3));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A first listing refused for another reason fails the courier: the only
+/// one, and nothing taken, so the pull returns the refusal.
+#[tokio::test]
+async fn a_pull_whose_only_courier_fails_at_its_first_listing_fails() {
+    let mut nodes = Nodes::start().await;
+    let (_, courier, dir) = nodes.courier_url().await;
+    let url = courier_refusing(courier.clone(), |method, path| {
+        (*method == axum::http::Method::POST && path == "/list")
+            .then_some(axum::http::StatusCode::SERVICE_UNAVAILABLE)
+    })
+    .await;
+    let network = Network {
+        courier: Some(url),
+        ..nodes.network.clone()
+    };
+    let (mut bob, _) = bob_paid_twice(&mut nodes, &network, 4).await;
+    assert!(matches!(
+        bob.receive(Origin::Courier).await,
+        Err(Error::Courier(
+            glass_wallet::courier::ClientError::Rejected { status: 503, .. }
+        ))
+    ));
+    assert_eq!(bob.balance(), Value(0));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A fetch refused for the rate limit after an earlier entry of the same
+/// pull was credited: the pull returns that credit with the courier
+/// unfinished, and the next pull goes on from the mailbox whose entry was
+/// refused.
+#[tokio::test]
+async fn a_fetch_refused_for_the_rate_limit_leaves_the_rest_to_the_next_pull() {
+    let mut nodes = Nodes::start().await;
+    let (_, courier, dir) = nodes.courier_url().await;
+    let (mut bob, requests) = {
+        let url = glass_node::testing::spawn_courier(courier.clone()).await;
+        let network = Network {
+            courier: Some(url),
+            ..nodes.network.clone()
+        };
+        bob_paid_twice(&mut nodes, &network, 6).await
+    };
+    let url = courier_refusing(
+        courier.clone(),
+        refusing_a_fetch(
+            requests[5].mailbox(),
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+        ),
+    )
+    .await;
+    bob.set_courier(Some(url.clone())).unwrap();
+
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(amounts(&receipts), [Value(1)]);
+    let [partial] = &receipts.partial[..] else {
+        panic!("one unfinished courier: {:?}", receipts.partial);
+    };
+    assert_eq!(partial.courier, url);
+    assert!(partial.listed > 0);
+    assert!(receipts.unreachable.is_empty());
+    assert_eq!(bob.balance(), Value(1));
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(amounts(&receipts), [Value(2)]);
+    assert!(receipts.partial.is_empty() && receipts.unreachable.is_empty());
+    assert_eq!(bob.balance(), Value(3));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A fetch failing for another reason after an earlier entry of the same
+/// pull was credited, at the only courier: the pull returns the credit, the
+/// courier named unreachable.
+#[tokio::test]
+async fn a_fetch_failure_after_a_credit_keeps_the_credit() {
+    let mut nodes = Nodes::start().await;
+    let (_, courier, dir) = nodes.courier_url().await;
+    let (mut bob, requests) = {
+        let url = glass_node::testing::spawn_courier(courier.clone()).await;
+        let network = Network {
+            courier: Some(url),
+            ..nodes.network.clone()
+        };
+        bob_paid_twice(&mut nodes, &network, 6).await
+    };
+    let url = courier_refusing(
+        courier.clone(),
+        refusing_a_fetch(
+            requests[5].mailbox(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        ),
+    )
+    .await;
+    bob.set_courier(Some(url.clone())).unwrap();
+
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(amounts(&receipts), [Value(1)]);
+    assert_eq!(receipts.unreachable, [url]);
+    assert!(receipts.partial.is_empty());
+    assert_eq!(bob.balance(), Value(1));
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(amounts(&receipts), [Value(2)]);
+    assert_eq!(bob.balance(), Value(3));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Of two couriers, one refusing its first listing for the rate limit and
+/// one serving a payment: the pull credits the payment with the refusing
+/// courier unfinished, and the next pull goes on with that courier only,
+/// sending none to the one pulled to its end, and credits what it holds.
+#[tokio::test]
+async fn a_rate_limited_courier_beside_a_serving_one_is_pulled_again() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut nodes = Nodes::start().await;
+    let (_, courier, dir) = nodes.courier_url().await;
+    // The serving courier refuses nothing; its listings are counted.
+    let served = Arc::new(AtomicUsize::new(0));
+    let url = courier_refusing(courier.clone(), refusing_lists(served.clone(), |_| false)).await;
+    let (_, other_store, other_dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(url),
+        ..nodes.network.clone()
+    };
+    let (mut bob, requests) = bob_paid_twice(&mut nodes, &network, 4).await;
+    // The payment to the last address is held at the other courier only.
+    let mailbox = requests[3].mailbox();
+    for body in envelopes(&courier, &mailbox) {
+        other_store.post(&mailbox, &body, unix_now()).unwrap();
+    }
+    for entry in courier.list(&mailbox, 0).unwrap() {
+        courier.delete(&mailbox, &entry.id, 0).unwrap();
+    }
+    let lists = Arc::new(AtomicUsize::new(0));
+    let other = courier_refusing(
+        other_store.clone(),
+        refusing_lists(lists.clone(), |n| n == 0),
+    )
+    .await;
+    bob.set_collect_couriers(vec![other.clone()]);
+
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(amounts(&receipts), [Value(1)]);
+    assert_eq!(
+        receipts.partial,
+        [PartialPull {
+            courier: other.clone(),
+            listed: 0,
+            fetched: 0,
+        }]
+    );
+    assert!(receipts.unreachable.is_empty());
+    let listed = served.load(Ordering::SeqCst);
+    assert!(listed > 0);
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(amounts(&receipts), [Value(2)]);
+    assert!(receipts.partial.is_empty() && receipts.unreachable.is_empty());
+    assert_eq!(bob.balance(), Value(3));
+    assert_eq!(served.load(Ordering::SeqCst), listed);
+    assert_eq!(lists.load(Ordering::SeqCst), 2);
+    // Every courier finished: the next pull is a full one again.
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(served.load(Ordering::SeqCst), listed + 1);
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(other_dir).unwrap();
+}
+
+/// A pull going on with an unfinished courier only that moves it on no
+/// further (refused again before listing anything) is followed by a full
+/// one, so that a courier refusing pull after pull does not keep the others
+/// from being pulled.
+#[tokio::test]
+async fn a_continuing_pull_that_moves_nothing_on_is_followed_by_a_full_one() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut nodes = Nodes::start().await;
+    let (_, courier, dir) = nodes.courier_url().await;
+    let served = Arc::new(AtomicUsize::new(0));
+    let url = courier_refusing(courier.clone(), refusing_lists(served.clone(), |_| false)).await;
+    let (_, other_store, other_dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(url),
+        ..nodes.network.clone()
+    };
+    let (mut bob, _) = bob_paid_twice(&mut nodes, &network, 4).await;
+    let lists = Arc::new(AtomicUsize::new(0));
+    // The other courier refuses its first two listings.
+    let other = courier_refusing(
+        other_store.clone(),
+        refusing_lists(lists.clone(), |n| n < 2),
+    )
+    .await;
+    bob.set_collect_couriers(vec![other.clone()]);
+
+    // Full: both pulled, the other refused.
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.partial.len(), 1);
+    assert_eq!(amounts(&receipts), [Value(1), Value(2)]);
+    assert_eq!(
+        (served.load(Ordering::SeqCst), lists.load(Ordering::SeqCst)),
+        (1, 1)
+    );
+    // Going on with the other only, refused again: nothing moved on.
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.partial.len(), 1);
+    assert_eq!(
+        (served.load(Ordering::SeqCst), lists.load(Ordering::SeqCst)),
+        (1, 2)
+    );
+    // So the next pull is a full one again, and the other finishes.
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert!(receipts.partial.is_empty() && receipts.unreachable.is_empty());
+    assert_eq!(
+        (served.load(Ordering::SeqCst), lists.load(Ordering::SeqCst)),
+        (2, 3)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(other_dir).unwrap();
+}
+
+/// What [`deferred_ahead_of_a_payment`] sets up.
+struct DeferredAhead {
+    bob: WalletService,
+    courier: Arc<CourierStore>,
+    mailbox: glass_core::resource::id::MailboxId,
+    fetches: Arc<std::sync::atomic::AtomicUsize>,
+    limit: Arc<std::sync::atomic::AtomicUsize>,
+    dir: std::path::PathBuf,
+}
+
+/// Bob paid 2 by Alice, the payment's mailbox holding `deferred` entries
+/// ahead of it, copies of the coin's proof under a root no validator
+/// attests (deferred by every pull that fetches them), at a courier that
+/// answers `429` to the fetches of that mailbox past `limit`
+/// (`fetches_per_pull` at first) in a pull.
+async fn deferred_ahead_of_a_payment(
+    nodes: &mut Nodes,
+    deferred: usize,
+    fetches_per_pull: usize,
+) -> DeferredAhead {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (url, courier, dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(url),
+        ..nodes.network.clone()
+    };
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    alice.mint(Value(10)).await.unwrap();
+    let request = bob.new_request(None, None).await.unwrap();
+    let paid = alice
+        .pay(
+            vec![recipient(&request, Some(2), None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert!(paid.deliveries.iter().all(|(_, d)| d.is_ok()));
+    nodes.flush_and_scan().await;
+    assert!(matches!(
+        alice.ratchet().await,
+        Ok(RatchetOutcome::Landed(_))
+    ));
+    // Copies of the coin's proof under a root no validator attests, each
+    // sealed afresh: deferred by every pull that fetches them.
+    let code = alice.history()[0].coin_code();
+    let mut unknown = alice.coin_proof(code).await.unwrap().proof;
+    let glass_core::relations::prepare::PrepareStatement::Finalised(finalisation) =
+        &mut unknown.prepared.statement
+    else {
+        panic!("a finalised proof");
+    };
+    finalisation.published.root = [0xab; 32];
+    let to = request.mailbox();
+    let forged: Vec<_> = (0..deferred)
+        .map(|_| {
+            sealed(
+                &request.opening,
+                CoinHandoff::Coin(Box::new(unknown.clone())),
+            )
+        })
+        .collect();
+    post_ahead(&courier, &to, &forged);
+    // A courier answering `429` to the fetches of the mailbox past `limit`
+    // in a pull, `fetches` counting them (reset by the test between pulls).
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let counted = fetches.clone();
+    let limit = Arc::new(AtomicUsize::new(fetches_per_pull));
+    let allowed = limit.clone();
+    let prefix = format!("/{}/", hex::encode(to.0));
+    let limited = courier_refusing(courier.clone(), move |method, path| {
+        (*method == axum::http::Method::GET && path.starts_with(&prefix))
+            .then(|| counted.fetch_add(1, Ordering::SeqCst))
+            .filter(|&n| n >= allowed.load(Ordering::SeqCst))
+            .map(|_| axum::http::StatusCode::TOO_MANY_REQUESTS)
+    })
+    .await;
+    bob.set_courier(Some(limited.clone())).unwrap();
+    DeferredAhead {
+        bob,
+        courier,
+        mailbox: to,
+        fetches,
+        limit,
+        dir,
+    }
+}
+
+/// A mailbox whose leading entries are deferred, ahead of a payment, at a
+/// courier that allows fewer fetches per pull than there are deferred
+/// entries: each pull goes on from the entry whose fetch was refused, past
+/// the deferred ones before it, so successive pulls reach the payment and
+/// credit it; the scan after that, from the first mailbox, fetches the
+/// deferred entries again.
+#[tokio::test]
+async fn a_pull_goes_on_past_deferred_entries_from_the_refused_one() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const DEFERRED: usize = 4;
+    const FETCHES: usize = 2;
+    let mut nodes = Nodes::start().await;
+    let fixture = deferred_ahead_of_a_payment(&mut nodes, DEFERRED, FETCHES).await;
+    let (mut bob, fetches, dir) = (fixture.bob, fixture.fetches, fixture.dir);
+    async fn pull(bob: &mut WalletService, fetches: &AtomicUsize) -> Receipts {
+        fetches.store(0, Ordering::SeqCst);
+        bob.receive(Origin::Courier).await.unwrap()
+    }
+
+    // Each pull fetches two entries, both deferred, and goes on past them.
+    for _ in 0..DEFERRED / FETCHES {
+        let receipts = pull(&mut bob, &fetches).await;
+        assert!(receipts.received.is_empty());
+        assert_eq!(receipts.deferred, FETCHES);
+        let [partial] = &receipts.partial[..] else {
+            panic!("one unfinished courier: {:?}", receipts.partial);
+        };
+        // Stopped within the payment's mailbox, having fetched two.
+        assert_eq!(partial.fetched, FETCHES);
+    }
+    let receipts = pull(&mut bob, &fetches).await;
+    assert_eq!(amounts(&receipts), [Value(2)]);
+    let mut credited = receipts;
+    // Whatever entries the payment left, the scan finishes.
+    while !credited.partial.is_empty() {
+        credited = pull(&mut bob, &fetches).await;
+    }
+    assert_eq!(bob.balance(), Value(2));
+    // The next scan starts from the first entry: the entries deferred
+    // before are fetched again (the coin now credited, they are no longer
+    // counted deferred), and the fetches run out on them as at first.
+    let receipts = pull(&mut bob, &fetches).await;
+    let [partial] = &receipts.partial[..] else {
+        panic!("one unfinished courier: {:?}", receipts.partial);
+    };
+    assert_eq!(partial.fetched, FETCHES);
+    assert!(receipts.received.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The entry a pull's fetch was refused at, deleted before the next pull
+/// (by another copy of the wallet, say): the next pull scans that mailbox
+/// from its first entry, so the entries after it are still fetched, and
+/// the payment among them credited.
+#[tokio::test]
+async fn a_pull_whose_refused_entry_is_gone_scans_the_mailbox_again() {
+    use std::sync::atomic::Ordering;
+    const DEFERRED: usize = 4;
+    let mut nodes = Nodes::start().await;
+    let fixture = deferred_ahead_of_a_payment(&mut nodes, DEFERRED, 2).await;
+    let DeferredAhead {
+        mut bob,
+        courier,
+        mailbox,
+        fetches,
+        limit,
+        dir,
+    } = fixture;
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!((receipts.deferred, receipts.partial.len()), (2, 1));
+    // The third entry, whose fetch was refused, is deleted.
+    let held = courier.list(&mailbox, 0).unwrap();
+    courier.delete(&mailbox, &held[2].id, 0).unwrap();
+    fetches.store(0, Ordering::SeqCst);
+    limit.store(usize::MAX, Ordering::SeqCst);
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(amounts(&receipts), [Value(2)]);
+    assert!(receipts.partial.is_empty() && receipts.unreachable.is_empty());
+    // From the first entry: the two fetched before are fetched again, then
+    // the one deferred entry left and the payment's.
+    assert!(fetches.load(Ordering::SeqCst) > DEFERRED - 1);
+    assert_eq!(receipts.deferred, DEFERRED - 1);
+    assert_eq!(bob.balance(), Value(2));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An unfinished courier down on a pull going on with it alone: the pull
+/// names it unreachable rather than failing, what the pull before took
+/// standing, and the next pull is a full one.
+#[tokio::test]
+async fn an_outage_on_a_continuing_pull_is_named_not_returned() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut nodes = Nodes::start().await;
+    let (url, _, dir) = nodes.courier_url().await;
+    let (_, other_store, other_dir) = nodes.courier_url().await;
+    let network = Network {
+        courier: Some(url.clone()),
+        ..nodes.network.clone()
+    };
+    let (mut bob, _) = bob_paid_twice(&mut nodes, &network, 4).await;
+    // The other courier refuses its first listing for the rate limit, and
+    // is down after that.
+    let lists = Arc::new(AtomicUsize::new(0));
+    let counted = lists.clone();
+    let other = courier_refusing(other_store.clone(), move |method, path| {
+        (*method == axum::http::Method::POST && path == "/list").then(|| {
+            match counted.fetch_add(1, Ordering::SeqCst) {
+                0 => axum::http::StatusCode::TOO_MANY_REQUESTS,
+                _ => axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            }
+        })
+    })
+    .await;
+    bob.set_collect_couriers(vec![other.clone()]);
+
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(amounts(&receipts), [Value(1), Value(2)]);
+    assert_eq!(receipts.partial.len(), 1);
+    assert_eq!(receipts.pulled, [url.clone(), other.clone()]);
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.pulled, std::slice::from_ref(&other));
+    assert_eq!(receipts.unreachable, std::slice::from_ref(&other));
+    assert!(receipts.partial.is_empty() && receipts.received.is_empty());
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.pulled, [url, other.clone()]);
+    assert_eq!(receipts.unreachable, [other]);
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(other_dir).unwrap();
 }
 
 /// Anyone holding a sigil's receipt can attach it to a proof that fails. Such

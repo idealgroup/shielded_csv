@@ -523,6 +523,53 @@ pub struct Receipts {
     /// Couriers whose mailboxes could not be listed or fetched from; the
     /// others were pulled.
     pub unreachable: Vec<String>,
+    /// Couriers whose pull stopped before their last mailbox and is
+    /// continued by the next pull ([`WalletService::receive`]): a listing
+    /// that stopped partway, for any reason, after some mailboxes were
+    /// listed, or one refused for the rate limit (`429`) before any was; or
+    /// a fetch refused for the rate limit. Not named in `unreachable` too.
+    pub partial: Vec<PartialPull>,
+    /// The couriers this pull pulled: every courier collected at, or, for a
+    /// pull going on with unfinished couriers, those only. A courier not
+    /// named here was not checked by this pull, whatever an earlier one
+    /// found there.
+    pub pulled: Vec<String>,
+}
+
+/// A courier whose pull stopped before its last mailbox
+/// ([`Receipts::partial`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartialPull {
+    /// The courier's URL.
+    pub courier: String,
+    /// How many of its mailboxes this pull listed and worked through, from
+    /// where the pull before stopped: none for a courier that refused the
+    /// first listing, or a first fetch, for the rate limit. A caller pulling
+    /// again sees from this, and from `fetched`, whether the courier is
+    /// still letting the pulls move on.
+    pub listed: usize,
+    /// How many of its entries this pull fetched. A pull that stopped
+    /// within a mailbox still got further than the one before if it
+    /// fetched any: it goes on from the entry refused, past the entries
+    /// before it, deferred ones included, that credit nothing.
+    pub fetched: usize,
+}
+
+/// Where a courier's unfinished scan of its mailboxes goes on
+/// ([`WalletService::list_resume`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ListResume {
+    /// The blind index of the mailbox it goes on at.
+    index: u32,
+    /// The id of that mailbox's entry whose fetch was refused, for a scan
+    /// stopped within it: the entries listed before it were taken or
+    /// deferred by this scan and are skipped. If it is no longer listed
+    /// (deleted or expired since), the mailbox is scanned from its first
+    /// entry: a listed time would not do, since the courier times a new
+    /// entry from the entries still present, and one posted after another
+    /// copy of the wallet deleted the newest could be listed before the
+    /// refused one. `None` goes on at the mailbox's first entry.
+    at: Option<Digest>,
 }
 
 /// One payee of [`WalletService::pay`].
@@ -1605,6 +1652,24 @@ pub struct WalletService<P: AccountProver = Mock> {
     /// for a full mailbox or a rate limit, which the automatic delivery
     /// passes wait out.
     refused: HashMap<u64, Refusal>,
+    /// By courier URL, where its last pull stopped scanning its mailboxes
+    /// before the last ([`ListResume`]): the first mailbox left unlisted (a
+    /// `429` once this address has listed its budget of mailboxes, say), or
+    /// the entry whose fetch was refused for the rate limit. The next pull
+    /// goes on from there to the last mailbox, and pulls only the couriers
+    /// held here, so a wallet with more mailboxes than one pull reaches
+    /// still reaches every one, and a caller pulling again at once spends
+    /// its budget neither on mailboxes and entries just scanned nor on
+    /// couriers scanned to their end (couriers on one node share its
+    /// budgets). Dropped by a pull that reaches the last mailbox, and by a
+    /// failure to reach the courier, after which the next pull is a full
+    /// one.
+    list_resume: HashMap<String, ListResume>,
+    /// Whether the next pull pulls every courier: set by a pull that went
+    /// on with unfinished couriers only and moved none of them on, so that
+    /// a courier refusing every pull does not keep the others from being
+    /// pulled.
+    pull_all_next: bool,
 }
 
 /// A courier refusing a payment's delivery for a full mailbox or a rate
@@ -2259,6 +2324,8 @@ impl<P: AccountProver> WalletService<P> {
             range_page_tiles: NonZeroU32::new(RANGE_PAGE_TILES).expect("nonzero"),
             submission: Submission::Any,
             refused: HashMap::new(),
+            list_resume: HashMap::new(),
+            pull_all_next: false,
         }
     }
 
@@ -3182,7 +3249,10 @@ impl<P: AccountProver> WalletService<P> {
             opening: wallet.opening_at(0),
             key: wallet.mailbox_key(0),
         };
-        let entries = client.list(std::slice::from_ref(&mailbox)).await?.remove(0);
+        let entries = match client.list(std::slice::from_ref(&mailbox)).await {
+            (mut lists, None) => lists.remove(0),
+            (_, Some(e)) => return Err(e.into()),
+        };
         for entry in entries {
             // Courier mailboxes accept opaque posts. One entry that does not
             // open must not hide a readable gift later in the mailbox.
@@ -7204,21 +7274,59 @@ impl<P: AccountProver> WalletService<P> {
     /// pending ratchet is deferred; other mail is still processed. A courier
     /// that cannot list or serve a mailbox ends the pull of its mailboxes
     /// only: the others are pulled, and the courier is named in
-    /// [`Receipts::unreachable`]. Only when every courier failed is the first
-    /// error returned. The wallet's own courier is not required, if some
-    /// other courier is collected at. A failure of the wallet's own services
-    /// or storage ends the pull.
+    /// [`Receipts::unreachable`]. A pull that a courier stops before its
+    /// last mailbox for a rate limit (a `429` once this address has listed
+    /// its budget of mailboxes, or fetched its budget of entries), or whose
+    /// listing stops partway after some mailboxes were listed, has what it
+    /// listed taken, and the courier is named in [`Receipts::partial`]
+    /// instead: the next pull goes on with that courier from the mailbox,
+    /// or the entry, it stopped at to the last mailbox, and with the other
+    /// couriers left unfinished, not with those scanned to their end
+    /// ([`Self::list_resume`]); if it moves none of them on, the pull after
+    /// it pulls every courier ([`Receipts::pulled`] names those pulled).
+    /// The first error is returned only by a full pull, when every courier
+    /// is unreachable and the pull took nothing (credited or rejected
+    /// nothing): receipts of what a pull took are never dropped, and an
+    /// outage of an unfinished courier on a pull going on with it is named
+    /// in [`Receipts::unreachable`] only.
+    /// The wallet's own courier is not required, if some other courier is
+    /// collected at. A failure of the wallet's own services or storage ends
+    /// the pull.
     async fn pull(&mut self) -> Result<Receipts, Error> {
         let default = self.network.courier.clone();
         let groups = self.mailboxes(default.as_deref());
+        // A position held for a courier no mailbox is collected at any more
+        // would restrict the pulls for ever.
+        self.list_resume
+            .retain(|url, _| groups.iter().any(|(group, _)| group == url));
+        // Going on with the couriers left unfinished, only those: one
+        // scanned to its end would start again from its first mailbox and
+        // spend the budget they may share on one node.
+        let continuing = !std::mem::take(&mut self.pull_all_next) && !self.list_resume.is_empty();
+        let pulled: Vec<&(String, Vec<(u32, Mailbox)>)> = groups
+            .iter()
+            .filter(|(url, _)| !continuing || self.list_resume.contains_key(url))
+            .collect();
         let mut receipts = Receipts::default();
         // A courier that cannot be listed or fetched from does not stop the
         // others.
         let mut unreachable = None;
-        for (url, group) in groups.iter() {
+        for (url, group) in pulled.iter().copied() {
             self.pull_group(url, group, &mut receipts, &mut unreachable)
                 .await?;
         }
+        // A pull going on with unfinished couriers that moved none on (each
+        // refused again before listing or fetching anything, or failed) is
+        // followed by a full one.
+        let advanced = pulled.iter().any(|(url, _)| {
+            !receipts.unreachable.contains(url)
+                && receipts
+                    .partial
+                    .iter()
+                    .find(|p| &p.courier == url)
+                    .is_none_or(|p| p.listed > 0 || p.fetched > 0)
+        });
+        self.pull_all_next = continuing && !advanced;
         // The acceptance variants this pull's introductions asked for again.
         self.send_answers().await;
         // The entries of requests settled since, a cancellation's included,
@@ -7236,15 +7344,35 @@ impl<P: AccountProver> WalletService<P> {
         receipts.received.extend(completed.received);
         receipts.rejected += completed.rejected;
         receipts.deferred += completed.deferred;
+        receipts.pulled = pulled.iter().map(|(url, _)| url.clone()).collect();
+        // Only a full pull fails for the couriers: one going on with
+        // unfinished couriers names an outage of theirs in `unreachable`,
+        // what the pulls before it took standing.
         match unreachable {
-            Some(e) if receipts.unreachable.len() == groups.len() => Err(e),
+            Some(e)
+                if !continuing
+                    && receipts.unreachable.len() == pulled.len()
+                    && receipts.received.is_empty()
+                    && receipts.rejected == 0 =>
+            {
+                Err(e)
+            }
             _ => Ok(receipts),
         }
     }
 
     /// Pull the mailboxes of `group` at the courier `url`. A failure to
     /// reach it ends only this group: the courier is named in the receipts, and
-    /// the error kept in `unreachable` if it is the first.
+    /// the error kept in `unreachable` if it is the first. A pull the
+    /// courier stops before the last mailbox is named in
+    /// [`Receipts::partial`] instead, its next pull going on from the
+    /// mailbox, or the entry, it stopped at ([`Self::list_resume`]): a
+    /// listing that stops partway after some mailboxes were listed, whose
+    /// entries are still taken; a listing refused for the rate limit before
+    /// any mailbox was listed; and a fetch refused for the rate limit,
+    /// which leaves that entry, those after it and the mailboxes after it to
+    /// the next pull. Any other failure to list or fetch is a failure to
+    /// reach the courier, after which the next pull is a full one.
     async fn pull_group(
         &mut self,
         url: &str,
@@ -7260,15 +7388,52 @@ impl<P: AccountProver> WalletService<P> {
                 return Ok(());
             }
         };
+        // From where the last pull stopped to the last mailbox; from the
+        // start if that mailbox is no longer in the group.
+        let (start, from) = self
+            .list_resume
+            .get(url)
+            .and_then(|resume| {
+                let start = group.iter().position(|(index, _)| *index == resume.index)?;
+                Some((start, resume.at))
+            })
+            .unwrap_or((0, None));
+        let mut group = group[start..].to_vec();
         let mailboxes: Vec<Mailbox> = group.iter().map(|(_, mailbox)| *mailbox).collect();
-        let lists = match client.list(&mailboxes).await {
-            Ok(lists) => lists,
-            Err(e) => {
+        let (lists, stopped) = client.list(&mailboxes).await;
+        match group.get(lists.len()).filter(|_| stopped.is_some()) {
+            // Listing stopped at its first mailbox: still within it, if
+            // that is where the last pull stopped.
+            Some((next, _)) => {
+                let at = from.filter(|_| lists.is_empty());
+                self.list_resume
+                    .insert(url.to_string(), ListResume { index: *next, at });
+            }
+            None => {
+                self.list_resume.remove(url);
+            }
+        }
+        // Only the mailboxes listed are acted on, each with its own list.
+        group.truncate(lists.len());
+        let listed = lists.len();
+        match stopped {
+            Some(e) if listed == 0 && !e.is_rate_limited() => {
+                // The next pull starts from the first mailbox again: a
+                // mailbox that keeps failing to list must not keep the
+                // pulls from the ones before it.
+                self.list_resume.remove(url);
                 receipts.unreachable.push(url.to_string());
                 unreachable.get_or_insert(e.into());
                 return Ok(());
             }
-        };
+            Some(_) => receipts.partial.push(PartialPull {
+                courier: url.to_string(),
+                listed,
+                fetched: 0,
+            }),
+            None => {}
+        }
+        let mut fetched = 0;
         // Each listing holds every entry the courier keeps in its mailbox:
         // an introduction an acceptance answers that is not among them is
         // gone, deleted or expired, and is not kept any more: a change of
@@ -7279,16 +7444,63 @@ impl<P: AccountProver> WalletService<P> {
             let held: Vec<Digest> = entries.iter().map(|entry| entry.id).collect();
             self.wallet.contacts_mut().keep_answered(url, *index, &held);
         }
-        for ((index, mailbox), entries) in group.iter().zip(lists) {
-            for entry in entries {
+        for (position, ((index, mailbox), entries)) in group.iter().zip(lists).enumerate() {
+            // Within the mailbox this pull goes on at, the entries the scan
+            // took or deferred before its fetch was refused are skipped,
+            // tried again by the next scan from the first mailbox; from the
+            // first entry if the refused one is gone. Only in that race,
+            // another copy of the wallet deleting it meanwhile, may a pull
+            // fetch again what the scan already fetched.
+            let skip = from
+                .filter(|_| position == 0)
+                .and_then(|at| entries.iter().position(|entry| entry.id == at))
+                .unwrap_or(0);
+            for entry in entries.into_iter().skip(skip) {
                 let seen = (url.to_string(), *index, entry.id);
                 if self.seen.contains(&seen) {
                     continue;
                 }
-                let envelope = match client.fetch(mailbox, &entry.id).await {
+                let fetch = client.fetch(mailbox, &entry.id).await;
+                if fetch.is_ok() {
+                    fetched += 1;
+                    if let Some(p) = receipts.partial.iter_mut().find(|p| p.courier == url) {
+                        p.fetched = fetched;
+                    }
+                }
+                let envelope = match fetch {
                     Ok(Some(envelope)) => envelope,
                     Ok(None) => continue,
+                    // Refused for the rate limit: the next pull goes on at
+                    // this entry, having worked through the mailboxes before
+                    // it and the entries before it in this one; those it
+                    // took are gone or skipped, and those it deferred are
+                    // not fetched again until the next scan from the first
+                    // mailbox. So a pull allowed at least one fetch gets
+                    // further than the one before, deferred entries
+                    // however many, and the scan reaches the last mailbox,
+                    // unless the refused entry is deleted before the next
+                    // pull, which then starts the mailbox over.
+                    Err(e) if e.is_rate_limited() => {
+                        self.list_resume.insert(
+                            url.to_string(),
+                            ListResume {
+                                index: *index,
+                                at: Some(entry.id),
+                            },
+                        );
+                        receipts.partial.retain(|p| p.courier != url);
+                        receipts.partial.push(PartialPull {
+                            courier: url.to_string(),
+                            listed: position,
+                            fetched,
+                        });
+                        return Ok(());
+                    }
+                    // Named once: unreachable, if its listing stopped
+                    // partway too. The next pull is a full one.
                     Err(e) => {
+                        self.list_resume.remove(url);
+                        receipts.partial.retain(|p| p.courier != url);
                         receipts.unreachable.push(url.to_string());
                         unreachable.get_or_insert(e.into());
                         return Ok(());

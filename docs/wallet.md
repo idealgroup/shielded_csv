@@ -1029,9 +1029,63 @@ lands; the faucet's separate delivery worker retries its finalised proofs)
 or hands it over by hand. The payee
 pulls its issued
 addresses' mailboxes from its own courier — `receive(Origin::Courier)` lists
-every issued address in one signed batch request (256 mailboxes at most per
-request), since a request carries no expiry and a payment may arrive on an old
-one. The courier answers each listing sealed to that address's mailbox key, and
+every issued address in signed batch requests of 32 mailboxes (a courier takes
+256 at most per request), since a request carries no expiry and a payment may
+arrive on an old one. A courier limits how many mailboxes one address lists
+(`429` past its budget: 512 mailboxes, refilled 64 a second), and how many
+entries it fetches (signed reads: 200, refilled 30 a second). A pull a courier
+stops before its last mailbox does not fail it: a listing refused partway, for
+any reason, keeps the batches already listed, whose entries the pull takes as
+usual; a listing refused for the rate limit before any mailbox is listed takes
+nothing; a fetch refused for the rate limit leaves that entry, those after it
+in its mailbox, and the mailboxes after it, untaken. The courier is named in
+`Receipts::partial` (`PartialPull`: its URL, how many of its mailboxes the pull
+listed and worked through, and how many entries it fetched), not as
+unreachable, and the next pull goes on with that courier's scan from the
+mailbox, or the refused entry, it stopped at to the last mailbox. Within that
+mailbox the entries listed before the refused one, which the scan took or
+deferred, are skipped without a fetch (found by the refused entry's id in the
+listing order; if that entry is gone, deleted by another copy of the wallet or
+expired, the mailbox is scanned again from its first entry: listed times would
+not do, since the courier times a new entry from the entries still present, so
+one posted after the newest were deleted can be listed before the refused one).
+So a pull allowed at least one fetch gets further than the one before, however
+many deferred entries lead, and the scan reaches the last mailbox, but for that
+race.
+Those positions are kept in memory per courier, dropped by a pull that reaches
+the last mailbox (the next scan starts from the first mailbox and tries the
+deferred entries again) and by a failure to reach the courier, and dropped for
+a courier no mailbox is collected at any more. While any are held, a pull goes
+on with those couriers only: one scanned to its end would start again from its
+first mailbox and spend the budget it may share with the others on one node. A
+pull going on with them that moves none of them on (each refused again before
+listing or fetching anything) is followed by a full one, so a courier refusing
+pull after pull does not keep the others from being pulled. Any other failure
+to list before a mailbox is listed, or to fetch, is a failure to reach the
+courier. Since the positions live in one service, `glass wallet receive`,
+which builds a fresh service each run, finishes the pull within the run: while
+a pull leaves some courier unfinished, it prints what was credited, waits 4 s
+for the budget to refill (256 mailboxes) and pulls again, until every courier
+named unfinished in the run has been pulled to its last mailbox, so one run
+pulls every mailbox however many the wallet has. A courier that has finished in
+the run is finished: should a full pull start it again from its first mailbox,
+a partial listing of it is ignored, so a large courier alternating partial and
+complete pulls does not keep the run going beside another that refuses; one
+that turns unreachable stops holding the run up, reported unreachable, without
+having finished. A pull makes progress when a courier not yet finished lists
+mailboxes, fetches entries or finishes, or something is credited; after three
+waits in a row without progress (a courier refusing for a reason of its own,
+its budget shared with other wallets at the address, say) it stops and warns of
+the couriers that never finished. It prints `nothing new at the courier` only
+after a complete pull (no courier left unfinished or unreachable), and
+otherwise, if nothing came, that the pull was incomplete. An error from any
+pull fails the command, after the credits of the pulls before it were printed.
+The `glass wallet contact` and `glass wallet request` commands that pull first
+do so the same way, and warn of the couriers they could not reach: `contact
+introductions` says the pull was incomplete instead of that none are waiting,
+and the request commands that their requests were refreshed from the mailboxes
+checked only. The courier answers each listing sealed
+to that address's mailbox key, and
 every entry is an HPKE envelope the wallet opens under that address's mailbox key
 (anonymously, or authenticated under a contact's card keys; see
 [Contacts](#contacts-and-authenticated-messages)) into a
@@ -1634,7 +1688,19 @@ acceptances owed again and the settled requests' entries are dealt with, which
 may name couriers no mailbox is collected at any more). A courier whose list
 or fetch fails does not end the pull: the other couriers are pulled, and the
 receipts name the failed ones (`Receipts::unreachable`; the CLI warns); an error is
-returned only when every courier failed.
+returned only by a full pull, when every courier failed and the pull took
+nothing (credited or rejected nothing), so the receipts of what a pull took are
+never dropped; a pull going on with unfinished couriers names an outage of
+theirs in `Receipts::unreachable` and never fails for it, the pulls before it
+having taken what they found. `Receipts::pulled` names the couriers a pull
+pulled, so a caller merging pulls can tell a courier checked from one not
+pulled: the CLI keeps a courier unreachable until a later pull of the run pulls
+it and finds it reachable and finished. A
+courier that stopped the pull before its last mailbox for the rate limit, or
+whose listing stopped partway, has not failed: what it listed is taken and
+returned, and it is named in `Receipts::partial` instead. The steps after the
+couriers (acceptances owed, settled requests' entries, pending coins) run on
+every pull, a continuing one included.
 
 A pull tries base mode first. A handoff always opens with the receiving address
 key. With opt-in attribution (`Recipient::tell_sender`, `glass wallet pay --tell`),

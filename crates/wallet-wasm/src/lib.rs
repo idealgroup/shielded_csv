@@ -3681,8 +3681,14 @@ impl GlassWallet {
     /// Receive coins from the sender's sealed `handoff`, or — without
     /// one — every new proof in this wallet's courier mailboxes. A bare coin
     /// code is refused. Returns `{ received: [{ amount, balance,
-    /// ledger_state, transfer, from? }], rejected, deferred, unreachable }`, `from` the
-    /// contact whose card key authenticated a coin credited at once. Pulling
+    /// ledger_state, transfer, from? }], rejected, deferred, unreachable,
+    /// partial: [{ courier, listed, fetched }], pulled }`, `from` the contact whose
+    /// card key authenticated a coin credited at once; `partial` the
+    /// couriers whose pull stopped before their last mailbox (a rate limit,
+    /// say), continued by the next pull, with how many mailboxes this one
+    /// listed and worked through and how many entries it fetched; `pulled`
+    /// the couriers this pull pulled (only the unfinished ones, for a pull
+    /// going on with them). Pulling
     /// also sends the contact updates that are due, and refreshes
     /// `requests` and `introductions`.
     pub async fn receive(&self, handoff: Option<String>) -> Result<JsValue, JsValue> {
@@ -3708,6 +3714,14 @@ impl GlassWallet {
             rejected: usize,
             deferred: usize,
             unreachable: Vec<String>,
+            partial: Vec<PartialView>,
+            pulled: Vec<String>,
+        }
+        #[derive(Serialize)]
+        struct PartialView {
+            courier: String,
+            listed: usize,
+            fetched: usize,
         }
         to_js(&View {
             received: receipts
@@ -3724,6 +3738,16 @@ impl GlassWallet {
             rejected: receipts.rejected,
             deferred: receipts.deferred,
             unreachable: receipts.unreachable,
+            partial: receipts
+                .partial
+                .into_iter()
+                .map(|p| PartialView {
+                    courier: p.courier,
+                    listed: p.listed,
+                    fetched: p.fetched,
+                })
+                .collect(),
+            pulled: receipts.pulled,
         })
     }
 

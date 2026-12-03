@@ -74,7 +74,7 @@ use glass_wallet::contacts::RequestState;
 use glass_wallet::request::Chain;
 use glass_wallet::service::{
     Binding, Delivered, Destination, Error, Incoming, LedgerStateAdvance, Origin, PayoutState,
-    RatchetOutcome, Recipient, TipChange, TipRoute, TipStatus,
+    RatchetOutcome, Receipts, Recipient, TipChange, TipRoute, TipStatus,
 };
 use glass_wallet::storage::FileStorage;
 use glass_wallet::transport::ReqwestTransport;
@@ -427,6 +427,12 @@ enum Commands {
     /// `--validator` signed, or one such a root extends; this wallet moves
     /// its own ledger state up to that root, places the coin's time in its
     /// history, and credits the coin.
+    ///
+    /// A courier that limits how much one address pulls is waited out, 4 s
+    /// at a time, until every courier has been pulled to its last mailbox,
+    /// or three waits in a row move none on; what was credited is printed
+    /// as it comes. "nothing new at the courier" means every mailbox was
+    /// checked; an incomplete pull says so.
     Receive { proof: Option<String> },
     /// List every payment sent and coin received.
     History,
@@ -1460,9 +1466,14 @@ async fn contact(wallet: &mut WalletService, command: ContactCommand) -> anyhow:
             }
         }
         ContactCommand::Introductions => {
-            wallet.receive(Origin::Courier).await?;
+            let complete = report_couriers(&pull_courier(wallet, |_, _| {}).await?);
             if wallet.introductions().is_empty() {
-                println!("no introductions waiting");
+                // None waiting only if every mailbox was checked.
+                if complete {
+                    println!("no introductions waiting");
+                } else {
+                    println!("pull incomplete: no introductions in the mailboxes checked");
+                }
             }
             for i in wallet.introductions() {
                 let hashes: Vec<String> = i
@@ -1481,7 +1492,7 @@ async fn contact(wallet: &mut WalletService, command: ContactCommand) -> anyhow:
         }
         ContactCommand::Accept { mailbox, name } => {
             let mailbox = parse_mailbox(&mailbox)?;
-            wallet.receive(Origin::Courier).await?;
+            report_couriers(&pull_courier(wallet, |_, _| {}).await?);
             let id = wallet.accept_introduction(mailbox, name).await?;
             println!("contact {id} added");
             if wallet.contact(id)?.reply_pending() {
@@ -1496,7 +1507,7 @@ async fn contact(wallet: &mut WalletService, command: ContactCommand) -> anyhow:
                 .iter()
                 .map(|hash| parse_hash(hash))
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            wallet.receive(Origin::Courier).await?;
+            report_couriers(&pull_courier(wallet, |_, _| {}).await?);
             if !wallet.dismiss_introduction(mailbox, &hashes).await? {
                 anyhow::bail!(
                     "the introduction carries requests other than those named; list introductions and decide again"
@@ -1619,14 +1630,22 @@ async fn request(wallet: &mut WalletService, command: RequestCommand) -> anyhow:
     Ok(())
 }
 
-/// Pull the courier before listing or dismissing requests. A failure is
-/// reported, not returned: the requests the keyfile holds are still listed
-/// and can be dismissed.
+/// Pull the courier before listing or dismissing requests. A failure, or a
+/// pull that did not check every mailbox, is reported, not returned: the
+/// requests the keyfile holds are still listed and can be dismissed.
 async fn refresh_requests(wallet: &mut WalletService) {
-    if let Err(e) = wallet.receive(Origin::Courier).await {
-        eprintln!(
+    match pull_courier(wallet, |_, _| {}).await {
+        Ok(receipts) => {
+            if !report_couriers(&receipts) {
+                eprintln!(
+                    "warning: requests were refreshed from the mailboxes checked only; \
+                     the others' are as saved in the keyfile"
+                );
+            }
+        }
+        Err(e) => eprintln!(
             "warning: could not refresh requests from the courier ({e}); using the requests saved in the keyfile"
-        );
+        ),
     }
 }
 
@@ -2646,7 +2665,59 @@ async fn receive(wallet: &mut WalletService, proof: Option<&str>) -> anyhow::Res
         }
     };
     let pulled = matches!(origin, Origin::Courier);
-    let receipts = wallet.receive(origin).await?;
+    let receipts = if pulled {
+        // Each pull's credits as they come, before any wait for the next.
+        pull_courier(wallet, print_received).await?
+    } else {
+        let receipts = wallet.receive(origin).await?;
+        print_received(wallet, &receipts);
+        receipts
+    };
+    print_incoming(&mut std::io::stdout(), wallet.incoming())?;
+    if pulled {
+        if wallet.ratchet_pending() {
+            eprintln!(
+                "incoming credits are waiting for this wallet's pending sigil to be ratcheted; \
+                 run `glass wallet ratchet`"
+            );
+        }
+        if receipts.received.is_empty()
+            && wallet.incoming().next().is_none()
+            && receipts.deferred == 0
+        {
+            // Nothing new only if every mailbox was checked; the warnings
+            // below name the couriers whose mailboxes were not.
+            if receipts.partial.is_empty() && receipts.unreachable.is_empty() {
+                println!("nothing new at the courier");
+            } else {
+                println!("pull incomplete: nothing received from the mailboxes checked");
+            }
+        }
+        if receipts.rejected > 0 {
+            eprintln!(
+                "skipped {} entries that can never be credited",
+                receipts.rejected
+            );
+        }
+        report_couriers(&receipts);
+        if receipts.deferred > 0 {
+            eprintln!("deferred {} entries for a later pull", receipts.deferred);
+        }
+    }
+    Ok(())
+}
+
+/// Warn of the couriers a pull could not reach (those it left unfinished
+/// were warned of by [`pull_courier`]), and say whether it checked every
+/// mailbox: a command that reports finding nothing says so only then.
+fn report_couriers(receipts: &Receipts) -> bool {
+    for courier in &receipts.unreachable {
+        eprintln!("warning: could not reach courier {courier}");
+    }
+    receipts.partial.is_empty() && receipts.unreachable.is_empty()
+}
+
+fn print_received(wallet: &WalletService, receipts: &Receipts) {
     for received in &receipts.received {
         println!(
             "received {}; balance is now {}",
@@ -2665,34 +2736,195 @@ async fn receive(wallet: &mut WalletService, proof: Option<&str>) -> anyhow::Res
             println!("  sender's publication: {link}");
         }
     }
-    print_incoming(&mut std::io::stdout(), wallet.incoming())?;
-    if pulled {
-        if wallet.ratchet_pending() {
-            eprintln!(
-                "incoming credits are waiting for this wallet's pending sigil to be ratcheted; \
-                 run `glass wallet ratchet`"
-            );
+}
+
+/// How long [`pull_courier`] waits for a courier's budget to refill before
+/// pulling again. A courier lets an address list 512 mailboxes at once and
+/// refills 64 a second, so 4 s lists 256 more, eight requests of 32
+/// mailboxes, without keeping an interactive command waiting long.
+const LIST_REFILL_WAIT: Duration = Duration::from_secs(4);
+
+/// How many waits in a row [`pull_courier`] makes for pulls that move no
+/// courier on before it stops. 4 s refills more than one listing request,
+/// so a courier refusing still after a wait is refusing for a reason of its
+/// own (its budget shared with other wallets at this address, or a fetch
+/// limit it keeps longer); three waits, 12 s, rides out a burst of those
+/// without leaving a command hanging on a courier that will not answer.
+const LIST_STALLED_WAITS: usize = 3;
+
+/// What [`pull_courier`] does after a pull.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// Every courier has been pulled to its last mailbox in this run.
+    Done,
+    /// Wait [`LIST_REFILL_WAIT`] and pull again.
+    Wait,
+    /// Stop with couriers unfinished: [`LIST_STALLED_WAITS`] waits in a row
+    /// moved none of them on.
+    Stalled,
+}
+
+/// What one run of [`pull_courier`] knows of its couriers, from the pulls'
+/// receipts alone. A courier never named unfinished ([`Receipts::partial`])
+/// in this run never held it up, so only those named are followed. A pull
+/// going on with unfinished couriers pulls those only, so each of them is
+/// named again or has finished. One named and then pulled to its last
+/// mailbox (named neither unfinished nor unreachable) is finished for the
+/// run. A pull that moved no unfinished courier on is followed by a full
+/// one, in which a finished courier starts from its first mailbox again: a
+/// partial listing of it is then ignored, so that a courier with more
+/// mailboxes than its budget, alternating partial and complete pulls beside
+/// one that refuses every pull, neither keeps the run going nor counts as
+/// progress. One named and then unreachable is neither: it no longer holds
+/// the run up, being reported unreachable, but it has not finished, and a
+/// later partial pull of it is followed again.
+#[derive(Debug, Default)]
+struct PullRun {
+    /// Couriers pulled to their last mailbox in this run.
+    finished: Vec<String>,
+    /// Couriers the last pull left unfinished, none of them finished.
+    unfinished: Vec<String>,
+    /// Pulls in a row that moved no courier on.
+    stalled: usize,
+}
+
+impl PullRun {
+    /// Take the receipts of a pull and say what to do next. The pull made
+    /// progress if a courier not finished in this run listed and worked
+    /// through mailboxes or fetched entries (getting further within a
+    /// mailbox, past entries that credit nothing), an unfinished courier
+    /// finished, or it credited something.
+    fn after(&mut self, receipts: &Receipts) -> Next {
+        let named = |courier: &str| receipts.partial.iter().any(|p| p.courier == courier);
+        let unreachable = |courier: &str| receipts.unreachable.iter().any(|u| u == courier);
+        let finishing: Vec<String> = self
+            .unfinished
+            .iter()
+            .filter(|c| !named(c) && !unreachable(c))
+            .cloned()
+            .collect();
+        let listing = receipts
+            .partial
+            .iter()
+            .any(|p| (p.listed > 0 || p.fetched > 0) && !self.finished.contains(&p.courier));
+        let progress = !finishing.is_empty() || listing || !receipts.received.is_empty();
+        self.finished.extend(finishing);
+        self.unfinished = receipts
+            .partial
+            .iter()
+            .map(|p| p.courier.clone())
+            .filter(|c| !self.finished.contains(c))
+            .collect();
+        if self.unfinished.is_empty() {
+            return Next::Done;
         }
-        if receipts.received.is_empty()
-            && wallet.incoming().next().is_none()
-            && receipts.deferred == 0
-        {
-            println!("nothing new at the courier");
+        if progress {
+            self.stalled = 0;
+        } else {
+            self.stalled += 1;
         }
-        if receipts.rejected > 0 {
-            eprintln!(
-                "skipped {} entries that can never be credited",
-                receipts.rejected
-            );
-        }
-        for courier in &receipts.unreachable {
-            eprintln!("warning: could not reach courier {courier}");
-        }
-        if receipts.deferred > 0 {
-            eprintln!("deferred {} entries for a later pull", receipts.deferred);
+        if self.stalled > LIST_STALLED_WAITS {
+            Next::Stalled
+        } else {
+            Next::Wait
         }
     }
-    Ok(())
+
+    /// Whether `courier` has been pulled to its last mailbox in this run.
+    fn finished(&self, courier: &str) -> bool {
+        self.finished.iter().any(|c| c == courier)
+    }
+}
+
+/// Pull this wallet's courier mailboxes until every courier has been pulled
+/// to its last mailbox, passing each pull's receipts to `each` as it lands.
+/// A pull that a courier stopped before its last mailbox
+/// ([`Receipts::partial`]: its budget of listed mailboxes or fetches spent,
+/// say) is followed, after [`LIST_REFILL_WAIT`], by another on the same
+/// service, which goes on from where that courier stopped: the position is
+/// kept in the service's memory only, so one run finishes the listing,
+/// however many mailboxes the wallet has. It pulls on until every courier
+/// named unfinished has finished in this run ([`PullRun`]), and stops,
+/// warning of the couriers left unfinished, after [`LIST_STALLED_WAITS`]
+/// waits in a row that move none on. Returns the receipts of every pull
+/// together (`partial` naming only the couriers that never finished in this
+/// run), or the first error of any pull: the receipts of the pulls before it
+/// have been passed to `each`, and what they took is saved.
+/// The receipts of the pulls of one run so far, `total`, with those of the
+/// next, `pull`. A pull going on with unfinished couriers pulls those only
+/// ([`Receipts::pulled`]), so what it says of each courier stands for the
+/// couriers it pulled alone: a courier stays unreachable until a later pull
+/// pulls it and finds it neither unreachable nor unfinished, and one
+/// unreachable on the later pull is added. `partial` is the later pull's
+/// ([`pull_courier`] drops those finished in the run). The credits add up;
+/// the count of pending coins is the later pull's.
+fn merge_pulls(mut total: Receipts, pull: Receipts) -> Receipts {
+    let pulled = |courier: &String| pull.pulled.contains(courier);
+    let checked = |courier: &String| {
+        pulled(courier)
+            && !pull.unreachable.contains(courier)
+            && !pull.partial.iter().any(|p| &p.courier == courier)
+    };
+    total.unreachable.retain(|courier| !checked(courier));
+    for courier in &pull.unreachable {
+        if !total.unreachable.contains(courier) {
+            total.unreachable.push(courier.clone());
+        }
+    }
+    for courier in &pull.pulled {
+        if !total.pulled.contains(courier) {
+            total.pulled.push(courier.clone());
+        }
+    }
+    total.received.extend(pull.received);
+    total.pending = pull.pending;
+    total.rejected += pull.rejected;
+    // An entry is taken by one pull, but a pending coin whose evidence is
+    // not available yet is deferred by every pull, and counted in each.
+    total.deferred += pull.deferred;
+    total.partial = pull.partial;
+    total
+}
+
+async fn pull_courier(
+    wallet: &mut WalletService,
+    mut each: impl FnMut(&WalletService, &Receipts),
+) -> Result<Receipts, Error> {
+    let mut total: Option<Receipts> = None;
+    let mut run = PullRun::default();
+    loop {
+        let receipts = wallet.receive(Origin::Courier).await?;
+        each(wallet, &receipts);
+        let next = run.after(&receipts);
+        let merged = match total.take() {
+            None => receipts,
+            Some(total) => merge_pulls(total, receipts),
+        };
+        let total = total.insert(merged);
+        // A courier that finished in this run was pulled to the end.
+        total.partial.retain(|p| !run.finished(&p.courier));
+        match next {
+            Next::Done => break,
+            Next::Stalled => {
+                for p in &total.partial {
+                    eprintln!(
+                        "warning: courier {} kept stopping this wallet's pulls (a rate limit, say); \
+                         the rest of its mailboxes were not pulled",
+                        p.courier
+                    );
+                }
+                break;
+            }
+            Next::Wait => {}
+        }
+        eprintln!(
+            "a courier limited how much this wallet pulls at once; \
+             waiting {} s to pull the rest",
+            LIST_REFILL_WAIT.as_secs()
+        );
+        tokio::time::sleep(LIST_REFILL_WAIT).await;
+    }
+    Ok(total.expect("the loop ends only after a pull kept in `total`"))
 }
 
 fn print_incoming(
@@ -2729,6 +2961,133 @@ fn parse_key(flag: &str, s: &str) -> anyhow::Result<XOnlyPublicKey> {
 mod tests {
     use super::*;
     use glass_wallet::request::PaymentRequest;
+    use glass_wallet::service::PartialPull;
+
+    fn partial(courier: &str, listed: usize) -> PartialPull {
+        PartialPull {
+            courier: courier.into(),
+            listed,
+            fetched: 0,
+        }
+    }
+
+    fn pulled(partial: Vec<PartialPull>, unreachable: &[&str]) -> Receipts {
+        Receipts {
+            partial,
+            unreachable: unreachable.iter().map(|u| u.to_string()).collect(),
+            ..Receipts::default()
+        }
+    }
+
+    /// A courier larger than its budget is pulled to its end over several
+    /// pulls, each moving it on; a courier refusing every pull stops the
+    /// run after the stalled waits.
+    #[test]
+    fn a_run_follows_one_courier_to_its_end_or_stops_when_stalled() {
+        let mut run = PullRun::default();
+        assert_eq!(run.after(&pulled(vec![partial("a", 512)], &[])), Next::Wait);
+        assert_eq!(run.after(&pulled(vec![partial("a", 256)], &[])), Next::Wait);
+        assert_eq!(run.after(&pulled(vec![], &[])), Next::Done);
+
+        let mut run = PullRun::default();
+        for _ in 0..LIST_STALLED_WAITS {
+            assert_eq!(run.after(&pulled(vec![partial("a", 0)], &[])), Next::Wait);
+        }
+        assert_eq!(
+            run.after(&pulled(vec![partial("a", 0)], &[])),
+            Next::Stalled
+        );
+    }
+
+    /// A courier unreachable on one pull stays unreachable while later
+    /// pulls do not pull it, and is cleared once one pulls it and finds it
+    /// reachable and finished; one unreachable on a later pull is added.
+    #[test]
+    fn merged_pulls_keep_an_outage_until_the_courier_is_checked() {
+        let names = |couriers: &[&str]| couriers.iter().map(|c| c.to_string()).collect();
+        let pull = |pulled_: &[&str], partial_: Vec<PartialPull>, unreachable: &[&str]| Receipts {
+            pulled: names(pulled_),
+            ..pulled(partial_, unreachable)
+        };
+        let first = pull(&["a", "b"], vec![partial("b", 0)], &["a"]);
+        // Going on with B only, which finishes: A was not checked.
+        let total = merge_pulls(first, pull(&["b"], vec![], &[]));
+        assert_eq!(total.unreachable, ["a"]);
+        assert!(total.partial.is_empty());
+        // Pulled again and unfinished: still not checked to its end.
+        let total = merge_pulls(total, pull(&["a"], vec![partial("a", 3)], &[]));
+        assert_eq!(total.unreachable, ["a"]);
+        // Pulled to its end: checked. B down on that pull is added.
+        let total = merge_pulls(total, pull(&["a", "b"], vec![], &["b"]));
+        assert_eq!(total.unreachable, ["b"]);
+        assert_eq!(total.pulled, ["a", "b"]);
+    }
+
+    /// A pull that gets further within one mailbox, fetching entries that
+    /// credit nothing, moves the run on as much as one listing mailboxes.
+    #[test]
+    fn fetching_within_a_mailbox_is_progress() {
+        let within = PartialPull {
+            fetched: 3,
+            ..partial("a", 0)
+        };
+        let mut run = PullRun::default();
+        for _ in 0..2 * LIST_STALLED_WAITS {
+            assert_eq!(run.after(&pulled(vec![within.clone()], &[])), Next::Wait);
+        }
+        assert_eq!(run.stalled, 0);
+        assert_eq!(run.after(&pulled(vec![], &[])), Next::Done);
+    }
+
+    /// A courier that finished in the run and starts over, listing partway
+    /// again, neither keeps the run going nor counts as progress: beside a
+    /// courier refusing every pull, the run stops after the stalled waits
+    /// though the first alternates between partial and complete pulls.
+    #[test]
+    fn a_finished_courier_starting_over_does_not_keep_the_run_going() {
+        let mut run = PullRun::default();
+        let mut pulls = 0;
+        let next = loop {
+            let a = if pulls % 2 == 0 {
+                vec![partial("a", 512)]
+            } else {
+                vec![]
+            };
+            pulls += 1;
+            let next = run.after(&pulled([a, vec![partial("b", 0)]].concat(), &[]));
+            if next != Next::Wait {
+                break next;
+            }
+            assert!(pulls < 100, "the run never ends");
+        };
+        assert_eq!(next, Next::Stalled);
+        assert!(run.finished("a") && !run.finished("b"));
+        // A's partial pull and its finishing moved the run on; then three
+        // stalled waits and the pull after them.
+        assert_eq!(pulls, 2 + LIST_STALLED_WAITS + 1);
+
+        // Once A finished, B alone holds the run up: B finishing ends it,
+        // whatever A does.
+        let mut run = PullRun::default();
+        run.after(&pulled(vec![partial("a", 512), partial("b", 0)], &[]));
+        run.after(&pulled(vec![partial("b", 0)], &[]));
+        assert_eq!(run.after(&pulled(vec![partial("a", 512)], &[])), Next::Done);
+    }
+
+    /// A courier left unfinished and then unreachable no longer holds the
+    /// run up, and has not finished.
+    #[test]
+    fn an_unreachable_courier_does_not_hold_the_run_up() {
+        let mut run = PullRun::default();
+        run.after(&pulled(vec![partial("a", 0), partial("b", 32)], &[]));
+        assert_eq!(
+            run.after(&pulled(vec![partial("b", 32)], &["a"])),
+            Next::Wait
+        );
+        assert!(!run.finished("a"));
+        assert_eq!(run.after(&pulled(vec![], &[])), Next::Done);
+        assert!(run.finished("b") && !run.finished("a"));
+    }
 
     #[test]
     fn bridges_compare_but_for_trailing_slashes() {
