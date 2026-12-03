@@ -2179,16 +2179,20 @@ by `glass faucet` under `/names`; [API](../API.md#names)), found at
 `Network::names` (`[wallet] names`, `--names`, the browser config's `names`).
 
 The browser also sends a confirmed list of up to 25 handles through
-`WalletService::tip_many`. It checks every confirmed route against the names
-service, verifies the total against the balance, and reserves distinct escrow
+`WalletService::tip_many`, each row a handle, its confirmed route and the
+positive amount that handle is tipped. It checks every confirmed route
+against the names service, verifies the sum of the rows' amounts against
+the balance, and reserves distinct escrow
 epochs within the wallet's available record slots. It then uses the ordinary
 multi-recipient payment flow. Each transfer's handle, the batch's random
 token and any escrow records are saved with the coins before publication.
 Each payment records the token with a digest of the list as confirmed
-(every row's handle, route and the address a direct tip pays, the amount,
-in order: `TipBatch`), and repeating a saved batch returns the original
-payment IDs only for that very list; a changed list under the same token
-is refused (`BadTipBatch`) before any ID is returned. The wallet's
+(every row's handle, route, the address a direct tip pays and the row's
+amount, in order: `TipBatch`), and repeating a saved batch returns the
+original payment IDs only for that very list: each recorded payment must
+match its row's handle and amount and carry the list's digest. A changed
+list under the same token, one row's amount included, is refused
+(`BadTipBatch`) before any ID is returned. The wallet's
 publication and delivery cycle finishes those transfers independently of
 the browser's saved review. A changed or refused route leaves the batch
 unpaid. The batch token is local wallet history metadata and does not enter

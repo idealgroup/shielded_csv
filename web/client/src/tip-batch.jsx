@@ -30,7 +30,7 @@ export function TipBatch({ names, onPaid, onActivity }) {
   const [ids, setIds] = useState([]);
   const [delivery, setDelivery] = useState([]);
   const { handles, invalid, overLimit } = parseTipList(text);
-  const total = tipBatchTotal(amount, handles.length);
+  const total = tipBatchTotal(handles.map(() => ({ amount })));
 
   useEffect(() => {
     let current = true;
@@ -38,7 +38,8 @@ export function TipBatch({ names, onPaid, onActivity }) {
       if (!current) return;
       if (draft) {
         setText(draft.recipients.map(({ handle }) => `@${handle}`).join("\n"));
-        setAmount(String(draft.amount));
+        const [first] = draft.recipients;
+        setAmount(draft.recipients.every((row) => row.amount === first.amount) ? String(first.amount) : "");
         setSaved(draft);
         setIds(ids);
         setDelivery(delivery);
@@ -72,10 +73,11 @@ export function TipBatch({ names, onPaid, onActivity }) {
           route: found.registered ? "registered" : "escrow",
           address: found.registered ? found.address : null,
           name: tipProfile(found, live[index]).name || "",
+          amount: Number(amount),
         });
       }
       const limits = await names.batchLimits();
-      setReview({ recipients, amount: Number(amount), limits });
+      setReview({ recipients, limits });
     } catch (e) {
       if (e?.namesCode === "key_changed") setKeyChanged(handle);
       setError(namesErrorMessage(e, handle));
@@ -104,7 +106,7 @@ export function TipBatch({ names, onPaid, onActivity }) {
     try {
       if (!draft) {
         const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
-        draft = { id, recipients: review.recipients, amount: review.amount };
+        draft = { id, recipients: review.recipients };
         await names.saveTipBatch(draft);
         setSaved(draft);
       }
@@ -178,7 +180,10 @@ export function TipBatch({ names, onPaid, onActivity }) {
   const shown = saved ?? review;
   const count = shown?.recipients.length;
   const claimable = shown?.recipients.filter(({ route }) => route === "escrow").length;
-  const reviewTotal = shown ? tipBatchTotal(shown.amount, count) : null;
+  const reviewTotal = shown ? tipBatchTotal(shown.recipients) : null;
+  // One amount for every recipient is shown once; mixed amounts per row.
+  const each = shown?.recipients.every((row) => row.amount === shown.recipients[0].amount)
+    ? shown.recipients[0].amount : null;
   const limitError = !saved && review && (reviewTotal > review.limits.balance
     ? "Your balance is too low for this list."
     : claimable > review.limits.escrows
@@ -215,10 +220,10 @@ export function TipBatch({ names, onPaid, onActivity }) {
         <>
           {ids.length > 0 && <p role="status">{count === 1 ? "The wallet created the tip." : `The wallet created all ${count} tips.`}</p>}
           <p className="font-semibold">{count} {count === 1 ? "recipient" : "recipients"} · {satsLabel(reviewTotal)} total</p>
-          <p>{satsLabel(shown.amount)} per person · {count - claimable} direct · {claimable} claimable</p>
+          <p>{each !== null ? `${satsLabel(each)} per person · ` : ""}{count - claimable} direct · {claimable} claimable</p>
           {claimable > 0 && <p>Recipients can claim escrowed tips by signing in with X. You can take a tip back while it remains unclaimed.</p>}
           <ul aria-label="Tip routes" className="max-h-44 divide-y divide-black/20 overflow-y-auto dark:divide-white/20">
-            {shown.recipients.map(({ handle, route, address, name }, index) => (
+            {shown.recipients.map(({ handle, route, address, name, amount: sats }, index) => (
               <li key={handle} className="flex justify-between gap-3 py-1.5">
                 <span className="min-w-0 break-words">
                   @{handle}{name ? ` · ${name}` : ""}
@@ -227,7 +232,7 @@ export function TipBatch({ names, onPaid, onActivity }) {
                     {address.slice(0, 8)}…{address.slice(-8)}
                   </span>}
                 </span>
-                <span className="shrink-0">{route === "registered" ? "Direct" : "Claimable"}</span>
+                <span className="shrink-0">{each === null ? `${satsLabel(sats)} · ` : ""}{route === "registered" ? "Direct" : "Claimable"}</span>
               </li>
             ))}
           </ul>

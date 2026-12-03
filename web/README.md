@@ -236,7 +236,8 @@ Where `client/network.json` names a `names` service (`<faucet URL>/names`, the [
 separated by spaces, commas or new lines, and enter one whole-sat amount per person.
 The app deduplicates handles case-insensitively and blocks review until malformed entries
 are fixed or removed. Review shows every direct or claimable route, the recipient count and
-the total. The wallet rechecks the confirmed routes, balance and its available escrow
+the total, the sum of the recipients' amounts (a list whose amounts differ shows each row's
+amount in place of the amount per person). The wallet rechecks the confirmed routes, balance and its available escrow
 slots before creating the batch. If a route changes, edit and review the list before confirming
 again. This feature requires Web Locks to coordinate sends across tabs.
 

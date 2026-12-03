@@ -645,14 +645,15 @@ impl WalletService {
             .collect()
     }
 
-    /// Pay a confirmed list on one sigil. Retrying the same batch returns its
-    /// original IDs, and ordinary wallet publication and delivery finish the
-    /// saved payments. Every route is checked before any batch coin is made.
+    /// Pay a confirmed list on one sigil: each row a handle, its confirmed
+    /// route and the amount that handle is tipped. Retrying the same batch
+    /// returns its original IDs, and ordinary wallet publication and
+    /// delivery finish the saved payments. Every route is checked before any
+    /// batch coin is made.
     pub async fn tip_many(
         &mut self,
         batch: [u8; 16],
-        recipients: Vec<(String, ConfirmedRoute)>,
-        amount: Value,
+        recipients: Vec<(String, ConfirmedRoute, Value)>,
     ) -> Result<Vec<u64>, Error> {
         if recipients.is_empty() || recipients.len() > MAX_TIP_RECIPIENTS {
             return Err(Error::BadTipBatch("expected 1 to 25 recipients"));
@@ -660,34 +661,37 @@ impl WalletService {
         let mut seen = std::collections::HashSet::new();
         let recipients = recipients
             .into_iter()
-            .map(|(handle, route)| {
+            .map(|(handle, route, amount)| {
                 let handle = Self::handle(&handle)?;
                 if !seen.insert(handle.clone()) {
                     return Err(Error::BadTipBatch("duplicate handle"));
                 }
-                Ok((handle, route))
+                if amount.0 == 0 {
+                    return Err(Error::BadTipBatch("tip amount must be positive"));
+                }
+                Ok((handle, route, amount))
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        if amount.0 == 0 {
-            return Err(Error::BadTipBatch("tip amount must be positive"));
-        }
         self.save_settled().await?;
         let mark = crate::history::TipBatch {
             id: batch,
-            list: tip_list_digest(batch, &recipients, amount),
+            list: tip_list_digest(batch, &recipients),
         };
         let ids = self.tip_batch_ids(batch);
         if !ids.is_empty() {
             // Only the very list the token was paid for: every row's handle,
-            // route and address, the amount and the order.
+            // route, address and amount, and the order.
             if ids.len() != recipients.len()
-                || !ids.iter().zip(&recipients).all(|(&id, (handle, _))| {
-                    self.transfer(id).is_some_and(|transfer| {
-                        transfer.tip.as_ref() == Some(handle)
-                            && transfer.amount == amount
-                            && transfer.tip_batch == Some(mark)
+                || !ids
+                    .iter()
+                    .zip(&recipients)
+                    .all(|(&id, (handle, _, amount))| {
+                        self.transfer(id).is_some_and(|transfer| {
+                            transfer.tip.as_ref() == Some(handle)
+                                && transfer.amount == *amount
+                                && transfer.tip_batch == Some(mark)
+                        })
                     })
-                })
             {
                 return Err(Error::BadTipBatch(
                     "this token already names another payment",
@@ -698,14 +702,14 @@ impl WalletService {
 
         let escrow_count = recipients
             .iter()
-            .filter(|(_, route)| *route == ConfirmedRoute::Escrow)
+            .filter(|(_, route, _)| *route == ConfirmedRoute::Escrow)
             .count();
         if escrow_count > self.escrow_capacity() {
             return Err(Error::EscrowsFull);
         }
-        let total = amount
-            .0
-            .checked_mul(recipients.len() as u64)
+        let total = recipients
+            .iter()
+            .try_fold(0u64, |total, (_, _, amount)| total.checked_add(amount.0))
             .ok_or(Error::Balance(BalanceError::Overflow))?;
         if Value(total) > self.wallet.balance() {
             return Err(Error::Balance(BalanceError::InsufficientBalance));
@@ -719,7 +723,7 @@ impl WalletService {
         let mut epoch = self.wallet.next_escrow_epoch();
         let mut payments = Vec::with_capacity(recipients.len());
         let mut tips = Vec::with_capacity(recipients.len());
-        for (handle, confirmed) in &recipients {
+        for (handle, confirmed, amount) in &recipients {
             let resolved = self.resolve_handle(handle).await?;
             Self::check_tip_route(handle, &resolved, *confirmed)?;
             let (request, escrow) = match resolved {
@@ -736,7 +740,7 @@ impl WalletService {
                     (request, Some(Box::new(escrow)))
                 }
             };
-            payments.push(Self::tip_recipient(request, amount));
+            payments.push(Self::tip_recipient(request, *amount));
             tips.push(Tipping {
                 handle,
                 escrow,
@@ -2339,17 +2343,12 @@ fn acknowledgements(credited: &[String]) -> std::slice::Chunks<'_, String> {
 
 /// The digest a tip list's payments record ([`crate::history::TipBatch`]):
 /// the token, then each row's handle (normalised), route (0 escrow, 1 a
-/// direct tip with the address it pays) and the amount, in order.
-fn tip_list_digest(
-    batch: [u8; 16],
-    recipients: &[(String, ConfirmedRoute)],
-    amount: Value,
-) -> [u8; 32] {
+/// direct tip with the address it pays) and amount, in order.
+fn tip_list_digest(batch: [u8; 16], recipients: &[(String, ConfirmedRoute, Value)]) -> [u8; 32] {
     let mut bytes = b"glass tip list".to_vec();
     bytes.extend_from_slice(&batch);
-    bytes.extend_from_slice(&amount.0.to_le_bytes());
     bytes.extend_from_slice(&(recipients.len() as u64).to_le_bytes());
-    for (handle, route) in recipients {
+    for (handle, route, amount) in recipients {
         bytes.extend_from_slice(&(handle.len() as u64).to_le_bytes());
         bytes.extend_from_slice(handle.as_bytes());
         match route {
@@ -2359,6 +2358,7 @@ fn tip_list_digest(
                 bytes.extend_from_slice(&address.to_bytes());
             }
         }
+        bytes.extend_from_slice(&amount.0.to_le_bytes());
     }
     glass_core::hash::hash(glass_core::hash::Untagged, &[&bytes])
 }
