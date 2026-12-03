@@ -52,7 +52,7 @@ import { Collapse, FADE, Fade, IN, OUT, SPRING, Swap } from "./motion.jsx";
 import { claimWithdrawals, createWithdrawalTokens, isPostAddress, ADDRESS_USED_WARNING, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
 import { LIGHTNING_CHECK_MS, isLightningInvoice, lightningAddress, lightningAddressRange, lightningLabel, lightningMemo, lightningRefusal, openLightning } from "./lightning.js";
 import { routeReceived } from "./received-notice.js";
-import { ActivityLayout, Balance, BackupWordsButton, BoxFrame, CARD_AMOUNT_SIZE, CLOSE_ICON, EXPLORE_ICON, EmptyState, ExplorerLink, FlatClose, HISTORY_ICON, NoTransactions, PERSON_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WalletHome, formatBtc, pickFile, useBox, useFit } from "./shell.jsx";
+import { ActivityLayout, Balance, BackupWordsButton, BoxFrame, CARD_AMOUNT_SIZE, CLOSE_ICON, EXPLORE_ICON, EmptyState, FlatClose, HISTORY_ICON, NoTransactions, PERSON_ICON, SCAN_ICON, TEXT_ACTION, TextAction, WalletFrame, WalletHome, formatBtc, pickFile, useBox, useFit } from "./shell.jsx";
 
 const CardActionHost = createContext(null);
 const MyCardOpen = createContext(false);
@@ -611,7 +611,7 @@ const ACTIVITY_FILTERS = [
   { value: "requests", label: "Requests", empty: "No requests yet" },
 ];
 
-// The filter row above Activity's list.
+// The filter row under Home's Activity heading, above the history.
 function ActivityFilter({ value, onChange }) {
   return (
     <div className="shrink-0 pb-2">
@@ -647,9 +647,9 @@ function trackReceivedTransfers(transfers, seen) {
 // Something that happened while Request or Send was open (a payment came in,
 // a contact asked, the faucet's page opened): the first row of the list card
 // on show, which opens to make room and closes as it goes, and goes by
-// itself. A view with no list card has it float over the
+// itself. A view with no list card (Home among them) has it float over the
 // bottom of the pane instead, taking the taps only on itself. With `onOpen`
-// a tap opens Activity.
+// a tap opens Home, where the history is.
 const NoticeContext = createContext({ message: null, claim: () => () => {} });
 
 // A list card's slot for the notice: it says where one belongs, and the
@@ -660,7 +660,8 @@ function CardNotice() {
   return <CardMessage message={message} />;
 }
 
-function ReceivedNotice({ text, onOpen, onDismiss, inline = false }) {
+// `overBar`: on Home, it floats clear of the bottom bar.
+function ReceivedNotice({ text, onOpen, onDismiss, inline = false, overBar = false }) {
   const reduced = useReducedMotion();
   const slide = reduced || inline ? 0 : 12;
   const body = (
@@ -676,7 +677,7 @@ function ReceivedNotice({ text, onOpen, onDismiss, inline = false }) {
       exit={{ opacity: 0, y: slide }}
       transition={SPRING}
       role="status"
-      className={`flex items-center rounded-[11px] border border-black bg-white shadow-[0_4px_10px_-8px_rgba(28,25,23,0.45)] dark:border-white dark:bg-black ${inline ? "" : "absolute inset-x-0 bottom-4 z-30"}`}
+      className={`flex items-center rounded-[11px] border border-black bg-white shadow-[0_4px_10px_-8px_rgba(28,25,23,0.45)] dark:border-white dark:bg-black ${inline ? "" : `absolute inset-x-0 z-30 ${overBar ? "bottom-[84px]" : "bottom-4"}`}`}
     >
       {onOpen ? (
         <button type="button" onClick={onOpen} aria-label={`${text}. Open Activity`} className="flex min-w-0 flex-1 items-center gap-2.5 p-2.5 text-left text-[14px] font-medium">
@@ -962,7 +963,6 @@ function TipAvatar({ src, size = 36, badge = false }) {
 
 const QR_ICON = "M200-400v-80h80v80h-80Zm-80-80v-80h80v80h-80Zm360-280v-80h80v80h-80ZM180-660h120v-120H180v120Zm-60 60v-240h240v240H120Zm60 420h120v-120H180v120Zm-60 60v-240h240v240H120Zm540-540h120v-120H660v120Zm-60 60v-240h240v240H600ZM360-400v-80h-80v-80h160v160h-80Zm40-200v-160h80v80h80v80H400Zm-190-90v-60h60v60h-60Zm0 480v-60h60v60h-60Zm480-480v-60h60v60h-60Zm-50 570v-120H520v-80h120v-120h80v120h120v80H720v120h-80Z";
 const SHARE_ICON = "M240-80q-33 0-56.5-23.5T160-160v-400q0-33 23.5-56.5T240-640h120v80H240v400h480v-400H600v-80h120q33 0 56.5 23.5T800-560v400q0 33-23.5 56.5T720-80H240Zm200-240v-447l-64 64-56-57 160-160 160 160-56 57-64-64v447h-80Z";
-const SCAN_ICON = "M80-680v-200h200v80H160v120H80Zm0 600v-200h80v120h120v80H80Zm600 0v-80h120v-120h80v200H680Zm120-600v-120H680v-80h200v200h-80ZM700-260h60v60h-60v-60Zm0-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm120-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm240-320v240H520v-240h240ZM440-440v240H200v-240h240Zm0-320v240H200v-240h240Zm-60 500v-120H260v120h120Zm0-320v-120H260v120h120Zm320 0v-120H580v120h120Z";
 const COPY_ICON = "M360-240q-33 0-56.5-23.5T280-320v-480q0-33 23.5-56.5T360-880h360q33 0 56.5 23.5T800-800v480q0 33-23.5 56.5T720-240H360Zm0-80h360v-480H360v480ZM200-80q-33 0-56.5-23.5T120-160v-560h80v560h440v80H200Zm160-240v-480 480Z";
 const RESEND_ICON = "M480-160q-134 0-227-93t-93-227q0-134 93-227t227-93q69 0 132 28.5T720-690v-110h80v280H520v-80h168q-32-56-87.5-88T480-720q-100 0-170 70t-70 170q0 100 70 170t170 70q77 0 139-44t87-116h84q-28 106-114 173t-196 67Z";
 const DELETE_ICON = "M280-120q-33 0-56.5-23.5T200-200v-520h-40v-80h200v-40h240v40h200v80h-40v520q0 33-23.5 56.5T680-120H280Zm400-600H280v520h400v-520ZM360-280h80v-360h-80v360Zm160 0h80v-360h-80v360ZM280-720v520-520Z";
@@ -1328,14 +1328,15 @@ function ScanButton({ onClick, compact = false }) {
   );
 }
 
-function Scanner({ close, onResult, onCancel, instruction, active = true }) {
+function Scanner({ close, onResult, onCancel, instruction, active = true, startOnMount = false }) {
   const video = useRef(null);
   const result = useRef(onResult);
   result.current = onResult;
   const visible = useIsPresent();
   const cardOpen = useContext(MyCardOpen);
   const present = active && visible && !cardOpen;
-  const [attempt, setAttempt] = useState(0);
+  // Home's Scan screen starts the camera as it opens.
+  const [attempt, setAttempt] = useState(startOnMount ? 1 : 0);
   const [error, setError] = useState("");
   const start = () => {
     setError("");
@@ -1772,7 +1773,7 @@ function MyCardView({ actions, onMessage }) {
   );
 }
 
-// What to do next, as a numbered list for the top section above the tab bar.
+// What to do next, as a numbered list for the top section.
 // A refusal in sentence case, unless it opens with an address or handle.
 const sentence = (text) => (/^[a-z]+(\s|$)/.test(text) ? text.charAt(0).toUpperCase() + text.slice(1) : text);
 
@@ -1859,7 +1860,7 @@ function undecideSendDraft(saved) {
 // to the page, their chips and amounts kept. A Bitcoin or Lightning destination is a withdrawal,
 // made on its own, and a new one shows a page saying it leaves the
 // private pool before its review. Scanning is for one recipient: the
-// scanner can use the footer above the tab bar, for Enter payment
+// scanner can use the frame's footer, for Enter payment
 // request, the editor for one request or a list.
 // Each opening starts afresh on Send to, or on what it was opened with; only
 // a failure's Review payments gives back the payments a refused send left
@@ -2707,8 +2708,9 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
 
   useEffect(() => {
     // A destination Send is opened with shows the page before a
-    // withdrawal's review, unless it is one being tried again.
-    if (start.address) resolve(start.address, { preserve: true, warn: !start.retried });
+    // withdrawal's review, unless it is one being tried again. One read by
+    // Home's scanner is read as Send's own scanner reads it.
+    if (start.address) resolve(start.address, start.scanned ? { scanned: true } : { preserve: true, warn: !start.retried });
     else if (padRestored) show(padRestored.at, padRestored.list);
     // Opened to unlock a waiting withdrawal: the post step at once, for the
     // wallet that answers.
@@ -5584,12 +5586,15 @@ function Switch({ on, onClick, label, fit, children }) {
   );
 }
 
-// `handles` supplies the linked X handles shown in Settings.
-function WalletSettings({ actions, acceptCards, onCourierChanged, handles = null }) {
+// `handles` supplies the linked X handles shown in Settings. `onPage` is
+// told the page on show ("settings", "backup", "courier"): the frame's ×
+// closes Settings from the first only, the others having their own.
+function WalletSettings({ actions, acceptCards, onCourierChanged, handles = null, onPage }) {
   const view = useWalletView();
   const [page, setPage] = useState({ name: "settings", view });
   const open = (name) => setPage({ name, view });
   const name = sameShown(page.view, view) ? page.name : "settings";
+  useLayoutEffect(() => { onPage?.(name); }, [name]);
   const [courier, setCourier] = useState(() => wallet.courier());
   const [shareCard, setShareCard] = useState(null);
   useEffect(() => {
@@ -7467,13 +7472,13 @@ export function App() {
   // A contact Send's or Activity's contacts card asked: Request opens on the
   // pad for it, for this visit.
   const [requestContact, setRequestContact] = useState(null);
-  // The top section above the tab bar: Send puts the balance or the payments there.
+  // The frame's top section: Send puts the balance or the payments there.
   const [sendTop, setSendTop] = useState(null);
   // Request's top section: the amount it asks, which Request puts there.
   const [requestTop, setRequestTop] = useState(null);
   // Whether Send's card takes the top section's room too.
   const [sendFull, setSendFull] = useState(false);
-  // Send's scanner footer above the tab bar.
+  // Send's scanner footer, at the bottom of the frame.
   const [sendFoot, setSendFoot] = useState(null);
   const [sendHasFoot, setSendHasFoot] = useState(false);
   const [failure, setFailure] = useState(null);
@@ -7756,7 +7761,7 @@ export function App() {
     requestOpening.current++;
     setSendStart((prev) => ({ address: "", key: prev.key + 1 }));
     flowOrigins.current = { send: "home", request: "home" };
-    showTab(currentTab.current === "home" ? "home" : "activity");
+    showTab("home");
     setFailure(null);
     setMetadataFailures({});
     // The claim and everything it offers (its Retry, Link, a code from a
@@ -7904,7 +7909,7 @@ export function App() {
       const next = { contacts: listed, introductions, requested: [...asking].reverse(), sent, received, addresses: known, mailboxPayments, view };
       // A request, a contact's or one an introduction carried, or an
       // introduction with none, not seen before: a notice, which leaves the
-      // tab as it is. A request's opens Activity's history, where it is. A
+      // screen as it is. A request's opens Home's history, where it is. A
       // contact's request is keyed by the wallet's id for it, one an
       // introduction carried by the introduction's mailbox and its hash, as
       // Activity's rows are: two senders may forward the same signed request.
@@ -7919,7 +7924,7 @@ export function App() {
         const text = requests.length === 1
           ? `${requests[0].fromName ?? "A contact"} requests ${requests[0].amount ? formatBtc(requests[0].amount) : "a payment"}`
           : requests.length ? `${requests.length} new payment requests` : fresh.length ? "New contact request" : null;
-        if (text && live.current.tab !== "activity") setNotice({ text, key: Date.now(), plain: !requests.length, kind: "requests" });
+        if (text && live.current.tab !== "home") setNotice({ text, key: Date.now(), plain: !requests.length, kind: "requests" });
       }
       seenMail.current = { owner, ids: mail };
       setBook((previous) => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
@@ -7946,7 +7951,8 @@ export function App() {
       // A payment being sent again has gone once nothing sent is pending.
       if (!history.some((t) => t.direction === "OUTGOING" && t.status === "PENDING")) setFailure((f) => (f?.resending ? null : f));
       // A payment to the request on screen ends it: show it arriving in
-      // Activity. Any other arrival leaves the tab and shows a notice.
+      // Home's history. Any other arrival leaves the screen as it is and
+      // shows a notice.
       const fresh = trackReceivedTransfers(history, seen);
       if (fresh.length) {
         const { tab: at, requestView, nameOf: nameNow } = live.current;
@@ -8688,13 +8694,14 @@ export function App() {
   // confirmed as (`reviewed`), and whether its request must still be open
   // (`requireUnpaid`, a request paid from its Activity row), and whether
   // it is a withdrawal or Lightning payment tried again (`retried`), whose
-  // review opens without the page before it.
+  // review opens without the page before it. `scanned`: `address` was read
+  // by Home's scanner, and Send reads it as its own scanner's.
   const openSend = useCallback((address = "", amount = 0, queued = null, choices = {}) => {
     if (queued && removedQueued.current.has(queued)) return;
     // Remove only retired queue items: the other scheduled payments and
     // the selected survivor keep their place in Send.
     sendDraft.current.current = filterSendDraft(sendDraft.current.current, (p) => !p.queued || !removedQueued.current.has(p.queued));
-    setSendStart((prev) => ({ address, amount, queued, retried: choices.retried === true, tell: choices.tell ?? null, attach: choices.attach ?? null, reviewed: choices.reviewed ?? null, requireUnpaid: choices.requireUnpaid === true, listed: choices.listed ?? null, draft: choices.draft === true, key: prev.key + 1 }));
+    setSendStart((prev) => ({ address, amount, queued, retried: choices.retried === true, tell: choices.tell ?? null, attach: choices.attach ?? null, reviewed: choices.reviewed ?? null, requireUnpaid: choices.requireUnpaid === true, listed: choices.listed ?? null, draft: choices.draft === true, scanned: choices.scanned === true, key: prev.key + 1 }));
     if (currentTab.current !== "send") flowOrigins.current.send = currentTab.current;
     showTab("send");
   }, [showTab]);
@@ -8895,7 +8902,7 @@ export function App() {
   // Ask `contact` to pay: a request for `amount` (any, with 0) and `memo`,
   // signed on a fresh address and sent to them authenticated. They show it
   // under the contact until paid or cancelled there. With no contact, the
-  // ask is over: back to Activity.
+  // ask is over: back to Home.
   // The contact's id is the book's that listed it, and the request is sent
   // by that book's wallet (`contact.view`): never another's contact of
   // that id.
@@ -9663,10 +9670,14 @@ export function App() {
     return giftUrl(secret);
   };
 
-  // Taps on the prerendered screens before the app took over (index.html).
+  // Taps on the prerendered Home before the app took over (index.html),
+  // by the button's label.
   useEffect(() => {
-    const early = TABS.find((t) => t.label === globalThis.__earlyTab || (t.value === "activity" && globalThis.__earlyTab === "View activity"));
-    if (early) selectTab(early.value);
+    const early = globalThis.__earlyTab;
+    if (early === "Send") openSend();
+    else if (early === "Request") openRequest();
+    else if (early === "Scan a QR code") openScan();
+    else if (early === "Contacts" || early === "Settings") selectTab(early.toLowerCase());
   }, []);
 
   // Report cleanup failures while retries remain limited to obsolete flat
@@ -9758,25 +9769,27 @@ export function App() {
     setScreen("wallet");
   };
 
-  // What Activity's card shows, kept for the view it was opened under: the
-  // backup words and a contact's page are that wallet's, so another wallet
-  // installed starts at its history.
+  // The full screens opened from Home's history or a notice (the "activity"
+  // tab): unlocking withdrawals, adding a payer as a contact, the backup
+  // words. Each is kept for the view it was opened under, as it is that
+  // wallet's; "history" means none, which is Home, so another wallet
+  // installed starts there.
   const [activityShown, setActivityShown] = useState(() => ({ panel: "history", wallet: walletView }));
   const activityView = sameShown(activityShown.wallet, walletView) ? activityShown.panel : "history";
   // `payment`: for the "unlock" panel, the waiting withdrawal it unlocks,
   // whose bridge's gate the post's tokens are claimed under.
   const setActivityView = (panel, payment = null) => setActivityShown({ panel, wallet: walletView, payment });
-  // Activity's filter (`ActivityFilter`), kept while the page is open, so it
-  // survives a change of tab; a reload starts at All.
+  // The history's filter (`ActivityFilter`), kept while the page is open,
+  // so it survives a visit to another screen; a reload starts at All.
   const [activityFilter, setActivityFilter] = useState("all");
-  // Activity opened to show an entry of `kind` (`activityKind`; null where
-  // it may be any): a filter that hides it gives way to All.
+  // Home opened to show an entry of `kind` (`activityKind`; null where it
+  // may be any) in its history: a filter that hides it gives way to All.
   const showActivity = (kind = null) => {
     setActivityFilter((now) => (now === kind ? now : "all"));
-    showTab("activity");
+    goHome();
   };
-  // The backup words, in Activity's card, as Hold for backup shows them:
-  // what a claim's tips ask for once they are in.
+  // The backup words, on a screen of their own, as Hold for backup shows
+  // them: what a claim's tips ask for once they are in.
   const showBackup = () => {
     setBackupAsked(true);
     setActivityView("backup");
@@ -9798,38 +9811,83 @@ export function App() {
   const activityBackup = activityView === "backup";
   const courierChanged = async () => { await changeCourier(); showRequest(null); };
 
+  // Home's top row opens Contacts and Settings, at their first page.
   const selectTab = (next) => {
-    if (next === "request") openRequest();
-    else if (next === "send") openSend();
-    else {
+    setSettingsPage("settings");
+    setActivityView("history");
+    people.setPanel({ view: "list" });
+    showTab(next);
+  };
+  const goHome = () => {
+    setActivityView("history");
+    showTab("home");
+  };
+  // The screen on show: the "activity" tab with no panel of its own left
+  // (its wallet replaced, or reset on the way back from Send) is Home.
+  const onScreen = tab === "activity" && activityView === "history" ? "home" : tab;
+
+  // The scan button's screen: the camera starts as it opens. A code that
+  // is neither a payment Send can make nor a contact card leaves a line
+  // saying so, and the scanner waits for Click to scan.
+  const [scan, setScan] = useState({ key: 0, start: true, message: "" });
+  const openScan = () => {
+    setScan((now) => ({ key: now.key + 1, start: true, message: "" }));
+    showTab("scan");
+  };
+  const scanned = async (value) => {
+    const normalized = normalizeScannedPayment(value);
+    const parsed = normalized ? await wallet.parseRequest(normalized).catch(() => null) : null;
+    const payable = !!parsed || !!giftFromLink(value)
+      || (!!NAMES && !!(handleFromInput(value) ?? tipFromLink(value, location.href)))
+      || (!!wallet.lightning?.available && !!(lightningAddress(normalized) || isLightningInvoice(normalized)))
+      || (!!wallet.withdrawals?.available && await wallet.withdrawals.isAddress(normalized).catch(() => false));
+    if (currentTab.current !== "scan") return;
+    if (parsed?.card) {
+      // Contacts' Add contact, with the card in its field.
       setActivityView("history");
-      people.setPanel({ view: "list" });
-      showTab(next);
+      people.setPanel({ view: "add", card: normalized });
+      showTab("contacts");
+    } else if (payable) {
+      // Send reads it as its own scanner would, and closes to Home.
+      openSend(value, 0, null, { scanned: true });
+      flowOrigins.current.send = "home";
+    } else {
+      setScan((now) => ({ key: now.key + 1, start: false, message: "Not a payment request or a contact card" }));
     }
   };
 
+  // The Settings page on show (`WalletSettings`' `onPage`).
+  const [settingsPage, setSettingsPage] = useState("settings");
   const nestedContact = people.panel.view !== "list";
   const closeContact = () => {
     people.setPanel({ view: "list" });
     if (tab === "activity") setActivityView("history");
   };
-  const close = tab === "send" || tab === "request"
-    ? { label: tab === "send" ? "Close Send" : "Close Request", onClick: () => {
-      const back = tab === "send" ? sendClose.current : requestClose.current;
+  // Contacts, Settings, the scanner and the unlock page, opened from Home,
+  // close back to it; a Settings page with its own × gets none from the
+  // frame.
+  const close = onScreen === "send" || onScreen === "request"
+    ? { label: onScreen === "send" ? "Close Send" : "Close Request", onClick: () => {
+      const back = onScreen === "send" ? sendClose.current : requestClose.current;
       if (back) {
         back();
         return;
       }
-      const origin = flowOrigins.current[tab];
-      flowOrigins.current[tab] = "home";
+      const origin = flowOrigins.current[onScreen];
+      flowOrigins.current[onScreen] = "home";
       showTab(origin);
     } }
-    : tab === "activity" && activityBackup
+    : onScreen === "activity" && activityBackup
       ? { label: "Close the backup words", onClick: () => setActivityView("history") }
-      : (tab === "contacts" && nestedContact) || (tab === "activity" && activityView === "contacts")
-        ? { label: "Close contact details", onClick: closeContact } : null;
+      : (onScreen === "contacts" && nestedContact) || (onScreen === "activity" && activityView === "contacts")
+        ? { label: "Close contact details", onClick: closeContact }
+      : onScreen === "contacts" ? { label: "Close Contacts", onClick: goHome }
+      : onScreen === "settings" ? (settingsPage === "settings" ? { label: "Close Settings", onClick: goHome } : null)
+      : onScreen === "scan" ? { label: "Close scanner", onClick: goHome }
+      : onScreen === "activity" ? { label: "Close", onClick: goHome }
+      : null;
 
-  // Activity shows one banner at a time: the newest raised takes the place
+  // Home shows one banner at a time: the newest raised takes the place
   // of the one on show, which shows again once the newer one is gone, so no
   // recovery action is lost behind another notice. Of several raised in one
   // go, the first listed here shows first.
@@ -9960,7 +10018,7 @@ export function App() {
   const picked = bannerPick && bannerPick.raises === bannerRaises.current ? turns.find((b) => String(b.key) === bannerPick.key) : null;
   const banner = picked ?? turns[0] ?? null;
   const bannerBody = useRef(null);
-  const showBanner = tab === "home" || (tab === "activity" && activityView === "history");
+  const showBanner = onScreen === "home";
   const visibleBannerKey = showBanner ? banner?.key : null;
   useLayoutEffect(() => {
     if (bannerBody.current) bannerBody.current.scrollTop = 0;
@@ -9973,7 +10031,7 @@ export function App() {
 
   // Wait for Send's footer so the notice does not cover its confirmation.
   const shownNotice = notice && (tab === "send" ? sendHasFoot : tab === "request" || notice.anywhere) ? notice : null;
-  const noticeMessage = shownNotice && { key: shownNotice.key, text: shownNotice.text, onOpen: shownNotice.plain ? undefined : () => { setNotice(null); setActivityView("history"); showActivity(shownNotice.kind); }, onDismiss: () => setNotice(null) };
+  const noticeMessage = shownNotice && { key: shownNotice.key, text: shownNotice.text, onOpen: shownNotice.plain ? undefined : () => { setNotice(null); showActivity(shownNotice.kind); }, onDismiss: () => setNotice(null) };
   // The banner takes space in the frame above the card; one opened tall
   // scrolls there so the Activity rows and footer still have room.
   const cardOpen = !!cardOwner && sameShown(cardOwner.view, walletView);
@@ -9998,12 +10056,11 @@ export function App() {
       onGift={sendGift}
       gifts={gifts}
       onTakeBackGift={(entry, view) => {
-        setActivityView("history");
         showActivity("sent");
         takeBackGift(entry, view);
       }}
       onGiftLink={takeGift}
-      onDone={() => { setActivityView("history"); showActivity("sent"); }}
+      onDone={() => showActivity("sent")}
       onUnlocked={claimAfterUnlock}
       tipped={tipped}
       profiles={xProfiles}
@@ -10033,12 +10090,14 @@ export function App() {
     </div>
   );
   const haveHistory = Boolean(transfers.length || shownQueued.length || gifts.length || requests.length || contactRequests.rows.length || introduced.length);
-  const renderHistory = (compact = false) => (
+  const renderHistory = () => (
     <History
-      compact={compact}
       filter={activityFilter}
       transfers={shownTransfers}
-      onUnlockWithdrawals={(tx) => setActivityView("unlock", tx.id)}
+      onUnlockWithdrawals={(tx) => {
+        setActivityView("unlock", tx.id);
+        showTab("activity");
+      }}
       queued={shownQueued}
       gifts={gifts}
       giftFunding={giftFunding}
@@ -10067,6 +10126,7 @@ export function App() {
       onAddContact={(card) => {
         setActivityView("contacts");
         people.setPanel({ view: "add", card });
+        showTab("activity");
       }}
       // A request paid from its row must still be open when the wallet pays it.
       // Where it was listed goes with it (`listed`): that listing must still hold it.
@@ -10180,38 +10240,44 @@ export function App() {
             <MyCardOpen.Provider value={cardOpen}>
             <WalletFrame
               key={walletFrameKey}
-              tab={tab}
-              viewKey={tab === "send" ? `send-${sendStart.key}` : tab}
-              onSelect={selectTab}
-              title={tab === "send" ? "Send" : tab === "request" ? "Request" : undefined}
+              viewKey={onScreen === "send" ? `send-${sendStart.key}` : onScreen === "scan" ? `scan-${scan.key}` : onScreen}
+              title={{ send: "Send", request: "Request", scan: "Scan" }[onScreen]}
               close={close}
-              full={tab === "send" ? sendFull : tab !== "request"}
+              full={onScreen === "send" ? sendFull : onScreen !== "request"}
               foot={
-                tab === "send" && sendHasFoot ? (
+                onScreen === "send" && sendHasFoot ? (
                   <div ref={(el) => el && setSendFoot(el)} className="contents" />
                 ) : null
               }
-              top={(tab === "send" || tab === "request") &&
-                <div ref={tab === "send" ? setSendTop : setRequestTop} className="absolute inset-0" />
+              top={(onScreen === "send" || onScreen === "request") &&
+                <div ref={onScreen === "send" ? setSendTop : setRequestTop} className="absolute inset-0" />
               }
             >
               <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
                 <AnimatePresence initial={false}>
-                  {/* A view with no list card has the notice float over its foot. */}
+                  {/* A view with no list card has the notice float over its
+                      foot; on Home, over the bottom bar and its scan button. */}
                   {shownNotice && !noticeCards && (
-                    <ReceivedNotice key={shownNotice.key} text={shownNotice.text} onOpen={noticeMessage.onOpen} onDismiss={noticeMessage.onDismiss} />
+                    <ReceivedNotice key={shownNotice.key} text={shownNotice.text} onOpen={noticeMessage.onOpen} onDismiss={noticeMessage.onDismiss} overBar={onScreen === "home"} />
                   )}
                 </AnimatePresence>
                 <div className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto">
-                  {tab === "home" && (
+                  {onScreen === "home" && (
                     <WalletHome balance={balance} balanceRead={balanceRead} usd={formatUsd(balance, price)}
-                      onSend={() => openSend()} onReceive={() => openRequest()} onActivity={() => selectTab("activity")}
+                      onContacts={() => selectTab("contacts")} onSettings={() => selectTab("settings")}
+                      onSend={() => openSend()} onScan={openScan} onRequest={() => openRequest()}
                       onGetCoins={wallet.FAUCET ? openFaucet : undefined}
-                      activity={haveHistory ? renderHistory(true) : null} banner={renderBanner()}>
-                      <CardNotice />
-                    </WalletHome>
+                      banner={renderBanner()}
+                      filter={haveHistory && <ActivityFilter value={activityFilter} onChange={setActivityFilter} />}
+                      activity={
+                        <AnimatePresence initial={false} mode="wait">
+                          <motion.div key={haveHistory ? "history" : "empty"} {...FADE}>
+                            {haveHistory ? renderHistory() : <NoTransactions />}
+                          </motion.div>
+                        </AnimatePresence>
+                      } />
                   )}
-                  {tab === "contacts" && (
+                  {onScreen === "contacts" && (
                     <BoxFrame flat view="contacts">
                       {!nestedContact && <header className="mb-4 shrink-0">
                         <h1 className="pb-4 text-xl font-bold">Contacts</h1>
@@ -10229,45 +10295,35 @@ export function App() {
                       {renderContacts(false)}
                     </BoxFrame>
                   )}
-                  {tab === "settings" && (
+                  {onScreen === "settings" && (
                     <BoxFrame flat view="settings">
                       <h1 className="shrink-0 pb-4 text-xl font-bold">Settings</h1>
-                      <WalletSettings actions={contactActions} acceptCards={acceptCards} onCourierChanged={courierChanged} handles={settingsName} />
+                      <WalletSettings actions={contactActions} acceptCards={acceptCards} onCourierChanged={courierChanged} handles={settingsName} onPage={setSettingsPage} />
                     </BoxFrame>
                   )}
-                  {tab === "activity" && (
+                  {onScreen === "scan" && (
+                    <div className="flex min-h-0 flex-1 flex-col items-center">
+                      {/* The camera's square sits at the top of the screen,
+                          with what to point it at directly under it. */}
+                      <div className="mt-3 flex aspect-square w-full max-w-[280px] shrink-0 flex-col">
+                        <Scanner key={scan.key} startOnMount={scan.start} onResult={scanned} />
+                      </div>
+                      <p className="mt-3 shrink-0 px-8 text-center text-[14px]">Point the camera at a payment request or a contact card</p>
+                      <p role="status" className="mt-2 min-h-5 shrink-0 px-3 text-center text-[14px]">{scan.message}</p>
+                    </div>
+                  )}
+                  {onScreen === "activity" && (
                     <div className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden">
-                    {activityView === "history" && <header className="flex shrink-0 items-center justify-between pb-2">
-                      <h1 className="text-xl font-bold">Activity</h1>
-                      <ExplorerLink />
-                    </header>}
-                    {activityView === "history" && renderBanner()}
                     <BoxFrame flat view={activityView}>
                     {activityView === "unlock" ? renderSend(true) : activityView === "contacts" ? (
                       renderContacts()
-                    ) : activityBackup ? (
-                      <ActivityLayout history={<BackupWords />} />
                     ) : (
-                    <ActivityLayout
-                      filter={haveHistory && <ActivityFilter value={activityFilter} onChange={setActivityFilter} />}
-                      message={<CardNotice />}
-                      history={
-                        <AnimatePresence initial={false} mode="wait">
-                          <motion.div key={haveHistory ? "history" : "empty"} {...FADE}>
-                            {haveHistory ? (
-                              renderHistory()
-                            ) : (
-                              <NoTransactions />
-                            )}
-                          </motion.div>
-                        </AnimatePresence>
-                      }
-                    />
+                      <ActivityLayout history={<BackupWords />} />
                     )}
                     </BoxFrame>
                     </div>
                   )}
-                  {tab === "request" && (
+                  {onScreen === "request" && (
                     <RequestPanel
                       request={requestCheck ? request : ""}
                       checked={requestCheck}
@@ -10286,7 +10342,7 @@ export function App() {
                       closeRef={requestClose}
                     />
                   )}
-                  {tab === "send" && renderSend(false)}
+                  {onScreen === "send" && renderSend(false)}
                 </div>
               </div>
             </WalletFrame>

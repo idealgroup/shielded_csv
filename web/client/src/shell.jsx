@@ -7,14 +7,14 @@ import { PressDepth } from "./components/interior/press-depth";
 import { ValueFlash } from "./components/interior/value-flash";
 import { Fade, IN, Swap } from "./motion.jsx";
 
-export const TABS = [
-  { value: "home", label: "Home", icon: "m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1Z" },
-  { value: "activity", label: "Activity", icon: "M3 12h4l3-7 4 14 3-7h4" },
-  { value: "contacts", label: "Contacts", icon: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m20 0v-2a4 4 0 0 0-3-4m-3-12a4 4 0 0 1 0 8M13 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z" },
-  { value: "settings", label: "Settings", icon: "M4 7h16M4 17h16M9 4v6m6 4v6" },
-  { value: "request", label: "Request" },
-  { value: "send", label: "Send" },
-];
+// Home's top row: Contacts at the left, Settings at the right, drawn on
+// a 24-unit grid as strokes.
+const CONTACTS_ICON = "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m20 0v-2a4 4 0 0 0-3-4m-3-12a4 4 0 0 1 0 8M13 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z";
+const SETTINGS_ICON = "M4 7h16M4 17h16M9 4v6m6 4v6";
+
+// A QR code in a viewfinder: Home's scan button, and Send's and Add
+// contact's scanners.
+export const SCAN_ICON = "M80-680v-200h200v80H160v120H80Zm0 600v-200h80v120h120v80H80Zm600 0v-80h120v-120h80v200H680Zm120-600v-120H680v-80h200v200h-80ZM700-260h60v60h-60v-60Zm0-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm120-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm240-320v240H520v-240h240ZM440-440v240H200v-240h240Zm0-320v240H200v-240h240Zm-60 500v-120H260v120h120Zm0-320v-120H260v120h120Zm320 0v-120H580v120h120Z";
 
 export function formatDigits(amount) {
   return Number(amount).toLocaleString("en-US").replace(/,/g, "\u2009");
@@ -49,29 +49,32 @@ export function formatBtc(amount) {
 }
 
 // The frame's height on the smallest phone it is made for, and what its width
-// may be at most for the height it gets: one width rules the page (the tab
+// may be at most for the height it gets: one width rules the page (Home's
 // bar, Request's card, the lists, the pads), so on a screen too short for the
 // frame it narrows as a whole, Request's code with it, rather than scrolling.
 // A taller screen gives the extra height to the pane. The
 // card takes the frame's height less the buttons' top (20 px), the foot
-// row, the tab bar and the gaps (108 px), and holds its code under a notch
-// of 52 px with 8 px of padding each way: a frame `h` tall fits a code of
-// `h - 178` a side, in a card 18 px wider.
+// row and the gaps (55 px), and holds its code under a notch of 52 px with
+// 8 px of padding each way: a frame `h` tall fits a code of `h - 125` a
+// side, in a card 18 px wider.
 const FRAME_HEIGHT = 524;
-const widthFor = (height) => Math.min(364, Math.max(260, height - 160));
+const widthFor = (height) => Math.min(364, Math.max(260, height - 107));
 
-// Escape presses the close button on show: the innermost one (the last in
-// the page) that is enabled, visible and not under an inert parent, so a
-// panel's own × goes before the frame's. A modal dialog, an open popover and
-// a hold in progress take Escape themselves.
+// The close button on show: the innermost one (the last in the page) that
+// is enabled, visible and not under an inert parent, so a panel's own ×
+// goes before the frame's.
+const innermostClose = () => [...document.querySelectorAll("[data-esc-close] button:not(:disabled)")]
+  .filter((el) => el.getClientRects().length > 0 && !el.closest("[inert]"))
+  .at(-1);
+
+// Escape presses the innermost close button. A modal dialog, an open
+// popover and a hold in progress take Escape themselves.
 function useEscapeToClose() {
   useEffect(() => {
     const onKey = (event) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.repeat) return;
       if (document.querySelector('[aria-modal="true"]')) return;
-      const button = [...document.querySelectorAll("[data-esc-close] button:not(:disabled)")]
-        .filter((el) => el.getClientRects().length > 0 && !el.closest("[inert]"))
-        .at(-1);
+      const button = innermostClose();
       if (!button) return;
       event.preventDefault();
       button.click();
@@ -81,13 +84,14 @@ function useEscapeToClose() {
   }, []);
 }
 
-export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, foot, full = false, children }) {
+export function WalletFrame({ viewKey, title, top, close, foot, full = false, children }) {
   useEscapeToClose();
   // The page never scrolls: the wallet fills the screen (up to 620 px, centred
   // beyond that), and what a taller screen adds goes to the pane, not to the
-  // padding above and below; the top section, the foot and the tab bar keep
-  // their sizes. The tab bar stays at the bottom while the top section,
-  // the pane and any actions in the foot change. A long pane scrolls inside.
+  // padding above and below; the top section and the foot keep their sizes.
+  // Each screen brings its own controls: Home its top row and bottom bar,
+  // every other screen its title and close button in the header. A long
+  // pane scrolls inside.
   // The full frame's width until it is measured, as the prerendered page has it.
   const [maxWidth, setMaxWidth] = useState(widthFor(FRAME_HEIGHT));
   const frame = useCallback((el) => {
@@ -101,8 +105,7 @@ export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, f
   return (
     <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
       <div ref={frame} style={{ maxWidth }} className="mx-auto flex h-full w-full max-h-[620px] min-h-0 flex-col">
-        {/* Keep the old screen's layout while it fades. The bottom
-            navigation stays available during the transition. */}
+        {/* Keep the old screen's layout while it fades. */}
         <AnimatePresence initial={false} mode="wait">
           <Fade key={viewKey} className="relative flex min-h-0 flex-1 flex-col">
             {(title || close) && (
@@ -125,20 +128,6 @@ export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, f
             </div>
           </Fade>
         </AnimatePresence>
-        <nav aria-label="Wallet" className="grid shrink-0 grid-cols-4 border-t border-black/15 pt-1 dark:border-white/20">
-          {TABS.filter((item) => item.icon).map(({ value, label, icon }) => (
-            <button
-              key={value}
-              type="button"
-              aria-current={tab === value ? "page" : undefined}
-              onClick={() => onSelect(value)}
-              className="flex min-h-12 flex-col items-center justify-center gap-1 rounded-md text-xs font-medium opacity-65 hover:opacity-100 focus-visible:outline-2 aria-[current=page]:font-bold aria-[current=page]:opacity-100"
-            >
-              <WalletIcon path={icon} className="size-5" />
-              {label}
-            </button>
-          ))}
-        </nav>
       </div>
     </main>
   );
@@ -222,8 +211,8 @@ export function Balance({ balance, usd, text, label = "Balance in ₿" }) {
 export const CARD_AMOUNT_SIZE = 36;
 
 // A card's frame. Inside a `BoxFrame` the card leaves it to the frame, which
-// stays put while what it holds changes (`view`): the history, the contacts,
-// the settings pages.
+// stays put while what it holds changes (`view`): the contacts, the settings
+// pages, the backup words.
 const BOX = "rounded-[12px] border border-black dark:border-white";
 const Framed = createContext(false);
 export const useBox = () => (useContext(Framed) ? "" : BOX);
@@ -241,14 +230,12 @@ export function BoxFrame({ view, flat = false, children }) {
   );
 }
 
-// The Activity pane scrolls its rows below its filter row and the message,
-// which stay put.
-export function ActivityLayout({ filter, message, history }) {
+// A card that scrolls what it holds (the backup words) below the message.
+export function ActivityLayout({ message, history }) {
   const box = useBox();
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${box}`}>
-        {filter}
         {message}
         <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">{history}</div>
       </div>
@@ -365,13 +352,13 @@ export function FlatClose({ label, onClick, disabled }) {
 }
 
 // Which currency Home's balance leads with, kept while the page is open so
-// it survives a change of tab; a reload starts in ₿ again.
+// it survives a visit to another screen; a reload starts in ₿ again.
 let homeLeadsWithUsd = false;
 
 // A tap on the figure swaps it with the line under it: ₿ over its dollar
 // value, or dollars over ₿. Without a price there is nothing to swap to.
 function HomeBalance({ balance, usd }) {
-  const figure = useFit(56);
+  const figure = useFit(48);
   const [leadsWithUsd, setLeadsWithUsd] = useState(homeLeadsWithUsd);
   const inUsd = leadsWithUsd && !!usd;
   const swap = () => {
@@ -379,29 +366,30 @@ function HomeBalance({ balance, usd }) {
     setLeadsWithUsd(!inUsd);
   };
   return (
-    <section className="flex flex-col items-center justify-center gap-1 py-4">
-      <h1 className="mb-4 text-sm font-semibold">Balance</h1>
+    <section className="flex flex-col items-center justify-center gap-1 pb-4 pt-5">
       <button type="button" onClick={swap} disabled={!usd || balance === null}
         aria-label={inUsd ? "Show the balance in ₿" : "Show the balance in $"}
-        className="flex max-w-full cursor-pointer flex-col items-center gap-1 rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-black disabled:cursor-default dark:focus-visible:ring-white">
+        className="flex w-full cursor-default flex-col items-center gap-1 rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-black dark:focus-visible:ring-white">
       {/* Hidden only until a wallet without a cached balance first opens. */}
-      {/* Match the arrow slot on the right to center the digits. */}
+      {/* The ₿ and the digits are one unit, centred over the line under
+          them: ValueFlash's arrow slot on the right is taken out of the
+          unit's width (the arrow shows beside it for a moment). */}
       <motion.div
         initial={false}
         animate={{ opacity: balance === null ? 0 : 1 }}
         transition={IN}
         aria-hidden={balance === null}
         ref={figure}
-        className="inline-flex items-center whitespace-nowrap text-[56px] leading-none"
+        className="inline-flex items-center whitespace-nowrap text-[48px] leading-none"
       >
         {inUsd ? (
           <span className="font-semibold tracking-tight">{usd}</span>
         ) : (
           <>
-            <span aria-hidden className="w-[calc(1em+0.375rem)] pr-[0.2em] text-right font-semibold tracking-tight">
+            <span aria-hidden className="pr-[0.2em] font-semibold tracking-tight">
               ₿
             </span>
-            <ValueFlash value={balance ?? 0} format={formatDigits} label="Balance in ₿" className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
+            <ValueFlash value={balance ?? 0} format={formatDigits} label="Balance in ₿" className="-mr-[calc(1em+0.375rem)] px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
           </>
         )}
       </motion.div>
@@ -419,47 +407,84 @@ function WalletIcon({ path, className }) {
   );
 }
 
-export function WalletHome({ balance, balanceRead, usd, onSend, onReceive, onGetCoins, onActivity, activity, banner, children }) {
+// A flat icon button in Home's top row, as `FlatClose` is in the others'.
+function TopButton({ label, path, onClick }) {
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="mx-auto w-full max-w-[320px] shrink-0">
-        <HomeBalance key={String(balanceRead)} balance={balance} usd={usd} />
-        <div className="grid grid-cols-2 gap-3 p-px">
-          <PressDepth depth={0} onClick={onSend} className="h-12! w-full rounded-xl! bg-black! text-sm! font-bold! text-white! dark:bg-white! dark:text-black!">
-            <WalletIcon path="M6 18 18 6M8 6h10v10" className="size-5" />
-            Send
-          </PressDepth>
-          <PressDepth depth={0} onClick={onReceive} className="h-12! w-full rounded-xl! text-sm! font-bold!">
-            <WalletIcon path="M18 6 6 18m0-10v10h10" className="size-5" />
-            Request
-          </PressDepth>
+    <PressDepth depth={0} aria-label={label} onClick={onClick} className="h-8! w-8! border-0! px-0!">
+      <WalletIcon path={path} className="size-5" />
+    </PressDepth>
+  );
+}
+
+// Home, the only screen with a bottom bar. The top row (Contacts, the
+// "Balance" label, Settings) and the bar (Send, the scan button,
+// Request) stay put; between them one region scrolls: the balance, Get
+// coins where the network has a faucet, the notice banner, then the
+// Activity heading, its filter (`filter`) and the whole history
+// (`activity`, or the empty state). The balance scrolls away with the list,
+// and the heading and filter stay at the top once they reach it.
+export function WalletHome({ balance, balanceRead, usd, onContacts, onSettings, onSend, onScan, onRequest, onGetCoins, filter, activity, banner }) {
+  return (
+    <div className="relative flex min-h-0 flex-1 flex-col">
+      <header className="grid h-8 shrink-0 grid-cols-[2rem_1fr_2rem] items-center">
+        <TopButton label="Contacts" path={CONTACTS_ICON} onClick={onContacts} />
+        <h1 className="text-center text-sm font-semibold">Balance</h1>
+        <TopButton label="Settings" path={SETTINGS_ICON} onClick={onSettings} />
+      </header>
+      <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto w-full max-w-[320px]">
+          <HomeBalance key={String(balanceRead)} balance={balance} usd={usd} />
         </div>
         {onGetCoins && (
-          <div className="mt-2 flex">
+          <div className="-mt-2 mb-2 flex">
             <GetCoinsLink onClick={onGetCoins} />
           </div>
         )}
-      </div>
-      <div className="no-scrollbar mt-4 min-h-0 flex-1 overflow-y-auto">
         {banner}
-        <section aria-label="Recent activity" className="mb-3 border-t border-black/15 pt-2 dark:border-white/20">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold">Recent activity</h2>
-            <PressDepth depth={0} onClick={onActivity} className={TEXT_ACTION}>
-              View activity
-            </PressDepth>
+        <section aria-label="Activity">
+          <div className="sticky top-0 z-10 bg-white dark:bg-black">
+            <div className="flex items-center justify-between gap-2 border-b border-black/15 py-1 dark:border-white/20">
+              <h2 className="text-sm font-semibold">Activity</h2>
+              <ExplorerLink />
+            </div>
+            {/* The history's filter (All, Sent, Received, Requests), in
+                the heading's sticky block, so both stay in view as the list
+                scrolls. */}
+            {filter && <div className="pt-2">{filter}</div>}
           </div>
-          {activity ?? <p className="py-3 text-[13px] opacity-70">No activity yet</p>}
+          {activity ?? <NoTransactions />}
         </section>
-        {children}
       </div>
+      {/* Laid out as a camera's controls: the scan button, a ring around a
+          disc, in the middle, and Send and Request as text either side. A
+          line above and a line below run the bar's width level with the
+          scan button's top and bottom; its ring in the page's colour
+          breaks each where it meets the button. */}
+      <nav aria-label="Wallet actions" className="relative mt-2 grid shrink-0 grid-cols-[1fr_auto_1fr] items-center">
+        <div aria-hidden className="pointer-events-none absolute inset-x-0 top-1/2 h-16 -translate-y-1/2 border-y border-black/15 dark:border-white/20" />
+        <PressDepth depth={0} onClick={onSend} wrapperClassName="mx-auto" className="h-11! flex-col! gap-0.5! border-0! px-4! pb-2! text-xs! font-bold!">
+          <WalletIcon path="M6 18 18 6M8 6h10v10" className="size-5" />
+          Send
+        </PressDepth>
+        <PressDepth depth={0} aria-label="Scan a QR code" onClick={onScan} wrapperClassName="relative rounded-full" className="size-16! rounded-full! border-[3px]! bg-white! p-[3px]! ring-[6px] ring-white dark:bg-black! dark:ring-black">
+          <span className="flex size-full items-center justify-center rounded-full border border-black dark:border-white">
+            <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-6">
+              <path d={SCAN_ICON} />
+            </svg>
+          </span>
+        </PressDepth>
+        <PressDepth depth={0} onClick={onRequest} wrapperClassName="mx-auto" className="h-11! flex-col! gap-0.5! border-0! px-4! pb-2! text-xs! font-bold!">
+          <WalletIcon path="M18 6 6 18m0-10v10h10" className="size-5" />
+          Request
+        </PressDepth>
+      </nav>
     </div>
   );
 }
 
 export function NewWalletShell({ balance }) {
   return (
-    <WalletFrame tab="home" full onSelect={() => {}}>
+    <WalletFrame viewKey="home" full>
       <WalletHome balance={balance} />
     </WalletFrame>
   );

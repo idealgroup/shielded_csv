@@ -43,14 +43,15 @@
         // Taps on the prerendered screens before the app takes over: Create
         // shows the new wallet's prerendered Home at once, unless Create
         // waits for the wallet server (a captcha, and no faucet: captcha.js),
-        // and the app carries on from the last tap when it takes over.
+        // and the app carries on from the last tap when it takes over. On
+        // Home a button is named by its label, or its text where it has none.
         document.getElementById("root").addEventListener("click", function (event) {
             var button = event.target.closest(".prerendered button");
             if (!button) return;
             var label = button.textContent.trim();
             var network = JSON.parse(document.getElementById("network").textContent);
-            if (this.querySelector(".prerendered nav[aria-label='Wallet']")) {
-                window.__earlyTab = label;
+            if (this.querySelector(".prerendered nav[aria-label='Wallet actions']")) {
+                window.__earlyTab = button.getAttribute("aria-label") || label;
             } else if (!window.__earlyTap) {
                 window.__earlyTap = label;
                 if (label === "Create new wallet" && !(network.captcha && !network.faucet)) {

@@ -1,7 +1,7 @@
 // What the tests' stand-in for client/src/shell.jsx adds for the text actions
 // and the shared card frame main.jsx takes from it.
 export const shellActions = (React) => ({
-  PERSON_ICON: "", SETTINGS_ICON: "", CLOSE_ICON: "",
+  PERSON_ICON: "", SETTINGS_ICON: "", CLOSE_ICON: "", SCAN_ICON: "",
   BackupWordsButton: ({ onClick }) => React.createElement("button", { onClick }, "Hold for backup"),
   FlatClose: ({ label, onClick, disabled }) => React.createElement("button", { "aria-label": label, onClick, disabled }),
   CARD_AMOUNT_SIZE: 36,

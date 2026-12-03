@@ -11,7 +11,7 @@ test("a payment to another address while Request shows its code does not switch,
   assert.equal(notice, "Received ₿ 5 from Bob");
 });
 
-test("a payment to the request on show switches to Activity", () => {
+test("a payment to the request on show switches to Home", () => {
   assert.deepEqual(routeReceived([pay("shown", 7)], code), { activity: true, notice: null });
 });
 
@@ -29,7 +29,7 @@ test("several arrivals make one notice with their total", () => {
   assert.equal(notice, "Received ₿ 1 005 in 2 payments");
 });
 
-test("on Activity nothing switches and nothing is announced", () => {
-  assert.deepEqual(routeReceived([pay("other")], { ...code, tab: "activity" }), { activity: false, notice: null });
+test("on Home, where the history is, nothing switches and nothing is announced", () => {
+  assert.deepEqual(routeReceived([pay("other")], { ...code, tab: "home" }), { activity: false, notice: null });
   assert.deepEqual(routeReceived([], code), { activity: false, notice: null });
 });

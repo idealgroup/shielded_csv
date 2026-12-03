@@ -274,7 +274,7 @@ body {
 }
 
 /* The shortest screens: the frame gives up half its outer padding and the
-   gaps around the top section and under the tab bar. */
+   gaps around the top section and above the foot row. */
 @media (max-height: 430px) {
     html { --wallet-frame-top-gap: 4px; }
     main:has(.wallet-frame-top) { padding-top: max(6px, env(safe-area-inset-top)); padding-bottom: max(6px, env(safe-area-inset-bottom)); }
