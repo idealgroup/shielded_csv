@@ -4791,13 +4791,26 @@ export function RequestPanel({ request, shown, checked = null, book, price, draf
   // from the left; with reduced motion they only fade.
   const reduced = useReducedMotion();
   const turn = reduced ? 0 : view === "pad" || view === "show" ? -1 : 1;
-  // The amount asked, centred in the top section, kept clear of the gear in
-  // its corner: it shrinks rather than run under it.
+  // The amount asked, kept clear of the gear in its corner: it shrinks
+  // rather than run under it. With "Requesting" over it, it is centred
+  // between the gear's row and the pad's first row, moved down (`drop`) by
+  // half the room the pad leaves above itself (`spare`, under the top
+  // section's 8 px margin and over the pad's 8 px gap).
   const figure = useFit(44, (el) => el.parentElement.parentElement, 84);
+  const [spare, setSpare] = useState(null);
+  const [drop, setDrop] = useState(0);
+  useLayoutEffect(() => {
+    if (!spare) return;
+    const measure = () => setDrop(8 + spare.offsetHeight / 2);
+    measure();
+    const watch = new ResizeObserver(measure);
+    watch.observe(spare);
+    return () => watch.disconnect();
+  }, [spare]);
   const top = (
-    <section className="absolute inset-0 flex flex-col items-center justify-center gap-1 pb-4">
-      {/* What the amount is, quietly, where Send says whom it pays. */}
-      <div className={`flex h-4 max-w-full items-center px-4 ${HINT}`}>
+    <section style={{ transform: `translateY(${drop}px)` }} className="absolute inset-0 flex flex-col items-center justify-center gap-1">
+      {/* What the amount is, a muted label, where Send says whom it pays. */}
+      <div className="flex h-5 max-w-full items-center px-4 text-[15px] text-black/60 dark:text-white/60">
         <span className="truncate">{picked ? `Requesting from ${picked.name}` : "Requesting"}</span>
       </div>
       <div ref={amount.scope} className="tabular-nums">
@@ -4825,6 +4838,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, draf
           {view === "pad" || view === "show" ? (
             // At the pane's foot, by the thumb; what the screen has to spare goes above.
             <Slide key="pad" dir={turn} className="flex min-h-0 flex-1 flex-col justify-end gap-2">
+              <div ref={setSpare} className="min-h-0 flex-1" />
               <div className="flex shrink-0 items-center gap-2">
                 <PressDepth depth={0} onClick={() => openList("open")} disabled={!open.length} wrapperClassName="min-w-0 flex-1" className="h-10! w-full justify-between! gap-2! pl-3! pr-2! text-[14px]! font-semibold!">
                   <span className="truncate">{openRequestsLabel(open.length)}</span>
