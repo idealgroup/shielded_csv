@@ -1988,7 +1988,8 @@ function undecideSendDraft(saved) {
 // (the camera over the whole screen), Paste (the clipboard read at once) and
 // Gift, which makes the payee a gift link for the amount on the pad, funded
 // by its slide; where the network has a tip service, the gift's switch turns
-// it to Tip on X, a tip of the pad's amount to an X handle (`TipRow`). Once
+// it to Tip on X, a tip of the pad's amount to an X handle, checked and
+// then tipped by its slide (`TipRow`). Once
 // there is a payment a box takes the buttons' place, and the top section's
 // room: a row for each payment, its name and amount and its Remove, the one
 // on the pad in bold with its switch under it, a tap putting another there.
@@ -2109,6 +2110,9 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const activeGiftReview = useRef(giftReview);
   const giftFunding = giftReview?.funding === true;
   const giftActions = useRef(null);
+  // Tip on X's slide, brought into view once a handle shows: on a short
+  // screen the row under the keys scrolls.
+  const tipSlide = useRef(null);
   // The landing's Gift button: focused again when Gift's row closes.
   const giftButton = useRef(null);
   const restoreGiftFocus = useRef(false);
@@ -2121,9 +2125,6 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   const [tipTyped, setTipTyped] = useState(startTip ?? "");
   const [tipTo, setTipTo] = useState(null);
   const [tipError, setTipError] = useState("");
-  // The read a tip waits on (`tipAfterRead`, its number in `reads`): while
-  // it runs the keypad is locked (`tipLocked`).
-  const [tipEntry, setTipEntry] = useState(null);
   const tipField = useRef(null);
   const focusTip = useRef(false);
   const cancelGift = () => {
@@ -2146,6 +2147,9 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     }
   }, [giftReview, giftFunding]);
   const given = gift && gifts.find(entry => giftUrl(entry.secret) === gift.link);
+  useEffect(() => {
+    if (tipTo) tipSlide.current?.scrollIntoView?.({ block: "nearest" });
+  }, [tipTo]);
   useEffect(() => {
     if (giftKind !== "tip" || !focusTip.current) return;
     focusTip.current = false;
@@ -2229,9 +2233,6 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // as it stood when its read began, so removing a payment abandons it.
   const listRead = useRef(null);
   const [reading, setReading] = useState(false);
-  // A cancelled read ends `reading` at once (`cancelRead`), so the keypad
-  // is given back then, not when the cancelled read's answer comes.
-  const tipLocked = tipEntry !== null && reading;
   useEffect(() => () => {
     if (attempt.current) attempt.current.closed = true;
     reads.current += 1;
@@ -2319,13 +2320,12 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     setGiftReview(next);
   }, [sats]);
   // The keys on the pad: with no payee yet (`mode` "amount"), locked while a
-  // gift is funded or a tip waits on its handle's read (it tips the amount
-  // shown when the handle was entered), and a key clears the refusal there;
+  // gift is funded, and a key clears the refusal there;
   // on a payee a key clears the pad's own status line, while a refusal of
   // the payment (another wallet shown, say) stays until it is answered.
   const pressAmount = (key) => {
     if (mode === "amount") {
-      if (activeGiftReview.current?.funding || submitting || tipLocked) return;
+      if (activeGiftReview.current?.funding || submitting) return;
       setSendError("");
     } else setStatus("");
     amount.press(key);
@@ -3133,11 +3133,11 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     setTipError("");
     setKeyChanged(null);
   };
-  // A suggestion's handle is read and shown, and sends nothing by itself:
-  // Tip then tips the route it shows.
+  // Check, Enter in the handle's field, or a suggestion: the handle is
+  // read and its route shown, which sends nothing by itself; the slide then
+  // tips the route shown, for the keypad's amount as it is then.
   const checkTip = (handle) => {
-    if (!handle || submitting) return;
-    setTipEntry(null);
+    if (!handle || submitting || replaced) return;
     resolve(`@${handle}`, { preserve: true });
   };
 
@@ -3158,52 +3158,6 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
     const keep = route.profile?.state === "found" || (route.profile?.state === "registered" && route.profile.name) ? { profile: route.profile } : {};
     return dispatch({ tip: { handle: route.tip, amount, registered: route.registered, address: route.registered ? route.tipAddress : null, view: route.tipView, ...keep } });
   };
-  // Called once a read lands, after renders that read began under: the
-  // tip is checked against Send as it is then, not as it was.
-  const tipLanded = useRef(null);
-  tipLanded.current = tipRoute;
-
-  // Tip, or Enter in the handle's field. A route shown is tipped as it is,
-  // for the keypad's amount. Otherwise the handle is read (`tipAfterRead`)
-  // and tipped once its route is known: entering the handle is the
-  // confirmation.
-  const enterTip = (handle) => {
-    if (!present || submitting || replaced || reading || giftKind !== "tip") return false;
-    if (tipTo) return tipRoute(tipTo, sats);
-    if (!handle) return false;
-    return tipAfterRead(handle);
-  };
-
-  // Read `handle` (after `before`, if given, as a forget is) and tip the
-  // keypad's amount, as it is now, to the route the read gives, unless the
-  // read fails, X has no such account, or the read is cancelled or
-  // superseded first (the handle edited, the switch turned, Gift closed,
-  // another read begun): then nothing is sent. An amount the tip could
-  // not be made for is refused before anything is asked. The keypad is
-  // locked from here until the tip goes or the read ends (`tipLocked`), so
-  // the amount tipped is the amount shown when the handle was entered.
-  const tipAfterRead = (handle, options = {}, before = null) => {
-    if (!present || submitting || replaced) return false;
-    const tipped = sats;
-    if (!tipped || exceeds(tipped)) {
-      setSendError(!tipped ? "Choose an amount" : "Not enough balance");
-      shake();
-      return false;
-    }
-    const read = ++reads.current;
-    setTipEntry(read);
-    setReading(true);
-    setSendError("");
-    Promise.resolve(before?.())
-      .then(() => (read === reads.current ? resolve(`@${handle}`, { preserve: true, read, ...options }) : undefined))
-      .then((route) => {
-        setTipEntry((entry) => (entry === read ? null : entry));
-        if (!route || read !== reads.current) return;
-        tipLanded.current(route, tipped);
-      });
-    return true;
-  };
-
   // A refusal can retire queue rows (`removedQueued`, by queue id), or find
   // payments sent already (`sentPayments`, by entry id), while this pad is
   // still open. These survivors already passed the confirmation checks;
@@ -3282,15 +3236,12 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       if (disclosureChanged) decideAgain();
       // A tip refused because its handle resolves elsewhere now: the
       // handle is checked again, amount kept, and Tip on X shows where the
-      // tip goes now, under the alert. Nothing is sent to it until Tip is
-      // pressed again: the user confirms the route as it is now. A check
+      // tip goes now, under the alert. Nothing is sent to it until it is
+      // slid for again: the user confirms the route as it is now. A check
       // that fails (a wallet changed since its address was kept) says why
       // in the row. It is read for the wallet the tip was confirmed in, so
       // it is refused if another is installed since.
-      if (payment.tip && failure?.routeChanged) {
-        setTipEntry(null);
-        resolve(`@${payment.tip.handle}`, { preserve: true, within: payment.tip.view });
-      }
+      if (payment.tip && failure?.routeChanged) resolve(`@${payment.tip.handle}`, { preserve: true, within: payment.tip.view });
       setSendError(reason || "Could not send payment");
       setQueueOffer(queue ? { error: reason, run: queue } : null);
       setConfirmation((value) => value + 1);
@@ -3307,16 +3258,20 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
 
   // A handle whose wallet changed since this wallet kept its address
   // (`keyChanged`): its kept address is forgotten, for the wallet that read
-  // it, and the handle checked again and tipped, as Tip does for a handle
-  // not read yet (`tipAfterRead`): the user asked to pay the new wallet.
-  // An amount the tip could not be made for is refused first, and nothing
-  // is forgotten. Refused if another wallet is installed: the check again
-  // then fails as any check does.
+  // it, and the handle checked again, its new route shown for the slide:
+  // the user asked to pay the new wallet. Unless the check is cancelled or
+  // superseded meanwhile (the handle edited, the switch turned, Gift
+  // closed). Refused if another wallet is installed: the check again then
+  // fails as any check does.
   const payNewWallet = () => {
+    if (!present || submitting || replaced) return;
     const { handle, view } = keyChanged;
-    tipAfterRead(handle, { within: view }, async () => {
-      setKeyChanged(null);
-      await NAMES.as(view).forget(handle).catch(() => {});
+    const read = ++reads.current;
+    setKeyChanged(null);
+    setReading(true);
+    setSendError("");
+    NAMES.as(view).forget(handle).catch(() => {}).then(() => {
+      if (read === reads.current) resolve(`@${handle}`, { preserve: true, read, within: view });
     });
   };
 
@@ -3593,8 +3548,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // What a read or a refusal says, in the slide's label on the pad and
   // Gift's: it fades in over the label, stays a moment (`sayFor`) and is
   // gone, nothing above it moving. Not where a choice goes with it, which
-  // keeps a box: a refusal Queue answers, Tip on X's (it has no slide; over
-  // Gift's payments box); nor where there is no slide, the landing and
+  // keeps a box: a refusal Queue answers, Tip on X's (over Gift's payments
+  // box, as its checks' choices go with them); nor where there is no slide, the landing and
   // the contacts, which say it in their box's first row; nor in Activity,
   // where Withdraw says it on its pages.
   const saidIn = mode === "scan" ? scanFrom.current : mode;
@@ -3808,9 +3763,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // the pane the payments box, which reads their Total (Gift's: its kind
   // and amount) and opens the extended view, the ₿/$ toggle beside it, and
   // the keys. The keys are hidden while the payee on the pad is read or its
-  // request fixes the amount; on Gift's a read leaves them, unless a tip
-  // waits on it.
-  const padKeys = requested === null && (!reading || (mode === "amount" && !tipLocked));
+  // request fixes the amount; on Gift's a read leaves them.
+  const padKeys = requested === null && (!reading || mode === "amount");
   // A request can fix an amount past the balance, which the keys cannot.
   const left = mode !== "pad" || balance === null ? "" : balance < sats + others ? "Not enough balance" : `${formatBtc(balance - sats - others)} left after`;
   const payeeLine = mode === "pad" ? `To ${label(standing[at])}` : giftKind === "tip" ? "Tip on X" : "Gift link";
@@ -3920,6 +3874,12 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       </Slide>
     );
 
+  // What Tip on X's slide says until it can tip: what is missing first.
+  const tipLabel = replaced ? "This wallet was replaced"
+    : !tipTo ? (tipTyped.trim() ? "Check the handle first" : "Enter an X handle")
+    : tipTo.profile?.state === "missing" ? "No X account to tip"
+    : !sats ? "Enter an amount"
+    : `Slide to tip @${shownHandle(tipTo)}`;
   // The slide's place on the pad and Gift's: a withdrawal's fee lines and
   // the slide, or Gift's switch and slide.
   const slideRow = (
@@ -3960,7 +3920,6 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
               to={tipTo}
               keyChanged={keyChanged}
               onCheck={checkTip}
-              onTip={enterTip}
               onPayNewWallet={payNewWallet}
               onTipBatch={onTipBatch}
               sending={submitting}
@@ -3969,9 +3928,13 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
             />
           )}
         >
-          {/* On Tip on X entering the handle is the confirmation
-              (`enterTip`): the row is the handle's field. */}
-          {giftKind !== "tip" && (
+          {/* Tip on X's slide, as a payment's: it tips the route its row
+              shows, for the keypad's amount. */}
+          {giftKind === "tip" ? (
+            <div ref={tipSlide} className="w-full">
+              <SlideToConfirm key={`tip-${tipTo?.tip ?? ""}-${sats}`} onConfirm={() => tipRoute(tipTo, sats)} disabled={replaced || reading || !tipTo || tipTo.profile?.state === "missing" || !sats} label={tipLabel} confirmedLabel="Sending" message={slideMessage} className="w-full" />
+            </div>
+          ) : (
             <SlideToConfirm key={`gift-link-${giftReview.amount}`} onConfirm={makeGift} disabled={replaced || giftFunding || !giftReview.amount} label="Slide to fund gift" confirmedLabel="Funding" message={slideMessage} className="w-full" />
           )}
         </GiftActions>
@@ -4210,8 +4173,8 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
 
 // Gift's action row where the network has a tip service: its switch
 // (`switcher`) with Gift's close (`close`) at the end of its line, Tip on
-// X's handle and where it goes (`tip`), then Gift link's slide, which is
-// the whole row elsewhere (`children`, none on Tip on X).
+// X's handle and where it goes (`tip`), then the slide, Gift link's or
+// Tip on X's, which is the whole row elsewhere (`children`).
 function GiftActions({ switcher, close, tip, children }) {
   if (!switcher) return <>{children}</>;
   return (
@@ -4248,9 +4211,9 @@ function GiftSwitch({ kind, onSwitch, disabled }) {
 }
 
 // Tip on X, in Gift's row: a handle typed after the X mark and `@`, with
-// Tip beside it. Enter or Tip tips the handle (`onTip`, the handle
-// lowercase): the tip service is asked where it goes and the tip sent
-// there, or, once a route shows (`to`), the tip goes to that route. Before
+// Check beside it. Enter or Check checks the handle (`onCheck`, the handle
+// lowercase): the tip service is asked where it goes, and who it is shows
+// (`to`), for the slide under the row to tip. Before
 // a route shows, up to three handles this wallet tipped before that start
 // with what is typed (tips.js `tipSuggestions`; read from this browser,
 // nothing asked of a server as it is typed), with their pictures; one
@@ -4258,24 +4221,24 @@ function GiftSwitch({ kind, onSwitch, disabled }) {
 // too long, or with anything but letters, digits and _ after one `@`, is
 // refused as it is, never cut down to one. Who a checked handle is shows
 // as its X account was seen (`to.profile`, display only), and a handle X
-// says does not exist is refused (Tip is disabled). Tip is disabled too
-// while a read runs, while a tip is sending (`sending`, when it reads
-// Sending) and once Send's wallet is replaced (`blocked`). Until a handle
+// says does not exist is refused (the slide stays disabled). Check is
+// disabled once the handle typed shows, while a read runs, while a tip is
+// sending (`sending`) and once Send's wallet is replaced (`blocked`). Until a handle
 // is checked, Paste a list
 // opens a list of handles to tip at once (`onTipBatch`, tip-batch.jsx).
 // Its lines are small: the keypad shares the card.
-function TipRow({ fieldRef, typed, onType, tipped, profiles, reading, error, to, keyChanged, onCheck, onTip, onPayNewWallet, onTipBatch, sending, blocked, disabled }) {
+function TipRow({ fieldRef, typed, onType, tipped, profiles, reading, error, to, keyChanged, onCheck, onPayNewWallet, onTipBatch, sending, blocked, disabled }) {
   const { rows, typed: handle } = tipSuggestions(tipped, profiles, typed, 3);
   const notHandle = String(typed ?? "").trim() !== "" && !handle;
   const chips = !to && !reading && !error && !notHandle ? rows.filter((r) => r.handle !== handle) : [];
   const missing = to?.profile?.state === "missing";
-  const tipOff = !handle || reading || sending || blocked || missing;
+  const checkOff = !handle || !!to || reading || sending || blocked;
   return (
     <div inert={disabled || undefined} className="flex flex-col gap-1">
       <form
         onSubmit={(event) => {
           event.preventDefault();
-          if (!tipOff) onTip(handle);
+          if (!checkOff) onCheck(handle);
         }}
         className="flex items-center gap-1"
       >
@@ -4296,8 +4259,8 @@ function TipRow({ fieldRef, typed, onType, tipped, profiles, reading, error, to,
             className="min-w-0 flex-1 bg-transparent text-[14px] text-black outline-none placeholder:text-black/40 dark:text-white dark:placeholder:text-white/40"
           />
         </label>
-        <PressDepth depth={0} type="submit" disabled={tipOff} className="h-9! shrink-0 border-0! px-2! text-[12px]!">
-          {sending ? "Sending" : "Tip"}
+        <PressDepth depth={0} type="submit" disabled={checkOff} className="h-9! shrink-0 border-0! px-2! text-[12px]!">
+          Check
         </PressDepth>
       </form>
       {reading && handle && <p role="status" className="px-1 text-[12px] leading-snug">Checking @{handle}…</p>}

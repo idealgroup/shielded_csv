@@ -1883,7 +1883,10 @@ test("real App: an earlier tip to @dave keeps its label after paying @dave's new
     await app.amountKey("2");
     await app.click("Pay @dave's new wallet");
     await act(async () => { await tick(); await tick(); });
-    assert.deepEqual(calls, [["resolve", "dave"], ["forget", "dave"], ["resolve", "dave"], ["tip", "dave", 2, "registered", "b".repeat(64)]], "the new wallet is tipped once read");
+    assert.deepEqual(calls, [["resolve", "dave"], ["forget", "dave"], ["resolve", "dave"]], "the new wallet is read, and shown for the slide");
+    await app.click("Slide to tip @dave");
+    await act(async () => { await tick(); await tick(); });
+    assert.deepEqual(calls.at(-1), ["tip", "dave", 2, "registered", "b".repeat(64)], "the new wallet is tipped once slid for");
     await app.click("Activity"); await app.emit();
     assert.match(app.host.textContent, /Tip to @dave/);
     assert.equal(app.button("Sent"), undefined, "the row does not read Sent");
@@ -1894,7 +1897,7 @@ test("real App: an earlier tip to @dave keeps its label after paying @dave's new
 // A tip goes by the route Tip on X showed (web/README.md, Tips): one
 // confirmed for escrow, refused because @erin linked a wallet in between,
 // sends nothing; Send checks the handle again, amount kept, and shows the
-// wallet it goes to now, which the next Tip tips.
+// wallet it goes to now, which the next slide tips.
 test("real App: a tip confirmed for escrow is checked again once the handle's route changed", async () => {
   const calls = [];
   let linked = false;
@@ -1921,7 +1924,7 @@ test("real App: a tip confirmed for escrow is checked again once the handle's ro
     assert.equal(app.button("Tip on X")?.getAttribute("aria-pressed"), "true", "the handle opens Gift's row on Tip on X");
     assert.equal(app.shownAmount(), "4", "with the amount typed on the keypad");
     assert.deepEqual(calls, [["resolve", "erin"]], "a handle entered on Send is shown, not tipped");
-    await app.click("Tip");
+    await app.click("Slide to tip @erin");
     assert.deepEqual(calls, [["resolve", "erin"], ["tip", "erin", 4, "escrow", null], ["resolve", "erin"]], "the handle is read afresh");
     assert.equal(app.pendingSendTransitions(), 0, "Send stays open");
     const alert = app.host.querySelector('[role="alert"]');
@@ -1930,8 +1933,8 @@ test("real App: a tip confirmed for escrow is checked again once the handle's ro
     assert.doesNotMatch(app.host.textContent, /They can claim this by signing in with X/);
     assert.equal(app.shownAmount(), "4", "the amount typed is kept");
     assert.equal(calls.length, 3, "the new route is not tipped by itself");
-    await app.click("Tip");
-    assert.deepEqual(calls.at(-1), ["tip", "erin", 4, "registered", "e".repeat(64)], "the second Tip pays the route shown");
+    await app.click("Slide to tip @erin");
+    assert.deepEqual(calls.at(-1), ["tip", "erin", 4, "registered", "e".repeat(64)], "the second slide pays the route shown");
     await app.finishSendTransition();
     assert.equal(app.host.querySelector("input[aria-label='X handle']"), null, "Send has closed");
   } finally { await app.close(); }
@@ -2041,7 +2044,7 @@ test("real App: a tipped handle's X profile is kept in its own wallet and pictur
     await app.payTo("@erin_x");
     assert.match(app.host.textContent, /@Erin_X/);
     await app.click("4");
-    await app.click("Tip");
+    await app.click("Slide to tip @Erin_X");
     await app.finishSendTransition();
     await act(async () => { await tick(); await tick(); });
     const kept = JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_profiles")));
@@ -2081,7 +2084,7 @@ test("real App: a tip that failed unpaid keeps no X profile", async () => {
     await app.activate("wallet-a"); await app.click("Send");
     await app.payTo("@erin_x");
     await app.click("4");
-    await app.click("Tip");
+    await app.click("Slide to tip @Erin_X");
     await act(async () => { await tick(); await tick(); });
     if (app.pendingSendTransitions()) await app.finishSendTransition();
     await act(async () => { await tick(); await tick(); });
