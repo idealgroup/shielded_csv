@@ -1,6 +1,6 @@
 // The wallet frame and Home, shared by the app and the prerender.
 
-import { createContext, useCallback, useContext, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { HoldToConfirm } from "./components/interior/hold-to-confirm";
 import { PressDepth } from "./components/interior/press-depth";
@@ -60,7 +60,29 @@ export function formatBtc(amount) {
 const FRAME_HEIGHT = 524;
 const widthFor = (height) => Math.min(364, Math.max(260, height - 160));
 
+// Escape presses the close button on show: the innermost one (the last in
+// the page) that is enabled, visible and not under an inert parent, so a
+// panel's own × goes before the frame's. A modal dialog, an open popover and
+// a hold in progress take Escape themselves.
+function useEscapeToClose() {
+  useEffect(() => {
+    const onKey = (event) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.repeat) return;
+      if (document.querySelector('[aria-modal="true"]')) return;
+      const button = [...document.querySelectorAll("[data-esc-close] button:not(:disabled)")]
+        .filter((el) => el.getClientRects().length > 0 && !el.closest("[inert]"))
+        .at(-1);
+      if (!button) return;
+      event.preventDefault();
+      button.click();
+    };
+    addEventListener("keydown", onKey);
+    return () => removeEventListener("keydown", onKey);
+  }, []);
+}
+
 export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, foot, full = false, children }) {
+  useEscapeToClose();
   // The page never scrolls: the wallet fills the screen (up to 620 px, centred
   // beyond that), and what a taller screen adds goes to the pane, not to the
   // padding above and below; the top section, the foot and the tab bar keep
@@ -329,19 +351,37 @@ const KEY_ICON =
 
 export function FlatClose({ label, onClick, disabled }) {
   return (
-    <PressDepth depth={0} aria-label={label} onClick={onClick} disabled={disabled} className="h-8! w-8! border-0! px-0!">
-      <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-4">
-        <path d={CLOSE_ICON} />
-      </svg>
-    </PressDepth>
+    // Marked for Escape (`useEscapeToClose`).
+    <span data-esc-close className="contents">
+      <PressDepth depth={0} aria-label={label} onClick={onClick} disabled={disabled} className="h-8! w-8! border-0! px-0!">
+        <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-4">
+          <path d={CLOSE_ICON} />
+        </svg>
+      </PressDepth>
+    </span>
   );
 }
 
+// Which currency Home's balance leads with, kept while the page is open so
+// it survives a change of tab; a reload starts in ₿ again.
+let homeLeadsWithUsd = false;
+
+// A tap on the figure swaps it with the line under it: ₿ over its dollar
+// value, or dollars over ₿. Without a price there is nothing to swap to.
 function HomeBalance({ balance, usd }) {
   const figure = useFit(56);
+  const [leadsWithUsd, setLeadsWithUsd] = useState(homeLeadsWithUsd);
+  const inUsd = leadsWithUsd && !!usd;
+  const swap = () => {
+    homeLeadsWithUsd = !inUsd;
+    setLeadsWithUsd(!inUsd);
+  };
   return (
     <section className="flex flex-col items-center justify-center gap-1 py-4">
-      <h1 className="mb-2 text-sm font-semibold">Balance</h1>
+      <h1 className="mb-4 text-sm font-semibold">Balance</h1>
+      <button type="button" onClick={swap} disabled={!usd || balance === null}
+        aria-label={inUsd ? "Show the balance in ₿" : "Show the balance in $"}
+        className="flex max-w-full cursor-pointer flex-col items-center gap-1 rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-black disabled:cursor-default dark:focus-visible:ring-white">
       {/* Hidden only until a wallet without a cached balance first opens. */}
       {/* Match the arrow slot on the right to center the digits. */}
       <motion.div
@@ -352,12 +392,19 @@ function HomeBalance({ balance, usd }) {
         ref={figure}
         className="inline-flex items-center whitespace-nowrap text-[56px] leading-none"
       >
-        <span aria-hidden className="w-[calc(1em+0.375rem)] pr-[0.2em] text-right font-semibold tracking-tight">
-          ₿
-        </span>
-        <ValueFlash value={balance ?? 0} format={formatDigits} label="Balance in ₿" className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
+        {inUsd ? (
+          <span className="font-semibold tracking-tight">{usd}</span>
+        ) : (
+          <>
+            <span aria-hidden className="w-[calc(1em+0.375rem)] pr-[0.2em] text-right font-semibold tracking-tight">
+              ₿
+            </span>
+            <ValueFlash value={balance ?? 0} format={formatDigits} label="Balance in ₿" className="px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
+          </>
+        )}
       </motion.div>
-      <div className="h-5 text-[14px] text-black dark:text-white">{usd}</div>
+      <div className="h-5 text-[14px] text-black dark:text-white">{inUsd ? formatBtc(balance ?? 0) : usd}</div>
+      </button>
     </section>
   );
 }

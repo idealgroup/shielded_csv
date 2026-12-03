@@ -428,7 +428,7 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
         // A status read later (`app.faucetStatus`) replaces it, as a check
         // of the real hook's does.
         useFaucetOffers: () => { const [offers, setOffers] = React.useState(faucetOffers); showOffers = setOffers; return offers; },
-        FaucetPane: () => null, faucetLine: () => "", faucetPays: () => "", useFaucetStalled() {},
+        FaucetPane: () => null, useFaucetStalled() {},
       };
       if (name === "./use-faucet-asks.js" && faucet) return { useFaucetAsks: args => { faucetHook = realFaucetHook(args); return faucetHook; } };
       if (name === "./use-faucet-asks.js") return { useFaucetAsks: () => ({
@@ -3194,12 +3194,12 @@ async function contactsMode(app) {
   await app.click("Contacts");
 }
 
-test("real App: Faucet alone counts as a contact", async () => {
+test("real App: the Faucet is not listed as a contact", async () => {
   const app = await harness({ initiallyActive: "wallet-a", faucet: {} });
   try {
     await contactsMode(app);
-    assert.ok(app.button("Faucet"));
-    assert.doesNotMatch(app.host.textContent, /No contacts yet|No contact by that name/);
+    assert.equal(app.button("Faucet"), undefined);
+    assert.match(app.host.textContent, /No contacts yet/, "with no contacts the list is empty");
   } finally { await app.close(); }
 });
 
@@ -3217,11 +3217,7 @@ test("real App: a contact's actions are the same on every tab, and Activity's Re
     await app.amountKey("5"); await app.click("Done"); await app.click("Ask Alice");
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "sendRequest").args), '[1,5,""]');
     await app.click("Activity"); await app.click("Contacts");
-    await app.click("Faucet");
-    assert.equal(app.button("Edit Faucet"), undefined, "the faucet has nothing to edit");
-    await app.click("Request from Faucet");
-    assert.equal(app.faucetPages.length, 1, "the faucet's Request opens its page");
-    assert.deepEqual(app.faucetSubmissions, [], "and asks for nothing by itself");
+    assert.equal(app.button("Faucet"), undefined, "the faucet is not among the contacts");
   } finally { await app.close(); }
 });
 
@@ -3334,10 +3330,11 @@ test("real App: an introduction is accepted under a name or dismissed", async ()
     app.book.introductions = [{ card: "tscsv1introducer", mailbox: "7ae2344dc7acd77044bf683ca830988770965d61a8dadbb9b40dc5fa5c6bcf3e", timestamp: 1_800_000_000, requests: [] }];
     try {
       await contactsMode(app);
-      const row = [...app.host.querySelectorAll("button")].find(b => b.getAttribute("aria-label")?.startsWith("Review the introduction"));
-      assert.ok(row, "the introduction is listed");
-      await app.click(row);
+      const listed = () => [...app.host.querySelectorAll('[role="group"]')].some(g => g.getAttribute("aria-label")?.startsWith("Contact request from"));
+      assert.ok(listed(), "the introduction is listed, with its answers in its row");
       if (accept) {
+        // The row's Accept opens the form that names the contact.
+        await app.click("Accept");
         await app.click("Accept");
         assert.match(app.host.textContent, /Give the contact a name/);
         await app.fill("Name", "Dana"); await app.click("Accept");
@@ -3346,7 +3343,7 @@ test("real App: an introduction is accepted under a name or dismissed", async ()
       } else {
         await app.click("Dismiss");
         assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "dismissIntroduction").args), '["7ae2344dc7acd77044bf683ca830988770965d61a8dadbb9b40dc5fa5c6bcf3e",[]]', "a bare introduction is dismissed by its empty set");
-        assert.equal([...app.host.querySelectorAll("button")].some(b => b.getAttribute("aria-label")?.startsWith("Review the introduction")), false);
+        assert.equal(listed(), false);
       }
     } finally { await app.close(); }
   }
@@ -3562,7 +3559,7 @@ test("real App: only the bottom navigation opens wallet Settings from Request", 
     assert.ok(app.button("Hold for backup"));
     assert.ok(app.button("Attach my card by default"));
     assert.ok(app.button("Accept contact cards with payments"));
-    assert.match(app.host.textContent, /Courier.*Import a handoff file/);
+    assert.match(app.host.textContent, /Courier.*Import a coin proof/);
   } finally { await app.close(); }
 });
 

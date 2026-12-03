@@ -4679,8 +4679,9 @@ The browser discovers support in the background: faucet `/status` supplies
 configured login providers, while the app server's `GET /welcome-retry` reports
 whether welcome submission is configured. These checks are independent and do
 not carry a wallet request. An unsupported action stays hidden. The web wallet
-lists the faucet among Request's contacts; on a welcomes-only faucet, Ask
-Faucet there (or Retry on a failed or queued ask's row in Activity) submits the saved
+does not list the faucet among its contacts: Home's Get coins opens the faucet
+page, and on a welcomes-only faucet, Ask Faucet there (or Retry on a failed or
+queued ask's row in Activity) submits the saved
 address directly through the app server's challenged `/welcome-retry` route,
 without checking balance or queue eligibility. The faucet answers a wallet
 it has already paid by delivering the existing proof again, without issuing
@@ -4776,13 +4777,14 @@ requests and change no signed or keyfile format.
 A pending welcome or another provider's sign-in keeps its own Activity row
 when a sign-in starts, and every retained ask is reconciled. A delayed welcome therefore
 cannot settle a cancelled sign-in, in either payment order or after reload.
-The canonical welcome address still controls welcome provenance and Send's
-single Faucet contact. Request receives every retained ask and shows each
+The canonical welcome address still controls welcome provenance and the
+Faucet label Activity gives a payment. The faucet page receives every retained
+ask and shows each
 welcome or provider's status independently; a newer failed sign-in does not
 hide a queued welcome or change its Retry welcome action. Provider discovery,
 receiving-request validation and button labels share one supported-provider
 catalog.
-Generated Faucet contacts are kept only for the active welcome, outstanding
+Generated Faucet payee labels are kept only for the active welcome, outstanding
 asks and the current twenty-transfer Activity view. Cleanup waits for a
 successful history read for the current wallet and generation, preserving
 visible payment labels while history is loading or unavailable. It prunes once

@@ -2360,7 +2360,7 @@ function prepareHandoff(view, id) {
 // carries none: that coin arrives through the courier.
 async function importProof(view, file) {
   await ensureReady();
-  if (file.size > GlassWallet.max_handoff_file_bytes()) throw new Error("Handoff file is too large");
+  if (file.size > GlassWallet.max_handoff_file_bytes()) throw new Error("Coin proof file is too large");
   // Keep a leading BOM for the shared wire parser to reject.
   const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await file.arrayBuffer());
   if (text.startsWith(PROOF_PLACEHOLDER_HEADER)) return { placeholder: true };

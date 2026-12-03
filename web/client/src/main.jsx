@@ -38,7 +38,7 @@ import { SlideToConfirm } from "./components/interior/slide-to-confirm";
 import { MnemonicInput } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
 import { GATED, WELCOME_RETRY, askCreate, solve } from "./captcha.js";
-import { faucetLine, faucetPays, useFaucetOffers, useFaucetStalled } from "./faucet.jsx";
+import { useFaucetOffers, useFaucetStalled } from "./faucet.jsx";
 import { createFaucetHistory } from "./faucet-history.js";
 import { faucetAskStalled } from "./faucet-asks.js";
 import { useFaucetAsks } from "./use-faucet-asks.js";
@@ -978,7 +978,6 @@ function BackAction({ onClick, label }) {
 }
 
 const CHEVRON_RIGHT_ICON = "M504-480 320-664l56-56 240 240-240 240-56-56 184-184Z";
-const OPEN_TAB_ICON = "M200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h280v80H200v560h560v-280h80v280q0 33-23.5 56.5T760-120H200Zm188-212-56-56 372-372H560v-80h280v280h-80v-144L388-332Z";
 const EDIT_ICON = "M200-200h57l391-391-57-57-391 391v57Zm-80 80v-170l528-527q12-11 26.5-17t30.5-6q16 0 31 6t26 18l55 56q12 11 17.5 26t5.5 30q0 16-5.5 30.5T817-647L290-120H120Zm640-584-56-56 56 56Zm-141 85-28-29 57 57-29-28Z";
 const REDEEM_ICON = "M160-280v80h640v-80H160Zm0-440h88q-5-9-6.5-19t-1.5-21q0-50 35-85t85-35q30 0 55.5 15.5T460-826l20 26 20-26q18-24 44-39t56-15q50 0 85 35t35 85q0 11-1.5 21t-6.5 19h88q33 0 56.5 23.5T880-640v440q0 33-23.5 56.5T800-120H160q-33 0-56.5-23.5T80-200v-440q0-33 23.5-56.5T160-720Zm0 320h640v-240H596l84 114-64 46-136-184-136 184-64-46 82-114H160v240Zm200-320q17 0 28.5-11.5T400-760q0-17-11.5-28.5T360-800q-17 0-28.5 11.5T320-760q0 17 11.5 28.5T360-720Zm240 0q17 0 28.5-11.5T640-760q0-17-11.5-28.5T600-800q-17 0-28.5 11.5T560-760q0 17 11.5 28.5T600-720Z";
 const BACKSPACE_ICON = "m456-320 104-104 104 104 56-56-104-104 104-104-56-56-104 104-104-104-56 56 104 104-104 104 56 56Zm-96 160q-19 0-36-8.5T296-192L80-480l216-288q11-15 28-23.5t36-8.5h440q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H360ZM180-480l180 240h440v-480H360L180-480Zm400 0Z";
@@ -1308,11 +1307,11 @@ function ImportProof() {
       <span className="flex w-full items-center justify-between gap-2 text-[14px] font-medium">
         <span className="flex items-center gap-2">
           <Icon path={status === "Imported" ? CHECK_ICON : UPLOAD_ICON} className="size-[20px]" />
-          Import a handoff file
+          Import a coin proof
         </span>
         <Swap id={status}>{status && <span className="text-[12px] font-normal">{status}</span>}</Swap>
       </span>
-      <span className="w-full truncate text-[12px]">A payer can share a sealed handoff directly</span>
+      <span className="w-full truncate text-[12px]">A payer can send you a coin proof as a file</span>
     </PressDepth>
   );
 }
@@ -1654,7 +1653,7 @@ function ContactDetail({ contact, contacts, sent, courier, nameField, actions, o
           })}
         </div>
       )}
-      {error && <p role="alert" className="text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
+      {error && <p role="alert" className="text-center text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
       <div className="flex justify-end gap-2 pt-1">
         <PressDepth onClick={rename} disabled={busy}>Save</PressDepth>
       </div>
@@ -3514,7 +3513,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
       {!inActivity && recipientError && <p role="alert" className="text-[12px] text-red-600 dark:text-red-400">{recipientError}</p>}
       {!start.withdraw && reuseChoice}
       {listErrors?.length > 0 && (
-        <ul id="send-list-errors" role="alert" className="max-h-24 overflow-y-auto text-[12px] text-red-600 dark:text-red-400">
+        <ul id="send-list-errors" role="alert" className="text-center max-h-24 overflow-y-auto text-[12px] text-red-600 dark:text-red-400">
           {listErrors.map(({ entry, message }) => <li key={entry}>{`Entry ${entry}: ${message}`}</li>)}
         </ul>
       )}
@@ -4054,7 +4053,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
           <Fade instantExit key="unlock-loading" className="flex flex-1 flex-col items-center justify-center gap-3">
             {recipientError ? (
               <>
-                <p role="alert" className="text-[12px] text-red-600 dark:text-red-400">{recipientError}</p>
+                <p role="alert" className="text-center text-[12px] text-red-600 dark:text-red-400">{recipientError}</p>
                 <PressDepth onClick={loadUnlock}>Retry</PressDepth>
               </>
             ) : <p role="status">Checking the bridge</p>}
@@ -4263,7 +4262,7 @@ function TipRow({ fieldRef, typed, onType, tipped, profiles, reading, error, to,
       {reading && handle && <p role="status" className="px-1 text-[12px] leading-snug">Checking @{handle}…</p>}
       {(error || notHandle) && (
         <div className="flex flex-wrap items-center gap-x-2 px-1">
-          <p role="alert" className="text-[12px] leading-snug text-red-600 dark:text-red-400">{error || namesErrorMessage({ namesCode: "handle" })}</p>
+          <p role="alert" className="text-center text-[12px] leading-snug text-red-600 dark:text-red-400">{error || namesErrorMessage({ namesCode: "handle" })}</p>
           {/* A handle whose wallet changed since this wallet kept its
               address: paid again only once the user asks. */}
           {error && keyChanged && (
@@ -4273,7 +4272,7 @@ function TipRow({ fieldRef, typed, onType, tipped, profiles, reading, error, to,
           )}
         </div>
       )}
-      {missing && <p role="alert" className="px-1 text-[12px] font-semibold leading-snug">{noXAccount(to.tip)}</p>}
+      {missing && <p role="alert" className="text-center px-1 text-[12px] font-semibold leading-snug">{noXAccount(to.tip)}</p>}
       {to && !missing && (
         <div className="flex flex-col gap-0.5 px-1 text-[11.5px] leading-snug">
           <div className="flex min-w-0 items-center gap-2">
@@ -4400,7 +4399,7 @@ function Notice({ children }) {
 }
 
 function CardError({ message }) {
-  return message && <p role="alert" className="shrink-0 px-2 pb-2 text-[12px] text-red-600 dark:text-red-400">{sentence(message)}</p>;
+  return message && <p role="alert" className="text-center shrink-0 px-2 pb-2 text-[12px] text-red-600 dark:text-red-400">{sentence(message)}</p>;
 }
 
 // An amount as it is typed: each character keeps its place, counted from
@@ -4928,7 +4927,7 @@ function CardMessage({ message }) {
                   <span className="shrink-0 text-[12px] font-normal">Activity ›</span>
                 </PressDepth>
               ) : (
-                <p role={message.error ? "alert" : "status"} className={`min-w-0 flex-1 text-[14px] font-medium leading-snug ${message.error ? "text-red-600 dark:text-red-400" : ""}`}>{message.text}</p>
+                <p role={message.error ? "alert" : "status"} className={`min-w-0 flex-1 text-[14px] font-medium leading-snug ${message.error ? "text-center text-red-600 dark:text-red-400" : ""}`}>{message.text}</p>
               )}
               {message.action && (
                 <PressDepth depth={2} onClick={message.action.onClick} className="h-8! shrink-0 text-[12px]!">{message.action.label}</PressDepth>
@@ -4966,12 +4965,14 @@ const NAMED_VIEWS = ["add", "intro", "contact"];
 // the card's first row; a view's own takes its place while it shows.
 // `allContacts`: every contact, which the form checks a new name against.
 // `cover` (Send's typed request) takes the place of the card's content.
-function ContactRows({ contacts, allContacts, inline = false, bottomDivider = false, showListAdd = true, introductions: all = [], sent = [], empty, faucet, message, panel, onPanel, nameField, actions, onSend, onRequest, onPick, onRequestPick, cover }) {
+function ContactRows({ contacts, allContacts, inline = false, bottomDivider = false, showListAdd = true, introductions: all = [], sent = [], empty, message, panel, onPanel, nameField, actions, onSend, onRequest, onPick, onRequestPick, cover }) {
   // An introduction that carries a request is Activity's, among the history.
   // Request's address book (`onRequestPick`) lists only who can be asked: a
   // contact request, which is nobody's contact yet, is not among them.
   const introductions = onRequestPick ? [] : all.filter((intro) => !intro.requests.length);
   const [own, setOwn] = useState(null);
+  // The contact request being dismissed, by its mailbox: its answers wait.
+  const [dismissing, setDismissing] = useState(null);
   const box = useBox();
   const [openId, setOpenId] = useState(null);
   useEffect(() => {
@@ -4981,7 +4982,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
   const view = panel.view;
   // Contact list closes `cover`, as it does a form.
   const away = !!cover || NAMED_VIEWS.includes(view);
-  const noMatches = !contacts.length && !introductions.length && !faucet;
+  const noMatches = !contacts.length && !introductions.length;
   // Inline pickers keep Add contact below the scrolling rows.
   const showFooter = away;
   const addContact = (
@@ -5048,23 +5049,6 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
       </button>
     </li>
   );
-  const faucetRow = faucet && (onRequestPick || onPick) ? picked("faucet", "Faucet", faucet.line, onRequestPick ? faucet.onRequest : faucet.onSend) : faucet && (
-    <HistoryRow
-      key="faucet"
-      title="Faucet"
-      meta={faucet.line}
-      label="Faucet"
-      open={openId === "faucet"}
-      onToggle={toggle("faucet")}
-      notes={<span className="text-[12px] leading-snug">Request opens the faucet&apos;s page in a new tab.</span>}
-      actions={
-        <>
-          <BarAction icon={SEND_ICON} label="Send" name="Send to Faucet" onClick={faucet.onSend} disabled={!faucet.onSend} />
-          <BarAction icon={OPEN_TAB_ICON} label="Request" name="Request from Faucet" onClick={faucet.onRequest} />
-        </>
-      }
-    />
-  );
   return (
     <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${inline ? "" : box}`}>
       <CardMessage message={own ?? message} />
@@ -5123,17 +5107,37 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
               <>
               <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
       {introductions.map((intro) => (
-        <div key={intro.mailbox} className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
-          <PressDepth
-            depth={0}
-            onClick={() => onPanel({ view: "intro", introduction: intro })}
-            aria-label={`Review the introduction from ${shortAddress(intro.mailbox)}`}
-            wrapperClassName="min-w-0 flex-1"
-            className="wallet-contact-row h-auto! w-full flex-col! items-start! gap-0! border-0! px-0! text-left font-normal!"
-          >
-            <span className="w-full truncate text-[14px] font-medium">Someone wants to be your contact</span>
-            <span className="w-full truncate text-[12px] tabular-nums">{[shortAddress(intro.mailbox), timeAgoAt(intro.timestamp)].filter(Boolean).join(" · ")}</span>
-          </PressDepth>
+        // Not a contact yet: a dashed card set in from the list's edges, with
+        // an icon and its two answers in it, so it cannot be read as one of
+        // the contact rows under it. Accept opens the form that names the
+        // contact; Dismiss deletes the request at once, naming no payment
+        // request it carried (none here: one that arrived since makes it
+        // Activity's, and the wallet refuses, deleting nothing).
+        <div key={intro.mailbox} role="group" aria-label={`Contact request from ${shortAddress(intro.mailbox)}`}
+          className="wallet-contact-request mx-2 my-2 flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-[10px] border-2 border-dashed border-black px-2.5 py-2 dark:border-white">
+          <Icon path={PERSON_ICON} className="size-5 shrink-0" />
+          <div className="min-w-0 flex-1 basis-40">
+            <p className="truncate text-[14px] font-medium">Contact request from: <span className="tabular-nums">{shortAddress(intro.mailbox)}</span></p>
+            {timeAgoAt(intro.timestamp) && <p className="truncate text-[12px] tabular-nums">{timeAgoAt(intro.timestamp)}</p>}
+          </div>
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+            <PressDepth depth={0} disabled={dismissing === intro.mailbox}
+              onClick={async () => {
+                setDismissing(intro.mailbox);
+                try {
+                  await actions.dismissIntroduction(intro.mailbox, intro.requests.map((r) => r.hash));
+                } catch (e) {
+                  const text = uiError(e, "Could not dismiss the contact request");
+                  setOwn({ key: text, text, error: true, onDismiss: () => setOwn(null) });
+                } finally {
+                  setDismissing(null);
+                }
+              }}
+              className="h-8! px-2.5! text-[12px]!">Dismiss</PressDepth>
+            <PressDepth depth={0} disabled={dismissing === intro.mailbox}
+              onClick={() => onPanel({ view: "intro", introduction: intro })}
+              className="h-8! bg-black! px-2.5! text-[12px]! font-semibold! text-white! dark:bg-white! dark:text-black!">Accept</PressDepth>
+          </div>
         </div>
       ))}
       <ul className={`relative ${bottomDivider ? "border-current not-empty:border-b" : ""}`}>
@@ -5142,7 +5146,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
             <HistoryRow
               key={c.id}
               title={c.name}
-              meta={!c.card_courier ? "Pays directly only: no requests" : openTo(c) ? `${openTo(c)} open request${openTo(c) === 1 ? "" : "s"}` : c.pending ? "Added" : hostOf(c.card_courier)}
+              meta={!c.card_courier ? "No courier: send the coin proof yourself" : openTo(c) ? `${openTo(c)} open request${openTo(c) === 1 ? "" : "s"}` : c.pending ? "Added" : hostOf(c.card_courier)}
               label={c.name}
               open={openId === c.id}
               onToggle={toggle(c.id)}
@@ -5156,7 +5160,6 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
               }
             />
           ))}
-          {faucet && !faucet.first && faucetRow}
         </AnimatePresence>
       </ul>
       {!inline && noMatches && (empty ? (
@@ -5580,7 +5583,7 @@ function GiftLanding({ secret, onCreate }) {
               <>
                 <p className="text-center text-[12px] leading-snug">Copy the link, then open your wallet in your browser, go to Send and paste it there.</p>
                 <CopyPress value={giftUrl(secret)} label="Copy link" wrapperClassName="w-full" className="h-11! w-full text-[15px]!" />
-                <BackAction onClick={() => setHave(false)} />
+                <span className="fixed right-3 top-3"><FlatClose label="Close" onClick={() => setHave(false)} /></span>
               </>
             ) : (
               <>
@@ -5702,9 +5705,9 @@ function BackupWords() {
   return (
     <section ref={shown} tabIndex={-1} aria-label="Your 12 backup words" className="flex flex-col gap-3 p-3 outline-none">
       <p className="text-[12px] leading-snug">These words restore this wallet from its encrypted backup. Anyone with them can spend it.</p>
-      {error && <p role="alert" className="text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
+      {error && <p role="alert" className="text-center text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
       {words && <MnemonicInput words={words} onChange={() => {}} readOnly />}
-      {fileNote && <p role="alert" className="text-[12px] leading-snug text-red-600 dark:text-red-400">{fileNote}</p>}
+      {fileNote && <p role="alert" className="text-center text-[12px] leading-snug text-red-600 dark:text-red-400">{fileNote}</p>}
       <div className="flex justify-end">
         <PressDepth onClick={saveFile}>Save wallet file</PressDepth>
       </div>
@@ -5766,7 +5769,7 @@ function RestoreHandle({ onAnswer, onDefer, unsaved = false }) {
           />
         </label>
       </form>
-      {error && <p role="alert" className="text-[13px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
+      {error && <p role="alert" className="text-center text-[13px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
       <div className="flex gap-2">
         <PressDepth onClick={find} disabled={busy}>Find my tips</PressDepth>
         <PressDepth onClick={() => answer(null)} disabled={busy}>I didn't link one</PressDepth>
@@ -7199,7 +7202,7 @@ export function App() {
         const requests = [...asking, ...introduced].filter((q) => fresh.includes(mailKey(q)));
         const text = requests.length === 1
           ? `${requests[0].fromName ?? "A contact"} requests ${requests[0].amount ? formatBtc(requests[0].amount) : "a payment"}`
-          : requests.length ? `${requests.length} new payment requests` : fresh.length ? "Someone wants to be your contact" : null;
+          : requests.length ? `${requests.length} new payment requests` : fresh.length ? "New contact request" : null;
         if (text && live.current.tab !== "activity") setNotice({ text, key: Date.now(), plain: !requests.length, kind: "requests" });
       }
       seenMail.current = { owner, ids: mail };
@@ -8205,12 +8208,10 @@ export function App() {
     if (faucetTab.open()) setNotice({ text: "Faucet opened in a new tab", key: Date.now(), plain: true, anywhere: true });
   };
 
-  // The faucet's own request, from its status: Send's Faucet row pays it, so
-  // coins can go back to the faucet.
+  // The faucet's own request, from its status, and its mailbox: Send tells a
+  // payment to the faucet by them (it carries no contact card), and Activity
+  // names one Faucet. The faucet is not listed among the contacts.
   const faucetPayRequest = offers.status?.request ?? null;
-  const faucetState = { offers, welcomed, claims: faucetClaims };
-  // The faucet as a contact on Send's and Activity's contacts cards (Request
-  // makes its own row, filtered with its contacts).
   const [parsedFaucet, setParsedFaucet] = useState(null);
   const faucetPayMailbox = parsedFaucet?.request === faucetPayRequest ? parsedFaucet.mailbox : null;
   useEffect(() => {
@@ -8219,17 +8220,7 @@ export function App() {
     wallet.parseRequest(faucetPayRequest).then(({ mailbox }) => { if (active) setParsedFaucet({ request: faucetPayRequest, mailbox }); }, () => {});
     return () => { active = false; };
   }, [faucetPayRequest]);
-  const faucetContact = wallet.FAUCET
-    ? {
-        first: faucetPays(faucetState),
-        line: faucetLine({ ...faucetState, welcomedAgo: welcomed ? timeAgo(welcomed) : "" }),
-        request: faucetPayRequest,
-        // Its request's mailbox, by which Send tells a payment to it.
-        mailbox: faucetPayMailbox,
-        onSend: faucetPayRequest ? () => openSend(faucetPayRequest) : null,
-        onRequest: openFaucet,
-      }
-    : null;
+  const faucetContact = wallet.FAUCET ? { request: faucetPayRequest, mailbox: faucetPayMailbox } : null;
 
   // The canonical address identifies the welcome and the Faucet's label in
   // Activity. Every address asked for the faucet is labelled, as are the ones
@@ -9340,7 +9331,6 @@ export function App() {
       introductions={book.introductions}
       sent={book.sent}
       empty={book.contacts.length === 0}
-      faucet={faucetContact}
       allContacts={book.contacts}
       panel={people.panel}
       onPanel={people.setPanel}

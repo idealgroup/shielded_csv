@@ -982,7 +982,7 @@ test("a browser handoff import passes unmodified text to the shared wire parser"
   await assert.rejects(adapter.importProof(await viewOf(adapter), {
     size: HANDOFF_FILE_LIMIT + 1,
     arrayBuffer() { assert.fail("an oversized file must be refused before reading"); },
-  }), /Handoff file is too large/);
+  }), /Coin proof file is too large/);
   assert.deepEqual(receivedHandoffs, inputs);
 });
 

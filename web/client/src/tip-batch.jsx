@@ -204,14 +204,14 @@ export function TipBatch({ names, onPaid, onActivity }) {
               placeholder={"@alice\n@bob"} autoCapitalize="none" spellCheck={false} disabled={!!busy} />
           </label>
           <p>Paste up to {MAX_TIP_RECIPIENTS} handles, separated by spaces, commas, or new lines. Each handle is included once.</p>
-          {!!invalid.length && <p role="alert" className="max-h-24 overflow-auto break-words">Fix or remove invalid entries. {invalid.join(", ")}</p>}
-          {overLimit && <p role="alert">There are {handles.length} unique handles. Remove {handles.length - MAX_TIP_RECIPIENTS} to continue.</p>}
+          {!!invalid.length && <p role="alert" className="text-center max-h-24 overflow-auto break-words">Fix or remove invalid entries. {invalid.join(", ")}</p>}
+          {overLimit && <p role="alert" className="text-center">There are {handles.length} unique handles. Remove {handles.length - MAX_TIP_RECIPIENTS} to continue.</p>}
           <label className="block space-y-1">
             <span className="font-semibold">Sats per person</span>
             <input aria-label="Sats per person" className={fieldClass} inputMode="numeric" value={amount}
               onChange={(event) => setAmount(event.target.value)} disabled={!!busy} />
           </label>
-          {!!amount && handles.length > 0 && total === null && <p role="alert">Enter a positive whole amount that fits the list.</p>}
+          {!!amount && handles.length > 0 && total === null && <p role="alert" className="text-center">Enter a positive whole amount that fits the list.</p>}
           <PressDepth type="submit" disabled={!total || !!invalid.length || overLimit || !!busy || !!keyChanged}>Review tips</PressDepth>
           {keyChanged && <PressDepth type="button" disabled={!!busy} onClick={forgetChangedKey}>Check @{keyChanged}'s new wallet</PressDepth>}
         </form>
@@ -236,8 +236,8 @@ export function TipBatch({ names, onPaid, onActivity }) {
               </li>
             ))}
           </ul>
-          {limitError && <p role="alert">{limitError}</p>}
-          {previousInstall && <p role="alert">This list was saved before the wallet was reinstalled. Check your payment history before creating a new list.</p>}
+          {limitError && <p role="alert" className="text-center">{limitError}</p>}
+          {previousInstall && <p role="alert" className="text-center">This list was saved before the wallet was reinstalled. Check your payment history before creating a new list.</p>}
           <div className="flex flex-wrap gap-2">
             {!ids.length && !previousInstall && (
               <PressDepth onClick={send} disabled={!!busy || !!limitError || mustReview}>{saved ? "Resume send" : "Send tips"}</PressDepth>
@@ -249,7 +249,7 @@ export function TipBatch({ names, onPaid, onActivity }) {
         </>
       )}
       {busy && <p role="status">{busy}</p>}
-      {error && <p role="alert" className="text-red-600 dark:text-red-400">{error}</p>}
+      {error && <p role="alert" className="text-center text-red-600 dark:text-red-400">{error}</p>}
     </div>
   );
 }
