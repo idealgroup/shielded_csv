@@ -10243,6 +10243,7 @@ export function App() {
               viewKey={onScreen === "send" ? `send-${sendStart.key}` : onScreen === "scan" ? `scan-${scan.key}` : onScreen}
               title={{ send: "Send", request: "Request", scan: "Scan" }[onScreen]}
               close={close}
+              back={onScreen !== "home"}
               full={onScreen === "send" ? sendFull : onScreen !== "request"}
               foot={
                 onScreen === "send" && sendHasFoot ? (

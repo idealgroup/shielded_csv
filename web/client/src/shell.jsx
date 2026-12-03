@@ -60,6 +60,39 @@ export function formatBtc(amount) {
 const FRAME_HEIGHT = 524;
 const widthFor = (height) => Math.min(364, Math.max(260, height - 107));
 
+// On a touch screen, a swipe to the right does what Escape does: it presses
+// the innermost close button. It counts when it is mostly sideways (80 px or more across,
+// under half that up or down), quick (within 600 ms) and one finger's, and
+// does not start on something that takes sideways drags itself: a text
+// field, whose caret it moves, or a control that claims the touch
+// (`touch-action: none`, as Slide to Confirm's knob does). A dialog over the
+// screen keeps it.
+function useSwipeClose(onClose) {
+  const close = useRef(onClose);
+  close.current = onClose;
+  const start = useRef(null);
+  return {
+    onTouchStart: (event) => {
+      start.current = null;
+      if (!close.current || event.touches.length !== 1 || document.querySelector('[role="dialog"]')) return;
+      for (let el = event.target; el instanceof Element; el = el.parentElement) {
+        if (el.matches("input, textarea, [contenteditable]") || getComputedStyle(el).touchAction === "none") return;
+      }
+      const { clientX: x, clientY: y } = event.touches[0];
+      start.current = { x, y, at: event.timeStamp };
+    },
+    onTouchEnd: (event) => {
+      const from = start.current;
+      start.current = null;
+      if (!from || event.touches.length) return;
+      const { clientX, clientY } = event.changedTouches[0];
+      const across = clientX - from.x;
+      if (across >= 80 && Math.abs(clientY - from.y) < across / 2 && event.timeStamp - from.at <= 600) close.current?.();
+    },
+    onTouchCancel: () => { start.current = null; },
+  };
+}
+
 // The close button on show: the innermost one (the last in the page) that
 // is enabled, visible and not under an inert parent, so a panel's own ×
 // goes before the frame's.
@@ -84,7 +117,9 @@ function useEscapeToClose() {
   }, []);
 }
 
-export function WalletFrame({ viewKey, title, top, close, foot, full = false, children }) {
+// `back`: the screen steps back with a swipe, as with Escape (every screen
+// but Home).
+export function WalletFrame({ viewKey, title, top, close, back = false, foot, full = false, children }) {
   useEscapeToClose();
   // The page never scrolls: the wallet fills the screen (up to 620 px, centred
   // beyond that), and what a taller screen adds goes to the pane, not to the
@@ -102,8 +137,9 @@ export function WalletFrame({ viewKey, title, top, close, foot, full = false, ch
     watch.observe(el);
     return () => watch.disconnect();
   }, []);
+  const swipe = useSwipeClose(back ? () => innermostClose()?.click() : null);
   return (
-    <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
+    <main {...swipe} className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
       <div ref={frame} style={{ maxWidth }} className="mx-auto flex h-full w-full max-h-[620px] min-h-0 flex-col">
         {/* Keep the old screen's layout while it fades. */}
         <AnimatePresence initial={false} mode="wait">
