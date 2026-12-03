@@ -618,6 +618,12 @@ test("Tip on X suggests the handles tipped before by prefix, any case, and the h
     assert.deepEqual(tipSuggestions(handles, profiles, typed), { rows: [], typed: null }, typed);
   }
   assert.equal(tipSuggestions(handles, profiles, " @Carmen ").typed, "carmen");
+  // Fuzzy past the start: a handle holding it, a saved name holding it, then
+  // a handle holding its letters in order, the closer matches first.
+  assert.deepEqual(tipSuggestions(handles, profiles, "ar").rows.map((r) => r.handle), ["carmen", "carl"]);
+  assert.deepEqual(tipSuggestions(["rk42", "bob"], { rk42: { handle: "RK42", name: "Robin King", picture: false, at: 1 } }, "robin").rows.map((r) => r.handle), ["rk42"], "a saved name holding it");
+  assert.deepEqual(tipSuggestions(["bcarl", "carmen", "cxrl"], profiles, "carl").rows.map((r) => r.handle), ["bcarl"], "carl inside bcarl, and no handle missing a letter");
+  assert.deepEqual(tipSuggestions(["cxaxrxl", "carl"], profiles, "carl").rows.map((r) => r.handle), ["carl", "cxaxrxl"], "the letters in order last");
 });
 
 // A restored wallet's question about its X handle (web/README.md, Tips).

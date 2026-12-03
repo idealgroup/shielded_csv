@@ -1152,22 +1152,30 @@ export function tippedHandles(transfers, profiles = {}) {
   return [...new Set([...handles, ...saved])];
 }
 
-// What the Tip on X field suggests for `typed`, the field's text as typed
-// or pasted: `rows`, the tipped handles (`tippedHandles`) starting with it
-// (its one leading `@` and the space around it aside), any case, at most
-// `limit`, each `{ handle, shown, name, picture }` (`shown` in X's case
-// where a profile is saved, `picture` whether it has one); and `typed`, the
-// handle the text is (`normaliseHandle`, read once), which the field's
-// Check checks, or null. Nothing here is asked of any server.
+// What Tip on X's list offers for `typed`, its field's text as typed or
+// pasted: `rows`, the tipped handles (`tippedHandles`) matching it (its one
+// leading `@` and the space around it aside), any case, at most `limit`,
+// each `{ handle, shown, name, picture }` (`shown` in X's case where a
+// profile is saved, `picture` whether it has one): a handle starting with
+// it first, then one or a saved name holding it, then a handle holding its
+// letters in order; and `typed`, the handle the text is (`normaliseHandle`,
+// read once), which the list offers to tip as it is, or null. Nothing here
+// is asked of any server.
 export function tipSuggestions(handles, profiles, typed, limit = 5) {
   const raw = String(typed ?? "").trim();
-  const prefix = (raw.startsWith("@") ? raw.slice(1) : raw).toLowerCase();
-  const rows = (prefix && !/^[A-Za-z0-9_]*$/.test(prefix) ? [] : handles)
-    .filter((h) => h.startsWith(prefix))
+  const query = (raw.startsWith("@") ? raw.slice(1) : raw).toLowerCase();
+  const inOrder = (h) => {
+    let at = 0;
+    for (const c of h) if (c === query[at]) at += 1;
+    return at === query.length;
+  };
+  const rank = (h, name) => (h.startsWith(query) ? 3 : h.includes(query) || name.includes(query) ? 2 : inOrder(h) ? 1 : 0);
+  const rows = (query && !/^[A-Za-z0-9_]*$/.test(query) ? [] : handles)
+    .map((h) => ({ h, p: savedProfile(profiles, h) }))
+    .map((r) => ({ ...r, score: rank(r.h, (r.p?.name ?? "").toLowerCase()) }))
+    .filter((r) => r.score > 0)
+    .sort((a, b) => b.score - a.score)
     .slice(0, limit)
-    .map((h) => {
-      const p = savedProfile(profiles, h);
-      return { handle: h, shown: p?.handle ?? h, name: p?.name ?? "", picture: !!p?.picture };
-    });
+    .map(({ h, p }) => ({ handle: h, shown: p?.handle ?? h, name: p?.name ?? "", picture: !!p?.picture }));
   return { rows, typed: normaliseHandle(typed) };
 }

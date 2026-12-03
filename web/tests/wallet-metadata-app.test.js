@@ -1921,7 +1921,7 @@ test("real App: a tip confirmed for escrow is checked again once the handle's ro
     await app.payTo("@erin");
     await app.amountKey("4");
     assert.match(app.host.textContent, /They can claim this by signing in with X/);
-    assert.ok(app.host.querySelector("input[aria-label='X handle']"), "the handle opens Tip on X's pad");
+    assert.match(app.host.textContent, /Tip to @erin/, "the handle opens Tip on X's pad");
     assert.equal(app.shownAmount(), "4", "with the amount typed on the keypad");
     assert.deepEqual(calls, [["resolve", "erin"]], "a handle entered on Send is shown, not tipped");
     await app.click("Slide to tip @erin");
@@ -1936,7 +1936,7 @@ test("real App: a tip confirmed for escrow is checked again once the handle's ro
     await app.click("Slide to tip @erin");
     assert.deepEqual(calls.at(-1), ["tip", "erin", 4, "registered", "e".repeat(64)], "the second slide pays the route shown");
     await app.finishSendTransition();
-    assert.equal(app.host.querySelector("input[aria-label='X handle']"), null, "Send has closed");
+    assert.equal(app.button("Slide to tip @erin"), undefined, "Send has closed");
   } finally { await app.close(); }
 });
 
