@@ -34,7 +34,8 @@ A request is charged before it is served, so a refused one has spent its
 budgets as far as the one that refused it (a post refused for its mailbox
 has spent a write and its bytes), and a request whose budget is spent
 waits for its refill, whatever the courier would have answered. A body
-without a length (chunked) is charged as the largest. `OPTIONS`
+without a length (chunked) is charged as the largest its endpoint accepts:
+512 KiB for a courier post, 1 MiB and 96 bytes for a backup. `OPTIONS`
 counts as an unsigned read, and the `Authorization: Mailbox` header moves
 only a `GET` or `DELETE` to signed reads.
 

@@ -51,7 +51,7 @@ const MAX_LIST_ENTRIES: usize = 256;
 pub const MAX_BACKUP_BYTES: usize = 1024 * 1024;
 /// What a backup upload carries before the backup: the digest of the backup
 /// it replaces and the signature.
-const BACKUP_HEADER: usize = 32 + 64;
+pub(crate) const BACKUP_HEADER: usize = 32 + 64;
 /// What a backup is kept behind on disk: the time of its last upload, in
 /// Unix seconds, big-endian.
 const STORED_AT: usize = 8;

@@ -31,6 +31,7 @@ use axum::response::{IntoResponse, Response};
 use governor::clock::{Clock, DefaultClock};
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 
+use crate::courier::{BACKUP_HEADER, MAX_BACKUP_BYTES, MAX_PROOF_BYTES};
 use crate::rpc::Caller;
 
 /// A kind of work a caller has a budget for.
@@ -164,7 +165,8 @@ fn mailbox(segment: &str) -> Option<[u8; 32]> {
 }
 
 /// A request body's length, `None` if unknown: hyper reads a chunked body
-/// even when a `Content-Length` comes before its `Transfer-Encoding`.
+/// even when a `Content-Length` comes before its `Transfer-Encoding`, so
+/// `costs` charges such a body as the largest its endpoint accepts.
 fn length(headers: &HeaderMap) -> Option<u64> {
     if headers.contains_key(header::TRANSFER_ENCODING) {
         return None;
@@ -175,13 +177,17 @@ fn length(headers: &HeaderMap) -> Option<u64> {
 }
 
 /// What a request costs, by its method, path (as the service receives it)
-/// and headers. A body of unknown length is charged as the largest.
+/// and headers. A body of unknown length is charged as the largest its
+/// endpoint accepts.
 fn costs(method: &Method, path: &str, headers: &HeaderMap) -> Vec<Cost> {
     let length = length(headers);
-    // In KiB, at least the 4 KiB the courier charges an entry.
-    let stored = length.map_or(u32::MAX, |l| {
-        l.div_ceil(1024).clamp(4, u32::MAX.into()) as u32
-    });
+    // In KiB, at least the 4 KiB the courier charges an entry. A body of
+    // unknown length is charged as the largest the endpoint takes, which
+    // the courier's body limit holds it to.
+    let stored = |largest: usize| {
+        let bytes = length.unwrap_or(largest as u64);
+        bytes.div_ceil(1024).clamp(4, u32::MAX.into()) as u32
+    };
     let signed = headers
         .get(header::AUTHORIZATION)
         .is_some_and(|v| v.as_bytes().starts_with(b"Mailbox "));
@@ -207,7 +213,14 @@ fn costs(method: &Method, path: &str, headers: &HeaderMap) -> Vec<Cost> {
             vec![(Budget::Listed, None, listed.clamp(1, 256) as u32)]
         }
         (&Method::PUT, ["backup", _]) => {
-            vec![(Budget::Writes, None, 1), (Budget::Stored, None, stored)]
+            vec![
+                (Budget::Writes, None, 1),
+                (
+                    Budget::Stored,
+                    None,
+                    stored(BACKUP_HEADER + MAX_BACKUP_BYTES),
+                ),
+            ]
         }
         // The caller's own budgets first, so that a refused post makes no
         // entry for its mailbox: one per mailbox would let a caller fill
@@ -215,7 +228,7 @@ fn costs(method: &Method, path: &str, headers: &HeaderMap) -> Vec<Cost> {
         (&Method::POST, [segment]) => match mailbox(segment) {
             Some(id) => vec![
                 (Budget::Writes, None, 1),
-                (Budget::Stored, None, stored),
+                (Budget::Stored, None, stored(MAX_PROOF_BYTES)),
                 (Budget::Mailbox, Some(id), 1),
                 (Budget::MailboxDay, Some(id), 1),
             ],
@@ -393,7 +406,11 @@ mod tests {
         );
         assert_eq!(
             costs(&Method::POST, &format!("/{id}"), &headers)[1],
-            (Budget::Stored, None, u32::MAX)
+            (Budget::Stored, None, 512)
+        );
+        assert_eq!(
+            costs(&Method::PUT, &format!("/backup/{id}"), &headers)[1],
+            (Budget::Stored, None, 1025)
         );
     }
 
