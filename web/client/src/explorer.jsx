@@ -19,7 +19,7 @@
 import { createBlockRefresh, refreshExplorer, createPublicationLookup, pendingSummary, pendingBundleKey, pendingKeys, pendingState, standsOpen, readPublications, walletPublication, publicationNotice, bundleParts, sigilParts } from "./explorer-data.js";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { AnimatePresence, MotionConfig, motion, useReducedMotion } from "motion/react";
+import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import { CopyButton, useCopyToClipboard } from "./components/interior/copy-button";
 import { Popover } from "./components/interior/popover";
 import { PressDepth } from "./components/interior/press-depth";
@@ -666,20 +666,15 @@ function Explorer() {
     return { root: params.get("block"), txid: params.get("tx") };
   }, [hash]);
   const focus = target ? "" : hash;
-  const [{ tab, dir }, setView] = useState({ tab: focus ? "yours" : "landed", dir: 1 });
+  const [tab, select] = useState(focus ? "yours" : "landed");
   // Older pages are loaded, up to a limit, until the target block is among them.
   const found = target && blocks.some((block) => block.root === target.root);
   const searching = target && !found && more && blocks.length > 0 && blocks.length < 10 * PAGE;
   useEffect(() => {
     if (searching) loadMore();
   }, [searching, blocks]);
-  const shift = useReducedMotion() ? 0 : dir;
   const validator = status?.sequencing === "validator";
   const TABS = tabs(validator);
-  const select = (next) => {
-    const order = (value) => TABS.findIndex((t) => t.value === value);
-    setView((prev) => ({ tab: next, dir: order(next) < order(prev.tab) ? -1 : 1 }));
-  };
   const { count: waiting, atLeast } = pendingSummary(pending);
 
   return (
@@ -709,8 +704,8 @@ function Explorer() {
           <SegmentedControl label="Explorer" options={TABS} value={tab} onValueChange={select} className="w-full" />
         </div>
         <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-          <AnimatePresence initial={false} mode="popLayout" custom={shift}>
-            <Pane key={tab} dir={shift}>
+          <AnimatePresence initial={false} mode="wait">
+            <Pane key={tab}>
               {tab === "landed" && (
                 <Landed catchingUp={catchingUp} blocks={blocks} mine={mine} more={more && blocks.length > 0} onMore={loadMore} validator={validator} target={target} missing={target && blocks.length > 0 && !found && !searching} />
               )}

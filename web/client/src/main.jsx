@@ -25,7 +25,7 @@ import { createRequestActions, createRequestHistory } from "./request-history.js
 import { FAUCET_WELCOME_KEY } from "./wallet-metadata.js";
 import { createGivenGiftStore } from "./given-gifts.js";
 import { milestone } from "./metrics.js";
-import { QR_QUIET, drawQr, drawn, qrShield } from "./qr-draw.js";
+import { drawQr, drawn, qrShield } from "./qr-draw.js";
 import { useCopyToClipboard } from "./components/interior/copy-button";
 import { Modal } from "./components/interior/modal";
 import { FloatingLabelInput } from "./components/interior/floating-label";
@@ -1035,49 +1035,8 @@ function PasteButton({ onPaste, label = "Paste payment request" }) {
   );
 }
 
-const QR_WAVE = 520;
-const QR_POP = 160;
-const easeOut = (p) => 1 - (1 - Math.min(1, Math.max(0, p))) ** 3;
-
-// The QR's modules in the order they appear: from each corner towards the
-// middle, a module's time growing with its distance to the nearest corner
-// (eased, so the wave slows as it closes in).
-function qrCells(n) {
-  const q = QR_QUIET;
-  const corners = [[q, q], [n - q, q], [q, n - q], [n - q, n - q]];
-  const far = Math.hypot(n / 2 - q, n / 2 - q);
-  const cells = [];
-  for (let r = q; r < n - q; r++)
-    for (let c = q; c < n - q; c++) {
-      const d = Math.min(...corners.map(([x, y]) => Math.hypot(c + 0.5 - x, r + 0.5 - y)));
-      cells.push([c, r, QR_WAVE * (1 - Math.sqrt(1 - Math.min(1, d / far)))]);
-    }
-  return cells.sort((a, b) => a[2] - b[2]);
-}
-
-// One frame of a QR being drawn in, `t` ms in: each module whose time has
-// come grows from its centre, showing the finished QR through it, so the
-// last frame is the QR itself. False once done.
-function revealQr(ctx, qr, cells, t) {
-  const u = qr.image.width / qr.count;
-  const shown = new Path2D();
-  for (const [c, r, at] of cells) {
-    if (at > t) break;
-    const side = (u + 1) * easeOut((t - at) / QR_POP);
-    shown.rect((c + 0.5) * u - side / 2, (r + 0.5) * u - side / 2, side, side);
-  }
-  ctx.save();
-  ctx.clip(shown);
-  ctx.drawImage(qr.image, 0, 0);
-  ctx.restore();
-  if (t < QR_WAVE + QR_POP) return true;
-  ctx.drawImage(qr.image, 0, 0);
-  return false;
-}
-
-// The QRs drawn so far (a few), by size and text, `{ image, count }`: one
-// drawn before shows at once. One let go of is left to the garbage
-// collector, not closed: a card may still be drawing it in.
+// A small cache of rendered QR images by size and text. A card may still
+// use an evicted image, so leave it to the garbage collector.
 const drawnQrs = new Map();
 
 function keepQr(key, qr) {
@@ -1094,14 +1053,13 @@ let asks = 0;
 const drawing = new Map();
 
 function drawOnPage(text, size) {
-  const { canvas, count } = drawQr(text, size, document.createElement("canvas"));
-  if (drawn(canvas)) return { image: canvas, count };
+  const { canvas } = drawQr(text, size, document.createElement("canvas"));
+  if (drawn(canvas)) return canvas;
   canvas.width = canvas.height = 0;
   return null;
 }
 
-// The QR for `text`, `size` pixels a side: `{ image, count }`, or null when no
-// canvas could be drawn.
+// The QR image at the requested pixel size, or null if drawing failed.
 function renderQr(text, size) {
   const key = `${size}:${text}`;
   if (drawnQrs.has(key)) return Promise.resolve(drawnQrs.get(key));
@@ -1120,9 +1078,9 @@ function renderQr(text, size) {
   const done = new Promise((resolve) => {
     if (!qrWorker) return void setTimeout(() => resolve(drawOnPage(text, size)), 0);
     const id = ++asks;
-    asked.set(id, ({ image, count }) => {
+    asked.set(id, ({ image }) => {
       asked.delete(id);
-      resolve(image ? { image, count } : drawOnPage(text, size));
+      resolve(image ?? drawOnPage(text, size));
     });
     qrWorker.postMessage({ id, text, size });
   }).then((qr) => {
@@ -1134,16 +1092,13 @@ function renderQr(text, size) {
   return done;
 }
 
-// `size`: its side in CSS pixels. A QR drawn before shows at once. Any other
-// shows the placeholder, white with the shield, in the same frame (never the
-// QR it replaces), while it is drawn off the page's thread, and then comes in
-// from each corner. One that only changes size keeps showing, scaled, until
-// it is drawn at the new size. A canvas let go of is emptied at once: Safari
-// counts it against its canvas memory until then.
+// Show the complete QR as soon as drawing finishes. The shield remains
+// visible while a new QR is drawing. When only the size changes, keep the
+// current QR scaled until its replacement is ready. Release canvas memory
+// when the image unmounts for Safari.
 function QrImage({ text, size: side = QR_SIZE, className = "" }) {
   const ref = useRef(null);
-  const reduced = useReducedMotion();
-  // The text of the QR the card shows (drawn or coming in), or null.
+  // The text of the QR the card shows, or null.
   const showing = useRef(null);
   useEffect(() => {
     const canvas = ref.current;
@@ -1168,7 +1123,7 @@ function QrImage({ text, size: side = QR_SIZE, className = "" }) {
     }
     if (ready) {
       showing.current = text;
-      return void ctx.drawImage(ready.image, 0, 0);
+      return void ctx.drawImage(ready, 0, 0);
     }
     if (!resized) {
       showing.current = null;
@@ -1179,25 +1134,14 @@ function QrImage({ text, size: side = QR_SIZE, className = "" }) {
     }
     if (!text) return;
     let live = true;
-    let frame;
-    renderQr(text, size).then((qr) => {
+    renderQr(text, size).then((image) => {
       if (!live) return;
       showing.current = text;
-      if (!qr) return void drawQr(text, size, canvas);
-      if (reduced || resized) return void ctx.drawImage(qr.image, 0, 0);
-      const cells = qrCells(qr.count);
-      let start;
-      const step = (now) => {
-        start ??= now;
-        if (live && revealQr(ctx, qr, cells, now - start)) frame = requestAnimationFrame(step);
-      };
-      frame = requestAnimationFrame(step);
+      if (image) ctx.drawImage(image, 0, 0);
+      else drawQr(text, size, canvas);
     });
-    return () => {
-      live = false;
-      cancelAnimationFrame(frame);
-    };
-  }, [text, side, reduced]);
+    return () => { live = false; };
+  }, [text, side]);
   return <canvas ref={ref} className={`block ${className}`} style={{ width: side, height: side, borderRadius: Math.round(side * 0.04) }} />;
 }
 
