@@ -98,7 +98,7 @@ async function harness({ props = {}, book = defaultBook, requested = [], shareCa
   const wallet = {
     courier: () => ({ current: null, known: [] }), subscribeEvents: () => () => {},
     metadata: { owns: () => false }, hasStoredWallet: () => true, hasTakenWallet: () => true, settleUnusedHint: async () => false, unlockStored: async () => true,
-    pendingGifts: () => [], isGiftSecret,
+    pendingGifts: () => [], isGiftSecret, givenHere: () => true,
     parseRequest,
     withdrawals: { available: false, isAddress: async () => false, addressType: async () => undefined, addressUsed: async () => false, status: async () => bridge, used: async () => false, ...withdrawals },
     lightning: {
@@ -149,6 +149,7 @@ async function harness({ props = {}, book = defaultBook, requested = [], shareCa
       if (name === "./payment-intent.js") return require("../client/src/payment-intent.js");
       if (name === "./given-gifts.js") return { createGivenGiftStore: () => ({ list: () => [] }) };
       if (name === "./captcha.js") return { GATED: true };
+      if (name.includes("copy-button")) return { useCopyToClipboard: () => ({ copy() {}, status: "" }) };
       if (name.includes("press-depth")) return { PressDepth: ({ children, onClick, disabled, type, ...props }) => React.createElement("button", { type: type ?? "button", onClick, disabled, "aria-label": props["aria-label"], "aria-current": props["aria-current"], "aria-pressed": props["aria-pressed"] }, children) };
       if (name.includes("floating-label")) return { FloatingLabelInput: ({ label, value, onChange, inputRef }) => React.createElement("input", { "aria-label": label, value, ref: inputRef, onChange: event => onChange(event.target.value) }) };
       // An option of a segmented control is a button "<label>: <option>".
@@ -882,21 +883,49 @@ test("Send: with no sends yet the box says what the four buttons do, with no hea
   } finally { await app.close(); }
 });
 
-test("Send: a latest payment's tap opens Send again for it, and a gift's opens its code over the landing", async () => {
+test("Send: a latest payment's tap opens Send again for it, and a gift's shows it in the landing's place", async () => {
   const again = [];
   const app = await harness({ props: { recent: LATEST, onPayAgain: (row) => again.push(row) } });
   try {
     await app.click("Pay Bob ₿ 2 again");
     assert.deepEqual(again, [LATEST[2]], "the App opens Send for that contact and amount");
     await app.click("Show the gift of ₿ 6");
+    assert.ok(!app.landing(), "in the landing's place");
+    assert.match(app.host.textContent, /Gift link/);
+    assert.match(app.host.textContent, /₿ 6/);
+    assert.match(app.host.textContent, /Not claimed yet/, "how it stands, in words");
+    assert.ok(!app.button("Send settings"), "no gear over it");
+    await app.click("Show QR");
     const code = document.body.querySelector("[data-gift-qr]");
     assert.equal(code.getAttribute("data-gift-qr"), `https://wallet.test/#gift=${"ab".repeat(16)}`);
     assert.match(code.textContent, /Gift QR for 6/);
-    assert.ok(app.landing(), "over the landing");
     await app.click("Close gift");
-    assert.ok(!document.body.querySelector("[data-gift-qr]"), "closed, the landing");
+    assert.ok(!document.body.querySelector("[data-gift-qr]"), "closed, back to the gift");
+    await app.click("Back to Send");
+    assert.ok(app.landing(), "Back: the landing");
   } finally { await app.close(); }
 });
+
+// Take back, from a gift's view, asks first and stays there, saying how it
+// went, whatever the outcome: nothing opens Activity.
+for (const outcome of [true, false]) {
+  test(`Send: a gift's Take back asks first and stays on the gift (${outcome ? "taken back" : "refused"})`, async () => {
+    const taken = [];
+    const given = { id: "g1", secret: "ab".repeat(16), owner: SEND_VIEW.identity, status: "ready" };
+    const app = await harness({ props: { recent: LATEST, gifts: [given], onTakeBackGift: async (entry, view) => { taken.push([entry.id, view]); return outcome; } } });
+    try {
+      await app.click("Show the gift of ₿ 6");
+      await app.click("Take back");
+      assert.deepEqual(taken, [], "asked first");
+      assert.ok(app.button("Keep it"));
+      await app.click("Confirm taking back the gift");
+      assert.deepEqual(taken, [["g1", SEND_VIEW]], "taken back in Send's wallet");
+      assert.match(app.host.textContent, outcome ? /Taken back: the coins are yours again/ : /Could not take the gift back/);
+      assert.equal(app.done(), 0, "Send stays open, on the gift");
+      assert.ok(app.button("Back to Send"));
+    } finally { await app.close(); }
+  });
+}
 
 test("Send: the latest sends open over the whole card, as Request's open requests do, with Back under them", async () => {
   const app = await harness({ props: { recent: LATEST } });
@@ -907,8 +936,8 @@ test("Send: the latest sends open over the whole card, as Request's open request
     assert.ok(!app.button("Send settings"), "nor the gear");
     assert.equal(app.host.querySelectorAll("li button").length, 3, "every one of them");
     await app.click("Show the gift of ₿ 6");
-    assert.ok(document.body.querySelector("[data-gift-qr]"), "a gift's code opens from there too");
-    await app.click("Close gift");
+    assert.match(app.host.textContent, /Not claimed yet/, "a gift shows from there too");
+    await app.click("Back to Send");
     await app.click("Close extended view");
     assert.ok(app.landing(), "Back to the landing");
   } finally { await app.close(); }

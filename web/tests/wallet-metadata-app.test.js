@@ -5244,18 +5244,24 @@ test("real App: Gift QR opens with Copy and Share after funding returns the link
     app.wallet.fundedGifts = [`addr-${secret}`];
     await app.emit();
     await app.click("Show the gift of ₿ 5");
-    assert.ok(app.giftCard(), "the gift is among the latest sends, and opens its code again");
+    assert.ok(!app.giftCard(), "the gift is among the latest sends, and shows in the landing's place");
+    assert.match(app.host.textContent, /Not claimed yet/);
+    await app.click("Show QR");
+    assert.ok(app.giftCard(), "its code again");
+    await app.settle(() => app.giftCard().click());
     await app.click("Copy link");
     await app.click("Share");
     assert.match(app.copied.at(-1), /#gift=/);
     assert.deepEqual(shared, [app.copied.at(-1)]);
     let claimed;
     app.wallet.claimGift = async value => { claimed = value; return { alreadyReceived: false }; };
-    await app.click("Take back"); await app.click("Cancel");
+    await app.click("Take back"); await app.click("Keep it");
     assert.equal(claimed, undefined);
-    await app.click("Take back"); await app.click("Confirm take back");
+    await app.click("Take back"); await app.click("Confirm taking back the gift");
+    await act(async () => { await tick(); await tick(); });
     assert.equal(claimed, secret);
-    assert.match(app.host.textContent, /Gift returned to your wallet/);
+    assert.match(app.host.textContent, /Taken back: the coins are yours again/, "said on the gift, where it was taken back");
+    assert.ok(app.button("Back to Send"), "Send stays open");
   } finally { await app.close(); }
 });
 

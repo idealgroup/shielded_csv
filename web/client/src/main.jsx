@@ -2192,9 +2192,14 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // On a rail's page it names that rail's alone.
   const payoutPrompt = withdrawPrompt(rail ? { onchain: rail === "bitcoin", lightning: rail === "lightning" } : { onchain: wallet.withdrawals.available, lightning: wallet.lightning.available });
   // The gift whose code is over the whole screen (`{ link, amount }`): one
-  // just funded, or one of the latest sends tapped. Closing it leaves the
-  // landing.
+  // just funded, or the one a gift's view shows. Closing it leaves what was
+  // under it.
   const [gift, setGift] = useState(null);
+  // A latest send's gift shown in the card (`{ link, amount, created }`),
+  // and how a take back of a gift goes, by its link ("busy", "done",
+  // "failed"): it stays on show there whatever the outcome.
+  const [giftShown, setGiftShown] = useState(null);
+  const [takeBacks, setTakeBacks] = useState({});
   // The landing's latest sends over the whole card, Back under them.
   const [latestOpen, setLatestOpen] = useState(false);
   const [giftReview, setGiftReview] = useState(() => (startTip ? { amount: 0 } : null));
@@ -2241,7 +2246,17 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
       (kind === "tip" ? tipButton : giftButton).current?.querySelector("button")?.focus({ preventScroll: true });
     }
   }, [giftReview, giftFunding, tipPick]);
-  const given = gift && gifts.find(entry => giftUrl(entry.secret) === gift.link);
+  const givenOf = (link) => gifts.find((entry) => giftUrl(entry.secret) === link);
+  const given = gift && givenOf(gift.link);
+  // Whether this wallet, as Send's, can take back the gift given here.
+  const canTakeBack = (entry) => !!entry && !replaced && entry.status !== "claimed" && entry.owner === sendView?.identity && wallet.givenHere(entry) === true;
+  // Take back, confirmed: the gift's view shows it under way, then taken
+  // back or not; nothing navigates away.
+  const takeBack = async (link, entry) => {
+    setTakeBacks((all) => ({ ...all, [link]: "busy" }));
+    const done = await onTakeBackGift(entry, sendView).catch(() => false);
+    setTakeBacks((all) => ({ ...all, [link]: done ? "done" : "failed" }));
+  };
   useEffect(() => {
     if (tipTo) tipSlide.current?.scrollIntoView?.({ block: "nearest" });
   }, [tipTo]);
@@ -3765,7 +3780,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // screen.
   const latestRow = (row) => (
     <li key={row.id} className="border-b border-black last:border-b-0 dark:border-white">
-      <button type="button" onClick={() => (row.gift ? setGift({ link: giftUrl(row.gift.secret), amount: row.amount }) : onPayAgain(row))}
+      <button type="button" onClick={() => (row.gift ? setGiftShown({ link: giftUrl(row.gift.secret), amount: row.amount, created: row.created }) : onPayAgain(row))}
         aria-label={row.gift ? `Show the gift of ${formatBtc(row.amount)}` : `Pay ${row.name} ${formatBtc(row.amount)} again`}
         className={`${rowButton} w-full justify-between px-3.5 py-2`} style={tapStyle}>
         <span className="flex min-w-0 flex-col">
@@ -3911,7 +3926,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // The settings' gear shows on the landing alone: not in the contacts or
   // the latest sends, nor once a payee, a scan, a paste or a gift is in.
   // Close under them goes back to it.
-  const gear = mode === "amount" && !giftReview && !tipPick && !latestOpen && !reading && !start.withdraw && !settings;
+  const gear = mode === "amount" && !giftReview && !giftShown && !tipPick && !latestOpen && !reading && !start.withdraw && !settings;
   const back = () => (listed.length ? pick(listed[listed.length - 1].i) : go("amount"));
   useFrameToggles(onToggles, { settingsOn: settings, gear }, () => setSettings(true));
   const recipientTools = start.withdraw && (
@@ -3931,7 +3946,7 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
   // payees' extended view, the contacts, the latest sends and the settings;
   // on the landing the balance is there, on a pad its amount.
   const shown = mode === "scan" ? scanFrom.current : mode;
-  const full = !start.withdraw && (shown === "to" || expanded || (shown === "amount" && (latestOpen || (tipPick && !giftReview))) || settings);
+  const full = !start.withdraw && (shown === "to" || expanded || (shown === "amount" && (latestOpen || (!giftReview && (tipPick || giftShown)))) || settings);
   useLayoutEffect(() => { onFull?.(full); }, [onFull, full]);
   const top = padOpen ? padTop :
     mode === "amount" || mode === "scan" || (mode === "to" && !start.withdraw) ? (
@@ -4071,8 +4086,12 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
         <AnimatePresence>
           {gift && (
             <GiftQr key={gift.link} onClose={() => setGift(null)} link={gift.link} amount={gift.amount} price={price} claimed={given?.status === "claimed"}
-              onTakeBack={given && !replaced && given.owner === sendView?.identity && wallet.givenHere(given) === true
-                ? () => onTakeBackGift(given, sendView) : undefined} />
+              // Taken back from here, the gift's view follows the return.
+              onTakeBack={canTakeBack(given) ? () => {
+                setGiftShown({ link: gift.link, amount: gift.amount, created: new Date().toISOString() });
+                setGift(null);
+                takeBack(gift.link, given);
+              } : undefined} />
           )}
         </AnimatePresence>,
         document.body,
@@ -4083,20 +4102,30 @@ function SendFlow({ inActivity = false, acceptCards, onCourierChanged, start, dr
             <WalletSettings actions={actions} acceptCards={acceptCards} onCourierChanged={onCourierChanged} onClose={() => setSettings(false)} />
           </Slide>
         )}
-        {shown === "amount" && !giftReview && latestOpen && !settings && (
+        {shown === "amount" && !giftReview && giftShown && !settings && (
+          <Slide key="gift-shown" dir={side} className="flex min-h-0 flex-1 flex-col gap-2">
+            <BoxFrame view="gift">
+              <GiftDetail key={giftShown.link} {...giftShown} price={price} given={givenOf(giftShown.link)} canTakeBack={canTakeBack(givenOf(giftShown.link))}
+                takeBack={takeBacks[giftShown.link]} onTakeBack={() => takeBack(giftShown.link, givenOf(giftShown.link))}
+                onShowQr={() => setGift({ link: giftShown.link, amount: giftShown.amount })} />
+            </BoxFrame>
+            <FootButton icon={CHEVRON_LEFT_ICON} label="Back to Send" onClick={() => setGiftShown(null)}>Back</FootButton>
+          </Slide>
+        )}
+        {shown === "amount" && !giftReview && !giftShown && latestOpen && !settings && (
           <Slide key="latest" dir={side} className="flex min-h-0 flex-1 flex-col gap-2">
             <BoxFrame view="latest">{latestRows}</BoxFrame>
             <FootButton icon={EXPAND_ICON} label="Close extended view" onClick={() => setLatestOpen(false)}>Close extended view</FootButton>
           </Slide>
         )}
-        {shown === "amount" && !giftReview && tipPick && !settings && (
+        {shown === "amount" && !giftReview && !giftShown && tipPick && !settings && (
           <Slide key="tip-pick" dir={side} className="flex min-h-0 flex-1 flex-col gap-2">
             <TipPicker query={tipQuery} onQuery={setTipQuery} tipped={tipped} profiles={profiles} onTipBatch={onTipBatch}
               onPick={(handle) => resolve(`@${handle}`)} />
             <FootButton icon={CHEVRON_LEFT_ICON} label="Back to Send" onClick={closeTipPick}>Back</FootButton>
           </Slide>
         )}
-        {shown === "amount" && !giftReview && !tipPick && !latestOpen && !settings && (
+        {shown === "amount" && !giftReview && !giftShown && !tipPick && !latestOpen && !settings && (
           <Slide key="landing" dir={side} className="flex min-h-0 flex-1 flex-col gap-2">
             {landing}
           </Slide>
@@ -5695,6 +5724,73 @@ function hostOf(url) {
 // back as text under it. Whoever holds the link can take the coins, and the
 // giver can still spend them until it is taken. A tap anywhere but an
 // action, or Escape, closes it.
+// A gift link this wallet gave (a latest send), over Send's card: its
+// amount, when, whether it was claimed, in words, and while it waits Show
+// QR (its code over the whole screen), Copy link, Share (where the device
+// has a share sheet) and Take back, which asks first ("Keep it" or "Take
+// back" again) and stays here, saying it is under way, then Taken back or
+// why not (`takeBack`).
+function GiftDetail({ link, amount, created, price, given, canTakeBack, takeBack, onTakeBack, onShowQr }) {
+  const [confirming, setConfirming] = useState(false);
+  const { copy, status: copied } = useCopyToClipboard();
+  const [shareError, setShareError] = useState("");
+  const back = takeBack === "done";
+  const claimed = given?.status === "claimed";
+  const waiting = !claimed && !back && takeBack !== "busy";
+  const status = back ? "Taken back: the coins are yours again" : takeBack === "busy" ? "Taking it back…" : claimed ? "Claimed" : "Not claimed yet";
+  const share = async () => {
+    try {
+      await navigator.share({ url: link });
+    } catch (error) {
+      if (error.name !== "AbortError") setShareError(uiError(error, "Could not share"));
+    }
+  };
+  return (
+    <div className="no-scrollbar flex min-h-0 flex-1 flex-col overflow-y-auto">
+      <div className="flex flex-col items-center gap-1 border-b border-black px-4 py-5 text-center dark:border-white">
+        <p className="text-[14px]">Gift link</p>
+        <p className={`text-[36px] font-semibold leading-tight tracking-tight tabular-nums ${back ? "line-through" : ""}`}>{formatBtc(amount)}</p>
+        <p className="text-[13px]">{formatUsd(amount, price) || ""}</p>
+      </div>
+      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 border-b border-black px-4 py-3 text-[14px] dark:border-white">
+        <dt className="font-semibold">Made</dt><dd>{created ? timeAgo(created) : "At an unknown time"}</dd>
+        <dt className="font-semibold">Status</dt><dd role="status">{status}</dd>
+      </dl>
+      {waiting && (
+        <>
+          <p className="border-b border-black px-4 py-3 text-[13px] leading-snug dark:border-white">Anyone with this link can claim the gift.</p>
+          <div className="flex flex-wrap items-center justify-center gap-x-4 border-b border-black px-2 py-1.5 dark:border-white">
+            <TextAction icon={SHOW_QR_ICON} onClick={onShowQr}>Show QR</TextAction>
+            <TextAction icon={copied === "copied" ? CHECK_ICON : COPY_ICON} onClick={() => copy(link)}>{copied === "copied" ? "Copied" : "Copy link"}</TextAction>
+            {navigator.share && <TextAction icon={SHARE_ICON} onClick={share}>Share</TextAction>}
+          </div>
+        </>
+      )}
+      {waiting && canTakeBack && (
+        <div className="flex flex-col gap-2 px-4 py-3">
+          {confirming ? (
+            <>
+              <p className="text-[13px] leading-snug">Take back this gift? Its link stops working and the coins come back to you.</p>
+              <div className="grid grid-cols-2 gap-2.5">
+                <PressDepth onClick={() => setConfirming(false)} wrapperClassName="w-full" className="h-11! w-full">Keep it</PressDepth>
+                <PressDepth onClick={() => { setConfirming(false); onTakeBack(); }} aria-label="Confirm taking back the gift" wrapperClassName="w-full" className="h-11! w-full">Take back</PressDepth>
+              </div>
+            </>
+          ) : (
+            <PressDepth onClick={() => setConfirming(true)} wrapperClassName="w-full" className="h-11! w-full gap-2!">
+              <Icon path={RESEND_ICON} className="size-[18px]" />
+              Take back
+            </PressDepth>
+          )}
+        </div>
+      )}
+      {(takeBack === "failed" || shareError) && (
+        <p role="alert" className="px-4 py-3 text-[13px] leading-snug text-red-600 dark:text-red-400">{shareError || "Could not take the gift back. Check Activity before trying again."}</p>
+      )}
+    </div>
+  );
+}
+
 function GiftQr({ link, amount, price, claimed, onTakeBack, onClose }) {
   const [confirming, setConfirming] = useState(false);
   const { copy, status: copyStatus } = useCopyToClipboard();
@@ -9180,10 +9276,11 @@ export function App() {
   // the gift's eligibility, and a failed claim retains its recovery state.
   const takingBack = useRef(new Set());
   const [takingBackGifts, setTakingBackGifts] = useState(() => new Set());
+  // Whether the gift came back (false where it could not be taken back).
   const takeBackGift = async (entry, view) => {
-    if (!sameView(view, shownView.current) || takingBack.current.has(entry.id)) return;
+    if (!sameView(view, shownView.current) || takingBack.current.has(entry.id)) return false;
     const gift = readGifts().find((g) => g.id === entry.id && g.address === entry.address);
-    if (!gift || gift.status === "claimed" || wallet.givenHere(gift) !== true || (gift.owner && gift.owner !== view.identity)) return;
+    if (!gift || gift.status === "claimed" || wallet.givenHere(gift) !== true || (gift.owner && gift.owner !== view.identity)) return false;
     takingBack.current.add(gift.id);
     setTakingBackGifts(new Set(takingBack.current));
     try {
@@ -9195,7 +9292,9 @@ export function App() {
           // still update the row when local storage becomes writable again.
         }
         syncGifts();
+        return true;
       }
+      return false;
     } finally {
       takingBack.current.delete(gift.id);
       setTakingBackGifts(new Set(takingBack.current));
@@ -9612,11 +9711,8 @@ export function App() {
       recent={inActivity ? [] : latestSends}
       // That contact, that amount, on the pad.
       onPayAgain={(row) => openSend(row.card, row.amount)}
-      onTakeBackGift={(entry, view) => {
-        setActivityView("history");
-        showTab("activity");
-        takeBackGift(entry, view);
-      }}
+      // Send's gift view follows the return where it was asked for.
+      onTakeBackGift={takeBackGift}
       onGiftLink={takeGift}
       onDone={() => { setActivityView("history"); showTab("activity"); }}
       onUnlocked={claimAfterUnlock}
