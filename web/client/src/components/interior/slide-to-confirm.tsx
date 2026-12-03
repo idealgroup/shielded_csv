@@ -257,8 +257,6 @@ export function SlideToConfirm({
         onBlurCapture={() => setRinged(false)}
         className={`relative h-[52px] w-full select-none overflow-hidden rounded-[14px] border border-black bg-white p-1 shadow-[inset_0_1px_2px_rgba(28,25,23,0.07)] transition-[border-color,box-shadow] duration-150 dark:border-white dark:bg-black dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.4)] ${
           ringed ? "ring-2 ring-black dark:ring-white" : ""
-        } ${
-          disabled ? "opacity-50" : ""
         }`}
       >
         <motion.div
@@ -301,6 +299,10 @@ export function SlideToConfirm({
             disabled || confirmed
               ? "cursor-default"
               : "cursor-grab active:cursor-grabbing"
+          } ${
+            // Disabled, the knob alone is grey: the label says what is
+            // missing, in full ink.
+            disabled ? "opacity-50" : ""
           }`}
         >
           <motion.span

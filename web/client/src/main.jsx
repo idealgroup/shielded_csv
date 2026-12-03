@@ -1811,9 +1811,9 @@ function MyCardDialog({ actions, onClose }) {
 // A page over the whole screen (My contact, Request's code): what it holds,
 // centred, and at its foot "Tap to go back", quietly. A tap anywhere but a
 // button, or Escape, closes it, back to whatever was on show.
-// A quiet line that says what a first tap does: small, and lighter than
-// the text around it.
-const HINT = "text-[12px] text-black/60 dark:text-white/60";
+// A quiet line that says what a first tap does: small, in full ink as all
+// text is (grey is for what cannot be tapped now, or is struck through).
+const HINT = "text-[12px]";
 
 function FullscreenCard({ label, onClose, children }) {
   useEffect(() => {
@@ -4809,8 +4809,9 @@ export function RequestPanel({ request, shown, checked = null, book, price, draf
   }, [spare]);
   const top = (
     <section style={{ transform: `translateY(${drop}px)` }} className="absolute inset-0 flex flex-col items-center justify-center gap-1">
-      {/* What the amount is, a muted label, where Send says whom it pays. */}
-      <div className="flex h-5 max-w-full items-center px-4 text-[15px] text-black/60 dark:text-white/60">
+      {/* What the amount is, a label in full ink, smaller and lighter than
+          the amount, where Send says whom it pays. */}
+      <div className="flex h-5 max-w-full items-center px-4 text-[15px]">
         <span className="truncate">{picked ? `Requesting from ${picked.name}` : "Requesting"}</span>
       </div>
       <div ref={amount.scope} className="tabular-nums">
