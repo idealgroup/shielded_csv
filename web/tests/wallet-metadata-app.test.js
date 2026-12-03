@@ -3378,7 +3378,7 @@ test("real App: a contact is added from a card and a name, and sends nothing", a
   try {
     await contactsMode(app);
     await app.click("Add contact");
-    await app.fill("Their contact card", "web+scsv:tscsv1bobscard");
+    await app.fill("Contact card", "web+scsv:tscsv1bobscard");
     await app.click("Add");
     assert.equal(app.contactCalls.some(c => c.name === "add"), false, "a contact needs a name");
     assert.match(app.host.textContent, /Give the contact a name/);
@@ -3393,6 +3393,22 @@ test("real App: a contact is added from a card and a name, and sends nothing", a
   } finally { await app.close(); }
 });
 
+test("real App: Add contact opens its form under the contacts, as Add a courier does, and Cancel closes it", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice];
+  try {
+    await contactsMode(app);
+    await app.click("Add contact");
+    assert.ok(app.button("Alice"), "the contacts stay listed over the form");
+    assert.ok(app.host.querySelector('input[aria-label="Name"]') && app.host.querySelector('input[aria-label="Contact card"]'), "a name and the card");
+    assert.ok(app.button("Paste a contact card") && app.button("Scan a contact card"), "Paste and Scan at the card's end");
+    assert.ok(!app.button("Add contact"), "no + while the form shows");
+    await app.click("Cancel adding a contact");
+    assert.ok(app.button("Add contact"), "+ again");
+    assert.equal(app.host.querySelector('input[aria-label="Name"]'), null);
+  } finally { await app.close(); }
+});
+
 test("real App: a contact's name is not taken twice and a bad card is refused", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   app.book.contacts = [alice];
@@ -3403,10 +3419,10 @@ test("real App: a contact's name is not taken twice and a bad card is refused", 
   try {
     await contactsMode(app);
     await app.click("Add contact");
-    await app.fill("Name", "alice"); await app.fill("Their contact card", "tscsv1other");
+    await app.fill("Name", "alice"); await app.fill("Contact card", "tscsv1other");
     await app.click("Add");
     assert.match(app.host.textContent, /Another contact is called alice/);
-    await app.fill("Name", "Carol"); await app.fill("Their contact card", "not-a-card");
+    await app.fill("Name", "Carol"); await app.fill("Contact card", "not-a-card");
     await app.click("Add");
     assert.match(app.host.textContent, /Not a contact card/);
     assert.equal(app.contactCalls.some(c => c.name === "add"), false);
@@ -3418,7 +3434,7 @@ test("real App: Add contact from Request refuses an any-amount payment request a
   try {
     await contactsMode(app);
     await app.click("Add contact");
-    await app.fill("Their contact card", "tscsv1alicesanyamountrequestnomessage00000000");
+    await app.fill("Contact card", "tscsv1alicesanyamountrequestnomessage00000000");
     await app.fill("Name", "Alice");
     await app.click("Add");
     assert.match(app.host.textContent, /That is a payment request, not a contact card/);
@@ -4139,7 +4155,7 @@ test("real App: an action on an empty book is bound to the view it was shown und
     await contactsMode(app);
     await app.click("Add contact");
     await app.fill("Name", "Carol");
-    await app.fill("Their contact card", "tscsv1carolcard");
+    await app.fill("Contact card", "tscsv1carolcard");
     // Not read yet here: the book on screen is the one copy's, with nothing in it.
     app.replaceCopy();
     await app.click("Add");

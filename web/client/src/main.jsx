@@ -1475,10 +1475,15 @@ function nameTaken(contacts, name, except) {
   return contacts.some((c) => c.id !== except && c.name.trim().toLowerCase() === given);
 }
 
-// Add a contact from its public card, scanned or pasted, under a name; or,
-// with `introduction` (one that carries no request: those are Activity's),
-// accept the one who introduced themselves under a name, or dismiss them.
-function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd, onAccept, onDismiss, onMessage }) {
+// Add a contact from its public card, pasted or scanned, under a name, as
+// Add a courier works: under the contact list, the name and the card's
+// field with Paste and Scan at its end (Scan opens the camera over the
+// whole screen, as Send's does), Cancel and Add sharing the width under
+// them, a refusal under its field. Or, with `introduction` (one that
+// carries no request: those are Activity's), accept the one who introduced
+// themselves under a name, or dismiss them; its refusals are the card's
+// first row (`onMessage`).
+function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd, onAccept, onDismiss, onMessage, onCancel }) {
   const [name, setName] = useState("");
   const [card, setCard] = useState(initialCard);
   const [nameError, setNameError] = useState("");
@@ -1489,11 +1494,15 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
     setCard(normalizeScannedPayment(value));
     setCardError("");
   };
-  // In the contacts card the refusals are the card's first row, not hints.
+  const paste = async () => {
+    try {
+      take((await navigator.clipboard.readText()).trim());
+    } catch {}
+  };
   const refusal = nameError || cardError;
   useEffect(() => onMessage?.(refusal ? { key: refusal, text: refusal, error: true, onDismiss: () => { setNameError(""); setCardError(""); } } : null), [refusal]);
   const save = async () => {
-    if (scanning || busy) return;
+    if (busy) return;
     if (!name.trim()) return setNameError("Give the contact a name");
     if (nameTaken(contacts, name)) return setNameError(`Another contact is called ${name.trim()}`);
     setBusy(true);
@@ -1527,14 +1536,13 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
         event.preventDefault();
         save();
       }}
-      className={`flex flex-col gap-1 ${scanning ? "h-full min-h-0" : ""}`}
+      className="flex flex-col gap-1"
     >
       {introduction && <p className="pb-1 text-[12px] leading-snug"><span className="tabular-nums">{shortAddress(introduction.mailbox)}</span> · Name them to accept.</p>}
       <FloatingLabelInput
         label="Name"
         value={name}
         inputRef={nameField}
-        hintRow={!scanning}
         onChange={(value) => {
           setName(value);
           setNameError("");
@@ -1544,39 +1552,61 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
         hint={onMessage ? undefined : nameError}
         invalid={!!nameError}
       />
-      {!introduction && (
+      {introduction ? (
+        <div className="flex flex-wrap justify-end gap-2 pt-1">
+          <PressDepth onClick={onDismiss} disabled={busy}>Dismiss</PressDepth>
+          <PressDepth type="submit" disabled={busy}>Accept</PressDepth>
+        </div>
+      ) : (
         <>
-          <SegmentedControl
-            label="Contact card input"
-            options={[{ value: "paste", label: "Paste", disabled: busy }, { value: "scan", label: "Scan", disabled: busy }]}
-            value={scanning ? "scan" : "paste"}
-            onValueChange={(mode) => { setScanning(mode === "scan"); setCardError(""); }}
-            className="w-full"
+          <FloatingLabelInput
+            label="Contact card"
+            value={card}
+            onChange={take}
+            autoComplete="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            hint={cardError}
+            invalid={!!cardError}
+            trailing={
+              <span className="flex items-center">
+                {navigator.clipboard?.readText && (
+                  <PressDepth depth={0} type="button" aria-label="Paste a contact card" onClick={paste} className="h-8! w-8! border-0! px-0!">
+                    <Icon path={PASTE_ICON} className="size-[16px]" />
+                  </PressDepth>
+                )}
+                <PressDepth depth={0} type="button" aria-label="Scan a contact card" onClick={() => { setCardError(""); setScanning(true); }} className="h-8! w-8! border-0! px-0!">
+                  <Icon path={SCAN_ICON} className="size-[16px]" />
+                </PressDepth>
+              </span>
+            }
           />
-          {scanning ? (
-            <Scanner onResult={(value) => { take(value); setScanning(false); }} />
-          ) : (
-            <textarea
-              aria-label="Their contact card"
-              placeholder="Paste contact card here"
-              value={card}
-              onChange={(event) => take(event.target.value)}
-              aria-invalid={!!cardError}
-              autoCapitalize="off"
-              autoComplete="off"
-              spellCheck={false}
-              rows={3}
-              className="w-full resize-none rounded-[9px] border border-black bg-transparent p-3 text-[14px] dark:border-white"
-            />
+          <div className="grid grid-cols-2 gap-2.5 pt-2">
+            <PressDepth type="button" onClick={onCancel} aria-label="Cancel adding a contact" wrapperClassName="w-full" className="h-11! w-full">
+              Cancel
+            </PressDepth>
+            <PressDepth type="submit" disabled={busy || !card.trim()} wrapperClassName="w-full" className="h-11! w-full">
+              Add
+            </PressDepth>
+          </div>
+          {createPortal(
+            <AnimatePresence>
+              {scanning && (
+                <FullscreenCard key="scan-card" label="Scan a contact card" onClose={() => setScanning(false)}>
+                  <div className="flex aspect-square w-full max-w-[280px] flex-col">
+                    <Scanner startOnMount onResult={(value) => { take(value); setScanning(false); }} />
+                  </div>
+                  <div className="flex flex-col items-center gap-1.5 px-4 pt-7 text-center">
+                    <p className="text-[18px] font-semibold">Scan a contact card</p>
+                    <p className="max-w-[260px] text-[13px]">Hold their contact card&apos;s QR code inside the square.</p>
+                  </div>
+                </FullscreenCard>
+              )}
+            </AnimatePresence>,
+            document.body,
           )}
         </>
       )}
-      {!scanning && <div className="flex flex-wrap justify-end gap-2 pt-1">
-        {introduction && <PressDepth onClick={onDismiss} disabled={busy}>Dismiss</PressDepth>}
-        <PressDepth type="submit" disabled={busy || (!introduction && !card.trim())}>
-          {introduction ? "Accept" : "Add"}
-        </PressDepth>
-      </div>}
     </form>
   );
 }
@@ -5009,7 +5039,10 @@ function usePeople(view) {
   const panel = sameShown(shown.wallet, view) ? shown.panel : { view: "list" };
   const setPanel = (next) => {
     flushSync(() => setPanelState({ panel: next, wallet: view }));
-    if (NAMED_VIEWS.includes(next.view)) nameField.current?.focus({ preventScroll: true });
+    if (NAMED_VIEWS.includes(next.view)) {
+      nameField.current?.focus({ preventScroll: true });
+      nameField.current?.scrollIntoView?.({ block: "nearest" });
+    }
   };
   return { panel, setPanel, nameField };
 }
@@ -5206,7 +5239,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
       <CardNotice />
       <div className={inline ? "no-scrollbar min-h-0 overflow-y-auto" : "relative min-h-0 flex-1"}>
         <AnimatePresence initial={false}>
-          <Fade key={view} className={inline ? "flex flex-col" : "absolute inset-0 flex flex-col"}>
+          <Fade key={view === "add" ? "list" : view} className={inline ? "flex flex-col" : "absolute inset-0 flex flex-col"}>
             {view === "intro" ? (
               <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto p-3">
                 <AddContact
@@ -5237,19 +5270,6 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
                   nameField={nameField}
                   actions={actions}
                   onBack={() => onPanel({ view: "list" })}
-                />
-              </div>
-            ) : view === "add" ? (
-              <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto p-3">
-                <AddContact
-                  contacts={allContacts}
-                  initialCard={panel.card}
-                  nameField={nameField}
-                  onMessage={setOwn}
-                  onAdd={async (name, card) => {
-                    await actions.addContact(name, card);
-                    onPanel({ view: "list" });
-                  }}
                 />
               </div>
             ) : (
@@ -5296,7 +5316,20 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
       ) : noMatches ? (
         <EmptyState icon={PERSON_ICON}>No contact by that name</EmptyState>
       ) : null}
-      {!onPick && !onRequestPick && <button type="button" aria-label="Add contact" onClick={() => onPanel({ view: "add" })}
+      {view === "add" ? (
+        <div className="border-b border-black p-3 dark:border-white">
+          <AddContact
+            contacts={allContacts}
+            initialCard={panel.card}
+            nameField={nameField}
+            onCancel={() => onPanel({ view: "list" })}
+            onAdd={async (name, card) => {
+              await actions.addContact(name, card);
+              onPanel({ view: "list" });
+            }}
+          />
+        </div>
+      ) : !onPick && !onRequestPick && <button type="button" aria-label="Add contact" onClick={() => onPanel({ view: "add" })}
         className={`flex w-full select-none items-center justify-center py-3 outline-none focus-visible:bg-black/5 active:bg-black/5 dark:focus-visible:bg-white/10 dark:active:bg-white/10 border-b border-black dark:border-white ${!noMatches && !bottomDivider ? "border-t" : ""}`}
         style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}>
         <Icon path={ADD_ICON} className="size-[20px]" />
