@@ -4750,7 +4750,11 @@ function ManyRecipients({ kinds, kind, handles, onKind, close, fieldRef, chips, 
           {`A tip list takes up to ${MAX_TIP_RECIPIENTS} handles. Remove ${handleCount - MAX_TIP_RECIPIENTS} to continue.`}
         </p>
       )}
-      {pending && <p role="status" className="shrink-0 px-3 pt-2 text-center text-[12px]">Reading…</p>}
+      {/* Read in a moment or in a while: it opens, so the rows move down
+          under it rather than jumping. */}
+      <AnimatePresence initial={false}>
+        {pending && <Collapse key="reading"><p role="status" className="px-3 pt-2 text-center text-[12px]">Reading…</p></Collapse>}
+      </AnimatePresence>
       {kind === "contacts" ? (
         <ul aria-label={handles ? "Recipients" : "Contacts"} data-wallet-keyboard-list className="no-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-y-contain">
           {options.map((chip) => {
