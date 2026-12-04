@@ -2306,8 +2306,9 @@ impl<P: AccountProver> WalletService<P> {
     /// The mailbox of each address this wallet has issued, which it pulls,
     /// with its blind index, grouped by the courier it is collected at: the
     /// wallet's own, or the one the cards and requests kept for contacts name,
-    /// and for a contact also the one its last card told it (for a removed
-    /// contact, those of the day it was removed, for good), and every
+    /// and for a contact also the one its last card told it; for a mailbox
+    /// kept for a removed contact, only the couriers its record keeps for
+    /// that mailbox, whatever courier the wallet moves to later; and every
     /// collection courier. The cards kept for contacts come first, so that a
     /// contact update is applied before the messages sealed under the card it
     /// brings.
@@ -2324,7 +2325,7 @@ impl<P: AccountProver> WalletService<P> {
             match contacts.role(index) {
                 Role::Contact(id) => {
                     if let Some(contact) = contacts.get(id) {
-                        couriers = contact_couriers(contact, shared, index);
+                        couriers = contact.couriers(shared, index);
                     }
                 }
                 // A card given with a payment is collected at the courier it
@@ -2334,7 +2335,10 @@ impl<P: AccountProver> WalletService<P> {
                     Some(given) => couriers.push(given),
                     None => couriers.extend(shared),
                 },
-                Role::Other => couriers.extend(default),
+                Role::Other => match contacts.removed_couriers(index) {
+                    Some(kept) => couriers.extend(kept.iter().map(String::as_str)),
+                    None => couriers.extend(default),
+                },
             }
             // Where an entry of a request still open was found in this
             // mailbox, whatever the mailbox is now (a retired public card,
@@ -2348,7 +2352,6 @@ impl<P: AccountProver> WalletService<P> {
                 .wallet
                 .lookahead_couriers(index)
                 .iter()
-                .chain(contacts.removed_couriers(index))
                 .chain(&self.collect_couriers)
             {
                 if !couriers.contains(&courier.as_str()) {
@@ -9169,44 +9172,6 @@ impl<P: AccountProver> Drop for ActivePayment<'_, P> {
     }
 }
 
-/// The couriers the mailbox at `index`, kept for `contact`, is collected
-/// at: where the contact was last told to post, where the cards name now (its
-/// own courier, else `shared`), those a pending rotation named, and those its
-/// requests name.
-fn contact_couriers<'a>(contact: &'a Contact, shared: Option<&'a str>, index: u32) -> Vec<&'a str> {
-    let mut couriers: Vec<&str> = Vec::new();
-    // Where the contact was last told to post, and where the cards name now
-    // if that has changed since.
-    couriers.extend(contact.told.as_deref());
-    let now = contact.courier.as_deref().or(shared);
-    couriers.extend(now.filter(|now| !couriers.contains(now)));
-    if let Some(rotation) = &contact.pending_rotation {
-        for courier in &rotation.couriers {
-            if !couriers.contains(&courier.as_str()) {
-                couriers.push(courier);
-            }
-        }
-    }
-    // A request's address also where the request names, whatever came of
-    // it, since a payment to it may be in flight there; and while the
-    // contact is pending, this wallet's card for it where each request sent
-    // in an introduction names, since the acceptance is posted there.
-    // Whatever courier is set since.
-    let card = contact.pending && contact.mine.contains(&index);
-    for sent in contact
-        .requests
-        .iter()
-        .filter(|sent| card || sent.index == index)
-    {
-        if let Some(courier) = sent.request.0.courier.as_deref()
-            && !couriers.contains(&courier)
-        {
-            couriers.push(courier);
-        }
-    }
-    couriers
-}
-
 /// Refuse a courier URL that a request could not name.
 /// The services proved with [`Mock`], the one prover there is: each
 /// constructor below makes or loads its account with [`Mock`] under the
@@ -9862,6 +9827,82 @@ mod tests {
             ReqwestTransport::shared(),
             Box::new(MemoryStorage::new()),
         )
+    }
+
+    #[tokio::test]
+    async fn removing_a_contact_keeps_each_mailbox_at_its_own_couriers() {
+        let mut alice = service();
+        let mut bob = service();
+        let default = "https://default.test";
+        let card_courier = "https://card.test";
+        let request_courier = "https://request.test";
+        alice.set_courier(Some(default.into())).unwrap();
+        let bob_card = bob.public_card().await.unwrap();
+        let card = alice.wallet.addresses_issued();
+        alice.wallet.new_address();
+        let request = alice.wallet.addresses_issued();
+        alice.wallet.new_address();
+        let ask = alice
+            .wallet
+            .signed_request(
+                alice.network.chain,
+                request,
+                Some(request_courier.into()),
+                None,
+                None,
+            )
+            .unwrap();
+        let id = alice.wallet.contacts_mut().add(
+            "Bob".into(),
+            bob_card,
+            card,
+            false,
+            0,
+            Some(card_courier.into()),
+        );
+        let contact = alice.wallet.contacts_mut().get_mut(id).unwrap();
+        contact.courier = Some(card_courier.into());
+        contact.requests.push(SentRequest {
+            index: request,
+            request: Card(ask),
+            created_at: 0,
+            state: RequestState::Cancelled,
+            changed_at: 0,
+        });
+
+        let routes = |wallet: &WalletService, index| {
+            wallet
+                .mailboxes(wallet.network.courier.as_deref())
+                .into_iter()
+                .filter_map(|(courier, mailboxes)| {
+                    mailboxes
+                        .iter()
+                        .any(|(i, _)| *i == index)
+                        .then_some(courier)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(routes(&alice, card), [card_courier]);
+        assert_eq!(routes(&alice, request), [card_courier, request_courier]);
+
+        alice.remove_contact(id).await.unwrap();
+        assert_eq!(routes(&alice, card), [card_courier]);
+        assert_eq!(routes(&alice, request), [card_courier, request_courier]);
+
+        alice.set_courier(None).unwrap();
+        let unrouted = alice.wallet.addresses_issued();
+        alice.wallet.new_address();
+        let id = alice.wallet.contacts_mut().add(
+            "Bob".into(),
+            bob.public_card().await.unwrap(),
+            unrouted,
+            true,
+            0,
+            None,
+        );
+        alice.remove_contact(id).await.unwrap();
+        alice.set_courier(Some(default.into())).unwrap();
+        assert!(routes(&alice, unrouted).is_empty());
     }
 
     /// A status answered before one already kept (two scans crossing) never

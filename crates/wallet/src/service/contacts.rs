@@ -193,15 +193,16 @@ impl<P: AccountProver> WalletService<P> {
     ///
     /// Every address the contact was given (this wallet's cards for it and
     /// the addresses of the requests sent to it) stays issued and is
-    /// collected for good, with no expiry, where it was collected when the
-    /// contact was removed, so a payment to one still arrives, as an
-    /// anonymous one: its attribution is no longer checked, and any other
-    /// message there no longer opens. The requests it sent stay in
-    /// [`Self::received_requests`], under its id: the open ones are
+    /// collected for good, with no expiry, each at the couriers it was
+    /// collected at when the contact was removed ([`Contact::couriers`]),
+    /// whatever courier the wallet moves to later, so a payment to one still
+    /// arrives, as an anonymous one: its attribution is no longer checked,
+    /// and any other message there no longer opens. The requests it sent
+    /// stay in [`Self::received_requests`], under its id: the open ones are
     /// dismissed for it alone, undeclined, and their entries deleted from
-    /// the courier; the same request another contact sent stays open. A
-    /// card rotation still awaiting its acknowledgement, the declines and
-    /// the update owed are dropped.
+    /// the courier; the same request another contact sent stays open. A card
+    /// rotation still awaiting its acknowledgement, the declines and the
+    /// update owed are dropped.
     pub async fn remove_contact(&mut self, id: ContactId) -> Result<RemovedContact, Error> {
         self.settle().await?;
         let contact = self.contact(id)?;
@@ -222,27 +223,11 @@ impl<P: AccountProver> WalletService<P> {
                     })?;
             }
         }
-        let contacts = self.wallet.contacts();
-        let shared = contacts
-            .courier()
-            .or(self.network.courier.as_ref())
-            .map(String::as_str);
-        let contact = self.contact(id)?;
-        let mut couriers: Vec<String> = Vec::new();
-        for &index in contact
-            .mine
-            .iter()
-            .chain(contact.requests.iter().map(|sent| &sent.index))
-        {
-            for courier in contact_couriers(contact, shared, index) {
-                if !couriers.iter().any(|c| c == courier) {
-                    couriers.push(courier.to_owned());
-                }
-            }
-        }
         let at = self.now().unwrap_or(0);
         let before = self.wallet.clone();
-        self.wallet.contacts_mut().remove(id, couriers, at);
+        self.wallet
+            .contacts_mut()
+            .remove(id, self.network.courier.as_deref(), at);
         self.persist_or_restore(before).await?;
         self.unconfirmed_contact_saves.remove(&id);
         self.unconfirmed_loaded_rotations.remove(&id);

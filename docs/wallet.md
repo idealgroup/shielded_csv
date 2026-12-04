@@ -1863,14 +1863,20 @@ removed. An unknown id, or one already removed, is refused
   cards for it and the addresses of the requests sent to it (cancelled ones
   included), stays issued and is pulled by every courier pull, for good: there
   is no expiry and no pruning, since the contact may hold and pay them at any
-  time. In place of the contact the keyfile keeps a record of it: its
-  id, the address of its first card, those blind indices, and the couriers its
-  mailboxes were collected at when it was removed (the one last told, the one
-  the cards named then, and those a pending rotation announced). A pull collects
-  these mailboxes there, and like any address at the wallet's own courier and the
-  collection couriers. The couriers are fixed from then on: no update is sent any
-  more, so the contact goes on posting where it was last told, whatever courier
-  the wallet moves to later.
+  time. In place of the contact the keyfile keeps a record of it: its id, the
+  address of its first card, and one entry per mailbox it was given, each with
+  its own list of couriers: each card, in order, and each request sent it, in
+  order, with its address. An entry's couriers are those the contact
+  collected that mailbox at when it was removed (`Contact::couriers`): the one
+  last told, the one the cards named then, those a pending rotation announced,
+  for a request's address the courier the request names, and, while an
+  introduction was pending, for a card the couriers of the requests sent with
+  it, where an acceptance can arrive.
+  A pull collects each such mailbox at its entry's couriers alone, not at the
+  wallet's own courier, and at the explicitly configured collection couriers.
+  No update is sent any more, so the contact goes on posting where it was last
+  told, whatever courier the wallet moves to later, and a mailbox with a route
+  of its own is never shown to a courier the wallet moves to.
 - *Attribution.* The mailboxes are kept for no one now. A handoff there opens in
   base mode and is credited; its attribution is not checked, so the payment is
   anonymous (`Received::from` is none). Anything else the contact posts there (a

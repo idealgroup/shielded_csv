@@ -381,23 +381,122 @@ impl Contact {
     fn keeps_mailbox(&self, index: u32) -> bool {
         self.mine.contains(&index) || self.requests.iter().any(|sent| sent.index == index)
     }
+
+    /// Where the contact might post to the mailbox at `index`: where it was
+    /// last told to post, where its cards name now (its own courier, else
+    /// `shared`), those a pending rotation named, and, for a request's
+    /// address, the courier the request names, whatever came of it, since a
+    /// payment to it may be in flight there. While the contact is pending,
+    /// its acceptance can also come to this wallet's card for it at the
+    /// courier of any request sent in the introduction. Each once, in that
+    /// order.
+    pub(crate) fn couriers<'a>(&'a self, shared: Option<&'a str>, index: u32) -> Vec<&'a str> {
+        let mut couriers: Vec<&str> = Vec::new();
+        couriers.extend(self.told.as_deref());
+        let now = self.courier.as_deref().or(shared);
+        couriers.extend(now.filter(|now| !couriers.contains(now)));
+        if let Some(rotation) = &self.pending_rotation {
+            for courier in &rotation.couriers {
+                if !couriers.contains(&courier.as_str()) {
+                    couriers.push(courier);
+                }
+            }
+        }
+        let card = self.pending && self.mine.contains(&index);
+        for sent in self
+            .requests
+            .iter()
+            .filter(|sent| card || sent.index == index)
+        {
+            if let Some(courier) = sent.request.0.courier.as_deref()
+                && !couriers.contains(&courier)
+            {
+                couriers.push(courier);
+            }
+        }
+        couriers
+    }
 }
 
-/// What is kept of a removed contact, for good: the mailboxes of the cards
-/// and requests it was given, which it can pay at any time, and where it was
-/// told to post to them. Never dropped, so every address given out stays
-/// collected.
+/// A card this wallet gave a removed contact: its blind index, and the
+/// couriers its mailbox is collected at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RemovedCard {
+    index: u32,
+    couriers: Vec<String>,
+}
+
+/// A request sent to a removed contact: the blind index of its address,
+/// and the couriers that mailbox is collected at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RemovedRequest {
+    index: u32,
+    couriers: Vec<String>,
+}
+
+/// What is kept of a removed contact, for good: each mailbox it was given,
+/// which it can pay at any time (its cards and the addresses of the requests
+/// sent it), and the couriers each is collected at: those it was collected
+/// at when the contact was removed ([`Contact::couriers`]). Never dropped,
+/// so every address given out stays collected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Removed {
     id: ContactId,
     /// The contact's [`Contact::origin`].
     origin: MailboxId,
-    /// The blind indices of this wallet's cards for it, as it had them.
-    mine: Vec<u32>,
-    /// The blind indices of the addresses of the requests sent to it.
-    requests: Vec<u32>,
-    /// The couriers its mailboxes were collected at when it was removed.
-    couriers: Vec<String>,
+    /// This wallet's cards for it, in order.
+    cards: Vec<RemovedCard>,
+    /// The requests sent to it, in order.
+    requests: Vec<RemovedRequest>,
+}
+
+impl Removed {
+    fn new(contact: &Contact, shared: Option<&str>) -> Self {
+        let couriers = |index| {
+            let couriers = contact.couriers(shared, index);
+            couriers.into_iter().map(str::to_owned).collect()
+        };
+        Self {
+            id: contact.id,
+            origin: contact.origin,
+            cards: contact
+                .mine
+                .iter()
+                .map(|&index| RemovedCard {
+                    index,
+                    couriers: couriers(index),
+                })
+                .collect(),
+            requests: contact
+                .requests
+                .iter()
+                .map(|sent| RemovedRequest {
+                    index: sent.index,
+                    couriers: couriers(sent.index),
+                })
+                .collect(),
+        }
+    }
+
+    /// The indices of the mailboxes it keeps: its cards, then its requests.
+    fn indices(&self) -> impl Iterator<Item = u32> + '_ {
+        let cards = self.cards.iter().map(|card| card.index);
+        cards.chain(self.requests.iter().map(|request| request.index))
+    }
+
+    /// The couriers the mailbox at `index` is collected at; `None` if it
+    /// keeps no mailbox there.
+    fn couriers_at(&self, index: u32) -> Option<&[String]> {
+        let card = self.cards.iter().find(|card| card.index == index);
+        let couriers = match card {
+            Some(card) => &card.couriers,
+            None => {
+                let request = self.requests.iter().find(|r| r.index == index)?;
+                &request.couriers
+            }
+        };
+        Some(couriers)
+    }
 }
 
 /// What kind of mailbox an address of this wallet is.
@@ -503,7 +602,12 @@ impl Contacts {
                 return self.removed.iter().any(|removed| {
                     removed.id == contact.id
                         && removed.origin == contact.origin
-                        && removed.mine.starts_with(&contact.mine)
+                        && removed.cards.len() >= contact.mine.len()
+                        && removed
+                            .cards
+                            .iter()
+                            .zip(&contact.mine)
+                            .all(|(card, &index)| card.index == index)
                 });
             };
             if later.origin != contact.origin || !later.mine.starts_with(&contact.mine) {
@@ -562,10 +666,7 @@ impl Contacts {
             r.id < self.next_id
                 && !self.contacts.iter().any(|c| c.id == r.id)
                 && !self.removed[..i].iter().any(|earlier| earlier.id == r.id)
-                && r.mine
-                    .iter()
-                    .chain(&r.requests)
-                    .all(|&index| index < addresses_issued)
+                && r.indices().all(|index| index < addresses_issued)
         })
     }
 
@@ -591,33 +692,27 @@ impl Contacts {
     }
 
     /// The couriers the mailbox at `index` is still collected at, with no
-    /// expiry, for the removed contact it was kept for, if it was.
-    pub fn removed_couriers(&self, index: u32) -> &[String] {
-        self.removed
-            .iter()
-            .find(|r| r.mine.contains(&index) || r.requests.contains(&index))
-            .map_or(&[], |r| &r.couriers)
+    /// expiry. An empty list means it has no courier; `None` means it was
+    /// never kept for a removed contact.
+    pub(crate) fn removed_couriers(&self, index: u32) -> Option<&[String]> {
+        self.removed.iter().find_map(|r| r.couriers_at(index))
     }
 
-    /// Remove contact `id` at `at`, whose mailboxes are collected at
-    /// `couriers`: they stay collected there for good, as mailboxes kept for
-    /// no one. The records of the requests it sent stay, under its id, which
-    /// no later contact takes: the open ones are dismissed for that contact
-    /// alone, owing no decline, and their entries are to be deleted
-    /// ([`Self::settled_arrivals`]); a decline still owed is dropped. The
-    /// same request another contact sent stays as it stands. Whether there was such a contact.
-    pub(crate) fn remove(&mut self, id: ContactId, couriers: Vec<String>, at: u64) -> bool {
+    /// Remove contact `id` at `at`. Each of its mailboxes stays collected at
+    /// the couriers it was collected at, `default` being the wallet's
+    /// courier ([`Contact::couriers`]). The records of the requests it sent
+    /// stay under its id, which no later contact takes: the open ones are
+    /// dismissed for that contact alone, owing no decline, and their entries
+    /// are to be deleted ([`Self::settled_arrivals`]); a decline still owed
+    /// is dropped. The same request another contact sent stays as it stands.
+    /// Returns whether the contact was found.
+    pub(crate) fn remove(&mut self, id: ContactId, default: Option<&str>, at: u64) -> bool {
         let Some(position) = self.contacts.iter().position(|c| c.id == id) else {
             return false;
         };
         let contact = self.contacts.remove(position);
-        self.removed.push(Removed {
-            id,
-            origin: contact.origin,
-            mine: contact.mine,
-            requests: contact.requests.iter().map(|sent| sent.index).collect(),
-            couriers,
-        });
+        let shared = self.courier.as_deref().or(default);
+        self.removed.push(Removed::new(&contact, shared));
         for r in self.received.iter_mut().filter(|r| r.from == id) {
             if r.state
                 .settle(&mut r.changed_at, RequestState::Dismissed, at)
@@ -1355,12 +1450,15 @@ mod tests {
         assert!(contacts.cancelled(id, cancelled, 1));
         assert_eq!(contacts.dismissed(declined, 2), [id]);
         let saved = contacts.clone();
-        assert!(!contacts.remove(carol + 1, Vec::new(), 5));
-        assert!(contacts.remove(id, vec!["http://courier.test".into()], 5));
+        assert!(!contacts.remove(carol + 1, None, 5));
+        assert!(contacts.remove(id, Some("http://courier.test"), 5));
         assert!(contacts.is_removed(id) && contacts.get(id).is_none());
         assert_eq!(contacts.role(3), Role::Other);
-        assert_eq!(contacts.removed_couriers(3), ["http://courier.test"]);
-        assert!(contacts.removed_couriers(4).is_empty());
+        assert_eq!(
+            contacts.removed_couriers(3).unwrap(),
+            ["http://courier.test"]
+        );
+        assert!(contacts.removed_couriers(4).is_none());
         let kept: Vec<_> = contacts
             .received()
             .iter()
