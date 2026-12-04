@@ -11348,6 +11348,322 @@ async fn contact_mailboxes_are_collected_at_the_contacts_courier() {
     std::fs::remove_dir_all(dir2).unwrap();
 }
 
+/// A contact told a new courier and removed before the next backup upload
+/// still replaces the backup that holds the old route: the removed record
+/// keeps the route last advertised, and a restore collects there.
+#[tokio::test]
+async fn removal_after_a_route_change_replaces_the_backup() {
+    let (nodes, _, dir, network) = contact_fixture().await;
+    let (other_courier, _, other_dir) = nodes.courier_url().await;
+    let network = Network {
+        backup: network.courier.clone(),
+        ..network
+    };
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    bob.mint(Value(10)).await.unwrap();
+    let (alices_id, bobs_id) = befriend(&mut alice, &mut bob).await;
+    alice.back_up().await.unwrap();
+
+    // A copy that has not uploaded since moves the contact to another
+    // courier, tells it so, and removes it.
+    let mut later = open_saved_wallet(network.clone(), &alice.wallet().to_keyfile()).await;
+    later
+        .set_contacts_courier(Some(alices_id), Some(other_courier.clone()))
+        .await
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let card = bob.contact_card(bobs_id).unwrap();
+    assert_eq!(card.courier.as_deref(), Some(other_courier.as_str()));
+    later.remove_contact(alices_id).await.unwrap();
+    later.back_up().await.unwrap();
+
+    // A restore pulls a payment posted at the advertised route.
+    bob.pay(vec![tell(&card, Some(3))], Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    let mut restored = WalletService::restore(
+        network,
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        &alice.wallet().mnemonic().unwrap().to_string(),
+    )
+    .await
+    .unwrap();
+    let receipts = restored.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.pending, 1);
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(other_dir).unwrap();
+}
+
+/// A session that backed up, then moved a contact to another courier and
+/// removed it, reads its own earlier backup before uploading over it, and
+/// takes over the route that backup collected the contact's card at: the
+/// contact never learnt of the move, and a restore still collects a payment
+/// it posts at the card it was given.
+#[tokio::test]
+async fn removal_in_the_session_that_backed_up_takes_over_its_own_backups_route() {
+    let (nodes, _, dir, network) = contact_fixture().await;
+    let (other_courier, _, other_dir) = nodes.courier_url().await;
+    let network = Network {
+        backup: network.courier.clone(),
+        ..network
+    };
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    bob.mint(Value(10)).await.unwrap();
+    let (alices_id, bobs_id) = befriend(&mut alice, &mut bob).await;
+    alice.back_up().await.unwrap();
+    let card = bob.contact_card(bobs_id).unwrap();
+
+    // The contact never pulls the update and keeps the card it was given.
+    alice
+        .set_contacts_courier(Some(alices_id), Some(other_courier.clone()))
+        .await
+        .unwrap();
+    assert_ne!(card.courier.as_deref(), Some(other_courier.as_str()));
+    alice.remove_contact(alices_id).await.unwrap();
+    alice.back_up().await.unwrap();
+
+    bob.pay(vec![tell(&card, Some(3))], Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    let mut restored = WalletService::restore(
+        network,
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        &alice.wallet().mnemonic().unwrap().to_string(),
+    )
+    .await
+    .unwrap();
+    let receipts = restored.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.pending, 1);
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(other_dir).unwrap();
+}
+
+/// As above, but the removal's save writes the keyfile and then reports an
+/// error: the removal stands, and the next backup still reads the one this
+/// session uploaded and takes over its route.
+#[tokio::test]
+async fn removal_whose_save_fails_after_writing_takes_over_its_own_backups_route() {
+    let (nodes, _, dir, network) = contact_fixture().await;
+    let (other_courier, _, other_dir) = nodes.courier_url().await;
+    let network = Network {
+        backup: network.courier.clone(),
+        ..network
+    };
+    let storage = FailNextSaveStorage::default();
+    let keyfile = fresh_wallet(&network).await.wallet().to_keyfile();
+    let mut alice = storage.open(&network, &keyfile).await;
+    let mut bob = fresh_wallet(&network).await;
+    bob.mint(Value(10)).await.unwrap();
+    let (alices_id, bobs_id) = befriend(&mut alice, &mut bob).await;
+    alice.back_up().await.unwrap();
+    let card = bob.contact_card(bobs_id).unwrap();
+
+    // The contact never pulls the update and keeps the card it was given.
+    alice
+        .set_contacts_courier(Some(alices_id), Some(other_courier.clone()))
+        .await
+        .unwrap();
+    assert_ne!(card.courier.as_deref(), Some(other_courier.as_str()));
+    storage.fail_next_written();
+    assert!(matches!(
+        alice.remove_contact(alices_id).await,
+        Err(Error::Storage(_))
+    ));
+    assert!(alice.contact(alices_id).is_err());
+    alice.back_up().await.unwrap();
+
+    bob.pay(vec![tell(&card, Some(3))], Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    let mut restored = WalletService::restore(
+        network,
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        &alice.wallet().mnemonic().unwrap().to_string(),
+    )
+    .await
+    .unwrap();
+    let receipts = restored.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.pending, 1);
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(other_dir).unwrap();
+}
+
+/// A stale copy that never learned the contact's newer route replaces the
+/// backup that holds it by removing the contact only after taking that route
+/// over: its upload succeeds, and a restore still collects a payment the
+/// contact posts there.
+#[tokio::test]
+async fn removal_by_a_stale_copy_takes_over_the_backups_advertised_route() {
+    let (nodes, _, dir, network) = contact_fixture().await;
+    let (other_courier, _, other_dir) = nodes.courier_url().await;
+    let network = Network {
+        backup: network.courier.clone(),
+        ..network
+    };
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    bob.mint(Value(10)).await.unwrap();
+    let (alices_id, bobs_id) = befriend(&mut alice, &mut bob).await;
+    let mut stale = open_saved_wallet(network.clone(), &alice.wallet().to_keyfile()).await;
+
+    alice
+        .set_contacts_courier(Some(alices_id), Some(other_courier.clone()))
+        .await
+        .unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let card = bob.contact_card(bobs_id).unwrap();
+    assert_eq!(card.courier.as_deref(), Some(other_courier.as_str()));
+    alice.back_up().await.unwrap();
+
+    // Local revisions can advance without learning about the newer route.
+    while stale.wallet().revision() <= alice.wallet().revision() {
+        stale.rename_contact(alices_id, "Bob".into()).await.unwrap();
+    }
+    stale.remove_contact(alices_id).await.unwrap();
+    stale.back_up().await.unwrap();
+
+    // A restore must still be able to pull a handoff at the advertised route.
+    bob.pay(vec![tell(&card, Some(3))], Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    let mut restored = WalletService::restore(
+        network,
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        &alice.wallet().mnemonic().unwrap().to_string(),
+    )
+    .await
+    .unwrap();
+    let receipts = restored.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.pending, 1);
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(other_dir).unwrap();
+}
+
+/// Two copies of one wallet tell the contact different couriers in the same
+/// second; the contact applies one. The other copy, removing the contact,
+/// cannot tell from its own update time that it missed that route, and
+/// replaces the backup holding it only after taking it over: a restore
+/// collects a payment posted there.
+#[tokio::test]
+async fn removal_takes_over_a_route_another_copy_told_in_the_same_second() {
+    let (nodes, _, dir, network) = contact_fixture().await;
+    let (first_courier, _, first_dir) = nodes.courier_url().await;
+    let (second_courier, _, second_dir) = nodes.courier_url().await;
+    let network = Network {
+        backup: network.courier.clone(),
+        ..network
+    };
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    bob.mint(Value(10)).await.unwrap();
+    let (alices_id, bobs_id) = befriend(&mut alice, &mut bob).await;
+    alice.back_up().await.unwrap();
+
+    let keyfile = alice.wallet().to_keyfile();
+    let mut copies = [
+        open_saved_wallet(network.clone(), &keyfile).await,
+        open_saved_wallet(network.clone(), &keyfile).await,
+    ];
+    let now = unix_now();
+    for (copy, courier) in copies.iter_mut().zip([&first_courier, &second_courier]) {
+        copy.set_clock(Box::new(move || now));
+        copy.set_contacts_courier(Some(alices_id), Some(courier.clone()))
+            .await
+            .unwrap();
+    }
+    let [first, second] = &copies;
+    assert_eq!(
+        first.contact(alices_id).unwrap().sent_at,
+        second.contact(alices_id).unwrap().sent_at
+    );
+    bob.receive(Origin::Courier).await.unwrap();
+    let card = bob.contact_card(bobs_id).unwrap();
+    let held = card.courier.clone().unwrap();
+    // The copy whose update the contact applied backs up; the other removes
+    // the contact.
+    let [mut kept, mut removing] = copies;
+    if held == second_courier {
+        std::mem::swap(&mut kept, &mut removing);
+    } else {
+        assert_eq!(held, first_courier);
+    }
+    kept.back_up().await.unwrap();
+    while removing.wallet().revision() <= kept.wallet().revision() {
+        removing
+            .rename_contact(alices_id, "Bob".into())
+            .await
+            .unwrap();
+    }
+    removing.remove_contact(alices_id).await.unwrap();
+    removing.back_up().await.unwrap();
+
+    bob.pay(vec![tell(&card, Some(3))], Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    let mut restored = WalletService::restore(
+        network,
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        &alice.wallet().mnemonic().unwrap().to_string(),
+    )
+    .await
+    .unwrap();
+    let receipts = restored.receive(Origin::Courier).await.unwrap();
+    assert_eq!(receipts.pending, 1);
+    for dir in [dir, first_dir, second_dir] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Two copies of one wallet each ask the contact for a different amount at
+/// the same next address. The copy that removes the contact cancelled only
+/// its own request, so it cannot replace the backup that holds the other,
+/// still open: the upload is refused.
+#[tokio::test]
+async fn removal_cannot_replace_a_backup_holding_another_request_at_the_same_address() {
+    let (_nodes, _, dir, network) = contact_fixture().await;
+    let network = Network {
+        backup: network.courier.clone(),
+        ..network
+    };
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let (alices_id, _) = befriend(&mut alice, &mut bob).await;
+    alice.back_up().await.unwrap();
+
+    let keyfile = alice.wallet().to_keyfile();
+    let mut kept = open_saved_wallet(network.clone(), &keyfile).await;
+    let mut removing = open_saved_wallet(network.clone(), &keyfile).await;
+    kept.send_contact_request(alices_id, Some(Value(3)), None)
+        .await
+        .unwrap();
+    removing
+        .send_contact_request(alices_id, Some(Value(5)), None)
+        .await
+        .unwrap();
+    let index = |copy: &WalletService| copy.contact(alices_id).unwrap().requests[0].index;
+    assert_eq!(index(&kept), index(&removing));
+    kept.back_up().await.unwrap();
+    while removing.wallet().revision() <= kept.wallet().revision() {
+        removing
+            .rename_contact(alices_id, "Bob".into())
+            .await
+            .unwrap();
+    }
+    removing.remove_contact(alices_id).await.unwrap();
+    assert!(matches!(
+        removing.back_up().await,
+        Err(Error::BackupConflict)
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A removed contact is gone from the keyfile and its backup, and can be
 /// added again as a new one; an unknown or already removed id is refused.
 #[tokio::test]

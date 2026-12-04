@@ -305,8 +305,9 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // records its kind (sent or deposit), which fixes the ID its received set
 // holds; publications name nullifiers by digest and a publisher as optional.
 // Format 48 adds the contacts removed: each mailbox each was given (its
-// cards, and the address of each request sent it), each with the couriers it
-// is still collected at. A request's record may name a removed contact.
+// cards, and the address of each request sent it with that request's hash),
+// each with the couriers it is still collected at. A request's record may
+// name a removed contact.
 // Format 41 adds the keyfile's instance ([`Wallet::instance`]), which a
 // restore or an import makes afresh, so a copy put in place of another of the
 // same seed is told apart from it, and the requests dismissed with an
@@ -1851,6 +1852,19 @@ impl<P: AccountProver> Wallet<P> {
         {
             Contacts::dismiss_removed_requests(&mut attempt.received, id, at);
         }
+    }
+
+    /// Take over the routes `theirs`, an earlier state of this wallet about
+    /// to be replaced, collects removed contacts' mailboxes at, `default`
+    /// being the wallet's courier ([`Contacts::take_over_removed_routes`]).
+    /// True if any was added.
+    pub(crate) fn take_over_removed_routes(
+        &mut self,
+        theirs: &Self,
+        default: Option<&str>,
+    ) -> bool {
+        self.contacts
+            .take_over_removed_routes(&theirs.contacts, default)
     }
 
     /// How many addresses this wallet has issued.

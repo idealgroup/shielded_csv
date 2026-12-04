@@ -211,6 +211,10 @@ impl<P: AccountProver> WalletService<P> {
     /// interrupted payment, so undoing that payment does not reopen them.
     /// While a payment is interrupted no settled request's entries are
     /// deleted, since undoing it can reopen a request it paid.
+    ///
+    /// The next backup ([`Self::back_up`]) reads the stored backup before it
+    /// replaces it, even one this session uploaded, and takes over the
+    /// routes it collects the contact's mailboxes at.
     pub async fn remove_contact(&mut self, id: ContactId) -> Result<RemovedContact, Error> {
         self.settle().await?;
         let contact = self.contact(id)?;
@@ -240,6 +244,16 @@ impl<P: AccountProver> WalletService<P> {
         let before = self.wallet.clone();
         self.wallet
             .remove_contact(id, self.network.courier.as_deref(), at);
+        // Forget which backup this session uploaded last: the next upload
+        // reads the stored backup and takes over the routes it collects the
+        // contact's mailboxes at, as another session's would. Uploading
+        // over it unread would drop a route this session told the contact
+        // before it last backed up and has moved off since, where the
+        // contact may still post. Forgotten before the save, since a save
+        // that fails can keep the removal; if it undoes the removal, the
+        // next upload only reads the stored backup once more.
+        self.backed_up = None;
+        self.backup_due = true;
         self.persist_or_restore(before).await?;
         self.unconfirmed_contact_saves.remove(&id);
         self.unconfirmed_loaded_rotations.remove(&id);

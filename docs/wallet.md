@@ -1866,12 +1866,13 @@ removed. An unknown id, or one already removed, is refused
   time. In place of the contact the keyfile keeps a record of it: its id, the
   address of its first card, and one entry per mailbox it was given, each with
   its own list of couriers: each card, in order, and each request sent it, in
-  order, with its address. An entry's couriers are those the contact
+  order, with its address and hash. An entry's couriers are those the contact
   collected that mailbox at when it was removed (`Contact::couriers`): the one
   last told, the one the cards named then, those a pending rotation announced,
   for a request's address the courier the request names, and, while an
   introduction was pending, for a card the couriers of the requests sent with
-  it, where an acceptance can arrive.
+  it, where an acceptance can arrive. After that they only grow, by the routes
+  a backup the wallet replaces collected the same mailbox at (below).
   A pull collects each such mailbox at its entry's couriers alone, not at the
   wallet's own courier, and at the explicitly configured collection couriers.
   No update is sent any more, so the contact goes on posting where it was last
@@ -1913,9 +1914,46 @@ removed. An unknown id, or one already removed, is refused
 The record is also what lets the wallet without the contact replace its backup
 (`Wallet::precedes`, see Backup and restore): a state in which a contact is
 removed follows one that has it only if it records that contact's cards as
-removed, and a removed contact stays removed. The records of its requests,
-its cancellations and the declines owed it count as settled there, and a
-keyfile's records may name a removed contact as well as a kept one.
+removed, for the same peer (its first card's address), with every card index
+and, in order, every request the backup records for it, at the same address
+and with the same hash. A copy that diverged and sent the contact another
+request at the same address therefore cannot replace the backup holding the
+other request (`Error::BackupConflict`), whose record would otherwise be lost
+while it may still be open. A state that has the contact removed follows one
+that has it removed too only if both record the same removal. Courier routes
+are not compared. Update times to a contact strictly increase within one copy,
+but say nothing of what another copy of the keyfile sent: two copies can tell
+the contact different couriers in the same second, and a stale copy can send a
+later update of its own, so no copy can tell from its own record that it knew
+every route the contact was told. The routes of a live contact may rightly
+shrink too (an update replaces the route last told, an acknowledged rotation
+drops the routes it announced, an accepted introduction stops collecting at
+request couriers). Instead, before it replaces the backup, the removing copy
+takes over the routes the backup collects the contact's mailboxes at
+(`Contacts::take_over_removed_routes`, from `WalletService::take_over`),
+mailbox by mailbox: each entry of the record gains, after its own couriers,
+those the backup collects the same mailbox at, from the backup's live contact
+(`Contact::couriers`) where it still has it, or from its own record of the
+same removal where it removed the contact too. A route taken over applies only
+to the mailboxes the replaced backup collected there, never to the record's
+other mailboxes: an entry for a mailbox the backup did not hold gains nothing,
+since a card issued after the contact moved to another courier was never
+advertised at the courier it left, so it is never shown to it. The merged
+state is saved and is what is uploaded, so the contact may post wherever either
+copy told it. Routes are only added: a route taken over stays collected for
+good, even where the contact was since told another.
+
+Removing a contact also makes the session forget which backup it uploaded
+last, so its next upload reads the stored backup and takes these routes over
+even when this session wrote it. A session that backs up, moves the contact to
+another courier and removes it before the contact learns of the move would
+otherwise upload over its own backup unread, and drop the route the contact
+still posts at. Reopening the keyfile in a live session (`WalletService::reopen`)
+keeps the session's record of its last upload only when the keyfile holds the
+same backup state as the session, so a removal made by another session is never
+uploaded over unread either. The records of its requests, its cancellations
+and the declines owed it count as settled there, and a keyfile's records may
+name a removed contact as well as a kept one.
 
 A removal made while a payment is interrupted stands if that payment is
 undone: the requests dismissed with the contact are dismissed in the
@@ -3476,9 +3514,10 @@ named (`409`), the wallet reads it and replaces it, once, only if it decrypts
 to this wallet or an earlier state of it, or opens under this seed and holds
 an older format (`WalletError::OlderBackup`). Before it replaces an earlier
 state, it takes over that state's noted pending coins and kept proofs ([backup
-takeover](#notes-with-coins)) and the further-along states of the Lightning
-payments both hold ([Lightning payments](#lightning-payments)), saves, and
-uploads the backup of the merged state. An earlier state, as checked by
+takeover](#notes-with-coins)), the further-along states of the Lightning
+payments both hold ([Lightning payments](#lightning-payments)), and the routes
+it collects the mailboxes of contacts removed here at (see Removing a
+contact), saves, and uploads the backup of the merged state. An earlier state, as checked by
 `Wallet::precedes`, belongs to the same account, has fewer saves, and records
 ratchets, coins, addresses, transfers and recovered routing windows that the
 wallet still holds; it has opened no more escrow accounts, and every take-back

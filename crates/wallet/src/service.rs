@@ -5918,9 +5918,12 @@ impl<P: AccountProver> WalletService<P> {
     /// A backup that is an earlier state of this wallet is replaced only
     /// once this wallet has taken over what of it is not otherwise kept
     /// ([`Self::take_over`]): its pending coins that carry a note, its kept
-    /// proofs, and the states of its Lightning payments that are further
-    /// along there. That change is saved first, and the backup uploaded is
-    /// the one of the merged state.
+    /// proofs, the states of its Lightning payments that are further along
+    /// there, and the routes of contacts removed here. That change is saved
+    /// first, and the backup uploaded is the one of the merged state. The
+    /// backup is read even when this session uploaded it last if a contact
+    /// was removed since ([`Self::remove_contact`]): the routes it collects
+    /// that contact's mailboxes at are in no other place.
     pub async fn back_up(&mut self) -> Result<(), Error> {
         let Some(url) = self.network.backup.clone() else {
             return Ok(());
@@ -6022,8 +6025,15 @@ impl<P: AccountProver> WalletService<P> {
     /// it over again. A Lightning payment both hold that is further along
     /// there takes that state ([`take_over_lightning`]): `precedes` does not
     /// compare payment states, so a copy that never learnt a payment was paid
-    /// would otherwise replace the only backup of its preimage. True if
-    /// anything was taken.
+    /// would otherwise replace the only backup of its preimage. A contact
+    /// removed here takes over the routes theirs collects its mailboxes at
+    /// ([`Wallet::take_over_removed_routes`]), each for the mailboxes theirs
+    /// collects there alone, so a mailbox issued later is never shown to a
+    /// courier it was not advertised at: `precedes` does not compare
+    /// them, since no copy can tell from its own state that it knew every
+    /// route another copy told the contact, so the removing copy would
+    /// otherwise stop collecting where the contact was last told to post.
+    /// True if anything was taken.
     async fn take_over(&mut self, theirs: Box<Wallet<P>>) -> Result<bool, Error> {
         let before = self.wallet.clone();
         let mut taken = false;
@@ -6052,6 +6062,9 @@ impl<P: AccountProver> WalletService<P> {
         for payment in theirs.lightning_payments() {
             taken |= take_over_lightning(&mut self.wallet, payment);
         }
+        taken |= self
+            .wallet
+            .take_over_removed_routes(&theirs, self.network.courier.as_deref());
         if taken {
             self.persist_or_restore(before).await?;
         }

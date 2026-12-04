@@ -426,19 +426,26 @@ struct RemovedCard {
     couriers: Vec<String>,
 }
 
-/// A request sent to a removed contact: the blind index of its address,
-/// and the couriers that mailbox is collected at.
+/// A request sent to a removed contact: the blind index of its address, its
+/// hash, and the couriers that mailbox is collected at.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RemovedRequest {
     index: u32,
+    /// The request's hash ([`PaymentRequest::request_hash`]): which request
+    /// of those another copy of the wallet may have sent at the same address
+    /// this one is.
+    hash: Option<Digest>,
     couriers: Vec<String>,
 }
 
 /// What is kept of a removed contact, for good: each mailbox it was given,
 /// which it can pay at any time (its cards and the addresses of the requests
-/// sent it), and the couriers each is collected at: those it was collected
-/// at when the contact was removed ([`Contact::couriers`]). Never dropped,
-/// so every address given out stays collected.
+/// sent it, with which requests those were), and the couriers each is
+/// collected at. Never dropped, so every address given out stays collected.
+/// A mailbox's couriers are those it was collected at when the contact was
+/// removed ([`Contact::couriers`]); they only grow after, by the routes a
+/// backup this record replaces collected that same mailbox at
+/// ([`Contacts::take_over_removed_routes`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Removed {
     id: ContactId,
@@ -472,6 +479,7 @@ impl Removed {
                 .iter()
                 .map(|sent| RemovedRequest {
                     index: sent.index,
+                    hash: sent.request.0.request_hash().ok(),
                     couriers: couriers(sent.index),
                 })
                 .collect(),
@@ -497,6 +505,65 @@ impl Removed {
         };
         Some(couriers)
     }
+
+    /// Whether this record is a later state of `contact`: the same peer,
+    /// its cards at the same addresses, and the same requests, by address
+    /// and hash, in the same order. Routes are not compared. Update times
+    /// order the updates one copy sends, but say nothing of what another
+    /// copy sent: two copies can tell the contact different couriers in the
+    /// same second, and a stale copy can send a later update of its own. So
+    /// no record can tell from its own state that it knew every route the
+    /// contact was told, and the routes of a live contact may rightly shrink
+    /// too. The copy that removed the contact instead takes over the routes
+    /// of the backup it replaces ([`Contacts::take_over_removed_routes`]).
+    fn preserves(&self, contact: &Contact) -> bool {
+        self.id == contact.id
+            && self.origin == contact.origin
+            && self.cards.len() >= contact.mine.len()
+            && self
+                .cards
+                .iter()
+                .zip(&contact.mine)
+                .all(|(card, &index)| card.index == index)
+            && self.requests.len() >= contact.requests.len()
+            && self
+                .requests
+                .iter()
+                .zip(&contact.requests)
+                .all(|(kept, sent)| {
+                    kept.index == sent.index && kept.hash == sent.request.0.request_hash().ok()
+                })
+    }
+
+    /// Whether this is the record of the same removal as `other`, whatever
+    /// couriers either collects its mailboxes at.
+    fn same_removal(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.origin == other.origin
+            && self
+                .cards
+                .iter()
+                .map(|card| card.index)
+                .eq(other.cards.iter().map(|card| card.index))
+            && self
+                .requests
+                .iter()
+                .map(|r| (r.index, r.hash))
+                .eq(other.requests.iter().map(|r| (r.index, r.hash)))
+    }
+}
+
+/// Add to `couriers` each of `routes` it does not hold yet, in order. True
+/// if any was added.
+fn add_routes<'a>(couriers: &mut Vec<String>, routes: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut added = false;
+    for route in routes {
+        if !couriers.iter().any(|kept| kept == route) {
+            couriers.push(route.to_owned());
+            added = true;
+        }
+    }
+    added
 }
 
 /// What kind of mailbox an address of this wallet is.
@@ -591,24 +658,26 @@ impl Contacts {
 
     /// A newer backup must keep the card assignments and rotation progress
     /// that this copy may already have exposed to its contacts, each for the
-    /// same peer ([`Contact::origin`]).
+    /// same peer ([`Contact::origin`]), and every contact removed, as the
+    /// same removal. A contact removed only here must have been removed as
+    /// the saved copy holds it ([`Removed::preserves`]). Removed contacts'
+    /// routes are not compared: the copy that replaces a backup first takes
+    /// over the backup's ([`Self::take_over_removed_routes`]).
     pub(crate) fn preserves_rotations(&self, saved: &Self) -> bool {
-        if !saved.removed.iter().all(|old| self.removed.contains(old)) {
+        if !saved
+            .removed
+            .iter()
+            .all(|old| self.removed.iter().any(|r| r.same_removal(old)))
+        {
             return false;
         }
         saved.contacts.iter().all(|contact| {
             let Some(later) = self.get(contact.id) else {
                 // Removed since: its cards are still collected.
-                return self.removed.iter().any(|removed| {
-                    removed.id == contact.id
-                        && removed.origin == contact.origin
-                        && removed.cards.len() >= contact.mine.len()
-                        && removed
-                            .cards
-                            .iter()
-                            .zip(&contact.mine)
-                            .all(|(card, &index)| card.index == index)
-                });
+                return self
+                    .removed
+                    .iter()
+                    .any(|removed| removed.preserves(contact));
             };
             if later.origin != contact.origin || !later.mine.starts_with(&contact.mine) {
                 return false;
@@ -696,6 +765,56 @@ impl Contacts {
     /// never kept for a removed contact.
     pub(crate) fn removed_couriers(&self, index: u32) -> Option<&[String]> {
         self.removed.iter().find_map(|r| r.couriers_at(index))
+    }
+
+    /// Take over from `theirs`, an earlier state of these contacts whose
+    /// copy is about to be replaced, the routes it collects the mailboxes of
+    /// each contact removed here at, `default` being the wallet's courier.
+    /// The contact may post where that copy told it, which this one may
+    /// never have learnt: another copy can have told it another courier, in
+    /// the same second as this one's last update or later. Each mailbox of
+    /// the record gains the couriers `theirs` collects that same mailbox at:
+    /// those of its live contact ([`Contact::couriers`]) where this record
+    /// preserves it ([`Removed::preserves`]), else those of its record of the
+    /// same removal. A mailbox `theirs` did not hold gains nothing: a card
+    /// issued after that copy, once the contact had moved to another
+    /// courier, was never advertised at its routes, so it is never shown to
+    /// them. Routes are only added, so a route taken over stays collected
+    /// for good, even where the contact was since told another. True if any
+    /// was added.
+    pub(crate) fn take_over_removed_routes(
+        &mut self,
+        theirs: &Self,
+        default: Option<&str>,
+    ) -> bool {
+        let shared = theirs.courier.as_deref().or(default);
+        let mut added = false;
+        for record in &mut self.removed {
+            if let Some(contact) = theirs.get(record.id) {
+                if !record.preserves(contact) {
+                    continue;
+                }
+                for (card, &index) in record.cards.iter_mut().zip(&contact.mine) {
+                    added |= add_routes(&mut card.couriers, contact.couriers(shared, index));
+                }
+                for (request, sent) in record.requests.iter_mut().zip(&contact.requests) {
+                    let routes = contact.couriers(shared, sent.index);
+                    added |= add_routes(&mut request.couriers, routes);
+                }
+            } else if let Some(old) = theirs.removed.iter().find(|old| old.same_removal(record)) {
+                for (card, theirs) in record.cards.iter_mut().zip(&old.cards) {
+                    added |= add_routes(
+                        &mut card.couriers,
+                        theirs.couriers.iter().map(String::as_str),
+                    );
+                }
+                for (request, theirs) in record.requests.iter_mut().zip(&old.requests) {
+                    let routes = theirs.couriers.iter().map(String::as_str);
+                    added |= add_routes(&mut request.couriers, routes);
+                }
+            }
+        }
+        added
     }
 
     /// Remove contact `id` at `at`. Each of its mailboxes stays collected at
@@ -1510,6 +1629,164 @@ mod tests {
         let mut live = contacts.clone();
         live.removed[0].id = live.contacts[0].id;
         assert!(!live.valid_removed(6));
+    }
+
+    /// A copy that removed a contact is a later state of a backup that still
+    /// has it, whatever routes either copy told it and whenever: update
+    /// times order one copy's updates, not another's. Before it replaces the
+    /// backup it takes over the routes the backup collects at, each for the
+    /// mailboxes the backup collects there. Its peer, card addresses and
+    /// requests must still be the same.
+    #[test]
+    fn a_contact_removed_after_its_route_changed_preserves_the_backup() {
+        let old = "http://old.test";
+        let new = "http://new.test";
+        let own = "http://request.test";
+        let sent = |index, request| SentRequest {
+            index,
+            request: Card(request),
+            created_at: 0,
+            state: RequestState::Open,
+            changed_at: 0,
+        };
+        let mut routed = request(8);
+        routed.courier = Some(own.into());
+        let mut saved = Contacts::default();
+        let id = saved.add("bob".into(), card(1), 3, false, 0, Some(old.into()));
+        saved.get_mut(id).unwrap().requests.push(sent(4, routed));
+        saved
+            .get_mut(id)
+            .unwrap()
+            .requests
+            .push(sent(5, request(9)));
+
+        // The backup's copy told the contact a new route; the copy that
+        // removes it never learnt of that, though it sent an update as late.
+        let mut told = saved.clone();
+        let bob = told.get_mut(id).unwrap();
+        bob.courier = Some(new.into());
+        bob.told = Some(new.into());
+        bob.sent_at = 1;
+        let mut later = saved.clone();
+        later.get_mut(id).unwrap().sent_at = 1;
+        assert!(later.remove(id, None, 5));
+        let routes =
+            |contacts: &Contacts, index| contacts.removed_couriers(index).unwrap().to_vec();
+        // Each mailbox keeps the routes it was collected at: a request's own
+        // route stays with its address.
+        assert_eq!(routes(&later, 3), [old]);
+        assert_eq!(routes(&later, 4), [old, own]);
+        assert_eq!(routes(&later, 5), [old]);
+        assert!(later.preserves_rotations(&told));
+        assert!(later.take_over_removed_routes(&told, None));
+        assert_eq!(routes(&later, 3), [old, new]);
+        assert_eq!(routes(&later, 4), [old, own, new]);
+        assert_eq!(routes(&later, 5), [old, new]);
+        assert!(!later.take_over_removed_routes(&told, None));
+        assert!(later.preserves_rotations(&told));
+        // A copy whose routes shrank with no update sent since (an
+        // acknowledged rotation drops the routes it announced) precedes too.
+        let mut shrunk = saved.clone();
+        shrunk.get_mut(id).unwrap().told = None;
+        assert!(shrunk.remove(id, None, 5));
+        assert!(shrunk.removed_couriers(3).unwrap().is_empty());
+        assert!(shrunk.preserves_rotations(&saved));
+
+        // A backup that removed the contact too hands over the routes its
+        // record keeps, and its record is the same removal.
+        let mut removed_there = told.clone();
+        assert!(removed_there.remove(id, None, 5));
+        let mut stale = saved.clone();
+        assert!(stale.remove(id, None, 5));
+        assert!(stale.preserves_rotations(&removed_there));
+        assert!(stale.take_over_removed_routes(&removed_there, None));
+        assert_eq!(routes(&stale, 3), [old, new]);
+        assert!(!stale.take_over_removed_routes(&removed_there, None));
+
+        // While the contact is pending, its requests' routes take its
+        // acceptance back to the cards, at removal and from a backup that
+        // still has it pending.
+        let mut pending = saved.clone();
+        pending.get_mut(id).unwrap().pending = true;
+        let mut removed_pending = pending.clone();
+        assert!(removed_pending.remove(id, None, 5));
+        assert_eq!(routes(&removed_pending, 3), [old, own]);
+        assert_eq!(routes(&removed_pending, 5), [old]);
+        let mut accepted = saved.clone();
+        assert!(accepted.remove(id, None, 5));
+        assert!(accepted.preserves_rotations(&pending));
+        assert!(accepted.take_over_removed_routes(&pending, None));
+        assert_eq!(routes(&accepted, 3), [old, own]);
+        assert_eq!(routes(&accepted, 5), [old]);
+
+        // Another peer, a lost card, or a request moved, lost, or another
+        // at the same address does not precede.
+        let mut other = later.clone();
+        other.removed[0].origin = card(2).mailbox();
+        assert!(!other.preserves_rotations(&saved));
+        let mut card_lost = later.clone();
+        card_lost.removed[0].cards.clear();
+        assert!(!card_lost.preserves_rotations(&saved));
+        let mut request_moved = later.clone();
+        request_moved.removed[0].requests[0].index = 6;
+        assert!(!request_moved.preserves_rotations(&saved));
+        assert!(later.valid_removed(6) && !request_moved.valid_removed(6));
+        let mut request_lost = later.clone();
+        request_lost.removed[0].requests.clear();
+        assert!(!request_lost.preserves_rotations(&saved));
+        let mut diverged = saved.clone();
+        diverged.get_mut(id).unwrap().requests[1].request = Card(request(10));
+        assert!(diverged.remove(id, None, 5));
+        assert!(!diverged.preserves_rotations(&saved));
+        assert!(!later.preserves_rotations(&diverged));
+        // Nor is a route taken over from a backup it does not precede.
+        assert!(!diverged.take_over_removed_routes(&told, None));
+    }
+
+    /// A route taken over applies to the mailboxes the replaced backup
+    /// collected there alone: a card issued after the contact moved to
+    /// another courier is never collected at the courier it left, and a
+    /// route the same removal elsewhere took over stays with its mailbox.
+    #[test]
+    fn a_route_taken_over_stays_with_the_mailboxes_that_used_it() {
+        let old = "http://old.test";
+        let new = "http://new.test";
+        let mut saved = Contacts::default();
+        let id = saved.add("bob".into(), card(1), 3, false, 0, Some(old.into()));
+        saved.get_mut(id).unwrap().courier = Some(old.into());
+
+        // A later copy moved the contact to a new courier with a new card,
+        // then removed it.
+        let mut moved = saved.clone();
+        let bob = moved.get_mut(id).unwrap();
+        bob.courier = Some(new.into());
+        bob.told = Some(new.into());
+        bob.mine.push(4);
+        bob.sent_at = 1;
+        let mut later = moved.clone();
+        assert!(later.remove(id, None, 5));
+        let routes =
+            |contacts: &Contacts, index| contacts.removed_couriers(index).unwrap().to_vec();
+        assert_eq!(routes(&later, 3), [new]);
+        assert_eq!(routes(&later, 4), [new]);
+        let fresh = later.clone();
+
+        assert!(later.preserves_rotations(&saved));
+        assert!(later.take_over_removed_routes(&saved, None));
+        assert_eq!(routes(&later, 3), [new, old]);
+        assert_eq!(routes(&later, 4), [new]);
+        assert!(!later.take_over_removed_routes(&saved, None));
+        assert!(later.valid_removed(5));
+
+        // The same removal elsewhere hands over its routes mailbox by
+        // mailbox, those it took over included.
+        let mut other = fresh.clone();
+        assert!(other.preserves_rotations(&later));
+        assert!(other.take_over_removed_routes(&later, None));
+        assert_eq!(routes(&other, 3), [new, old]);
+        assert_eq!(routes(&other, 4), [new]);
+        assert!(!other.take_over_removed_routes(&later, None));
+        assert_eq!(other, later);
     }
 
     #[test]
