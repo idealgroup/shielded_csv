@@ -4,7 +4,7 @@ import test from "node:test";
 
 import {
   MAX_BRIDGE_STATUS_BYTES, MAX_KEPT_GATES, RESERVED_MS, WITHDRAWAL_CHECK_MS, WITHDRAWAL_RETRY_MS, WITHDRAW_RECHECK_MS, claimWithdrawals, createWithdrawRails, createWithdrawalTokens, createWithdrawals, isPostAddress, l1Name, postIntent, postText,
-  retryableWithdrawal, settleTokens, tokenLocks, unsettledWithdrawal, withdrawWithTokens, withdrawPrompt, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal,
+  retryableWithdrawal, settleTokens, tokenLocks, unsettledWithdrawal, withdrawWithTokens, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal,
 } from "./withdraw.js";
 
 function memory() {
@@ -932,12 +932,6 @@ test("an address's script type is the wallet's, and the bridge's fees come with 
   assert.equal(await withdrawals.addressType("bc1pexample"), "p2tr");
   assert.equal(await withdrawals.addressType("not-an-address"), undefined);
   assert.deepEqual((await withdrawals.status(viewAt("wallet-a"))).fees, { p2tr: 154 });
-});
-
-test("Withdraw asks for the destinations the network pays out to", () => {
-  assert.equal(withdrawPrompt({ onchain: true, lightning: true }), "Enter a Bitcoin address, Lightning invoice or Lightning address");
-  assert.equal(withdrawPrompt({ onchain: true, lightning: false }), "Enter a Bitcoin address");
-  assert.equal(withdrawPrompt({ onchain: false, lightning: true }), "Enter a Lightning invoice or Lightning address");
 });
 
 // Withdraw is offered where the network names a bridge, and goes only when

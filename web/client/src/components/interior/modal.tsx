@@ -5,18 +5,21 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
 } from "react";
 import { createPortal } from "react-dom";
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
+import { AnimatePresence, motion } from "motion/react";
 
 const EASE = [0.23, 1, 0.32, 1] as const;
 
 const LEAVE = [0.4, 0, 1, 1] as const;
 
-const SURFACE = { type: "spring", stiffness: 420, damping: 36, mass: 0.9 } as const;
+const FADE = {
+  closed: { opacity: 0 },
+  open: { opacity: 1, transition: { duration: 0.18, ease: EASE } },
+  gone: { opacity: 0, transition: { duration: 0.12, ease: LEAVE } },
+};
 
 const useIsomorphicLayoutEffect =
   typeof window === "undefined" ? useEffect : useLayoutEffect;
@@ -333,8 +336,6 @@ export function Modal({
   maxHeight = "min(78vh, 620px)",
   className = "",
 }: ModalProps) {
-  const reduced = useReducedMotion();
-
   const { target, titleId, descriptionId, overlayProps, panelProps } = useModal({
     open,
     onClose,
@@ -344,40 +345,6 @@ export function Modal({
     initialFocusRef,
     container,
   });
-
-  const variants = useMemo(() => {
-    if (reduced) {
-      const fade = {
-        closed: { opacity: 0 },
-        open: { opacity: 1, transition: { duration: 0.18, ease: EASE } },
-        gone: { opacity: 0, transition: { duration: 0.12, ease: LEAVE } },
-      };
-      return { backdrop: fade, panel: fade };
-    }
-    return {
-      backdrop: {
-        closed: { opacity: 0 },
-        open: { opacity: 1, transition: { duration: 0.2, ease: EASE } },
-        gone: { opacity: 0, transition: { duration: 0.15, ease: LEAVE } },
-      },
-      panel: {
-        closed: { opacity: 0, scale: 0.96, y: 12 },
-        open: {
-          opacity: 1,
-          scale: 1,
-          y: 0,
-          transition: { ...SURFACE, opacity: { duration: 0.16, ease: EASE } },
-        },
-
-        gone: {
-          opacity: 0,
-          scale: 0.98,
-          y: 6,
-          transition: { duration: 0.15, ease: LEAVE },
-        },
-      },
-    };
-  }, [reduced]);
 
   if (!target) return null;
 
@@ -395,14 +362,14 @@ export function Modal({
         >
           <motion.div
             aria-hidden="true"
-            variants={variants.backdrop}
+            variants={FADE}
             style={{ touchAction: "none" }}
             className="absolute inset-0 bg-black/40 dark:bg-black/65"
           />
           <motion.div
             {...panelProps}
             aria-describedby={description ? descriptionId : undefined}
-            variants={variants.panel}
+            variants={FADE}
             style={{ maxWidth, maxHeight }}
             className={`relative flex w-full flex-col overflow-hidden rounded-[14px] border border-black bg-white text-black shadow-[0_28px_56px_-24px_rgba(24,22,20,0.45)] outline-none dark:border-white dark:bg-black dark:text-white ${className}`}
           >

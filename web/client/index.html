@@ -5,6 +5,13 @@
     <meta charset="utf-8">
     {{csp}}
     <title>Shielded CSV wallet</title>
+    <script>
+        // The appearance chosen in Settings (theme.js), before the first paint.
+        try {
+            var theme = localStorage.getItem("glass_theme");
+            if (theme === "dark" || (theme !== "light" && matchMedia("(prefers-color-scheme: dark)").matches)) document.documentElement.classList.add("dark");
+        } catch (e) {}
+    </script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
     <meta name="description" content="A private wallet for Shielded CSV coins">
     <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
@@ -41,7 +48,7 @@
     <template id="wallet-shell">{{walletShell}}</template>
     <script>
         // Taps on the prerendered screens before the app takes over: Create
-        // shows the new wallet's prerendered Activity at once, unless Create
+        // shows the new wallet's prerendered Home at once, unless Create
         // waits for the wallet server (a captcha, and no faucet: captcha.js),
         // and the app carries on from the last tap when it takes over.
         document.getElementById("root").addEventListener("click", function (event) {
@@ -49,7 +56,7 @@
             if (!button) return;
             var label = button.textContent.trim();
             var network = JSON.parse(document.getElementById("network").textContent);
-            if (button.getAttribute("role") === "radio") {
+            if (this.querySelector(".prerendered nav[aria-label='Wallet']")) {
                 window.__earlyTab = label;
             } else if (!window.__earlyTap) {
                 window.__earlyTap = label;

@@ -67,6 +67,7 @@ test("a wallet link names no nullifier before /pending answers, nor after it tur
       if (name === "motion/react") return { AnimatePresence: wrapper, MotionConfig: wrapper, useReducedMotion: () => true,
         motion: new Proxy({}, { get: (_, tag) => element(tag) }) };
       if (name === "./shell.jsx") return { TEXT_ACTION: "", formatDigits: String };
+      if (name === "./theme.js") return { watchSystemTheme() {} };
       if (name.includes("copy-button")) return { CopyButton: wrapper, useCopyToClipboard: () => ({ copy() {}, status: "" }) };
       if (name.includes("value-flash")) return { ValueFlash: ({ value }) => String(value) };
       return components;

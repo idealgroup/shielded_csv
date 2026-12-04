@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
-  claim, claimLanded, claimRows, claimSummary, closedClaimRow, collecting, escrowNotice, handleFromInput, normaliseHandle, isClaimLink, linkAndClaim, linkedTo, markTips, namesErrorMessage, NETWORK_CHANGED, payoutEntries, payoutSettled,
+  claim, claimLanded, claimRows, claimSummary, closedClaimRow, collecting, handleFromInput, normaliseHandle, isClaimLink, linkAndClaim, linkedTo, markTips, namesErrorMessage, NETWORK_CHANGED, payoutEntries, payoutSettled,
   notLinkedMessage, releases, RESTORE_ASKED, RESTORE_NONE, restoreAnswered, restoreAsked, restoreDone, restoredHandles, restoreOpen, restoreOwed, restoreQuestion, restoreRecovery, restoreSaved, restoreShown, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipHandles, tipLabel, tipRevocable, tipState, tipUrl, topUpLow, typedHandle, typedHandles, unlinked, WALLET_CHANGED, claimRowAfter, coinsToCheck, withPayouts, withReceived,
   afterBackgroundClaim, BACKGROUND_CLAIM_TRIES, claimableTips, rowSettled, TIP_CHECK_MS, withClaim,
   CLAIMED_TIP, claimActivityNote, markReceivedTips, receivedTipLabel, FAUCET_AFTER_LINK, faucetAfterLink,
@@ -99,7 +99,6 @@ test("names-service failures read as the app's words, by their code alone", () =
   assert.equal(namesErrorMessage({ namesCode: "network", message: "the names service is on another network" }, "carol"), NETWORK_CHANGED);
   assert.match(NETWORK_CHANGED, /another network.*Nothing was sent, linked or claimed/);
   assert.equal(namesErrorMessage(new Error("plain")), "plain");
-  assert.equal(escrowNotice(), "They can claim this by signing in with X. Until they do, you can take it back.");
 });
 
 test("a sent tip's label and state, as Activity shows them", () => {
@@ -471,7 +470,7 @@ test("a claim refused for a changed wallet says so, retries nothing and goes no 
   assert.match(signInMessage("other_wallet"), /another wallet, so nothing was linked/);
 });
 
-import { displayName, lookupProfile, noXAccount, pictureUrl, PROFILE_UNCHECKED, PROFILES_KEPT, profileUrl, rememberProfile, savedProfile, tippedHandles, tipProfile, tipProfiles, tipSuggestions } from "./tips.js";
+import { displayName, lookupProfile, noXAccount, pictureUrl, PROFILES_KEPT, profileUrl, rememberProfile, savedProfile, tippedHandles, tipProfile, tipProfiles, tipSuggestions } from "./tips.js";
 
 const answering = (status, body) => async (url, init) => {
   answering.last = { url, init };
@@ -507,7 +506,6 @@ test("a profile is looked up at the tip service, never at X, and read into three
   assert.deepEqual(await lookupProfile(base, "carol", { fetch: slow, timeoutMs: 5 }), unavailable);
 
   assert.equal(noXAccount("ghost"), "No X account called @ghost");
-  assert.equal(PROFILE_UNCHECKED, "Not checked against X. Make sure the handle is right.");
 });
 
 test("a profile's name, however it comes, loses controls and direction overrides", async () => {

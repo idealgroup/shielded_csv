@@ -146,8 +146,8 @@ pub struct Transfer {
 }
 
 /// The tip list a payment belongs to: the list's token, and a digest of the
-/// list as it was confirmed and paid (every row's handle and route, the
-/// address a direct tip pays, the amount, in order). Paying the token again
+/// list as it was confirmed and paid (every row's handle, route, the
+/// address a direct tip pays and the row's amount, in order). Paying the token again
 /// returns the payments only for that very list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TipBatch {

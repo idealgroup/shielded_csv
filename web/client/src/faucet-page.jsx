@@ -8,6 +8,7 @@ import { connectFaucetPage, relayFaucetCallback } from "./faucet-tab.js";
 import { FaucetTipOffer } from "./faucet-tip-offer.jsx";
 import { faucetNamesReturn, faucetOffer } from "./tips.js";
 import { timeAgo } from "./time-ago.js";
+import { watchSystemTheme } from "./theme.js";
 
 // Keep the standalone flow on a faucet origin of its own, where configured.
 const network = JSON.parse(document.getElementById("network").textContent);
@@ -114,4 +115,5 @@ function FaucetPage() {
   );
 }
 
+watchSystemTheme();
 createRoot(document.getElementById("root")).render(<MotionConfig reducedMotion="user"><FaucetPage /></MotionConfig>);

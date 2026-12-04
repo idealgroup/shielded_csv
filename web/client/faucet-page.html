@@ -5,6 +5,13 @@
     <meta charset="utf-8">
     {{csp}}
     <title>Shielded CSV Faucet</title>
+    <script>
+        // The appearance chosen in Settings (theme.js), before the first paint.
+        try {
+            var theme = localStorage.getItem("glass_theme");
+            if (theme === "dark" || (theme !== "light" && matchMedia("(prefers-color-scheme: dark)").matches)) document.documentElement.classList.add("dark");
+        } catch (e) {}
+    </script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <meta name="description" content="Get demo Glass Coins through the faucet and social sign-in">
     <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">

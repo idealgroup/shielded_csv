@@ -1,8 +1,5 @@
-// The app's own motion, in the interior components' terms: things that move
-// (a pane, the slider, a row) take their spring, and things that change in
-// place fade, quickly in and quicker out. Only transform and opacity animate,
-// except a banner's height as it opens or closes. MotionConfig in main.jsx
-// turns the movement off for reduced motion, leaving the fades.
+// Screen changes fade in place. Other motion uses the interior components'
+// spring for controls, expanding rows and notices.
 
 import { AnimatePresence, motion, useIsPresent } from "motion/react";
 
@@ -10,19 +7,21 @@ export const SPRING = { type: "spring", stiffness: 520, damping: 34, mass: 0.45 
 export const IN = { duration: 0.18, ease: [0.23, 1, 0.32, 1] };
 export const OUT = { duration: 0.12, ease: [0.4, 0, 1, 1] };
 
-// For a motion element under AnimatePresence: it rises a little as it fades
-// in, and fades out where it is.
+// Fade a motion element in and out in place.
 export const FADE = {
-  initial: { opacity: 0, y: 4 },
-  animate: { opacity: 1, y: 0, transition: IN },
+  initial: { opacity: 0 },
+  animate: { opacity: 1, transition: IN },
   exit: { opacity: 0, transition: OUT },
 };
 
 // A fading child of AnimatePresence that holds controls. While it fades out
 // it keeps the props of its last render, so a button in it would still act
 // on what it showed then; it takes no taps from the moment it starts to leave.
-export function Fade({ ref, as = "div", className, children }) {
+// A step with a focusable field can mount during the initiating tap. Hide
+// its outgoing controls immediately so it can fade in on its own.
+export function Fade({ ref, as = "div", className, instantExit = false, children }) {
   const present = useIsPresent();
+  if (instantExit && !present) return null;
   const Tag = motion[as];
   return (
     <Tag ref={ref} {...FADE} inert={!present} className={className}>
@@ -62,41 +61,11 @@ export function Collapse({ children }) {
   );
 }
 
-// One view giving way to the next, as a swipe: the new one comes in from
-// the side of `dir` (1 from the right, -1 from the left) as the old one goes
-// out the other, on the snap carousel's spring, both fading a little. Its
-// AnimatePresence takes `custom={dir}` and mode="popLayout", so the old one
-// leaves with the newest direction and out of the layout. Only the part
-// that changes slides; its frame clips it. A leaving view takes no taps.
-const SLIDE = {
-  enter: (dir) => ({ opacity: 0, x: `${dir * 100}%` }),
-  shown: { opacity: 1, x: 0, transition: { x: SPRING, opacity: { duration: 0.22 } } },
-  gone: (dir) => ({ opacity: 0, x: `${dir * -100}%`, transition: { x: SPRING, opacity: { duration: 0.22 } } }),
-};
-
-export function Slide({ ref, dir, className = "", children }) {
-  const present = useIsPresent();
+// A tab's scrollable pane.
+export function Pane({ ref, children }) {
   return (
-    <motion.div
-      ref={ref}
-      custom={dir}
-      variants={SLIDE}
-      initial="enter"
-      animate="shown"
-      exit="gone"
-      inert={!present}
-      className={className}
-    >
+    <Fade ref={ref} className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto">
       {children}
-    </motion.div>
-  );
-}
-
-// A tab's pane.
-export function Pane({ ref, dir, children }) {
-  return (
-    <Slide ref={ref} dir={dir} className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto">
-      {children}
-    </Slide>
+    </Fade>
   );
 }
