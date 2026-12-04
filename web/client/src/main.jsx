@@ -6694,9 +6694,13 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
                     onUpdate={follow("form")}
                     onAnimationComplete={(state) => state.height === "auto" && reveal()}
                     style={{ overflow: "hidden" }}
+                    // The gap under the form is inside it (the padding below),
+                    // so it opens and closes with the form instead of coming
+                    // and going at once with the element.
+                    className="-mb-2"
                   >
                     {/* Padding inside the clip, so the field's ring is not cut. */}
-                    <div className="p-0.5">{form}</div>
+                    <div className="p-0.5 pb-2.5">{form}</div>
                   </motion.div>
                 )}
               </AnimatePresence>
