@@ -945,63 +945,133 @@ test("Send: an X handle typed on Send to reaches Tip on X", async () => {
   } finally { await app.close(); }
 });
 
-// Send to's chips, as their names read them.
-const chipNames = (app) => [...app.host.querySelectorAll('[aria-label="Recent and suggested"] button')].map((button) => button.getAttribute("aria-label"));
-const DEVELOPERS = ["Tip @idealgroup on X", "Tip @shieldedcsv on X", "Tip @therealyingtong on X", "Tip @liameagen on X", "Tip @robin_linus on X", "Tip @lucidLuckyLee on X"];
-
-test("Send: Send to's chips are Onboard, the recent payees, then the developers' handles not among them", async () => {
-  const book = { introductions: [], contacts: [{ ...alice, name: "Alice Rivera" }, { ...alice, id: 2, name: "Bob", card: "original" }] };
-  const names = tipNames({});
-  const app = await harness({ book, names, props: { recents: [{ handle: "carol" }, { contact: 2 }, { handle: "shieldedcsv" }, { contact: 1 }, { contact: 99 }] } });
+test("Send: Enter resolves an explicit @handle even when a contact matches the query", async () => {
+  const names = tipNames({ carol: { registered: true, handle: "carol", address: "a".repeat(64) } });
+  const book = { introductions: [], contacts: [{ ...alice, name: "Alice (@Carol)" }] };
+  const app = await harness({ book, names });
   try {
-    assert.deepEqual(chipNames(app), ["Onboard someone new", "Tip @carol on X", "Pay Bob", "Tip @shieldedcsv on X", "Pay Alice Rivera", ...DEVELOPERS.filter((name) => name !== "Tip @shieldedcsv on X")]);
-    const labels = [...app.host.querySelectorAll('[aria-label="Recent and suggested"] button')].map((button) => button.textContent);
-    assert.deepEqual(labels.slice(0, 5), ["Onboard", "@carol", "BBob", "@shieldedcsv", "AAlice"], "a contact's first letter and first name; a handle as @handle");
-    assert.deepEqual(names.calls, [], "no chip asks the tip service anything");
-    assert.equal(app.host.querySelector('[aria-label="Recent and suggested"] img'), null, "no picture where none is saved");
+    await app.search("@Carol");
+    assert.ok(app.typedRow(), "a matching contact does not hide the exact X handle");
+    assert.deepEqual(names.calls, []);
+    await app.enter();
+    assert.equal(handleField(app)?.value, "carol");
+    assert.match(app.host.textContent, /Their wallet/);
+    assert.deepEqual(names.calls, [["resolve", "carol"]]);
+    assert.equal(app.sent.length, 0);
   } finally { await app.close(); }
 });
 
-test("Send: a recent handle in another case drops the developer's chip", async () => {
-  const app = await harness({ names: tipNames({}), props: { recents: [{ handle: "lucidluckylee" }] } });
+const recipientRows = (app) => [...app.host.querySelectorAll('ul[aria-label="Recipients"] li button')];
+const recipientNames = (app) => recipientRows(app).map((row) => row.getAttribute("aria-label"));
+
+test("Send: contacts and remembered X recipients share an alphabetical list and search", async () => {
+  const names = tipNames({
+    alexa: { registered: true, handle: "alexa", address: "a".repeat(64) },
+    yves: { registered: false, handle: "yves", address: null },
+  });
+  const app = await harness({
+    book: bookOf("zora", "alba", "mira"),
+    names,
+    props: {
+      recents: [{ handle: "alexa" }, { handle: "Berta" }],
+      tipped: ["yves", "berta"],
+      profiles: { berta: { handle: "BerTa", name: "Berta", picture: false, at: 1 } },
+    },
+  });
   try {
-    assert.deepEqual(chipNames(app), ["Onboard someone new", "Tip @lucidluckylee on X", ...DEVELOPERS.filter((name) => name !== "Tip @lucidLuckyLee on X")]);
+    assert.deepEqual(recipientNames(app), [
+      "Pay Alba", "Tip @alexa on X", "Tip @BerTa on X", "Pay Mira", "Tip @yves on X", "Pay Zora",
+    ]);
+    for (const row of recipientRows(app)) {
+      const mark = row.querySelector(".wallet-x-recipient-mark");
+      assert.equal(mark?.getAttribute("aria-hidden") ?? null, row.getAttribute("aria-label").startsWith("Tip") ? "true" : null);
+    }
+    await app.search("AL");
+    assert.deepEqual(recipientNames(app), ["Pay Alba", "Tip @alexa on X"]);
+    await app.search("Yv");
+    assert.deepEqual(recipientNames(app), ["Tip @yves on X"]);
+    await app.search("@Yves");
+    assert.deepEqual(recipientNames(app), ["Tip @yves on X"]);
+    assert.equal(app.typedRow(), undefined, "an exact remembered handle needs no duplicate result");
+    assert.deepEqual(names.calls, [], "listing and filtering do not resolve a payment route");
+
+    await app.click(recipientRows(app)[0]);
+    assert.equal(handleField(app)?.value, "yves");
+    assert.match(app.host.textContent, /held by the tip service/);
+    assert.deepEqual(names.calls, [["resolve", "yves"]]);
+    assert.equal(app.sent.length, 0);
+    await app.click("Close gift");
+
+    await app.click(recipientRows(app).find((row) => row.getAttribute("aria-label") === "Tip @alexa on X"));
+    assert.equal(handleField(app)?.value, "alexa");
+    assert.match(app.host.textContent, /Their wallet/);
+    assert.deepEqual(names.calls, [["resolve", "yves"], ["resolve", "alexa"]]);
+    assert.equal(app.sent.length, 0);
+    await app.amountKey("3");
+    await app.click("Tip");
+    assert.equal(app.sent[0].tip.handle, "alexa");
+    assert.equal(app.sent[0].tip.amount, 3);
+  } finally { await app.close(); }
+});
+
+const recentGroup = '[aria-label="Onboard and recent recipients"]';
+const chipButtons = (app) => [...app.host.querySelectorAll(`${recentGroup} button`)];
+const chipNames = (app) => chipButtons(app).map((button) => button.getAttribute("aria-label"));
+
+test("Send: Onboard and four recent payees fill the shortcut strip", async () => {
+  const book = { introductions: [], contacts: [{ ...alice, name: "Alice Rivera" }, { ...alice, id: 2, name: "Bob", card: "original" }] };
+  const names = tipNames({});
+  const app = await harness({ book, names, props: { recents: [{ handle: "carol" }, { contact: 2 }, { handle: "shieldedcsv" }, { contact: 1 }, { handle: "dave" }] } });
+  try {
+    assert.deepEqual(chipNames(app), ["Onboard someone new", "Tip @carol on X", "Pay Bob", "Tip @shieldedcsv on X", "Pay Alice Rivera"]);
+    const labels = chipButtons(app).map((button) => button.textContent);
+    assert.deepEqual(labels, ["Onboard", "@carol", "BBob", "@shieldedcsv", "AAlice"]);
+    assert.deepEqual(names.calls, [], "no chip asks the tip service anything");
+    assert.equal(app.host.querySelector(`${recentGroup} img`), null, "no picture where none is saved");
+  } finally { await app.close(); }
+});
+
+test("Send: the shortcut strip shows only Onboard before the wallet has paid recipients", async () => {
+  const app = await harness({ names: tipNames({}) });
+  try {
+    assert.deepEqual(chipNames(app), ["Onboard someone new"]);
   } finally { await app.close(); }
 });
 
 test("Send: with no tip service, Send to's chips suggest no handle", async () => {
-  const app = await harness({ props: { recents: [{ handle: "carol" }, { contact: 1 }] } });
+  const app = await harness({ props: { recents: [{ handle: "carol" }, { contact: 1 }], tipped: ["yves"] } });
   try {
     assert.deepEqual(chipNames(app), ["Onboard someone new", "Pay Alice"]);
+    assert.deepEqual(recipientNames(app), ["Pay Alice"]);
   } finally { await app.close(); }
 });
 
 test("Send: a contact's chip opens its review, and a handle's opens Tip on X with it", async () => {
   const app = await harness({ props: { recents: [{ contact: 1 }] } });
   try {
-    await app.click(app.host.querySelector('[aria-label="Recent and suggested"] button[aria-label="Pay Alice"]'));
+    await app.click(app.host.querySelector(`${recentGroup} button[aria-label="Pay Alice"]`));
     assert.ok(app.button("Slide to send"), "Alice's review");
     await app.amountKey("2");
     await app.click("Slide to send");
     assert.equal(app.sent[0].address, "alice");
   } finally { await app.close(); }
-  const names = tipNames({ idealgroup: { registered: true, handle: "idealgroup", address: "a".repeat(64) } });
-  const tip = await harness({ names });
+  const names = tipNames({ carol: { registered: true, handle: "carol", address: "a".repeat(64) } });
+  const tip = await harness({ names, props: { recents: [{ handle: "carol" }] } });
   try {
-    await tip.click("Tip @idealgroup on X");
-    assert.equal(handleField(tip)?.value, "idealgroup");
+    await tip.click(tip.host.querySelector(`${recentGroup} button[aria-label="Tip @carol on X"]`));
+    assert.equal(handleField(tip)?.value, "carol");
     assert.ok(tip.button("Tip"));
     assert.ok(!tip.button("Slide to fund gift"));
-    assert.deepEqual(names.calls, [["resolve", "idealgroup"]]);
+    assert.deepEqual(names.calls, [["resolve", "carol"]]);
   } finally { await tip.close(); }
 });
 
 test("Send: Send to's chips step aside while something is typed", async () => {
   const app = await harness({ names: tipNames({}), props: { recents: [{ contact: 1 }] } });
   try {
-    assert.ok(app.host.querySelector('[aria-label="Recent and suggested"]'));
+    assert.ok(app.host.querySelector(recentGroup));
     await app.search("@car");
-    assert.equal(app.host.querySelector('[aria-label="Recent and suggested"]'), null);
+    assert.equal(app.host.querySelector(recentGroup), null);
     await app.search("");
     assert.equal(chipNames(app)[1], "Pay Alice");
   } finally { await app.close(); }
@@ -1020,8 +1090,8 @@ test("Send: Send to lists contacts by name alone", async () => {
   } finally { await app.close(); }
 });
 
-test("Send: recent payees are the newest sent transfers' contacts and tipped handles, each once, at most six", async () => {
-  const app = await harness();
+test("Send: recent payees are the newest sent transfers' contacts and tipped handles, each once, at most four", async () => {
+  const app = await harness({ names: tipNames({}) });
   try {
     const contacts = { p1: { id: 1 }, p2: { id: 2 } };
     const transfers = [
@@ -1038,7 +1108,13 @@ test("Send: recent payees are the newest sent transfers' contacts and tipped han
     const plain = (value) => JSON.parse(JSON.stringify(value));
     assert.deepEqual(plain(app.recentPayees(transfers, (tx) => contacts[tx.payee])), [{ handle: "dave" }, { contact: 1 }, { handle: "carol" }, { contact: 2 }]);
     const many = Array.from({ length: 9 }, (_, i) => ({ direction: "OUTGOING", created: `2026-01-1${i}`, tip: { handle: `h${i}` } }));
-    assert.deepEqual(plain(app.recentPayees(many, () => undefined).map((r) => r.handle)), ["h8", "h7", "h6", "h5", "h4", "h3"]);
+    const recents = app.recentPayees(many, () => undefined);
+    assert.deepEqual(plain(recents.map((r) => r.handle)), ["h8", "h7", "h6", "h5"]);
+    await app.setProps({ recents, tipped: many.map((tx) => tx.tip.handle) });
+    assert.deepEqual(chipNames(app), [
+      "Onboard someone new", "Tip @h8 on X", "Tip @h7 on X", "Tip @h6 on X", "Tip @h5 on X",
+    ]);
+    assert.equal(recipientNames(app).filter((label) => /^Tip @h\d on X$/.test(label)).length, many.length, "older remembered handles stay in the list");
   } finally { await app.close(); }
 });
 

@@ -2075,12 +2075,11 @@ function dollarEntryFromSats(sats, price) {
 const MAX_USD_WHOLE_DIGITS = 7;
 const SEND_AMOUNT_REQUIRED = "Choose an amount";
 
-// The X handles of the project and its developers, which Send to suggests
-// after this wallet's recent payees, so a new wallet has someone to tip.
-// Shown only where the network has a tip service.
+// Project handles suggested when choosing multiple recipients on a
+// network with a tip service.
 const DEVELOPER_HANDLES = ["idealgroup", "shieldedcsv", "therealyingtong", "liameagen", "robin_linus", "lucidLuckyLee"];
 // The most recent payees Send to offers as chips.
-const RECENTS_SHOWN = 6;
+const RECENTS_SHOWN = 4;
 
 // Whom this wallet paid most recently, newest first, each once, at most
 // RECENTS_SHOWN: `{ handle }` (lower case) for a tip, by the handle its
@@ -2763,18 +2762,21 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     }
   }, [mode]);
 
-  // What is typed in Send to's field (`query`) filters the contacts by
-  // name. Where no contact's name holds it, Send reads it as it would read
-  // it on its own (`typedRecipient`: `{ text, icon, title, meta }`, for
-  // the text it was read from), by the wallet's local parsers alone: an X
-  // handle, a gift link, a Lightning or Bitcoin destination, or a payment
-  // request. Nothing is asked of a server as it is typed; the row it gives
-  // (or Enter) hands it to `resolve`.
+  // Filter the contacts and previously tipped handles together. Unrecognized
+  // text can still be a destination. Only choosing a row or pressing Enter
+  // asks the wallet to resolve it.
   const [query, setQuery] = useState("");
   const [typedRecipient, setTypedRecipient] = useState(null);
   const filter = query.trim().toLowerCase();
   const contactMatches = contacts.filter((c) => c.name.toLowerCase().includes(filter));
-  const named = !filter || contactMatches.length > 0;
+  const recentHandles = NAMES ? recents.filter((r) => r.handle).map((r) => r.handle.toLowerCase()) : [];
+  const knownHandles = NAMES
+    ? [...new Set([...tipped, ...recentHandles].map((handle) => handleFromInput(`@${handle}`)).filter(Boolean))]
+    : [];
+  const handleMatches = knownHandles.filter((handle) => handle.includes(filter.replace(/^@/, "")));
+  const typedHandle = NAMES ? handleFromInput(query) : null;
+  const hasMatches = contactMatches.length > 0 || handleMatches.length > 0;
+  const readTyped = !!filter && (!hasMatches || (!!typedHandle && !handleMatches.includes(typedHandle)));
   const recipientOf = async (text) => {
     if (giftFromLink(text)) return { icon: REDEEM_ICON, title: "Gift link", meta: "Claim it into this wallet" };
     const handle = NAMES ? handleFromInput(text) ?? tipFromLink(text, location.href) : null;
@@ -2794,20 +2796,19 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   };
   useEffect(() => {
     const text = query.trim();
-    if (named) {
+    if (!readTyped) {
       setTypedRecipient(null);
       return;
     }
     let current = true;
     recipientOf(text).then((found) => current && setTypedRecipient(found && { text, ...found }), () => current && setTypedRecipient(null));
     return () => { current = false; };
-  }, [query, named]);
-  const shownTyped = !named && typedRecipient?.text === query.trim() ? typedRecipient : null;
-  // Enter in the field: what was typed, read as `resolve` reads it, which
-  // says why where it is nothing Send can pay. A contact's name only
-  // filters.
+  }, [query, readTyped]);
+  const shownTyped = readTyped && typedRecipient?.text === query.trim() ? typedRecipient : null;
+  // An explicit @handle can be entered even if the same text matches a
+  // contact's name. A name search only filters the list.
   const enterTyped = () => {
-    if (named || reading || replaced) return;
+    if ((!readTyped && !typedHandle) || reading || replaced) return;
     resolve(query.trim());
   };
   // The field is focused as it opens: a paste focuses it in the tap itself,
@@ -4186,13 +4187,8 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     : 1;
   useBackSteps(present && stepsBack(mode));
 
-  // Send to's chips, under its field while nothing is typed: Onboard
-  // someone new, then the recent payees (`recents`, `recentPayees`) and,
-  // where the network has a tip service, the developers' handles not among
-  // them. A contact's chip pays it as its row does; a handle's opens Tip on
-  // X with it, as the handle typed and entered does. A handle's picture is
-  // one saved for it, else the neutral one: no chip asks for a profile.
-  const recentHandles = NAMES ? recents.filter((r) => r.handle).map((r) => r.handle.toLowerCase()) : [];
+  // Onboard and up to four recent payees. Recent X handles use their saved
+  // picture when available.
   const handleChip = (handle) => {
     const key = handle.toLowerCase();
     const saved = savedProfile(profiles, key);
@@ -4204,20 +4200,18 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   };
   const sendChips = [
     <SendChip key="onboard" name="Onboard someone new" label="Onboard" face={<Icon path={ADD_ICON} className="size-5" />} onClick={openGift} disabled={replaced} />,
-    ...recents.flatMap((r) => {
+    ...recents.slice(0, RECENTS_SHOWN).flatMap((r) => {
       if (r.handle) return NAMES ? [handleChip(r.handle)] : [];
       const c = contacts.find((entry) => entry.id === r.contact);
       if (!c) return [];
       return [<SendChip key={`c:${c.id}`} name={`Pay ${c.name}`} label={c.name.trim().split(/\s+/)[0]} face={Array.from(c.name.trim())[0]?.toUpperCase()} onClick={() => resolve(c.card)} disabled={reading || replaced} />];
     }),
-    ...(NAMES ? DEVELOPER_HANDLES.filter((h) => !recentHandles.includes(h.toLowerCase())).map(handleChip) : []),
   ];
 
   // What Send to multiple recipients' Contacts lists under its box: the
   // contacts whose names hold the text typed, then, where the network has
-  // a batch tip service, the handles recently tipped and the developers'
-  // (Send to's chips' handles) that hold it, and an `@handle` typed that is
-  // none of them, offered to add.
+  // a batch tip service, matching recent handles and project suggestions.
+  // A typed `@handle` is also offered when it is not already listed.
   const manyFilter = manyText.trim().toLowerCase();
   const suggestedHandles = onTipList && NAMES
     ? [...new Set([...recentHandles, ...DEVELOPER_HANDLES.map((h) => h.toLowerCase())])] : [];
@@ -4227,15 +4221,18 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     ...(typedManyHandle && !suggestedHandles.includes(typedManyHandle) ? [handleChipOf(typedManyHandle)] : []),
   ];
 
-  // Send to's contacts, by name alone: a tap on one pays it. No contact
-  // requests and no Add contact here. `cover`, the request editor, takes
-  // their place.
+  // Send to's list picks a recipient for review. The request editor takes
+  // the list's place when open.
   const contactRows = (cover = null) => (
-    <ContactRows bottomDivider namesOnly contacts={contactMatches}
+    <ContactRows bottomDivider contacts={contactMatches}
       allContacts={contacts} introductions={[]} sent={book.sent}
-      empty={!filter && !contacts.length}
+      empty={!filter && !contacts.length && !knownHandles.length}
       onPanel={closeTyped} actions={actions}
-      onPick={c => resolve(c.card)} cover={cover} />
+      onPick={c => resolve(c.card)}
+      handles={handleMatches.map((handle) => ({ handle, shown: savedProfile(profiles, handle)?.handle ?? handle }))}
+      onTip={NAMES ? (handle) => resolve(`@${handle}`) : undefined}
+      pickingDisabled={reading || replaced}
+      cover={cover} />
   );
 
   // The rail of the withdrawal on the pad, if it is one.
@@ -4386,20 +4383,21 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                   </div>
                   {reading && <p role="status" className="shrink-0 px-3 py-1 text-[12px]">Reading request…</p>}
                   {!filter && (
-                    <div ref={onboardRow} role="group" aria-label="Recent and suggested"
+                    <div ref={onboardRow} role="group" aria-label="Onboard and recent recipients"
                       className="no-scrollbar flex shrink-0 gap-2.5 overflow-x-auto border-b border-black px-2 py-1.5 dark:border-white">
                       {sendChips}
                     </div>
                   )}
                 </>
               )}
-              {!typing && shownTyped ? (
+              {!typing && shownTyped && (
                 <div className="shrink-0 border-b border-black dark:border-white">
                   <SendOption icon={shownTyped.icon} description={shownTyped.meta} onClick={() => resolve(shownTyped.text)} disabled={reading || replaced}>
                     <span className="block truncate">{shownTyped.title}</span>
                   </SendOption>
                 </div>
-              ) : contactRows(typing ? typedForm : null)}
+              )}
+              {(typing || !shownTyped || hasMatches) && contactRows(typing ? typedForm : null)}
               {/* Below the contacts, whatever their number, unless a
                   filter or a request is being typed. */}
               {!typing && !filter && (
@@ -5551,14 +5549,13 @@ const NAMED_VIEWS = ["add", "intro", "contact"];
 // Request is greyed for a contact whose card names no courier: it takes no
 // requests. `introductions` with no request come first, each opening its own
 // view in the card to accept or dismiss; one that carries a request is
-// Activity's. With `onPick` (Send, choosing another payee for a payment) a tap
-// picks the contact at once; with `namesOnly` as well (Send to) each row is
-// the contact's name alone, greyed for one whose card names no courier,
-// paid only by handing over the proof file. `message` is
+// Activity's. Send passes `onPick` and any remembered X handles to pick a
+// recipient for review. A contact whose card names no courier is dimmed,
+// since they can only be paid by handing over the proof file. `message` is
 // the card's first row; a view's own takes its place while it shows.
 // `allContacts`: every contact, which the form checks a new name against.
 // `cover` (Send's typed request) takes the place of the card's content.
-function ContactRows({ contacts, allContacts, inline = false, bottomDivider = false, namesOnly = false, showListAdd = true, introductions: all = [], sent = [], empty, message, panel = { view: "list" }, onPanel, nameField, actions, onSend, onRequest, onPick, onRequestPick, cover }) {
+function ContactRows({ contacts, allContacts, inline = false, bottomDivider = false, showListAdd = true, introductions: all = [], sent = [], empty, message, panel = { view: "list" }, onPanel, nameField, actions, onSend, onRequest, onPick, onRequestPick, handles = [], onTip, pickingDisabled = false, cover }) {
   // An introduction that carries a request is Activity's, among the history.
   // Request's address book (`onRequestPick`) lists only who can be asked: a
   // contact request, which is nobody's contact yet, is not among them.
@@ -5575,7 +5572,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
   const view = panel.view;
   // Contact list closes `cover`, as it does a form.
   const away = !!cover || NAMED_VIEWS.includes(view);
-  const noMatches = !contacts.length && !introductions.length;
+  const noMatches = !contacts.length && !introductions.length && !handles.length;
   // Inline pickers keep Add contact below the scrolling rows.
   const showFooter = away;
   const addContact = (
@@ -5624,24 +5621,38 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
       })}
     </div>
   );
-  // With `namesOnly` (Send to) a row shows the name alone, its line under it
-  // kept for screen readers; `dim` greys the name.
-  const picked = (key, title, meta, onClick, dim = false) => (
+  const picked = ({ key, title, description, label = title, onClick, dim, isHandle }) => (
     <li key={key} className="border-b border-black last:border-b-0 dark:border-white">
       <button
         type="button"
         onClick={onClick}
-        disabled={!onClick}
-        aria-label={onRequestPick ? title : `Pay ${title}`}
-        aria-description={meta}
-        className="wallet-contact-row flex w-full select-none flex-col items-start px-3.5 py-3 text-left outline-none focus-visible:bg-black/5 active:bg-black/5 disabled:opacity-50 dark:focus-visible:bg-white/10 dark:active:bg-white/10"
+        disabled={!onClick || pickingDisabled}
+        aria-label={label}
+        aria-description={description}
+        className={`wallet-contact-row flex w-full select-none px-3.5 py-3 text-left outline-none focus-visible:bg-black/5 active:bg-black/5 disabled:opacity-50 dark:focus-visible:bg-white/10 dark:active:bg-white/10 ${onPick ? "min-h-11 items-center gap-2" : "flex-col items-start"}`}
         style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}
       >
         <span className={`w-full truncate text-[14px] font-medium ${dim ? "opacity-50" : ""}`}>{title}</span>
-        {!namesOnly && <span className="w-full truncate text-[12px]">{meta}</span>}
+        {isHandle && (
+          <span aria-hidden="true" className="wallet-x-recipient-mark grid size-5 shrink-0 place-items-center rounded-full border border-current">
+            <XLogo className="size-2.5" />
+          </span>
+        )}
+        {onPick ? <Icon path={CHEVRON_RIGHT_ICON} className="size-4 shrink-0" /> : <span className="w-full truncate text-[12px]">{description}</span>}
       </button>
     </li>
   );
+  const recipients = onPick && [
+    ...contacts.map((c) => ({
+      key: `contact:${c.id}`, title: c.name, label: `Pay ${c.name}`, dim: !c.card_courier,
+      description: !c.card_courier ? "Pays directly only: no requests" : openTo(c) ? `${openTo(c)} open request${openTo(c) === 1 ? "" : "s"}` : c.pending ? "Added" : hostOf(c.card_courier),
+      onClick: () => onPick(c),
+    })),
+    ...handles.map(({ handle, shown }) => ({
+      key: `x:${handle}`, title: `@${shown}`, label: `Tip @${shown} on X`, isHandle: true,
+      onClick: () => onTip(handle),
+    })),
+  ].sort((a, b) => a.title.replace(/^@/, "").localeCompare(b.title.replace(/^@/, ""), undefined, { sensitivity: "base" }));
   return (
     <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${inline ? "" : box}`}>
       <CardMessage message={own ?? message} />
@@ -5733,9 +5744,13 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
           </div>
         </div>
       ))}
-      <ul className={`relative ${bottomDivider ? "border-current not-empty:border-b" : ""}`}>
+      <ul aria-label={onPick ? "Recipients" : undefined} className={`relative ${bottomDivider ? "border-current not-empty:border-b" : ""}`}>
         <AnimatePresence initial={false}>
-          {contacts.map((c) => onRequestPick ? picked(c.id, c.name, c.card_courier ? hostOf(c.card_courier) : "No courier: requests cannot reach them", c.card_courier && (() => onRequestPick(c))) : onPick ? picked(c.id, c.name, !c.card_courier ? "Pays directly only: no requests" : openTo(c) ? `${openTo(c)} open request${openTo(c) === 1 ? "" : "s"}` : c.pending ? "Added" : hostOf(c.card_courier), () => onPick(c), namesOnly && !c.card_courier) : (
+          {recipients ? recipients.map(picked) : contacts.map((c) => onRequestPick ? picked({
+            key: c.id, title: c.name,
+            description: c.card_courier ? hostOf(c.card_courier) : "No courier: requests cannot reach them",
+            onClick: c.card_courier && (() => onRequestPick(c)),
+          }) : (
             <HistoryRow
               key={c.id}
               title={c.name}
@@ -5758,7 +5773,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
       {!inline && noMatches && (empty ? (
         <EmptyState icon={PERSON_ICON}>{onPick ? "No contacts yet" : "No contacts yet. Add one with their contact card, or share yours so they can add you."}</EmptyState>
       ) : (
-        <EmptyState icon={PERSON_ICON}>No contact by that name</EmptyState>
+        <EmptyState icon={PERSON_ICON}>{onTip ? "No matching recipients" : "No contact by that name"}</EmptyState>
       ))}
       {!inline && showListAdd && !onRequestPick && !onPick && addContact}
               </div>

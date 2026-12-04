@@ -4487,8 +4487,8 @@ test("real App: paying a contact's card names them in Activity, and tells them n
     assert.match(app.host.textContent, /Paid Alice/);
     // Send to offers Alice among its recent payees, after Onboard.
     await app.click("Send");
-    const chips = [...app.host.querySelectorAll('[aria-label="Recent and suggested"] button')].map((button) => button.getAttribute("aria-label"));
-    assert.deepEqual(chips.slice(0, 2), ["Onboard someone new", "Pay Alice"]);
+    const chips = [...app.host.querySelectorAll('[aria-label="Onboard and recent recipients"] button')].map((button) => button.getAttribute("aria-label"));
+    assert.deepEqual(chips, ["Onboard someone new", "Pay Alice"]);
   } finally { await app.close(); }
 });
 
