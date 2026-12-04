@@ -648,7 +648,47 @@ function Yours({ mine, blocks, pending, focus, sequencing }) {
   );
 }
 
+function returnToWallet() {
+  location.assign("/");
+}
+
+function useWalletBackSwipe() {
+  useEffect(() => {
+    let start = null;
+    const cancel = () => { start = null; };
+    const begin = ({ touches }) => {
+      const touch = touches[0];
+      start = touches.length === 1 && touch.clientX <= 24 ? touch : null;
+    };
+    const move = ({ touches }) => {
+      if (!start) return;
+      const touch = touches[0];
+      if (touches.length !== 1 || touch.identifier !== start.identifier) return cancel();
+      const across = touch.clientX - start.clientX;
+      const down = Math.abs(touch.clientY - start.clientY);
+      if (down > 20 && down >= Math.abs(across)) cancel();
+    };
+    const end = ({ changedTouches, touches }) => {
+      const origin = start;
+      cancel();
+      if (!origin || touches.length || changedTouches.length !== 1) return;
+      const touch = changedTouches[0];
+      const across = touch.clientX - origin.clientX;
+      if (touch.identifier === origin.identifier && across >= 72 && across > 1.5 * Math.abs(touch.clientY - origin.clientY)) {
+        returnToWallet();
+      }
+    };
+
+    const listeners = { touchstart: begin, touchmove: move, touchend: end, touchcancel: cancel };
+    for (const [type, listener] of Object.entries(listeners)) document.addEventListener(type, listener, { passive: true });
+    return () => {
+      for (const [type, listener] of Object.entries(listeners)) document.removeEventListener(type, listener);
+    };
+  }, []);
+}
+
 function Explorer() {
+  useWalletBackSwipe();
   const { status, blocks, pending, error, more, loadMore, catchingUp } = useExplorer();
   const mine = useMemo(() => new Set(ownNullifiers()), [blocks, pending]);
   // A wallet links here as /explorer#<nullifier>: open on its sigil. A
@@ -716,7 +756,7 @@ function Explorer() {
           </AnimatePresence>
         </div>
         <div className="mt-3 flex justify-center">
-          <PressDepth depth={0} onClick={() => location.assign("/")} className={TEXT_ACTION}>
+          <PressDepth depth={0} onClick={returnToWallet} className={TEXT_ACTION}>
             <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
               <path d={WALLET_ICON} />
             </svg>
