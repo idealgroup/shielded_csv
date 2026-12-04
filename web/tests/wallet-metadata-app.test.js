@@ -30,7 +30,6 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 const { createRoot } = await import("react-dom/client");
 const require = createRequire(import.meta.url);
 const code = transformSync(readFileSync(new URL("../client/src/main.jsx", import.meta.url), "utf8"), { loader: "jsx", format: "cjs", jsxFactory: "h" }).code;
-const sendWindowCode = transformSync(readFileSync(new URL("../client/src/send-window.jsx", import.meta.url), "utf8"), { loader: "jsx", format: "cjs", jsxFactory: "h" }).code;
 const tipBatchCode = transformSync(readFileSync(new URL("../client/src/tip-batch.jsx", import.meta.url), "utf8"), { loader: "jsx", format: "cjs", jsxFactory: "h" }).code;
 const faucetHookCode = transformSync(readFileSync(new URL("../client/src/use-faucet-asks.js", import.meta.url), "utf8"), { format: "cjs" }).code;
 const tick = () => new Promise(resolve => setImmediate(resolve));
@@ -70,7 +69,7 @@ function boundNames(names, view, current) {
 // The names service origin the harness's adapter is configured with.
 const NAMES_ORIGIN = "https://names.test";
 
-async function harness({ openActivity = true, share, initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false, giftSecret = null, givenGifts = [], markStands = false, markGone = false, carriedGifts = [], lightning = {}, names = null, clock = null, stored: shared = null, passWindow = true, browser = false } = {}) {
+async function harness({ openActivity = true, share, initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false, giftSecret = null, givenGifts = [], markStands = false, markGone = false, carriedGifts = [], lightning = {}, names = null, clock = null, stored: shared = null, browser = false } = {}) {
   const faucetOffers = { providers: faucet ? faucet.providers ?? ["github"] : [], welcome: Boolean(faucet), amounts: faucet ? { welcome: 5, claim: 100 } : {}, status: faucet?.status ?? null };
   // A `stored` map shared with an earlier harness is the same browser
   // reopened, or another tab of it.
@@ -138,19 +137,14 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
   // Hold only the short Send-to-Activity transition. A pending wallet call
   // must not determine whether this timer exists.
   const sendTransitions = new Map();
-  // The seconds of the window after a slide (send-window.jsx), run when a
-  // test says: by default each action that opens it runs it to zero
-  // (`passWindow`), so a slide pays as the tests expect.
-  const windowTimers = new Map();
   const appSetTimeout = (callback, delay, ...args) => {
-    if (callback?.name === "sendWindowSecond") { const id = Symbol("Send window"); windowTimers.set(id, () => callback(...args)); return id; }
     if (!controlSendTransition || delay !== 450) return setTimeout(callback, delay, ...args);
     const id = Symbol("Send transition");
     sendTransitions.set(id, () => callback(...args));
     return id;
   };
   const appClearTimeout = id => {
-    if (!sendTransitions.delete(id) && !windowTimers.delete(id)) clearTimeout(id);
+    if (!sendTransitions.delete(id)) clearTimeout(id);
   };
   const wallet = {
     metadata, cleanupMetadata: async () => { metadata.activate(metadata.identity); return metadata.cleanup(); }, DEMO_STARTING_BALANCE: 5, FAUCET: faucet ? "/faucet" : null,
@@ -512,11 +506,6 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
       if (name === "./mnemonic-input.jsx") return { MnemonicInput: ({ words }) => React.createElement("ol", null, words.map((word, i) => React.createElement("li", { key: i }, word))) };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
       if (name === "./lightning.js") return require("../client/src/lightning.js");
-      if (name === "./send-window.jsx") {
-        const windowContext = { ...context, module: { exports: {} } };
-        vm.runInNewContext(sendWindowCode, windowContext);
-        return windowContext.module.exports;
-      }
       if (name === "./tip-batch.jsx") {
         const batchContext = { ...context, module: { exports: {} } };
         vm.runInNewContext(tipBatchCode, batchContext);
@@ -584,7 +573,6 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     async pressAsEventArrives(label, event) {
       const button = this.button(label); assert.ok(button, `button ${label}`);
       await act(async () => { for (const listener of subscriptions) listener(event); button.click(); await tick(); });
-      if (passWindow) await this.passWindow();
     },
     // `label` is pressed, and a wallet event arrives, after `between`,
     // before React has rendered what the press set.
@@ -596,7 +584,6 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
         for (const listener of subscriptions) listener(event);
         await new Promise(resolve => setTimeout(resolve, 310)); await tick();
       });
-      if (passWindow) await this.passWindow();
     },
     // Opens the history row (its tap target) that shows `text`.
     async expand(text) { await this.click([...host.querySelectorAll("button[aria-expanded]")].find(button => button.textContent.includes(text))); },
@@ -611,10 +598,7 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
       // My contact closes with Escape, or a tap outside its code.
       if (label === "Close my contact") { await act(async () => { window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" })); await tick(); }); return; }
       const button = typeof label === "string" ? this.button(label) : label; assert.ok(button, `button ${label}`); await act(async () => { button.click(); await tick(); });
-      if (passWindow) await this.passWindow(); },
-    // The window after a slide: a second of it passed, and all of it.
-    async second() { await act(async () => { for (const [id, run] of [...windowTimers]) { windowTimers.delete(id); run(); } await tick(); }); },
-    async passWindow() { while (windowTimers.size) await this.second(); },
+    },
     async activate(identity) { await act(async () => { metadata.activate(identity); finishOpen(); await tick(); }); },
     async fill(label, value) {
       const input = host.querySelector(`input[aria-label="${label}"], textarea[aria-label="${label}"]`); assert.ok(input, `input ${label}`);
@@ -686,7 +670,7 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     blockOwedWrites() { owedWritesBlocked = true; },
     blockRestoreWrites() { restoreWritesBlocked = true; },
     block() { readsBlocked = true; removalsBlocked = true; },
-    async settle(fn) { await act(async () => { fn(); await tick(); }); if (passWindow) await this.passWindow(); },
+    async settle(fn) { await act(async () => { fn(); await tick(); }); },
     // The browser's history: where it stands and how many steps the
     // screens show, its own back and forward, each once the two agree again.
     screens: () => screens.status(),
@@ -1613,7 +1597,8 @@ for (const kind of ["single payment", "batch", "withdrawal"]) {
       if (kind === "batch") { await app.amountFor(0, "2"); await app.amountFor(1, "3"); } else await app.amountKey("2");
       await app.click(label);
       assert.equal(finished, false);
-      assert.equal(started, true);
+      assert.equal(started, true, "the completed slide hands off immediately");
+      assert.equal(app.button("Cancel sending"), undefined);
       assert.equal(app.pendingSendTransitions(), 1, "handoff schedules Activity without awaiting the wallet");
       assert.equal(app.button(label).dataset.confirmedLabel, "Sending", "handoff does not claim the payment is sent");
       await app.finishSendTransition();
@@ -1801,7 +1786,8 @@ test("real App: a tip confirmed for escrow is checked again once the handle's ro
     await app.activate("wallet-a"); await app.click("Send");
     await app.chooseSendOption("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@erin"); await app.click("Done");
     assert.match(app.host.textContent, /They can claim this by signing in with X/);
-    assert.equal(app.button("Tip on X")?.getAttribute("aria-pressed"), "true", "the handle opens Gift's row on Tip on X");
+    assert.equal(app.host.querySelector('input[aria-label="X handle"]')?.value, "erin", "the handle opens its tip review");
+    assert.equal(app.button("Slide to fund gift"), undefined, "a tip has no gift funding action");
     await app.amountKey("4");
     assert.equal(app.host.querySelector('output[aria-label="Amount"]')?.value, "4", "with the amount typed on the keypad");
     assert.deepEqual(calls, [["resolve", "erin"]], "a handle entered on Send is shown, not tipped");
@@ -4947,7 +4933,9 @@ test("real App: Gift QR opens with Copy and Share after funding returns the link
   const app = await harness({ initiallyActive: "wallet-a", share: async ({ url }) => shared.push(url) });
   const secret = "d".repeat(32);
   let complete;
-  app.wallet.giveGift = (_amount, keep) => {
+  const fundedAmounts = [];
+  app.wallet.giveGift = (amount, keep) => {
+    fundedAmounts.push(amount);
     keep(secret);
     return new Promise((resolve) => { complete = () => resolve(secret); });
   };
@@ -4956,9 +4944,11 @@ test("real App: Gift QR opens with Copy and Share after funding returns the link
     await app.click("Send"); await app.chooseSendOption("Gift"); await app.amountKey("5");
     assert.equal(complete, undefined);
     await app.click("Slide to fund gift");
+    assert.deepEqual(fundedAmounts, [5], "the slide starts funding once");
     assert.equal(app.button("Copy link"), undefined);
     assert.equal(app.button("Share"), undefined);
     await app.settle(complete);
+    assert.deepEqual(fundedAmounts, [5], "showing the funded link does not fund it again");
     assert.match(app.host.textContent, /Gift of ₿ 5/);
     await app.click("Copy link");
     await app.click("Share");
@@ -6744,23 +6734,20 @@ test("real App: Activity drops the tip states of the wallet before a switch", as
   } finally { await app.close(); }
 });
 
-// A tip list from Send to multiple recipients waits out the window after
-// the slide (send-window.jsx): nothing is saved or sent until it reaches
-// zero, and Cancel sends nothing.
-test("real App: a tip list waits out the window: Cancel saves and sends nothing, zero sends once, a balance gone since refuses", async () => {
-  let saved = null, sends = 0, balance = 100;
+// The slide submits this review once, using the wallet's current limits.
+test("real App: a tip list checks the wallet's balance at handoff and sends once from the slide", async () => {
+  let saved = null, saves = 0, sends = 0, balance = 100;
   const names = {
     batchAvailable: true,
     resolve: async (handle) => ({ handle, registered: true, address: "a".repeat(64) }),
     batchLimits: async () => ({ balance, escrows: 3 }),
     loadTipBatch: async () => ({ draft: saved, ids: sends ? [10] : [], delivery: [{ payment: { proof_delivered: true } }] }),
-    saveTipBatch: async (draft) => { saved = draft; },
+    saveTipBatch: async (draft) => { saves++; saved = draft; },
     clearTipBatch: async () => { saved = null; },
     sendTipBatch: async () => { sends++; return [10]; },
     refresh: async () => [], list: async () => ({ tips: [] }),
   };
-  const app = await harness({ initiallyActive: "wallet-a", names, passWindow: false });
-  const counting = () => app.host.querySelector('[role="status"][aria-live="polite"]')?.textContent ?? "";
+  const app = await harness({ initiallyActive: "wallet-a", names });
   try {
     await app.activate("wallet-a");
     await app.click("Send");
@@ -6769,25 +6756,17 @@ test("real App: a tip list waits out the window: Cancel saves and sends nothing,
     await app.click("Choose @alice");
     await app.click("Continue with 1");
     await app.amountFor(0, "1");
-    await app.click("Slide to send");
-    assert.equal(counting(), "Sending in 5…");
-    await app.second();
-    assert.equal(counting(), "Sending in 4…");
-    await app.click("Cancel sending");
-    assert.equal(saved, null, "nothing saved");
-    assert.equal(sends, 0, "nothing sent");
-    assert.ok(app.button("Slide to send"), "the review is given back");
-    // The wallet's balance falls below the list's total during the window.
-    await app.click("Slide to send");
     balance = 0;
-    await app.passWindow();
+    await app.click("Slide to send");
     assert.match(app.host.textContent, /Your balance is too low for this send\./);
     assert.equal(saved, null);
+    assert.equal(saves, 0);
     assert.equal(sends, 0);
+    assert.ok(app.button("Slide to send"), "the review stays open after the refusal");
     balance = 100;
     await app.click("Slide to send");
-    await app.passWindow();
-    assert.equal(sends, 1, "sent once");
+    assert.equal(saves, 1, "the slide saves the reviewed list once");
+    assert.equal(sends, 1, "the slide submits the list immediately");
     assert.equal(saved, null, "cleared once the wallet made the tips");
   } finally { await app.close(); }
 });

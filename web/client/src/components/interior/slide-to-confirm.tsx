@@ -244,6 +244,7 @@ export function SlideToConfirm({
   return (
     <div
       ref={trackRef}
+      style={{ touchAction: "none" }}
       onFocusCapture={(event) => setRinged(event.timeStamp - tabbedAt < 100)}
       onBlurCapture={() => setRinged(false)}
       className={`relative h-[52px] w-full select-none overflow-hidden rounded-[14px] border border-black bg-white p-1 shadow-[inset_0_1px_2px_rgba(28,25,23,0.07)] transition-[border-color,box-shadow] duration-150 dark:border-white dark:bg-black dark:shadow-[inset_0_1px_2px_rgba(0,0,0,0.4)] ${

@@ -1,6 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { PressDepth } from "./components/interior/press-depth";
-import { SendWindowBar, useSendWindow } from "./send-window.jsx";
 import { MAX_TIP_RECIPIENTS, parseTipList, tipBatchTotal } from "./tip-batch.js";
 import { namesErrorMessage, noXAccount, tipProfile, tipState } from "./tips.js";
 
@@ -36,10 +35,7 @@ export function TipBatch({ names, onPaid, onActivity }) {
   const [delivery, setDelivery] = useState([]);
   const { handles, invalid, overLimit } = parseTipList(text);
   const total = tipBatchTotal(handles.map(() => ({ amount })));
-  // Send tips opens the window (send-window.jsx): nothing is saved or sent
-  // until it reaches zero, and closing the list during it sends nothing.
-  const sendWindow = useSendWindow();
-  const counting = sendWindow.counting;
+  const sending = useRef(false);
 
   useEffect(() => {
     let current = true;
@@ -109,15 +105,15 @@ export function TipBatch({ names, onPaid, onActivity }) {
   }
 
   function confirmSend() {
-    if (busy || sendWindow.active()) return;
-    setError("");
-    sendWindow.start(() => send(review));
+    if (busy || sending.current || (!saved && !review)) return;
+    send(review);
   }
 
-  // At zero a list not saved yet is checked again against the wallet's
+  // A list not saved yet is checked again against the wallet's
   // limits as they are now (`reviewed`, the review Send tips was pressed
   // on), and refused with the reason the review gives.
   async function send(reviewed) {
+    sending.current = true;
     setBusy("Sending tips…");
     setError("");
     let draft = saved;
@@ -159,6 +155,7 @@ export function TipBatch({ names, onPaid, onActivity }) {
         setError(namesErrorMessage(e, e?.tipHandle));
       }
     } finally {
+      sending.current = false;
       setBusy("");
     }
   }
@@ -268,13 +265,10 @@ export function TipBatch({ names, onPaid, onActivity }) {
           {limitError && <p role="alert" className="text-center">{limitError}</p>}
           {previousInstall && <p role="alert" className="text-center">This list was saved before the wallet was reinstalled. Check your payment history before creating a new list.</p>}
           <div className="flex flex-wrap gap-2">
-            {!ids.length && !previousInstall && (counting
-              ? <SendWindowBar left={sendWindow.left} onCancel={sendWindow.cancel} />
-              : <PressDepth onClick={confirmSend} disabled={!!busy || !!limitError || mustReview}>{saved ? "Resume send" : "Send tips"}</PressDepth>
-            )}
+            {!ids.length && !previousInstall && <PressDepth onClick={confirmSend} disabled={!!busy || !!limitError || mustReview}>{saved ? "Resume send" : "Send tips"}</PressDepth>}
             {ids.length > 0 && <PressDepth onClick={refreshDelivery} disabled={!!busy}>Refresh delivery</PressDepth>}
             {ids.length > 0 && <PressDepth onClick={onActivity} disabled={!!busy}>View Activity</PressDepth>}
-            <PressDepth onClick={leaveReview} disabled={!!busy || counting}>{ids.length || previousInstall ? "Clear tip list" : "Edit and review"}</PressDepth>
+            <PressDepth onClick={leaveReview} disabled={!!busy}>{ids.length || previousInstall ? "Clear tip list" : "Edit and review"}</PressDepth>
           </div>
         </>
       )}

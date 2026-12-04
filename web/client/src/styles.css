@@ -182,23 +182,6 @@ body {
     height: 56px;
 }
 
-/* The window after a slide that moves money (send-window.jsx): its fill
-   drains over the window's length, set on the element. */
-@keyframes send-window-drain {
-    from { transform: scaleX(1); }
-    to { transform: scaleX(0); }
-}
-
-.send-window-drain {
-    animation-name: send-window-drain;
-    animation-timing-function: linear;
-    animation-fill-mode: forwards;
-}
-
-@media (prefers-reduced-motion: reduce) {
-    .send-window-drain { animation: none; }
-}
-
 @media (max-height: 480px) {
     .wallet-card-input {
         padding-block: 6px 8px;

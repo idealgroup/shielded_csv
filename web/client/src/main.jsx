@@ -31,7 +31,6 @@ import { Modal } from "./components/interior/modal";
 import { FloatingLabelInput } from "./components/interior/floating-label";
 import { CollapsibleBanner } from "./components/interior/collapsible-banner";
 import { TipBatch } from "./tip-batch.jsx";
-import { SendWindowBar, useSendWindow } from "./send-window.jsx";
 import { MAX_TIP_RECIPIENTS, tipBatchTotal } from "./tip-batch.js";
 import { Popover } from "./components/interior/popover";
 import { PRESS, PressDepth, usePressDepth } from "./components/interior/press-depth";
@@ -2214,11 +2213,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   const onboardRow = useRef(null);
   const giftShown = useRef(giftReview);
   const restoreGiftFocus = useRef(false);
-  // Where the network has a tip service, the row's switch: a gift link
-  // ("link", the funding slide above) or Tip on X ("tip"), a tip of the
-  // keypad's amount to the handle typed (`tipTyped`), once the tip service
-  // has said where it goes (`tipTo`: `{ tip, registered, tipAddress,
-  // tipView }`); `tipError`, why it could not say.
+  // An X handle entered in Send opens the tip review on the same keypad.
   const [giftKind, setGiftKind] = useState(startTip ? "tip" : "link");
   const [tipTyped, setTipTyped] = useState(startTip ?? "");
   const [tipTo, setTipTo] = useState(null);
@@ -2227,7 +2222,6 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // it runs the keypad is locked (`tipLocked`).
   const [tipEntry, setTipEntry] = useState(null);
   const tipField = useRef(null);
-  const focusTip = useRef(false);
   const cancelGift = () => {
     activeGiftReview.current = null;
     setGiftReview(null);
@@ -2243,9 +2237,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     const opening = !!giftReview && !giftShown.current;
     giftShown.current = giftReview;
     if (giftReview && !giftFunding) {
-      // Tip on X focuses its field instead, when the switch is turned to it.
-      // Not the row's close, where it sits beside the switch.
-      if (opening && giftKind !== "tip") giftActions.current?.querySelector('button:not([aria-pressed]):not([aria-label="Close gift"])')?.focus({ preventScroll: true });
+      if (opening && giftKind !== "tip") giftActions.current?.querySelector("button")?.focus({ preventScroll: true });
     } else if (restoreGiftFocus.current) {
       restoreGiftFocus.current = false;
       // Back on Onboard someone new, the chips' first.
@@ -2253,11 +2245,6 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     }
   }, [giftReview, giftFunding]);
   const given = gift && gifts.find(entry => giftUrl(entry.secret) === gift.link);
-  useEffect(() => {
-    if (giftKind !== "tip" || !focusTip.current) return;
-    focusTip.current = false;
-    tipField.current?.focus({ preventScroll: true });
-  }, [giftKind]);
   const [address, setPadText] = useState(startTip ? "" : start.address || padRestored?.list[padRestored.at].address || "");
   // The request on the pad as last put there, which an answer the wallet
   // gives later must be for (`decide`): kept as it is set, not as rendered.
@@ -2335,12 +2322,6 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   const [status, setStatus] = useState("");
   const [requested, setRequested] = useState(null);
   const [submitting, setSubmitting] = useState(false);
-  // The window between a slide and its payment (send-window.jsx): the
-  // review stays, inert but for Cancel, and nothing is handed over until
-  // it reaches zero. `windowFor`, what the slide that opened it confirmed.
-  const sendWindow = useSendWindow();
-  const counting = sendWindow.counting;
-  const windowFor = useRef(null);
   const [sendError, setSendError] = useState("");
   // The refusal's Queue, when it is one that Queue answers (the last payment
   // still landing), offered beside its reason; after it Send is done.
@@ -2404,11 +2385,6 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     }
   }, [present]);
   useEffect(() => () => { awaitingPost.current = null; }, []);
-  // Send leaving, or its wallet replaced, during the window cancels it:
-  // nothing is sent, and nothing is kept to send later.
-  useEffect(() => {
-    if (!present || replaced) sendWindow.cancel();
-  }, [present, replaced]);
 
   // Accepting the handoff starts the short transition to Activity. The
   // wallet operation continues in App, rather than holding this pad until
@@ -2941,8 +2917,8 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // one pair of switches: each is seen once the wallet has decided it, and
   // is told (it has an attribution) and carries a card (it can take one)
   // as those switches say. The slide's terms (`slideTerms`) hold every
-  // payee's decision, so one that changes resets the slide, or ends the
-  // window after it, before it can confirm what was not shown.
+  // payee's decision. A change resets the slide before it can confirm
+  // terms the user has not reviewed.
   const padShown = mode === "pad" && !!recipient && !reading && !deciding;
   const termsShown = (p) => ({ attribution: p.recipient?.attribution?.contact ?? null, attachable: attachable(p) });
   const seen = (p) => (mode === "list" ? !!p.recipient && !undecided(p.recipient)
@@ -2966,7 +2942,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // Null, with the reason shown, where a payment has no wallet read to be
   // made in yet (nothing of the wallet is on screen). Built as the slide
   // completes (`slideIntents`), and kept on the entries (`keepIntents`)
-  // only once the window after it ends and the payment is handed over.
+  // as the payment is handed over.
   const slideIntents = (list) => {
     try {
       return list.map((p) => intentFor(termsOf(p), p.slid));
@@ -3419,7 +3395,6 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // for each payee and handle on the review (`list`, `handles`), their
   // amounts kept for Continue. With none left, the page opens empty.
   const backToMany = (list = payments, handles = tips) => {
-    if (sendWindow.cancel()) return;
     cancelRead();
     const kind = list.some((p) => p.pasted) ? "paste" : "contacts";
     clearMany();
@@ -3442,10 +3417,8 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
 
   // Leaving the review of one payment by the frame's × (or by the review's
   // own × where Send has no frame): the payment is dropped, and Send asks
-  // who to pay again. During the window after a slide it cancels that, and
-  // nothing more.
+  // who to pay again.
   const abort = () => {
-    if (sendWindow.cancel()) return;
     setOpenPayee(null);
     clearMany();
     show(0, [fresh()]);
@@ -3466,7 +3439,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   const rowKey = (row) => (row.handle ? `x:${row.handle}` : `p:${row.id}`);
   const boxText = (row) => typedAmounts[rowKey(row)] ?? (row.amount ? (manyUsd ? dollarEntryFromSats(row.amount, price) : String(row.amount)) : "");
   const typeRowAmount = (row, text) => {
-    if (counting || submitting) return;
+    if (submitting) return;
     const normalized = manyUsd ? text.replace(",", ".") : text;
     const [whole, fraction] = normalized.split(".");
     if (!/^\d*(?:\.\d*)?$/.test(normalized) || whole.length > (manyUsd ? MAX_USD_WHOLE_DIGITS : MAX_SATS_DIGITS)
@@ -3483,7 +3456,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // Remove on the review of a list: the row is dropped; with none left,
   // back to the page.
   const dropListed = (key) => {
-    if (counting || submitting) return;
+    if (submitting) return;
     const list = payments.filter((p) => rowKey(p) !== key);
     const handles = tips.filter((t) => rowKey(t) !== key);
     setStatus("");
@@ -3566,34 +3539,15 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   };
 
   // A drag that ends after the page is closed, an amount edit, or leaving
-  // Send cannot confirm. The slide opens the window (`sendWindow`); at
-  // zero the review is checked again as it is then (`giftAtZero`), and
-  // claimed synchronously so funding starts once.
-  const [giftSlide, setGiftSlide] = useState(0);
-  const giftRefused = (review) => {
-    if (!present || replaced || !review?.amount || giftKind !== "link" || giftFunding || activeGiftReview.current !== review) return true;
-    if (!sendView || exceeds(review.amount)) {
-      setSendError(sendView ? "Not enough balance" : "The wallet is still opening");
-      return true;
-    }
-    return false;
-  };
+  // Send cannot confirm. Claim the current review synchronously so funding
+  // starts once even if the slider's handler is called again.
   const makeGift = () => {
-    if (sendWindow.active() || giftRefused(giftReview)) return false;
-    const review = giftReview;
-    setSendError("");
-    return sendWindow.start(() => giftAtZero.current(review), { onCancel: () => setGiftSlide((n) => n + 1) });
-  };
-  const giftAtZero = useRef(null);
-  giftAtZero.current = (review) => {
-    if (giftRefused(review)) {
-      setGiftSlide((n) => n + 1);
-      return;
+    if (!present || replaced || !giftReview?.amount || giftKind !== "link" || giftFunding || activeGiftReview.current !== giftReview) return false;
+    if (!sendView || exceeds(giftReview.amount)) {
+      setSendError(sendView ? "Not enough balance" : "The wallet is still opening");
+      return false;
     }
-    fundGift(review);
-  };
-  const fundGift = (review) => {
-    const funding = { ...review, funding: true };
+    const funding = { ...giftReview, funding: true };
     activeGiftReview.current = funding;
     setGiftReview(funding);
     setSendError("");
@@ -3624,8 +3578,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     return true;
   };
 
-  // Gift's row on Tip on X, opened by an X handle (`resolve`): its field
-  // holds the handle, not checked yet.
+  // The tip review opens with the handle that Send is checking.
   const showTip = (handle) => {
     if (!activeGiftReview.current) {
       const review = { amount: sats };
@@ -3640,24 +3593,6 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     move("amount");
   };
 
-  // The row's switch. Back on Gift link, the funding slide is for the
-  // keypad's amount as it is now.
-  const switchGift = (kind) => {
-    if (kind === giftKind || giftFunding || submitting) return;
-    cancelRead();
-    setSendError("");
-    setTipError("");
-    setKeyChanged(null);
-    if (kind === "link") {
-      const review = { amount: sats };
-      activeGiftReview.current = review;
-      setGiftReview(review);
-    } else {
-      focusTip.current = true;
-    }
-    setGiftKind(kind);
-  };
-
   // The handle typed changed: where it goes is not known until it is
   // checked again.
   const typeTip = (value) => {
@@ -3670,7 +3605,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // A suggestion's handle is read and shown, and sends nothing by itself:
   // Tip then tips the route it shows.
   const checkTip = (handle) => {
-    if (!handle || submitting || sendWindow.active()) return;
+    if (!handle || submitting) return;
     setTipEntry(null);
     resolve(`@${handle}`, { preserve: true });
   };
@@ -3680,29 +3615,17 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // resolves elsewhere by the time it goes. It is paid in the wallet whose
   // view the route was read under (`tipView`). A handle X says has no
   // account is never tipped.
-  // The tip goes when the window after Tip ends (`tipAtZero`), checked
-  // again then against Send as it is.
-  const tipRefused = (route, amount) => {
-    if (!present || submitting || replaced || giftKind !== "tip" || !route || route.profile?.state === "missing") return true;
+  const tipRoute = (route, amount) => {
+    if (!present || submitting || replaced || giftKind !== "tip" || !route || route.profile?.state === "missing") return false;
     if (!amount || exceeds(amount)) {
       setSendError(!amount ? "Choose an amount" : "Not enough balance");
       shake();
-      return true;
+      return false;
     }
-    return false;
-  };
-  const tipRoute = (route, amount) => {
-    if (sendWindow.active() || tipRefused(route, amount)) return false;
-    const review = activeGiftReview.current;
-    return sendWindow.start(() => tipAtZero.current(route, amount, review));
-  };
-  const tipAtZero = useRef(null);
-  tipAtZero.current = (route, amount, review) => {
-    if (activeGiftReview.current !== review || tipRefused(route, amount)) return;
     // Its profile goes with it, kept for the suggestions and Activity once
     // the wallet has made the payment (`sendTip`).
     const keep = route.profile?.state === "found" || (route.profile?.state === "registered" && route.profile.name) ? { profile: route.profile } : {};
-    dispatch({ tip: { handle: route.tip, amount, registered: route.registered, address: route.registered ? route.tipAddress : null, view: route.tipView, ...keep } });
+    return dispatch({ tip: { handle: route.tip, amount, registered: route.registered, address: route.registered ? route.tipAddress : null, view: route.tipView, ...keep } });
   };
   // Called once a read lands, after renders that read began under: the
   // tip is checked against Send as it is then, not as it was.
@@ -3714,7 +3637,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // and tipped once its route is known: entering the handle is the
   // confirmation.
   const enterTip = (handle) => {
-    if (!present || submitting || replaced || reading || giftKind !== "tip" || sendWindow.active()) return false;
+    if (!present || submitting || replaced || reading || giftKind !== "tip") return false;
     if (tipTo) return tipRoute(tipTo, sats);
     if (!handle) return false;
     return tipAfterRead(handle);
@@ -3723,13 +3646,13 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // Read `handle` (after `before`, if given, as a forget is) and tip the
   // keypad's amount, as it is now, to the route the read gives, unless the
   // read fails, X has no such account, or the read is cancelled or
-  // superseded first (the handle edited, the switch turned, Gift closed,
+  // superseded first (the handle edited, the tip review closed,
   // another read begun): then nothing is sent. An amount the tip could
   // not be made for is refused before anything is asked. The keypad is
   // locked from here until the tip goes or the read ends (`tipLocked`), so
   // the amount tipped is the amount shown when the handle was entered.
   const tipAfterRead = (handle, options = {}, before = null) => {
-    if (!present || submitting || replaced || sendWindow.active()) return false;
+    if (!present || submitting || replaced) return false;
     const tipped = sats;
     if (!tipped || exceeds(tipped)) {
       setSendError(!tipped ? "Choose an amount" : "Not enough balance");
@@ -3816,6 +3739,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   };
 
   const dispatch = (payment) => {
+    if (attempt.current && !attempt.current.closed) return false;
     const current = { closed: false };
     attempt.current = current;
     setSendError("");
@@ -3887,7 +3811,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // and not yet sent never goes.
   // Leaving Onboard's page returns to Send to, its amount dropped.
   const leaveGift = () => {
-    if (sendWindow.cancel() || giftFunding || submitting) return;
+    if (activeGiftReview.current?.funding || submitting) return;
     restoreGiftFocus.current = true;
     if (reading) cancelRead();
     cancelGift();
@@ -3965,8 +3889,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     // The withdrawal the slide asked for goes out with the token just
     // earned, with no second slide. From the pad, where a refusal's reason
     // shows; an invoice that expired meanwhile moves on to the first step.
-    // It opens the window there, as a slide does, once the pad is shown
-    // (`unlockedSend`), and goes out at zero.
+    // Submit once the review is shown again (`unlockedSend`).
     go("pad");
     setUnlockedSend(true);
   };
@@ -4002,7 +3925,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
         awaitingPost.current = {};
         return null;
       }
-      return { payment: withdrawal(), unlocked };
+      return { payment: withdrawal() };
     }
     // The pad slid for is the one shown: ready() found it decided.
     const entry = { ...payments[at], address, amount: sats, recipient, tell, attach, shown: termsShown({ address, recipient }) };
@@ -4010,56 +3933,17 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     if (!reviewed) return null;
     return { list: [entry], intents: [reviewed], payment: { address, amount: sats, queued: entry.queued, intent: entry.intent, tell: !!recipient.attribution && (tell ?? false), attach: attachChoice(entry), choices: { tell, attach }, reviewed } };
   };
-  // The slide checks what it confirms, then opens the window. Nothing is
-  // handed over until it reaches zero (`slideAtZero`); Cancel gives the
-  // review back as it was, its slide reset. `unlocked`: a withdrawal whose
-  // post was just checked, which goes with the token that check earned.
+  // The slide hands over the reviewed payment. A withdrawal may first
+  // need a token from the post check.
   const confirm = (unlocked = false) => {
-    if (submitting || replaced || sendWindow.active()) return false;
+    if (!present || submitting || replaced || (attempt.current && !attempt.current.closed)) return false;
     // Called by a control since replaced: its payee and amount are stale.
     if (control.current !== slide) return false;
     const slid = slidPayment(unlocked === true);
     if (!slid) return false;
-    const frozen = { ...slid, slide, bridge, payout };
-    windowFor.current = frozen;
-    return sendWindow.start(() => {
-      windowFor.current = null;
-      slideAtZero.current(frozen);
-    }, {
-      onCancel: () => {
-        windowFor.current = null;
-        setConfirmation((value) => value + 1);
-      },
-    });
+    if (slid.list) keepIntents(slid.list, slid.intents);
+    return dispatch(slid.payment);
   };
-  // At zero the payment slid for is handed over as it was frozen, once Send
-  // is checked again as it is now: still open, in the same wallet, its
-  // terms and service unchanged, the payee decided and the balance enough
-  // (`ready`), and, for a gated withdrawal, a token still kept. Refused,
-  // the review shows why and its slide is reset.
-  const slideAtZero = useRef(null);
-  slideAtZero.current = (frozen) => {
-    const reset = () => setConfirmation((value) => value + 1);
-    if (!present || submitting || replaced || control.current !== frozen.slide || bridge !== frozen.bridge || payout !== frozen.payout) {
-      shake();
-      return reset();
-    }
-    if (!(mode === "list" ? listReady() : ready())) return reset();
-    const { payment } = frozen;
-    if (payment.withdraw && !frozen.unlocked && bridge.gate && !withdrawalTokens.left(bridge.owner, bridge.gate)) {
-      go("unlock");
-      awaitingPost.current = {};
-      return;
-    }
-    if (frozen.list) keepIntents(frozen.list, frozen.intents);
-    if (!dispatch(payment)) reset();
-  };
-  // A payee's terms that change during the window (a decision landing, a
-  // service read again) end it, as they reset a slide being made.
-  useEffect(() => {
-    const open = windowFor.current;
-    if (open && (open.slide !== slide || open.bridge !== bridge || open.payout !== payout) && sendWindow.cancel()) shake();
-  }, [slide, bridge, payout]);
 
   // A listed payment's name: the contact the wallet decides it goes to
   // (`payee`), else a name given its mailbox (the Faucet's too), else the
@@ -4203,26 +4087,14 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
       ) : sats > 0 ? (feeCap != null ? "Amount must cover the routing fee" : "Checking routing fee…") : "Enter an amount to estimate the fee"}
     </div>
   ) : <div className="flex justify-between px-2 py-1 font-semibold"><span>Total</span><span>{formatBtc(mode === "list" ? listTotal : sats)}</span></div>;
-  // During the window after a slide its bar takes the slide's place; the
-  // slide stays mounted under it, completed, and shows again, as Sending,
-  // once the payment is handed over.
   const sendSlider = (
-    <>
-      {counting && <SendWindowBar left={sendWindow.left} onCancel={sendWindow.cancel} />}
-      <div hidden={counting || undefined}>
-        <SlideToConfirm
-          key={slideTerms}
-          // Nothing to slide for while the payee is being read, or
-          // while the wallet decides whom it can tell.
-          // On the review of a list, nor until every payee has its
-          // amount and the total fits the balance.
-          disabled={replaced || reading || deciding || (mode === "list" && !!listRefusal()) || Boolean(quoteTo && (feeCap == null || recipientSats <= 0 || exceeds(maxDebit)))}
-          onConfirm={confirm}
-          label={mode === "list" && payments.length + tips.length > 1 ? `Slide to send ${payments.length + tips.length} payments` : recipient?.withdraw ? "Slide to withdraw" : "Slide to send"}
-          confirmedLabel="Sending"
-        />
-      </div>
-    </>
+    <SlideToConfirm
+      key={slideTerms}
+      disabled={submitting || replaced || reading || deciding || (mode === "list" && !!listRefusal()) || Boolean(quoteTo && (feeCap == null || recipientSats <= 0 || exceeds(maxDebit)))}
+      onConfirm={confirm}
+      label={mode === "list" && payments.length + tips.length > 1 ? `Slide to send ${payments.length + tips.length} payments` : recipient?.withdraw ? "Slide to withdraw" : "Slide to send"}
+      confirmedLabel="Sending"
+    />
   );
   const paymentError = (
     <CardMessage
@@ -4242,7 +4114,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
 
   // The payments listed, in Activity's frame.
   const paymentList = (
-    <div inert={submitting || counting || undefined} className="flex h-full flex-col overflow-hidden">
+    <div inert={submitting || undefined} className="flex h-full flex-col overflow-hidden">
       <div className="flex min-h-0 flex-1 flex-col">
         <div className="no-scrollbar min-w-0 flex-1 overflow-y-auto">
         {paymentError}
@@ -4278,18 +4150,15 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   useLayoutEffect(() => { onFoot?.(hasFoot); }, [hasFoot, onFoot]);
   // Leaving the post step: back to the review, or out of Send when the
   // step is all Send opened for.
-  const leaveLink = () => {
+  const leaveUnlock = () => {
     if (start.unlock) { cancelRead(); onDone(); }
     else go("pad");
   };
   useLayoutEffect(() => {
     if (!closeRef || !present) return;
-    // During the window after a slide, the frame's × (and Escape) cancels
-    // it, and nothing more.
-    const back = counting ? sendWindow.cancel
-      : mode === "amount" ? leaveGift
+    const back = mode === "amount" ? leaveGift
       : mode === "scan" ? () => go(scanFrom.current)
-      : mode === "link" ? leaveLink
+      : mode === "link" ? () => go("to")
       : mode === "leaving" ? leaveWarning
       : mode === "many" ? leaveMany
       : mode === "list" && !submitting ? () => backToMany()
@@ -4301,18 +4170,15 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   });
   // The steps back each step stands for in the browser's history
   // (screen-history.js): as many as presses of × (the frame's, or Send's
-  // own where it has none) before × leaves Send, and one more for the
-  // window after a slide, which back cancels as Cancel does. A payment
-  // submitting on its review stands for none where the frame's × leaves
-  // Send then.
+  // own where it has none) before × leaves Send. A payment submitting on
+  // its review stands for none where the frame's × leaves Send then.
   const stepsBack = (step) => step === "to" ? (typing ? 1 : 0)
     : step === "scan" ? 1 + stepsBack(scanFrom.current === "scan" ? "to" : scanFrom.current)
     : step === "list" ? (closeRef && submitting ? 0 : 2)
     : step === "pad" ? (closeRef && submitting ? 0 : 1)
-    : step === "link" ? (!closeRef ? 1 : start.unlock ? 0 : 1 + stepsBack("pad"))
     : step === "unlock" ? (closeRef ? 0 : start.unlock ? 1 : 1 + stepsBack("pad"))
     : 1;
-  useBackSteps(present && stepsBack(mode) + (counting ? 1 : 0));
+  useBackSteps(present && stepsBack(mode));
 
   // Send to's chips, under its field while nothing is typed: Onboard
   // someone new, then the recent payees (`recents`, `recentPayees`) and,
@@ -4368,8 +4234,8 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
 
   // The rail of the withdrawal on the pad, if it is one.
   const leavingRail = recipient?.withdraw ? (recipient.lightning ? "lightning" : "bitcoin") : null;
-  // Give recipient selection and withdrawal reviews the balance header's room.
-  const full = mode === "to" || mode === "many" || mode === "leaving" || (mode === "pad" && !!recipient?.withdraw);
+  // Give recipient selection, the gift QR and withdrawal reviews the balance header's room.
+  const full = mode === "to" || mode === "many" || mode === "link" || mode === "leaving" || (mode === "pad" && !!recipient?.withdraw);
   const needsAmount = mode === "amount" && sendError === SEND_AMOUNT_REQUIRED;
   useLayoutEffect(() => { onFull?.(full); }, [onFull, full]);
   const top =
@@ -4386,7 +4252,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
         <Steps
           items={["Post on X with your code in it", "Paste the post's link below", start.unlock ? "Your waiting withdrawal is claimed" : "Your withdrawal goes out"]}
         />
-        {!closeRef && <span className="absolute right-0 top-0"><FlatClose label="Close" onClick={leaveLink} /></span>}
+        {!closeRef && <span className="absolute right-0 top-0"><FlatClose label="Close" onClick={leaveUnlock} /></span>}
       </Fade>
     );
 
@@ -4416,50 +4282,30 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
           <Fade instantExit key="amount" className="flex min-h-0 flex-1 flex-col">
             {!needsAmount && <CardError message={sendError} />}
             <AmountCard
-              // Gift's close: in the action row beside its switch where the
-              // network has a tip service (`GiftActions`), over the amount
-              // elsewhere.
-              close={!NAMES && closeGift}
-              locked={giftFunding || submitting || tipLocked || counting}
+              close={closeGift}
+              locked={giftFunding || submitting || tipLocked}
               actionsRef={giftActions}
-              confirmation={giftReview && (
-                <GiftActions
-                  switcher={NAMES && <GiftSwitch kind={giftKind} onSwitch={switchGift} disabled={giftFunding || submitting || counting} />}
-                  close={NAMES && closeGift}
-                  tip={NAMES && giftKind === "tip" && (
-                    <TipRow
-                      fieldRef={tipField}
-                      typed={tipTyped}
-                      onType={typeTip}
-                      tipped={tipped}
-                      profiles={profiles}
-                      reading={reading}
-                      error={tipError}
-                      to={tipTo}
-                      keyChanged={keyChanged}
-                      onCheck={checkTip}
-                      onTip={enterTip}
-                      onPayNewWallet={payNewWallet}
-                      sending={submitting}
-                      blocked={replaced}
-                      disabled={submitting || counting}
-                    />
-                  )}
-                >
-                  {/* On Tip on X entering the handle is the confirmation
-                      (`enterTip`): the row is the handle's field. */}
-                  {/* The window after the slide, or after Tip, in the
-                      slide's place. */}
-                  {(counting || giftKind !== "tip") && <>
-                    {counting && <SendWindowBar left={sendWindow.left} onCancel={sendWindow.cancel} className="wallet-card-action" />}
-                    {giftKind !== "tip" && (
-                      <div hidden={counting || undefined} className="w-full">
-                        <SlideToConfirm key={`gift-link-${giftReview.amount}-${giftSlide}`} onConfirm={makeGift} disabled={replaced || giftFunding || !giftReview.amount} label="Slide to fund gift" confirmedLabel="Funding" className="wallet-card-action w-full" />
-                      </div>
-                    )}
-                  </>}
-                </GiftActions>
-              )}
+              confirmation={giftReview && (giftKind === "tip" ? (
+                <TipRow
+                  fieldRef={tipField}
+                  typed={tipTyped}
+                  onType={typeTip}
+                  tipped={tipped}
+                  profiles={profiles}
+                  reading={reading}
+                  error={tipError}
+                  to={tipTo}
+                  keyChanged={keyChanged}
+                  onCheck={checkTip}
+                  onTip={enterTip}
+                  onPayNewWallet={payNewWallet}
+                  sending={submitting}
+                  blocked={replaced}
+                  disabled={submitting}
+                />
+              ) : (
+                <SlideToConfirm key={giftReview.amount} onConfirm={makeGift} disabled={replaced || giftFunding || !giftReview.amount} label="Slide to fund gift" confirmedLabel="Funding" className="wallet-card-action w-full" />
+              ))}
               heading={<>
               <div className="wallet-send-amount relative shrink-0">
                 {needsAmount && <p role="alert" className="absolute inset-x-0 bottom-full mb-1 text-center text-xs leading-none text-red-600 dark:text-red-400">{sendError}</p>}
@@ -4469,7 +4315,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                 <NumberPad amount={amount} onChange={text => {
                   // Locked while a tip waits on its handle's read: it tips
                   // the amount shown when the handle was entered.
-                  if (activeGiftReview.current?.funding || submitting || tipLocked || sendWindow.active()) return;
+                  if (activeGiftReview.current?.funding || submitting || tipLocked) return;
                   setSendError("");
                   const next = amount.enter(text);
                   // Tip on X tips the keypad's amount as it is when Tip is
@@ -4590,7 +4436,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
         {mode === "list" && (
           <Fade instantExit key="list" className="send-review flex min-h-0 flex-1 flex-col gap-1 overflow-hidden">
             <BoxFrame flat view="list">
-              <div inert={submitting || counting || undefined} className="flex min-h-0 flex-1 flex-col">
+              <div inert={submitting || undefined} className="flex min-h-0 flex-1 flex-col">
                 {(price || !closeRef) && (
                   <div className="flex shrink-0 items-center justify-end gap-1 px-2 pt-1">
                     {price ? <CurrencyToggle amount={manyCurrency} /> : null}
@@ -4626,7 +4472,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                 {claimableTips > 0 && <p className="shrink-0 border-t border-black px-3 py-1.5 text-xs dark:border-white">Recipients can claim escrowed tips by signing in with X. You can take a tip back while it remains unclaimed.</p>}
               </div>
             </BoxFrame>
-            <div className="flex shrink-0 flex-col gap-1" inert={submitting || counting || undefined}>
+            <div className="flex shrink-0 flex-col gap-1" inert={submitting || undefined}>
               {/* One switch for every contact that can be told, and one for
                   every payee that can take a card; handles and addresses
                   are never told. */}
@@ -4708,7 +4554,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                 {paymentError}
                 {recipient?.withdraw && <WithdrawalPrivacy rail={recipient.lightning ? "lightning" : "bitcoin"} />}
                 <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0" inert={counting || undefined}>
+                  <div className="min-w-0">
                     <p className="text-xs">Recipient</p>
                     <details>
                       <summary className="cursor-pointer break-words font-semibold">{label(standing[at])}</summary>
@@ -4741,7 +4587,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                 frame), which stay in view. */}
             <div className="flex min-h-8 flex-col" inert={submitting || undefined}>
               <div className="flex min-h-8 shrink-0 items-center gap-2">
-                <div className="contents" inert={counting || undefined}>{sharingControls}</div>
+                {sharingControls}
                 {/* The pad's refusal, over the pad: the payee's row is too
                     short for it, and here no key moves under the finger. */}
                 {amount.hit && <span className="shrink-0 text-xs"><Notice>Not enough balance</Notice></span>}
@@ -4771,8 +4617,8 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
               </div>
             </div>
             {requested === null && !reading && (
-              <div className="wallet-keypad-slot send-review-keypad" inert={submitting || counting || undefined}>
-                <NumberPad amount={amount} onChange={text => { if (counting) return; setStatus(""); amount.enter(text); }} />
+              <div className="wallet-keypad-slot send-review-keypad" inert={submitting || undefined}>
+                <NumberPad amount={amount} onChange={text => { setStatus(""); amount.enter(text); }} />
               </div>
             )}
             <div className={`shrink-0 ${recipient?.lightning ? "" : "send-review-confirmation"}`} inert={submitting || undefined}>
@@ -4783,45 +4629,6 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
         )}
       </AnimatePresence>
     </>
-  );
-}
-
-// Gift's action row where the network has a tip service: its switch
-// (`switcher`) with Gift's close (`close`) at the end of its line, Tip on
-// X's handle and where it goes (`tip`), then Gift link's slide, which is
-// the whole row elsewhere (`children`, none on Tip on X).
-function GiftActions({ switcher, close, tip, children }) {
-  if (!switcher) return <>{children}</>;
-  return (
-    <div className="flex min-w-0 flex-1 flex-col gap-1.5 pt-1">
-      <div className="flex min-w-0 items-center gap-1">
-        {switcher}
-        {close}
-      </div>
-      {tip}
-      {children && <div className="flex items-center gap-2">{children}</div>}
-    </div>
-  );
-}
-
-// The switch at the top of Gift's row: a gift link, or Tip on X.
-function GiftSwitch({ kind, onSwitch, disabled }) {
-  const option = (value, label) => (
-    <button
-      type="button"
-      aria-pressed={kind === value}
-      disabled={disabled}
-      onClick={() => onSwitch(value)}
-      className={`h-6 min-w-0 flex-1 rounded-[6px] text-[12px] font-semibold ${kind === value ? "bg-black text-white dark:bg-white dark:text-black" : "text-black dark:text-white"}`}
-    >
-      {label}
-    </button>
-  );
-  return (
-    <div role="group" aria-label="Gift type" className="flex min-w-0 flex-1 gap-0.5 rounded-[9px] border border-black p-0.5 dark:border-white">
-      {option("link", "Gift link")}
-      {option("tip", "Tip on X")}
-    </div>
   );
 }
 
