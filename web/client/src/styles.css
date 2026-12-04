@@ -215,7 +215,7 @@ main[data-wallet-keyboard] .wallet-add-contact > [data-wallet-keyboard-list] {
 
 @media (max-height: 500px) {
     .send-review .send-review-receivers { min-height: 72px; }
-    .send-review li > button { padding-block: 2px; }
+    .send-review li > div > button { padding-block: 2px; }
 
     .send-review-confirmation {
         display: grid;

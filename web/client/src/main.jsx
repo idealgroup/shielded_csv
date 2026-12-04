@@ -6651,8 +6651,11 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
       initial={{ opacity: 0, height: 0, overflow: "hidden" }}
       animate={{ opacity: 1, height: "auto", transition: { height: SPRING, opacity: IN }, transitionEnd: { overflow: "visible" } }}
       exit={{ opacity: 0, height: 0, overflow: "hidden", transition: { height: SPRING, opacity: OUT } }}
-      className={`border-b border-black/15 last:border-b-0 dark:border-white/20 ${sideActions ? "flex items-center" : ""}`}
     >
+      {/* The line under a row is inside its clip: on the row itself it
+          would keep a closed row 1px tall, for the rows below to jump by
+          when it is removed. */}
+      <div className={`border-b border-black/15 dark:border-white/20 [li:last-child>&]:border-b-0 ${sideActions ? "flex items-center" : ""}`}>
       {expandable || onPress ? (
         <button
           type="button"
@@ -6712,6 +6715,7 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
           </motion.div>
         )}
       </AnimatePresence>
+      </div>
     </motion.li>
   );
 }
