@@ -521,7 +521,7 @@ keeps the normal once-per-session backup.
 ## Staging wallet test guide
 
 The [wallet test guide](https://dev-wallet.shieldedcsv.com/test) walks through
-the staging wallet, from faucet funding and Glass payments to MutinyNet
+the staging wallet, from faucet funding and wallet payments to MutinyNet
 withdrawals and recovery. The staging workflow sets `WALLET_TEST_GUIDE=1`
 when building the app, which packages `client/test.html` for the wallet
 server's normal `/test` route. Use the same flag with `npm run build` to

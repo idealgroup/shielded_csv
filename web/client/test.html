@@ -8,12 +8,6 @@
   <title>Wallet test guide · Shielded CSV</title>
   <link rel="icon" href="/images/icon-192x192-transparent.png">
   <style>
-    @font-face {
-      font-family: "Glass Sans";
-      src: url("/fonts/glass-sans-700.woff2") format("woff2");
-      font-weight: 700;
-      font-display: swap;
-    }
     :root { color-scheme: light dark; }
     * { box-sizing: border-box; }
     body {
@@ -36,8 +30,8 @@
       flex-wrap: wrap;
       gap: .5rem 1rem;
     }
-    header a:first-child { font: 700 1.15rem "Glass Sans", system-ui, sans-serif; }
-    h1, h2 { font-family: "Glass Sans", system-ui, sans-serif; line-height: 1.15; }
+    header a:first-child { font-size: 1.15rem; font-weight: 700; }
+    h1, h2 { line-height: 1.15; }
     h1 { font-size: clamp(2.6rem, 8vw, 4.75rem); letter-spacing: -.05em; margin: 0; }
     h2 { font-size: clamp(1.32rem, 4vw, 1.75rem); margin: 0 0 .8rem; }
     p { margin: .65rem 0; }
@@ -91,7 +85,7 @@
   <main>
     <div class="intro">
       <h1>Wallet test guide</h1>
-      <p>Try the Shielded CSV wallet on staging, from your first Glass payment to Bitcoin and Lightning payouts on MutinyNet.</p>
+      <p>Try the Shielded CSV wallet on staging, from your first payment to Bitcoin and Lightning payouts on MutinyNet.</p>
       <p class="notice"><strong>Use test funds only.</strong> This is experimental software. Staging resets on deploy, which clears test balances and courier backups.</p>
       <p>Use two browser profiles, two devices, or a partner. Tabs in one profile share the same wallet.</p>
     </div>
@@ -117,7 +111,7 @@
         <li>Open <strong>Activity</strong> and look for the welcome payment. If it stalls, retry the welcome from its faucet row.</li>
         <li>For more sats, copy an any-amount link from <strong>Request</strong>. Go to <strong>Activity → Get coins</strong>, paste the link and sign in with an eligible GitHub or X account. Return to Activity to check the credit.</li>
       </ol>
-      <p>Use 1-sat amounts for Glass payments and aim for about 1,030 sats to cover the whole guide. Faucet claims depend on an active campaign and account eligibility. If you need more sats, claim with a second eligible account, use a later daily claim, or ask another staging tester to pay your request.</p>
+      <p>Use 1-sat amounts for payments between wallets and aim for about 1,030 sats to cover the whole guide. Faucet claims depend on an active campaign and account eligibility. If you need more sats, claim with a second eligible account, use a later daily claim, or ask another staging tester to pay your request.</p>
     </section>
 
     <section id="pay">
@@ -211,7 +205,7 @@
         <li>In a fresh profile with no staging wallet, select <strong>I already have a wallet</strong>. Restore from the words while the same staging network and courier backup are still available. Check the balance, Activity and contacts.</li>
         <li>Try <strong>From file</strong> in another fresh profile and compare the result with the balance and activity you saved. Keep the original profile until you've verified both restores.</li>
       </ol>
-      <p>When you're done, you can return leftover Glass coins through <strong>Send → Contact → Faucet → Send</strong>.</p>
+      <p>When you're done, you can return leftover test sats through <strong>Send → Contact → Faucet → Send</strong>.</p>
     </section>
   </main>
   <footer>
