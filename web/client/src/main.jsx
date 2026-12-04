@@ -4253,7 +4253,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // Send to's list picks a recipient for review. The request editor takes
   // the list's place when open.
   const contactRows = (cover = null) => (
-    <ContactRows bottomDivider contacts={contactMatches}
+    <ContactRows contacts={contactMatches}
       allContacts={contacts} introductions={[]} sent={book.sent}
       empty={!filter && !contacts.length && !knownHandles.length}
       onPanel={closeTyped} actions={actions}
@@ -4434,11 +4434,11 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                 </div>
               )}
               {(typing || !shownTyped || hasMatches) && contactRows(typing ? typedForm : null)}
-              {/* Below the contacts, whatever their number, unless a
-                  filter or a request is being typed. */}
               {!typing && !filter && (
-                <div className="flex shrink-0 justify-center border-t border-black px-1.5 py-1 dark:border-white">
-                  <TextAction icon={SPLIT_ICON} onClick={openMany} disabled={replaced}>Send to multiple recipients</TextAction>
+                <div className="shrink-0 border-t border-black/15 dark:border-white/20">
+                  <SendOption icon={SPLIT_ICON} onClick={openMany} disabled={replaced}>
+                    Send to multiple recipients
+                  </SendOption>
                 </div>
               )}
             </BoxFrame>
