@@ -142,7 +142,8 @@ body {
 .wallet-keypad-slot {
     container-type: size;
     display: flex;
-    min-height: 0;
+    /* Four rows of the keys' 26px floor, with their press depth and gaps. */
+    min-height: 120px;
     flex: 1;
     align-items: center;
 }
@@ -155,11 +156,10 @@ body {
     row-gap: var(--key-row-gap);
 }
 
-/* The pad gives up its room before the notes above it do, down to two
-   rows of full keys. */
+/* The pad gives up its room before the notes above it do, down to its
+   floor. */
 .send-review-keypad {
     flex: 1 1000 195px;
-    min-height: 56px;
 }
 
 .wallet-contact-picker .wallet-contact-row {
@@ -214,7 +214,6 @@ main[data-wallet-keyboard] .wallet-add-contact > [data-wallet-keyboard-list] {
 }
 
 @media (max-height: 500px) {
-    .send-review .send-review-receivers { min-height: 72px; }
     .send-review li > div > button { padding-block: 2px; }
 
     .send-review-confirmation {
@@ -315,7 +314,10 @@ main[data-wallet-keyboard] .send-review-confirmation > :first-child {
     [data-request-card] .request-ask { height: 24px !important; }
 }
 
-@media (max-height: 445px) {
+/* Send's reviews give the pad's four rows the balance's second line and
+   the payees' room down to one row. */
+@media (max-height: 600px) {
+    .send-review .send-review-receivers { min-height: 56px; }
     main:has(.send-review-keypad) .wallet-frame-top { max-height: 42px; }
     main:has(.send-review-keypad) .wallet-balance { flex-direction: row; gap: 8px; }
     /* `useFit` reads this as the figure's largest size. */
@@ -342,17 +344,10 @@ main[data-wallet-keyboard] .send-review-confirmation > :first-child {
     [data-request-card] > .request-memo { display: none; }
 }
 
-/* Two rows of six once four rows would leave the keys under about 24px,
-   by the room the pad itself has (its slot is the container), whatever
-   takes the rest of the screen. */
-@container (max-height: 112px) {
-    .wallet-keypad-slot > [aria-label="Number pad"] {
-        grid-template-columns: repeat(6, minmax(0, 1fr));
-        column-gap: 4px;
-        --key-height-limit: calc((100cqh - 2px - var(--key-row-gap)) / 2);
-    }
-
-    .wallet-keypad-slot .number-pad-key { padding-inline: 0; }
+/* Shorter screens keep the slide in view with keys down to about 21px;
+   a Lightning review, the tallest, needs that from about 530px. */
+@media (max-height: 530px) {
+    .wallet-keypad-slot { min-height: 96px; }
 }
 
 .number-pad-key {

@@ -4612,7 +4612,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
           </Fade>
         )}
         {mode === "pad" && !fixedScan && (
-          <Fade instantExit key="pad" className="send-review flex min-h-0 flex-1 flex-col gap-1 overflow-hidden">
+          <Fade instantExit key="pad" className="send-review no-scrollbar flex min-h-0 flex-1 flex-col gap-1 overflow-x-hidden overflow-y-auto">
             <div className="send-review-receivers min-h-[100px] flex-1">{paymentList}</div>
             {recipient?.withdraw && <WithdrawalPrivacy rail={recipient.lightning ? "lightning" : "bitcoin"} />}
             {reading && <p role="status">Reading request…</p>}
@@ -4851,7 +4851,7 @@ function TipReview({ fieldRef, typed, onType, tipped, profiles, reading, error, 
   return (
     <form
       data-wallet-keyboard-pane
-      className="send-review flex min-h-0 flex-1 flex-col gap-1 overflow-hidden"
+      className="send-review no-scrollbar flex min-h-0 flex-1 flex-col gap-1 overflow-x-hidden overflow-y-auto"
       onSubmit={(event) => {
         event.preventDefault();
         if (canCheck) onCheck(handle);
@@ -4860,11 +4860,12 @@ function TipReview({ fieldRef, typed, onType, tipped, profiles, reading, error, 
         if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
       }}
     >
-      {/* The floor holds the tallest the list gets (the handle's name and
-          route under the amount field), on short screens too, so nothing
-          is cut off. A fixed floor, not an auto basis: the pad would follow
-          the list's content as each lookup answers. */}
-      <div data-wallet-keyboard-list className="send-review-receivers no-scrollbar min-h-[120px]! flex-1 overflow-y-auto" inert={sending || undefined}>
+      {/* The basis holds the tallest the list gets (the handle's name and
+          route under the amount field), so nothing is cut off; it gives way
+          only once the pad is down to its floor, and then scrolls. A fixed
+          basis, not an auto one: the pad would follow the list's content as
+          each lookup answers. */}
+      <div data-wallet-keyboard-list className="send-review-receivers no-scrollbar min-h-[56px] flex-[1_1_120px] overflow-y-auto" inert={sending || undefined}>
         <div className="border-b border-black/15 px-3.5 py-3 dark:border-white/20">
           <div className="flex min-w-0 items-start gap-2">
             <TipAvatar src={to?.profile?.picture ?? null} size={32} badge />
@@ -4931,7 +4932,7 @@ function TipReview({ fieldRef, typed, onType, tipped, profiles, reading, error, 
           </PressDepth>
         )}
       </div>
-      <div data-wallet-keyboard-secondary className="wallet-keypad-slot send-review-keypad" inert={sending || keypadLocked || undefined}>
+      <div data-wallet-keyboard-secondary className="wallet-keypad-slot send-review-keypad basis-[315px]!" inert={sending || keypadLocked || undefined}>
         <NumberPad amount={amount} onChange={onAmount} />
       </div>
       <div className="send-review-confirmation shrink-0 px-1">
