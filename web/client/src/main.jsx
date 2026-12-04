@@ -5365,7 +5365,9 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
       {/* Two rows, "Ask [amount]" over "from [contact]", where one is too
           narrow. The rows' tops line up, so the line under the amount's
           blank (its other currency, a saved message) hangs below it alone,
-          centred on it, and never moves "from [contact]". */}
+          centred on it, and never moves "from [contact]". It keeps its room
+          while empty (any amount, no price yet), so the card under it does
+          not move when it fills. */}
       <div className="flex flex-wrap items-start justify-center gap-x-2 gap-y-1.5 text-[15px]">
         <div ref={amount.scope} className="flex items-start gap-2">
           <span className="flex h-9 items-center">Ask</span>
@@ -5375,7 +5377,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
               {/* Typed on the wallet's own number pad, never the system keyboard. */}
               <output aria-label="Amount" className={`min-w-0 truncate tabular-nums ${blankAmount ? "opacity-50" : ""}`}>{blankAmount ? "any amount" : displayedAmount.amountStr}</output>
             </AskBlank>
-            {sub && <div className="wallet-amount-sub mt-1 max-w-44 truncate text-center text-xs">{sub}</div>}
+            <div className="wallet-amount-sub mt-1 max-w-44 truncate text-center text-xs">{sub || " "}</div>
           </div>
         </div>
         <div className="flex min-w-0 items-center gap-2">
