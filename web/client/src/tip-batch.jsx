@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { PressDepth } from "./components/interior/press-depth";
-import { MAX_TIP_RECIPIENTS, parseTipList, tipBatchTotal } from "./tip-batch.js";
+import { MAX_TIP_RECIPIENTS, parseTipAmount, parseTipList, tipBatchTotal } from "./tip-batch.js";
 import { namesErrorMessage, noXAccount, tipProfile, tipState } from "./tips.js";
 
 const satsLabel = (sats) => `${sats.toLocaleString()} ${sats === 1 ? "sat" : "sats"}`;
@@ -34,14 +34,17 @@ export function TipBatch({ names, onPaid, onActivity }) {
   const { handles, invalid, overLimit } = parseTipList(text);
   const entries = handles.map((handle) => {
     const amount = amounts.get(handle) ?? "";
-    return { handle, amount, invalidAmount: amount !== "" && tipBatchTotal([{ amount }]) === null };
+    return { handle, amount, amountIssue: amount === "" ? undefined : parseTipAmount(amount).issue };
   });
   const total = tipBatchTotal(entries);
-  const amountError = entries.some(({ invalidAmount }) => invalidAmount)
-    ? "Enter a positive whole number of sats."
-    : total === null && entries.length > 0 && entries.every(({ amount }) => amount !== "")
-      ? "The total is too large."
-      : "";
+  let amountError = "";
+  if (entries.some(({ amountIssue }) => amountIssue === "too_large")) {
+    amountError = "The tip amount is too large.";
+  } else if (entries.some(({ amountIssue }) => amountIssue)) {
+    amountError = "Enter a positive whole number of sats.";
+  } else if (total === null && entries.length > 0 && entries.every(({ amount }) => amount !== "")) {
+    amountError = "The total is too large.";
+  }
   const sending = useRef(false);
 
   useEffect(() => {
@@ -256,13 +259,13 @@ export function TipBatch({ names, onPaid, onActivity }) {
             <fieldset disabled={!!busy}>
               <legend className="font-semibold">Tip amounts</legend>
               <ul className="divide-y divide-black/20 dark:divide-white/20">
-                {entries.slice(0, MAX_TIP_RECIPIENTS).map(({ handle, amount, invalidAmount }) => (
+                {entries.slice(0, MAX_TIP_RECIPIENTS).map(({ handle, amount, amountIssue }) => (
                   <li key={handle}>
                     <label className="flex items-center justify-between gap-2 py-1.5">
                       <span className="min-w-0 break-words">@{handle}</span>
                       <span className="flex w-32 shrink-0 items-center gap-2">
                         <input aria-label={`Sats for @${handle}`} className={`${fieldClass} min-w-0 text-right tabular-nums`}
-                          aria-invalid={invalidAmount || undefined} inputMode="numeric" value={amount} onChange={(event) => {
+                          aria-invalid={!!amountIssue || undefined} inputMode="numeric" value={amount} onChange={(event) => {
                             const value = event.target.value;
                             setAmounts((current) => new Map(current).set(handle, value));
                           }} />

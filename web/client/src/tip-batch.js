@@ -15,6 +15,16 @@ export function parseTipList(text) {
   return { handles: [...handles], invalid: [...invalid], overLimit: handles.size > MAX_TIP_RECIPIENTS };
 }
 
+export function parseTipAmount(amount) {
+  if (typeof amount !== "number" && (typeof amount !== "string" || !/^\d+$/.test(amount))) {
+    return { issue: "invalid" };
+  }
+  const sats = Number(amount);
+  if (sats > Number.MAX_SAFE_INTEGER) return { issue: "too_large" };
+  if (!Number.isSafeInteger(sats) || sats <= 0) return { issue: "invalid" };
+  return { sats };
+}
+
 // The sum of a list's per-recipient amounts (`[{ amount }]`), each a
 // positive whole number of sats (or its digits); null when the list is
 // empty, any amount is not one, or the sum is not a safe integer.
@@ -22,10 +32,8 @@ export function tipBatchTotal(recipients) {
   if (!Array.isArray(recipients) || !recipients.length) return null;
   let total = 0;
   for (const row of recipients) {
-    const amount = row?.amount;
-    if (!(typeof amount === "number" || typeof amount === "string" && /^\d+$/.test(amount))) return null;
-    const sats = Number(amount);
-    if (!Number.isSafeInteger(sats) || sats <= 0) return null;
+    const { sats, issue } = parseTipAmount(row?.amount);
+    if (issue) return null;
     total += sats;
   }
   return Number.isSafeInteger(total) ? total : null;

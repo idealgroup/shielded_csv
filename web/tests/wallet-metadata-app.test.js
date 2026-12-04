@@ -1913,13 +1913,20 @@ test("real App: tips sent from Send to multiple recipients resume from the saved
     const carolAmount = app.host.querySelector('input[aria-label="Sats for @carol"]');
     assert.equal(carolAmount.getAttribute("aria-invalid"), "true");
     assert.equal(app.button("Review tips").disabled, true);
+    for (const amount of [String(BigInt(Number.MAX_SAFE_INTEGER) + 1n), "9".repeat(400)]) {
+      await app.fill("Sats for @carol", amount);
+      assert.match(app.host.textContent, /The tip amount is too large/);
+      assert.doesNotMatch(app.host.textContent, /Enter a positive whole number of sats|The total is too large/);
+      assert.equal(carolAmount.getAttribute("aria-invalid"), "true");
+      assert.equal(app.button("Review tips").disabled, true);
+    }
     await app.fill("Sats for @carol", String(Number.MAX_SAFE_INTEGER));
     assert.match(app.host.textContent, /The total is too large/);
     assert.equal(carolAmount.hasAttribute("aria-invalid"), false);
     assert.equal(app.button("Review tips").disabled, true);
     await app.fill("Sats for @bob", "");
     await app.fill("Sats for @carol", "11");
-    assert.doesNotMatch(app.host.textContent, /Enter a positive whole number of sats|The total is too large/);
+    assert.doesNotMatch(app.host.textContent, /Enter a positive whole number of sats|too large/);
     assert.equal(app.button("Review tips").disabled, true);
     await app.fill("Sats for @bob", "5");
     await app.click("Review tips");

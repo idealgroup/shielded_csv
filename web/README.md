@@ -243,7 +243,8 @@ Each handle has its own whole-sat amount. Changing handle order or capitalizatio
 amount with its recipient. An amount survives a temporary handle edit while the handle field
 has focus. Leaving that field clears the amounts for removed handles. New handles start with
 empty amounts. The app deduplicates handles case-insensitively and waits for valid handles and
-amounts before review. An invalid amount shows a warning as soon as it is entered. Review
+amounts before review. An invalid amount shows a warning as soon as it is entered. A tip
+amount or list total above the supported limit gets its own size warning. Review
 shows every direct or claimable route, the recipient count, and the sum of the recipients'
 amounts. A list whose amounts differ shows each row's amount in place of the amount per
 person. The wallet rechecks the confirmed routes, balance and its available escrow
