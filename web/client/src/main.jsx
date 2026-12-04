@@ -4797,7 +4797,8 @@ function ManyRecipients({ kinds, kind, handles, onKind, close, fieldRef, chips, 
 }
 
 // A multisend amount in whole sats, with its approximate dollar value
-// below it when a price is available.
+// below it when a price is available. The line is kept while there is
+// none, so the rows under it do not move when the price arrives.
 function AmountBox({ label, text, sub, onChange }) {
   return (
     <div className="w-28 shrink-0">
@@ -4816,7 +4817,7 @@ function AmountBox({ label, text, sub, onChange }) {
           className="h-9 min-w-0 flex-1 bg-transparent text-right text-base tabular-nums outline-none"
         />
       </div>
-      {sub && <div className="mt-0.5 text-right text-[11px]">{sub}</div>}
+      <div className="mt-0.5 text-right text-[11px]">{sub || " "}</div>
     </div>
   );
 }
