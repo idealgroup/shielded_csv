@@ -5768,12 +5768,15 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
         </div>
       ))}
       <ul aria-label={onPick ? "Recipients" : undefined} className={`relative ${bottomDivider ? "border-current not-empty:border-b" : ""}`}>
+        {/* A picker's rows have no exit: outside AnimatePresence, which
+            would keep one filtered out for a frame, beside the empty line. */}
+        {recipients ? recipients.map(picked) : onRequestPick ? contacts.map((c) => picked({
+          key: c.id, title: c.name,
+          description: c.card_courier ? hostOf(c.card_courier) : "No courier: requests cannot reach them",
+          onClick: c.card_courier && (() => onRequestPick(c)),
+        })) : (
         <AnimatePresence initial={false}>
-          {recipients ? recipients.map(picked) : contacts.map((c) => onRequestPick ? picked({
-            key: c.id, title: c.name,
-            description: c.card_courier ? hostOf(c.card_courier) : "No courier: requests cannot reach them",
-            onClick: c.card_courier && (() => onRequestPick(c)),
-          }) : (
+          {contacts.map((c) => (
             <HistoryRow
               key={c.id}
               title={c.name}
@@ -5791,10 +5794,11 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
               }
             />
           ))}
-          {!onPick && !onRequestPick && tipRecipients.map(({ key, title, label, onClick }) => (
+          {tipRecipients.map(({ key, title, label, onClick }) => (
             <HistoryRow key={key} title={title} meta="Tip on X" right={xMark} label={label} onPress={onClick} />
           ))}
         </AnimatePresence>
+        )}
       </ul>
       {!inline && noMatches && (empty ? (
         <EmptyState icon={PERSON_ICON}>{onPick ? "No contacts yet" : "No contacts yet. Add one with their contact card, or share yours so they can add you."}</EmptyState>
