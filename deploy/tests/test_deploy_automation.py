@@ -77,8 +77,12 @@ class DeployAutomation(unittest.TestCase):
         main_job = block(jobs, 'deploy', 2)
         dev_job = block(jobs, 'deploy-dev', 2)
         self.assertIn('runs-on:', main_job)
-        self.assertEqual(expression(value(main_job, 'if', 4)), "github.ref == 'refs/heads/main'",
-                      'manual runs must not deploy an arbitrary branch with production credentials')
+        self.assertEqual(expression(value(main_job, 'if', 4)),
+                         "github.ref == 'refs/heads/main' && !inputs.recover_faucet",
+                         'main deploy must run from main and skip wallet recovery runs')
+        recovery_job = block(jobs, 'recover-faucet', 2)
+        self.assertEqual(expression(value(recovery_job, 'if', 4)),
+                         "github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.recover_faucet")
         self.assertIn(value(dev_job, 'needs', 4), ['deploy', '[deploy]'])
         self.assertEqual(value(dev_job, 'uses', 4), './.github/workflows/deploy-staging.yml',
                          'dev-wallet uses the actual staging host, not the legacy validator-demo network')
@@ -100,9 +104,14 @@ class DeployAutomation(unittest.TestCase):
                          "github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'")
 
     def test_checkout_cannot_float_to_a_different_revision_from_the_caller(self):
-        for name, source in [('main', self.main), ('dev', self.dev)]:
-            with self.subTest(workflow=name):
-                actions = re.findall(r'(?ms)^      - uses: actions/checkout@[^\n]+\n(.*?)(?=^      - |\Z)', source)
+        main_jobs = block(self.main, 'jobs')
+        for name, job in [
+            ('main', block(main_jobs, 'deploy', 2)),
+            ('recovery', block(main_jobs, 'recover-faucet', 2)),
+            ('staging', block(block(self.dev, 'jobs'), 'deploy', 2)),
+        ]:
+            with self.subTest(job=name):
+                actions = re.findall(r'(?ms)^      - uses: actions/checkout@[^\n]+\n(.*?)(?=^      - |\Z)', job)
                 self.assertEqual(len(actions), 1)
                 self.assertIn(value(actions[0], 'ref', 10), [None, '${{ github.sha }}'],
                               'checkout must use the caller event SHA, not a floating deployment branch')
@@ -340,11 +349,8 @@ class DeployAutomation(unittest.TestCase):
                 (root / 'deploy/staging' / name).write_text((STAGING_DIR / name).read_text())
             (root / 'deploy/node_config.py').write_text((ROOT / 'deploy/node_config.py').read_text())
             (root / 'web/client/network.json').write_text((ROOT / 'web/client/network.json').read_text())
-            result = subprocess.run(['bash', '-c', build.replace('python3 ', f'{sys.executable} ', 1)],
-                                    cwd=root, env=env, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            result = subprocess.run(['bash', '-c', bsd(sed)], cwd=root / 'web', env=env,
-                                    capture_output=True, text=True)
+            script = bsd(sed) + '\n' + build.replace('python3 ', f'{sys.executable} ', 1)
+            result = subprocess.run(['bash', '-e', '-c', script], cwd=root, env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             network = json.loads((root / 'web/client/network.json').read_text())
             caddy = (root / 'deploy/staging/site.caddy').read_text()

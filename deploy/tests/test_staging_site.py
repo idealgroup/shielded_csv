@@ -320,7 +320,7 @@ class StagingSite(unittest.TestCase):
         for name in ['node', 'faucet', 'lightning']:
             unit = (STAGING / f'glass-faucet-test-{name}.service').read_text()
             self.assertIn(f'glass {name} --config /opt/glass-faucet-test/glass_coins.toml', unit)
-        self.assertIn('RestartPreventExitStatus=65 66 78\n', (STAGING / 'glass-faucet-test-node.service').read_text())
+        self.assertIn('RestartPreventExitStatus=65 66 77 78\n', (STAGING / 'glass-faucet-test-node.service').read_text())
 
     # What a network leaves on the host, by the section of the config whose
     # data_dir holds it.
@@ -398,7 +398,7 @@ class StagingSite(unittest.TestCase):
         self.assertNotIn('ExecMainStatus', step)
         self.assertNotIn('rm -rf /var/lib', step)
 
-    def test_every_deploy_sets_the_network_before_aside_and_starts_empty(self):
+    def test_explicit_reset_sets_the_network_before_aside_and_starts_empty(self):
         with tempfile.TemporaryDirectory() as temporary:
             host, data, result = self.restart(Path(temporary) / 'first')
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -765,10 +765,12 @@ class StagingSite(unittest.TestCase):
         step = workflow_step('Restart the faucet, the stand-in for X and the Lightning payout service', WORKFLOW)
         # Under `set -e` a failed restart would end the script before the
         # journal is read.
-        self.assertIn('systemctl restart glass-faucet-test-faucet glass-faucet-test-xstandin glass-faucet-test-lightning '
-                      '|| { said; exit 1; }\n', step)
-        self.assertEqual(step.count('systemctl restart'), 1)
-        self.assertTrue(step.rstrip().endswith('  done\n  said\n  exit 1\nREMOTE'), step[-80:])
+        self.assertIn('systemctl restart glass-faucet-test-faucet glass-faucet-test-xstandin '
+                      '|| { said faucet xstandin; exit 1; }\n', step)
+        self.assertIn('if ! systemctl restart glass-faucet-test-lightning; then', step)
+        self.assertIn('::warning::Could not restart the staging Lightning payout service.', step)
+        self.assertNotIn('127.0.0.1:9575/status', step)
+        self.assertTrue(step.rstrip().endswith('  done\n  said faucet xstandin\n  exit 1\nREMOTE'), step[-100:])
         # From this restart on, and what was said first.
         self.assertLess(step.index('since=$(date'), step.index('systemctl restart'))
         self.assertIn('--since "$since"', step)
@@ -814,10 +816,10 @@ class StagingSite(unittest.TestCase):
         self.assertEqual(order, sorted(order))
 
     def test_every_node_unit_leaves_statuses_65_and_66_to_its_deploy(self):
-        for unit in [STAGING / 'glass-faucet-test-node.service', ROOT / 'deploy/glasscoins-node-l2.service']:
-            self.assertIn('RestartPreventExitStatus=65 66 78\n', unit.read_text(), unit.name)
-        # The L1 demo's node, the one with a start permit, also stops on 77.
-        self.assertIn('RestartPreventExitStatus=65 66 77 78\n', (ROOT / 'deploy/glasscoins-node.service').read_text())
+        l2_unit = ROOT / 'deploy/glasscoins-node-l2.service'
+        self.assertIn('RestartPreventExitStatus=65 66 78\n', l2_unit.read_text())
+        for unit in [STAGING / 'glass-faucet-test-node.service', ROOT / 'deploy/glasscoins-node.service']:
+            self.assertIn('RestartPreventExitStatus=65 66 77 78\n', unit.read_text(), unit.name)
         # The L1 demo fails its deploy for either, with the data in place
         # (deploy/tests/test_main_node.py).
         restart = workflow_step('Install and restart the node', 'deploy.yml')

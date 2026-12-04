@@ -27,9 +27,12 @@
 # the faucet's wallet must be the one it pays, and a node that cannot resume
 # its data (status 65, 66 or 77, the last a lost ledger) or fails otherwise
 # fails the job with its data, the wallet and the record left in place; the
-# new binary is installed only once those checks pass. A new identity (a
-# new nonce in deploy/glass_coins.toml, or a CONSENSUS_VERSION bump) is a
-# new network: the job adds the old identity to
+# candidate wallet must verify before the binary is installed. If the
+# candidate node then fails, the installer attempts to resume the previous
+# healthy node and any previously running faucet with their prior release.
+# A new nonce in deploy/glass_coins.toml or a CONSENSUS_VERSION bump needs
+# an intentional Deploy dispatch from main with reset_network=true. The
+# reset adds the old identity to
 # /var/lib/glasscoins-deploy/retired-networks, moves the node's data (all
 # but the courier's directory: mailboxes and account backups are not ledger
 # data) and the faucet's directory to timestamped backups beside them,
@@ -84,6 +87,15 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      recover_faucet:
+        description: Verify the installed main faucet wallet and start its service
+        type: boolean
+        default: false
+      reset_network:
+        description: Allow starting a new main network under a new identity
+        type: boolean
+        default: false
 
 concurrency:
   group: deploy
@@ -103,9 +115,33 @@ env:
   FAUCET_SOCIAL_ENABLED: "false"
 
 jobs:
+  recover-faucet:
+    name: Recover the installed main faucet
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.recover_faucet
+    runs-on: [self-hosted, zerosync]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Verify and start the existing faucet
+        env:
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+          DEPLOY_HOST_KEY: ${{ vars.DEPLOY_HOST_KEY }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          set -eu
+          umask 077
+          directory=$(mktemp -d)
+          trap 'rm -rf "$directory"' EXIT
+          printf '%s\n' "$DEPLOY_HOST_KEY" > "$directory/known_hosts"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$directory/key"
+          ssh -F /dev/null -i "$directory/key" -o BatchMode=yes -o IdentitiesOnly=yes \
+            -o UserKnownHostsFile="$directory/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o StrictHostKeyChecking=yes -o ConnectTimeout=15 "root@$DEPLOY_HOST" \
+            bash -s < deploy/recover-main-faucet.sh
+          curl -fsS -o /dev/null "https://$DEPLOY_HOST/faucet/status"
+
   deploy:
     name: Deploy main wallet and welcome faucet
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && !inputs.recover_faucet
     runs-on: [self-hosted, zerosync]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -258,11 +294,13 @@ jobs:
       # network is started only under a new network identity, never one on
       # the host's list of retired identities.
       - name: Install and restart the node
+        env:
+          REQUIRE_EXISTING_NETWORK: ${{ inputs.reset_network && '0' || '1' }}
         run: |
-          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" "$REQUIRE_EXISTING_NETWORK" <<'REMOTE'
             set -e
             stage=$1
-            bash "$stage/install-node.sh" "$stage"
+            GLASS_REQUIRE_EXISTING_NETWORK=$2 bash "$stage/install-node.sh" "$stage"
           REMOTE
 
       # The faucet pays welcomes, and the sign-ins configured above, from its
@@ -337,6 +375,19 @@ jobs:
             curl --max-time 10 -fsS --retry 20 --retry-delay 3 --retry-all-errors -o /dev/null "https://$FAUCET_HOST/"
             curl -fsS -o /dev/null "https://$FAUCET_HOST/faucet/status"
           fi
+
+      # Pruning is independent of starting the node and faucet. Update it
+      # only once the public services have passed their deployment checks.
+      - name: Install the backup prune timer
+        run: |
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
+            set -e
+            stage=$1
+            install -m 755 "$stage/glasscoins-prune" /usr/local/bin/glasscoins-prune
+            install -m 644 "$stage/glasscoins-prune.service" "$stage/glasscoins-prune.timer" /etc/systemd/system/
+            systemctl daemon-reload
+            systemctl enable --now glasscoins-prune.timer
+          REMOTE
 
       # Whatever happened above, the host keeps no staged copy of the files
       # (the binary, the DA key) ...

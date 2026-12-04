@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
-# Called only by the staging deploy, after installation: start the node on a
-# new network and wait until it serves.
+# Called by the explicit staging reset after installation: start the node
+# on a new network and wait until it serves.
 #
-# Every staging deploy is a new network: the config it installs carries a DA
-# marker and a scan start height of this deploy's own
-# (deploy/staging/fresh-network.py). Nothing on staging is worth a replay of
-# the network before it, which takes hours once that network is some days
-# old, during which the node serves nothing. So the state of the network
-# before goes, whatever the node would have made of it: the ledger with its
+# The config carries a fresh DA marker and scan start height
+# (deploy/staging/fresh-network.py). The previous network's state goes to
+# previous-network. This includes the ledger with its
 # signed-block log, queue and publication records, the courier's mailboxes
 # and backups, the bridge's claim log and gate, the faucet's wallet and
 # records, and the names registries.
@@ -32,7 +29,7 @@
 # service takes such a record for a setting aside of its own that a stop
 # cut short: it makes a new wallet, starts the new log at LND's latest
 # payment and removes the record. The wallets set aside before go to
-# previous-network; the one just made stays until the next deploy.
+# previous-network; the one just made stays until the next reset.
 #
 # The node finds no data and so has nothing to refuse: any exit, the
 # statuses 65, 66 and 78 among them, fails the deploy with what is there
@@ -150,7 +147,7 @@ ROTATE
     mv "$entry" "$previous/lightning/"
   done
 fi
-echo "the network before this deploy is in $previous until the next deploy"
+echo "the network before this reset is in $previous until the next reset"
 # The new network's faucet wallet, made by this build in the faucet's
 # emptied directory, and the genesis deposit paid to its address.
 [ -d "$faucet" ] || install -d -o "$user" -m 700 "$faucet"

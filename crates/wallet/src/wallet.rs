@@ -120,7 +120,7 @@ use chacha20poly1305::{
 };
 use rand::{RngExt, rngs::StdRng};
 
-use crate::contacts::{Card, ContactId, Contacts, ReceivedRequest};
+use crate::contacts::{Card, ContactId, Contacts, Contacts47, ReceivedRequest};
 use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use serde::{Deserialize, Serialize};
 
@@ -958,8 +958,8 @@ pub enum EscrowState {
 /// Also the constructor argument for [`Wallet::build`], so there is one list
 /// of fields rather than two.
 #[derive(Serialize, Deserialize)]
-#[serde(bound = "")]
-struct Persisted<P: AccountProver> {
+#[serde(bound(serialize = "C: Serialize", deserialize = "C: Deserialize<'de>"))]
+struct Persisted<P: AccountProver, C = Contacts> {
     /// Always [`KEYFILE_FORMAT`].
     format: u32,
     seed: [u8; 32],
@@ -967,7 +967,7 @@ struct Persisted<P: AccountProver> {
     entropy: Option<[u8; 16]>,
     /// [`Wallet::instance`]: the keyfile's, not the backup's.
     instance: [u8; 16],
-    account: SavedAccount<P>,
+    account: SavedAccount<P, C>,
 }
 
 /// What a wallet's backup holds, encrypted ([`Wallet::seal_backup`]): the
@@ -992,8 +992,8 @@ struct Backup<P: AccountProver> {
 /// unchanged; carrying the struct just keeps one field list instead of two as
 /// the state grows its finalisation half.
 #[derive(Serialize, Deserialize)]
-#[serde(bound = "")]
-struct SavedAccount<P: AccountProver> {
+#[serde(bound(serialize = "C: Serialize", deserialize = "C: Deserialize<'de>"))]
+struct SavedAccount<P: AccountProver, C = Contacts> {
     /// How many times the wallet has been saved.
     revision: u64,
     /// Next publication-key position to refresh, across wallet reopen.
@@ -1022,7 +1022,7 @@ struct SavedAccount<P: AccountProver> {
     lookahead_couriers: BTreeMap<u32, Vec<String>>,
     /// The contacts, the public card, and the records of requests contacts
     /// sent with the tombstones settled ones leave.
-    contacts: Contacts,
+    contacts: C,
     /// The finalisation awaiting its ratchet (see [`Wallet`]).
     pending: Option<Pending<P>>,
     /// The payment a `pay` is making (see [`Wallet`]).
@@ -1326,14 +1326,14 @@ impl<P: AccountProver> Wallet<P> {
     /// disagree: the coins and finalisations must be the ones the record's
     /// trees hold, one finalisation a ratchet, and a pending sigil the one
     /// prepared over the state. `prover` decides every proof it holds.
-    fn build(
+    fn build<C: Into<Contacts>>(
         Persisted {
             seed,
             entropy,
             instance,
             account: p,
             ..
-        }: Persisted<P>,
+        }: Persisted<P, C>,
         prover: P,
     ) -> Result<Self, WalletError> {
         // The words the wallet shows for backup must be the ones its seed
@@ -1364,9 +1364,10 @@ impl<P: AccountProver> Wallet<P> {
         // record's trees, so the roots have to be theirs.
         let state = AccountState::new(record, p.received_coins, p.sent_coins, p.finalisations)
             .ok_or(WalletError::BadKeyfile)?;
-        if !p.contacts.valid_rotations(p.addresses_issued)
-            || !p.contacts.valid_requests(p.addresses_issued)
-            || !p.contacts.valid_removed(p.addresses_issued)
+        let contacts = p.contacts.into();
+        if !contacts.valid_rotations(p.addresses_issued)
+            || !contacts.valid_requests(p.addresses_issued)
+            || !contacts.valid_removed(p.addresses_issued)
         {
             return Err(WalletError::BadKeyfile);
         }
@@ -1402,7 +1403,7 @@ impl<P: AccountProver> Wallet<P> {
             ratcheted: p.ratcheted,
             addresses_issued: p.addresses_issued.max(1),
             lookahead_couriers: p.lookahead_couriers,
-            contacts: p.contacts,
+            contacts,
             pending: p.pending,
             attempt: p.attempt,
             incoming: p.incoming,
@@ -4259,9 +4260,27 @@ impl Wallet {
         })
     }
 
+    /// Open format 47 as well as the current keyfile format, exclusively
+    /// for a faucet whose wallet is named by the network's genesis deposit.
+    /// Format 48 adds contact removal bookkeeping without changing wallet
+    /// identity, proofs or signed payments. The next state save uses the
+    /// current format.
+    pub(crate) fn from_faucet_keyfile(bytes: &[u8]) -> Result<Self, WalletError> {
+        if glass_core::wire::decode_prefix::<u32>(bytes).is_some_and(|(format, _)| format == 47) {
+            let saved = glass_core::wire::decode_exact::<Persisted<Mock, Contacts47>>(bytes)
+                .ok_or(WalletError::BadKeyfile)?;
+            let prover = Mock {
+                uniqueness_window: saved.account.proof.uniqueness_window,
+            };
+            Self::build(saved, prover)
+        } else {
+            Self::from_keyfile(bytes)
+        }
+    }
+
     /// Whether `bytes` are a keyfile an older version of the wallet saved:
     /// they start with a format below [`KEYFILE_FORMAT`]. Such a keyfile
-    /// holds nothing this version can spend, so a service may set it aside
+    /// is refused by ordinary wallet opening, so a service may set it aside
     /// and start afresh; the current format, and anything that is no keyfile
     /// at all, are not older.
     pub fn keyfile_is_older(bytes: &[u8]) -> bool {
@@ -5594,6 +5613,28 @@ mod tests {
         let bytes = include_bytes!("../tests/fixtures/pending-format32-no-sent.bin");
         assert!(Wallet::keyfile_is_older(bytes));
         assert_eq!(Wallet::from_keyfile(bytes), Err(WalletError::BadKeyfile));
+    }
+
+    #[test]
+    fn format_47_faucet_keyfile_retains_the_signed_pending_transaction() {
+        // Both fixtures used the same deterministic public demo wallet.
+        let older = include_bytes!("../tests/fixtures/pending-format47-no-sent.bin");
+        let current = include_bytes!("../tests/fixtures/pending-format48-no-sent.bin");
+        assert_eq!(Wallet::from_keyfile(older), Err(WalletError::BadKeyfile));
+        let loaded = Wallet::from_faucet_keyfile(older).unwrap();
+        assert!(loaded.pending_transaction().is_some());
+        assert!(loaded == Wallet::from_keyfile(current).unwrap());
+        assert!(loaded.to_keyfile() == current);
+        assert_eq!(
+            Wallet::from_faucet_keyfile(&older[..older.len() - 1]),
+            Err(WalletError::BadKeyfile)
+        );
+        let mut trailing = older.to_vec();
+        trailing.push(0);
+        assert_eq!(
+            Wallet::from_faucet_keyfile(&trailing),
+            Err(WalletError::BadKeyfile)
+        );
     }
 
     #[test]

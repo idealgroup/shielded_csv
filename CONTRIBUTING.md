@@ -236,14 +236,16 @@ and any change to `[genesis_deposit]`. None of these is in the identity.
 
 A new identity is a new network: wallets of the network before are refused as
 another network's and offered to save themselves or start anew, and their
-coins are gone with its ledger. The deploy starts a new network only for an
-identity the host has never run: it keeps the identities of the networks
+coins are gone with its ledger. Dispatch `Deploy` from `main` with
+`reset_network=true` to start a new network. The host only accepts an
+identity it has never run: it keeps the identities of the networks
 before, and refuses one of them, so reverting to an earlier revision does not
 deploy. Under the identity it runs it changes nothing it cannot resume: if
 the faucet's wallet is no longer the one the genesis deposit pays, or the node
-refuses its data (a lost ledger among them), the deploy fails and leaves the
-data and the installed binary in place, and the demo is down until a new
-identity, or a revert that keeps the identity, is deployed
+refuses its data (a lost ledger among them), the deploy fails and keeps
+the data in place. If the previous node was healthy, the installer attempts
+to restore it with the previous binary, config and unit. It also restarts
+a previously active faucet once its wallet is verified
 ([`deploy/install-node.sh`](deploy/install-node.sh)). The node itself refuses
 to start a ledger from nothing without the start permit the deploy writes
 only for a new network (`ledger_start_permit`), and consumes that permit once
@@ -255,9 +257,10 @@ of its coins.
 
 While the network has no users, a new network is the whole cost of such a
 change. Once it has users the network must not change, so such a change then
-needs a migration and cannot be deployed as a new network. Staging is not
-under this rule: every staging deploy starts a new network under a new DA
-marker.
+needs a migration and cannot be deployed as a new network. Staging checks
+upgrades against its independent network identity and requires an explicit
+`Deploy staging` dispatch with `reset_staging_network=true` to replace it
+under a fresh DA marker.
 
 Use memory DA for development (the default in
 [the example config](config/glass_coins.example.toml)).

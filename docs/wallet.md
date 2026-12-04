@@ -4401,18 +4401,19 @@ faucet is set up in this order:
 2. Make the faucet's wallet: `glass faucet --config glass_coins.toml address`
    makes `<data_dir>/wallet/wallet.bin` if there is none, offline and bound to
    the genesis ledger, and prints its address (hex). Run again, it prints the
-   same address. It never sets a wallet aside: a keyfile there saved by an
-   older version or made on another network is refused and left untouched,
-   since it is the wallet a deposit already pays; for a new network, move
-   `<data_dir>/wallet` aside deliberately first. It takes the faucet's lock,
-   so it fails while the faucet runs.
+   same address. It reads the current keyfile and format 47 without writing
+   either. It leaves older unsupported formats and other networks' keyfiles
+   in place. For a new network, move `<data_dir>/wallet` aside deliberately
+   first. It takes the faucet's lock, so it fails while the faucet runs.
 3. Put that address and the amount in `[genesis_deposit]`, the same for
    every node and the faucet.
 4. Start the network; then start the faucet, which credits block 1.
 
 A new faucet wallet, or a new deposit, is a new block 1 and so a new
-network: its nodes need new data directories. A faucet that finds its
-wallet set aside (below) starts empty, since the deposit pays the old one.
+network. Its nodes need new data directories. With a genesis deposit
+configured, faucet startup requires the existing wallet to open on the
+configured network and match the deposit recipient before it credits the
+deposit or writes wallet state.
 
 The main demo's deploy ([`deploy/install-node.sh`](../deploy/install-node.sh))
 follows these steps once per network and never again. Neither the deposit
@@ -4454,15 +4455,13 @@ its removal of the permit, followed by the ledger's loss before the next
 start, could start a ledger over, before the node has served anything; the
 node's next start on the checkpoint closes that window.
 
-A keyfile format bump leaves that keyfile unreadable like every other wallet's;
-since it held demo coins only, the faucet's start (not `glass faucet address`,
-above) then moves `<data_dir>/wallet` (the
-token secret and its records with it, so tokens issued before no longer
-verify and every account may sign in again) to `<data_dir>/wallet.bak-<unix seconds>` and starts afresh,
-as the node does with a data directory it cannot resume (`Wallet::keyfile_is_older`),
-under a lock on `<data_dir>/faucet.lock` so two starts cannot both do so. All of
-this stays inside `data_dir`, so the faucet needs write access to that
-directory only, not to the one above it.
+A genesis-backed faucet refuses a missing, unsupported or incompatible
+wallet and keeps its data in place. Its format 47 reader preserves the
+wallet's seed, instance, balances and pending signed state. Its next normal
+wallet save uses format 48. An older binary needs its original reader until
+that save, and further operation after the save requires a format 48 reader.
+A faucet configured without a genesis deposit can set an older wallet's
+directory aside and start empty, under its `faucet.lock`.
 Only the keyfile's leading format tells older from corrupt: corruption that
 leaves it intact stops the faucet, corruption of that one integer cannot be
 told from an older version, and either way nothing is deleted.
@@ -5143,8 +5142,10 @@ refusal, and the earlier payment may still arrive.
 
 Wallet keyfile and backup format 48 adds the contacts removed, each with the
 mailboxes it was given and the couriers they are still collected at, and lets
-a request's record name a removed contact; a format 47 keyfile or backup is
-refused as older.
+a request's record name a removed contact. Ordinary wallet opens and
+encrypted backup restores refuse format 47. The faucet's address check and
+genesis-backed startup read and validate that keyfile format to retain the
+wallet the existing network funded.
 
 Wallet keyfile and backup format 46 keeps, with each withdrawal, the address
 and key of the bridge it was made for ([withdrawals](#withdrawals)); a format 45

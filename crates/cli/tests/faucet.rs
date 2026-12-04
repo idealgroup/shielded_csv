@@ -22,7 +22,7 @@ use tokio::sync::Mutex;
 use glass_core::claim::deposit::GenesisDeposit;
 use glass_core::claim::sigil::PublisherKey;
 use glass_core::ledger::{Ledger, LedgerConfig, share};
-use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
+use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE, Sequencing};
 use glass_core::resource::value::Value;
 use glass_core::validator::ValidatorKey;
 use glass_core::vrpc::{FullVrpc, VrpcConfig};
@@ -35,9 +35,9 @@ use glass_node::testing::spawn_router;
 use glass_node::validator::{self as validator_server, ValidatorLedger};
 use glass_wallet::request::Chain;
 use glass_wallet::service::{Origin, Recipient};
-use glass_wallet::storage::MemoryStorage;
+use glass_wallet::storage::{FileStorage, MemoryStorage};
 use glass_wallet::transport::ReqwestTransport;
-use glass_wallet::{Network, WalletService};
+use glass_wallet::{Network, Wallet, WalletService};
 
 use glass_cli::faucet::{Faucet, MAX_WELCOMES, Redeemed, Unwelcome, WelcomeStatus};
 use glass_wallet::faucet_tokens::{self, DayKey, DayToken};
@@ -1649,6 +1649,108 @@ async fn faucet_address_never_sets_a_wallet_aside() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Format 47 can be checked with the candidate binary before replacing the
+/// installed binary, and taken up by the running faucet on the same network.
+#[tokio::test]
+async fn faucet_takes_up_format_47_without_replacing_its_wallet() {
+    let dir = std::env::temp_dir().join(format!("glass-faucet-format47-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let wallet_dir = dir.join("wallet");
+    let keyfile = wallet_dir.join("wallet.bin");
+    // The validator and consensus configuration of the public test fixture.
+    let mut one = [0; 32];
+    one[31] = 1;
+    let validator = ValidatorKey::new(SecretKey::from_slice(&one).unwrap()).public();
+    let network = Network {
+        validator: Some(validator),
+        publisher_key: None,
+        consensus: Consensus::new(100, 200).with_sequencing(Sequencing::Validator),
+        unbound_for_testing: false,
+        ..offline_network()
+    };
+    let section = FaucetSection {
+        data_dir: Some(dir.clone()),
+        url: Some("http://127.0.0.1:1".into()),
+        app: Some("https://app.test/".into()),
+        courier: Some("https://courier.test/".into()),
+        welcome_addr: Some("127.0.0.1:0".into()),
+        ..Default::default()
+    };
+    let current = Wallet::from_keyfile(include_bytes!(
+        "../../wallet/tests/fixtures/pending-format48-no-sent.bin"
+    ))
+    .unwrap();
+    let deposit = GenesisDeposit {
+        recipient: current.address(),
+        amount: Value(5),
+    };
+    assert!(
+        Faucet::open(network.clone(), &section, Some(deposit))
+            .await
+            .is_err()
+    );
+    assert!(!keyfile.exists());
+
+    std::fs::create_dir_all(&wallet_dir).unwrap();
+    let old = include_bytes!("../../wallet/tests/fixtures/pending-format47-no-sent.bin");
+    std::fs::write(&keyfile, old).unwrap();
+    let existing = || std::fs::read(&keyfile).unwrap();
+    assert_eq!(
+        glass_cli::faucet::address(network.clone(), &section)
+            .await
+            .unwrap(),
+        deposit.recipient
+    );
+    assert!(existing() == old);
+
+    let wrong_deposit = GenesisDeposit {
+        recipient: Wallet::generate(&mut rand::make_rng()).address(),
+        ..deposit
+    };
+    let wrong = Faucet::open(network.clone(), &section, Some(wrong_deposit)).await;
+    assert!(
+        wrong
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("recipient is not this faucet's address")
+    );
+    assert!(existing() == old);
+    drop(
+        Faucet::open(network.clone(), &section, Some(deposit))
+            .await
+            .unwrap(),
+    );
+    assert!(existing() == old);
+
+    let mut wallet = WalletService::open_faucet(
+        network,
+        ReqwestTransport::shared(),
+        Box::new(FileStorage::open(&keyfile).unwrap()),
+    )
+    .await
+    .unwrap();
+    let blocked_tmp = wallet_dir.join("wallet.bin.tmp");
+    std::fs::create_dir(&blocked_tmp).unwrap();
+    assert!(wallet.set_app_data(vec![1]).await.is_err());
+    assert!(wallet.app_data().is_empty());
+    assert!(existing() == old);
+    std::fs::remove_dir(&blocked_tmp).unwrap();
+
+    wallet.set_app_data(vec![1]).await.unwrap();
+    let saved = Wallet::from_keyfile(&existing()).unwrap();
+    assert_eq!(saved.address(), current.address());
+    assert_eq!(saved.identity(), current.identity());
+    assert_eq!(saved.network(), current.network());
+    assert_eq!(saved.balance(), current.balance());
+    assert_eq!(saved.app_data(), &[1]);
+    assert_eq!(
+        saved.pending_transaction().unwrap().to_bytes(),
+        current.pending_transaction().unwrap().to_bytes()
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// `glass faucet network` prints the identity of the network the main
 /// demo's config names, opening no wallet: the same on every run, and
 /// another under another nonce or marker, as the deploy that compares it
@@ -1697,13 +1799,12 @@ fn faucet_network_prints_the_configs_network_identity() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A keyfile format bump leaves the faucet's wallet unreadable. One saved by
-/// an older version is set aside, claims and all, and the faucet starts a
-/// fresh wallet, which the genesis deposit does not pay; one that is merely corrupt still stops it. All of it
-/// happens inside `data_dir`, so the faucet needs no write access to the
-/// directory above it (on the deploy host, a root-owned `/var/lib/glasscoins`).
+/// A genesis-backed faucet leaves an unreadable keyfile and its claims in
+/// place. A faucet without a configured deposit still sets apart an
+/// unsupported older wallet and makes a fresh one. All writes stay inside
+/// `data_dir`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_older_keyfile_is_set_aside_and_the_faucet_starts_afresh() {
+async fn an_unsupported_older_keyfile_is_set_aside_only_without_a_genesis_deposit() {
     let dir = std::env::temp_dir().join(format!("glass-faucet-older-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let parent = dir.join("state");
@@ -1764,18 +1865,18 @@ async fn an_older_keyfile_is_set_aside_and_the_faucet_starts_afresh() {
     assert!(format!("{:#}", busy.err().expect("locked")).contains("another faucet is starting"));
     drop(lock);
 
-    // Older: `wallet/` moves to a `wallet.bak-` sibling inside `data_dir`
-    // and a new wallet is created in a fresh one. The genesis deposit pays
-    // the old wallet's address, so the new one is refused it: a new faucet
-    // needs a new network.
+    // A configured deposit requires the existing wallet. Without a deposit
+    // the old wallet moves to a `wallet.bak-` sibling inside `data_dir`.
     let mut older = saved.clone();
     older[0] = 41; // Last incompatible format for a wallet without Lightning history.
     std::fs::write(&keyfile, &older).unwrap();
     let refused = Faucet::open(nodes.network.clone(), &section, Some(deposit)).await;
     assert!(
-        format!("{:#}", refused.err().expect("another address"))
-            .contains("not this faucet's address")
+        format!("{:#}", refused.err().expect("unsupported older keyfile"))
+            .contains("was saved by an older version")
     );
+    assert!(std::fs::read(&keyfile).unwrap() == older);
+    assert!(wallet_dir.join("claims.json").exists());
     let faucet = Arc::new(
         Faucet::open(nodes.network.clone(), &section, None)
             .await

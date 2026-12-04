@@ -1,26 +1,13 @@
-# Called by deploy.yml after main succeeds: deploy the dev staging site with
-# the same binary and web wallet built for the demo host, on a network
-# of its own whose configuration differs in four ways, all of them in
-# deploy/staging/glass_coins.toml. The validator sequences it; the faucet
-# runs a campaign with GitHub and X sign-ins; a bridge pays withdrawals
-# behind a post gate; and a Lightning payout service pays Lightning for coins. Nothing
-# else is staging's own, so staging shows what main's wallet does with
-# those four switched on.
-# A manual dispatch deploys the dispatched ref, whichever it is, so a change
-# can be tried on staging before it merges; the next merge to main puts
-# main's revision back.
+# Called by deploy.yml after main succeeds. By default, including on manual
+# dispatch, the selected ref upgrades the backend and web app together on
+# staging's own network. The new binary and browser wallet must derive the
+# installed identity from the prepared config. An incompatible identity or
+# store needs a deliberate staging reset. Main's reset input never grants one.
 #
-# The job installs the binary, the config, the units, the app and the Caddy
-# site from deploy/staging, in this order: it restarts the node, then the app
-# and the Caddy site that go with it, then the faucet, the stand-in for X and
-# the Lightning payout service. A node and an app of different deploys do
-# not work together (each deploy's network is another), so nothing is waited
-# on between the two that could fail the job and leave them apart. The
-# Lightning payout service keeps its wallet
-# and payout log under /var/lib, since refunds are owed from them. The
-# faucet keeps its wallet and its enrolment records
-# under /run, so each deploy starts it with no sign-ins: an account that
-# enrolled before a deploy can enrol again after it, with a new wallet.
+# A manual dispatch with reset_staging_network=true installs the binaries, app,
+# config, units and Caddy site from deploy/staging and starts a fresh network.
+# The validator sequences it, the faucet runs a campaign with GitHub and X
+# sign-ins, and the gated bridge and Lightning payout service pay withdrawals.
 #
 # The host holds the keys, and the job never reads or writes them:
 # /etc/glass-faucet-test/node.env (GLASS_DA_SECRET, GLASS_VALIDATOR_SECRET,
@@ -29,9 +16,7 @@
 # `glass-faucet-test` user, Node.js, and a Caddy whose Caddyfile imports
 # /etc/caddy/conf.d/*.caddy, and fails before installing anything otherwise.
 #
-# Every deploy starts a new network. Nothing on staging is worth a replay of
-# the network before it, which takes hours once that network is some days
-# old, during which the node serves nothing. So the job gives the config a DA
+# Every explicit reset starts a new network. The job gives the config a DA
 # marker no staging network has had and a scan start height just below the
 # DA chain's tip (deploy/staging/fresh-network.py) before it builds the app,
 # which pins that marker. The marker is two bytes, few enough for two
@@ -75,6 +60,11 @@ name: Deploy staging
 on:
   workflow_call:
   workflow_dispatch:
+    inputs:
+      reset_staging_network:
+        description: Start a fresh staging network and set aside its current wallets and ledger
+        type: boolean
+        default: false
 
 concurrency:
   group: deploy-staging
@@ -108,7 +98,8 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo build --release -p glass-cli
+      - name: Build the staging binary
+        run: cargo build --release -p glass-cli
 
       - name: Build the browser wallet
         env:
@@ -152,6 +143,7 @@ jobs:
       # record the host keeps of them, and a scan start just below the DA
       # chain's tip as the node's own backend reports it.
       - name: Choose this deploy's network
+        if: github.event_name == 'workflow_dispatch' && inputs.reset_staging_network == true
         run: |
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy \
             '[ ! -e /var/lib/glass-faucet-test-deploy/network-markers ] || cat /var/lib/glass-faucet-test-deploy/network-markers' \
@@ -161,29 +153,61 @@ jobs:
             "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$tip" "$RUNNER_TEMP/staging-markers" \
             deploy/glass_coins.toml deploy/glass_coins_l2.toml
 
-      # The app for this network: its network.json names the staging origin
-      # and pins the keys, consensus windows, sequencing mode and DA marker
-      # from the node config it deploys.
+      - name: Read the installed staging network
+        if: github.event_name != 'workflow_dispatch' || inputs.reset_staging_network != true
+        run: |
+          umask 077
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy \
+            'cat /opt/glass-faucet-test/glass_coins.toml' > "$RUNNER_TEMP/staging-installed.toml"
+          sha256sum < "$RUNNER_TEMP/staging-installed.toml" > "$RUNNER_TEMP/staging-config.sha256"
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy \
+            '/opt/glass-faucet-test/glass faucet --config /opt/glass-faucet-test/glass_coins.toml network' \
+            > "$RUNNER_TEMP/staging-network-id"
+          python3 deploy/staging/preserve-network.py "$RUNNER_TEMP/staging-installed.toml" deploy/staging/glass_coins.toml
+
       - name: Build the web app
         env:
           DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
         run: |
+          sed -i -e "s#DEPLOY_HOST#$DEPLOY_HOST#g" -e "s#FAUCET_HOST#$FAUCET_HOST#g" \
+            deploy/staging/glass_coins.toml deploy/staging/site.caddy
           python3 deploy/staging/network-json.py "$DEPLOY_HOST" "$FAUCET_HOST" deploy/staging/glass_coins.toml web/client/network.json
-          cat web/client/network.json
-          cd web
+
+      - name: Verify the candidate staging identity
+        env:
+          RESET_STAGING: ${{ github.event_name == 'workflow_dispatch' && inputs.reset_staging_network && 'true' || 'false' }}
+        run: |
+          candidate=$(target/release/glass faucet --config deploy/staging/glass_coins.toml network)
+          if [ "$RESET_STAGING" = false ] && [ "$candidate" != "$(cat "$RUNNER_TEMP/staging-network-id")" ]; then
+            echo "::error::This build changes staging's network identity. For an intentional new network, dispatch Deploy staging with reset_staging_network=true."
+            exit 1
+          fi
+          node --input-type=module - "$candidate" <<'NODE'
+          import { readFile } from 'node:fs/promises';
+          import init, { GlassWallet } from './web/client/pkg/glass_wallet.js';
+
+          const network = JSON.parse(await readFile('web/client/network.json', 'utf8'));
+          await init({ module_or_path: await readFile('web/client/pkg/glass_wallet_bg.wasm') });
+          if (GlassWallet.network_id(network) !== process.argv[2]) {
+            throw new Error('The staging browser wallet and backend derive different network identities.');
+          }
+          NODE
+
+      - name: Package the web app
+        working-directory: web
+        run: |
           npm ci
           WALLET_TEST_GUIDE=1 npm run build
           npm prune --omit=dev
           tar czf ../app-staging.tar.gz dist server.js create-handler.js derive-pool.js derive-worker.js ip-intel.js ip-intel-update.mjs client/src/argon2-key.js package.json package-lock.json node_modules
-          sed -i -e "s#DEPLOY_HOST#$DEPLOY_HOST#g" -e "s#FAUCET_HOST#$FAUCET_HOST#g" \
-            ../deploy/staging/glass_coins.toml ../deploy/staging/site.caddy
 
       # Everything the host installs is copied into a directory `mktemp -d`
       # makes there (0700, root's), so that no other account on the host can
       # place or swap a file between the copy and the install.
       - name: Copy the binary, config, units, app and Caddy site
         run: |
-          stage=$(ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mktemp -d')
+          stage=$(ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mktemp -d /tmp/glass-staging.XXXXXXXXXX')
+          [[ "$stage" =~ ^/tmp/glass-staging\.[a-zA-Z0-9]+$ ]]
           echo "STAGE=$stage" >> "$GITHUB_ENV"
           scp -F "$RUNNER_TEMP/deploy-ssh/config" \
             target/release/glass app-staging.tar.gz \
@@ -192,12 +216,20 @@ jobs:
             deploy/staging/glass-faucet-test-app.service deploy/staging/glass-faucet-test-xstandin.service \
             deploy/staging/glass-faucet-test-lightning.service \
             deploy/staging/glass-faucet-test-ip-intel.service deploy/staging/glass-faucet-test-ip-intel.timer \
-            deploy/staging/reserve-marker.sh deploy/staging/restart-node.sh \
+            deploy/staging/reserve-marker.sh deploy/staging/restart-node.sh deploy/staging/upgrade.sh \
             "deploy:$stage/"
+
+      - name: Upgrade the installed staging network
+        if: github.event_name != 'workflow_dispatch' || inputs.reset_staging_network != true
+        run: |
+          scp -F "$RUNNER_TEMP/deploy-ssh/config" "$RUNNER_TEMP/staging-network-id" \
+            "$RUNNER_TEMP/staging-config.sha256" "deploy:$STAGE/"
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy "bash '$STAGE/upgrade.sh' '$STAGE'"
 
       # Remote shell payloads travel over literal stdin, so nothing in them
       # is expanded on the runner.
       - name: Install and restart the node
+        if: github.event_name == 'workflow_dispatch' && inputs.reset_staging_network == true
         run: |
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
             set -e
@@ -231,11 +263,10 @@ jobs:
           REMOTE
 
       # The browser bundle that matches the node goes in right after it, and
-      # the Caddy site with it, before any other service is waited on: the
-      # Lightning payout service answers only once it has reached LND, so an
-      # LND outage fails the job at its readiness check below, and by then
-      # the node, the app and the site are already of one build.
+      # the Caddy site with it. The node, app and faucet can start while
+      # the Lightning payout service waits for LND.
       - name: Install and restart the app
+        if: github.event_name == 'workflow_dispatch' && inputs.reset_staging_network == true
         run: |
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
             set -e
@@ -262,6 +293,7 @@ jobs:
       # previous file is put back before the job fails, so the other sites
       # the host serves keep the configuration they had.
       - name: Install the Caddy site
+        if: github.event_name == 'workflow_dispatch' && inputs.reset_staging_network == true
         run: |
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
             set -e
@@ -286,12 +318,11 @@ jobs:
             exit 1
           REMOTE
 
-      # Restarting the faucet is what frees the accounts that signed in
-      # before this deploy: its records are under /run. The stand-in for X
-      # keeps its posts in memory, and they go with its restart too. The
-      # payout service restarts with them onto the new binary; its wallet and
-      # payout log are kept.
+      # On a new network, the faucet, stand-in for X and payout service use
+      # the new config and binary. The reset above moves their persistent
+      # state aside, and restarting the stand-in clears its in-memory posts.
       - name: Restart the faucet, the stand-in for X and the Lightning payout service
+        if: github.event_name == 'workflow_dispatch' && inputs.reset_staging_network == true
         run: |
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
             set -e
@@ -307,32 +338,24 @@ jobs:
             # a process that never ran (status 203/EXEC, say) it is all
             # there is.
             said() {
-              for name in faucet xstandin lightning; do
+              for name in "$@"; do
                 echo "glass-faucet-test-$name:"
                 journalctl -u "glass-faucet-test-$name" --since "$since" --no-pager -o cat | grep -v ": Scheduled restart job\|: Deactivated successfully\|^Started \|^Stopped \|^Stopping " | awk "!seen[\$0]++" | head -n 20
               done
             }
-            # A restart that fails outright is reported like one whose
-            # services never answer.
-            systemctl restart glass-faucet-test-faucet glass-faucet-test-xstandin glass-faucet-test-lightning || { said; exit 1; }
+            systemctl restart glass-faucet-test-faucet glass-faucet-test-xstandin || { said faucet xstandin; exit 1; }
+            if ! systemctl restart glass-faucet-test-lightning; then
+              echo "::warning::Could not restart the staging Lightning payout service."
+              said lightning
+            fi
             for _ in $(seq 60); do
-              # The payout service is up once it answers /status. Its /health
-              # is 503 whenever it holds payouts back (a pause the operator
-              # has to settle, or its first look through LND not finished
-              # yet), which is reported here and does not fail the deploy:
-              # the node, the app and the site are on the new build already,
-              # and a hold lifts, or is settled, without another deploy.
               if curl --max-time 2 -fs -o /dev/null http://127.0.0.1:9540/status \
-                && curl --max-time 2 -fs -o /dev/null http://127.0.0.1:9570/ \
-                && curl --max-time 2 -fs -o /dev/null http://127.0.0.1:9575/status; then
-                if ! curl --max-time 2 -fs -o /dev/null http://127.0.0.1:9575/health; then
-                  echo "::warning::The Lightning payout service is up but holding payouts back: $(curl --max-time 2 -s http://127.0.0.1:9575/health)"
-                fi
+                && curl --max-time 2 -fs -o /dev/null http://127.0.0.1:9570/; then
                 exit 0
               fi
               sleep 1
             done
-            said
+            said faucet xstandin
             exit 1
           REMOTE
 
@@ -355,11 +378,20 @@ jobs:
           if not status.get("lightning"):
               sys.exit("staging bridge must name the Lightning payout service")
           '
-          curl -fsS "https://$DEPLOY_HOST/lightning/status" | python3 -c '
+          # LND unavailability can delay the payout service's HTTP listener.
+          # Check the advertised network whenever the service answers.
+          if lightning_status=$(curl --max-time 5 -fsS "https://$DEPLOY_HOST/lightning/status"); then
+            python3 -c '
           import json, sys
           if json.load(sys.stdin).get("network") != "signet":
               sys.exit("staging payout service must pay Lightning on Signet")
-          '
+          ' <<< "$lightning_status"
+            if ! curl --max-time 5 -fsS -o /dev/null "https://$DEPLOY_HOST/lightning/health"; then
+              echo "::warning::The staging Lightning service is holding payouts."
+            fi
+          else
+            echo "::warning::The staging Lightning payout service is unavailable over HTTPS. Check staging Lightning and LND."
+          fi
 
       # Whatever happened above, the host keeps no staged copy of the files ...
       - name: Remove the staged files from the host
@@ -369,4 +401,6 @@ jobs:
       # ... and the runner keeps no copy of the deploy key.
       - name: Remove the ssh key and config
         if: always()
-        run: rm -rf "$RUNNER_TEMP/deploy-ssh"
+        run: |
+          rm -rf "$RUNNER_TEMP/deploy-ssh"
+          rm -f "$RUNNER_TEMP/staging-installed.toml" "$RUNNER_TEMP/staging-config.sha256" "$RUNNER_TEMP/staging-network-id"

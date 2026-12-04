@@ -1,5 +1,5 @@
-# glass_coins.toml for the staging site, deployed from main by
-# .github/workflows/deploy-staging.yml: main's wallet on a network of its own
+# Network configuration template for
+# .github/workflows/deploy-staging.yml: a wallet on a network of its own
 # that differs from the demo network (deploy/glass_coins.toml) in five ways.
 # The validator sequences it (`sequencing`, [validator] block_time_ms); the
 # faucet runs a campaign with GitHub and X sign-ins ([faucet]); a bridge
@@ -19,15 +19,14 @@
 # hand and no deploy reads or writes them.
 
 da = "mutinynet"
-# Every deploy starts a new network, and deploy/staging/fresh-network.py
-# writes the next two settings for it before the app is built and the node
-# installed; the values here are what the tests and a local run read.
+# deploy/staging/fresh-network.py sets the scan start and marker for
+# an explicit reset. The values here are for tests and local runs.
 # The height the node starts scanning at: a little below the DA chain's tip
 # at the deploy, so there is nothing to replay.
 scan_start_height = 3599933
 uniqueness_window = 200
 max_anchor_age = 100
-# The DA marker, part of the network identity: each deploy takes two bytes
+# The DA marker, part of the network identity: each reset takes two bytes
 # that no demo network uses (5c07, 5c06) and no staging network has had, by
 # the record the host keeps, so a wallet of any deploy before is refused as
 # another network's. The app build reads the marker from this file.
@@ -42,7 +41,7 @@ nonce = "9384b8016e2e3668a4c05934bd0975be59576402b68c3222727cb39fe7634b2b"
 sequencing = "validator"
 
 # The genesis deposit, which funds the faucet: block 1 pays it to the
-# faucet's address (docs/wallet.md, Faucet). On each deploy the host makes
+# faucet's address (docs/wallet.md, Faucet). On each reset the host makes
 # the new network's faucet wallet in [faucet] data_dir and puts its address
 # in place of FAUCET_ADDRESS before the node first starts
 # (deploy/staging/restart-node.sh).
@@ -134,8 +133,7 @@ oembed = "http://127.0.0.1:9570/oembed"
 # takes coins paid to its quotes and the funded Mutinynet LND on the staging
 # host pays them on, or the coins are paid back. Its wallet and payout log are
 # kept under /var/lib (the unit's StateDirectory), since a refund is owed
-# from them across restarts. A deploy, which starts a new network, sets
-# both aside (deploy/staging/restart-node.sh). The operator installs the
+# from them across upgrades and restarts. A reset sets both aside (deploy/staging/restart-node.sh). The operator installs the
 # restricted macaroon and CA certificate locally.
 [lightning]
 addr = "127.0.0.1:9575"
@@ -173,7 +171,7 @@ app = "https://FAUCET_HOST/"
 issuer = "https://DEPLOY_HOST/faucet"
 # The faucet's wallet, which the genesis deposit pays, its token secret and
 # enrolment records: kept across the faucet's restarts, and set aside with
-# the rest of the network on each deploy, which frees the accounts that
+# the rest of the network on each reset, which frees the accounts that
 # enrolled before it (deploy/staging/restart-node.sh).
 data_dir = "/var/lib/glass-faucet-test/faucet"
 courier = "https://DEPLOY_HOST/courier"
@@ -216,8 +214,8 @@ client_id = "Mm9lNmd3alZEcXFvenZ6T29TcGk6MTpjaQ"
 # registry is kept in a directory of its own under this one, named by the
 # network's id (hex): a new marker, consensus version or pinned key is
 # another network, and the faucet starts each network's registry afresh by
-# itself. On staging every deploy is a new network, and the deploy empties
-# this directory with the rest of the old network's state
+# itself. An explicit staging reset empties this directory with the rest of
+# the old network's state
 # (deploy/staging/restart-node.sh): the tips escrowed on that network are
 # coins of it, gone with it. A registry found where this network's is kept but
 # written for another network is refused at start, as above. It must stay

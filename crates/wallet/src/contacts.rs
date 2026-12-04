@@ -609,6 +609,68 @@ pub struct Contacts {
     removed: Vec<Removed>,
 }
 
+/// Keyfile format 47, before contact removal was recorded. Bincode encodes
+/// fields positionally, so the two new fields must be absent from the decoder.
+#[derive(Deserialize)]
+pub(crate) struct Contacts47 {
+    public: Option<u32>,
+    contacts: Vec<Contact>,
+    next_id: ContactId,
+    tombstones: Vec<Digest>,
+    courier: Option<String>,
+    received: Vec<ReceivedRequest47>,
+    share_card: bool,
+    shared: Vec<SharedCard>,
+    dismissed_introduced: Vec<(MailboxId, Digest)>,
+}
+
+#[derive(Deserialize)]
+struct ReceivedRequest47 {
+    hash: Digest,
+    from: ContactId,
+    request: Card,
+    card: MailboxId,
+    arrivals: Vec<Arrival>,
+    received_at: u64,
+    state: RequestState,
+    changed_at: u64,
+    decline_due: bool,
+    contested: bool,
+}
+
+impl From<Contacts47> for Contacts {
+    fn from(saved: Contacts47) -> Self {
+        Self {
+            public: saved.public,
+            contacts: saved.contacts,
+            next_id: saved.next_id,
+            tombstones: saved.tombstones,
+            courier: saved.courier,
+            received: saved
+                .received
+                .into_iter()
+                .map(|request| ReceivedRequest {
+                    hash: request.hash,
+                    from: request.from,
+                    request: request.request,
+                    card: request.card,
+                    arrivals: request.arrivals,
+                    received_at: request.received_at,
+                    state: request.state,
+                    changed_at: request.changed_at,
+                    decline_due: request.decline_due,
+                    contested: request.contested,
+                    dismissed_by_removal: false,
+                })
+                .collect(),
+            share_card: saved.share_card,
+            shared: saved.shared,
+            dismissed_introduced: saved.dismissed_introduced,
+            removed: Vec::new(),
+        }
+    }
+}
+
 /// A card given with a payment: its blind index, and the courier it names,
 /// where it is collected whatever the courier set since.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
