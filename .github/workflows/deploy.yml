@@ -89,6 +89,10 @@ on:
         description: Start the installed main faucet on its existing network
         type: boolean
         default: false
+      reset_network:
+        description: Allow starting a new main network under a new identity
+        type: boolean
+        default: false
 
 concurrency:
   group: deploy
@@ -110,7 +114,7 @@ env:
 jobs:
   recover-faucet:
     name: Recover the installed main faucet
-    if: github.event_name == 'workflow_dispatch' && inputs.recover_faucet
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.recover_faucet
     runs-on: [self-hosted, zerosync]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -287,11 +291,13 @@ jobs:
       # network is started only under a new network identity, never one on
       # the host's list of retired identities.
       - name: Install and restart the node
+        env:
+          REQUIRE_EXISTING_NETWORK: ${{ inputs.reset_network && '0' || '1' }}
         run: |
-          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" "$REQUIRE_EXISTING_NETWORK" <<'REMOTE'
             set -e
             stage=$1
-            bash "$stage/install-node.sh" "$stage"
+            GLASS_REQUIRE_EXISTING_NETWORK=$2 bash "$stage/install-node.sh" "$stage"
           REMOTE
 
       # The faucet pays welcomes, and the sign-ins configured above, from its

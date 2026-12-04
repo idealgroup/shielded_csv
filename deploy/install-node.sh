@@ -74,6 +74,8 @@
 #   network` over the staged config) is on the retired list: refused.
 # - It is the record's (the recorded network): the amount must be the
 #   record's.
+# - GLASS_REQUIRE_EXISTING_NETWORK=1 requires a matching record. Use it
+#   for a recovery deploy that must only resume the existing network.
 #
 # Until every check has passed, the staged binary is installed only as
 # <bin>/glass.new, which no unit runs, and a refused deploy removes it: the
@@ -84,7 +86,10 @@
 # The recorded network. The recipient is filled in from the record, never
 # from the wallet, and before the node restarts the faucet's wallet must
 # still be the one it pays: `glass faucet address` prints the recorded
-# recipient. This writes no permit and removes none. The node then resumes
+# recipient. The faucet stops for this check to release its wallet lock.
+# If the check fails, the previously running faucet is started again only
+# if the installed binary and config still verify the recorded wallet.
+# This writes no permit and removes none. The node then resumes
 # its ledger on its checkpoint, initialises it under a permit an earlier
 # deploy of this network wrote and no start has consumed yet, or, with
 # neither, refuses with 77: the ledger is lost. Whatever fails (another
@@ -246,6 +251,11 @@ write_record() {
   printf 'network=%s\nnonce=%s\nrecipient=%s\namount=%s\n' "$@" | replace "$record"
 }
 new_network="A new network is started only under a new network identity: a CONSENSUS_VERSION bump, or a new nonce in deploy/glass_coins.toml (openssl rand -hex 32)."
+require_existing=${GLASS_REQUIRE_EXISTING_NETWORK-0}
+case "$require_existing" in
+  0|1) ;;
+  *) fail "GLASS_REQUIRE_EXISTING_NETWORK must be 0 or 1. Nothing was changed." ;;
+esac
 
 # Everything that can be checked is checked before anything on the host
 # stops, moves or is installed.
@@ -308,6 +318,9 @@ if [ -e "$record" ]; then
   fi
   [ "$r_network" != "$network" ] || recorded=1
 fi
+if [ "$require_existing" = 1 ] && { [ -z "$recorded" ] || [ "$nonce" != "$r_nonce" ]; }; then
+  fail "GLASS_REQUIRE_EXISTING_NETWORK=1 requires a recorded network matching the staged identity and nonce. Nothing was changed."
+fi
 if [ -n "$recorded" ] && [ "$amount" != "$r_amount" ]; then
   fail "[genesis_deposit] amount is $amount, but the network this host runs ($network) was started with $r_amount: a started network keeps its genesis deposit. Nothing was changed. $new_network"
 fi
@@ -320,19 +333,55 @@ trap 'rm -f "$candidate" "$new_glass"' EXIT
 install -m 755 "$stage/glass" "$new_glass"
 install -d -m 755 "$etc"
 install -m 644 "$staged" "$candidate"
-# The faucet holds its wallet's lock.
-systemctl stop "$faucet" 2>/dev/null || true
 
 if [ -n "$recorded" ]; then
+  faucet_was_active=
+  restore_faucet() {
+    local dir installed_network installed_address
+    if [ ! -r "$config" ] || [ ! -x "$bin_dir/glass" ] \
+      || [ "$(setting "$config" genesis_deposit recipient)" != "\"$r_recipient\"" ] \
+      || ! installed_network=$("$bin_dir/glass" faucet --config "$config" network) \
+      || [ "$installed_network" != "$r_network" ]; then
+      echo "The installed binary and config could not verify the recorded network. The faucet remains stopped." >&2
+      return
+    fi
+    dir=$(setting "$config" faucet data_dir)
+    dir=${dir#\"}
+    dir=${dir%\"}
+    if [[ $dir != /* ]] || [ ! -f "$dir/wallet/wallet.bin" ] \
+      || ! installed_address=$(as_service "$bin_dir/glass" faucet --config "$config" address) \
+      || [ "$installed_address" != "$r_recipient" ]; then
+      echo "The installed binary and config could not verify the recorded faucet wallet. The faucet remains stopped." >&2
+      return
+    fi
+    if systemctl start "$faucet"; then
+      echo "Started the previously running faucet with its installed binary and config." >&2
+    else
+      echo "Could not start the previously running faucet with its installed binary and config." >&2
+    fi
+  }
   refuse() {
-    fail "The faucet wallet in $faucet_dir is not the one this network's genesis deposit pays ($r_recipient): $1. Nothing was reset: the node, its data, the faucet's directory, the installed config and $record are as they were (the faucet is stopped). $new_network"
+    if [ -n "$faucet_was_active" ]; then
+      restore_faucet
+    fi
+    fail "Could not verify the faucet wallet in $faucet_dir against this network's genesis deposit ($r_recipient): $1. Nothing was reset: the node, its data, the faucet's directory, the installed binary and config, and $record were kept."
   }
   # A wallet the record does not name is never made here.
   [ -f "$faucet_dir/wallet/wallet.bin" ] || refuse "it has no wallet"
+  if systemctl is-active --quiet "$faucet"; then
+    faucet_was_active=1
+  fi
+  # The faucet holds its wallet's lock. A first install interrupted before
+  # installing the unit can already have a network record.
+  if ! systemctl stop "$faucet" 2>/dev/null \
+    && [ "$(systemctl show -p LoadState --value "$faucet")" != not-found ]; then
+    fail "Could not stop $faucet to check the wallet. Nothing was changed."
+  fi
   address=$(as_service "$new_glass" faucet --config "$candidate" address) \
     || refuse "glass faucet address failed"
   [ "$address" = "$r_recipient" ] || refuse "glass faucet address printed ${address:-nothing}"
 else
+  systemctl stop "$faucet" 2>/dev/null || true
   echo "starting a new network ($network, nonce $nonce): no network of this identity has started on this host"
   # The outgoing identity never names a network again: retired, durably,
   # before anything of its network moves or its record is replaced.

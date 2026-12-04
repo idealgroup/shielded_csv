@@ -6,7 +6,8 @@ set -euo pipefail
 binary=/usr/local/bin/glass
 config=/etc/glasscoins/glass_coins.toml
 record=/var/lib/glasscoins-deploy/network
-wallet=/var/lib/glasscoins/faucet/wallet/wallet.bin
+faucet_dir=/var/lib/glasscoins/faucet
+wallet=$faucet_dir/wallet/wallet.bin
 
 fail() {
   echo "$*" >&2
@@ -14,6 +15,8 @@ fail() {
 }
 
 systemctl is-active --quiet glasscoins-node || fail "The existing node must be running."
+configured_dir=$(sed -n '/^\[faucet\]$/,/^\[/s/^data_dir = "\([^"]*\)"$/\1/p' "$config")
+[ "$configured_dir" = "$faucet_dir" ] || fail "The installed config uses an unexpected faucet directory."
 [ -s "$wallet" ] || fail "The existing faucet keyfile is missing or empty."
 network=$(sed -n 's/^network=//p' "$record")
 recipient=$(sed -n 's/^recipient=//p' "$record")
