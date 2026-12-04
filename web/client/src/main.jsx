@@ -1982,8 +1982,9 @@ function AmountField({ amount, price, label = "Amount", compact = false, current
         {/* Typed on the wallet's own number pad, never the system keyboard. */}
         <output aria-label={label} data-current-amount={current || undefined} className={`min-w-0 flex-1 py-1 text-right tabular-nums ${compact ? "text-base" : "text-3xl"}`}>{amount.amountStr || "0"}</output>
       </div>
-      {/* ₿ or $, the sliding toggle, beside a field of its own size. */}
-      {price && !compact ? <CurrencyToggle amount={amount} className="shrink-0" /> : null}
+      {/* ₿ or $, the sliding toggle, beside a field of its own size; its
+          room is kept, hidden, until there is a price to switch to. */}
+      {!compact && <CurrencyToggle amount={amount} className={`shrink-0 ${price ? "" : "invisible"}`} />}
       </div>
       {amount.hit && notice ? <Notice>Not enough balance</Notice> : sub !== undefined && <div className="wallet-amount-sub mt-1 text-center text-xs">{sub || " "}</div>}
     </div>
