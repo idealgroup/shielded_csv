@@ -4402,7 +4402,10 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                     </PressDepth>
                     </div>
                   </div>
-                  {reading && <p role="status" className="shrink-0 px-3 py-1 text-[12px]">Reading request…</p>}
+                  {/* Often read within a frame: it opens rather than flashing. */}
+                  <AnimatePresence initial={false}>
+                    {reading && <Collapse key="reading"><p role="status" className="px-3 py-1 text-[12px]">Reading request…</p></Collapse>}
+                  </AnimatePresence>
                   {!filter && (
                     <SendShortcuts rowRef={onboardRow} recents={recents} contacts={contacts} profiles={profiles}
                       onOnboard={openGift} onPick={resolve} reading={reading} replaced={replaced} />
