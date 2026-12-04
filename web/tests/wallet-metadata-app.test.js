@@ -3709,7 +3709,7 @@ test("real App: a contact is removed on a second tap that says its open request 
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "remove").args), "[1]");
     assert.equal(app.host.querySelector('input[aria-label="Name"]'), null, "the list again");
     assert.equal(app.button("Alice"), undefined);
-    await app.click("Show the history");
+    await app.click("Activity");
     assert.doesNotMatch(app.host.textContent, /Alice|A contact|You asked/i);
     assert.match(app.host.textContent, /Someone requests/, "their open request stays, declined here");
     assert.match(app.host.textContent, /Never paid · lunch/);
