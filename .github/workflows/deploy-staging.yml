@@ -172,7 +172,7 @@ jobs:
           cat web/client/network.json
           cd web
           npm ci
-          npm run build
+          WALLET_TEST_GUIDE=1 npm run build
           npm prune --omit=dev
           tar czf ../app-staging.tar.gz dist server.js create-handler.js derive-pool.js derive-worker.js ip-intel.js ip-intel-update.mjs client/src/argon2-key.js package.json package-lock.json node_modules
           sed -i -e "s#DEPLOY_HOST#$DEPLOY_HOST#g" -e "s#FAUCET_HOST#$FAUCET_HOST#g" \
@@ -341,6 +341,7 @@ jobs:
           DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
         run: |
           curl -fsS --retry 10 --retry-delay 3 --retry-all-errors -o /dev/null "https://$DEPLOY_HOST/network.json"
+          curl -fsS -o /dev/null "https://$DEPLOY_HOST/test"
           curl -fsS -o /dev/null "https://$DEPLOY_HOST/vrpc/health"
           curl -fsS -o /dev/null "https://$DEPLOY_HOST/validator/health"
           curl -fsS -o /dev/null "https://$DEPLOY_HOST/courier/health"

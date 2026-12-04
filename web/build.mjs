@@ -168,6 +168,10 @@ fs.writeFileSync(path.join(DIST, "faucet-page.html"), withCsp(
     .replace("{{network}}", network),
 ));
 
+if (process.env.WALLET_TEST_GUIDE === "1") {
+  fs.writeFileSync(path.join(DIST, "test.html"), withCsp(fs.readFileSync("client/test.html", "utf8")));
+}
+
 for (const file of ["manifest.json", "network.json"]) {
   fs.copyFileSync(path.join("client", file), path.join(DIST, file));
 }
