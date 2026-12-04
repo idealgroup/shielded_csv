@@ -11589,6 +11589,50 @@ async fn a_contact_is_not_removed_while_its_request_cannot_be_cancelled() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The peer must see a pending rotation before it can authenticate the
+/// cancellations sent under the new card, even if the original update expired.
+#[tokio::test]
+async fn removal_reposts_a_missing_rotation_before_cancelling_requests() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let (alice_id, bob_id) = befriend(&mut alice, &mut bob).await;
+    let bob_mailbox = alice.contact_card(alice_id).unwrap().mailbox();
+    let old_card = bob.contact_card(bob_id).unwrap();
+    let request = alice
+        .send_contact_request(alice_id, Some(Value(4)), None)
+        .await
+        .unwrap();
+    let hash = request.request_hash().unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(received_state(&bob, hash), RequestState::Open);
+
+    let prior = courier.list(&bob_mailbox, 0).unwrap();
+    alice.new_contact_card(alice_id).await.unwrap();
+    let new_mailbox = alice
+        .opening_at(alice.contact(alice_id).unwrap().my_card())
+        .unwrap()
+        .mailbox();
+    let updated = courier.list(&bob_mailbox, 0).unwrap();
+    let added: Vec<_> = updated
+        .iter()
+        .filter(|e| !prior.iter().any(|old| old.id == e.id))
+        .collect();
+    let [rotation] = &added[..] else {
+        panic!("one rotation update");
+    };
+    courier.delete(&bob_mailbox, &rotation.id, 0).unwrap();
+    assert_eq!(bob.contact_card(bob_id).unwrap(), old_card);
+
+    let removed = alice.remove_contact(alice_id).await.unwrap();
+    assert_eq!(removed.cancelled, [hash]);
+
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(received_state(&bob, hash), RequestState::Cancelled);
+    assert_eq!(bob.contact_card(bob_id).unwrap().mailbox(), new_mailbox);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A removed contact still holds the card it was given, naming the courier
 /// of that day: a payment to it is collected there, also after the wallet
 /// and its other cards moved on, and by a reopened keyfile.

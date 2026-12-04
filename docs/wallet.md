@@ -1896,9 +1896,11 @@ removed. An unknown id, or one already removed, is refused
   as a contact's.
 - *In flight.* An update it was due is not sent. A card rotation of this wallet's
   that it had not acknowledged is abandoned: the new card and the couriers the
-  rotation named stay collected, and the saved update is no longer posted. A
-  rotation of its own that this wallet applied gets no further acknowledgement,
-  so it stays pending on its side.
+  rotation named stay collected. Cancellations are sent under the new card, so
+  when there are requests to cancel, removal first posts the rotation's update
+  again: a contact that missed it could not authenticate them. A rotation of
+  its own that this wallet applied gets no further acknowledgement, so it stays
+  pending on its side.
 - *History.* Transfers are untouched. A payment that went to the contact keeps
   its id (`Transfer::payee`), which names no contact any more; a sent payment
   keeps the index of the card it was authenticated under

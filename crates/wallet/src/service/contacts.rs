@@ -190,6 +190,9 @@ impl<P: AccountProver> WalletService<P> {
     /// that has not accepted or whose card names no courier, is removed with
     /// nothing sent: the open requests sent to it are forgotten, and it may
     /// still pay them. Returns which requests were cancelled or forgotten.
+    /// The cancellations are sent under this wallet's current card for the
+    /// contact, so a card rotation it has not acknowledged is posted again
+    /// first: a contact that missed it could not authenticate them.
     ///
     /// Every address the contact was given (this wallet's cards for it and
     /// the addresses of the requests sent to it) stays issued and is
@@ -214,13 +217,18 @@ impl<P: AccountProver> WalletService<P> {
             .filter_map(|sent| sent.request.0.request_hash().ok())
             .collect();
         if reachable {
+            let failed = |cause| Error::ContactNotRemoved {
+                id,
+                cause: Box::new(cause),
+            };
+            if !open.is_empty() && contact.pending_rotation.is_some() {
+                // A cancellation uses the new card. Its recipient needs the update first.
+                self.post_rotation(id).await.map_err(failed)?;
+            }
             for request_hash in &open {
                 self.cancel_contact_request(id, *request_hash)
                     .await
-                    .map_err(|cause| Error::ContactNotRemoved {
-                        id,
-                        cause: Box::new(cause),
-                    })?;
+                    .map_err(failed)?;
             }
         }
         let at = self.now().unwrap_or(0);
