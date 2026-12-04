@@ -2500,10 +2500,14 @@ X id: lookups and key queries return it (`name`) as the name of the account
 a handle's bundles pay. Every display name a remote party gives — X's API
 here, a profile page's preview, a names service's answer to a wallet — goes
 through one cleanup (`glass_wallet::names::display_name`, and the web app's
-`displayName`): control characters and the invisible and
-direction-changing ones (zero-width spaces and marks, bidi embeddings,
-overrides and isolates, the byte-order mark) are dropped, at most 64
-characters kept, so a name cannot reorder or hide what is shown beside it.
+`displayName`): control characters, the zero-width space, the direction
+marks, bidi embeddings, overrides and isolates, and the byte-order mark are
+dropped, so a name cannot reorder or hide what is shown beside it; the
+zero-width joiner and non-joiner are dropped from the name's start and end;
+at most 64 characters are kept. Inside the name the joiners stay: emoji
+such as a family or a technologist and scripts like Persian need them, and
+they only join characters within the name, so they cannot reorder or hide
+what is beside it (the identity shown beside it is the @handle).
 An account a service answers a wallet with (`register_name`,
 `name_account`, a top-up) is refused unless it names a handle, read as any
 handle is, and an X id of digits. The code is a bearer secret for ten minutes:

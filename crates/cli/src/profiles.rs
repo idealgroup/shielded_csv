@@ -616,6 +616,15 @@ mod tests {
             preview.name,
             display_name("\u{202e}evil\u{202e}\u{2066}x\u{200f}\u{feff}")
         );
+        let preview = parse_preview(&page(
+            "\u{200d}Fam \u{1F468}\u{200d}\u{1F469}\u{200d}\u{1F467} (@fam) on X",
+            "",
+        ))
+        .unwrap();
+        assert_eq!(
+            preview.name,
+            "Fam \u{1F468}\u{200d}\u{1F469}\u{200d}\u{1F467}"
+        );
     }
 
     #[test]

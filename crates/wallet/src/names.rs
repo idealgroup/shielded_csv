@@ -111,22 +111,33 @@ pub const DISPLAY_NAME_CHARS: usize = 64;
 
 /// An X account's display name as a remote party gave it (X's API at
 /// sign-in, a names service's answer, a profile page's link preview), for
-/// keeping and showing: control characters and the invisible and
-/// direction-changing ones (zero-width spaces and marks, bidi embeddings,
-/// overrides and isolates, the byte-order mark) dropped, so that a name
-/// cannot reorder or hide the text shown beside it, and at most
-/// [`DISPLAY_NAME_CHARS`] characters.
+/// keeping and showing: control characters, the zero-width space, the
+/// direction marks, the bidi embeddings, overrides and isolates, and the
+/// byte-order mark dropped, so that a name cannot reorder or hide the text
+/// shown beside it; the zero-width joiner and non-joiner dropped from its
+/// start and end; and at most [`DISPLAY_NAME_CHARS`] characters. Inside the
+/// name the joiners stay: emoji such as a family or a technologist and
+/// scripts like Persian need them, and they only join characters within the
+/// name, so they cannot reorder or hide what is beside it (the identity
+/// shown beside it is the @handle).
 pub fn display_name(name: &str) -> String {
-    name.chars()
+    const JOINERS: [char; 2] = ['\u{200c}', '\u{200d}'];
+    let kept: String = name
+        .chars()
         .filter(|c| {
             !c.is_control()
                 && !matches!(
                     c,
-                    '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+                    '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
                 )
         })
+        .collect();
+    let capped: String = kept
+        .trim_start_matches(JOINERS)
+        .chars()
         .take(DISPLAY_NAME_CHARS)
-        .collect()
+        .collect();
+    capped.trim_end_matches(JOINERS).to_owned()
 }
 
 /// What a wallet signs with its name key for a call `purpose` as `handle`
@@ -954,6 +965,29 @@ mod tests {
             display_name(&"é".repeat(DISPLAY_NAME_CHARS + 1)),
             "é".repeat(DISPLAY_NAME_CHARS)
         );
+    }
+
+    #[test]
+    fn display_names_keep_joiners_inside_and_lose_them_at_the_ends() {
+        let family = "\u{1F468}\u{200d}\u{1F469}\u{200d}\u{1F467}";
+        let technologist = "\u{1F9D1}\u{200d}\u{1F4BB}";
+        let persian = "\u{0645}\u{06cc}\u{200c}\u{062e}\u{0648}\u{0627}\u{0647}\u{0645}";
+        for name in [family, technologist, persian] {
+            assert_eq!(display_name(name), name);
+        }
+        assert_eq!(
+            display_name("\u{200d}\u{200c}\u{202e}Carol\u{200c}\u{feff}\u{200d}"),
+            "Carol"
+        );
+        assert_eq!(
+            display_name(
+                "\u{200b}\u{200e}\u{200f}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}\u{feff}"
+            ),
+            ""
+        );
+        // A cap that falls just after a joiner leaves none at the end.
+        let long = format!("{}\u{200d}x", "a".repeat(DISPLAY_NAME_CHARS - 1));
+        assert_eq!(display_name(&long), "a".repeat(DISPLAY_NAME_CHARS - 1));
     }
 
     #[test]
