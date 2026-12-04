@@ -4991,6 +4991,63 @@ for (const outcome of ["returned", "claimed", "failed"]) {
   });
 }
 
+test("real App: a gift whose payment the publisher does not hold yet reads as being sent, with no Take back, until it does", async () => {
+  const secret = "6".repeat(32);
+  const gift = { id: "gift-own", secret, address: `addr-${secret}`, amount: 5, owner: "wallet-a", status: "not_ready", created: new Date().toISOString() };
+  const app = await harness({ initiallyActive: "wallet-a", givenGifts: [gift] });
+  app.wallet.fundedGifts = [gift.address];
+  let confirmation = "pending";
+  const history = app.wallet.getHistory;
+  app.wallet.getHistory = async (...args) => ({ ...(await history(...args)), transfers: [{ id: "40", direction: "OUTGOING", counterparty: gift.address, amount: 5, status: "PENDING", confirmation, created: gift.created }] });
+  try {
+    await app.activate("wallet-a");
+    await app.emit();
+    await app.expand("₿ 5");
+    assert.match(app.host.textContent, /Sending the gift's payment\./);
+    assert.equal(app.button("Take back"), undefined, "nothing to take back while its coin cannot reach the courier");
+    confirmation = "published";
+    await app.emit();
+    if (!app.button("Take back")) await app.expand("₿ 5");
+    assert.ok(app.button("Take back"), "offered once the publisher holds it");
+  } finally { await app.close(); }
+});
+
+test("real App: Take back refuses a gift whose payment has not gone out yet", async () => {
+  const secret = "8".repeat(32);
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.wallet.giveGift = async (_amount, keep) => { keep(secret); return secret; };
+  const history = app.wallet.getHistory;
+  app.wallet.getHistory = async (...args) => ({ ...(await history(...args)), transfers: [{ id: "41", direction: "OUTGOING", counterparty: `addr-${secret}`, amount: 5, status: "PENDING", confirmation: "pending", created: new Date().toISOString() }] });
+  let claimed;
+  app.wallet.claimGift = async (value) => { claimed = value; return { alreadyReceived: false }; };
+  try {
+    await app.activate("wallet-a");
+    await app.click("Send"); await app.amountKey("5"); await app.click("Gift");
+    await app.click("Slide to fund gift");
+    await app.emit();
+    await app.click("Take back"); await app.click("Confirm take back");
+    assert.equal(claimed, undefined, "no claim waits on the giver's own send");
+    assert.match(app.host.textContent, /Could not take back the gift/);
+    assert.match(app.host.textContent, /Its payment has not gone out yet/);
+  } finally { await app.close(); }
+});
+
+test("real App: a take-back resumed as the app opens says it is taking the gift back", async () => {
+  const secret = "7".repeat(32);
+  const gift = { id: "gift-own", secret, address: `addr-${secret}`, amount: 5, owner: "wallet-a", status: "ready", created: new Date().toISOString() };
+  const app = await harness({ initiallyActive: "wallet-a", givenGifts: [gift] });
+  app.wallet.pendingGifts = () => [secret];
+  const resumed = [];
+  app.wallet.claimGift = (value, onProgress) => { resumed.push(value); onProgress("waiting"); return new Promise(() => {}); };
+  try {
+    await app.activate("wallet-a");
+    await app.settle(() => {});
+    assert.deepEqual(resumed, [secret]);
+    assert.match(app.host.textContent, /Waiting to take back the gift/);
+    assert.doesNotMatch(app.host.textContent, /Waiting for your gift/);
+  } finally { await app.close(); }
+});
+
 test("real App: Gift QR opens with Copy and Share after funding returns the link", async () => {
   const shared = [];
   const app = await harness({ initiallyActive: "wallet-a", share: async ({ url }) => shared.push(url) });

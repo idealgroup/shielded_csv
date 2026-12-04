@@ -425,6 +425,8 @@ test("reload starts every pending gift and deduplicates the opened link", async 
     useState: () => [null, () => {}], useEffect: (effect) => effect(),
     keptLandingGift: () => kept, keepLandingGift: (secret) => { kept = secret; },
     giftFromLink: () => null, clearProtocolPayload() {}, location: { href: "https://wallet.test/" },
+    // The gifts this browser made: none of these.
+    readGifts: () => [],
     wallet: {
       hasStoredWallet: () => true,
       pendingGifts: () => [SECRET_A, SECRET_B],

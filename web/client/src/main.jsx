@@ -5589,7 +5589,9 @@ function useGift() {
     opened.then(() => {
       const pending = new Set(wallet.pendingGifts());
       if (giftLink) pending.add(giftLink.secret);
-      for (const secret of pending) take(secret);
+      // A gift this browser made is being taken back, and says so.
+      const given = new Set(readGifts().map((g) => g.secret));
+      for (const secret of pending) take(secret, null, given.has(secret));
     }, () => {});
   }, []);
 
@@ -6471,7 +6473,10 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
     // the wallet knows whether it then was. Its link is offered only once
     // it was; its record and secret stay in this browser and its backup.
     const said = giftFunding[g.address];
-    const giving = givingGifts.has(g.address);
+    // A payment the publisher does not hold yet (made while it could not be
+    // reached) is still being sent: until it is, its coin cannot reach the
+    // courier, and a take-back would wait on it.
+    const giving = givingGifts.has(g.address) || funding?.confirmation === "pending";
     const takingBack = takingBackGifts.has(g.id);
     const funded = said === true || g.status === "ready" || g.status === "claimed";
     // A payment absent from a wallet's history says the gift was not paid
@@ -8937,6 +8942,10 @@ export function App() {
     if (!sameView(view, shownView.current) || takingBack.current.has(entry.id)) return;
     const gift = readGifts().find((g) => g.id === entry.id && g.address === entry.address);
     if (!gift || gift.status === "claimed" || wallet.givenHere(gift) !== true || (gift.owner && gift.owner !== view.identity)) return;
+    if (shownTransfers.some((t) => t.direction === "OUTGOING" && t.counterparty === gift.address && t.confirmation === "pending")) {
+      setGiftNotice({ title: "Could not take back the gift", description: "Its payment has not gone out yet. It can be taken back once it has." });
+      return;
+    }
     takingBack.current.add(gift.id);
     setTakingBackGifts(new Set(takingBack.current));
     try {
