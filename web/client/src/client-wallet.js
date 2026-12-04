@@ -2036,7 +2036,7 @@ function namesBoundTo(view) {
     saveTipBatch: call((w, draft) => metadata.bind().held((tx) => {
       if (tx.getItem(TIP_BATCH_KEY) !== null) throw new Error("A tip list is already saved. Reopen it to continue.");
       const saved = JSON.stringify({ draft, install: w.instance(), names: NAMES_ORIGIN });
-      readTipBatch(saved);
+      readTipBatch(saved, { allowLegacy: false });
       tx.setItem(TIP_BATCH_KEY, saved);
     })),
     sendTipBatch: (draft) => {

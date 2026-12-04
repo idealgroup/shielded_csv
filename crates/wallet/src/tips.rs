@@ -675,13 +675,25 @@ impl WalletService {
         self.save_settled().await?;
         let mark = crate::history::TipBatch {
             id: batch,
-            list: tip_list_digest(batch, &recipients),
+            list: tip_list_digest(batch, &recipients, None),
         };
         let ids = self.tip_batch_ids(batch);
         if !ids.is_empty() {
             // Only the very list the token was paid for: every row's handle,
-            // route, address and amount, and the order.
+            // route, address and amount, and the order. Older wallets saved
+            // one amount for all recipients and used a different digest.
+            let recorded = self
+                .transfer(ids[0])
+                .and_then(|transfer| transfer.tip_batch);
+            let verified = recorded.filter(|recorded| {
+                let shared = recipients[0].2;
+                *recorded == mark
+                    || (recorded.id == batch
+                        && recipients.iter().all(|(_, _, amount)| *amount == shared)
+                        && recorded.list == tip_list_digest(batch, &recipients, Some(shared)))
+            });
             if ids.len() != recipients.len()
+                || verified.is_none()
                 || !ids
                     .iter()
                     .zip(&recipients)
@@ -689,7 +701,7 @@ impl WalletService {
                         self.transfer(id).is_some_and(|transfer| {
                             transfer.tip.as_ref() == Some(handle)
                                 && transfer.amount == *amount
-                                && transfer.tip_batch == Some(mark)
+                                && transfer.tip_batch == verified
                         })
                     })
             {
@@ -2343,10 +2355,19 @@ fn acknowledgements(credited: &[String]) -> std::slice::Chunks<'_, String> {
 
 /// The digest a tip list's payments record ([`crate::history::TipBatch`]):
 /// the token, then each row's handle (normalised), route (0 escrow, 1 a
-/// direct tip with the address it pays) and amount, in order.
-fn tip_list_digest(batch: [u8; 16], recipients: &[(String, ConfirmedRoute, Value)]) -> [u8; 32] {
+/// direct tip with the address it pays) and amount, in order. The old
+/// digest put its shared amount before the count and omitted each row's
+/// amount. Only use it to check history written by an earlier wallet.
+fn tip_list_digest(
+    batch: [u8; 16],
+    recipients: &[(String, ConfirmedRoute, Value)],
+    legacy_amount: Option<Value>,
+) -> [u8; 32] {
     let mut bytes = b"glass tip list".to_vec();
     bytes.extend_from_slice(&batch);
+    if let Some(amount) = legacy_amount {
+        bytes.extend_from_slice(&amount.0.to_le_bytes());
+    }
     bytes.extend_from_slice(&(recipients.len() as u64).to_le_bytes());
     for (handle, route, amount) in recipients {
         bytes.extend_from_slice(&(handle.len() as u64).to_le_bytes());
@@ -2358,7 +2379,9 @@ fn tip_list_digest(batch: [u8; 16], recipients: &[(String, ConfirmedRoute, Value
                 bytes.extend_from_slice(&address.to_bytes());
             }
         }
-        bytes.extend_from_slice(&amount.0.to_le_bytes());
+        if legacy_amount.is_none() {
+            bytes.extend_from_slice(&amount.0.to_le_bytes());
+        }
     }
     glass_core::hash::hash(glass_core::hash::Untagged, &[&bytes])
 }
@@ -3477,6 +3500,76 @@ mod tests {
         .unwrap();
         wallet.set_clock(Box::new(|| 1_000_000));
         (wallet, storage)
+    }
+
+    #[tokio::test]
+    async fn a_legacy_tip_batch_returns_only_the_existing_payment_ids() {
+        let service = Service::new(account(3, None), 0);
+        let (mut wallet, storage) = flaky_at(&service).await;
+        let batch = [0x31; 16];
+        let direct = Address([0x22; 32]);
+        let recipients = vec![
+            ("bea".into(), ConfirmedRoute::Escrow, Value(5)),
+            (
+                "kim".into(),
+                ConfirmedRoute::Registered { address: direct },
+                Value(5),
+            ),
+        ];
+        let recorded = crate::history::TipBatch {
+            id: batch,
+            // Digest with one amount before the recipient count, produced
+            // by the shared-amount encoding for these two routes.
+            list: hex::decode("563008db6aa56105bdad77baf802836663e83fc26a284cba7d8a3c27b3559f41")
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        };
+        wallet.wallet.mint(Value(30)).unwrap();
+        wallet
+            .wallet
+            .send_all(&[(Address([0x11; 32]), Value(5)), (direct, Value(5))])
+            .unwrap();
+        wallet.wallet.tip_transfer(0, "bea", Some(recorded));
+        wallet.wallet.tip_transfer(1, "kim", Some(recorded));
+        wallet.save_settled().await.unwrap();
+        wallet.wallet = storage.saved().await;
+
+        let calls = service.asked.lock().unwrap().len();
+        let balance = wallet.balance();
+        assert_eq!(wallet.tip_batch_ids(batch), [0, 1]);
+        assert_eq!(
+            wallet.tip_many(batch, recipients.clone()).await.unwrap(),
+            [0, 1]
+        );
+
+        let mut changed_amount = recipients.clone();
+        changed_amount[1].2 = Value(6);
+        let mut changed_route = recipients.clone();
+        changed_route[0].1 = ConfirmedRoute::Registered { address: direct };
+        let mut changed_address = recipients.clone();
+        changed_address[1].1 = ConfirmedRoute::Registered {
+            address: Address([0x33; 32]),
+        };
+        let reversed = recipients.iter().cloned().rev().collect();
+        let shortened = recipients[..1].to_vec();
+        for changed in [
+            changed_amount,
+            changed_route,
+            changed_address,
+            reversed,
+            shortened,
+        ] {
+            assert!(matches!(
+                wallet.tip_many(batch, changed).await,
+                Err(Error::BadTipBatch(
+                    "this token already names another payment"
+                ))
+            ));
+        }
+        assert_eq!(wallet.history().len(), 2);
+        assert_eq!(wallet.balance(), balance);
+        assert_eq!(service.asked.lock().unwrap().len(), calls);
     }
 
     /// A hint taken up whose save failed and whose storage could not be

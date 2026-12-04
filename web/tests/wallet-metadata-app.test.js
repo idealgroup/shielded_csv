@@ -1817,6 +1817,7 @@ test("real App: a tip confirmed for escrow is checked again once the handle's ro
 
 test("real App: tips sent from Send to multiple recipients resume from the saved list after a route change, and recover after reload", async () => {
   let saved = null, paymentIds = [], sent = 0, sends = 0, linked = false, readFails = false;
+  const amounts = [2, 5, 11];
   const names = {
     batchAvailable: true,
     resolve: async (handle) => handle === "alice" || (handle === "bob" && linked)
@@ -1840,7 +1841,7 @@ test("real App: tips sent from Send to multiple recipients resume from the saved
       sends++;
       assert.equal(saved, draft, "save the confirmed intent before invoking payment");
       assert.deepEqual(Array.from(draft.recipients, (r) => r.handle), ["alice", "bob", "carol"]);
-      assert.deepEqual(Array.from(draft.recipients, (r) => r.amount), [1, 1, 1]);
+      assert.deepEqual(Array.from(draft.recipients, (r) => r.amount), amounts);
       // Bob linked a wallet once the list was confirmed for his escrow.
       if (draft.recipients[1].route !== "registered") {
         linked = true;
@@ -1860,13 +1861,14 @@ test("real App: tips sent from Send to multiple recipients resume from the saved
     await app.click(`Choose @${handle}`);
   };
   const app = await harness({ initiallyActive: "wallet-a", names });
+  app.wallet.getBalance = async () => ({ available: 100 });
   try {
     await app.activate("wallet-a");
     await app.click("Send");
     await app.click("Send to multiple recipients");
     for (const handle of ["alice", "bob", "carol"]) await addHandle(app, handle);
     await app.click("Continue with 3");
-    for (const i of [0, 1, 2]) await app.amountFor(i, "1");
+    for (const [index, amount] of amounts.entries()) await app.amountFor(index, String(amount));
     assert.match(app.host.textContent, /Tip on X · Direct/);
     assert.equal(sends, 0);
     await app.click("Slide to send 3 payments");
@@ -1880,15 +1882,31 @@ test("real App: tips sent from Send to multiple recipients resume from the saved
     assert.match(app.host.textContent, /Tips not sent/);
     assert.match(app.host.textContent, /@bob's tip route changed/);
     await app.click("Open tip list");
+    assert.match(app.host.textContent, /3 recipients · 18 sats total/);
     // The list saved is resumed as confirmed, and refused again.
     await app.click("Resume send");
     assert.equal(sends, 2);
     assert.match(app.host.textContent, /@bob's tip route changed/);
     assert.equal(app.button("Resume send").disabled, true, "the saved routes need a fresh review");
     await app.click("Edit and review");
-    assert.equal(app.host.querySelector('input[aria-label="Sats per person"]').value, "1", "the list's one amount kept");
+    const tipAmounts = () => [...app.host.querySelectorAll('input[aria-label^="Sats for @"]')]
+      .map((input) => [input.getAttribute("aria-label").slice("Sats for ".length), input.value]);
+    assert.deepEqual(tipAmounts(), [["@alice", "2"], ["@bob", "5"], ["@carol", "11"]]);
+    await app.fill("X handles", "@CAROL, @Bob @alice @BOB");
+    assert.deepEqual(tipAmounts(), [["@carol", "11"], ["@bob", "5"], ["@alice", "2"]]);
+    await app.fill("X handles", "@alice @bob");
+    assert.deepEqual(tipAmounts(), [["@alice", "2"], ["@bob", "5"]]);
+    await app.fill("X handles", "@alice @bob @carol");
+    assert.deepEqual(tipAmounts(), [["@alice", "2"], ["@bob", "5"], ["@carol", ""]]);
+    assert.equal(app.button("Review tips").disabled, true);
+    await app.fill("Sats for @carol", "1.5");
+    assert.equal(app.button("Review tips").disabled, true);
+    await app.fill("Sats for @carol", "11");
     await app.click("Review tips");
+    assert.equal(sends, 2, "checking routes does not create payments");
     assert.match(app.host.textContent, /2 direct · 1 claimable/);
+    assert.deepEqual([...app.host.querySelectorAll('ul[aria-label="Tip routes"] > li')]
+      .map((row) => row.lastElementChild.textContent), ["2 sats · Direct", "5 sats · Direct", "11 sats · Claimable"]);
     await app.click("Send tips");
     assert.match(app.host.textContent, /Resume this list to recover their payment status/);
   } finally { await app.close(); }

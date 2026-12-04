@@ -236,16 +236,16 @@ Where `client/network.json` names a `names` service (`<faucet URL>/names`, the [
 
 **Tip on X.** The tip review places the editable X handle and its amount in a recipient row above the keypad. The total and Tip button sit at the bottom. Tip or Enter confirms the amount and the route on show. If the handle has been edited, the wallet checks the amount and resolves the handle before sending. A failed or cancelled check shows why. Editing the handle or closing the review cancels any check in progress. The keypad is locked during the check so the tip uses the confirmed amount. Handle suggestions come from this wallet's tip history. Choosing a suggestion checks its route and shows where the tip would go.
 
-**Pasted lists.** In Send, handles chosen on Send to multiple recipients' Contacts tab (Several payees on one sigil, above) are tipped as one tip list, each with the amount typed in its own box on the review, after any payments listed with them. The tip list page (Open tip list, from Activity's banner after tips that did not go, or from Send to multiple recipients while a saved list waits) opens on the list saved in this browser. Its Edit and review takes up to 25 unique handles
-separated by spaces, commas or new lines, and one whole-sat amount per person, which
-this page sets on every recipient. The app deduplicates handles case-insensitively and blocks review until malformed entries
-are fixed or removed. Review shows every direct or claimable route, the recipient count and
+**Pasted lists.** In Send, handles chosen on Send to multiple recipients' Contacts tab (Several payees on one sigil, above) are tipped as one tip list, each with the amount typed in its own box on the review, after any payments listed with them. The tip list page (Open tip list, from Activity's banner after tips that did not go, or from Send to multiple recipients while a saved list waits) opens on the list saved in this browser. Edit and review accepts up to 25 unique handles separated by spaces, commas, or new lines.
+Each handle has its own whole-sat amount. Changing handle order or capitalization keeps the
+amount with its recipient. Adding a new handle opens an empty amount field. The app
+deduplicates handles case-insensitively and waits for valid handles and amounts before review. Review shows every direct or claimable route, the recipient count and
 the total, the sum of the recipients' amounts (a list whose amounts differ shows each row's
 amount in place of the amount per person). The wallet rechecks the confirmed routes, balance and its available escrow
 slots before creating the batch. If a route changes, edit and review the list before confirming
 again. This feature requires Web Locks to coordinate sends across tabs.
 
-The slide on Send's review, or Send tips on the tip list page, checks the wallet's current limits and saves the list in this browser before spending, as `{ id, recipients: [{ handle, route, address, name, amount }] }` (`glass_x_tip_batch`). A saved list in any other shape, one amount for the whole list included, is refused as unreadable and nothing in it is sent. After an interruption or
+The slide on Send's review, or Send tips on the tip list page, checks the wallet's current limits and saves the list in this browser before spending, as `{ id, recipients: [{ handle, route, address, name, amount }] }` (`glass_x_tip_batch`). An older saved list with one shared amount is read as if each recipient had that amount. The wallet can resume an unpaid list under the usual installation and service checks. If it already paid the list under the old digest, it retrieves the original payment IDs only for the same routes and amounts. After an interruption or
 reload, open the tip list from Send to multiple recipients to resume it, or to see the original payments if the wallet
 already made them. Each row shows its delivery status, including tips outside Activity's
 recent history. Refresh delivery reads the latest wallet state. View Activity opens the

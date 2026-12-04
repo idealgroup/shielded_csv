@@ -3021,10 +3021,7 @@ test("a cancelled saved tip list cannot spend from another browser tab", async (
   assert.deepEqual(second.nameCalls[0][3].map((row) => row.amount), [5, 12]);
 });
 
-// A saved list's total is the sum of its recipients' own amounts, and a
-// list in any other shape (one amount for the whole list, say) is refused
-// as unreadable: nothing in it is sent.
-test("a saved tip list carries an amount per recipient and refuses one amount for the list", async () => {
+test("new tip lists require per-recipient amounts and saved shared amounts are normalized", async () => {
   const id = "a".repeat(32);
   const mixed = {
     id,
@@ -3035,9 +3032,21 @@ test("a saved tip list carries an amount per recipient and refuses one amount fo
   };
   assert.equal(tipBatchTotal(mixed.recipients), 17);
   assert.deepEqual(readTipBatch(JSON.stringify({ draft: mixed, install: null })).draft, mixed);
+  const legacy = {
+    id,
+    amount: 5,
+    recipients: mixed.recipients.map(({ amount, ...row }) => row),
+  };
+  const raw = JSON.stringify({ draft: legacy, install: null });
+  const normalized = readTipBatch(raw).draft;
+  assert.deepEqual(normalized, { id, recipients: legacy.recipients.map((row) => ({ ...row, amount: 5 })) });
+  assert.equal(tipBatchTotal(normalized.recipients), 10);
+  assert.throws(() => readTipBatch(raw, { allowLegacy: false }), /could not be read/);
   for (const draft of [
-    { id, recipients: [{ handle: "bea", route: "escrow", address: null }], amount: 5 },
     { ...mixed, amount: 5 },
+    { ...legacy, amount: "5" },
+    { ...legacy, amount: 0 },
+    { ...legacy, amount: Number.MAX_SAFE_INTEGER },
     { id, recipients: [{ ...mixed.recipients[0], amount: 0 }] },
     { id, recipients: [{ ...mixed.recipients[0], amount: "5" }] },
     { id, recipients: [] },
@@ -3048,9 +3057,44 @@ test("a saved tip list carries an amount per recipient and refuses one amount fo
   const app = harness({ driver: "real", names: "https://names.test/names" });
   await app.adapter.unlockStored();
   const names = app.adapter.names.as(await viewOf(app.adapter));
-  await assert.rejects(names.saveTipBatch({ id, recipients: [{ handle: "bea", route: "escrow", address: null }], amount: 5 }), /could not be read/);
+  await assert.rejects(names.saveTipBatch(legacy), /could not be read/);
   assert.equal((await names.loadTipBatch()).draft, null);
   assert.deepEqual(app.nameCalls, []);
+});
+
+test("a legacy tip list can reopen, retry, and clear while ordinary tips remain available", async () => {
+  const origin = "https://names.test";
+  const app = harness({ driver: "real", names: `${origin}/names` });
+  await app.adapter.unlockStored();
+  const view = await viewOf(app.adapter);
+  const metadata = app.adapter.metadata.bind();
+  const names = app.adapter.names.as(view);
+  const legacy = {
+    id: "a".repeat(32),
+    amount: 5,
+    recipients: [
+      { handle: "bea", route: "escrow", address: null, name: "Bea" },
+      { handle: "kim", route: "registered", address: "c".repeat(64) },
+    ],
+  };
+  const raw = JSON.stringify({ draft: legacy, install: view.instance, names: origin });
+  await metadata.transact((tx) => tx.setItem(TIP_BATCH_KEY, raw));
+
+  const { draft, resumable } = await names.loadTipBatch();
+  assert.equal(resumable, true);
+  assert.deepEqual(draft, { id: legacy.id, recipients: legacy.recipients.map((row) => ({ ...row, amount: 5 })) });
+  assert.deepEqual(app.nameCalls, []);
+  assert.equal(metadata.getItem(TIP_BATCH_KEY), raw);
+
+  await names.tip("max", 2, { route: "escrow" });
+  assert.equal(app.nameCalls[0][1], "tip");
+  assert.equal(metadata.getItem(TIP_BATCH_KEY), raw);
+  assert.deepEqual(await names.sendTipBatch(draft), [1]);
+  assert.deepEqual(app.nameCalls[1], [ownerA, "tip_many", draft.id, draft.recipients]);
+
+  await names.clearTipBatch(draft.id, false);
+  assert.equal(metadata.getItem(TIP_BATCH_KEY), null);
+  assert.equal((await names.loadTipBatch()).draft, null);
 });
 
 // The App opens the list panel with the calls bound to the wallet shown

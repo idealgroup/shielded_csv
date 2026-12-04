@@ -2316,8 +2316,13 @@ amount, in order: `TipBatch`), and repeating a saved batch returns the
 original payment IDs only for that very list: each recorded payment must
 match its row's handle and amount and carry the list's digest. A changed
 list under the same token, one row's amount included, is refused
-(`BadTipBatch`) before any ID is returned. The wallet's
-publication and delivery cycle finishes those transfers independently of
+(`BadTipBatch`) before any ID is returned. Earlier builds hashed a single
+shared amount before the ordered recipient rows. The wallet recognizes that
+digest only when looking up already-recorded payments for a batch whose rows
+all carry the original amount. It checks the recorded handles, amounts and
+digest before returning the original IDs. New payments use the per-row digest.
+This digest belongs only to wallet history and retry metadata. The wallet's publication and delivery cycle finishes
+those transfers independently of
 the browser's saved review. A changed or refused route leaves the batch
 unpaid. The batch token is local wallet history metadata and does not enter
 a coin, sigil or signed request.

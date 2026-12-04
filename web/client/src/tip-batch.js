@@ -33,26 +33,31 @@ export function tipBatchTotal(recipients) {
 
 // A saved list: `{ install, names?, draft: { id, recipients: [{ handle,
 // route, address, name?, amount }] } }`, each recipient tipped its own
-// `amount` (a positive whole number). Anything else, a draft carrying one
-// amount for the whole list included, is refused as unreadable.
-export function readTipBatch(raw) {
+// `amount` (a positive whole number). Older lists kept one shared amount
+// on the draft. Read those with the amount on each row and leave storage
+// alone. New saves require the current format.
+export function readTipBatch(raw, { allowLegacy = true } = {}) {
   if (raw === null) return null;
   const saved = JSON.parse(raw);
   const batch = saved?.draft;
+  const sharedAmount = allowLegacy ? batch?.amount : undefined;
+  const legacy = sharedAmount !== undefined;
   if (!(saved?.install === null || typeof saved?.install === "string") ||
       !(saved.names === undefined || typeof saved.names === "string") ||
       typeof batch?.id !== "string" || !/^[0-9a-f]{32}$/.test(batch.id) ||
-      Object.keys(batch).some((key) => key !== "id" && key !== "recipients") ||
+      Object.keys(batch).some((key) => key !== "id" && key !== "recipients" && !(legacy && key === "amount")) ||
+      (legacy && typeof sharedAmount !== "number") ||
       !Array.isArray(batch.recipients) || batch.recipients.length > MAX_TIP_RECIPIENTS ||
-      !batch.recipients.every((row) => typeof row?.amount === "number") ||
-      tipBatchTotal(batch.recipients) === null ||
       !batch.recipients.every((row) => row?.handle && normaliseHandle(row.handle) === row.handle &&
+        (legacy ? !Object.hasOwn(row, "amount") : typeof row.amount === "number") &&
         (row.route === "escrow" && row.address === null ||
          row.route === "registered" && typeof row.address === "string" && /^[0-9a-f]{64}$/.test(row.address))) ||
       new Set(batch.recipients.map((row) => row.handle)).size !== batch.recipients.length) {
     throw new Error("Saved tip list could not be read");
   }
-  return saved;
+  const recipients = legacy ? batch.recipients.map((row) => ({ ...row, amount: sharedAmount })) : batch.recipients;
+  if (tipBatchTotal(recipients) === null) throw new Error("Saved tip list could not be read");
+  return legacy ? { ...saved, draft: { id: batch.id, recipients } } : saved;
 }
 
 // Match by payment ID so same-amount tips or later payments to the same

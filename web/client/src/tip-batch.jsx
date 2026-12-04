@@ -16,13 +16,11 @@ function deliveryLabel(route, row) {
   return "Awaiting delivery";
 }
 
-// A list of X handles tipped at once, each its own amount (this page
-// enters one, "Sats per person", for every handle). It opens on the list
-// saved in this browser (a send from Send to multiple recipients whose
-// tips are still to go), until it is sent or cleared.
+// A list of X handles tipped at once, each with its own amount. It opens
+// on the list saved in this browser until the tips are sent or cleared.
 export function TipBatch({ names, onPaid, onActivity }) {
   const [text, setText] = useState("");
-  const [amount, setAmount] = useState("");
+  const [amounts, setAmounts] = useState(() => new Map());
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState("Reading saved tip list…");
   const [error, setError] = useState("");
@@ -34,7 +32,8 @@ export function TipBatch({ names, onPaid, onActivity }) {
   const [ids, setIds] = useState([]);
   const [delivery, setDelivery] = useState([]);
   const { handles, invalid, overLimit } = parseTipList(text);
-  const total = tipBatchTotal(handles.map(() => ({ amount })));
+  const entries = handles.map((handle) => ({ handle, amount: amounts.get(handle) ?? "" }));
+  const total = tipBatchTotal(entries);
   const sending = useRef(false);
 
   useEffect(() => {
@@ -43,8 +42,7 @@ export function TipBatch({ names, onPaid, onActivity }) {
       if (!current) return;
       if (draft) {
         setText(draft.recipients.map(({ handle }) => `@${handle}`).join("\n"));
-        const [first] = draft.recipients;
-        setAmount(draft.recipients.every((row) => row.amount === first.amount) ? String(first.amount) : "");
+        setAmounts(new Map(draft.recipients.map(({ handle, amount }) => [handle, String(amount)])));
         setSaved(draft);
         setIds(ids);
         setDelivery(delivery);
@@ -55,6 +53,14 @@ export function TipBatch({ names, onPaid, onActivity }) {
       .finally(() => { if (current) setBusy(""); });
     return () => { current = false; };
   }, [names]);
+
+  function changeHandles(nextText) {
+    const remaining = new Set(parseTipList(nextText).handles);
+    setText(nextText);
+    setAmounts((current) => new Map([...current].filter(([handle]) => remaining.has(handle))));
+    setKeyChanged(null);
+    setError("");
+  }
 
   async function checkRoutes() {
     setBusy("Checking tip routes…");
@@ -70,15 +76,15 @@ export function TipBatch({ names, onPaid, onActivity }) {
         return;
       }
       const recipients = [];
-      for (const [index, entry] of handles.entries()) {
-        handle = entry;
+      for (const [index, entry] of entries.entries()) {
+        handle = entry.handle;
         const found = await names.resolve(handle);
         recipients.push({
           handle,
           route: found.registered ? "registered" : "escrow",
           address: found.registered ? found.address : null,
           name: tipProfile(found, live[index]).name || "",
-          amount: Number(amount),
+          amount: Number(entry.amount),
         });
       }
       const limits = await names.batchLimits();
@@ -191,7 +197,7 @@ export function TipBatch({ names, onPaid, onActivity }) {
         setMustReview(false);
         if (previousInstall) {
           setText("");
-          setAmount("");
+          setAmounts(new Map());
           setPreviousInstall(false);
         }
         setError("");
@@ -226,18 +232,35 @@ export function TipBatch({ names, onPaid, onActivity }) {
           <label className="block space-y-1">
             <span className="font-semibold">X handles</span>
             <textarea aria-label="X handles" className={fieldClass} rows={4} value={text}
-              onChange={(event) => { setText(event.target.value); setKeyChanged(null); setError(""); }}
+              onChange={(event) => changeHandles(event.target.value)}
               placeholder={"@alice\n@bob"} autoCapitalize="none" spellCheck={false} disabled={!!busy} />
           </label>
           <p>Paste up to {MAX_TIP_RECIPIENTS} handles, separated by spaces, commas, or new lines. Each handle is included once.</p>
           {!!invalid.length && <p role="alert" className="text-center max-h-24 overflow-auto break-words">Fix or remove invalid entries. {invalid.join(", ")}</p>}
           {overLimit && <p role="alert" className="text-center">There are {handles.length} unique handles. Remove {handles.length - MAX_TIP_RECIPIENTS} to continue.</p>}
-          <label className="block space-y-1">
-            <span className="font-semibold">Sats per person</span>
-            <input aria-label="Sats per person" className={fieldClass} inputMode="numeric" value={amount}
-              onChange={(event) => setAmount(event.target.value)} disabled={!!busy} />
-          </label>
-          {!!amount && handles.length > 0 && total === null && <p role="alert" className="text-center">Enter a positive whole amount that fits the list.</p>}
+          {entries.length > 0 && (
+            <fieldset disabled={!!busy}>
+              <legend className="font-semibold">Tip amounts</legend>
+              <ul className="divide-y divide-black/20 dark:divide-white/20">
+                {entries.slice(0, MAX_TIP_RECIPIENTS).map(({ handle, amount }) => (
+                  <li key={handle}>
+                    <label className="flex items-center justify-between gap-2 py-1.5">
+                      <span className="min-w-0 break-words">@{handle}</span>
+                      <span className="flex w-32 shrink-0 items-center gap-2">
+                        <input aria-label={`Sats for @${handle}`} className={`${fieldClass} min-w-0 text-right tabular-nums`}
+                          inputMode="numeric" value={amount} onChange={(event) => {
+                            const value = event.target.value;
+                            setAmounts((current) => new Map(current).set(handle, value));
+                          }} />
+                        <span aria-hidden="true">sats</span>
+                      </span>
+                    </label>
+                  </li>
+                ))}
+              </ul>
+            </fieldset>
+          )}
+          {amounts.size > 0 && total === null && <p role="alert" className="text-center">Enter a positive whole number of sats for each handle.</p>}
           <PressDepth type="submit" disabled={!total || !!invalid.length || overLimit || !!busy || !!keyChanged}>Review tips</PressDepth>
           {keyChanged && <PressDepth type="button" disabled={!!busy} onClick={forgetChangedKey}>Check @{keyChanged}'s new wallet</PressDepth>}
         </form>
