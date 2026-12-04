@@ -1,6 +1,6 @@
 // The wallet frame and Home, shared by the app and the prerender.
 
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { HoldToConfirm } from "./components/interior/hold-to-confirm";
 import { PressDepth } from "./components/interior/press-depth";
@@ -92,8 +92,66 @@ export function useEscapeToClose(otherwise) {
 // `home`: what a step back (Escape, the browser's back) does on a
 // tab other than Home with no close button on show: Activity's filter goes
 // back to All, and from there, as from Contacts and Settings, Home opens.
+// Fit marked editing panes above the phone keyboard. Relayouts happen on
+// the frame; revealing a focused field only scrolls its own list.
+function useWalletKeyboardViewport(frameRef) {
+  useLayoutEffect(() => {
+    const frame = frameRef.current;
+    const doc = frame.ownerDocument;
+    const viewport = doc.defaultView.visualViewport;
+    if (!viewport) return;
+
+    const coarse = doc.defaultView.matchMedia("(pointer: coarse)").matches;
+    let restingHeight = viewport.height;
+    let request = 0;
+    const clear = () => {
+      delete frame.dataset.walletKeyboard;
+      frame.style.removeProperty("--wallet-viewport-top");
+      frame.style.removeProperty("--wallet-viewport-height");
+    };
+    const resize = () => {
+      request = 0;
+      const field = doc.activeElement;
+      const pane = field?.closest("[data-wallet-keyboard-pane]");
+      const typing = frame.contains(pane) && field.matches("input:not([readonly]), textarea:not([readonly])");
+      if (!typing) restingHeight = viewport.height;
+      const layoutHeight = Math.max(doc.documentElement.clientHeight, coarse ? restingHeight : 0);
+      if (!typing || viewport.scale !== 1 || viewport.height + 80 >= layoutHeight) {
+        clear();
+        return;
+      }
+      frame.dataset.walletKeyboard = "";
+      frame.style.setProperty("--wallet-viewport-top", `${viewport.offsetTop}px`);
+      frame.style.setProperty("--wallet-viewport-height", `${viewport.height}px`);
+
+      const list = field.closest("[data-wallet-keyboard-list]");
+      if (!list) return;
+      const bounds = list.getBoundingClientRect();
+      const row = field.closest("li")?.getBoundingClientRect();
+      const target = row && row.height <= bounds.height ? row : field.getBoundingClientRect();
+      if (target.bottom > bounds.bottom) list.scrollTop += target.bottom - bounds.bottom;
+      else if (target.top < bounds.top) list.scrollTop -= bounds.top - target.top;
+    };
+    const schedule = () => { if (!request) request = requestAnimationFrame(resize); };
+    frame.addEventListener("focusin", schedule);
+    frame.addEventListener("focusout", schedule);
+    viewport.addEventListener("resize", schedule);
+    viewport.addEventListener("scroll", schedule);
+    return () => {
+      frame.removeEventListener("focusin", schedule);
+      frame.removeEventListener("focusout", schedule);
+      viewport.removeEventListener("resize", schedule);
+      viewport.removeEventListener("scroll", schedule);
+      cancelAnimationFrame(request);
+      clear();
+    };
+  }, [frameRef]);
+}
+
 export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, home, foot, full = false, children }) {
   useEscapeToClose(home);
+  const walletFrame = useRef(null);
+  useWalletKeyboardViewport(walletFrame);
   // Extra height goes to the pane, which scrolls independently. The tab
   // bar stays at the bottom of the viewport above the safe area.
   // The full frame's width until it is measured, as the prerendered page has it.
@@ -101,7 +159,7 @@ export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, h
   const frame = useCallback((el) => {
     if (!el) return;
     const fit = () => {
-      if (!el.closest("[data-multisend-keyboard]")) setMaxWidth(widthFor(el.getBoundingClientRect().height));
+      if (!el.closest("[data-wallet-keyboard]")) setMaxWidth(widthFor(el.getBoundingClientRect().height));
     };
     fit();
     const watch = new ResizeObserver(fit);
@@ -109,7 +167,7 @@ export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, h
     return () => watch.disconnect();
   }, []);
   return (
-    <main className="mx-auto flex h-dvh max-w-[480px] flex-col px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
+    <main ref={walletFrame} className="mx-auto flex h-dvh max-w-[480px] flex-col px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
       <div ref={frame} style={{ maxWidth }} className="mx-auto flex h-full w-full min-h-0 flex-col">
         {/* Keep the old screen's layout while it fades. The bottom
             navigation stays available during the transition. */}

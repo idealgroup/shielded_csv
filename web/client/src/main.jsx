@@ -1527,55 +1527,59 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
   };
   return (
     <form
+      data-wallet-keyboard-pane={introduction ? undefined : ""}
       onSubmit={(event) => {
         event.preventDefault();
         save();
       }}
-      className={`flex flex-col gap-1 ${scanning ? "h-full min-h-0" : ""}`}
+      className={`flex flex-col gap-1 ${introduction ? "" : "wallet-add-contact min-h-0 flex-1"}`}
     >
-      {introduction && <p className="pb-1 text-[12px] leading-snug"><span className="tabular-nums">{shortAddress(introduction.mailbox)}</span> · Name them to accept.</p>}
-      <FloatingLabelInput
-        label="Name"
-        value={name}
-        inputRef={nameField}
-        hintRow={!scanning}
-        onChange={(value) => {
-          setName(value);
-          setNameError("");
-        }}
-        maxLength={40}
-        autoComplete="off"
-        hint={onMessage ? undefined : nameError}
-        invalid={!!nameError}
-      />
-      {!introduction && (
-        <>
-          <SegmentedControl
-            label="Contact card input"
-            options={[{ value: "paste", label: "Paste", disabled: busy }, { value: "scan", label: "Scan", disabled: busy }]}
-            value={scanning ? "scan" : "paste"}
-            onValueChange={(mode) => { setScanning(mode === "scan"); setCardError(""); }}
-            className="w-full"
-          />
-          {scanning ? (
-            <Scanner onResult={(value) => { take(value); setScanning(false); }} />
-          ) : (
-            <textarea
-              aria-label="Their contact card"
-              placeholder="Paste contact card here"
-              value={card}
-              onChange={(event) => take(event.target.value)}
-              aria-invalid={!!cardError}
-              autoCapitalize="off"
-              autoComplete="off"
-              spellCheck={false}
-              rows={3}
-              className="w-full resize-none rounded-[9px] border border-black bg-transparent p-3 text-[14px] dark:border-white"
+      <div data-wallet-keyboard-list={introduction ? undefined : ""}
+        className={`no-scrollbar flex min-h-0 flex-col gap-1 ${scanning ? "flex-1" : "overflow-y-auto overscroll-y-contain [&>*]:shrink-0"}`}>
+        {introduction && <p className="pb-1 text-[12px] leading-snug"><span className="tabular-nums">{shortAddress(introduction.mailbox)}</span> · Name them to accept.</p>}
+        <FloatingLabelInput
+          label="Name"
+          value={name}
+          inputRef={nameField}
+          hintRow={!scanning}
+          onChange={(value) => {
+            setName(value);
+            setNameError("");
+          }}
+          maxLength={40}
+          autoComplete="off"
+          hint={onMessage ? undefined : nameError}
+          invalid={!!nameError}
+        />
+        {!introduction && (
+          <>
+            <SegmentedControl
+              label="Contact card input"
+              options={[{ value: "paste", label: "Paste", disabled: busy }, { value: "scan", label: "Scan", disabled: busy }]}
+              value={scanning ? "scan" : "paste"}
+              onValueChange={(mode) => { setScanning(mode === "scan"); setCardError(""); }}
+              className="w-full"
             />
-          )}
-        </>
-      )}
-      {!scanning && <div className="flex flex-wrap justify-end gap-2 pt-1">
+            {scanning ? (
+              <Scanner onResult={(value) => { take(value); setScanning(false); }} />
+            ) : (
+              <textarea
+                aria-label="Their contact card"
+                placeholder="Paste contact card here"
+                value={card}
+                onChange={(event) => take(event.target.value)}
+                aria-invalid={!!cardError}
+                autoCapitalize="off"
+                autoComplete="off"
+                spellCheck={false}
+                rows={3}
+                className="w-full resize-none rounded-[9px] border border-black bg-transparent p-3 text-[14px] dark:border-white"
+              />
+            )}
+          </>
+        )}
+      </div>
+      {!scanning && <div className="flex shrink-0 flex-wrap justify-end gap-2 pt-1">
         {introduction && <PressDepth onClick={onDismiss} disabled={busy}>Dismiss</PressDepth>}
         <PressDepth type="submit" disabled={busy || (!introduction && !card.trim())}>
           {introduction ? "Accept" : "Add"}
@@ -1944,7 +1948,8 @@ function QrCard({ uri: current, memo, message, heading, editor, pad, cover, ask,
           )}
         </QrPanel>
       )}
-      {memo && <p className="request-memo shrink-0 border-t border-black px-3 py-2 text-[13px] dark:border-white">{memo}</p>}
+      {memo && <p data-wallet-keyboard-secondary={cover ? "" : undefined}
+        className="request-memo shrink-0 border-t border-black px-3 py-2 text-[13px] dark:border-white">{memo}</p>}
     </div>
   );
 }
@@ -2042,7 +2047,7 @@ function WithdrawalPrivacy({ rail }) {
 function InlineContactPicker({ children }) {
   const [query, setQuery] = useState("");
   return (
-    <div className="wallet-contact-picker my-2 flex min-h-0 w-full flex-col overflow-hidden">
+    <div data-wallet-keyboard-pane className="wallet-contact-picker my-2 flex min-h-0 w-full flex-col overflow-hidden">
       <div className="flex shrink-0 items-center gap-2 border-b border-current px-2">
         <input type="text" aria-label="Find a contact" placeholder="Find a contact" autoComplete="off" enterKeyHint="done"
           value={query} onChange={event => setQuery(event.target.value)}
@@ -2170,61 +2175,6 @@ function SendShortcuts({ rowRef, recents, contacts, profiles, onOnboard, onPick,
       </div>
     </div>
   );
-}
-
-// The phone keyboard can shrink the visual viewport without resizing
-// the wallet. Fit the frame above it and reveal the focused recipient
-// inside the list.
-function useMultisendViewport(mode, paneRef) {
-  useLayoutEffect(() => {
-    if (mode !== "many" && mode !== "list") return;
-    const pane = paneRef.current;
-    const frame = pane?.closest("main");
-    const viewport = window.visualViewport;
-    if (!frame || !viewport) return;
-
-    const clear = () => {
-      delete frame.dataset.multisendKeyboard;
-      frame.style.removeProperty("--multisend-viewport-top");
-      frame.style.removeProperty("--multisend-viewport-height");
-    };
-    let request = 0;
-    const resize = () => {
-      request = 0;
-      const field = frame.ownerDocument.activeElement;
-      const typing = pane.contains(field) && field.matches("input:not([readonly])");
-      if (!typing || viewport.scale !== 1 || viewport.height + 80 >= frame.ownerDocument.documentElement.clientHeight) {
-        clear();
-        return;
-      }
-      frame.dataset.multisendKeyboard = "";
-      frame.style.setProperty("--multisend-viewport-top", `${viewport.offsetTop}px`);
-      frame.style.setProperty("--multisend-viewport-height", `${viewport.height}px`);
-
-      const row = field.closest("li");
-      const list = row?.closest("[data-multisend-list]");
-      if (!list) return;
-      const bounds = list.getBoundingClientRect();
-      const rowBounds = row.getBoundingClientRect();
-      const recipient = rowBounds.height <= bounds.height ? rowBounds : field.getBoundingClientRect();
-      if (recipient.bottom > bounds.bottom) list.scrollTop += recipient.bottom - bounds.bottom;
-      else if (recipient.top < bounds.top) list.scrollTop -= bounds.top - recipient.top;
-    };
-    const schedule = () => { if (!request) request = requestAnimationFrame(resize); };
-    pane.addEventListener("focusin", schedule);
-    pane.addEventListener("focusout", schedule);
-    viewport.addEventListener("resize", schedule);
-    viewport.addEventListener("scroll", schedule);
-    resize();
-    return () => {
-      pane.removeEventListener("focusin", schedule);
-      pane.removeEventListener("focusout", schedule);
-      viewport.removeEventListener("resize", schedule);
-      viewport.removeEventListener("scroll", schedule);
-      cancelAnimationFrame(request);
-      clear();
-    };
-  }, [mode, paneRef]);
 }
 
 function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, header, onFull, foot, onFoot, book, nameAtMailbox, actions, faucet, onSend, onGift, gifts = [], onTakeBackGift, onGiftLink, onDone, onUnlocked, onTipList, tipped = [], profiles = {}, recents = [] }) {
@@ -2483,8 +2433,6 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     });
   }, []);
   const present = useIsPresent();
-  const multisendPane = useRef(null);
-  useMultisendViewport(present ? mode : null, multisendPane);
   useLayoutEffect(() => () => { activeGiftReview.current = null; }, [present]);
   useEffect(() => {
     if (!present) {
@@ -4488,7 +4436,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
           </Fade>
         )}
         {mode === "many" && (
-          <Fade instantExit key="many" ref={multisendPane} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <Fade instantExit key="many" className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <BoxFrame flat view="many">
               <ManyRecipients
                 kinds={MANY_KINDS}
@@ -4517,9 +4465,9 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
           </Fade>
         )}
         {mode === "list" && (
-          <Fade instantExit key="list" ref={multisendPane} className="send-review flex min-h-0 flex-1 flex-col gap-1 overflow-hidden">
+          <Fade instantExit key="list" className="send-review wallet-multisend-review flex min-h-0 flex-1 flex-col gap-1 overflow-hidden">
             <BoxFrame flat view="list">
-              <div inert={submitting || undefined} className="flex min-h-0 flex-1 flex-col">
+              <div data-wallet-keyboard-pane inert={submitting || undefined} className="flex min-h-0 flex-1 flex-col">
                 {!closeRef && (
                   <div className="flex shrink-0 justify-end px-2 pt-1">
                     <FlatClose label="Back to recipients" onClick={() => backToMany()} />
@@ -4528,7 +4476,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                 {paymentError}
                 {/* Every payee, each with its own amount box: the payments
                     first, then the handles, tipped after them. */}
-                <ul aria-label="Payees" data-multisend-list className="no-scrollbar min-h-0 flex-1 divide-y divide-black overflow-y-auto overscroll-y-contain dark:divide-white">
+                <ul aria-label="Payees" data-wallet-keyboard-list className="no-scrollbar min-h-0 flex-1 divide-y divide-black overflow-y-auto overscroll-y-contain dark:divide-white">
                   {[...payments, ...tips].map((row) => {
                     const name = row.handle ? `@${savedProfile(profiles, row.handle)?.handle ?? row.handle}` : label(row);
                     const fixed = !row.handle && Number(row.recipient?.amount) > 0;
@@ -4551,14 +4499,13 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                     );
                   })}
                 </ul>
-                {claimableTips > 0 && <p data-multisend-review-secondary className="shrink-0 border-t border-black px-3 py-1.5 text-xs dark:border-white">Recipients can claim escrowed tips by signing in with X. You can take a tip back while it remains unclaimed.</p>}
               </div>
             </BoxFrame>
             <div className="flex shrink-0 flex-col gap-1" inert={submitting || undefined}>
               {/* One switch for every contact that can be told, and one for
                   every payee that can take a card; handles and addresses
                   are never told. */}
-              <div data-multisend-review-secondary className="flex flex-wrap items-center gap-2">
+              <div data-wallet-keyboard-secondary className="flex flex-wrap items-center gap-2">
                 {!deciding && payments.some((p) => p.recipient?.attribution) && (
                   <Switch fit on={manyTell} onClick={() => setManyTell(!manyTell)} label="Tell recipients it was me">
                     <span className="truncate">Tell recipients it was me</span>
@@ -4742,7 +4689,7 @@ function ManyRecipients({ kinds, kind, handles, onKind, close, fieldRef, chips, 
   const fieldLabel = typed ? "Addresses or payment requests" : handles ? placeholder : "Contacts to pay";
   const handleCount = chips.filter((chip) => chip.handle).length;
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div data-wallet-keyboard-pane className="flex min-h-0 flex-1 flex-col">
       {/* As far under the title as Send to's field (`wallet-many-kinds`). */}
       <div className="wallet-many-kinds flex shrink-0 items-center gap-1 px-2 pb-2">
         <SegmentedControl label="Recipient kind" options={kinds} value={kind} onValueChange={onKind} className="min-w-0 flex-1" />
@@ -4753,7 +4700,7 @@ function ManyRecipients({ kinds, kind, handles, onKind, close, fieldRef, chips, 
         onClick={(event) => { if (event.target === event.currentTarget) fieldRef.current?.focus({ preventScroll: true }); }}
       >
         {chips.length > 0 && (
-          <ul aria-label="Recipients chosen" className="contents">
+          <ul aria-label="Recipients chosen" data-wallet-keyboard-secondary className="contents">
             {chips.map((chip) => (
               <li key={chip.key} className="flex max-w-full items-center gap-1 rounded-full border border-black py-0.5 pl-2.5 pr-1 text-[12px] dark:border-white">
                 <span className="max-w-[12rem] truncate">{chip.label}</span>
@@ -4807,7 +4754,7 @@ function ManyRecipients({ kinds, kind, handles, onKind, close, fieldRef, chips, 
       )}
       {pending && <p role="status" className="shrink-0 px-3 pt-2 text-center text-[12px]">Reading…</p>}
       {kind === "contacts" ? (
-        <ul aria-label={handles ? "Recipients" : "Contacts"} data-multisend-list className="no-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-y-contain">
+        <ul aria-label={handles ? "Recipients" : "Contacts"} data-wallet-keyboard-list className="no-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-y-contain">
           {options.map((chip) => {
             const on = chosen(chip);
             return (
@@ -5431,6 +5378,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
   const sub = [equivalent, savedNote].filter(Boolean).join(" · ");
   const heading = (
     <div role="group" aria-label={view === "pad" ? "Edit requested amount" : `Requested amount, ${displayedAmount.sats ? formatBtc(displayedAmount.sats) : "any amount"}${onCode && askedMemo ? `, ${askedMemo}` : ""}${picked ? `, from ${picked.name}` : ""}`}
+      data-wallet-keyboard-secondary={view === "book" ? "" : undefined}
       className="wallet-amount-top shrink-0 px-2 pb-2">
       {/* Two rows, "Ask [amount]" over "from [contact]", where one is too
           narrow. The rows' tops line up, so the line under the amount's
@@ -5785,7 +5733,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
                 />
               </div>
             ) : view === "add" ? (
-              <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto p-3">
+              <div className="flex min-h-0 flex-1 flex-col p-3">
                 <AddContact
                   contacts={allContacts}
                   initialCard={panel.card}
@@ -5799,7 +5747,8 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
               </div>
             ) : (
               <>
-              <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
+              <div data-wallet-keyboard-list={onRequestPick ? "" : undefined}
+                className={`no-scrollbar min-h-0 flex-1 overflow-y-auto ${onRequestPick ? "overscroll-y-contain" : ""}`}>
       {introductions.map((intro) => (
         // Not a contact yet: a dashed card set in from the list's edges, with
         // an icon and its two answers in it, so it cannot be read as one of
@@ -5880,7 +5829,8 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
           </Fade>
         </AnimatePresence>
       </div>
-      {showFooter && <div className="flex shrink-0 items-center justify-between border-t border-black px-1.5 py-1 dark:border-white">
+      {showFooter && <div data-wallet-keyboard-secondary={view === "add" ? "" : undefined}
+        className="flex shrink-0 items-center justify-between border-t border-black px-1.5 py-1 dark:border-white">
         <div className="ml-auto">
           <TextAction icon={LIST_ICON} onClick={() => onPanel({ view: "list" })}>Contact list</TextAction>
         </div>

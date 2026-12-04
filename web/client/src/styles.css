@@ -178,6 +178,15 @@ body {
     border-top: 1px solid currentColor;
 }
 
+main[data-wallet-keyboard] .wallet-contact-picker {
+    border-top: 0;
+}
+
+/* Let the fields scroll under the form's fixed action when the keyboard opens. */
+main[data-wallet-keyboard] .wallet-add-contact > [data-wallet-keyboard-list] {
+    flex: 1;
+}
+
 .wallet-card-action {
     height: 56px;
 }
@@ -214,37 +223,43 @@ body {
     }
 }
 
+/* Leave room below the balance before the multisend review. */
+.wallet-multisend-review {
+    padding-top: clamp(8px, 2dvh, 16px);
+}
+
 /* Editing recipients leaves the wallet frame above the phone keyboard.
    The list takes the remaining height and handles scrolling itself. */
-html:has(main[data-multisend-keyboard]) {
+html:has(main[data-wallet-keyboard]) {
     overflow: hidden;
 }
 
-main[data-multisend-keyboard] {
+main[data-wallet-keyboard] {
     position: fixed;
-    inset: var(--multisend-viewport-top) 0 auto;
-    height: var(--multisend-viewport-height);
+    inset: var(--wallet-viewport-top) 0 auto;
+    height: var(--wallet-viewport-height);
     overflow: hidden;
 }
 
-main[data-multisend-keyboard] .wallet-frame-top,
-main[data-multisend-keyboard] nav[aria-label="Wallet"],
-main[data-multisend-keyboard] [data-multisend-review-secondary] {
+main[data-wallet-keyboard] .wallet-frame-top,
+main[data-wallet-keyboard] nav[aria-label="Wallet"],
+main[data-wallet-keyboard] [data-wallet-keyboard-secondary] {
     display: none;
 }
 
-main[data-multisend-keyboard] .wallet-many-kinds {
+main[data-wallet-keyboard] .wallet-many-kinds,
+main[data-wallet-keyboard] .wallet-multisend-review {
     padding-top: 0;
 }
 
-main[data-multisend-keyboard] .send-review-confirmation {
+main[data-wallet-keyboard] .send-review-confirmation {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr);
     align-items: center;
     column-gap: 4px;
 }
 
-main[data-multisend-keyboard] .send-review-confirmation > :first-child {
+main[data-wallet-keyboard] .send-review-confirmation > :first-child {
     display: grid;
     padding-inline: 4px;
     font-size: 12px;
@@ -343,4 +358,3 @@ main[data-multisend-keyboard] .send-review-confirmation > :first-child {
 @media (max-height: 520px) {
     .wallet-my-contact-qr > .wallet-qr-panel { padding-block: 8px 0 !important; }
 }
-
