@@ -2918,11 +2918,61 @@ test("real App: the bottom bar opens Contacts and Settings directly", async () =
     const actions = [...app.host.querySelectorAll("header button")];
     assert.deepEqual(actions.map(button => button.textContent), ["Share my contact", "Add contact"]);
     assert.equal(app.host.querySelector('button[aria-label="Add contact"]'), null);
+    assert.equal(app.host.querySelector(".wallet-x-recipient-mark"), null, "a network without X has no starter handles");
     await app.click("Settings");
     assert.ok(app.button("Hold for backup"));
     assert.match(app.host.textContent, /Courier/);
     await app.click("Activity");
     assert.doesNotMatch(app.host.textContent, /Courier/);
+  } finally { await app.close(); }
+});
+
+test("real App: starter X contacts are selectable from Contacts and both Send recipient lists", async () => {
+  const handles = ["therealyingtong", "robin_linus", "LiamEagen", "lucidLuckyLee"];
+  const calls = [];
+  const names = {
+    batchAvailable: true,
+    resolve: async (handle) => {
+      calls.push(["resolve", handle]);
+      return { handle, registered: false, address: null };
+    },
+    profile: async (handle) => ({ state: "found", handle: handles.find((shown) => shown.toLowerCase() === handle) }),
+    tip: async (...args) => { calls.push(["tip", ...args]); },
+    loadTipBatch: async () => ({ draft: null }),
+    refresh: async () => [], list: async () => ({ tips: [] }),
+  };
+  const app = await harness({ initiallyActive: "wallet-a", names });
+  app.book.contacts = [alice];
+  const starterRows = () => [...app.host.querySelectorAll('button[aria-label^="Tip @"]')];
+  try {
+    await app.activate("wallet-a");
+    await app.click("Contacts");
+    assert.ok(app.button("Alice"));
+    assert.deepEqual(starterRows().map((button) => button.getAttribute("aria-label")), handles.map((handle) => `Tip @${handle} on X`));
+    for (const [index, button] of starterRows().entries()) {
+      assert.ok(button.textContent.includes(`@${handles[index]}`));
+      assert.ok(button.querySelector(".wallet-x-recipient-mark"));
+    }
+    assert.deepEqual(calls, [], "displaying starter handles does not resolve them");
+    await app.click("Tip @LiamEagen on X");
+    assert.equal(app.host.querySelector('input[aria-label="X handle"]')?.value, "LiamEagen");
+    assert.ok(app.host.querySelector('[aria-label="Number pad"]'));
+    assert.equal(app.host.querySelector('output[aria-label="Amount"]')?.value, "0");
+    assert.deepEqual(calls, [["resolve", "liameagen"]]);
+    await app.click("Close Send");
+    const sorted = [...handles].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+    assert.deepEqual(starterRows().map((button) => button.getAttribute("aria-label")), sorted.map((handle) => `Tip @${handle} on X`));
+    const shortcuts = app.host.querySelectorAll('[aria-label="Onboard and recent recipients"] button');
+    assert.deepEqual([...shortcuts].map((button) => button.getAttribute("aria-label")), ["Onboard someone new"]);
+    await app.click("Send to multiple recipients");
+    const batchRows = [...app.host.querySelectorAll('button[aria-label^="Choose @"]')];
+    assert.deepEqual(batchRows.map((button) => button.getAttribute("aria-label")), sorted.map((handle) => `Choose @${handle}`));
+    assert.ok(batchRows.every((button) => button.querySelector(".wallet-x-recipient-mark")));
+    await app.click("Choose @lucidLuckyLee");
+    assert.ok(app.button("Remove @lucidLuckyLee"));
+    assert.deepEqual(calls, [["resolve", "liameagen"]], "choosing a chip does not resolve or pay it");
+    assert.deepEqual(app.book.contacts, [alice]);
+    assert.deepEqual(app.contactCalls, []);
   } finally { await app.close(); }
 });
 

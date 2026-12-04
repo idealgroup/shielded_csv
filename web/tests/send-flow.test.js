@@ -984,48 +984,56 @@ test("Send: Enter resolves an explicit @handle even when a contact matches the q
 const recipientRows = (app) => [...app.host.querySelectorAll('ul[aria-label="Recipients"] li button')];
 const recipientNames = (app) => recipientRows(app).map((row) => row.getAttribute("aria-label"));
 
-test("Send: contacts and remembered X recipients share an alphabetical list and search", async () => {
+test("Send: contacts, starter X handles and past tip recipients share an alphabetical list and search", async () => {
   const names = tipNames({
     alexa: { registered: true, handle: "alexa", address: "a".repeat(64) },
-    yves: { registered: false, handle: "yves", address: null },
+    robin_linus: { registered: false, handle: "robin_linus", address: null },
   });
   const app = await harness({
     book: bookOf("zora", "alba", "mira"),
     names,
     props: {
       recents: [{ handle: "alexa" }, { handle: "Berta" }],
-      tipped: ["yves", "berta"],
-      profiles: { berta: { handle: "BerTa", name: "Berta", picture: false, at: 1 } },
+      tipped: ["yves", "berta", "LiamEagen"],
+      profiles: {
+        berta: { handle: "BerTa", name: "Berta", picture: false, at: 1 },
+        liameagen: { handle: "LIAMEagen", name: "Liam", picture: false, at: 1 },
+      },
     },
   });
   try {
     assert.deepEqual(recipientNames(app), [
-      "Pay Alba", "Tip @alexa on X", "Tip @BerTa on X", "Pay Mira", "Tip @yves on X", "Pay Zora",
+      "Pay Alba", "Tip @alexa on X", "Tip @BerTa on X", "Tip @LIAMEagen on X", "Tip @lucidLuckyLee on X",
+      "Pay Mira", "Tip @robin_linus on X", "Tip @therealyingtong on X", "Tip @yves on X", "Pay Zora",
     ]);
     for (const row of recipientRows(app)) {
       const mark = row.querySelector(".wallet-x-recipient-mark");
       assert.equal(mark?.getAttribute("aria-hidden") ?? null, row.getAttribute("aria-label").startsWith("Tip") ? "true" : null);
     }
     await app.search("AL");
-    assert.deepEqual(recipientNames(app), ["Pay Alba", "Tip @alexa on X"]);
+    assert.deepEqual(recipientNames(app), ["Pay Alba", "Tip @alexa on X", "Tip @therealyingtong on X"]);
     await app.search("Yv");
     assert.deepEqual(recipientNames(app), ["Tip @yves on X"]);
     await app.search("@Yves");
     assert.deepEqual(recipientNames(app), ["Tip @yves on X"]);
     assert.equal(app.typedRow(), undefined, "an exact remembered handle needs no duplicate result");
+    await app.search("@rObIn_LiNuS");
+    assert.deepEqual(recipientNames(app), ["Tip @robin_linus on X"]);
+    assert.equal(app.typedRow(), undefined, "an exact starter handle also needs no duplicate result");
     assert.deepEqual(names.calls, [], "listing and filtering do not resolve a payment route");
 
     await app.click(recipientRows(app)[0]);
-    assert.equal(handleField(app)?.value, "yves");
+    assert.equal(handleField(app)?.value, "robin_linus");
+    assert.equal(app.host.querySelector('output[aria-label="Amount"]').value, "0");
     assert.match(app.host.textContent, /held by the tip service/);
-    assert.deepEqual(names.calls, [["resolve", "yves"]]);
+    assert.deepEqual(names.calls, [["resolve", "robin_linus"]]);
     assert.equal(app.sent.length, 0);
     await app.click("Close tip");
 
     await app.click(recipientRows(app).find((row) => row.getAttribute("aria-label") === "Tip @alexa on X"));
     assert.equal(handleField(app)?.value, "alexa");
     assert.match(app.host.textContent, /Their wallet/);
-    assert.deepEqual(names.calls, [["resolve", "yves"], ["resolve", "alexa"]]);
+    assert.deepEqual(names.calls, [["resolve", "robin_linus"], ["resolve", "alexa"]]);
     assert.equal(app.sent.length, 0);
     await app.amountKey("3");
     await app.click("Tip");
@@ -1054,6 +1062,9 @@ test("Send: the shortcut strip shows only Onboard before the wallet has paid rec
   const app = await harness({ names: tipNames({}) });
   try {
     assert.deepEqual(chipNames(app), ["Onboard someone new"]);
+    await app.many();
+    assert.ok(app.button("Choose Alice"));
+    assert.ok(!app.button("Choose @LiamEagen"), "Multiple offers X handles only with batch tipping");
   } finally { await app.close(); }
 });
 
@@ -1471,7 +1482,7 @@ test("Send: the frame's × steps back from the review to Send to multiple recipi
   } finally { await app.close(); }
 });
 
-test("Send: Multiple sorts contacts and remembered X handles together, and offers a new typed handle", async () => {
+test("Send: Multiple sorts contacts, starter X handles and past tip recipients together and offers a new typed handle", async () => {
   const names = batchNames({});
   const app = await harness({
     names,
@@ -1479,7 +1490,7 @@ test("Send: Multiple sorts contacts and remembered X handles together, and offer
     props: {
       onTipList: () => {},
       recents: [{ handle: "alexa" }, { handle: "carol" }],
-      tipped: ["yves", "carol"],
+      tipped: ["yves", "carol", "LIAMEAGEN"],
     },
   });
   const rows = () => [...app.host.querySelectorAll('ul[aria-label="Recipients"] button')];
@@ -1488,15 +1499,20 @@ test("Send: Multiple sorts contacts and remembered X handles together, and offer
     await app.many();
     assert.equal(app.manyField().getAttribute("aria-label"), "Contact or X @handle");
     assert.equal(app.manyField().placeholder, "Contact or X @handle");
-    assert.deepEqual(labels(), ["Choose Alba", "Choose @alexa", "Choose @carol", "Choose Mira", "Choose @yves", "Choose Zora"]);
+    assert.deepEqual(labels(), [
+      "Choose Alba", "Choose @alexa", "Choose @carol", "Choose @LiamEagen", "Choose @lucidLuckyLee",
+      "Choose Mira", "Choose @robin_linus", "Choose @therealyingtong", "Choose @yves", "Choose Zora",
+    ]);
     for (const button of rows()) {
       const mark = button.querySelector(".wallet-x-recipient-mark");
       assert.equal(mark?.getAttribute("aria-hidden") ?? null, button.getAttribute("aria-label").startsWith("Choose @") ? "true" : null);
     }
     await app.manyType("AL");
-    assert.deepEqual(labels(), ["Choose Alba", "Choose @alexa"], "typing filters both kinds together");
+    assert.deepEqual(labels(), ["Choose Alba", "Choose @alexa", "Choose @therealyingtong"], "typing filters both kinds together");
     await app.manyType("@carol");
     assert.deepEqual(labels(), ["Choose @carol"], "a remembered handle appears once");
+    await app.manyType("@LIAMEAGEN");
+    assert.deepEqual(labels(), ["Choose @LiamEagen"], "a starter this wallet has also tipped appears once");
     await app.manyType("@Zed_9");
     assert.deepEqual(labels(), ["Choose @zed_9"], "a handle typed that is not listed is offered");
     await app.manyKey("Enter");
@@ -1506,7 +1522,8 @@ test("Send: Multiple sorts contacts and remembered X handles together, and offer
     assert.ok(!app.button("Choose @not a handle"));
     await app.manyType("");
     await app.click("Choose @carol");
-    assert.deepEqual(app.chips(), ["@zed_9", "@carol"]);
+    await app.click("Choose @lucidLuckyLee");
+    assert.deepEqual(app.chips(), ["@zed_9", "@carol", "@lucidLuckyLee"]);
     assert.deepEqual(names.calls, [["loadTipBatch"]], "nothing is asked of the tip service until Continue");
   } finally { await app.close(); }
 });

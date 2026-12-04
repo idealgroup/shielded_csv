@@ -69,6 +69,9 @@ const metadata = wallet.metadata;
 // The network's names service, for tips to X handles, where network.json
 // names one; null otherwise, and then nothing of tips shows.
 const NAMES = wallet.names?.available ? wallet.names : null;
+// Starter X handles shown in Contacts and Send's recipient lists.
+const STARTER_X_CONTACTS = ["therealyingtong", "robin_linus", "LiamEagen", "lucidLuckyLee"]
+  .map((shown) => ({ handle: shown.toLowerCase(), shown }));
 // The X handles this wallet is linked to at the names service, each with
 // its account's numeric id (`[{ handle, id }]`, at most MAX_LINKED_HANDLES),
 // kept with the wallet's other browser metadata: the service is asked by
@@ -2815,17 +2818,23 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     }
   }, [mode]);
 
-  // Filter the contacts and previously tipped handles together. Unrecognized
-  // text can still be a destination. Only choosing a row or pressing Enter
-  // asks the wallet to resolve it.
+  // Filter contacts, starter X handles and past tip recipients together.
+  // Unrecognized text can still be a destination. Only choosing a row or
+  // pressing Enter asks the wallet to resolve it.
   const [query, setQuery] = useState("");
   const [typedRecipient, setTypedRecipient] = useState(null);
   const filter = query.trim().toLowerCase();
   const contactMatches = contacts.filter((c) => c.name.toLowerCase().includes(filter));
   const recentHandles = NAMES ? recents.filter((r) => r.handle).map((r) => r.handle.toLowerCase()) : [];
   const knownHandles = NAMES
-    ? [...new Set([...tipped, ...recentHandles].map((handle) => handleFromInput(`@${handle}`)).filter(Boolean))]
+    ? [...new Set([
+      ...STARTER_X_CONTACTS.map(({ handle }) => handle),
+      ...[...tipped, ...recentHandles].map((handle) => handleFromInput(`@${handle}`)).filter(Boolean),
+    ])]
     : [];
+  const displayHandle = (handle) => savedProfile(profiles, handle)?.handle
+    ?? STARTER_X_CONTACTS.find((contact) => contact.handle === handle)?.shown
+    ?? handle;
   const handleMatches = knownHandles.filter((handle) => handle.includes(filter.replace(/^@/, "")));
   const typedHandle = NAMES ? handleFromInput(query) : null;
   const hasMatches = contactMatches.length > 0 || handleMatches.length > 0;
@@ -3318,7 +3327,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   };
   // The chip a contact or a handle gives, and whether it is chosen.
   const contactChip = (c) => ({ key: `contact:${c.id}`, label: c.name, value: c.card });
-  const handleChipOf = (handle) => ({ key: `x:${handle}`, label: `@${savedProfile(profiles, handle)?.handle ?? handle}`, handle });
+  const handleChipOf = (handle) => ({ key: `x:${handle}`, label: `@${displayHandle(handle)}`, handle });
   const chipChosen = (chip) => chips.some((k) => k.key === chip.key);
   const toggleChip = (chip) => {
     setManyErrors([]);
@@ -4231,7 +4240,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     : 1;
   useBackSteps(present && stepsBack(mode));
 
-  // Filter the same saved contacts and remembered handles as Send to.
+  // Filter the same contacts and X handles as Send to.
   // With batch tipping, offer a new typed `@handle` in the same list.
   const manyFilter = manyText.trim().toLowerCase();
   const manyHandles = canBatchTips ? knownHandles : [];
@@ -4249,7 +4258,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
       empty={!filter && !contacts.length && !knownHandles.length}
       onPanel={closeTyped} actions={actions}
       onPick={c => resolve(c.card)}
-      handles={handleMatches.map((handle) => ({ handle, shown: savedProfile(profiles, handle)?.handle ?? handle }))}
+      handles={handleMatches.map((handle) => ({ handle, shown: displayHandle(handle) }))}
       onTip={NAMES ? (handle) => resolve(`@${handle}`) : undefined}
       pickingDisabled={reading || replaced}
       cover={cover} />
@@ -4478,7 +4487,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                     first, then the handles, tipped after them. */}
                 <ul aria-label="Payees" data-wallet-keyboard-list className="no-scrollbar min-h-0 flex-1 divide-y divide-black overflow-y-auto overscroll-y-contain dark:divide-white">
                   {[...payments, ...tips].map((row) => {
-                    const name = row.handle ? `@${savedProfile(profiles, row.handle)?.handle ?? row.handle}` : label(row);
+                    const name = row.handle ? `@${displayHandle(row.handle)}` : label(row);
                     const fixed = !row.handle && Number(row.recipient?.amount) > 0;
                     const meta = row.handle
                       ? [row.name, row.route === "registered" ? "Tip on X · Direct" : "Tip on X · Claimable"].filter(Boolean).join(" · ")
@@ -4495,13 +4504,13 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                           : <AmountBox label={`Amount for ${name}`} text={boxText(row)} sub={sub}
                               onChange={(text) => typeRowAmount(row, text)} />}
                         <FlatClose escape={false} label={row.handle ? `Remove the tip to ${name}` : `Remove the payment to ${name}`} onClick={() => dropListed(rowKey(row))} />
+                        {row.route === "escrow" && (
+                          <p className="col-span-full pt-1 text-xs leading-snug">Held in escrow. You can take it back from Activity until it’s claimed.</p>
+                        )}
                       </li>
                     );
                   })}
                 </ul>
-                        {row.route === "escrow" && (
-                          <p className="col-span-full pt-1 text-xs leading-snug">Held in escrow. You can take it back from Activity until it’s claimed.</p>
-                        )}
               </div>
             </BoxFrame>
             <div className="flex shrink-0 flex-col gap-1" inert={submitting || undefined}>
@@ -5662,6 +5671,11 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
       })}
     </div>
   );
+  const xMark = (
+    <span aria-hidden="true" className="wallet-x-recipient-mark grid size-5 shrink-0 place-items-center rounded-full border border-current">
+      <XLogo className="size-2.5" />
+    </span>
+  );
   const picked = ({ key, title, description, label = title, onClick, dim, isHandle }) => (
     <li key={key} className="border-b border-black last:border-b-0 dark:border-white">
       <button
@@ -5674,25 +5688,22 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
         style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}
       >
         <span className={`w-full truncate text-[14px] font-medium ${dim ? "opacity-50" : ""}`}>{title}</span>
-        {isHandle && (
-          <span aria-hidden="true" className="wallet-x-recipient-mark grid size-5 shrink-0 place-items-center rounded-full border border-current">
-            <XLogo className="size-2.5" />
-          </span>
-        )}
+        {isHandle && xMark}
         {onPick ? <Icon path={CHEVRON_RIGHT_ICON} className="size-4 shrink-0" /> : <span className="w-full truncate text-[12px]">{description}</span>}
       </button>
     </li>
   );
+  const tipRecipients = handles.map(({ handle, shown }) => ({
+    key: `x:${handle}`, title: `@${shown}`, label: `Tip @${shown} on X`, isHandle: true,
+    onClick: () => onTip(handle),
+  }));
   const recipients = onPick && [
     ...contacts.map((c) => ({
       key: `contact:${c.id}`, title: c.name, label: `Pay ${c.name}`, dim: !c.card_courier,
       description: !c.card_courier ? "Pays directly only: no requests" : openTo(c) ? `${openTo(c)} open request${openTo(c) === 1 ? "" : "s"}` : c.pending ? "Added" : hostOf(c.card_courier),
       onClick: () => onPick(c),
     })),
-    ...handles.map(({ handle, shown }) => ({
-      key: `x:${handle}`, title: `@${shown}`, label: `Tip @${shown} on X`, isHandle: true,
-      onClick: () => onTip(handle),
-    })),
+    ...tipRecipients,
   ].sort((a, b) => a.title.replace(/^@/, "").localeCompare(b.title.replace(/^@/, ""), undefined, { sensitivity: "base" }));
   return (
     <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${inline ? "" : box}`}>
@@ -5809,6 +5820,9 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
                 </>
               }
             />
+          ))}
+          {!onPick && !onRequestPick && tipRecipients.map(({ key, title, label, onClick }) => (
+            <HistoryRow key={key} title={title} meta="Tip on X" right={xMark} label={label} onPress={onClick} />
           ))}
         </AnimatePresence>
       </ul>
@@ -10135,7 +10149,7 @@ export function App() {
       profiles={xProfiles}
     />
   );
-  const renderContacts = (showListAdd = true) => (
+  const renderContacts = ({ showListAdd = true, showStarterHandles = false } = {}) => (
     <ContactRows
       showListAdd={showListAdd}
       contacts={book.contacts}
@@ -10149,6 +10163,8 @@ export function App() {
       actions={contactActions}
       onSend={(c) => openSend(c.card)}
       onRequest={(c) => openRequest(false, c)}
+      handles={NAMES && showStarterHandles ? STARTER_X_CONTACTS : undefined}
+      onTip={NAMES && showStarterHandles ? (handle) => openSend(`@${handle}`) : undefined}
     />
   );
 
@@ -10247,7 +10263,7 @@ export function App() {
                           </PressDepth>
                         </div>
                       </header>}
-                      {renderContacts(false)}
+                      {renderContacts({ showListAdd: false, showStarterHandles: true })}
                     </BoxFrame>
                   )}
                   {tab === "settings" && (
