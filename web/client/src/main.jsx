@@ -1595,6 +1595,17 @@ function ContactDetail({ contact, contacts, sent, courier, nameField, actions, o
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [removing, setRemoving] = useState(false);
+  const removalActions = useRef(null);
+  useLayoutEffect(() => {
+    if (!removing) return;
+    const row = removalActions.current;
+    const pane = row?.closest(".overflow-y-auto");
+    if (!pane) return;
+    // The warning adds height above the confirmation. Reveal both inside
+    // the contact pane without scrolling the wallet or its navigation.
+    const hidden = row.getBoundingClientRect().bottom - pane.getBoundingClientRect().bottom;
+    if (hidden > 0) pane.scrollTop += Math.ceil(hidden);
+  }, [removing, error]);
   // Once a removal was tried, a contact the wallet no longer has (its
   // removal saved though the call failed) leaves the page.
   const tried = useRef(false);
@@ -1698,7 +1709,7 @@ function ContactDetail({ contact, contacts, sent, courier, nameField, actions, o
           They are not told of the removal, and what they pay you still arrives, without their name.
         </p>
       )}
-      <div className="flex items-center justify-between gap-2 pt-1">
+      <div ref={removalActions} className="flex items-center justify-between gap-2 pt-1">
         <TextAction icon={DELETE_ICON} onClick={remove} disabled={busy}>
           {removing ? "Tap again to remove" : "Remove contact"}
         </TextAction>
@@ -1713,15 +1724,15 @@ function MyCardDialog({ actions, onClose }) {
   const helpId = useId();
   return (
     <FullscreenCard label="My contact" descriptionId={helpId} onClose={onClose}>
-      <h1 className="text-xl font-bold">My contact</h1>
-      <p id={helpId} className="mt-2 max-w-[36ch] text-center text-sm leading-snug">
+      <h1 className="shrink-0 text-xl font-bold">My contact</h1>
+      <p id={helpId} className="mt-2 max-w-[36ch] shrink-0 text-center text-sm leading-snug">
         Share this card so someone can add you and send or request payments.
         In Shielded CSV, they open <strong>Contacts → Add contact</strong> and scan this QR or paste the link you copy. Opened from a phone's camera or a browser, the link goes straight to Add contact.
       </p>
-      <div className="flex aspect-[10/11] min-h-[220px] max-h-[min(22rem,calc(100dvh-13rem))] w-full flex-col">
+      <div className="wallet-my-contact-qr flex aspect-[10/11] min-h-[180px] max-h-[22rem] w-full flex-col">
         <MyCardView actions={actions} onMessage={setMessage} />
       </div>
-      <p role={message?.error ? "alert" : "status"} className={`min-h-8 px-4 text-center text-[13px] ${message?.error ? "text-red-600 dark:text-red-400" : ""}`}>{message?.text}</p>
+      <p role={message?.error ? "alert" : "status"} className={`min-h-8 shrink-0 px-4 text-center text-[13px] ${message?.error ? "text-red-600 dark:text-red-400" : ""}`}>{message?.text}</p>
     </FullscreenCard>
   );
 }
@@ -1753,7 +1764,7 @@ function FullscreenCard({ label, descriptionId, onClose, children }) {
       <div className="fixed right-4 top-[max(12px,env(safe-area-inset-top))]">
         <FlatClose label={`Close ${label.toLowerCase()}`} onClick={onClose} />
       </div>
-      <div className="my-auto flex w-full max-w-[420px] shrink-0 flex-col items-center">{children}</div>
+      <div className="my-auto flex min-h-0 w-full max-w-[420px] flex-col items-center">{children}</div>
     </motion.div>
   );
 }

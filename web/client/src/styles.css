@@ -340,3 +340,7 @@ main[data-multisend-keyboard] .send-review-confirmation > :first-child {
     font-size: clamp(14px, 14cqh, 20px);
 }
 
+@media (max-height: 520px) {
+    .wallet-my-contact-qr > .wallet-qr-panel { padding-block: 8px 0 !important; }
+}
+
