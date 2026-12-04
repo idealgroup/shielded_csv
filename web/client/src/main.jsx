@@ -1338,17 +1338,17 @@ function ScanButton({ onClick, compact = false }) {
   );
 }
 
-// Both places that scan share the first automatic camera request in this page.
-let scannerStartedOnEntry = false;
+// Send and Add contact each start their scanner once per page load.
+const scannersStartedOnEntry = new Set();
 
-function Scanner({ close, onResult, onCancel, instruction, active = true }) {
+function Scanner({ entryPoint, close, onResult, onCancel, instruction, active = true }) {
   const video = useRef(null);
   const result = useRef(onResult);
   result.current = onResult;
   const visible = useIsPresent();
   const cardOpen = useContext(MyCardOpen);
   const present = active && visible && !cardOpen;
-  const [attempt, setAttempt] = useState(() => scannerStartedOnEntry ? null : "entry");
+  const [attempt, setAttempt] = useState(() => scannersStartedOnEntry.has(entryPoint) ? null : "entry");
   const [error, setError] = useState("");
   const start = () => {
     setError("");
@@ -1358,8 +1358,8 @@ function Scanner({ close, onResult, onCancel, instruction, active = true }) {
   useLayoutEffect(() => {
     if (!present) {
       // A scanner that stays mounted while hidden stops and waits for a tap
-      // afterward, unless it has yet to make the page's first request.
-      if (attempt !== "entry" || scannerStartedOnEntry) setAttempt(null);
+      // afterward, unless its entry point has yet to make its first request.
+      if (attempt !== "entry" || scannersStartedOnEntry.has(entryPoint)) setAttempt(null);
       setError("");
       return;
     }
@@ -1378,8 +1378,8 @@ function Scanner({ close, onResult, onCancel, instruction, active = true }) {
       await Promise.resolve();
       if (stopped) return;
       if (attempt === "entry") {
-        if (scannerStartedOnEntry) return setAttempt(null);
-        scannerStartedOnEntry = true;
+        if (scannersStartedOnEntry.has(entryPoint)) return setAttempt(null);
+        scannersStartedOnEntry.add(entryPoint);
       }
       try {
         stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false }).catch((failure) => {
@@ -1438,7 +1438,7 @@ function Scanner({ close, onResult, onCancel, instruction, active = true }) {
       }
     })();
     return stop;
-  }, [attempt, present]);
+  }, [attempt, entryPoint, present]);
 
   return (
     <section aria-label="QR scanner" className={instruction ? "relative flex min-h-0 flex-1 flex-col gap-3 p-3" : "flex min-h-0 flex-1 flex-col items-center"}>
@@ -1561,7 +1561,7 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
               className="w-full"
             />
             {scanning ? (
-              <Scanner onResult={(value) => { take(value); setScanning(false); }} />
+              <Scanner entryPoint="contact" onResult={(value) => { take(value); setScanning(false); }} />
             ) : (
               <textarea
                 aria-label="Their contact card"
@@ -4532,7 +4532,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
         )}
         {mode === "scan" && (
           <Fade instantExit key={`scan-${scanVisit.current}`} className="flex min-h-0 flex-1 flex-col">
-            <Scanner close={!closeRef && <FlatClose label="Close scanner" onClick={() => go(scanFrom.current)} />} onResult={(value) => resolve(value, { scanned: true })} instruction="Point the camera at a payment QR" active={present} />
+            <Scanner entryPoint="send" close={!closeRef && <FlatClose label="Close scanner" onClick={() => go(scanFrom.current)} />} onResult={(value) => resolve(value, { scanned: true })} instruction="Point the camera at a payment QR" active={present} />
           </Fade>
         )}
         {mode === "link" && (

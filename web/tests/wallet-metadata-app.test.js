@@ -2985,7 +2985,7 @@ test("real App: a contact card's link opens Add contact as a step the browser's 
   } finally { await app.close(); window.history.replaceState(null, "", "/"); }
 });
 
-test("real App: Add contact and Send share the initial camera request and permit explicit retry", async () => {
+test("real App: Add contact and Send each request the camera on first entry and wait for a tap afterward", async () => {
   const requests = [];
   const app = await harness({
     initiallyActive: "wallet-a",
@@ -3009,14 +3009,22 @@ test("real App: Add contact and Send share the initial camera request and permit
     assert.match(app.host.querySelector('[aria-label="QR scanner"] [role="alert"]').textContent, /site's browser settings/i);
     await app.click("Dismiss");
     assert.ok(app.button("Click to scan"));
+    await app.click(app.host.querySelector('[aria-label="Contact card input"] input[aria-label="Paste"]'));
+    await app.click(scan);
+    assert.ok(app.button("Click to scan"));
+    assert.deepEqual(requests, ["environment", true], "returning to Add contact's scanner does not ask again");
     await app.click("Close contact details");
     await app.click("Home");
     await app.click("Send");
     await app.click("Scan");
+    assert.deepEqual(requests, ["environment", true, "environment"], "Send makes its own initial request without retrying a denial");
+    assert.ok(app.button("Try again"));
+    await app.click("Close Send");
+    await app.click("Scan");
     assert.ok(app.button("Click to scan"));
-    assert.deepEqual(requests, ["environment", true], "Send waits for a tap after Add contact requested access");
+    assert.equal(requests.length, 3, "returning to Send's scanner does not ask again");
     await app.click("Click to scan");
-    assert.deepEqual(requests, ["environment", true, "environment"], "denial does not trigger a fallback");
+    assert.deepEqual(requests, ["environment", true, "environment", "environment"], "an explicit retry is a single attempt");
     assert.ok(app.button("Try again"));
   } finally { await app.close(); }
 });
