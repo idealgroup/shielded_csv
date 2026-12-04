@@ -12,6 +12,44 @@ that send nothing must not be able to hold them all. Both of the faucet's
 listeners do the same, but for its `POST /redeem`, which may wait two minutes
 for a payout to land and is answered `503` after three.
 
+Every service, the faucet's included, rate-limits each caller (an address,
+an IPv6 address by its `/64`; behind the node's own Caddy the last
+`X-Forwarded-For` address) and answers `429` with `Retry-After` when a
+request would exceed one of its budgets, before any work is done for it
+(`crates/node/src/limit.rs`):
+
+| Budget | Burst | Refilled |
+|---|---|---|
+| Unsigned reads (`GET`, `HEAD`, `OPTIONS`, the names service's `POST /names/key`) | 400 | 100/s |
+| Range and consistency proofs | 20 | 4/s |
+| Signed courier reads and deletes | 200 | 30/s |
+| Mailboxes in `POST /list` | 512 | 64/s |
+| `POST /tx` | 20 | 2/s |
+| Other writes (courier posts, backups, bridge, faucet and its sign-ins' `GET`s and `HEAD`s) | 30 | 2/s |
+| Bytes stored at the courier (at least 4 KiB a post) | 32 MiB | 32 MiB/hour |
+| Posts to one mailbox | 8 | 1 per 5 s |
+| Posts to one mailbox, daily | 32 | 32 a day |
+
+A request is charged before it is served, so a refused one has spent its
+budgets as far as the one that refused it (a post refused for its mailbox
+has spent a write and its bytes), and a request whose budget is spent
+waits for its refill, whatever the courier would have answered. A body
+without a length (chunked) is charged as the largest its endpoint accepts:
+512 KiB for a courier post, 1 MiB and 96 bytes for a backup. `OPTIONS`
+counts as an unsigned read, and the `Authorization: Mailbox` header moves
+only a `GET` or `DELETE` to signed reads.
+
+A wallet treats a `429` from the publisher as it does `429 backlogged`:
+resend later. A courier delivery refused with `429` or `507 mailbox full`
+is retried by the wallet's automatic delivery passes after a backoff, 15 s
+doubling to an hour. The budgets are per address, so they bound what one
+address can do and not what many can. Not limited: processes on the node's
+host, whether they reach a service on loopback without `X-Forwarded-For`
+(through any local proxy that does not set it, too) or through the public
+proxy from the host's own outbound address exactly (the faucet delivers
+through the courier's public URL; a host behind NAT appears as its NAT's
+address and is limited, the faucet's deliveries with it).
+
 The vRPC's and the archive's inclusion, range and consistency proofs are made
 off the request-serving threads. Range and consistency proofs are made at
 most four at a time across the node: a range from an old root is as long as

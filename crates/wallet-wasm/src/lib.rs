@@ -850,6 +850,14 @@ struct TransferView {
     /// the keyfile and the backup, so it labels the payment after a reload
     /// or a restore from a backup.
     tip_via: Option<TipViaView>,
+    /// For a sent payment, whether its last courier delivery this session
+    /// was refused because the recipient's mailbox was full, and whether the
+    /// automatic deliveries are backing off from it (`WalletService::
+    /// mailbox_full`, `delivery_due`). Only in `history()`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mailbox_full: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delivery_deferred: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -926,6 +934,8 @@ impl From<&Transfer> for TransferView {
             lightning: None,
             tip: t.tip.clone(),
             tip_via: None,
+            mailbox_full: None,
+            delivery_deferred: None,
         }
     }
 }
@@ -1729,6 +1739,8 @@ impl GlassWallet {
                     .find(|p| p.payment == Some(t.id))
                     .map(LightningView::new),
                 tip_via,
+                mailbox_full: Some(service.mailbox_full(t.id)),
+                delivery_deferred: Some(!service.delivery_due(t.id)),
                 ..t.into()
             })
             .collect();
@@ -3669,8 +3681,14 @@ impl GlassWallet {
     /// Receive coins from the sender's sealed `handoff`, or — without
     /// one — every new proof in this wallet's courier mailboxes. A bare coin
     /// code is refused. Returns `{ received: [{ amount, balance,
-    /// ledger_state, transfer, from? }], rejected, deferred, unreachable }`, `from` the
-    /// contact whose card key authenticated a coin credited at once. Pulling
+    /// ledger_state, transfer, from? }], rejected, deferred, unreachable,
+    /// partial: [{ courier, listed, fetched }], pulled }`, `from` the contact whose
+    /// card key authenticated a coin credited at once; `partial` the
+    /// couriers whose pull stopped before their last mailbox (a rate limit,
+    /// say), continued by the next pull, with how many mailboxes this one
+    /// listed and worked through and how many entries it fetched; `pulled`
+    /// the couriers this pull pulled (only the unfinished ones, for a pull
+    /// going on with them). Pulling
     /// also sends the contact updates that are due, and refreshes
     /// `requests` and `introductions`.
     pub async fn receive(&self, handoff: Option<String>) -> Result<JsValue, JsValue> {
@@ -3696,6 +3714,14 @@ impl GlassWallet {
             rejected: usize,
             deferred: usize,
             unreachable: Vec<String>,
+            partial: Vec<PartialView>,
+            pulled: Vec<String>,
+        }
+        #[derive(Serialize)]
+        struct PartialView {
+            courier: String,
+            listed: usize,
+            fetched: usize,
         }
         to_js(&View {
             received: receipts
@@ -3712,6 +3738,16 @@ impl GlassWallet {
             rejected: receipts.rejected,
             deferred: receipts.deferred,
             unreachable: receipts.unreachable,
+            partial: receipts
+                .partial
+                .into_iter()
+                .map(|p| PartialView {
+                    courier: p.courier,
+                    listed: p.listed,
+                    fetched: p.fetched,
+                })
+                .collect(),
+            pulled: receipts.pulled,
         })
     }
 

@@ -3,7 +3,7 @@
 # checks that every file the courier held before the kill is still there,
 # unchanged, that no half-written file is left, and that it serves again.
 #
-#   load/restart.sh          needs k6 on PATH: nix-shell -p k6
+#   load/restart.sh          needs k6 on PATH: nix develop
 #
 # Environment as load/profile.sh: GLASS, RUN_DIR, DATA.
 set -euo pipefail
@@ -12,8 +12,13 @@ source "$here/ready.sh"
 GLASS=${GLASS:-${CARGO_TARGET_DIR:-$(dirname "$here")/target}/release/glass}
 RUN_DIR=${RUN_DIR:-$here/runs/restart-$(date +%Y%m%d-%H%M%S)}
 export DATA=${DATA:-$here/runs/data}
-mkdir -p "$RUN_DIR" && cd "$RUN_DIR"
+mkdir -p "$RUN_DIR" "$DATA"
+DATA=$(cd "$DATA" && pwd)
+cd "$RUN_DIR"
 cp "$here/node.toml" .
+# The courier's signed reads in signed.json are good for minutes: sign them now.
+(cd "$(dirname "$here")" && cargo run -q --release --locked -p glass-cli --example load_data -- \
+  --reuse --config "$RUN_DIR/node.toml" "$DATA")
 k6=(k6 run -q --no-usage-report -e MODE=steady)
 
 start() {

@@ -157,7 +157,9 @@ export function createWalletDriver({
     // Refresh publications without asking for the wallet's next nullifier.
     await step(() => w.refresh_publications()).catch(() => {});
     const history = await step(() => w.history());
-    for (const t of history.filter((t) => t.direction === "sent" && t.confirmation === "confirmed" && !t.proof_delivered && t.courier)) {
+    // A payment whose courier refused it for a full mailbox or a rate limit
+    // waits out the wallet's backoff (`delivery_deferred`).
+    for (const t of history.filter((t) => t.direction === "sent" && t.confirmation === "confirmed" && !t.proof_delivered && t.courier && !t.delivery_deferred)) {
       try {
         await step(() => w.deliver(BigInt(t.id), { courier: t.courier }));
       } catch {

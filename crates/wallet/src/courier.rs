@@ -107,6 +107,20 @@ impl std::fmt::Display for ClientError {
     }
 }
 impl std::error::Error for ClientError {}
+impl ClientError {
+    /// Whether the courier refused a post because the mailbox holds all the
+    /// entries it takes (`507 mailbox full`) until its owner reads them or
+    /// they expire.
+    pub fn is_mailbox_full(&self) -> bool {
+        matches!(self, Self::Rejected { status: 507, message } if message.starts_with("mailbox full"))
+    }
+
+    /// Whether the courier refused the request because this address sent it
+    /// too many (`429`); it says when to ask again in `Retry-After`.
+    pub fn is_rate_limited(&self) -> bool {
+        matches!(self, Self::Rejected { status: 429, .. })
+    }
+}
 impl From<TransportError> for ClientError {
     fn from(e: TransportError) -> Self {
         Self::Http(e)
@@ -271,36 +285,54 @@ impl CourierClient {
     }
 
     /// The entries in each of `mailboxes`, oldest first, in order: one
-    /// request per [`LISTS_PER_REQUEST`] mailboxes, each listing sealed by the courier to its
-    /// address's mailbox key.
-    pub async fn list(&self, mailboxes: &[Mailbox]) -> Result<Vec<Vec<Entry>>, ClientError> {
+    /// request per [`LISTS_PER_REQUEST`] mailboxes, each listing sealed by
+    /// the courier to its address's mailbox key. A request that fails (a
+    /// `429` once this address has listed its budget of mailboxes, say)
+    /// ends the listing: the lists of the mailboxes before it come back
+    /// with the error, so a caller acts on what was listed and asks again
+    /// from the first mailbox left unlisted. `None` when every mailbox was
+    /// listed.
+    pub async fn list(&self, mailboxes: &[Mailbox]) -> (Vec<Vec<Entry>>, Option<ClientError>) {
         let mut lists = Vec::with_capacity(mailboxes.len());
         for chunk in mailboxes.chunks(LISTS_PER_REQUEST) {
-            let response = self
-                .signed("POST", "/list", |t, target| {
-                    let message = mailbox_message(&self.url.origin, "POST", target, t);
-                    let mut request = t.to_be_bytes().to_vec();
-                    for mailbox in chunk {
-                        request.extend_from_slice(&mailbox.opening.to_bytes());
-                        request.extend_from_slice(&sign(&mailbox.key, &message).0.serialize());
-                    }
-                    (None, request)
-                })
-                .await?;
-            #[derive(Deserialize)]
-            struct Listed {
-                lists: Vec<String>,
-            }
-            let listed: Listed =
-                serde_json::from_slice(&body(response)?).map_err(|_| ClientError::Malformed)?;
-            if listed.lists.len() != chunk.len() {
-                return Err(ClientError::Malformed);
-            }
-            for (mailbox, sealed) in chunk.iter().zip(listed.lists) {
-                lists.push(self.open_list(mailbox, &sealed)?);
+            if let Err(e) = self.list_chunk(chunk, &mut lists).await {
+                return (lists, Some(e));
             }
         }
-        Ok(lists)
+        (lists, None)
+    }
+
+    /// List the mailboxes of one request, pushing each opened list to
+    /// `lists` in order: on a list that does not open, those before it.
+    async fn list_chunk(
+        &self,
+        chunk: &[Mailbox],
+        lists: &mut Vec<Vec<Entry>>,
+    ) -> Result<(), ClientError> {
+        let response = self
+            .signed("POST", "/list", |t, target| {
+                let message = mailbox_message(&self.url.origin, "POST", target, t);
+                let mut request = t.to_be_bytes().to_vec();
+                for mailbox in chunk {
+                    request.extend_from_slice(&mailbox.opening.to_bytes());
+                    request.extend_from_slice(&sign(&mailbox.key, &message).0.serialize());
+                }
+                (None, request)
+            })
+            .await?;
+        #[derive(Deserialize)]
+        struct Listed {
+            lists: Vec<String>,
+        }
+        let listed: Listed =
+            serde_json::from_slice(&body(response)?).map_err(|_| ClientError::Malformed)?;
+        if listed.lists.len() != chunk.len() {
+            return Err(ClientError::Malformed);
+        }
+        for (mailbox, sealed) in chunk.iter().zip(listed.lists) {
+            lists.push(self.open_list(mailbox, &sealed)?);
+        }
+        Ok(())
     }
 
     fn open_list(&self, mailbox: &Mailbox, sealed: &str) -> Result<Vec<Entry>, ClientError> {
@@ -461,6 +493,17 @@ mod tests {
         CourierClient::with_transport(url, ReqwestTransport::shared(), Chain::Local.hrp()).unwrap()
     }
 
+    /// Every list of `mailboxes`, or the error that stopped the listing.
+    async fn list_all(
+        client: &CourierClient,
+        mailboxes: &[Mailbox],
+    ) -> Result<Vec<Vec<Entry>>, ClientError> {
+        match client.list(mailboxes).await {
+            (lists, None) => Ok(lists),
+            (_, Some(e)) => Err(e),
+        }
+    }
+
     /// A refusal keeps a short prefix of the body, without control
     /// characters (a terminal escape, say).
     #[test]
@@ -503,7 +546,7 @@ mod tests {
         // Each seal draws a fresh ephemeral key, so a repeat is another entry.
         let second = client.send(&owner.opening, None, &message).await.unwrap();
         assert_ne!(second.id, delivered.id);
-        let lists = client.list(&[owner, other]).await.unwrap();
+        let lists = list_all(&client, &[owner, other]).await.unwrap();
         assert_eq!(lists.len(), 2);
         assert_eq!(lists[0].len(), 2);
         assert!(lists[1].is_empty());
@@ -531,7 +574,7 @@ mod tests {
             key: other.key,
         };
         for refused in [
-            client.list(&[forger]).await.map(|_| ()),
+            list_all(&client, &[forger]).await.map(|_| ()),
             client.fetch(&forger, &delivered.id).await.map(|_| ()),
             client.delete(&forger, &delivered.id).await,
         ] {
@@ -540,12 +583,12 @@ mod tests {
                 Err(ClientError::Rejected { status: 401, .. })
             ));
         }
-        assert_eq!(client.list(&[owner]).await.unwrap()[0].len(), 2);
+        assert_eq!(list_all(&client, &[owner]).await.unwrap()[0].len(), 2);
 
         client.delete(&owner, &delivered.id).await.unwrap();
         client.delete(&owner, &delivered.id).await.unwrap();
         assert_eq!(client.fetch(&owner, &delivered.id).await.unwrap(), None);
-        assert_eq!(client.list(&[owner]).await.unwrap()[0].len(), 1);
+        assert_eq!(list_all(&client, &[owner]).await.unwrap()[0].len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -567,7 +610,7 @@ mod tests {
             }
         }
         let url = glass_node::testing::spawn_courier(store).await;
-        let lists = client(&url).list(&mailboxes).await.unwrap();
+        let lists = list_all(&client(&url), &mailboxes).await.unwrap();
         assert!(lists.iter().all(|list| list.len() == 64));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -593,7 +636,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let lists = client.list(&mailboxes).await.unwrap();
+        let lists = list_all(&client, &mailboxes).await.unwrap();
         assert_eq!(lists.len(), count);
         let holding: Vec<_> = (0..count).filter(|&i| !lists[i].is_empty()).collect();
         // The cycle repeats a mailbox, so it is listed wherever it appears.
@@ -603,6 +646,122 @@ mod tests {
                 .iter()
                 .all(|&i| mailboxes[i].mailbox() == last.mailbox())
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A courier that answers `429` to the first batch listing naming the
+    /// mailbox opening `refused`, and passes every other request on.
+    struct RefusesListing {
+        inner: SharedTransport,
+        refused: Vec<u8>,
+        /// Whether it has refused, and the listings asked for since.
+        refusal: std::sync::Mutex<Option<usize>>,
+    }
+
+    impl crate::transport::Transport for RefusesListing {
+        fn request<'a>(
+            &'a self,
+            method: &'static str,
+            url: &'a str,
+            authorization: Option<String>,
+            body: Vec<u8>,
+            max_body: usize,
+        ) -> crate::transport::BoxFuture<'a, Result<Response, TransportError>> {
+            if method == "POST" && url.ends_with("/list") {
+                let mut refusal = self.refusal.lock().unwrap();
+                match refusal.as_mut() {
+                    Some(since) => *since += 1,
+                    None if body.windows(self.refused.len()).any(|w| w == self.refused) => {
+                        *refusal = Some(0);
+                        return Box::pin(async {
+                            Ok(Response {
+                                status: 429,
+                                body: b"too many mailboxes listed".to_vec(),
+                                date: None,
+                            })
+                        });
+                    }
+                    None => {}
+                }
+            }
+            self.inner
+                .request(method, url, authorization, body, max_body)
+        }
+
+        fn get<'a>(
+            &'a self,
+            url: &'a str,
+            max_body: usize,
+        ) -> crate::transport::BoxFuture<'a, Result<Response, TransportError>> {
+            self.inner.get(url, max_body)
+        }
+
+        fn post<'a>(
+            &'a self,
+            url: &'a str,
+            content_type: &'static str,
+            body: Vec<u8>,
+            max_body: usize,
+        ) -> crate::transport::BoxFuture<'a, Result<Response, TransportError>> {
+            self.inner.post(url, content_type, body, max_body)
+        }
+
+        fn put<'a>(
+            &'a self,
+            url: &'a str,
+            content_type: &'static str,
+            body: Vec<u8>,
+            max_body: usize,
+        ) -> crate::transport::BoxFuture<'a, Result<Response, TransportError>> {
+            self.inner.put(url, content_type, body, max_body)
+        }
+    }
+
+    /// A batch refused for a rate limit ends the listing, but the lists of
+    /// the batches before it come back with the refusal; the mailboxes from
+    /// the refused batch on are listed by asking again.
+    #[tokio::test]
+    async fn a_refused_batch_keeps_the_lists_before_it() {
+        let (store, dir) = courier();
+        let url = glass_node::testing::spawn_courier(store).await;
+        let count = 3 * LISTS_PER_REQUEST + 5;
+        let mailboxes: Vec<_> = (0..count as u8).map(mailbox).collect();
+        // One entry in the first batch, one in the second, one in the
+        // refused third.
+        let holding = [1, LISTS_PER_REQUEST + 1, 2 * LISTS_PER_REQUEST + 1];
+        for &i in &holding {
+            client(&url)
+                .send(
+                    &mailboxes[i].opening,
+                    None,
+                    &CourierMessage::Handoff {
+                        handoff: handoff_to(&mailboxes[i]),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let transport = Arc::new(RefusesListing {
+            inner: ReqwestTransport::shared(),
+            refused: mailboxes[2 * LISTS_PER_REQUEST].opening.to_bytes().to_vec(),
+            refusal: Default::default(),
+        });
+        let refusing =
+            CourierClient::with_transport(&url, transport.clone(), Chain::Local.hrp()).unwrap();
+        let (lists, error) = refusing.list(&mailboxes).await;
+        assert!(error.is_some_and(|e| e.is_rate_limited()));
+        assert_eq!(lists.len(), 2 * LISTS_PER_REQUEST);
+        let held: Vec<_> = (0..lists.len()).filter(|&i| !lists[i].is_empty()).collect();
+        assert_eq!(held, holding[..2]);
+        // The refusal stopped the listing: nothing was asked after it.
+        assert_eq!(*transport.refusal.lock().unwrap(), Some(0));
+
+        let rest = list_all(&refusing, &mailboxes[lists.len()..])
+            .await
+            .unwrap();
+        assert_eq!(rest.len(), count - 2 * LISTS_PER_REQUEST);
+        let held: Vec<_> = (0..rest.len()).filter(|&i| !rest[i].is_empty()).collect();
+        assert_eq!(held, [1]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -624,7 +783,7 @@ mod tests {
         };
         let client = client(&url).with_clock(Some(clock), skew.clone());
         let owner = mailbox(1);
-        assert!(client.list(&[owner]).await.unwrap()[0].is_empty());
+        assert!(list_all(&client, &[owner]).await.unwrap()[0].is_empty());
         let learned = skew.load(Ordering::SeqCst);
         assert!(
             (3 * 3600 - 2..=3 * 3600 + 2).contains(&learned),

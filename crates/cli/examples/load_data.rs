@@ -1,18 +1,28 @@
 //! Seeded request data for the k6 load scripts in `load/`: valid signed sigils
-//! for `POST /tx`, signed backup uploads for `PUT /backup/{key}`, and the
-//! shared backup content they sign.
+//! for `POST /tx`, signed backup uploads for `PUT /backup/{key}`, the shared
+//! content they sign, and the courier's signed reads.
 //!
 //! ```sh
-//! cargo run --release -p glass-cli --example load_data -- [--config node.toml] [--reuse] [--origin URL] <out-dir> [sigils] [cas-keys] [cas-steps] [fill-keys] [seed]
+//! cargo run --release -p glass-cli --example load_data -- [--config node.toml] [--reuse] [--mailboxes N] <out-dir> [sigils] [cas-keys] [cas-steps] [fill-keys] [seed]
 //! ```
 //!
 //! Writes `sigils.json` (`[[nullifier, transaction]]`), `cas.json` (`[[key,
 //! step, previous, signature, length]]`, each key's chain of uploads in order),
 //! `fill.json` (`[[key, signature, length]]`, a first upload each) and
-//! `content.bin`, all hex. Each upload is signed for the courier at `origin`
-//! (default `http://localhost:18080`, `load/profile.sh`'s node). A backup is the first `length` bytes of
+//! `content.bin`, all hex. Each upload is signed for the courier at the
+//! config's `[courier] url`. A backup is the first `length` bytes of
 //! `content.bin`; its upload body is `previous ‖ signature ‖ backup`. The sigils are anchored at the genesis root, so a node accepts
 //! them until `A` blocks have passed.
+//!
+//! Every run, `--reuse` or not, also writes `signed.json`: the courier's
+//! signed reads, which k6 cannot make (BIP340), dated [`READ_AHEAD`] seconds
+//! ahead so they verify from a minute before the run to nine minutes after.
+//! `mailboxes`: `[mailbox, opening, list authorization]` then, for each of
+//! [`SEEDED`] entries, `[offset, id, fetch authorization]` flattened: the
+//! entry is the [`ENTRY_BYTES`] of `content.bin` at `offset`, which the
+//! scripts post before reading. `hot`: one more mailbox with its list
+//! authorization, new each run. `cas` and `fill`: the `GET /backup/{key}`
+//! authorization of each CAS and fill key, in their files' order.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -21,9 +31,10 @@ use std::path::PathBuf;
 use clap::Parser;
 use glass_cli::wallet::NetworkArgs;
 use glass_core::backup::{backup_digest, sign_backup};
+use glass_core::courier::{PublicUrl, authorization, mailbox_message, sign};
 use glass_core::hash::{Untagged, ZERO_DIGEST, hash};
 use glass_core::ledger::StateRoot;
-use glass_core::resource::id::IDSeed;
+use glass_core::resource::id::{IDSeed, MailboxOpening, PrivateKey};
 use glass_core::testing::sigil_anchored;
 use glass_core::transaction::{Transaction, TxProof};
 use glass_node::config::Config;
@@ -31,6 +42,12 @@ use glass_node::config::Config;
 const CONTENT_BYTES: usize = 1024 * 1024;
 /// Backup sizes of the fill keys, cycled: 4 KiB, 32 KiB, 256 KiB, 1 MiB.
 const FILL_SIZES: [usize; 4] = [4 << 10, 32 << 10, 256 << 10, CONTENT_BYTES];
+/// Known entries per courier mailbox, which the scripts post and fetch.
+const SEEDED: u64 = 2;
+const ENTRY_BYTES: usize = 1024;
+/// How far ahead of now the signed reads are dated; the courier takes a
+/// time within 300 s of its clock.
+const READ_AHEAD: u64 = 240;
 
 #[derive(Parser)]
 struct Args {
@@ -47,13 +64,13 @@ struct Args {
     seed: u64,
     #[arg(long, default_value = "load/node.toml")]
     config: PathBuf,
-    /// Reuse a complete dataset with the same genesis root, counts, and seed.
+    /// Reuse a complete dataset with the same genesis root, counts, seed and
+    /// courier URL.
     #[arg(long)]
     reuse: bool,
-    /// The origin of the courier the backups are uploaded to, which each
-    /// upload's signature covers.
-    #[arg(long, default_value = "http://localhost:18080")]
-    origin: String,
+    /// Courier mailboxes in `signed.json`.
+    #[arg(long, default_value_t = 500)]
+    mailboxes: u64,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -70,9 +87,18 @@ fn generate(args: Args) -> anyhow::Result<()> {
         seed,
         config,
         reuse,
-        origin,
+        mailboxes,
     } = args;
-    let network = NetworkArgs::default().network(&Config::load(Some(&config))?)?;
+    let file = Config::load(Some(&config))?;
+    let courier = file.courier.url.clone().unwrap_or_else(|| {
+        format!(
+            "http://{}",
+            file.courier.addr.as_deref().unwrap_or("127.0.0.1:8110")
+        )
+    });
+    let courier = PublicUrl::parse(&courier).map_err(anyhow::Error::msg)?;
+    let origin = &courier.origin;
+    let network = NetworkArgs::default().network(&file)?;
     network.consensus.check_bounds()?;
     network.require_identity()?;
     let genesis = StateRoot::of(&network.genesis());
@@ -85,19 +111,50 @@ fn generate(args: Args) -> anyhow::Result<()> {
     lock.lock()?;
     let stamp = out.join("genesis");
     let expected = format!(
-        "genesis={}\nsigils={sigils}\ncas_keys={cas_keys}\ncas_steps={cas_steps}\nfill_keys={fill_keys}\nseed={seed}\n",
+        "genesis={}\nsigils={sigils}\ncas_keys={cas_keys}\ncas_steps={cas_steps}\nfill_keys={fill_keys}\nseed={seed}\norigin={origin}\n",
         hex::encode(genesis.digest())
     );
-    if reuse
+    // A key's seed is its place under the run's seed.
+    let key_of = |n: u64| {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&seed.to_le_bytes());
+        bytes[8..16].copy_from_slice(&n.to_le_bytes());
+        IDSeed(bytes)
+    };
+    if !(reuse
         && fs::read_to_string(&stamp).ok().as_deref() == Some(expected.as_str())
         && ["content.bin", "sigils.json", "cas.json", "fill.json"]
             .iter()
-            .all(|name| out.join(name).is_file())
+            .all(|name| out.join(name).is_file()))
     {
-        return Ok(());
+        fixtures(
+            &out,
+            &stamp,
+            &expected,
+            origin,
+            genesis,
+            seed,
+            [sigils, cas_keys, cas_steps, fill_keys],
+            key_of,
+        )?;
     }
+    signed_reads(&out, &courier, seed, mailboxes, cas_keys, fill_keys, key_of)
+}
+
+/// The files `--reuse` keeps: content, sigils and backup uploads.
+#[allow(clippy::too_many_arguments)]
+fn fixtures(
+    out: &std::path::Path,
+    stamp: &std::path::Path,
+    expected: &str,
+    origin: &str,
+    genesis: glass_core::ledger::StateRoot,
+    seed: u64,
+    [sigils, cas_keys, cas_steps, fill_keys]: [u64; 4],
+    key_of: impl Fn(u64) -> IDSeed,
+) -> anyhow::Result<()> {
     if stamp.exists() {
-        fs::remove_file(&stamp)?;
+        fs::remove_file(stamp)?;
     }
 
     // Hash-expanded from the seed, so equal seeds give equal files.
@@ -122,22 +179,15 @@ fn generate(args: Args) -> anyhow::Result<()> {
     }
     fs::write(out.join("sigils.json"), json + "]")?;
 
-    // A key's seed is its place under the run's seed.
-    let key_of = |n: u64| {
-        let mut bytes = [0u8; 32];
-        bytes[..8].copy_from_slice(&seed.to_le_bytes());
-        bytes[8..16].copy_from_slice(&n.to_le_bytes());
-        IDSeed(bytes).backup_key()
-    };
     // One row per upload, so a k6 script reads one at a time.
     let mut cas = Vec::new();
     for k in 0..cas_keys {
-        let key = key_of(k);
+        let key = key_of(k).backup_key();
         let mut previous = ZERO_DIGEST;
         for s in 0..cas_steps as usize {
             // Each step is a different length, so a different hash.
             let backup = &content[..8192 + s];
-            let signature = sign_backup(&key, &origin, &previous, backup);
+            let signature = sign_backup(&key, origin, &previous, backup);
             cas.push(format!(
                 "[\"{}\",{s},\"{}\",\"{}\",{}]",
                 hex::encode(key.derive_pubkey().to_bytes()),
@@ -151,9 +201,9 @@ fn generate(args: Args) -> anyhow::Result<()> {
     fs::write(out.join("cas.json"), format!("[{}]", cas.join(",")))?;
     let fill: Vec<String> = (0..fill_keys)
         .map(|n| {
-            let key = key_of(1 << 32 | n);
+            let key = key_of(1 << 32 | n).backup_key();
             let backup = &content[..FILL_SIZES[n as usize % FILL_SIZES.len()]];
-            let signature = sign_backup(&key, &origin, &ZERO_DIGEST, backup);
+            let signature = sign_backup(&key, origin, &ZERO_DIGEST, backup);
             format!(
                 "[\"{}\",\"{}\",{}]",
                 hex::encode(key.derive_pubkey().to_bytes()),
@@ -164,6 +214,79 @@ fn generate(args: Args) -> anyhow::Result<()> {
         .collect();
     fs::write(out.join("fill.json"), format!("[{}]", fill.join(",")))?;
     fs::write(stamp, expected)?;
+    Ok(())
+}
+
+/// `signed.json`: the courier reads, signed now for the next minutes.
+fn signed_reads(
+    out: &std::path::Path,
+    courier: &PublicUrl,
+    seed: u64,
+    mailboxes: u64,
+    cas_keys: u64,
+    fill_keys: u64,
+    key_of: impl Fn(u64) -> IDSeed,
+) -> anyhow::Result<()> {
+    let content = fs::read(out.join("content.bin"))?;
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs()
+        + READ_AHEAD;
+    let auth = |key: &PrivateKey, subject: &[u8], route: &str| {
+        let target = format!("{}{route}", courier.prefix);
+        let message = mailbox_message(&courier.origin, "GET", &target, t);
+        authorization(subject, t, &sign(key, &message))
+    };
+    // A mailbox's key, and its row up to the list authorization.
+    let mailbox = |key: &PrivateKey, binding| {
+        let opening = MailboxOpening {
+            key: key.derive_pubkey(),
+            binding,
+        };
+        let id = hex::encode(opening.mailbox().0);
+        let list = auth(key, &opening.to_bytes(), &format!("/{id}"));
+        (
+            opening,
+            vec![id.clone(), hex::encode(opening.to_bytes()), list],
+        )
+    };
+    let rows: Vec<Vec<String>> = (0..mailboxes)
+        .map(|n| {
+            let key = key_of(2 << 32 | n).mailbox_key(0);
+            let (opening, mut row) = mailbox(
+                &key,
+                hash(Untagged, &[&[seed, n].map(u64::to_le_bytes).concat()]),
+            );
+            for e in 0..SEEDED {
+                let offset =
+                    ((n * SEEDED + e) as usize * ENTRY_BYTES) % (content.len() - ENTRY_BYTES);
+                let id = hex::encode(hash(Untagged, &[&content[offset..offset + ENTRY_BYTES]]));
+                let fetch = auth(&key, &opening.to_bytes(), &format!("/{}/{id}", row[0]));
+                row.extend([offset.to_string(), id, fetch]);
+            }
+            row
+        })
+        .collect();
+    // A new hot mailbox each run, so a node can take the hot test again.
+    let (_, hot) = mailbox(
+        &key_of(3 << 32).mailbox_key(0),
+        hash(Untagged, &[&t.to_le_bytes()]),
+    );
+    let backup_reads = |keys: &mut dyn Iterator<Item = u64>| -> Vec<String> {
+        keys.map(|n| {
+            let key = key_of(n).backup_key();
+            let public = key.derive_pubkey().to_bytes();
+            auth(&key, &public, &format!("/backup/{}", hex::encode(public)))
+        })
+        .collect()
+    };
+    let json = serde_json::json!({
+        "mailboxes": rows,
+        "hot": hot,
+        "cas": backup_reads(&mut (0..cas_keys)),
+        "fill": backup_reads(&mut (0..fill_keys).map(|n| 1 << 32 | n)),
+    });
+    fs::write(out.join("signed.json"), serde_json::to_vec(&json)?)?;
     Ok(())
 }
 
@@ -187,7 +310,7 @@ mod tests {
                 seed,
                 config: config.clone(),
                 reuse: true,
-                origin: "http://localhost:18080".into(),
+                mailboxes: 1,
             })
             .unwrap();
         };
@@ -245,7 +368,7 @@ mod tests {
                 seed: 1,
                 config: config.clone(),
                 reuse: true,
-                origin: "http://localhost:18080".into(),
+                mailboxes: 1,
             })
             .unwrap();
             let rows: Vec<[String; 2]> =

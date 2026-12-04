@@ -288,18 +288,20 @@ impl Caller {
 
     /// The caller of a request from `peer` with `headers`.
     pub fn of(peer: Option<SocketAddr>, headers: &HeaderMap) -> Self {
-        let Some(peer) = peer else {
-            return Self::UNKNOWN;
-        };
+        peer.map_or(Self::UNKNOWN, |peer| Self::at(Self::address(peer, headers)))
+    }
+
+    /// The address a request from `peer` with `headers` came from, whole.
+    pub(crate) fn address(peer: SocketAddr, headers: &HeaderMap) -> IpAddr {
         let peer = peer.ip().to_canonical();
         let forwarded = || {
             let last = headers.get_all("x-forwarded-for").iter().next_back()?;
             last.to_str().ok()?.rsplit(',').next()?.trim().parse().ok()
         };
-        Self::at(match peer.is_loopback() {
-            true => forwarded().unwrap_or(peer),
+        match peer.is_loopback() {
+            true => forwarded().map_or(peer, |a: IpAddr| a.to_canonical()),
             false => peer,
-        })
+        }
     }
 }
 
@@ -326,6 +328,7 @@ pub(crate) async fn serve_with(
     app: Router,
     header_timeout: Duration,
 ) -> io::Result<()> {
+    let app = app.layer(axum::middleware::from_fn(crate::limit::limit));
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(accepted) => accepted,

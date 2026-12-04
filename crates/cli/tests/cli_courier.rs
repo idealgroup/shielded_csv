@@ -407,6 +407,210 @@ async fn courier_delivery_and_receive_through_the_binary() {
     std::fs::remove_dir_all(nodes.courier_dir).unwrap();
 }
 
+/// A `429`, the courier's answer to an address past its budget.
+fn rate_limited(refused: bool) -> Option<axum::http::StatusCode> {
+    refused.then_some(axum::http::StatusCode::TOO_MANY_REQUESTS)
+}
+
+/// Bob, with 41 addresses (more than one listing request names, 32), paid by
+/// Alice through the binary on the addresses and amounts of `payments`, at
+/// a courier over the nodes' store that answers the `/list` requests
+/// `refuse` picks by their number (from 0) with the status it gives (a
+/// `429`, say). Returns Bob's
+/// keyfile, the flags that pull from that courier, and its `/list` count.
+async fn bob_paid_behind_a_limit(
+    nodes: &mut Nodes,
+    dir: &Path,
+    payments: &[(u32, u64)],
+    refuse: impl Fn(usize) -> Option<axum::http::StatusCode> + Clone + Send + Sync + 'static,
+) -> (PathBuf, Vec<String>, Arc<AtomicUsize>) {
+    let (alice_key, bob_key) = (dir.join("alice.bin"), dir.join("bob.bin"));
+    let lists = Arc::new(AtomicUsize::new(0));
+    let counted = lists.clone();
+    let limited = glass_node::testing::spawn_courier_with(nodes.courier.clone(), |router| {
+        router.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let refused = (req.method() == axum::http::Method::POST
+                    && req.uri().path() == "/list")
+                    .then(|| refuse(counted.fetch_add(1, Ordering::SeqCst)))
+                    .flatten();
+                async move {
+                    if let Some(status) = refused {
+                        return axum::response::IntoResponse::into_response((
+                            status,
+                            "refused listing",
+                        ));
+                    }
+                    next.run(req).await
+                }
+            },
+        ))
+    })
+    .await;
+    let mut rng: rand::rngs::StdRng = rand::make_rng();
+    let (mut alice, mut bob) = (new_wallet(&mut rng), new_wallet(&mut rng));
+    alice.mint(Value(10)).unwrap();
+    while bob.addresses_issued() < 41 {
+        bob.new_address();
+    }
+    for (path, wallet) in [(&alice_key, &alice), (&bob_key, &bob)] {
+        std::fs::write(path, wallet.to_keyfile()).unwrap();
+    }
+    let flags = nodes.flags();
+    let mut codes = Vec::new();
+    for &(index, amount) in payments {
+        let to = bob
+            .signed_request(
+                glass_wallet::request::Chain::Local,
+                index,
+                Some(limited.clone()),
+                None,
+                None,
+            )
+            .unwrap()
+            .encode()
+            .unwrap();
+        let (ok, out, err) = glass(
+            dir,
+            &alice_key,
+            &flags,
+            &["create-coin", "--to", &to, "--amount", &amount.to_string()],
+        )
+        .await;
+        assert!(ok, "{err}");
+        codes.push(code_from(&out));
+    }
+    if !codes.is_empty() {
+        let (ok, _, err) = glass(dir, &alice_key, &flags, &["publish"]).await;
+        assert!(ok, "{err}");
+        nodes.flush_and_scan().await;
+        let (ok, _, err) = glass(dir, &alice_key, &flags, &["ratchet"]).await;
+        assert!(ok, "{err}");
+    }
+    for code in &codes {
+        let (ok, _, err) = glass(dir, &alice_key, &flags, &["deliver", code]).await;
+        assert!(ok, "{err}");
+        assert!(err.contains("handed over to the courier"), "{err}");
+    }
+    let mut bob_flags = flags;
+    bob_flags[1] = limited;
+    (bob_key, bob_flags, lists)
+}
+
+/// `receive` finishes a listing its courier limits within one run: a first
+/// listing refused for the rate limit is waited out, and so is one refused
+/// partway, the next pull of the same run listing the mailboxes left, so a
+/// payment past the refusal is credited, and printed once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receive_waits_out_a_courier_limiting_its_listing() {
+    let mut nodes = Nodes::spawn().await;
+    let dir = scratch("limited");
+    // The first `/list` request is refused, and the third: the first pull
+    // lists nothing, the second the first 32 mailboxes only. The payment is
+    // to the last address, past the first request.
+    let (bob_key, flags, lists) = bob_paid_behind_a_limit(&mut nodes, &dir, &[(40, 2)], |n| {
+        rate_limited(matches!(n, 0 | 2))
+    })
+    .await;
+    let (ok, out, err) = glass(&dir, &bob_key, &flags, &["receive"]).await;
+    assert!(ok, "{err}");
+    assert_eq!(
+        out.matches("received 2; balance is now 2").count(),
+        1,
+        "{out}"
+    );
+    assert_eq!(err.matches("waiting 4 s").count(), 2, "{err}");
+    assert!(!err.contains("warning"), "{err}");
+    assert_eq!(lists.load(Ordering::SeqCst), 4);
+    assert_eq!(load(&bob_key).balance(), Value(2));
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(nodes.courier_dir).unwrap();
+}
+
+/// `receive` stops pulling a courier that refuses every listing after
+/// three waits that move nothing on, warns that it is unfinished, and says
+/// the pull was incomplete rather than that nothing is new.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receive_stops_waiting_for_a_courier_that_never_lists() {
+    let mut nodes = Nodes::spawn().await;
+    let dir = scratch("stalled");
+    let (bob_key, flags, lists) =
+        bob_paid_behind_a_limit(&mut nodes, &dir, &[], |_| rate_limited(true)).await;
+    let (ok, out, err) = glass(&dir, &bob_key, &flags, &["receive"]).await;
+    assert!(ok, "{err}");
+    // No mailbox was checked: nothing received is not nothing new.
+    assert!(!out.contains("nothing new at the courier"), "{out}");
+    assert!(out.contains("pull incomplete"), "{out}");
+    assert_eq!(err.matches("waiting 4 s").count(), 3, "{err}");
+    assert!(err.contains("kept stopping this wallet's pulls"), "{err}");
+    assert_eq!(lists.load(Ordering::SeqCst), 4);
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(nodes.courier_dir).unwrap();
+}
+
+/// A command that pulls before listing introductions or requests says when
+/// the pull did not check every mailbox: here the courier refuses the first
+/// listing for the rate limit and is down when the run pulls it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn introductions_and_requests_report_an_incomplete_pull() {
+    let mut nodes = Nodes::spawn().await;
+    let dir = scratch("incomplete");
+    let (bob_key, flags, _) = bob_paid_behind_a_limit(&mut nodes, &dir, &[], |n| {
+        Some(match n % 2 {
+            0 => axum::http::StatusCode::TOO_MANY_REQUESTS,
+            _ => axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        })
+    })
+    .await;
+    let (ok, out, err) = glass(&dir, &bob_key, &flags, &["contact", "introductions"]).await;
+    assert!(ok, "{err}");
+    assert!(!out.contains("no introductions waiting"), "{out}");
+    assert!(out.contains("pull incomplete"), "{out}");
+    assert!(err.contains("could not reach courier"), "{err}");
+    let (ok, out, err) = glass(&dir, &bob_key, &flags, &["request", "list"]).await;
+    assert!(ok, "{err}");
+    assert_eq!(out, "no requests waiting");
+    assert!(err.contains("could not reach courier"), "{err}");
+    assert!(err.contains("mailboxes checked only"), "{err}");
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(nodes.courier_dir).unwrap();
+}
+
+/// A pull after a wait that fails (here the keyfile cannot be saved) fails
+/// `receive`, after the credits of the pulls before it were printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receive_fails_on_a_later_pull_after_printing_the_earlier_credits() {
+    let mut nodes = Nodes::spawn().await;
+    let dir = scratch("later-failure");
+    // A directory where a save writes its temporary file: the third `/list`
+    // request, the second pull's, makes every save after it fail.
+    let blocker = dir.join("bob.bin.tmp");
+    let block = blocker.clone();
+    let (bob_key, flags, lists) =
+        bob_paid_behind_a_limit(&mut nodes, &dir, &[(2, 1), (40, 2)], move |n| {
+            if n == 2 {
+                std::fs::create_dir(&block).unwrap();
+            }
+            rate_limited(n == 1)
+        })
+        .await;
+    let (ok, out, err) = glass(&dir, &bob_key, &flags, &["receive"]).await;
+    assert!(!ok, "{out}");
+    assert!(err.contains("Error: keyfile storage"), "{err}");
+    assert_eq!(
+        out.matches("received 1; balance is now 1").count(),
+        1,
+        "{out}"
+    );
+    assert!(!out.contains("received 2"), "{out}");
+    assert_eq!(err.matches("waiting 4 s").count(), 1, "{err}");
+    assert_eq!(lists.load(Ordering::SeqCst), 3);
+    std::fs::remove_dir(&blocker).unwrap();
+    assert_eq!(load(&bob_key).balance(), Value(1));
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(nodes.courier_dir).unwrap();
+}
+
 /// Each command that changes the wallet backs it up at the courier, and
 /// `restore` brings it back from the words on stdin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

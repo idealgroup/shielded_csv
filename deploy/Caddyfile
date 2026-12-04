@@ -17,8 +17,23 @@
 # so a deploy from main, which rewrites this file, keeps them. A glob that
 # matches nothing is a warning, not an error, so a host with no such sites
 # validates; caddy-transaction.sh creates the directory.
+#
+# The timeouts bound how long a client can hold a connection without
+# finishing its request: a head within 10 s, a body within 60 s (the node's
+# own deadline for a request; the largest body is a 1 MiB backup, which
+# needs about 140 kbit/s), and an idle keep-alive connection for 2 minutes. A
+# request streams on to the node as it arrives, so without them a slow body
+# holds a connection to the node too. load/attacks.sh runs its attacks
+# through a copy of this file.
 {
 	admin unix//run/caddy/admin.sock
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 60s
+			idle 2m
+		}
+	}
 }
 
 # The optional social faucet site is appended at build time when enabled.

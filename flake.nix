@@ -44,6 +44,10 @@
               nodejs
               pkgs.python3
               pkgs.importNpmLock.hooks.linkNodeModulesHook
+              # The load scripts in load/, and the proxy the attack suite
+              # puts in front of the node.
+              pkgs.k6
+              pkgs.caddy
             ];
             npmDeps = webModules;
             # Links web/node_modules to the packages above, wherever in the

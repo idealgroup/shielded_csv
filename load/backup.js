@@ -13,6 +13,10 @@ import { U, DATA, plan, prng, unhex, get } from './lib.js';
 
 const cas = new SharedArray('cas', () => JSON.parse(open(`${DATA}/cas.json`)));
 const fillRows = new SharedArray('fill', () => JSON.parse(open(`${DATA}/fill.json`)));
+// The GET authorization of each CAS and fill key, signed by load_data for the
+// minutes after it runs (k6 cannot sign).
+const casReads = new SharedArray('cas reads', () => JSON.parse(open(`${DATA}/signed.json`)).cas);
+const fillReads = new SharedArray('fill reads', () => JSON.parse(open(`${DATA}/signed.json`)).fill);
 const casKeys = Number(__ENV.CAS_KEYS || 64);
 const casSteps = Number(__ENV.CAS_STEPS || 1000); // load_data's defaults
 const content = new Uint8Array(open(`${DATA}/content.bin`, 'b'));
@@ -66,7 +70,7 @@ export function run() {
     check(res, { 'a lost race is 409': (r) => r.status === 409 });
     lost.add(1);
   }
-  const res = get(`${U.courier}/backup/${key}`, 'backup GET backup', { responseType: 'binary' });
+  const res = get(`${U.courier}/backup/${key}`, 'backup GET backup', { headers: { Authorization: casReads[index] }, responseType: 'binary' });
   if (res.status === 200) {
     // Step s is the backup of length 8192 + s.
     const length = res.body.byteLength;
@@ -76,7 +80,8 @@ export function run() {
 }
 
 export function fillStore() {
-  const [key, signature, length] = fillRows[exec.scenario.iterationInTest];
+  const n = exec.scenario.iterationInTest;
+  const [key, signature, length] = fillRows[n];
   const res = http.put(`${U.courier}/backup/${key}`, upload('00'.repeat(32), signature, length), {
     tags: { name: 'backup PUT fill' },
     responseCallback: http.expectedStatuses(204, 507),
@@ -85,7 +90,7 @@ export function fillStore() {
   if (res.status === 204) {
     stored.add(Math.max(length + 8, 4096));
     if (rand() < 0.1) {
-      const back = get(`${U.courier}/backup/${key}`, 'backup GET fill', { responseType: 'binary' });
+      const back = get(`${U.courier}/backup/${key}`, 'backup GET fill', { headers: { Authorization: fillReads[n] }, responseType: 'binary' });
       check(back, { 'read back what was stored': (r) => sameBackup(r, length) }) || corrupt.add(1);
     }
   }

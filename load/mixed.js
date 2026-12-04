@@ -9,7 +9,7 @@ import { run as vrpcRun } from './vrpc.js';
 import { run as archiveRun } from './archive.js';
 import { run as validatorRun } from './validator.js';
 import { run as explorerRun } from './explorer.js';
-import { run as courierRun } from './courier.js';
+import { run as courierRun, seedCourier } from './courier.js';
 import { run as publisherRun } from './publisher.js';
 import { chain } from './lib.js';
 
@@ -41,7 +41,10 @@ for (const name of [
 
 export const options = { scenarios, thresholds, summaryTrendStats: ['avg', 'med', 'p(90)', 'p(95)', 'p(99)', 'max'] };
 
-export const setup = chain;
+export function setup() {
+  if (courierVus > 0) seedCourier();
+  return chain();
+}
 
 export function wallet(c) {
   const r = rand();

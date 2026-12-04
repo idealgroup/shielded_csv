@@ -31,6 +31,10 @@ axum = "0.8"
 # axum::serve cannot set.
 hyper = { version = "1", default-features = false, features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["service", "tokio"] }
+# Per-caller rate limits in front of every service (GCRA).
+governor = { version = "0.10", default-features = false, features = ["std", "dashmap"] }
+# Path segments decoded as axum decodes them, for the rate limits.
+percent-encoding = "2.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"

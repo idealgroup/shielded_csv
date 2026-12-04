@@ -2,13 +2,13 @@
 
 [k6](https://k6.io) scripts that drive each HTTP service of a node, a script
 that runs one against a fresh node while sampling its memory, and a seeded
-generator for the requests k6 cannot make itself (signed sigils and signed
-backup uploads). Everything runs against a node on a memory DA, so no Bitcoin
+generator for the requests k6 cannot make itself (signed sigils, signed
+backup uploads and the courier's signed reads). Everything runs against a node on a memory DA, so no Bitcoin
 network is involved. The services are unaudited demo software, so this tests
 latency, limits and memory, not security.
 
 ```sh
-nix-shell -p k6 jq heaptrack          # k6 1.6 and 2.2 both work; heaptrack is optional
+nix develop                           # k6 (1.6 to 2.4 work); nix-shell -p jq heaptrack for the extras
 cargo build --release --locked -p glass-cli --bin glass --example load_data
 load/profile.sh vrpc -e MODE=ramp     # a fresh node, the vRPC script, RSS and fds in samples.csv
 load/table.sh load/runs/vrpc-*/summary.json
@@ -22,7 +22,14 @@ with `--summary-export`, and prints the node's RSS and fd peaks. Results land
 in `load/runs/<script>-<time>/` (`summary.json`, `k6.log`, `samples.csv`:
 `t,rss_kb,hwm_kb,fds,threads,courier_kb` every second, `node.log`). The
 request data is made once by `load_data` into `load/runs/data` from a fixed
-seed. The generator signs against the genesis root derived from the rendered node config. The profiler reuses complete fixture files when the genesis root, sigil count, CAS key and step counts, fill key count, and seed all match. It regenerates missing files and datasets with an older genesis-only stamp. `load/runs` is not tracked.
+seed. The generator signs against the genesis root derived from the rendered node config. The profiler reuses complete fixture files when the genesis root, sigil count, CAS key and step counts, fill key count, and seed all match. It regenerates missing files and datasets with an older genesis-only stamp. The backup uploads are signed for the config's
+`[courier] url`, which their signatures cover. The courier's reads, which
+k6 cannot sign, are signed afresh on every run into `signed.json`, dated four
+minutes ahead so they verify from a minute before to nine minutes after
+`load_data` ran: `profile.sh` and `restart.sh` run it just before the node
+starts, and a courier or backup run that goes on longer gets `401` on its
+reads. Against a node already running, run `load_data --reuse --config
+<its config>` right before k6. `load/runs` is not tracked.
 
 ## Scripts
 
@@ -41,12 +48,12 @@ k6's measured overall request rate across the whole run, including gaps.
 
 | Script | Requests | Needs |
 |---|---|---|
-| `courier.js` | 5% post a 200 KB proof, 45% a 1 KB announcement, 50% list a mailbox and fetch an entry (500 addresses); `MODE=hot` 32 VUs on one mailbox, which must take exactly 64 posts; `MODE=fill` proofs until the store answers `store full` | |
-| `backup.js` | `PUT`/`GET /backup/{key}`: VUs race on compare-and-swap chains of signed uploads (64 keys), the losers get `409` and continue from the winner; `MODE=fill` first uploads of 4 KiB to 1 MiB until the cap answers 507 | `load_data` |
+| `courier.js` | 5% post a 200 KB proof, 45% a 1 KB announcement, each behind the mailbox's opening; 50% a signed list of a mailbox and a signed fetch of one of its two known entries, which setup posts and the fetch compares (500 mailboxes); `MODE=hot` 32 VUs on one mailbox, which must take exactly 64 posts, the readers listing it; `MODE=fill` proofs until the store answers `store full` | `load_data` |
+| `backup.js` | `PUT`/`GET /backup/{key}`: VUs race on compare-and-swap chains of signed uploads (64 keys), the losers get `409` and read the winner back (signed) to continue from it; `MODE=fill` first uploads of 4 KiB to 1 MiB until the cap answers 507 | `load_data` |
 | `vrpc.js`, `archive.js` | non-inclusion, inclusion, ranges from the oldest root, consistency, publications, status | seeded chain |
 | `validator.js`, `explorer.js` | `/root/{root}`; `/status`, `/blocks`, `/pending`, `/bundle`, `/publication` | seeded chain |
 | `publisher.js` | `POST /tx` of valid signed sigils (anchored at genesis, so a node takes them for 100 blocks: use a fresh node), `/status`, `/health`; a `429 backlogged` is the node's own bound and counted apart | `load_data` |
-| `mixed.js` | courier load (`COURIER_VUS`), wallet-style proof requests and `POST /tx` at fixed rates, and a canary asking every service's `/health` 20 times a second; thresholds on the canary's p99 (250 ms) and each route's p95. Run with `COURIER_VUS=0` for the baseline | seeded chain |
+| `mixed.js` | courier load (`COURIER_VUS`), wallet-style proof requests and `POST /tx` at fixed rates, and a canary asking every service's `/health` 20 times a second; thresholds on the canary's p99 (250 ms) and each route's p95. Run with `COURIER_VUS=0` for the baseline | seeded chain, `load_data` |
 | `web.js` | `/`, `/metrics`, `POST /create` of the web app server (`PORT=18300 node server.js` in `web/` after `npm run build`; not started by `profile.sh`) | |
 | `seed.js` | `profile.sh` runs it: the first `SEED_SIGILS` sigils, then waits for the blocks | `load_data` |
 
@@ -77,6 +84,160 @@ unless the route explicitly exercises a missing resource. Seeding waits for
 both the queue and the in-flight bundle to clear before read workloads start.
 Each write request has its own expected status codes, so composing scripts in
 the mixed workload does not change which responses count as successful.
+
+## Floods
+
+`crates/cli/examples/flood.rs` floods a node the way an attacker would and
+measures what that does to a legitimate wallet. It is Rust rather than k6
+because courier reads need fresh BIP340 signatures (a 300 s window) and the
+connection attacks need raw sockets. No k6 is needed:
+
+```sh
+cargo build --release --locked -p glass-cli --bin glass --example load_data --example flood
+PROFILER=none load/profile.sh flood baseline                 # the canary alone
+PROFILER=none load/profile.sh flood idle --conns 1100 --duration 45
+LOAD_STORE_MB=256 PROFILER=none load/profile.sh flood store-fill --conns 32
+PROFILER=none load/profile.sh flood users --levels 10,50,100,250 --step-secs 30
+```
+
+`profile.sh flood <scenario>` starts a fresh node as above, seeds 3,000
+sigils with `flood seed`, runs the scenario and writes `flood.log` and
+`summary.json` (the table) beside `samples.csv`. Against a node already
+running, call the binary (`target/release/examples/flood`) with
+`--publisher`, `--vrpc`, `--archive`, `--courier` (its `[courier] url`,
+which signatures cover), `--validator`, `--explorer` and `--data`, or
+with `--base` for a proxy that serves them under `deploy/Caddyfile`'s
+paths.
+
+Attackers and `users` send from `--source-ips` addresses, 127.0.0.2 and
+up (default one, at most 254), and the canary from 127.0.1.1 to
+127.0.1.32. Directly
+against the node these are all local and unlimited; through a proxy on this
+host each is a client address of its own, as on the deployment, which is
+how the per-address limits ([API.md](../API.md)) are tested.
+
+While `--conns` attackers run for `--duration` seconds (default 64 and
+30), a canary acts as legitimate wallets: each service's `/status` (archive `/tip`,
+explorer `/blocks`) ten times a second, a vRPC range proof from the oldest
+root ten times a second, a valid sigil submission twice a second, and five
+times a second a 1 KiB delivery to its own mailbox followed by the signed
+list, fetch and delete (which bounds `--duration` to 200 s: past that the
+canary's posts spend the courier's daily budget for its mailbox). Attackers
+start two seconds after the canary, so an attack needs `--conns` of at least 1
+and `--duration` over 2 s. A run fails when no attack connection opened, the
+canary recorded no samples, or an attack recorded no requests. A timeline line every five seconds shows the
+attack's rate and each canary route's p99 and failures; the final table
+gives every route's count, failures, p50/p95/p99/max and status codes. The
+run exits 1 when a canary route fails more than `--canary-err` (1%) of its
+requests or its p99 exceeds `--canary-p99-ms` (250), so an attack the node
+withstands passes and one that harms wallets fails.
+
+| Scenario | Attack |
+|---|---|
+| `baseline` | none: the canary alone, to compare with |
+| `idle` | `--conns` sockets that send nothing, reopened when closed (`--url` for another service) |
+| `slowloris` | request heads that send a header line every 5 s |
+| `slow-body` | a complete head announcing a 512 KiB courier post, then 64 bytes a second |
+| `mailbox-spam` | 1 KiB posts to the canary's own mailbox, as anyone holding its payment request can |
+| `store-fill` | 512 KiB posts to fresh mailboxes, halved on each `store full` down to 1 byte, so the cap is filled to the last 4 KiB |
+| `backup-fill` | 1 MiB first backups under fresh keys until the backup cap answers `507` |
+| `list-amplify` | `POST /list` with 256 valid signed mailboxes per request |
+| `auth-junk` | signed mailbox reads with the right opening and a wrong signature |
+| `tx-junk` | `POST /tx` of random bytes, 1 KiB to 2 MiB |
+| `tx-bad-sig` | `POST /tx` of well-formed sigils carrying another sigil's signature |
+| `tx-queue` | `POST /tx` of valid sigils as fast as the publisher takes them |
+| `proof-flood` | consistency proofs from the oldest root (vRPC, archive) and archive ranges from it |
+| `explorer-flood` | `/blocks?limit=100` and `/pending` |
+| `get` | GETs of `--url` (the web app, the faucet, Caddy) |
+| `users` | capacity, below |
+
+`users` ramps simulated users through `--levels` (default `10,50,100,250`),
+each level for `--step-secs`. A user pays the next one in a ring: submits a
+valid sigil, posts a 4 KiB pending coin to the payee's mailbox, polls the
+vRPC's `/publication/{nullifier}` each second until the sigil has landed
+(at most 120 s), posts a 32 KiB coin proof, picks up and deletes what was
+delivered to its own mailbox, and waits `--think-ms` (1,000). The table
+shows, per level, the latency of each step, `time to land` (submit to
+indexed publication) and `payment` (the whole round, failed when the sigil
+did not land). After each level it prints the payments completed and
+their rate over the level's wall time, which includes the last payments
+finishing after `--step-secs`. The sigils are anchored at genesis and stay admissible for
+`A = 100` blocks, so keep the whole ramp within about 100 blocks of a fresh
+node. The coin proofs are stub-sized: a real PCD proof would raise the
+courier's bytes per payment.
+
+Before the per-address limits, directly against the node (Desktop: Ryzen 5 3600 6c/12t, 15 GB, NVMe; flood and node on
+one host; release; fd limit 1024; 20-45 s each; canary baseline p99 under
+1 ms for every route but a courier post, 17 ms):
+
+| Scenario | Attack load | Effect on the canary |
+|---|---|---|
+| `idle` | 1,100 sockets | none: sockets closed after 30 s, max 910 fds |
+| `slowloris` | 1,100 sockets | courier list and post `500` for 90% of requests (fds exhausted, the store cannot open files); other services unaffected |
+| `slow-body` | 1,100 sockets | the same `500`s, sockets held to the 60 s deadline rather than 30 s; RSS 222 MiB |
+| `mailbox-spam` | 64 posters, one mailbox | 44% of deliveries to the victim `507 mailbox full` while it empties its mailbox five times a second |
+| `store-fill` | 32 posters, 256 MiB cap | full in seconds; 90% of deliveries `507`; pickups p99 0.6 s |
+| `backup-fill` | 16 uploaders, 64 MiB cap | cap reached; canary unaffected |
+| `list-amplify` | 32 / 64 clients | every service's p50 0.2 ms → 75 / 180 ms, p99 to 0.5 s at 64: the node's CPU spent on 256 signature checks and sealed lists per request |
+| `auth-junk` | 64 clients, 50,000 req/s | p50 about 1 ms everywhere |
+| `tx-junk` | 32 clients, up to 2 MiB | every service's p50 about 22 ms |
+| `tx-bad-sig` | 64 clients, 15,700 req/s | publisher `/status` and submit p50 0.2 → 3.6 ms (they wait behind the signature checks for the publisher); others unaffected |
+| `tx-queue` | 64 clients, 1,170 valid sigils/s accepted | no `429` (the queue drained as fast); publisher, vRPC and archive p95 245-350 ms (block commits) |
+| `proof-flood` | 64 clients | none measurable: the seeded chain is 3 blocks, so old-root proofs are short |
+| `explorer-flood` | 64 clients | explorer only, p50 28 ms |
+
+`users` (1 s think time): 50 users 10 payments/s, payment p50 4.0 s (the
+block interval); 200 users 33/s, p95 6.6 s; 400 users 42/s, p95 10 s; 800
+users p95 30 s. The courier sets the ceiling: its post p95 goes 0.3 s → 3 s
+from 50 to 400 users while `submit` stays under 65 ms.
+
+### The attack suite
+
+`load/attacks.sh` is the red/green gate for the countermeasures: every attack
+scenario against a fresh node with Caddy in front (`CADDY=1`: a Caddy
+rendered from `deploy/Caddyfile`, so its timeouts are the deployment's, on
+`http://127.0.0.1:18400`), one attacking address, a table of PASS/FAIL, exit 1
+if any fails. `SOURCE_IPS=50` repeats it from 50 addresses: what per-address
+limits cannot stop. Run it by hand before and after changing a limit; one run
+takes about 18 minutes.
+
+```sh
+load/attacks.sh                        # every scenario, one attacking address
+load/attacks.sh mailbox-spam list-amplify
+SOURCE_IPS=50 load/attacks.sh
+```
+
+Results on Desktop, through Caddy, one attacking address. Red: before the
+limits (`upstream/main` 412af296), measured with an earlier version of
+`flood` whose connection attacks came from 1,100 addresses; green: with
+`crates/node/src/limit.rs` and the Caddy timeouts. The canary fails a run
+when a route's p99 exceeds 250 ms or more than 1% of its requests fail (a
+stall past 250 ms also counts each tick it missed as failed); with about
+150 courier samples a run, two slow posts are enough.
+
+| Scenario | Red | Green | Green, 50 addresses |
+|---|---|---|---|
+| `idle`, `slowloris` (1,100 sockets) | pass (Caddy holds them) | pass | pass |
+| `slow-body` (1,100 sockets) | **fail**: a courier post waits 10 s | pass | pass |
+| `mailbox-spam` | **fail**: 55% of deliveries to the victim `507` | pass | **fail**: the victim's mailbox full (`507`), posts stall up to 0.55 s (14% failed with missed ticks) |
+| `store-fill` | **fail**: 88% of deliveries `507` | borderline: 1-2 of ~148 posts miss a tick while the attacker's first 64 posts are written, so it fails about half the runs | **fail**: 83% `507 store full` (50 × 32 MiB fills the 256 MiB test cap) |
+| `list-amplify` | **fail**: every service p50 0.2 → 370 ms | pass | pass |
+| `tx-queue` | **fail**: publisher `/status` p99 265 ms | pass | pass |
+| `auth-junk`, `explorer-flood` | pass | pass | marginal **fail**: 2 of ~150 courier posts 0.3-0.5 s (fsyncs under ~27,000 refusals/s on one machine) |
+| `backup-fill`, `tx-junk`, `tx-bad-sig`, `proof-flood` | pass | pass | pass |
+
+`proof-flood`'s pass says nothing about proof cost: the seeded chain is 3
+blocks, so proofs from its oldest root are short.
+
+Two things the first green runs found: a `429` sent without reading the
+request body left Caddy reusing a connection the node then closed, so
+legitimate requests got `502`; answering every refusal with `Connection:
+close` instead made Caddy open a connection per refusal and run out of
+loopback ports at 20,000 refusals a second. A refusal now reads and drops a
+body up to 64 KiB, for at most 5 s, and closes the connection otherwise.
+
+[red-team-prompt.md](red-team-prompt.md) is a brief for an agent playing the
+attacker: the attack surface, the attacks to try and how to report them.
 
 ## Memory
 

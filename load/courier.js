@@ -1,18 +1,28 @@
 // Courier mailboxes, as wallets use them: post a coin proof (PROOF_KB, default
-// 200 KB) or an announcement (1 KB), list a mailbox, fetch an entry. MODE=hot:
-// many writers and readers on one mailbox, which must accept exactly 64 posts
-// (the cap). MODE=fill: coin proofs into 500 mailboxes until the store cap
-// (STORE_MB, default 1024) answers `store full`, then reads of what it holds.
-// A full mailbox or store answers 507: counted, not an error.
+// 200 KB) or an announcement (1 KB) behind the mailbox's opening, list a
+// mailbox and fetch an entry, both signed. k6 can neither sign (BIP340) nor
+// open the sealed list, so the load_data example signs the reads ahead
+// (data/signed.json, good for about nine minutes after it runs, which
+// profile.sh does just before starting the node) and setup posts two known
+// 1 KiB entries to each mailbox for the reads to fetch and compare.
+// MODE=hot: many writers and readers on one mailbox, which must accept exactly
+// 64 posts (the cap). MODE=fill: coin proofs into the mailboxes until the
+// store cap (STORE_MB, default 1024) answers `store full`, with reads of the
+// known entries. A full mailbox or store answers 507: counted, not an error.
 import http from 'k6/http';
 import exec from 'k6/execution';
-import { check } from 'k6';
+import { check, fail } from 'k6';
 import { Counter } from 'k6/metrics';
-import { U, plan, prng, pick, hex32, get } from './lib.js';
+import { SharedArray } from 'k6/data';
+import { U, DATA, plan, prng, pick, unhex, get } from './lib.js';
 
-const ADDRS = Number(__ENV.ADDRS || 500);
-const PROOF = new Uint8Array(Number(__ENV.PROOF_KB || 200) * 1024);
-const NOTE = new Uint8Array(1024);
+const signed = (part) => new SharedArray(part, () => JSON.parse(open(`${DATA}/signed.json`))[part]);
+// [mailbox, opening, list auth, then offset, id, fetch auth for each known entry]
+const boxes = signed('mailboxes');
+const hotBox = signed('hot'); // [mailbox, opening, list auth]
+const content = new Uint8Array(open(`${DATA}/content.bin`, 'b'));
+const ENTRY = 1024;
+const PROOF_BYTES = Number(__ENV.PROOF_KB || 200) * 1024;
 const rand = prng(__VU);
 const refused = new Counter('refused_507');
 const hotCreated = new Counter('hot_created');
@@ -34,27 +44,52 @@ export const options = mode === 'fill'
   : hot
   ? {
       scenarios: { hot: { executor: 'constant-vus', vus: 32, duration: `${__ENV.DURATION || 10}s`, exec: 'hotMailbox' } },
-      thresholds: { hot_created: ['count==64'], corrupt_entries: ['count==0'], http_req_failed: ['rate==0'] },
+      thresholds: { hot_created: ['count==64'], http_req_failed: ['rate==0'] },
     }
   : plan(names, 'run', { checks: ['rate==1'], corrupt_entries: ['count==0'] });
 
+// Post the known entries, in batches; each must come back under its id.
+export function seedCourier() {
+  const posts = [];
+  for (const box of boxes) {
+    for (let i = 3; i < box.length; i += 3) {
+      const offset = Number(box[i]);
+      posts.push({ box, id: box[i + 1], body: withOpening(box[1], content.subarray(offset, offset + ENTRY)) });
+    }
+  }
+  for (let i = 0; i < posts.length; i += 50) {
+    const batch = posts.slice(i, i + 50);
+    const responses = http.batch(batch.map((p) => ['POST', `${U.courier}/${p.box[0]}`, p.body, { tags: { name: 'setup' } }]));
+    responses.forEach((res, j) => {
+      if (res.status !== 201 || res.json('id') !== batch[j].id) fail(`seeding the courier: ${res.status} ${res.body}`);
+    });
+  }
+}
+
 export function setup() {
-  return { hot: hex32(Math.floor(Date.now() / 1000) * 1000 + 7) };
+  if (!hot) seedCourier();
 }
 
-// A body that is unique to this VU and iteration, so every post is new.
-function body(buf) {
-  new DataView(buf.buffer).setUint32(0, __VU);
-  new DataView(buf.buffer).setUint32(4, exec.vu.iterationInScenario);
-  new DataView(buf.buffer).setUint32(8, Math.floor(rand() * 4294967296));
-  return buf.buffer;
+function withOpening(opening, envelope) {
+  const body = new Uint8Array(64 + envelope.length);
+  body.set(unhex(opening), 0);
+  body.set(envelope, 64);
+  return body.buffer;
 }
 
-function post(address, buf, name) {
-  const res = http.post(`${U.courier}/${address}`, body(buf), {
+// One buffer per size per VU; the opening and a header unique to this VU and
+// iteration are written into it before each post, so every post is new.
+const buffers = {};
+function post(box, size, name) {
+  const buf = buffers[size] || (buffers[size] = new Uint8Array(64 + size));
+  buf.set(unhex(box[1]), 0);
+  const view = new DataView(buf.buffer, 64);
+  view.setUint32(0, __VU);
+  view.setUint32(4, exec.vu.iterationInScenario);
+  view.setUint32(8, Math.floor(rand() * 4294967296));
+  const res = http.post(`${U.courier}/${box[0]}`, buf.buffer, {
     tags: { name },
-    // A repeated body is a successful deduplicated post (200).
-    responseCallback: http.expectedStatuses(200, 201, 507),
+    responseCallback: http.expectedStatuses(201, 507),
   });
   if (res.status === 507) {
     refused.add(1);
@@ -63,42 +98,52 @@ function post(address, buf, name) {
   return res;
 }
 
-export function run() {
-  const address = hex32(0xc0de0000 + Math.floor(rand() * ADDRS));
-  const r = rand();
-  if (r < 0.05) return post(address, PROOF, 'courier POST proof');
-  if (r < 0.5) return post(address, NOTE, 'courier POST note');
-  const list = get(`${U.courier}/${address}`, 'courier GET list');
-  const entries = list.status === 200 ? list.json('entries') : [];
-  if (entries.length > 0) {
-    const entry = pick(rand, entries);
-    const res = get(`${U.courier}/${address}/${entry.id}`, 'courier GET entry', { responseType: 'binary' });
-    check(res, { 'entry has its listed size': (x) => x.status === 200 && x.body.byteLength === entry.size }) || corrupt.add(1);
-  }
+function list(box, name) {
+  return get(`${U.courier}/${box[0]}`, name, { headers: { Authorization: box[2] }, responseType: 'binary' });
 }
 
-export function hotMailbox(data) {
+// Fetch one of the box's known entries and compare it with what was posted.
+function fetchKnown(box) {
+  const i = 3 + 3 * Math.floor(rand() * ((box.length - 3) / 3));
+  const offset = Number(box[i]);
+  const res = get(`${U.courier}/${box[0]}/${box[i + 1]}`, 'courier GET entry', {
+    headers: { Authorization: box[i + 2] },
+    responseType: 'binary',
+  });
+  const expected = content.subarray(offset, offset + ENTRY);
+  const same = (r) => {
+    if (r.status !== 200 || r.body.byteLength !== ENTRY) return false;
+    const got = new Uint8Array(r.body);
+    return got.every((b, k) => b === expected[k]);
+  };
+  check(res, { 'entry is what was posted': same }) || corrupt.add(1);
+}
+
+export function run() {
+  const box = pick(rand, boxes);
+  const r = rand();
+  if (r < 0.05) return post(box, PROOF_BYTES, 'courier POST proof');
+  if (r < 0.5) return post(box, ENTRY, 'courier POST note');
+  list(box, 'courier GET list');
+  fetchKnown(box);
+}
+
+export function hotMailbox() {
   if (exec.vu.idInTest % 2 === 0) {
-    const res = post(data.hot, NOTE, 'courier POST hot');
+    const res = post(hotBox, ENTRY, 'courier POST hot');
     if (res.status === 201) hotCreated.add(1);
   } else {
-    const list = get(`${U.courier}/${data.hot}`, 'courier GET hot list');
-    const entries = list.status === 200 ? list.json('entries') : [];
-    if (entries.length > 64) corrupt.add(1);
-    if (entries.length > 0) get(`${U.courier}/${data.hot}/${pick(rand, entries).id}`, 'courier GET hot entry');
+    list(hotBox, 'courier GET hot list');
   }
 }
 
-// Proofs spread over mailboxes (64 entries each, so 500 hold 32000).
+// Proofs spread over the mailboxes (62 free entries each, so 500 hold 31,000).
 export function fillStore() {
   const n = exec.scenario.iterationInTest;
-  const address = hex32(0xf1110000 + (n % ADDRS));
-  post(address, PROOF, 'courier POST proof');
+  const box = boxes[n % boxes.length];
+  post(box, PROOF_BYTES, 'courier POST proof');
   if (n % 20 === 0) {
-    const entries = get(`${U.courier}/${address}`, 'courier GET list').json('entries');
-    for (const entry of entries.slice(0, 1)) {
-      const res = get(`${U.courier}/${address}/${entry.id}`, 'courier GET entry', { responseType: 'binary' });
-      check(res, { 'entry has its listed size': (x) => x.status === 200 && x.body.byteLength === entry.size }) || corrupt.add(1);
-    }
+    list(box, 'courier GET list');
+    fetchKnown(box);
   }
 }
