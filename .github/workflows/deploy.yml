@@ -29,7 +29,7 @@
 # fails the job with its data, the wallet and the record left in place; the
 # candidate wallet must verify before the binary is installed. If the
 # candidate node then fails, the installer attempts to resume the previous
-# healthy node and its running faucet with their prior release.
+# healthy node and any previously running faucet with their prior release.
 # A new nonce in deploy/glass_coins.toml or a CONSENSUS_VERSION bump needs
 # an intentional Deploy dispatch from main with reset_network=true. The
 # reset adds the old identity to
@@ -375,6 +375,19 @@ jobs:
             curl --max-time 10 -fsS --retry 20 --retry-delay 3 --retry-all-errors -o /dev/null "https://$FAUCET_HOST/"
             curl -fsS -o /dev/null "https://$FAUCET_HOST/faucet/status"
           fi
+
+      # Pruning is independent of starting the node and faucet. Update it
+      # only once the public services have passed their deployment checks.
+      - name: Install the backup prune timer
+        run: |
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy bash -s -- "$STAGE" <<'REMOTE'
+            set -e
+            stage=$1
+            install -m 755 "$stage/glasscoins-prune" /usr/local/bin/glasscoins-prune
+            install -m 644 "$stage/glasscoins-prune.service" "$stage/glasscoins-prune.timer" /etc/systemd/system/
+            systemctl daemon-reload
+            systemctl enable --now glasscoins-prune.timer
+          REMOTE
 
       # Whatever happened above, the host keeps no staged copy of the files
       # (the binary, the DA key) ...

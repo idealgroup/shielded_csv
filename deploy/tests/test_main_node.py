@@ -355,8 +355,9 @@ class MainNode(unittest.TestCase):
         self.assertNotIn('restart', self.node_actions())
         self.assertLess(self.node_actions().index('stop'), self.node_actions().index('start'))
         self.assertEqual(len(self.address_calls()), 1)
-        for name in ['glasscoins-node.service', 'glasscoins-prune.timer']:
+        for name in ['glasscoins-node.service', 'glasscoins-faucet.service']:
             self.assertTrue((self.units / name).exists())
+        self.assertFalse((self.units / 'glasscoins-prune.timer').exists())
         self.assertFalse((self.bin / 'glasscoins-node-guard').exists())
         self.assertTrue((self.etc / 'node.env').exists())
         self.assertFalse((self.stage / 'node.env').exists())
@@ -524,6 +525,30 @@ class MainNode(unittest.TestCase):
         self.assertEqual(len(self.address_calls()), 2)
         self.assertEqual(self.everything(), before)
         self.assertEqual(list(self.records.glob('.previous-release.*')), [])
+
+    def test_failed_candidate_node_restores_the_node_when_the_faucet_was_stopped(self):
+        for unit_present in (True, False):
+            with self.subTest(unit_present=unit_present):
+                self.fresh()
+                self.started()
+                if not unit_present:
+                    (self.units / 'glasscoins-faucet.service').unlink()
+                (self.bin / 'glasscoins-prune').write_text('previous pruner')
+                (self.units / 'glasscoins-prune.service').write_text('previous prune service')
+                (self.units / 'glasscoins-prune.timer').write_text('previous prune timer')
+                before = self.everything()
+
+                result = self.run_script(build='2', CANDIDATE_NODE_FAILURE='65', faucet_active=False)
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Restored the previous main node on the recorded network', result.stderr)
+                self.assertNotIn('could not resume', result.stderr)
+                self.assertEqual(self.node_starts(), [('restart', None, 'failed'), ('start', None, 'resumed')])
+                self.assertTrue(self.host.read()['running'])
+                self.assertFalse(self.host.read()['faucet_active'])
+                self.assertEqual(len(self.address_calls()), 1)
+                self.assertEqual(self.everything(), before)
+                self.assertFalse(any('glasscoins-prune.timer' in call for call in self.calls()))
 
     def test_failed_candidate_node_does_not_start_an_unverified_previous_faucet(self):
         self.started()
@@ -970,6 +995,15 @@ class MainNode(unittest.TestCase):
         self.assertFalse((ROOT / 'deploy/glasscoins-node-guard').exists())
         checked = subprocess.run(['bash', '-n', str(SCRIPT)], capture_output=True, text=True)
         self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_the_workflow_updates_prune_after_the_public_health_checks(self):
+        workflow = (ROOT / '.github/workflows/deploy.yml').read_text()
+        self.assertLess(workflow.index('      - name: Check HTTPS'),
+                        workflow.index('      - name: Install the backup prune timer'))
+        step = workflow_step('Install the backup prune timer')
+        self.assertIn('install -m 755 "$stage/glasscoins-prune" /usr/local/bin/glasscoins-prune', step)
+        self.assertIn('"$stage/glasscoins-prune.service" "$stage/glasscoins-prune.timer"', step)
+        self.assertIn('systemctl enable --now glasscoins-prune.timer', step)
 
     def test_the_unit_leaves_the_start_to_the_node_and_never_restarts_its_refusal(self):
         unit = UNIT.read_text()

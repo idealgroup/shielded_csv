@@ -661,10 +661,11 @@ checks compatibility with staging's own installed identity. A main-only
 nonce change leaves staging's identity in place. A consensus-version
 change that also changes staging's identity requires its own explicit reset.
 
-If a candidate node fails after the installed faucet was stopped for its
-wallet check, the main installer tries to resume the previously healthy
-node and faucet using their previous release. The old node must resume its
-checkpoint and the old binary must verify the recorded faucet wallet.
+If a candidate node fails, the main installer tries to resume the previously
+healthy node using its prior release, regardless of the faucet's prior
+state. The old node must resume its checkpoint. The installer restarts a
+previously active faucet after verifying its recorded wallet. The backup
+pruner is updated after the public service checks pass.
 
 To verify and recover the installed main faucet, dispatch `Deploy` from
 `main` with `recover_faucet=true`. The recovery checks the installed binary

@@ -95,9 +95,9 @@
 # neither, refuses with 77: the ledger is lost. Whatever fails (another
 # wallet or none, a node that exits 65, 66 or 77, anything else) fails the
 # deploy without setting aside any data, wallet or record. If the previous
-# node was healthy and the faucet was running, restore their installed
-# release after a failed update. The previous node must be able to resume
-# the ledger and the installed faucet must verify its wallet before serving.
+# node was healthy, restore its installed release after a failed update
+# and resume its checkpoint. Restart a previously active faucet after
+# verifying its wallet with the restored binary and config.
 #
 # No record, or another identity: a new network, which a deploy starts only
 # because the identity changed, by a new nonce in deploy/glass_coins.toml or
@@ -349,7 +349,7 @@ finish() {
         rm -f "$candidate" "$new_glass"
         exit "$result"
       fi
-      echo "Restored the previous main release files, but could not bring both services back." >&2
+      echo "Restored the previous main release files, but could not resume all previously running services." >&2
     fi
   fi
   [ -z "$previous" ] || rm -rf -- "$previous"
@@ -414,15 +414,26 @@ if [ -n "$recorded" ]; then
       && mv -f "$candidate" "$config" \
       && sync "$config" "$etc" \
       && cp -p "$previous/node.env" "$etc/node.env" \
-      && cp -p "$previous/"*.service "$unit_dir/" \
+      && cp -p "$previous/$node.service" "$unit_dir/" \
+      && restore_faucet_unit \
       && systemctl daemon-reload || return 1
     release_restored=1
     verify_installed_network \
       && [ "$(top "$config" ledger_start_permit)" = "$permit" ] \
       && [ ! -e "$permit" ] && [ ! -L "$permit" ] \
       && { systemctl reset-failed "$node" 2>/dev/null || true; } \
-      && run_node start \
-      && restore_faucet
+      && run_node start || return 1
+    echo "Restored the previous main node on the recorded network." >&2
+    if [ -n "$faucet_was_active" ]; then
+      restore_faucet
+    fi
+  }
+  restore_faucet_unit() {
+    if [ -e "$previous/$faucet.service" ]; then
+      cp -p "$previous/$faucet.service" "$unit_dir/"
+    else
+      rm -f "$unit_dir/$faucet.service"
+    fi
   }
   refuse() {
     if [ -n "$faucet_was_active" ]; then
@@ -444,14 +455,17 @@ if [ -n "$recorded" ]; then
   address=$(as_service "$new_glass" faucet --config "$candidate" address) \
     || refuse "glass faucet address failed"
   [ "$address" = "$r_recipient" ] || refuse "glass faucet address printed ${address:-nothing}"
-  if [ -n "$faucet_was_active" ] && node_ready && verify_installed_network \
+  if node_ready && verify_installed_network \
     && [ "$(top "$config" ledger_start_permit)" = "$permit" ] \
     && [ ! -e "$permit" ] && [ ! -L "$permit" ]; then
     previous=$(mktemp -d "$record_dir/.previous-release.XXXXXXXXXX") \
       || refuse "could not make space for rollback files"
-    cp -p "$bin_dir/glass" "$config" "$etc/node.env" \
-      "$unit_dir/$node.service" "$unit_dir/$faucet.service" "$previous/" \
-      || refuse "could not save the installed release for rollback"
+    cp -p "$bin_dir/glass" "$config" "$etc/node.env" "$unit_dir/$node.service" "$previous/" \
+      || refuse "could not save the installed node release for rollback"
+    if [ -e "$unit_dir/$faucet.service" ]; then
+      cp -p "$unit_dir/$faucet.service" "$previous/" \
+        || refuse "could not save the installed faucet unit for rollback"
+    fi
     restore_on_failure=1
   fi
 else
@@ -513,12 +527,9 @@ printf '%s\n' "$filled" > "$candidate"
 mv "$candidate" "$config"
 sync "$config" "$etc"
 install -m 640 -g "$group" "$stage/node.env" "$etc/node.env"
-install -m 644 "$stage/glasscoins-node.service" "$stage/glasscoins-faucet.service" \
-  "$stage/glasscoins-prune.service" "$stage/glasscoins-prune.timer" "$unit_dir/"
-install -m 755 "$stage/glasscoins-prune" "$bin_dir/glasscoins-prune"
+install -m 644 "$stage/glasscoins-node.service" "$stage/glasscoins-faucet.service" "$unit_dir/"
 rm "$stage/node.env"
 systemctl daemon-reload
-systemctl enable --now glasscoins-prune.timer
 systemctl enable "$node"
 if [ -n "$recorded" ]; then
   if ! run_node restart; then
