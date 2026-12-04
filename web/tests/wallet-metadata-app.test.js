@@ -1856,7 +1856,7 @@ test("real App: tips sent from Send to multiple recipients resume from the saved
   };
   // Send to multiple recipients' Contacts, a handle typed and added.
   const addHandle = async (app, handle) => {
-    await app.fill("Contacts to pay", `@${handle}`);
+    await app.fill("Contact or X @handle", `@${handle}`);
     await app.click(`Choose @${handle}`);
   };
   const app = await harness({ initiallyActive: "wallet-a", names });
@@ -6836,7 +6836,7 @@ test("real App: a tip list checks the wallet's balance at handoff and sends once
     await app.activate("wallet-a");
     await app.click("Send");
     await app.click("Send to multiple recipients");
-    await app.fill("Contacts to pay", "@alice");
+    await app.fill("Contact or X @handle", "@alice");
     await app.click("Choose @alice");
     await app.click("Continue with 1");
     await app.amountFor(0, "1");

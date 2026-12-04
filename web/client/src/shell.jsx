@@ -100,7 +100,9 @@ export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, h
   const [maxWidth, setMaxWidth] = useState(widthFor(FRAME_HEIGHT));
   const frame = useCallback((el) => {
     if (!el) return;
-    const fit = () => setMaxWidth(widthFor(el.getBoundingClientRect().height));
+    const fit = () => {
+      if (!el.closest("[data-multisend-keyboard]")) setMaxWidth(widthFor(el.getBoundingClientRect().height));
+    };
     fit();
     const watch = new ResizeObserver(fit);
     watch.observe(el);

@@ -318,7 +318,7 @@ async function harness({ browser = false, passWarnings = true, props = {}, book 
       await act(async () => { radio.click(); await tick(); });
     },
     tabs() { return [...host.querySelectorAll('[role="radiogroup"][aria-label="Recipient kind"] input')].map(radio => radio.getAttribute("aria-label")); },
-    manyField() { return host.querySelector('input[aria-label="Contacts to pay"], input[aria-label="Addresses or payment requests"]'); },
+    manyField() { return host.querySelector('input[aria-label="Contacts to pay"], input[aria-label="Contact or X @handle"], input[aria-label="Addresses or payment requests"]'); },
     chips() { return [...host.querySelectorAll('[aria-label="Recipients chosen"] li')].map(row => row.textContent); },
     // Types into the page's box, as typed (a text input keeps no line break).
     async manyType(value) {
@@ -415,6 +415,7 @@ test("Send: receiver fields edit a batch independently and the slider confirms t
     // into with the system keyboard, in sats.
     const box = app.amountBox("Alice");
     assert.equal(box.getAttribute("inputmode"), "numeric");
+    assert.doesNotMatch(box.closest("li").textContent, /\$/, "there is no fiat estimate without a price");
     assert.equal(app.host.querySelectorAll('input[aria-label^="Amount for"]').length, 2);
     await app.typeAmountFor("Alice", "21");
     await app.typeAmountFor("bob…bob", "16x");
@@ -1319,11 +1320,13 @@ test("Send: Send to multiple recipients sits at Send to's foot, and opens its pa
 
 test("Send: the Contacts tab filters and chooses contacts as chips, and Continue reviews them with an amount box each", async () => {
   const book = bookOf("bob", "cara", "dan");
-  const app = await harness({ book, faucet: { request: "faucet-request", mailbox: "mailbox-of-faucet-request" }, parseRequest: async value => invoice(value) });
+  const app = await harness({ book, names: batchNames({}), props: { tipped: ["carol"] }, faucet: { request: "faucet-request", mailbox: "mailbox-of-faucet-request" }, parseRequest: async value => invoice(value) });
   try {
     await app.many();
+    assert.equal(app.manyField().getAttribute("aria-label"), "Contacts to pay");
+    assert.equal(app.manyField().placeholder, "Find a contact");
     assert.ok(!app.button("Choose Faucet"), "the faucet is not listed among the contacts");
-    assert.ok(!app.button("Choose @idealgroup"), "no handles without a tip list");
+    assert.ok(!app.button("Choose @carol"), "no handles without a tip list");
     await app.manyType("ca");
     assert.ok(app.button("Choose Cara") && !app.button("Choose Bob"), "the box filters the contacts");
     await app.click("Choose Cara");
@@ -1376,22 +1379,23 @@ test("Send: with no contact that can be told, the review of a list offers no Tel
   } finally { await app.close(); }
 });
 
-test("Send: in dollars an amount box takes cents and shows its sats under it", async () => {
+test("Send: Multiple amounts stay in whole sats and show an estimated USD equivalent", async () => {
   const app = await harness({ props: { price: 100_000 }, parseRequest: async value => invoice(value) });
   try {
     await app.payMany("bob", "cara");
     assert.match(app.amountBox("bob…bob").parentElement.textContent, /₿/);
-    const radio = app.host.querySelector('[role="radiogroup"][aria-label="Currency"] input[aria-label="$"]');
-    assert.ok(radio, "the review's currency");
-    await act(async () => { radio.click(); await tick(); });
-    assert.equal(app.amountBox("bob…bob").getAttribute("inputmode"), "decimal");
-    await app.typeAmountFor("bob…bob", "0.03");
-    await app.typeAmountFor("cara…cara", "0.055");
-    assert.equal(app.amountBox("cara…cara").value, "", "no more than two decimals");
-    await app.typeAmountFor("cara…cara", "0.05");
+    assert.equal(app.host.querySelector('[role="radiogroup"][aria-label="Currency"]'), null, "the review has no currency switch");
+    assert.equal(app.amountBox("bob…bob").getAttribute("inputmode"), "numeric");
+    assert.equal(app.amountBox("cara…cara").getAttribute("inputmode"), "numeric");
+    await app.typeAmountFor("bob…bob", "30");
+    await app.typeAmountFor("cara…cara", "5.5");
+    assert.equal(app.amountBox("cara…cara").value, "", "fractional sats are rejected");
+    await app.typeAmountFor("cara…cara", "50");
     // At $100,000 a bitcoin, a cent is 10 sats.
-    assert.match(app.host.textContent, /₿ 30/);
+    assert.match(app.amountBox("bob…bob").closest("li").textContent, /\$0\.03/);
+    assert.match(app.amountBox("cara…cara").closest("li").textContent, /\$0\.05/);
     assert.match(app.host.textContent, /Total₿ 80/);
+    assert.deepEqual(["bob…bob", "cara…cara"].map((name) => app.amountBox(name).value), ["30", "50"]);
     await app.click("Slide to send 2 payments");
     assert.deepEqual(Array.from(app.sent[0].batch, ({ amount }) => amount), [30, 50]);
   } finally { await app.close(); }
@@ -1467,18 +1471,34 @@ test("Send: the frame's × steps back from the review to Send to multiple recipi
   } finally { await app.close(); }
 });
 
-test("Send: Contacts lists X handles after the contacts, and an @handle typed is offered to add", async () => {
+test("Send: Multiple sorts contacts and remembered X handles together, and offers a new typed handle", async () => {
   const names = batchNames({});
-  const app = await harness({ names, props: { onTipList: () => {}, recents: [{ handle: "carol" }, { contact: 1 }] } });
+  const app = await harness({
+    names,
+    book: bookOf("zora", "alba", "mira"),
+    props: {
+      onTipList: () => {},
+      recents: [{ handle: "alexa" }, { handle: "carol" }],
+      tipped: ["yves", "carol"],
+    },
+  });
+  const rows = () => [...app.host.querySelectorAll('ul[aria-label="Recipients"] button')];
+  const labels = () => rows().map((button) => button.getAttribute("aria-label"));
   try {
     await app.many();
-    const rows = [...app.host.querySelectorAll('ul[aria-label="Contacts"] button')].map((b) => b.getAttribute("aria-label"));
-    assert.deepEqual(rows.slice(0, 3), ["Choose Alice", "Choose @carol", "Choose @idealgroup"], "contacts, then recent handles, then the developers'");
-    assert.equal(rows.length, 2 + DEVELOPER_COUNT);
-    await app.manyType("@ideal");
-    assert.ok(app.button("Choose @idealgroup") && !app.button("Choose Alice"), "typing filters the handles too");
+    assert.equal(app.manyField().getAttribute("aria-label"), "Contact or X @handle");
+    assert.equal(app.manyField().placeholder, "Contact or X @handle");
+    assert.deepEqual(labels(), ["Choose Alba", "Choose @alexa", "Choose @carol", "Choose Mira", "Choose @yves", "Choose Zora"]);
+    for (const button of rows()) {
+      const mark = button.querySelector(".wallet-x-recipient-mark");
+      assert.equal(mark?.getAttribute("aria-hidden") ?? null, button.getAttribute("aria-label").startsWith("Choose @") ? "true" : null);
+    }
+    await app.manyType("AL");
+    assert.deepEqual(labels(), ["Choose Alba", "Choose @alexa"], "typing filters both kinds together");
+    await app.manyType("@carol");
+    assert.deepEqual(labels(), ["Choose @carol"], "a remembered handle appears once");
     await app.manyType("@Zed_9");
-    assert.ok(app.button("Choose @zed_9"), "a handle typed that is not listed is offered");
+    assert.deepEqual(labels(), ["Choose @zed_9"], "a handle typed that is not listed is offered");
     await app.manyKey("Enter");
     assert.deepEqual(app.chips(), ["@zed_9"], "Enter adds it as a chip");
     assert.equal(app.manyField().value, "");
@@ -1529,14 +1549,14 @@ test("Send: contacts and handles go on one review, the contacts paid first and t
 
 test("Send: handles alone on the review are only a tip list", async () => {
   const names = batchNames({ carol: { registered: false, handle: "carol" } });
-  const app = await harness({ names, props: { onTipList: () => {} } });
+  const app = await harness({ names, props: { onTipList: () => {}, tipped: ["unread_mock"] } });
   try {
     await app.many();
-    await app.click("Choose @idealgroup");
+    await app.click("Choose @unread_mock");
     await app.manyType("@carol"); await app.manyKey("Enter");
     await app.manyContinue();
     assert.match(app.host.textContent, /The tip service cannot be reached/, "a handle the tip service cannot read stays on the page");
-    await app.click("Remove @idealgroup");
+    await app.click("Remove @unread_mock");
     await app.manyContinue();
     assert.ok(!app.button("Tell recipients it was me"), "a handle is never told");
     await app.typeAmountFor("@carol", "6");
@@ -3031,7 +3051,6 @@ const batchNames = (answers, { saved = false, escrows = 10, balance = 100 } = {}
   names.batchLimits = async () => { names.calls.push(["batchLimits"]); return { balance, escrows }; };
   return names;
 };
-const DEVELOPER_COUNT = 6;
 
 // Tip on X's field, typed into as a person does.
 const handleField = (app) => app.host.querySelector("input[aria-label='X handle']");

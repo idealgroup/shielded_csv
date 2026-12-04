@@ -1890,9 +1890,9 @@ function undecideSendDraft(saved) {
 // recipient chosen opens its review, its amount typed on the number pad.
 // Send to multiple recipients opens its own page (`many`): tabs for
 // Contacts and Addresses, each collecting recipients as chips, and
-// Continue with their number. Contacts lists the contacts by name and,
-// where the network has a batch tip service (`onTipList`), X handles too:
-// the recently tipped, then the developers', and any `@handle` typed.
+// Continue with their number. Contacts lists saved contacts and, where the
+// network has a batch tip service (`onTipList`), previously tipped X handles
+// together by name. A new `@handle` can be typed and added.
 // Continue opens the review of the list (`list`): every payee with its own
 // amount box, typed into directly (no number pad), one Total, one switch to
 // tell the contacts who paid, and one slide. The contacts and addresses
@@ -2062,10 +2062,6 @@ function dollarEntryFromSats(sats, price) {
 const MAX_USD_WHOLE_DIGITS = 7;
 const SEND_AMOUNT_REQUIRED = "Choose an amount";
 
-// Project handles suggested when choosing multiple recipients on a
-// network with a tip service.
-const DEVELOPER_HANDLES = ["idealgroup", "shieldedcsv", "therealyingtong", "liameagen", "robin_linus", "lucidLuckyLee"];
-
 // Whom this wallet paid most recently, newest first, each once:
 // `{ handle }` (lower case) for a tip, by the handle its
 // transfer was marked with (`tx.tip`), and `{ contact }` (a contact's id)
@@ -2163,6 +2159,61 @@ function SendShortcuts({ rowRef, recents, contacts, profiles, onOnboard, onPick,
       </div>
     </div>
   );
+}
+
+// The phone keyboard can shrink the visual viewport without resizing
+// the wallet. Fit the frame above it and reveal the focused recipient
+// inside the list.
+function useMultisendViewport(mode, paneRef) {
+  useLayoutEffect(() => {
+    if (mode !== "many" && mode !== "list") return;
+    const pane = paneRef.current;
+    const frame = pane?.closest("main");
+    const viewport = window.visualViewport;
+    if (!frame || !viewport) return;
+
+    const clear = () => {
+      delete frame.dataset.multisendKeyboard;
+      frame.style.removeProperty("--multisend-viewport-top");
+      frame.style.removeProperty("--multisend-viewport-height");
+    };
+    let request = 0;
+    const resize = () => {
+      request = 0;
+      const field = frame.ownerDocument.activeElement;
+      const typing = pane.contains(field) && field.matches("input:not([readonly])");
+      if (!typing || viewport.scale !== 1 || viewport.height + 80 >= frame.ownerDocument.documentElement.clientHeight) {
+        clear();
+        return;
+      }
+      frame.dataset.multisendKeyboard = "";
+      frame.style.setProperty("--multisend-viewport-top", `${viewport.offsetTop}px`);
+      frame.style.setProperty("--multisend-viewport-height", `${viewport.height}px`);
+
+      const row = field.closest("li");
+      const list = row?.closest("[data-multisend-list]");
+      if (!list) return;
+      const bounds = list.getBoundingClientRect();
+      const rowBounds = row.getBoundingClientRect();
+      const recipient = rowBounds.height <= bounds.height ? rowBounds : field.getBoundingClientRect();
+      if (recipient.bottom > bounds.bottom) list.scrollTop += recipient.bottom - bounds.bottom;
+      else if (recipient.top < bounds.top) list.scrollTop -= bounds.top - recipient.top;
+    };
+    const schedule = () => { if (!request) request = requestAnimationFrame(resize); };
+    pane.addEventListener("focusin", schedule);
+    pane.addEventListener("focusout", schedule);
+    viewport.addEventListener("resize", schedule);
+    viewport.addEventListener("scroll", schedule);
+    resize();
+    return () => {
+      pane.removeEventListener("focusin", schedule);
+      pane.removeEventListener("focusout", schedule);
+      viewport.removeEventListener("resize", schedule);
+      viewport.removeEventListener("scroll", schedule);
+      cancelAnimationFrame(request);
+      clear();
+    };
+  }, [mode, paneRef]);
 }
 
 function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, header, onFull, foot, onFoot, book, nameAtMailbox, actions, faucet, onSend, onGift, gifts = [], onTakeBackGift, onGiftLink, onDone, onUnlocked, onTipList, tipped = [], profiles = {}, recents = [] }) {
@@ -2410,10 +2461,8 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // (null until turned: the setting, `shareCard`).
   const [manyTell, setManyTell] = useState(() => restored?.manyTell === true);
   const [manyAttach, setManyAttach] = useState(() => restored?.manyAttach ?? null);
-  // The review of a list's amounts as typed in their boxes (`{ [row key]:
-  // text }`), in ₿ (sats) or, at `price`, dollars (`manyUsd`); a box not
-  // typed in shows its row's amount.
-  const [manyUsd, setManyUsd] = useState(false);
+  // The review of a list's amounts as typed in whole sats. A box the
+  // user has not edited shows its row's amount.
   const [typedAmounts, setTypedAmounts] = useState({});
   // Kept payments restored undecided are decided as Send opens: a batch
   // waits on every payee's decision.
@@ -2423,6 +2472,8 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     });
   }, []);
   const present = useIsPresent();
+  const multisendPane = useRef(null);
+  useMultisendViewport(present ? mode : null, multisendPane);
   useLayoutEffect(() => () => { activeGiftReview.current = null; }, [present]);
   useEffect(() => {
     if (!present) {
@@ -3336,7 +3387,8 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   };
   // The handle typed on Contacts (`@handle`, read as Send to reads one),
   // where the network has a batch tip service; null for anything else.
-  const typedManyHandle = onTipList && manyKind === "contacts" ? handleFromInput(manyText) : null;
+  const canBatchTips = !!onTipList && !!NAMES;
+  const typedManyHandle = canBatchTips && manyKind === "contacts" ? handleFromInput(manyText) : null;
   // The box's text. On Contacts it filters the list; on Addresses each
   // entry finished by a line break, a space or a comma (or by `finish`:
   // Enter, a paste, leaving the box) is taken from it and read.
@@ -3481,28 +3533,18 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     show(0, [fresh()]);
   };
 
-  // The review of a list: each row's key (`p:` a payment's id, `x:` a
-  // handle), the text its box shows (as typed, else its amount in the
-  // review's currency), and an amount typed into it, taken as the pad takes
-  // a key (in ₿ whole sats, in $ at most two decimals) and refused, the box
-  // unchanged, where it is not one.
+  // A review row's amount box accepts whole sats and keeps the text
+  // as typed. Before editing, it shows the row's saved amount.
   const rowKey = (row) => (row.handle ? `x:${row.handle}` : `p:${row.id}`);
-  const boxText = (row) => typedAmounts[rowKey(row)] ?? (row.amount ? (manyUsd ? dollarEntryFromSats(row.amount, price) : String(row.amount)) : "");
+  const boxText = (row) => typedAmounts[rowKey(row)] ?? (row.amount ? String(row.amount) : "");
   const typeRowAmount = (row, text) => {
-    if (submitting) return;
-    const normalized = manyUsd ? text.replace(",", ".") : text;
-    const [whole, fraction] = normalized.split(".");
-    if (!/^\d*(?:\.\d*)?$/.test(normalized) || whole.length > (manyUsd ? MAX_USD_WHOLE_DIGITS : MAX_SATS_DIGITS)
-        || (fraction !== undefined && (!manyUsd || fraction.length > 2))) return;
-    const value = Number(normalized.startsWith(".") ? `0${normalized}` : normalized || "0");
-    const sats = manyUsd ? (price ? Math.round(Math.round(value * 100) * 1e6 / price) : 0) : value;
-    setTypedAmounts((now) => ({ ...now, [rowKey(row)]: normalized }));
+    if (submitting || !/^\d*$/.test(text) || text.length > MAX_SATS_DIGITS) return;
+    const sats = Number(text);
+    setTypedAmounts((now) => ({ ...now, [rowKey(row)]: text }));
     setStatus("");
     if (row.handle) setTips((list) => list.map((t) => (t.handle === row.handle ? { ...t, amount: sats } : t)));
     else setPayments((list) => list.map((p) => (p.id === row.id ? { ...p, amount: sats, kept: sats > 0 } : p)));
   };
-  // The review's currency: the boxes show their amounts again in it.
-  const manyCurrency = { inUsd: manyUsd, setCurrency: (usd) => { if (!price || usd === manyUsd) return; setManyUsd(usd); setTypedAmounts({}); } };
   // Remove on the review of a list: the row is dropped; with none left,
   // back to the page.
   const dropListed = (key) => {
@@ -4230,18 +4272,15 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     : 1;
   useBackSteps(present && stepsBack(mode));
 
-  // What Send to multiple recipients' Contacts lists under its box: the
-  // contacts whose names hold the text typed, then, where the network has
-  // a batch tip service, matching recent handles and project suggestions.
-  // A typed `@handle` is also offered when it is not already listed.
+  // Filter the same saved contacts and remembered handles as Send to.
+  // With batch tipping, offer a new typed `@handle` in the same list.
   const manyFilter = manyText.trim().toLowerCase();
-  const suggestedHandles = onTipList && NAMES
-    ? [...new Set([...recents.slice(0, 4).flatMap((r) => r.handle ? [r.handle.toLowerCase()] : []), ...DEVELOPER_HANDLES.map((h) => h.toLowerCase())])] : [];
+  const manyHandles = canBatchTips ? knownHandles : [];
   const manyOptions = [
     ...contacts.map(contactChip).filter((chip) => chip.label.toLowerCase().includes(manyFilter)),
-    ...suggestedHandles.filter((h) => h.includes(manyFilter.replace(/^@/, ""))).map(handleChipOf),
-    ...(typedManyHandle && !suggestedHandles.includes(typedManyHandle) ? [handleChipOf(typedManyHandle)] : []),
-  ];
+    ...manyHandles.filter((handle) => handle.includes(manyFilter.replace(/^@/, ""))).map(handleChipOf),
+    ...(typedManyHandle && !manyHandles.includes(typedManyHandle) ? [handleChipOf(typedManyHandle)] : []),
+  ].sort((a, b) => a.label.replace(/^@/, "").localeCompare(b.label.replace(/^@/, ""), undefined, { sensitivity: "base" }));
 
   // Send to's list picks a recipient for review. The request editor takes
   // the list's place when open.
@@ -4438,12 +4477,12 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
           </Fade>
         )}
         {mode === "many" && (
-          <Fade instantExit key="many" className="flex min-h-0 flex-1 flex-col">
+          <Fade instantExit key="many" ref={multisendPane} className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <BoxFrame flat view="many">
               <ManyRecipients
                 kinds={MANY_KINDS}
                 kind={manyKind}
-                handles={!!onTipList && !!NAMES}
+                handles={canBatchTips}
                 onKind={switchMany}
                 close={!closeRef && <FlatClose label="Close multiple recipients" onClick={leaveMany} />}
                 fieldRef={manyField}
@@ -4456,7 +4495,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                 pending={manyPending > 0}
                 tooMany={tooManyHandles}
                 options={manyOptions}
-                noContacts={!contacts.length && !suggestedHandles.length}
+                noContacts={!contacts.length && !manyHandles.length}
                 chosen={chipChosen}
                 onToggle={toggleChip}
                 disabled={replaced}
@@ -4467,26 +4506,25 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
           </Fade>
         )}
         {mode === "list" && (
-          <Fade instantExit key="list" className="send-review flex min-h-0 flex-1 flex-col gap-1 overflow-hidden">
+          <Fade instantExit key="list" ref={multisendPane} className="send-review flex min-h-0 flex-1 flex-col gap-1 overflow-hidden">
             <BoxFrame flat view="list">
               <div inert={submitting || undefined} className="flex min-h-0 flex-1 flex-col">
-                {(price || !closeRef) && (
-                  <div className="flex shrink-0 items-center justify-end gap-1 px-2 pt-1">
-                    {price ? <CurrencyToggle amount={manyCurrency} /> : null}
-                    {!closeRef && <FlatClose label="Back to recipients" onClick={() => backToMany()} />}
+                {!closeRef && (
+                  <div className="flex shrink-0 justify-end px-2 pt-1">
+                    <FlatClose label="Back to recipients" onClick={() => backToMany()} />
                   </div>
                 )}
                 {paymentError}
                 {/* Every payee, each with its own amount box: the payments
                     first, then the handles, tipped after them. */}
-                <ul aria-label="Payees" className="no-scrollbar min-h-0 flex-1 divide-y divide-black overflow-y-auto dark:divide-white">
+                <ul aria-label="Payees" data-multisend-list className="no-scrollbar min-h-0 flex-1 divide-y divide-black overflow-y-auto overscroll-y-contain dark:divide-white">
                   {[...payments, ...tips].map((row) => {
                     const name = row.handle ? `@${savedProfile(profiles, row.handle)?.handle ?? row.handle}` : label(row);
                     const fixed = !row.handle && Number(row.recipient?.amount) > 0;
                     const meta = row.handle
                       ? [row.name, row.route === "registered" ? "Tip on X · Direct" : "Tip on X · Claimable"].filter(Boolean).join(" · ")
                       : details(row);
-                    const sub = price ? (manyUsd ? formatBtc(row.amount) : formatUsd(row.amount, price)) : null;
+                    const sub = price ? formatUsd(row.amount, price) : null;
                     return (
                       <li key={rowKey(row)} className="flex items-center gap-2 px-3 py-2">
                         <div className="min-w-0 flex-1">
@@ -4495,21 +4533,21 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                         </div>
                         {fixed
                           ? <output aria-label={`Amount for ${name}`} className="shrink-0 text-right tabular-nums">{formatBtc(row.amount)}</output>
-                          : <AmountBox label={`Amount for ${name}`} usd={manyUsd} text={boxText(row)} sub={sub}
+                          : <AmountBox label={`Amount for ${name}`} text={boxText(row)} sub={sub}
                               onChange={(text) => typeRowAmount(row, text)} />}
                         <FlatClose escape={false} label={row.handle ? `Remove the tip to ${name}` : `Remove the payment to ${name}`} onClick={() => dropListed(rowKey(row))} />
                       </li>
                     );
                   })}
                 </ul>
-                {claimableTips > 0 && <p className="shrink-0 border-t border-black px-3 py-1.5 text-xs dark:border-white">Recipients can claim escrowed tips by signing in with X. You can take a tip back while it remains unclaimed.</p>}
+                {claimableTips > 0 && <p data-multisend-review-secondary className="shrink-0 border-t border-black px-3 py-1.5 text-xs dark:border-white">Recipients can claim escrowed tips by signing in with X. You can take a tip back while it remains unclaimed.</p>}
               </div>
             </BoxFrame>
             <div className="flex shrink-0 flex-col gap-1" inert={submitting || undefined}>
               {/* One switch for every contact that can be told, and one for
                   every payee that can take a card; handles and addresses
                   are never told. */}
-              <div className="flex flex-wrap items-center gap-2">
+              <div data-multisend-review-secondary className="flex flex-wrap items-center gap-2">
                 {!deciding && payments.some((p) => p.recipient?.attribution) && (
                   <Switch fit on={manyTell} onClick={() => setManyTell(!manyTell)} label="Tell recipients it was me">
                     <span className="truncate">Tell recipients it was me</span>
@@ -4689,8 +4727,8 @@ const shownEntry = (value) => (value.length > 24 ? shortAddress(value) : value);
 // list takes (`tooMany`).
 function ManyRecipients({ kinds, kind, handles, onKind, close, fieldRef, chips, text, onText, onEnter, onRemove, errors, pending, tooMany, options, noContacts, chosen, onToggle, disabled, onContinue, savedTipList }) {
   const typed = kind !== "contacts";
-  const placeholder = kind === "contacts" ? (handles ? "Contact or X @handle" : "Find a contact") : "Address or payment request";
-  const fieldLabel = kind === "contacts" ? "Contacts to pay" : "Addresses or payment requests";
+  const placeholder = typed ? "Address or payment request" : handles ? "Contact or X @handle" : "Find a contact";
+  const fieldLabel = typed ? "Addresses or payment requests" : handles ? placeholder : "Contacts to pay";
   const handleCount = chips.filter((chip) => chip.handle).length;
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -4758,7 +4796,7 @@ function ManyRecipients({ kinds, kind, handles, onKind, close, fieldRef, chips, 
       )}
       {pending && <p role="status" className="shrink-0 px-3 pt-2 text-center text-[12px]">Reading…</p>}
       {kind === "contacts" ? (
-        <ul aria-label="Contacts" className="no-scrollbar min-h-0 flex-1 overflow-y-auto">
+        <ul aria-label={handles ? "Recipients" : "Contacts"} data-multisend-list className="no-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-y-contain">
           {options.map((chip) => {
             const on = chosen(chip);
             return (
@@ -4773,7 +4811,11 @@ function ManyRecipients({ kinds, kind, handles, onKind, close, fieldRef, chips, 
                   style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}
                 >
                   <span className="min-w-0 flex-1 truncate text-[14px] font-medium">{chip.label}</span>
-                  {chip.handle && <span className="shrink-0 text-xs">X</span>}
+                  {chip.handle && (
+                    <span aria-hidden="true" className="wallet-x-recipient-mark grid size-5 shrink-0 place-items-center rounded-full border border-current">
+                      <XLogo className="size-2.5" />
+                    </span>
+                  )}
                   <span aria-hidden="true" className={`grid size-5 shrink-0 place-items-center rounded-full border border-black dark:border-white ${on ? "bg-black text-white dark:bg-white dark:text-black" : ""}`}>
                     {on && <Icon path={CHECK_ICON} className="size-[14px]" />}
                   </span>
@@ -4781,7 +4823,7 @@ function ManyRecipients({ kinds, kind, handles, onKind, close, fieldRef, chips, 
               </li>
             );
           })}
-          {!options.length && <li><EmptyState icon={PERSON_ICON}>{noContacts ? "No contacts yet" : "No contact by that name"}</EmptyState></li>}
+          {!options.length && <li><EmptyState icon={PERSON_ICON}>{noContacts ? "No contacts yet" : handles ? "No matching recipients" : "No contact by that name"}</EmptyState></li>}
         </ul>
       ) : (
         <p className="min-h-0 flex-1 px-3 pt-2 text-center text-[12px]">
@@ -4801,18 +4843,17 @@ function ManyRecipients({ kinds, kind, handles, onKind, close, fieldRef, chips, 
   );
 }
 
-// An amount on the review of a list, typed into its box with the system
-// keyboard (whole sats in ₿, `usd` dollars and cents), with what it comes
-// to in the other currency under it (`sub`, where there is a price).
-function AmountBox({ label, text, usd, sub, onChange }) {
+// A multisend amount in whole sats, with its approximate dollar value
+// below it when a price is available.
+function AmountBox({ label, text, sub, onChange }) {
   return (
     <div className="w-28 shrink-0">
       <div className="flex items-center rounded-lg border border-current px-2 focus-within:shadow-[inset_0_0_0_1px_currentColor]">
-        <span aria-hidden="true" className="shrink-0">{usd ? "$" : "₿"}</span>
+        <span aria-hidden="true" className="shrink-0">₿</span>
         <input
           type="text"
           aria-label={label}
-          inputMode={usd ? "decimal" : "numeric"}
+          inputMode="numeric"
           autoComplete="off"
           enterKeyHint="done"
           placeholder="0"
