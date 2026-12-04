@@ -89,9 +89,6 @@ export function useEscapeToClose(otherwise) {
   }, []);
 }
 
-// `home`: what a step back (Escape, the browser's back) does on a
-// tab other than Home with no close button on show: Activity's filter goes
-// back to All, and from there, as from Contacts and Settings, Home opens.
 // Fit marked editing panes above the phone keyboard. Relayouts happen on
 // the frame; revealing a focused field only scrolls its own list.
 function useWalletKeyboardViewport(frameRef) {
@@ -148,6 +145,9 @@ function useWalletKeyboardViewport(frameRef) {
   }, [frameRef]);
 }
 
+// `home`: what a step back (Escape, the browser's back) does on a
+// tab other than Home with no close button on show: Activity's filter goes
+// back to All, and from there, as from Contacts and Settings, Home opens.
 export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, home, foot, full = false, children }) {
   useEscapeToClose(home);
   const walletFrame = useRef(null);
