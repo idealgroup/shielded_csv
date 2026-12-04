@@ -4634,8 +4634,9 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
               {recipient?.withdraw && <p className="pb-2 text-[12px]">From a demo pool, while it lasts</p>}
               {/* A Bitcoin payout pays the address the amount less its
                   network fee, as the bridge estimates it for the address's
-                  type. */}
-              {onchainFee && <p className="pb-2 text-[12px]">{onchainFee}</p>}
+                  type. Its line is kept while the bridge is asked, so the
+                  pad does not move when the fee arrives. */}
+              {onchainTo && <p className="pb-2 text-[12px]">{onchainFee || " "}</p>}
               {recipient?.lightning && <p className="pb-2 text-[12px] leading-snug">Paid within seconds. If Lightning fails, your coins come back automatically.</p>}
               {status && <Notice>{status}</Notice>}
               </div>
