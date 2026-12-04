@@ -3,7 +3,9 @@
 export const shellActions = (React) => ({
   PERSON_ICON: "", SETTINGS_ICON: "", CLOSE_ICON: "",
   BackupWordsButton: ({ onClick }) => React.createElement("button", { onClick }, "Hold for backup"),
-  FlatClose: ({ label, onClick, disabled }) => React.createElement("button", { "aria-label": label, onClick, disabled }),
+  // Marked as the real one is for Escape, unless it removes something.
+  FlatClose: ({ label, onClick, disabled, escape = true }) => React.createElement("button", { "aria-label": label, onClick, disabled, "data-esc-close": escape ? "" : undefined }),
+  useEscapeToClose() {},
   CARD_AMOUNT_SIZE: 36,
   BoxFrame: ({ children }) => React.createElement("div", { "data-card": "" }, children),
   useBox: () => "",

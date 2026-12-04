@@ -10,6 +10,7 @@ import { transformSync } from "esbuild";
 import { JSDOM } from "jsdom";
 import React, { act } from "react";
 import { makeView, walletChanged } from "../client/src/wallet-view.js";
+import { createScreenHistory } from "../client/src/screen-history.js";
 
 const dom = new JSDOM("<body></body>", { url: "https://wallet.test" });
 globalThis.window = dom.window;
@@ -89,7 +90,11 @@ const PAY = /^Pay (.*)$/;
 // `passWindow`: the window after a slide runs to zero within the action
 // that opened it, for the tests about what the payment then is; the tests
 // of the window turn it off and step it a second at a time (`second`).
-async function harness({ passWarnings = true, passWindow = true, props = {}, book = defaultBook, requested = [], shareCard = false, readShareCard = async () => shareCard, faucet = null, start = {}, compact = false, draft = { current: null }, isGiftSecret = () => false, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, lightning = {}, names = null, onSend = () => ({ accepted: true }), parseRequest = async value => {
+// `browser`: Send's steps are kept in a browser's history of their own
+// (screen-history.js), whose back does what Escape does in the app: the
+// frame's × (`closeRef`) where Send has one, else Send's innermost × that
+// Escape presses. Without it they are kept nowhere, as without a History API.
+async function harness({ browser = false, passWarnings = true, passWindow = true, props = {}, book = defaultBook, requested = [], shareCard = false, readShareCard = async () => shareCard, faucet = null, start = {}, compact = false, draft = { current: null }, isGiftSecret = () => false, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, lightning = {}, names = null, onSend = () => ({ accepted: true }), parseRequest = async value => {
   if (value === "alice" || value === "original") return invoice(value);
   throw new Error("Not a payment request");
 }, recipient = decide(book, requested, parseRequest), onGift = async () => "https://wallet.test/#gift=test", getUserMedia } = {}) {
@@ -99,6 +104,14 @@ async function harness({ passWarnings = true, passWindow = true, props = {}, boo
   let scanner, done = 0;
   // Each render's onUnlocked, so a check can answer after Back.
   const checks = [];
+  // The browser's window, its history and Send's steps in it.
+  const browserWindow = browser ? new JSDOM("<body></body>", { url: "https://wallet.test/" }).window : null;
+  let host;
+  const escape = () => {
+    if (props.closeRef) return props.closeRef.current?.();
+    [...host.querySelectorAll("button[data-esc-close]:not(:disabled)")].filter((button) => !button.closest("[inert]")).at(-1)?.click();
+  };
+  const screens = createScreenHistory(browserWindow, { back: escape });
   const wallet = {
     courier: () => ({ current: null, known: [] }), subscribeEvents: () => () => {},
     metadata: { owns: () => false }, hasStoredWallet: () => true, hasTakenWallet: () => true, settleUnusedHint: async () => false, unlockStored: async () => true,
@@ -182,11 +195,12 @@ async function harness({ passWarnings = true, passWindow = true, props = {}, boo
       if (name === "./tip-batch.js") return require("../client/src/tip-batch.js");
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
       if (name === "./theme.js") return { readTheme: () => "system", saveTheme: () => {}, watchSystemTheme: () => () => {} };
+      if (name === "./screen-history.js") return { useBackSteps: screens.useBackSteps };
       return {};
     },
   };
   vm.runInNewContext(code, context);
-  const host = document.createElement("main"); document.body.append(host);
+  host = document.createElement("main"); document.body.append(host);
   const header = document.createElement("header"), pane = document.createElement("div"), foot = document.createElement("footer");
   host.append(header, pane, foot);
   const root = createRoot(pane);
@@ -336,7 +350,27 @@ async function harness({ passWarnings = true, passWindow = true, props = {}, boo
     quoteWaiting() { return quoteTimers.size; },
     async settleQuote() { await this.settle(() => { for (const [timer, finish] of quoteTimers) { quoteTimers.delete(timer); finish(); } }); },
     async finishNavigation() { await this.settle(() => { for (const [timer, finish] of navigationTimers) { navigationTimers.delete(timer); finish(); } }); },
-    async close() { await act(async () => { root.unmount(); await tick(); }); host.remove(); },
+    // The browser's history: where it stands and how many steps Send shows
+    // (`steps`), its own back and forward, each once the history and
+    // Send agree again.
+    history: () => ({ ...screens.status(), state: browserWindow.history.state, length: browserWindow.history.length }),
+    async browserBack() { await this.travel(() => browserWindow.history.back()); },
+    async browserForward() { await this.travel(() => browserWindow.history.forward()); },
+    // The browser's own move, once it has landed and the screens agree,
+    // waited for a few milliseconds at a time, each in React's act so what
+    // the screens do meanwhile is rendered.
+    // With no move, it waits for the history to follow the screens.
+    async travel(move) {
+      let landed = !move;
+      if (move) browserWindow.addEventListener("popstate", () => { landed = true; }, { once: true });
+      await act(async () => { move?.(); });
+      for (let i = 0; i < 100; i++) {
+        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 2)); });
+        const now = screens.status();
+        if (landed && !now.moving && !now.stepping && now.depth === now.steps) break;
+      }
+    },
+    async close() { await act(async () => { root.unmount(); await tick(); }); host.remove(); screens.dispose(); },
   };
   await app.passWarning();
   return app;
@@ -3577,5 +3611,123 @@ test("Send: a tip waits out the window after Tip: Cancel tips nothing, zero tips
     assert.equal(app.counting(), "5");
     await app.passWindow();
     assert.equal(JSON.stringify(app.sent), JSON.stringify([{ tip: { handle: "carol", amount: 5, registered: true, address: "a".repeat(64), view: SEND_VIEW } }]));
+  } finally { await app.close(); }
+});
+
+// The browser's back (screen-history.js): each of Send's steps is an entry
+// in the browser's history, and back does what the frame's × does there.
+test("Send: the browser's back steps back as the frame's × does, a step at a time", async () => {
+  const closeRef = { current: null };
+  const app = await harness({ browser: true, props: { closeRef } });
+  const onSendTo = () => !!app.button("Onboard someone new") && !app.host.querySelector("textarea");
+  try {
+    await app.travel();
+    assert.deepEqual([app.history().depth, app.history().steps], [0, 0], "Send to is the step the frame's × leaves Send from");
+    // Send to multiple recipients, then its review.
+    await app.payMany("alice", "original");
+    await app.travel();
+    assert.deepEqual([app.history().depth, app.history().steps], [2, 2], "the review is two steps from Send to");
+    assert.equal(app.history().state.glassScreen.depth, 2, "marked in the entry's state");
+    assert.equal(app.history().length, 3);
+    await app.browserBack();
+    assert.ok(app.continueButton(), "back on the page of several recipients");
+    assert.equal(app.chips().length, 2, "with the payees chosen");
+    assert.equal(app.history().depth, 1);
+    await app.browserBack();
+    assert.ok(onSendTo(), "then on Send to");
+    assert.equal(app.history().depth, 0);
+    // The review of one payment.
+    await app.pay("Alice"); await app.amountKey("3");
+    await app.travel();
+    assert.equal(app.history().depth, 1);
+    await app.browserBack();
+    assert.ok(onSendTo(), "the review goes back to Send to");
+    assert.equal(app.draft.current, null, "with nothing kept, as its × does");
+    // The scanner, and Enter payment request from it.
+    await app.click("Scan");
+    await app.travel();
+    assert.equal(app.history().depth, 1);
+    await app.browserBack();
+    assert.ok(onSendTo(), "the scanner goes back to Send to");
+    await app.click("Scan"); await app.click("Enter payment request");
+    await app.travel();
+    assert.equal(app.history().depth, 1, "the request editor is a step of its own");
+    await app.browserBack();
+    assert.ok(onSendTo(), "it closes back to Send to");
+    // Onboard someone new.
+    await app.click("Onboard someone new");
+    await app.travel();
+    assert.equal(app.history().depth, 1);
+    await app.browserBack();
+    assert.ok(onSendTo());
+    assert.equal(app.history().depth, 0);
+    assert.equal(app.sent.length, 0);
+  } finally { await app.close(); }
+});
+
+test("Send: the browser's back from a list's review returns to its recipients, removing none", async () => {
+  // Without the frame, Send's own × steps back, and a payee's remove × is no step.
+  const app = await harness({ browser: true });
+  try {
+    await app.payMany("alice", "original");
+    await app.travel();
+    assert.equal(app.history().depth, 2);
+    await app.browserBack();
+    assert.deepEqual(app.chips().length, 2, "both payees are back as chips");
+    await app.browserBack();
+    assert.ok(app.button("Onboard someone new"));
+    assert.equal(app.history().depth, 0);
+  } finally { await app.close(); }
+});
+
+test("Send: forward after back opens no review again", async () => {
+  const closeRef = { current: null };
+  const app = await harness({ browser: true, props: { closeRef } });
+  try {
+    await app.pay("Alice"); await app.amountKey("3");
+    await app.travel();
+    await app.browserBack();
+    assert.ok(app.button("Onboard someone new"));
+    await app.browserForward();
+    assert.ok(app.button("Onboard someone new"), "still on Send to");
+    assert.ok(!app.button("Slide to send"), "the review stays closed");
+    assert.equal(app.history().depth, 0, "the history is back where Send is");
+    assert.equal(app.draft.current, null);
+    assert.equal(app.sent.length, 0);
+  } finally { await app.close(); }
+});
+
+test("Send: the browser's back during the window cancels it as Cancel does, and forward sends nothing", async () => {
+  const closeRef = { current: null };
+  const app = await harness({ browser: true, passWindow: false, props: { closeRef } });
+  try {
+    await app.pay("Alice"); await app.amountKey("5"); await app.click("Slide to send");
+    await app.travel();
+    assert.equal(app.counting(), "5");
+    assert.deepEqual([app.history().depth, app.history().steps], [2, 2], "the window is a step over the review");
+    await app.browserBack();
+    assert.equal(app.counting(), null, "cancelled");
+    assert.equal(app.windowPending(), 0);
+    assert.equal(app.sent.length, 0);
+    assert.ok(app.button("Slide to send"), "still on the review");
+    assert.equal(amountShown(app), "5");
+    assert.equal(app.history().depth, 1);
+    await app.browserForward();
+    assert.equal(app.counting(), null, "forward opens no window");
+    assert.equal(app.sent.length, 0);
+    assert.equal(app.history().depth, 1);
+    // Cancel itself takes the window's step back off the history.
+    await app.click("Slide to send");
+    await app.travel();
+    assert.equal(app.history().depth, 2);
+    await app.click("Cancel sending");
+    await app.travel();
+    assert.equal(app.history().depth, 1);
+    // And a window run to zero sends once, its step gone with it.
+    await app.click("Slide to send");
+    await app.passWindow();
+    await app.travel();
+    assert.equal(app.sent.length, 1);
+    assert.equal(app.history().depth, app.history().steps);
   } finally { await app.close(); }
 });

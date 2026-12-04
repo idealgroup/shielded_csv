@@ -60,29 +60,40 @@ export function formatBtc(amount) {
 const FRAME_HEIGHT = 524;
 const widthFor = (height) => Math.min(364, Math.max(260, height - 160));
 
-// Escape presses the close button on show: the innermost one (the last in
-// the page) that is enabled, visible and not under an inert parent, so a
-// panel's own × goes before the frame's. A modal dialog, an open popover and
-// a hold in progress take Escape themselves.
-function useEscapeToClose() {
+// The close button on show: the innermost one (the last in the page) that
+// is enabled, visible and not under an inert parent, so a panel's own ×
+// goes before the frame's.
+const innermostClose = () => [...document.querySelectorAll("[data-esc-close] button:not(:disabled)")]
+  .filter((el) => el.getClientRects().length > 0 && !el.closest("[inert]"))
+  .at(-1);
+
+// Escape presses the innermost close button. A modal dialog, an open
+// popover and a hold in progress take Escape themselves. The browser's
+// back does the same (screen-history.js).
+// `otherwise`: what Escape does with no close button on show (nothing, without it).
+export function useEscapeToClose(otherwise) {
+  const fallback = useRef(otherwise);
+  fallback.current = otherwise;
   useEffect(() => {
     const onKey = (event) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.repeat) return;
       if (document.querySelector('[aria-modal="true"]')) return;
-      const button = [...document.querySelectorAll("[data-esc-close] button:not(:disabled)")]
-        .filter((el) => el.getClientRects().length > 0 && !el.closest("[inert]"))
-        .at(-1);
-      if (!button) return;
+      const button = innermostClose();
+      if (!button && !fallback.current) return;
       event.preventDefault();
-      button.click();
+      if (button) button.click();
+      else fallback.current();
     };
     addEventListener("keydown", onKey);
     return () => removeEventListener("keydown", onKey);
   }, []);
 }
 
-export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, foot, full = false, children }) {
-  useEscapeToClose();
+// `home`: what a step back (Escape, the browser's back) does on a
+// tab other than Home with no close button on show: Activity's filter goes
+// back to All, and from there, as from Contacts and Settings, Home opens.
+export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, home, foot, full = false, children }) {
+  useEscapeToClose(home);
   // The page never scrolls: the wallet fills the screen (up to 620 px, centred
   // beyond that), and what a taller screen adds goes to the pane, not to the
   // padding above and below; the top section, the foot and the tab bar keep
@@ -351,10 +362,12 @@ export function BackupWordsButton({ onClick }) {
 const KEY_ICON =
   "M280-400q-33 0-56.5-23.5T200-480q0-33 23.5-56.5T280-560q33 0 56.5 23.5T360-480q0 33-23.5 56.5T280-400Zm0 160q-100 0-170-70T40-480q0-100 70-170t170-70q67 0 121.5 33t86.5 87h352l120 120-180 180-80-60-80 60-85-60h-47q-32 54-86.5 87T280-240Zm0-80q56 0 98.5-34t56.5-86h125l58 41 82-61 71 55 75-75-40-40H435q-14-52-56.5-86T280-640q-66 0-113 47t-47 113q0 66 47 113t113 47Z";
 
-export function FlatClose({ label, onClick, disabled }) {
+// `escape`: whether Escape (and so the browser's back) presses
+// it; not for a × that removes something rather than stepping back.
+export function FlatClose({ label, onClick, disabled, escape = true }) {
   return (
     // Marked for Escape (`useEscapeToClose`).
-    <span data-esc-close className="contents">
+    <span data-esc-close={escape ? "" : undefined} className="contents">
       <PressDepth depth={0} aria-label={label} onClick={onClick} disabled={disabled} className="h-8! w-8! border-0! px-0!">
         <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-4">
           <path d={CLOSE_ICON} />

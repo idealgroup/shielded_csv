@@ -53,7 +53,8 @@ import { Collapse, FADE, Fade, IN, OUT, SPRING, Swap } from "./motion.jsx";
 import { claimWithdrawals, createWithdrawalTokens, isPostAddress, ADDRESS_USED_WARNING, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
 import { LIGHTNING_CHECK_MS, isLightningInvoice, lightningAddress, lightningAddressRange, lightningLabel, lightningMemo, lightningRefusal, openLightning } from "./lightning.js";
 import { routeReceived } from "./received-notice.js";
-import { ActivityLayout, Balance, BackupWordsButton, BoxFrame, CARD_AMOUNT_SIZE, CLOSE_ICON, EXPLORE_ICON, EmptyState, ExplorerLink, FlatClose, HISTORY_ICON, NoTransactions, PERSON_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WalletHome, formatBtc, pickFile, useBox, useFit } from "./shell.jsx";
+import { ActivityLayout, Balance, BackupWordsButton, BoxFrame, CARD_AMOUNT_SIZE, CLOSE_ICON, EXPLORE_ICON, EmptyState, ExplorerLink, FlatClose, HISTORY_ICON, NoTransactions, PERSON_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WalletHome, formatBtc, pickFile, useBox, useEscapeToClose, useFit } from "./shell.jsx";
+import { useBackSteps } from "./screen-history.js";
 
 const CardActionHost = createContext(null);
 const MyCardOpen = createContext(false);
@@ -532,7 +533,8 @@ function clearProtocolPayload(keys = ["pay", "gift", "contact"]) {
     url.hash = fragment.toString();
   }
   for (const key of keys) url.searchParams.delete(key);
-  history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+  // The entry keeps its state: a screen's marker (screen-history.js) stays.
+  history.replaceState(history.state, "", `${url.pathname}${url.search}${url.hash}`);
 }
 
 function registerProtocolHandler() {
@@ -4297,6 +4299,20 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     closeRef.current = back;
     return () => { if (closeRef.current === back) closeRef.current = null; };
   });
+  // The steps back each step stands for in the browser's history
+  // (screen-history.js): as many as presses of × (the frame's, or Send's
+  // own where it has none) before × leaves Send, and one more for the
+  // window after a slide, which back cancels as Cancel does. A payment
+  // submitting on its review stands for none where the frame's × leaves
+  // Send then.
+  const stepsBack = (step) => step === "to" ? (typing ? 1 : 0)
+    : step === "scan" ? 1 + stepsBack(scanFrom.current === "scan" ? "to" : scanFrom.current)
+    : step === "list" ? (closeRef && submitting ? 0 : 2)
+    : step === "pad" ? (closeRef && submitting ? 0 : 1)
+    : step === "link" ? (!closeRef ? 1 : start.unlock ? 0 : 1 + stepsBack("pad"))
+    : step === "unlock" ? (closeRef ? 0 : start.unlock ? 1 : 1 + stepsBack("pad"))
+    : 1;
+  useBackSteps(present && stepsBack(mode) + (counting ? 1 : 0));
 
   // Send to's chips, under its field while nothing is typed: Onboard
   // someone new, then the recent payees (`recents`, `recentPayees`) and,
@@ -4602,7 +4618,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                           ? <output aria-label={`Amount for ${name}`} className="shrink-0 text-right tabular-nums">{formatBtc(row.amount)}</output>
                           : <AmountBox label={`Amount for ${name}`} usd={manyUsd} text={boxText(row)} sub={sub}
                               onChange={(text) => typeRowAmount(row, text)} />}
-                        <FlatClose label={row.handle ? `Remove the tip to ${name}` : `Remove the payment to ${name}`} onClick={() => dropListed(rowKey(row))} />
+                        <FlatClose escape={false} label={row.handle ? `Remove the tip to ${name}` : `Remove the payment to ${name}`} onClick={() => dropListed(rowKey(row))} />
                       </li>
                     );
                   })}
@@ -5505,6 +5521,9 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
     closeRef.current = back;
     return () => { if (closeRef.current === back) closeRef.current = null; };
   });
+  // In the browser's history, as many steps back as presses of the frame's
+  // × before it leaves Request (screen-history.js).
+  useBackSteps(closeRef && present && (view === "book" ? 1 + (people.panel.view !== "list" ? 1 : 0) + (sameTerms ? 0 : 1) : view === "pad" ? 1 : 0));
 
   const blankAmount = !displayedAmount.amountStr || (view !== "pad" && !displayedAmount.sats);
   const equivalent = blankAmount ? "" : displayedAmount.inUsd ? formatBtc(displayedAmount.sats) : formatUsd(displayedAmount.sats, price);
@@ -5638,6 +5657,8 @@ function WalletSettings({ actions, acceptCards, onCourierChanged, handles = null
   const [page, setPage] = useState({ name: "settings", view });
   const open = (name) => setPage({ name, view });
   const name = sameShown(page.view, view) ? page.name : "settings";
+  // A page under Settings is a step back in the browser's history (screen-history.js).
+  useBackSteps(useIsPresent() && name !== "settings");
   const [courier, setCourier] = useState(() => wallet.courier());
   const [shareCard, setShareCard] = useState(null);
   useEffect(() => {
@@ -6052,6 +6073,8 @@ function CourierList({ courier, onPick, onAdd, onBack }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [adding, setAdding] = useState(false);
+  // The URL field is a step back of its own (screen-history.js).
+  useBackSteps(onBack && adding);
   const field = useRef(null);
   const box = useBox();
   const openAdd = () => {
@@ -6291,6 +6314,9 @@ function useGift() {
 // there can be lost along with the gift, so nothing is made until they choose.
 function GiftLanding({ secret, onCreate }) {
   const [have, setHave] = useState(false);
+  // Its × (Escape, the browser's back) goes back to the choice.
+  useEscapeToClose();
+  useBackSteps(have);
   // Where the gift stands (`giftStatus`), null while it is asked. A gift
   // that cannot be asked about is told as not ready: to ask again.
   const [gift, setGift] = useState(null);
@@ -10066,6 +10092,20 @@ export function App() {
   // The banner takes space in the frame above the card; one opened tall
   // scrolls there so the Activity rows and footer still have room.
   const cardOpen = !!cardOwner && sameShown(cardOwner.view, walletView);
+  // The browser's back steps back as the frame's × does (screen-history.js):
+  // a screen with that × is a step back in the history, and so is each
+  // dialog over the wallet that closes. So is a tab other than Home: back
+  // from one with nothing open on it opens Home, whichever tabs were shown
+  // before it, and back from Home leaves the wallet.
+  // Activity's filter is one more while it is not All: back sets All.
+  const onTab = tab === "activity" || tab === "contacts" || tab === "settings";
+  const filtered = tab === "activity" && activityFilter !== "all";
+  useBackSteps(screen === "wallet" && onTab);
+  useBackSteps(screen === "wallet" && filtered);
+  useBackSteps(screen === "wallet" && !!close);
+  useBackSteps(screen === "wallet" && cardOpen);
+  useBackSteps(screen === "wallet" && !!activeTipBatch);
+  useBackSteps(screen === "wallet" && NAMES && claimOpen && !!shownClaim);
 
   const renderSend = (inActivity) => (
     <SendFlow
@@ -10274,6 +10314,7 @@ export function App() {
               onSelect={selectTab}
               title={tab === "send" ? "Send" : tab === "request" ? "Request" : undefined}
               close={close}
+              home={onTab ? () => (filtered ? setActivityFilter("all") : selectTab("home")) : undefined}
               full={tab === "send" ? sendFull : tab !== "request"}
               foot={
                 tab === "send" && sendHasFoot ? (

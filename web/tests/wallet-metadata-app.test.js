@@ -16,6 +16,7 @@ import { createWalletMetadata } from "../client/src/wallet-metadata.js";
 import { makeView, requireView, sameView, walletChanged } from "../client/src/wallet-view.js";
 import { FAUCET_AFTER_LINK, restoreAsked, restoreQuestion, restoreSaved } from "../client/src/tips.js";
 import { createWalletDriver } from "../client/src/wallet-driver.js";
+import { createScreenHistory } from "../client/src/screen-history.js";
 import { createFaucetActions, createTokenStore } from "../client/src/get-coins.js";
 import { createFaucetHistory } from "../client/src/faucet-history.js";
 import * as faucetAttempts from "../client/src/faucet-attempts.js";
@@ -69,7 +70,7 @@ function boundNames(names, view, current) {
 // The names service origin the harness's adapter is configured with.
 const NAMES_ORIGIN = "https://names.test";
 
-async function harness({ openActivity = true, share, initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false, giftSecret = null, givenGifts = [], markStands = false, markGone = false, carriedGifts = [], lightning = {}, names = null, clock = null, stored: shared = null, passWindow = true } = {}) {
+async function harness({ openActivity = true, share, initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false, giftSecret = null, givenGifts = [], markStands = false, markGone = false, carriedGifts = [], lightning = {}, names = null, clock = null, stored: shared = null, passWindow = true, browser = false } = {}) {
   const faucetOffers = { providers: faucet ? faucet.providers ?? ["github"] : [], welcome: Boolean(faucet), amounts: faucet ? { welcome: 5, claim: 100 } : {}, status: faucet?.status ?? null };
   // A `stored` map shared with an earlier harness is the same browser
   // reopened, or another tab of it.
@@ -394,6 +395,13 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     getOwnPropertyDescriptor: (_, name) => ({ configurable: true, enumerable: true, writable: true, value: undefined }),
   });
   const tabs = ["Home", "Activity", "Contacts", "Settings", "Request", "Send"].map(label => ({ label, value: label.toLowerCase() }));
+  // `browser`: the wallet's screens are kept in the window's history
+  // (screen-history.js), whose back does what Escape does in the app: it
+  // presses the innermost ×. Without it they are kept nowhere, as without
+  // a History API.
+  const screens = createScreenHistory(browser ? window : null, {
+    back: () => [...host.querySelectorAll("button[data-esc-close]:not(:disabled)")].filter((button) => !button.closest("[inert]")).at(-1)?.click(),
+  });
   const context = {
     module: { exports: {} }, h: React.createElement, React,
     window, document, crypto: webcrypto, btoa: window.btoa.bind(window), location: window.location, history: window.history,
@@ -485,7 +493,7 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
         ...shellActions(React), TABS: tabs, formatBtc: amount => `₿ ${amount}`, useFit: () => () => {},
         WalletFrame: ({ title, top, close, foot, children, onSelect }) => React.createElement("main", null,
           title && React.createElement("h1", null, title), top,
-          close && React.createElement("button", { "aria-label": close.label, onClick: close.onClick }), children, foot,
+          close && React.createElement("button", { "aria-label": close.label, onClick: close.onClick, "data-esc-close": "" }), children, foot,
           React.createElement("nav", null, tabs.map(tab => React.createElement("button", { key: tab.value, onClick: () => onSelect(tab.value) }, tab.label)))),
         WalletHome: ({ balance, activity, banner, children, onSend, onReceive, onGetCoins, onActivity }) => React.createElement("section", null,
           React.createElement("p", { "data-balance": "" }, `Balance ${balance}`),
@@ -529,6 +537,7 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
       } };
       if (name === "./use-request-payments.js") return require("../client/src/use-request-payments.js");
       if (name === "./wallet-metadata.js") return require("../client/src/wallet-metadata.js");
+      if (name === "./screen-history.js") return { useBackSteps: screens.useBackSteps };
       return {};
     },
   };
@@ -678,7 +687,26 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     blockRestoreWrites() { restoreWritesBlocked = true; },
     block() { readsBlocked = true; removalsBlocked = true; },
     async settle(fn) { await act(async () => { fn(); await tick(); }); if (passWindow) await this.passWindow(); },
-    async close() { finishOpen(); await act(async () => { root.unmount(); await tick(); }); host.remove(); },
+    // The browser's history: where it stands and how many steps the
+    // screens show, its own back and forward, each once the two agree again.
+    screens: () => screens.status(),
+    async browserBack() { await this.travel(() => window.history.back()); },
+    async browserForward() { await this.travel(() => window.history.forward()); },
+    // The browser's own move, once it has landed and the screens agree,
+    // waited for a few milliseconds at a time, each in React's act so what
+    // the screens do meanwhile is rendered.
+    // With no move, it waits for the history to follow the screens.
+    async travel(move) {
+      let landed = !move;
+      if (move) window.addEventListener("popstate", () => { landed = true; }, { once: true });
+      await act(async () => { move?.(); });
+      for (let i = 0; i < 100; i++) {
+        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 2)); });
+        const now = screens.status();
+        if (landed && !now.moving && !now.stepping && now.depth === now.steps) break;
+      }
+    },
+    async close() { finishOpen(); await act(async () => { root.unmount(); await tick(); }); host.remove(); screens.dispose(); },
   };
   if (openActivity && app.button("Activity")) await app.click("Activity");
   return app;
@@ -2910,6 +2938,38 @@ test("real App: a contact card's link opens Contacts with its card in Add contac
     await app.fill("Name", "Bob");
     await app.click("Add");
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "add").args), '["Bob","tscsv1bobscard"]');
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+// The browser's back (screen-history.js), with a link the page opened at:
+// the link leaves the address bar as before, and the screen it opens is a
+// step in the history, marked in the entry's state only.
+test("real App: a contact card's link opens Add contact as a step the browser's back closes, and forward opens nothing", async () => {
+  window.history.replaceState(null, "", "/#contact=tscsv1bobscard");
+  const app = await harness({ initiallyActive: "wallet-a", openActivity: false, browser: true });
+  const form = () => app.host.querySelector('textarea[aria-label="Their contact card"]');
+  try {
+    assert.equal(window.location.hash, "", "the link is taken out of the address bar as the page loads");
+    await app.activate("wallet-a");
+    await app.travel();
+    assert.equal(form()?.value, "tscsv1bobscard");
+    assert.equal(window.history.state?.glassScreen?.depth, 2, "the Contacts tab is a step in the history, and Add contact one more");
+    assert.equal(window.location.href, "https://wallet.test/", "at the address the page shows");
+    await app.browserBack();
+    assert.equal(form(), null, "back closes Add contact, as its × does");
+    assert.ok(app.button("Add contact"), "on the contact list");
+    assert.equal(window.location.hash, "", "the link stays out of the address bar");
+    await app.browserForward();
+    assert.equal(form(), null, "forward opens nothing");
+    assert.equal(app.screens().depth, 1);
+    // The frame's × takes its step off the history too.
+    await app.click("Add contact");
+    await app.travel();
+    assert.equal(window.history.state?.glassScreen?.depth, 2);
+    await app.click("Close contact details");
+    await app.travel();
+    assert.equal(window.history.state?.glassScreen?.depth, 1, "back on the Contacts tab's entry");
+    assert.equal(form(), null);
   } finally { await app.close(); window.history.replaceState(null, "", "/"); }
 });
 

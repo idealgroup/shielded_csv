@@ -7,6 +7,7 @@ import test from "node:test";
 import vm from "node:vm";
 import { transformSync } from "esbuild";
 import { JSDOM } from "jsdom";
+import { createScreenHistory } from "../client/src/screen-history.js";
 import { createWalletMetadata } from "../client/src/wallet-metadata.js";
 import React, { act } from "react";
 
@@ -86,6 +87,8 @@ async function harness({ preferredMode = "qr", shown = { request: "original", am
       if (name === "./wallet-view.js") return require("../client/src/wallet-view.js");
       if (name === "./payment-intent.js") return require("../client/src/payment-intent.js");
       if (name.includes("wallet-metadata")) return require("../client/src/wallet-metadata.js");
+      // Request's steps are kept in no browser history here.
+      if (name === "./screen-history.js") return { useBackSteps: createScreenHistory(null).useBackSteps };
       return {};
     },
   };
