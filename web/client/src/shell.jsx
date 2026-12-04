@@ -11,7 +11,7 @@ export const TABS = [
   { value: "home", label: "Home", icon: "m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1Z" },
   { value: "activity", label: "Activity", icon: "M3 12h4l3-7 4 14 3-7h4" },
   { value: "contacts", label: "Contacts", icon: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m20 0v-2a4 4 0 0 0-3-4m-3-12a4 4 0 0 1 0 8M13 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z" },
-  { value: "settings", label: "Settings", icon: "M4 7h16M4 17h16M9 4v6m6 4v6" },
+  { value: "settings", label: "Settings", icon: "M10 2h4l.5 2.8 1.5.7 2.4-1.6 1.7 1.7L18.5 8l.7 1.5 2.8.5v4l-2.8.5-.7 1.5 1.6 2.4-1.7 1.7-2.4-1.6-1.5.7-.5 2.8h-4l-.5-2.8-1.5-.7-2.4 1.6-1.7-1.7L5.5 16l-.7-1.5L2 14v-4l2.8-.5.7-1.5L3.9 5.6l1.7-1.7L8 5.5l1.5-.7L10 2ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" },
   { value: "request", label: "Request" },
   { value: "send", label: "Send" },
 ];
