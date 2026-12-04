@@ -134,11 +134,17 @@ const giftOld = (g) => Date.now() - Date.parse(g.created) >= GIFT_KEPT_MS;
 // A status the backup knows and this browser could not write yet (the
 // wallet carries it, `carriedGifts`) is shown over the record's own.
 const GIFT_RANK = ["not_ready", "ready", "claimed"];
-function readGifts() {
+// Every gift record stored in this browser, whatever its age: what a claim
+// asks whose gift it is (`givenBy`, `takeBackSettled`), since a take-back
+// still being credited outlives Activity's 7 days.
+function allGifts() {
   const carried = new Map((wallet.carriedGifts?.() ?? []).map((g) => [g.secret, g.status]));
   return givenGiftStore.list()
-    .map((g) => (GIFT_RANK.indexOf(carried.get(g.secret)) > GIFT_RANK.indexOf(g.status) ? { ...g, status: carried.get(g.secret) } : g))
-    .filter((g) => g.status !== "claimed" || !giftOld(g));
+    .map((g) => (GIFT_RANK.indexOf(carried.get(g.secret)) > GIFT_RANK.indexOf(g.status) ? { ...g, status: carried.get(g.secret) } : g));
+}
+// The gifts Activity lists: a received one drops away after 7 days.
+function readGifts() {
+  return allGifts().filter((g) => g.status !== "claimed" || !giftOld(g));
 }
 const GIFT_CHECK_MS = 20000;
 const WALLET_EVENT_REFRESH_DELAY_MS = 300;
@@ -5545,6 +5551,36 @@ function GiftQr({ link, amount, claimed, onTakeBack, onClose }) {
   );
 }
 
+// Whether a claim of the gift `secret` names, by the wallet `view` names,
+// is taking it back: that wallet made it (its record in this browser, shared
+// by every wallet opened here, names that wallet, `owner`, and, where it
+// names one, the same keyfile, `instance`), or a take-back of it was started
+// in this browser by that wallet (`markTakingBack`), as Activity offers for
+// a restored copy of the wallet and for a record that names none. A record
+// that names no wallet, or another, is not taken for this one's.
+function givenBy(secret, view) {
+  if (!view?.identity) return false;
+  try {
+    return allGifts().some((g) => {
+      if (g.secret !== secret) return false;
+      if (typeof g.owner === "string" && g.owner === view.identity && (typeof g.instance !== "string" || g.instance === view.instance)) return true;
+      const by = givenGiftStore.takingBack(g.id);
+      return !!by && by.identity === view.identity && (by.instance === null || by.instance === view.instance);
+    });
+  } catch {
+    return false;
+  }
+}
+
+// A claim of the gift `secret` names has settled: any take-back of it
+// started here is over. Best effort: a marker left behind only keeps the
+// take-back wording for a claim that is already over.
+function takeBackSettled(secret) {
+  try {
+    for (const g of allGifts()) if (g.secret === secret) givenGiftStore.settleTakingBack(g.id);
+  } catch {}
+}
+
 // The receiver's side of a gift, opened from the giver's link: the wallet
 // screen shows at once. A browser that has a wallet keeps it, and the gift
 // account is swept into it, as an ordinary payment that needs the publisher.
@@ -5556,11 +5592,18 @@ function GiftQr({ link, amount, claimed, onTakeBack, onClose }) {
 function useGift() {
   const [notice, setNotice] = useState(giftLink && !freshGift ? { title: "Opening your gift" } : null);
 
+  // `takingBack`: true for a take-back, false for a gift received, null to
+  // decide once the claiming wallet is known: a take-back where that wallet
+  // made the gift (`givenBy`).
   const take = async (secret, view = null, takingBack = false) => {
     setNotice({ title: takingBack ? "Taking back the gift" : "Opening your gift" });
     try {
       await opened;
       const claimer = view ?? (await wallet.getBalance()).view;
+      if (takingBack === null) {
+        takingBack = givenBy(secret, claimer);
+        if (takingBack) setNotice({ title: "Taking back the gift" });
+      }
       const { alreadyReceived } = await wallet.claimGift(claimer, secret, (stage) =>
         stage === "saved" ? (keptLandingGift() === secret && keepLandingGift(null), giftFromLink(location.href) === secret && clearProtocolPayload(["gift"])) : setNotice(
           stage === "waiting"
@@ -5574,6 +5617,7 @@ function useGift() {
         ),
       );
       if (keptLandingGift() === secret) keepLandingGift(null);
+      takeBackSettled(secret);
       setNotice({ title: alreadyReceived ? "This gift was already received" : takingBack ? "Gift returned to your wallet" : "Gift received" });
       return true;
     } catch (e) {
@@ -5589,7 +5633,8 @@ function useGift() {
     opened.then(() => {
       const pending = new Set(wallet.pendingGifts());
       if (giftLink) pending.add(giftLink.secret);
-      for (const secret of pending) take(secret);
+      // A gift the claiming wallet made is being taken back, and says so.
+      for (const secret of pending) take(secret, null, null);
     }, () => {});
   }, []);
 
@@ -6434,7 +6479,7 @@ function ClaimTips({ state, faucet = false, onSignIn, onLink, onReplace, onDecli
 // Queued payments first, newest first, then the wallet's history with the
 // requests asked and sent to this wallet among it by time (the transfers
 // kept in their order). A tap opens a row's actions; one row at a time.
-function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), takingBackGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], contacts = [], rowPayments = {}, balance = null, paidRequests, price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onPayNow, onAcceptIntroduction, onDismissIntroduction, onResend, onTakeBackGift, onShowRequest, onDismissRequested, onCancelRequested, onRetryFaucet, onUnlockWithdrawals, onName, onTakeBack, profiles = {} }) {
+function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), unsentGifts = new Set(), takingBackGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], contacts = [], rowPayments = {}, balance = null, paidRequests, price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onPayNow, onAcceptIntroduction, onDismissIntroduction, onResend, onTakeBackGift, onShowRequest, onDismissRequested, onCancelRequested, onRetryFaucet, onUnlockWithdrawals, onName, onTakeBack, profiles = {} }) {
   const [openId, setOpenId] = useState(null);
   const [naming, setNaming] = useState(null);
   // A name form's field, focused in the tap that opens it, keyboard and all
@@ -6471,7 +6516,10 @@ function History({ transfers: paying, queued, gifts, giftFunding = {}, givingGif
     // the wallet knows whether it then was. Its link is offered only once
     // it was; its record and secret stay in this browser and its backup.
     const said = giftFunding[g.address];
-    const giving = givingGifts.has(g.address);
+    // A payment the publisher does not hold yet (made while it could not be
+    // reached) is still being sent: until it is, its coin cannot reach the
+    // courier, and a take-back would wait on it.
+    const giving = givingGifts.has(g.address) || unsentGifts.has(g.address) || funding?.confirmation === "pending";
     const takingBack = takingBackGifts.has(g.id);
     const funded = said === true || g.status === "ready" || g.status === "claimed";
     // A payment absent from a wallet's history says the gift was not paid
@@ -8912,17 +8960,21 @@ export function App() {
   // history (`giftsFunded`), with every read of it: kept for that view, and
   // shown only while the screen shows it. A read that fails, for the view
   // still shown, leaves each unknown (null), never as it last read.
-  const [giftFundingShown, setGiftFunding] = useState({ view: null, of: {} });
+  // The same read says which of their payments the wallet still holds
+  // unsent (`unsent`, by address): those read as being sent, with no Take
+  // back, wherever their payment is in the history, listed or not.
+  const [giftFundingShown, setGiftFunding] = useState({ view: null, of: {}, unsent: [] });
   const giftFunding = sameShown(giftFundingShown.view, walletView) ? giftFundingShown.of : {};
+  const unsentGifts = useMemo(() => new Set(sameShown(giftFundingShown.view, walletView) ? giftFundingShown.unsent : []), [giftFundingShown, walletView]);
   const giftsNow = useRef(gifts);
   giftsNow.current = gifts;
   const readGiftFunding = (view) => {
     const addresses = giftsNow.current.filter((g) => g.status !== "claimed" && typeof g.address === "string").map((g) => g.address);
     if (!addresses.length) return;
-    const answered = (of) => setGiftFunding((now) => (sameView(now.view, view) && JSON.stringify(now.of) === JSON.stringify(of) ? now : { view, of }));
+    const answered = (of, unsent) => setGiftFunding((now) => (sameView(now.view, view) && JSON.stringify([now.of, now.unsent]) === JSON.stringify([of, unsent]) ? now : { view, of, unsent }));
     wallet.giftsFunded(view, addresses).then(
-      (paid) => answered(Object.fromEntries(addresses.map((address) => [address, paid.includes(address)]))),
-      () => { if (sameView(shownView.current, view)) answered(Object.fromEntries(addresses.map((address) => [address, null]))); },
+      ({ paid, unsent }) => answered(Object.fromEntries(addresses.map((address) => [address, paid.includes(address)])), unsent),
+      () => { if (sameView(shownView.current, view)) answered(Object.fromEntries(addresses.map((address) => [address, null])), []); },
     );
   };
   // The gifts this tab is paying now, by address: shown as being sent, not
@@ -8940,6 +8992,29 @@ export function App() {
     takingBack.current.add(gift.id);
     setTakingBackGifts(new Set(takingBack.current));
     try {
+      // Whether its payment has gone out, read now from the wallet's whole
+      // history in the view taking it back: not from Activity's page, which
+      // may not list it, nor from a refresh that may not have landed yet.
+      // A payment still unsent cannot reach the courier, and a claim would
+      // only wait on it; one that cannot be read starts no claim either.
+      let unsent;
+      try {
+        ({ unsent } = await wallet.giftsFunded(view, [gift.address]));
+      } catch {
+        setGiftNotice({ title: "Could not take back the gift", description: "Its payment could not be checked, so nothing was taken back. Try again in a moment." });
+        return;
+      }
+      if (unsent.includes(gift.address)) {
+        setGiftNotice({ title: "Could not take back the gift", description: "Its payment has not gone out yet. It can be taken back once it has." });
+        return;
+      }
+      // Kept beside its record until the claim settles, as its pending
+      // claim is, so that the claim resumed after a reload still reads as
+      // a take-back for this wallet (`givenBy`). A browser that refuses the
+      // write still takes it back; only that wording after a reload is lost.
+      try {
+        givenGiftStore.markTakingBack(gift.id, view);
+      } catch {}
       if (await takeGift(gift.secret, view, true)) {
         try {
           givenGiftStore.advance(gift.id, "claimed");
@@ -9468,6 +9543,7 @@ export function App() {
                                   gifts={gifts}
                                   giftFunding={giftFunding}
                                   givingGifts={givingGifts}
+                                  unsentGifts={unsentGifts}
                                   takingBackGifts={takingBackGifts}
                                   walletIdentity={walletView?.identity ?? null}
                                   walletInstance={walletView?.instance ?? null}

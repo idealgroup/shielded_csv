@@ -60,6 +60,7 @@ test("the shared mapper preserves confirmation progress and payment requests", (
   });
   assert.equal(result.transfers[0].status, "PENDING");
   assert.equal(result.transfers[0].memo, "Preconfirmed");
+  assert.equal(result.transfers[0].confirmation, "published", "whether the publisher holds it, for a gift's Take back");
   assert.equal(result.transfers[0].coin, "sent-coin");
   assert.equal(result.transfers[0].created, null, "invalid timestamps cannot break Activity");
   assert.equal(result.transfers[1].direction, "INCOMING");

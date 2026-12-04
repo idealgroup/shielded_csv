@@ -33,6 +33,8 @@ export function activityHistory({ history, receipt, incoming, requests, contacts
       direction: incoming ? "INCOMING" : "OUTGOING",
       amount: Number(t.amount),
       status: transferProgress(t, receipt).status,
+      // "pending" until the publisher holds the sigil that finalises it.
+      confirmation: t.confirmation ?? null,
       courier: t.courier ?? null,
       counterparty: t.counterparty,
       // For a payment made to a request, the mailbox its handoff went to,

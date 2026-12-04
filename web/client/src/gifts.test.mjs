@@ -425,6 +425,9 @@ test("reload starts every pending gift and deduplicates the opened link", async 
     useState: () => [null, () => {}], useEffect: (effect) => effect(),
     keptLandingGift: () => kept, keepLandingGift: (secret) => { kept = secret; },
     giftFromLink: () => null, clearProtocolPayload() {}, location: { href: "https://wallet.test/" },
+    // The gifts this browser made, which decide a resumed claim's wording
+    // (`givenBy`): none of these.
+    allGifts: () => [],
     wallet: {
       hasStoredWallet: () => true,
       pendingGifts: () => [SECRET_A, SECRET_B],
@@ -439,7 +442,8 @@ test("reload starts every pending gift and deduplicates the opened link", async 
       },
     },
   });
-  const start = main.indexOf("function useGift() {");
+  // From `givenBy`, which `useGift` asks whose gift a claim is.
+  const start = main.indexOf("function givenBy(");
   const end = main.indexOf("// A gift link opened where", start);
   vm.runInContext(`${main.slice(start, end)}; useGift();`, context);
   await new Promise((resolve) => setImmediate(resolve));
@@ -477,7 +481,8 @@ test("pending recovery does not create or claim into an unchosen wallet", () => 
       pendingGifts: () => { assert.fail("must wait for a chosen wallet"); },
     },
   });
-  const start = main.indexOf("function useGift() {");
+  // From `givenBy`, which `useGift` asks whose gift a claim is.
+  const start = main.indexOf("function givenBy(");
   const end = main.indexOf("// A gift link opened where", start);
   vm.runInContext(`${main.slice(start, end)}; useGift();`, context);
 });
