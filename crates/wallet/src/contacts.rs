@@ -713,16 +713,27 @@ impl Contacts {
         let contact = self.contacts.remove(position);
         let shared = self.courier.as_deref().or(default);
         self.removed.push(Removed::new(&contact, shared));
-        for r in self.received.iter_mut().filter(|r| r.from == id) {
-            if r.state
-                .settle(&mut r.changed_at, RequestState::Dismissed, at)
-            {
-                r.dismissed_by_removal = true;
-            }
-            r.decline_due = false;
-        }
+        Self::dismiss_removed_requests(&mut self.received, id, at);
         self.compact();
         true
+    }
+
+    /// Dismiss at `at` the open requests among `records` that contact `id`
+    /// sent, for it alone, and drop the declines owed it.
+    pub(crate) fn dismiss_removed_requests(
+        records: &mut [ReceivedRequest],
+        id: ContactId,
+        at: u64,
+    ) {
+        for request in records.iter_mut().filter(|request| request.from == id) {
+            if request
+                .state
+                .settle(&mut request.changed_at, RequestState::Dismissed, at)
+            {
+                request.dismissed_by_removal = true;
+            }
+            request.decline_due = false;
+        }
     }
 
     /// Whether contact `id` was removed.

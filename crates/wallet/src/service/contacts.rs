@@ -206,6 +206,11 @@ impl<P: AccountProver> WalletService<P> {
     /// the courier; the same request another contact sent stays open. A card
     /// rotation still awaiting its acknowledgement, the declines and the
     /// update owed are dropped.
+    ///
+    /// The open requests are also dismissed in the saved state of an
+    /// interrupted payment, so undoing that payment does not reopen them.
+    /// While a payment is interrupted no settled request's entries are
+    /// deleted, since undoing it can reopen a request it paid.
     pub async fn remove_contact(&mut self, id: ContactId) -> Result<RemovedContact, Error> {
         self.settle().await?;
         let contact = self.contact(id)?;
@@ -234,12 +239,14 @@ impl<P: AccountProver> WalletService<P> {
         let at = self.now().unwrap_or(0);
         let before = self.wallet.clone();
         self.wallet
-            .contacts_mut()
-            .remove(id, self.network.courier.as_deref(), at);
+            .remove_contact(id, self.network.courier.as_deref(), at);
         self.persist_or_restore(before).await?;
         self.unconfirmed_contact_saves.remove(&id);
         self.unconfirmed_loaded_rotations.remove(&id);
-        self.forget_requests().await;
+        // Other contacts may have requests whose payment can still be rolled back.
+        if self.wallet.interrupted_payment().is_none() {
+            self.forget_requests().await;
+        }
         Ok(if reachable {
             RemovedContact {
                 cancelled: open,

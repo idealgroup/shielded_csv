@@ -1917,6 +1917,13 @@ removed, and a removed contact stays removed. The records of its requests,
 its cancellations and the declines owed it count as settled there, and a
 keyfile's records may name a removed contact as well as a kept one.
 
+A removal made while a payment is interrupted stands if that payment is
+undone: the requests dismissed with the contact are dismissed in the
+payment's saved state too, so restoring it does not reopen them. While the
+payment is unresolved, removal deletes no settled request's entries from the
+courier: undoing the payment can reopen a request it paid, whose entries are
+then still needed.
+
 **Restore.** The keyfile and backup hold the issued count and which addresses are
 the public card and each contact's cards. A backup older than a rotation can
 leave the wallet unable to authenticate contact control messages until the

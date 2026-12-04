@@ -1841,6 +1841,18 @@ impl<P: AccountProver> Wallet<P> {
         &mut self.contacts
     }
 
+    /// Remove contact `id` at `at`, `default` being the wallet's courier
+    /// ([`Contacts::remove`]). The requests it sent are dismissed in the
+    /// snapshot of an interrupted payment too, so undoing that payment does
+    /// not reopen them.
+    pub(crate) fn remove_contact(&mut self, id: ContactId, default: Option<&str>, at: u64) {
+        if self.contacts.remove(id, default, at)
+            && let Some(attempt) = &mut self.attempt
+        {
+            Contacts::dismiss_removed_requests(&mut attempt.received, id, at);
+        }
+    }
+
     /// How many addresses this wallet has issued.
     pub fn addresses_issued(&self) -> u32 {
         self.addresses_issued
@@ -4886,6 +4898,12 @@ mod tests {
             .signed_request(Chain::Local, payee.addresses_issued() - 1, None, None, None)
             .unwrap();
         let hash = request.request_hash().unwrap();
+        w.new_address();
+        let index = w.addresses_issued() - 1;
+        let id = w
+            .contacts_mut()
+            .add("payee".into(), request.clone(), index, false, 0, None);
+        assert_eq!(id, 0);
         let arrival = Arrival {
             courier: "http://courier.test".into(),
             index: 0,
@@ -4900,6 +4918,14 @@ mod tests {
         w.send(request.opening.address(), Value(3)).unwrap();
         w.contacts_mut().paid(hash, 2);
         w.begin_payment(&before);
+        let mut removed = w.clone();
+        removed.remove_contact(id, None, 3);
+        let mut removed = Wallet::from_keyfile(&removed.to_keyfile()).unwrap();
+        assert_eq!(removed.unmake_payment(), Some(vec![0]));
+        let record = &removed.contacts().received()[0];
+        assert_eq!(record.state, RequestState::Dismissed);
+        assert!(record.dismissed_by_removal);
+        assert_eq!(record.changed_at, 3);
         assert_eq!(w.unmake_payment(), Some(vec![0]));
         assert_eq!(w.contacts().received(), before.contacts().received());
         assert_eq!(w.contacts().received()[0].state, RequestState::Open);
