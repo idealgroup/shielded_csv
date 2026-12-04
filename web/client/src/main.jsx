@@ -63,7 +63,7 @@ function CardAction({ children }) {
   const present = useIsPresent();
   return present && host ? createPortal(children, host) : present ? children : null;
 }
-import { afterBackgroundClaim, CLAIM_ROW_STATES, CLAIMED_TIP, claimActivityNote, claimableTips, FRAGMENT_KEYS, TIP_CHECK_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, escrowNotice, FAUCET_AFTER_LINK, faucetAfterLink, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, noXAccount, PAYOUT_CHECK_MS, PROFILE_UNCHECKED, receivedTipLabel, releases, rememberProfile, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreRecovery, restoreQuestion, RESTORE_SAVE_FAILED, restoreSaved, restoreShown, RESTORE_UNSAVED, savedProfile, rowSettled, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipHandles, tippedHandles, tipProfile, tipProfiles, tipRevocable, tipState, tipSuggestions, topUpLow, unlinked, WALLET_CHANGED, coinsToCheck, withClaim, withPayouts, withReceived, accountHandles, alreadyLinkedMessage, isAccountId, LINK_CAP_MESSAGE, linkedAccount, linkFull, linkPrivacy, markReceivedTips, MAX_LINKED_HANDLES, overCapMessage, payoutEntries, restoreOverCap, RESTORE_TOO_MANY, typedHandles } from "./tips.js";
+import { afterBackgroundClaim, CLAIM_ROW_STATES, CLAIMED_TIP, claimActivityNote, claimableTips, FRAGMENT_KEYS, TIP_CHECK_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, FAUCET_AFTER_LINK, faucetAfterLink, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, noXAccount, PAYOUT_CHECK_MS, receivedTipLabel, releases, rememberProfile, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreRecovery, restoreQuestion, RESTORE_SAVE_FAILED, restoreSaved, restoreShown, RESTORE_UNSAVED, savedProfile, rowSettled, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipHandles, tippedHandles, tipProfile, tipProfiles, tipRevocable, tipState, tipSuggestions, topUpLow, unlinked, WALLET_CHANGED, coinsToCheck, withClaim, withPayouts, withReceived, accountHandles, alreadyLinkedMessage, isAccountId, LINK_CAP_MESSAGE, linkedAccount, linkFull, linkPrivacy, markReceivedTips, MAX_LINKED_HANDLES, overCapMessage, payoutEntries, restoreOverCap, RESTORE_TOO_MANY, typedHandles } from "./tips.js";
 
 const metadata = wallet.metadata;
 // The network's names service, for tips to X handles, where network.json
@@ -2283,11 +2283,23 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   const [tipTyped, setTipTyped] = useState(startTip ?? "");
   const [tipTo, setTipTo] = useState(null);
   const [tipError, setTipError] = useState("");
-  // The read a tip waits on (`tipAfterRead`, its number in `reads`): while
+  const [tipConfirmation, setTipConfirmation] = useState(null);
+  const armedTip = useRef(null);
+  const clearTipConfirmation = () => {
+    clearTimeout(armedTip.current?.timer);
+    armedTip.current = null;
+    setTipConfirmation(null);
+  };
+  useEffect(() => () => {
+    clearTimeout(armedTip.current?.timer);
+    armedTip.current = null;
+  }, []);
+  // The read a tip waits on (`readTipForReview`, its number in `reads`): while
   // it runs the keypad is locked (`tipLocked`).
   const [tipEntry, setTipEntry] = useState(null);
   const tipField = useRef(null);
   const cancelGift = () => {
+    clearTipConfirmation();
     activeGiftReview.current = null;
     setGiftReview(null);
     setGiftKind("link");
@@ -2439,6 +2451,9 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     });
   }, []);
   const present = useIsPresent();
+  useEffect(() => {
+    if (!present || replaced) clearTipConfirmation();
+  }, [present, replaced]);
   useLayoutEffect(() => () => { activeGiftReview.current = null; }, [present]);
   useEffect(() => {
     if (!present) {
@@ -3643,6 +3658,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
 
   // The tip review opens with the handle that Send is checking.
   const showTip = (handle) => {
+    clearTipConfirmation();
     if (!activeGiftReview.current) {
       const review = { amount: sats };
       activeGiftReview.current = review;
@@ -3659,18 +3675,25 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // The handle typed changed: where it goes is not known until it is
   // checked again.
   const typeTip = (value) => {
+    clearTipConfirmation();
     if (reading) cancelRead();
     setTipTyped(value);
     setTipTo(null);
     setTipError("");
     setKeyChanged(null);
   };
-  // A suggestion's handle is read and shown, and sends nothing by itself:
-  // Tip then tips the route it shows.
+  // A suggestion's handle is read and shown for the usual tip confirmation.
   const checkTip = (handle) => {
     if (!handle || submitting) return;
     setTipEntry(null);
     resolve(`@${handle}`, { preserve: true });
+  };
+
+  const validTipAmount = (amount) => {
+    if (amount && !exceeds(amount)) return true;
+    setSendError(!amount ? "Choose an amount" : "Not enough balance");
+    shake();
+    return false;
   };
 
   // A tip of `amount` to `route`, as the tip service read it. The route
@@ -3680,58 +3703,56 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // account is never tipped.
   const tipRoute = (route, amount) => {
     if (!present || submitting || replaced || giftKind !== "tip" || !route || route.profile?.state === "missing") return false;
-    if (!amount || exceeds(amount)) {
-      setSendError(!amount ? "Choose an amount" : "Not enough balance");
-      shake();
-      return false;
-    }
+    if (!validTipAmount(amount)) return false;
     // Its profile goes with it, kept for the suggestions and Activity once
     // the wallet has made the payment (`sendTip`).
     const keep = route.profile?.state === "found" || (route.profile?.state === "registered" && route.profile.name) ? { profile: route.profile } : {};
     return dispatch({ tip: { handle: route.tip, amount, registered: route.registered, address: route.registered ? route.tipAddress : null, view: route.tipView, ...keep } });
   };
-  // Called once a read lands, after renders that read began under: the
-  // tip is checked against Send as it is then, not as it was.
-  const tipLanded = useRef(null);
-  tipLanded.current = tipRoute;
+  const armTip = (route, amount) => {
+    if (!present || submitting || replaced || giftKind !== "tip" || route.profile?.state === "missing") return false;
+    if (!validTipAmount(amount)) return false;
+    clearTimeout(armedTip.current?.timer);
+    const confirmation = { route, amount, deadline: performance.now() + TIP_CONFIRM_MS };
+    confirmation.timer = setTimeout(() => {
+      if (armedTip.current === confirmation) clearTipConfirmation();
+    }, TIP_CONFIRM_MS);
+    armedTip.current = confirmation;
+    setTipConfirmation(confirmation);
+    return true;
+  };
+  // A route read asynchronously must arm against the current wallet view.
+  const armTipAfterRead = useRef(null);
+  armTipAfterRead.current = armTip;
 
-  // Tip, or Enter in the handle's field. A route shown is tipped as it is,
-  // for the keypad's amount. Otherwise the handle is read (`tipAfterRead`)
-  // and tipped once its route is known: entering the handle is the
-  // confirmation.
-  const enterTip = (handle) => {
+  // Only the confirmation shown for this route and amount can send. Check
+  // its deadline again at submission in case the expiry timer was delayed.
+  const enterTip = (handle, shown) => {
     if (!present || submitting || replaced || reading || giftKind !== "tip") return false;
-    if (tipTo) return tipRoute(tipTo, sats);
-    if (!handle) return false;
-    return tipAfterRead(handle);
+    if (!tipTo) return !!handle && readTipForReview(handle);
+    if (!shown) return armTip(tipTo, sats);
+    if (shown !== armedTip.current) return false;
+    clearTipConfirmation();
+    if (shown.route !== tipTo || shown.amount !== sats || shown.deadline <= performance.now()) return false;
+    return tipRoute(shown.route, shown.amount);
   };
 
-  // Read `handle` (after `before`, if given, as a forget is) and tip the
-  // keypad's amount, as it is now, to the route the read gives, unless the
-  // read fails, X has no such account, or the read is cancelled or
-  // superseded first (the handle edited, the tip review closed,
-  // another read begun): then nothing is sent. An amount the tip could
-  // not be made for is refused before anything is asked. The keypad is
-  // locked from here until the tip goes or the read ends (`tipLocked`), so
-  // the amount tipped is the amount shown when the handle was entered.
-  const tipAfterRead = (handle, options = {}, before = null) => {
-    if (!present || submitting || replaced) return false;
+  // Lock the amount until this check ends. Tip starts the countdown only
+  // after a current route arrives. Checking a replacement wallet just
+  // shows the route, so a new Tip press starts its review.
+  const readTipForReview = (handle, { within = null, before, arm = true } = {}) => {
+    if (!present || submitting || replaced || reading) return false;
     const tipped = sats;
-    if (!tipped || exceeds(tipped)) {
-      setSendError(!tipped ? "Choose an amount" : "Not enough balance");
-      shake();
-      return false;
-    }
+    if (!validTipAmount(tipped)) return false;
     const read = ++reads.current;
     setTipEntry(read);
     setReading(true);
     setSendError("");
     Promise.resolve(before?.())
-      .then(() => (read === reads.current ? resolve(`@${handle}`, { preserve: true, read, ...options }) : undefined))
+      .then(() => (read === reads.current ? resolve(`@${handle}`, { preserve: true, read, within }) : undefined))
       .then((route) => {
         setTipEntry((entry) => (entry === read ? null : entry));
-        if (!route || read !== reads.current) return;
-        tipLanded.current(route, tipped);
+        if (arm && route && read === reads.current) armTipAfterRead.current(route, tipped);
       });
     return true;
   };
@@ -3832,8 +3853,8 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
       if (disclosureChanged) decideAgain();
       // A tip refused because its handle resolves elsewhere now: the
       // handle is checked again, amount kept, and Tip on X shows where the
-      // tip goes now, under the alert. Nothing is sent to it until Tip is
-      // pressed again: the user confirms the route as it is now. A check
+      // tip goes now, under the alert. Sending to it requires a new
+      // confirmation. A check
       // that fails (a wallet changed since its address was kept) says why
       // in the row. It is read for the wallet the tip was confirmed in, so
       // it is refused if another is installed since.
@@ -3857,16 +3878,19 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
 
   // A handle whose wallet changed since this wallet kept its address
   // (`keyChanged`): its kept address is forgotten, for the wallet that read
-  // it, and the handle checked again and tipped, as Tip does for a handle
-  // not read yet (`tipAfterRead`): the user asked to pay the new wallet.
+  // it, and the handle checked again so its new route can be reviewed.
   // An amount the tip could not be made for is refused first, and nothing
   // is forgotten. Refused if another wallet is installed: the check again
   // then fails as any check does.
-  const payNewWallet = () => {
+  const checkNewWallet = () => {
     const { handle, view } = keyChanged;
-    tipAfterRead(handle, { within: view }, async () => {
-      setKeyChanged(null);
-      await NAMES.as(view).forget(handle).catch(() => {});
+    readTipForReview(handle, {
+      within: view,
+      arm: false,
+      before: async () => {
+        setKeyChanged(null);
+        await NAMES.as(view).forget(handle).catch(() => {});
+      },
     });
   };
 
@@ -4327,7 +4351,8 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
               keyChanged={keyChanged}
               onCheck={checkTip}
               onTip={enterTip}
-              onPayNewWallet={payNewWallet}
+              onCheckNewWallet={checkNewWallet}
+              confirmation={tipConfirmation?.route === tipTo && tipConfirmation.amount === sats ? tipConfirmation : null}
               sending={submitting}
               blocked={replaced}
               amount={amount}
@@ -4337,6 +4362,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
               keypadLocked={tipLocked}
               onAmount={(text) => {
                 if (submitting || tipLocked) return;
+                clearTipConfirmation();
                 setSendError("");
                 amount.enter(text);
               }}
@@ -4843,7 +4869,9 @@ function AmountBox({ label, text, sub, onChange }) {
 
 // Use the same recipient, keypad and total layout as Send's contact review.
 // Only the handle and the status of its tip route are specific to X.
-function TipReview({ fieldRef, typed, onType, tipped, profiles, reading, error, to, keyChanged, onCheck, onTip, onPayNewWallet, sending, blocked, amount, price, total, sendError, keypadLocked, onAmount, close }) {
+const TIP_CONFIRM_MS = 5000;
+
+function TipReview({ fieldRef, typed, onType, tipped, profiles, reading, error, to, keyChanged, onCheck, onTip, onCheckNewWallet, confirmation, sending, blocked, amount, price, total, sendError, keypadLocked, onAmount, close }) {
   const { rows, typed: handle } = tipSuggestions(tipped, profiles, typed, 3);
   const notHandle = String(typed ?? "").trim() !== "" && !handle;
   const chips = !to && !reading && !error && !notHandle ? rows.filter((r) => r.handle !== handle) : [];
@@ -4854,7 +4882,10 @@ function TipReview({ fieldRef, typed, onType, tipped, profiles, reading, error, 
       className="send-review flex min-h-0 flex-1 flex-col gap-1 overflow-hidden"
       onSubmit={(event) => {
         event.preventDefault();
-        if (!tipOff) onTip(handle);
+        if (!tipOff) onTip(handle, confirmation);
+      }}
+      onKeyDown={(event) => {
+        if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
       }}
     >
       <div className="send-review-receivers no-scrollbar min-h-[100px] flex-1 overflow-y-auto" inert={sending || undefined}>
@@ -4896,22 +4927,16 @@ function TipReview({ fieldRef, typed, onType, tipped, profiles, reading, error, 
           {(error || notHandle) && (
             <div className="mt-1 flex flex-wrap items-center gap-x-2">
               <p role="alert" className="text-[12px] leading-snug text-red-600 dark:text-red-400">{error || namesErrorMessage({ namesCode: "handle" })}</p>
-              {/* An address already kept for this handle can change. The
-                  user must explicitly ask to pay its new wallet. */}
+              {/* A kept address can change. Check the replacement before
+                  asking the user to confirm it. */}
               {error && keyChanged && (
-                <PressDepth depth={0} onClick={onPayNewWallet} className="h-6! border-0! px-0! text-[12px]! underline">
-                  {`Pay @${keyChanged.handle}'s new wallet`}
+                <PressDepth depth={0} onClick={onCheckNewWallet} className="h-6! border-0! px-0! text-[12px]! underline">
+                  {`Check @${keyChanged.handle}'s new wallet`}
                 </PressDepth>
               )}
             </div>
           )}
           {missing && <p role="alert" className="mt-1 text-[12px] font-semibold leading-snug">{noXAccount(to.tip)}</p>}
-          {to && !missing && (!to.registered || to.profile?.state === "unavailable") && (
-            <div className="mt-1 text-[12px] leading-snug">
-              {!to.registered && <p>{escrowNotice()}</p>}
-              {to.profile?.state === "unavailable" && <p>{PROFILE_UNCHECKED}</p>}
-            </div>
-          )}
           {chips.length > 0 && (
             <div className="mt-2 grid grid-cols-3 gap-1">
               {chips.map((r) => (
@@ -4942,8 +4967,15 @@ function TipReview({ fieldRef, typed, onType, tipped, profiles, reading, error, 
       </div>
       <div className="send-review-confirmation shrink-0">
         {total}
-        <PressDepth type="submit" disabled={tipOff} wrapperClassName="w-full" className="h-11! w-full">
-          {sending ? "Sending" : "Tip"}
+        <PressDepth type="submit" disabled={tipOff} depth={confirmation ? 0 : undefined} wrapperClassName="w-full"
+          className={`w-full overflow-hidden ${confirmation ? "h-12! bg-transparent! dark:bg-transparent!" : "h-11!"}`}>
+          {confirmation && (
+            <motion.span key={confirmation.deadline} aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 bottom-0 h-1 origin-left bg-current opacity-25 motion-reduce:hidden"
+              initial={{ scaleX: 1 }} animate={{ scaleX: 0 }}
+              transition={{ duration: Math.max(0, confirmation.deadline - performance.now()) / 1000, ease: "linear" }} />
+          )}
+          {sending ? "Sending" : confirmation ? "Looks good to me" : "Tip"}
         </PressDepth>
       </div>
     </form>

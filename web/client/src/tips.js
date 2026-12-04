@@ -204,13 +204,6 @@ export function walletLinkUrl(walletApp, signIn) {
   return url.href;
 }
 
-// The words for a tip to a handle that has no wallet yet, in Send's Tip
-// on X under "No linked wallet · held by the tip service", which says who
-// holds it meanwhile.
-export function escrowNotice() {
-  return "They can claim the tip by signing in with X. Until then, you can take it back from Activity.";
-}
-
 // A date in the app's words: "2 Dec".
 export function shortDate(seconds) {
   const date = new Date(Number(seconds) * 1000);
@@ -1081,12 +1074,10 @@ export function tipProfile(found, live) {
   return { state: "registered", handle, name: typeof found.name === "string" ? displayName(found.name) : "", picture: null };
 }
 
-// The words for a handle X says does not exist, and for one that could not
-// be checked.
+// The words for a handle X says does not exist.
 export function noXAccount(handle) {
   return `No X account called @${handle}`;
 }
-export const PROFILE_UNCHECKED = "Couldn’t look up this X profile. Check the handle before sending.";
 
 // The most profiles a wallet keeps in this browser; past it the oldest go.
 export const PROFILES_KEPT = 200;
