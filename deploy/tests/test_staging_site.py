@@ -765,10 +765,12 @@ class StagingSite(unittest.TestCase):
         step = workflow_step('Restart the faucet, the stand-in for X and the Lightning payout service', WORKFLOW)
         # Under `set -e` a failed restart would end the script before the
         # journal is read.
-        self.assertIn('systemctl restart glass-faucet-test-faucet glass-faucet-test-xstandin glass-faucet-test-lightning '
-                      '|| { said; exit 1; }\n', step)
-        self.assertEqual(step.count('systemctl restart'), 1)
-        self.assertTrue(step.rstrip().endswith('  done\n  said\n  exit 1\nREMOTE'), step[-80:])
+        self.assertIn('systemctl restart glass-faucet-test-faucet glass-faucet-test-xstandin '
+                      '|| { said faucet xstandin; exit 1; }\n', step)
+        self.assertIn('if ! systemctl restart glass-faucet-test-lightning; then', step)
+        self.assertIn('::warning::Could not restart the staging Lightning payout service.', step)
+        self.assertNotIn('127.0.0.1:9575/status', step)
+        self.assertTrue(step.rstrip().endswith('  done\n  said faucet xstandin\n  exit 1\nREMOTE'), step[-100:])
         # From this restart on, and what was said first.
         self.assertLess(step.index('since=$(date'), step.index('systemctl restart'))
         self.assertIn('--since "$since"', step)

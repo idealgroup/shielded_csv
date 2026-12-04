@@ -71,14 +71,21 @@ class StagingUpgrade(unittest.TestCase):
 echo "systemctl $*" >> "$CALLS"
 if [[ $1 == start && $2 == glass-faucet-test-node && ${BAD_NODE:-0} == 1 ]] &&
    grep -q 'BUILD=new' "$INSTALL/glass"; then exit 1; fi
-if [[ $1 == stop && $2 == glass-faucet-test-faucet ]]; then touch "$CALLS.unlocked"; fi
-if [[ $1 == start && $2 == glass-faucet-test-faucet ]]; then rm -f "$CALLS.unlocked"; fi
+for name in "$@"; do
+  case $name in
+    glass-faucet-test-faucet|glass-faucet-test-lightning)
+      if [[ $1 == stop ]]; then touch "$CALLS.$name.unlocked"; fi
+      if [[ $1 == start ]]; then rm -f "$CALLS.$name.unlocked"; fi ;;
+  esac
+done
+if [[ $1 == is-failed && ${!#} == glass-faucet-test-lightning ]]; then exit 1; fi
 exit 0
 ''')
         self.write_stub('curl', '''
 if [[ ${!#} == */network.json ]]; then
   cp "$INSTALL/app/dist/network.json" "$5"
 fi
+if [[ ${!#} == *:9575/status && ${LND_OFFLINE:-0} == 1 ]]; then exit 7; fi
 ''')
         self.write_stub('caddy', '''
 echo "caddy $*" >> "$CALLS"
@@ -101,14 +108,15 @@ if [[ ${!#} == network ]]; then
     printf '%s\n' "$NETWORK"
   fi
 elif [[ ${!#} == address ]]; then
-  [[ -f "$CALLS.unlocked" ]]
+  [[ -f "$CALLS.glass-faucet-test-faucet.unlocked" ]]
   echo "verify faucet $BUILD" >> "$CALLS"
   [[ $BUILD != new || ${BAD_WALLET:-0} != 1 ]]
   cat "$DATA/faucet/wallet/wallet.bin"
 else
-  [[ ${!#} == balance && -f "$CALLS.unlocked" ]]
+  [[ ${!#} == balance && -f "$CALLS.glass-faucet-test-lightning.unlocked" ]]
   echo "verify lightning $BUILD" >> "$CALLS"
-  [[ $BUILD != new || ${BAD_LIGHTNING:-0} != 1 ]]
+  [[ $BUILD != new || ${BAD_LIGHTNING:-0} != 1 ]] || exit 1
+  [[ $BUILD != old || ${BAD_PREVIOUS_LIGHTNING:-0} != 1 ]]
 fi
 ''')
         path.chmod(0o755)
@@ -154,7 +162,8 @@ fi
         self.assertEqual((self.install / 'app/dist/index.html').read_text(), 'new app')
         calls = self.calls.read_text().splitlines()
         self.assertLess(calls.index('verify faucet new'), calls.index('systemctl start glass-faucet-test-node'))
-        self.assertIn('systemctl start glass-faucet-test-faucet glass-faucet-test-lightning', calls)
+        self.assertIn('systemctl start glass-faucet-test-faucet', calls)
+        self.assertIn('systemctl start glass-faucet-test-lightning', calls)
         self.assertFalse(self.permit.exists())
 
     def test_consensus_change_requires_a_separate_staging_reset(self):
@@ -198,9 +207,56 @@ fi
     def test_failed_node_restart_restores_the_backend_and_app_as_a_set(self):
         result = self.upgrade(BAD_NODE='1')
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('previous staging release is serving again', result.stderr)
+        self.assertIn('previous staging node, web app and faucet are serving again', result.stderr)
         self.assertEqual(self.calls.read_text().count('systemctl start glass-faucet-test-node\n'), 2)
         self.assert_installed_release()
+
+    def test_lnd_outage_keeps_the_new_release(self):
+        result = self.upgrade(LND_OFFLINE='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('::warning::The staging Lightning payout service is unavailable', result.stderr)
+        self.assertNotIn('Restoring the previous release', result.stderr)
+        self.assertIn('BUILD=new', (self.install / 'glass').read_text())
+        self.assertEqual((self.install / 'app/dist/index.html').read_text(), 'new app')
+        self.assertEqual(self.site.read_text(), 'new site')
+
+    def test_lnd_outage_does_not_mask_a_successful_core_rollback(self):
+        result = self.upgrade(BAD_NODE='1', LND_OFFLINE='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('::warning::The staging Lightning payout service is unavailable', result.stderr)
+        self.assertIn('previous staging node, web app and faucet are serving again', result.stderr)
+        self.assertNotIn('Could not restore staging service', result.stderr)
+        self.assert_installed_release()
+
+    def test_rollback_restores_core_if_the_previous_lightning_cannot_open_its_wallet(self):
+        result = self.upgrade(BAD_NODE='1', BAD_PREVIOUS_LIGHTNING='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('previous binary must be able to open its existing wallet', result.stderr)
+        self.assertIn('previous staging node, web app and faucet are serving again', result.stderr)
+        self.assertNotIn('systemctl start glass-faucet-test-lightning', self.calls.read_text())
+        self.assert_installed_release()
+
+    def test_https_warns_on_lightning_outage_and_rejects_the_wrong_network(self):
+        self.write_stub('curl', """
+case ${!#} in
+  */bridge/status) echo '{"gate":true,"lightning":"https://staging.example.org/lightning"}' ;;
+  */lightning/status)
+    if [[ $LIGHTNING == offline ]]; then exit 22; fi
+    printf '{"network":"%s"}\n' "$LIGHTNING" ;;
+esac
+""")
+        step = workflow_step('Check HTTPS', WORKFLOW)
+        for lightning in ('offline', 'signet', 'mainnet'):
+            with self.subTest(lightning=lightning):
+                env = {**os.environ, 'PATH': f'{self.bin}{os.pathsep}{os.environ["PATH"]}',
+                       'DEPLOY_HOST': 'staging.example.org', 'FAUCET_HOST': 'faucet.example.org',
+                       'LIGHTNING': lightning}
+                result = subprocess.run(['bash', '-e', '-o', 'pipefail', '-c', step],
+                                        text=True, capture_output=True, env=env, timeout=10)
+                self.assertEqual(result.returncode, 1 if lightning == 'mainnet' else 0, result.stderr)
+                self.assertEqual('unavailable over HTTPS' in result.stdout, lightning == 'offline')
+                if lightning == 'mainnet':
+                    self.assertIn('must pay Lightning on Signet', result.stderr)
 
     def test_main_reset_does_not_authorize_staging_reset(self):
         main = (ROOT / '.github/workflows/deploy.yml').read_text().split('  deploy-dev:\n', 1)[1]

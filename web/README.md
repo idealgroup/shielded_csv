@@ -845,8 +845,13 @@ and browser wallet derive the installed staging identity, that the genesis
 amount and configured data paths match, and that the candidate can open
 the existing faucet and Lightning wallets. The node must resume its ledger
 checkpoint. The binary, app, config, units and Caddy routing are installed
-as one release. The installer checks the local services and attempts to
-restore the previous release if activation fails. The ledger, courier
+as one release. The installer checks the node, app and faucet and attempts
+to restore the previous release if activation fails. An unavailable
+Lightning payout endpoint produces a warning during rollout or restoration
+so the rest of staging can serve during an LND outage. If the previous
+binary cannot read a checkpoint or keyfile written by the candidate, the
+service journal can identify the incompatible data and the deploy leaves
+that data in place. The ledger, courier
 mailboxes and backups, bridge claims and gate, faucet wallet and enrolments,
 Lightning wallet and payout log, and names registry and escrow survive
 normal upgrades and service restarts. An incompatible identity or store

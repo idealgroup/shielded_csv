@@ -50,22 +50,47 @@ start_core() {
         && systemctl start "$app" "$xstandin" \
         && ready "$app" 30 app_ready && ready "$xstandin" 30 http 9570/
 }
-verify_wallets() {
+verify_faucet_wallet() {
     local binary=$1 settings=$2 address
-    [[ -s "$faucet_dir/wallet/wallet.bin" && -s "$lightning_dir/wallet/wallet.bin" ]] \
-        && [[ ! -e "$lightning_dir/lightning.set-aside" ]] \
+    if [[ -s "$faucet_dir/wallet/wallet.bin" ]] \
         && address=$(as_service "$binary" faucet --config "$settings" address) \
-        && [[ $address == "$recipient" ]] \
-        || { echo "Could not verify staging's funded faucet wallet or Lightning wallet files." >&2; return 1; }
-    # The generic wallet open is read-only and refuses a keyfile the
-    # Lightning service would rotate away. The services have released their locks.
-    as_service "$binary" wallet --config "$settings" \
-        --keyfile "$lightning_dir/wallet/wallet.bin" balance >/dev/null \
-        || { echo "Could not open the existing staging Lightning wallet." >&2; return 1; }
+        && [[ $address == "$recipient" ]]; then
+        return 0
+    fi
+    echo "Could not verify staging's funded faucet wallet." >&2
+    return 1
 }
-start_payouts() {
-    systemctl start "$faucet" "$lightning" \
-        && ready "$faucet" 60 http 9540/status && ready "$lightning" 60 http 9575/status
+verify_lightning_wallet() {
+    local binary=$1 settings=$2
+    # The generic wallet open is read-only and refuses a keyfile the
+    # Lightning service would rotate away. The service has released its lock.
+    if [[ -s "$lightning_dir/wallet/wallet.bin" && ! -e "$lightning_dir/lightning.set-aside" ]] \
+        && as_service "$binary" wallet --config "$settings" \
+            --keyfile "$lightning_dir/wallet/wallet.bin" balance >/dev/null; then
+        return 0
+    fi
+    echo "Could not open the existing staging Lightning wallet." >&2
+    return 1
+}
+start_faucet() {
+    systemctl start "$faucet" && ready "$faucet" 60 http 9540/status
+}
+start_lightning() {
+    # The service can stay unready while LND is unreachable. Core staging
+    # service and rollback must succeed independently of payout readiness.
+    if ! systemctl start "$lightning" || ! ready "$lightning" 5 http 9575/status; then
+        echo '::warning::The staging Lightning payout service is unavailable. Check staging Lightning and LND.' >&2
+    elif ! http 9575/health; then
+        echo '::warning::The staging Lightning service is holding payouts.' >&2
+    fi
+}
+restore_payouts() {
+    verify_faucet_wallet "$root/glass" "$config" && start_faucet || return 1
+    if verify_lightning_wallet "$root/glass" "$config"; then
+        start_lightning
+    else
+        echo '::warning::Lightning remains stopped. The previous binary must be able to open its existing wallet.' >&2
+    fi
 }
 
 network=$(cat "$stage/staging-network-id")
@@ -113,17 +138,17 @@ finish() {
             && systemctl reload caddy \
             && [[ -s "$ledger/state.bin" && ! -e "$permit" ]] \
             && start_core \
-            && verify_wallets "$root/glass" "$config" \
-            && start_payouts \
+            && restore_payouts \
             && systemctl start "$timer"; then
-            echo 'The previous staging release is serving again.' >&2
+            echo 'The previous staging node, web app and faucet are serving again.' >&2
         else
             echo "Could not restore staging service. The previous release files are in $transaction." >&2
+            echo 'The previous binary may refuse a checkpoint or keyfile written in a newer format. Check the service journal before retrying.' >&2
             exit "$status"
         fi
     elif [ "$status" -ne 0 ] && [ -n "$restart_previous" ]; then
-        if ! verify_wallets "$root/glass" "$config" || ! start_payouts; then
-            echo "Could not verify and restart the installed staging payout services." >&2
+        if ! restore_payouts; then
+            echo "Could not verify and restart the installed staging faucet." >&2
         fi
     fi
     rm -rf -- "$transaction"
@@ -150,7 +175,8 @@ install -m 755 "$stage/glass" "$transaction/check/glass"
 install -m 644 "$candidate" "$transaction/check/glass_coins.toml"
 restart_previous=1
 systemctl stop "$faucet" "$lightning"
-verify_wallets "$transaction/check/glass" "$transaction/check/glass_coins.toml"
+verify_faucet_wallet "$transaction/check/glass" "$transaction/check/glass_coins.toml"
+verify_lightning_wallet "$transaction/check/glass" "$transaction/check/glass_coins.toml"
 
 restore=1
 systemctl stop "$timer" "${services[@]}"
@@ -169,7 +195,5 @@ start_core
 systemctl reload caddy
 systemctl enable --now "$timer"
 systemctl enable "${services[@]}"
-start_payouts
-if ! http 9575/health; then
-    echo '::warning::The staging Lightning service is holding payouts.'
-fi
+start_faucet
+start_lightning
