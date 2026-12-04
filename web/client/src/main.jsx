@@ -6270,57 +6270,67 @@ function GiftLanding({ secret, onCreate }) {
     if (status === "claimed") keepLandingGift(null);
   }, [status]);
   return (
-    <main className="mx-auto flex min-h-dvh max-w-[400px] flex-col justify-center gap-3 px-6">
+    <main className="mx-auto flex min-h-dvh max-w-[400px] flex-col justify-center px-6">
       <h1 className="mb-3 text-center text-[22px] font-semibold tracking-tight">
         {status === "claimed" ? "This gift was already received" : status === "ready" ? `You've been sent ${formatBtc(gift.amount)}` : "You've been sent a gift"}
       </h1>
-      {status === "claimed" && (
-        <PressDepth onClick={() => { keepLandingGift(null); location.assign(`${location.origin}${location.pathname}`); }} className="h-11! w-full text-[15px]!">
-          Open the app
-        </PressDepth>
-      )}
-      {status === "not_ready" && (
-        <>
-          <p className="text-center text-[12px] leading-snug">This gift isn't ready yet, try again in a minute.</p>
-          <PressDepth onClick={() => setAsks((n) => n + 1)} className="h-11! w-full text-[15px]!">
-            Retry
-          </PressDepth>
-        </>
-      )}
-      {status === "ready" && inApp && (
-        <p className="text-center text-[12px] leading-snug">
-          This page opened inside the messenger. A wallet created here can be lost, along with the gift.
-          {!android && " Tap Open in browser, then choose Safari in the sheet."}
-        </p>
-      )}
-      {status === "ready" && (
-        <AnimatePresence initial={false} mode="popLayout">
-          <motion.div key={have ? "have" : "choose"} {...FADE} className="flex flex-col gap-3">
-            {have ? (
+      {/* The answer opens under the heading, which moves up with it rather
+          than jumping when it arrives. */}
+      <AnimatePresence initial={false}>
+        {status && (
+          <Collapse key="answer">
+            <div className="flex flex-col gap-3 pt-3">
+            {status === "claimed" && (
+              <PressDepth onClick={() => { keepLandingGift(null); location.assign(`${location.origin}${location.pathname}`); }} className="h-11! w-full text-[15px]!">
+                Open the app
+              </PressDepth>
+            )}
+            {status === "not_ready" && (
               <>
-                <p className="text-center text-[12px] leading-snug">Copy the link, then open your wallet in your browser, go to Send and paste it there.</p>
-                <CopyPress value={giftUrl(secret)} label="Copy link" wrapperClassName="w-full" className="h-11! w-full text-[15px]!" />
-                <span className="fixed right-3 top-3"><FlatClose label="Close" onClick={() => setHave(false)} /></span>
-              </>
-            ) : (
-              <>
-                {inApp && (
-                  <PressDepth onClick={openInBrowser} className="h-11! w-full text-[15px]!">
-                    Open in browser
-                  </PressDepth>
-                )}
-                <PressDepth onClick={() => setHave(true)} className="h-11! w-full text-[15px]!">
-                  I have a wallet on this device
+                <p className="text-center text-[12px] leading-snug">This gift isn't ready yet, try again in a minute.</p>
+                <PressDepth onClick={() => setAsks((n) => n + 1)} className="h-11! w-full text-[15px]!">
+                  Retry
                 </PressDepth>
-                <PressDepth onClick={onCreate} className="h-11! w-full text-[15px]!">
-                  Create a new wallet here
-                </PressDepth>
-                {copied && <p className="text-center text-[12px] leading-snug">Link copied. Open your browser and paste it there.</p>}
               </>
             )}
-          </motion.div>
-        </AnimatePresence>
-      )}
+            {status === "ready" && inApp && (
+              <p className="text-center text-[12px] leading-snug">
+                This page opened inside the messenger. A wallet created here can be lost, along with the gift.
+                {!android && " Tap Open in browser, then choose Safari in the sheet."}
+              </p>
+            )}
+            {status === "ready" && (
+              <AnimatePresence initial={false} mode="popLayout">
+                <motion.div key={have ? "have" : "choose"} {...FADE} className="flex flex-col gap-3">
+                  {have ? (
+                    <>
+                      <p className="text-center text-[12px] leading-snug">Copy the link, then open your wallet in your browser, go to Send and paste it there.</p>
+                      <CopyPress value={giftUrl(secret)} label="Copy link" wrapperClassName="w-full" className="h-11! w-full text-[15px]!" />
+                      <span className="fixed right-3 top-3"><FlatClose label="Close" onClick={() => setHave(false)} /></span>
+                    </>
+                  ) : (
+                    <>
+                      {inApp && (
+                        <PressDepth onClick={openInBrowser} className="h-11! w-full text-[15px]!">
+                          Open in browser
+                        </PressDepth>
+                      )}
+                      <PressDepth onClick={() => setHave(true)} className="h-11! w-full text-[15px]!">
+                        I have a wallet on this device
+                      </PressDepth>
+                      <PressDepth onClick={onCreate} className="h-11! w-full text-[15px]!">
+                        Create a new wallet here
+                      </PressDepth>
+                      {copied && <p className="text-center text-[12px] leading-snug">Link copied. Open your browser and paste it there.</p>}
+                    </>
+                  )}
+                </motion.div>
+              </AnimatePresence>
+            )}
+            </div>
+          </Collapse>
+        )}
+      </AnimatePresence>
     </main>
   );
 }
