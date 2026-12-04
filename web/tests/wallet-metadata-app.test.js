@@ -1793,7 +1793,7 @@ test("real App: a tip confirmed for escrow is checked again once the handle's ro
   try {
     await app.activate("wallet-a"); await app.click("Send");
     await app.chooseSendOption("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@erin"); await app.click("Done");
-    assert.match(app.host.textContent, /They can claim this by signing in with X/);
+    assert.match(app.host.textContent, /They can claim the tip by signing in with X/);
     assert.equal(app.host.querySelector('input[aria-label="X handle"]')?.value, "erin", "the handle opens its tip review");
     assert.equal(app.button("Slide to fund gift"), undefined, "a tip has no gift funding action");
     await app.amountKey("4");
@@ -1805,7 +1805,7 @@ test("real App: a tip confirmed for escrow is checked again once the handle's ro
     const alert = app.host.querySelector('[role="alert"]');
     assert.match(alert?.textContent ?? "", /@erin's tip route changed\. Nothing was sent\./);
     assert.match(app.host.textContent, /Their wallet · /);
-    assert.doesNotMatch(app.host.textContent, /They can claim this by signing in with X/);
+    assert.doesNotMatch(app.host.textContent, /They can claim the tip by signing in with X/);
     assert.equal(app.host.querySelector('output[aria-label="Amount"]')?.value, "4", "the amount typed is kept");
     assert.equal(calls.length, 3, "the new route is not tipped by itself");
     await app.click("Tip");
@@ -1930,7 +1930,7 @@ test("real App: a tipped handle's X profile is kept in its own wallet and pictur
   try {
     await app.activate("wallet-a"); await app.click("Send");
     await app.chooseSendOption("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@erin_x"); await app.click("Done");
-    assert.match(app.host.textContent, /@Erin_X/);
+    assert.equal(app.host.querySelector('input[aria-label="X handle"]').value, "Erin_X");
     await app.click("4");
     await app.click("Tip");
     await app.finishSendTransition();

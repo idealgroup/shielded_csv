@@ -99,7 +99,7 @@ test("names-service failures read as the app's words, by their code alone", () =
   assert.equal(namesErrorMessage({ namesCode: "network", message: "the names service is on another network" }, "carol"), NETWORK_CHANGED);
   assert.match(NETWORK_CHANGED, /another network.*Nothing was sent, linked or claimed/);
   assert.equal(namesErrorMessage(new Error("plain")), "plain");
-  assert.equal(escrowNotice(), "They can claim this by signing in with X. Until they do, you can take it back.");
+  assert.equal(escrowNotice(), "They can claim the tip by signing in with X. Until then, you can take it back from Activity.");
 });
 
 test("a sent tip's label and state, as Activity shows them", () => {
@@ -507,7 +507,7 @@ test("a profile is looked up at the tip service, never at X, and read into three
   assert.deepEqual(await lookupProfile(base, "carol", { fetch: slow, timeoutMs: 5 }), unavailable);
 
   assert.equal(noXAccount("ghost"), "No X account called @ghost");
-  assert.equal(PROFILE_UNCHECKED, "Not checked against X. Make sure the handle is right.");
+  assert.equal(PROFILE_UNCHECKED, "Couldn’t look up this X profile. Check the handle before sending.");
 });
 
 test("a profile's name, however it comes, loses controls and direction overrides", async () => {

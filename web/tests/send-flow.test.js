@@ -1019,7 +1019,7 @@ test("Send: contacts and remembered X recipients share an alphabetical list and 
     assert.match(app.host.textContent, /held by the tip service/);
     assert.deepEqual(names.calls, [["resolve", "yves"]]);
     assert.equal(app.sent.length, 0);
-    await app.click("Close gift");
+    await app.click("Close tip");
 
     await app.click(recipientRows(app).find((row) => row.getAttribute("aria-label") === "Tip @alexa on X"));
     assert.equal(handleField(app)?.value, "alexa");
@@ -3048,6 +3048,36 @@ async function openTipForEditing(app, calls) {
   calls.length = 0;
 }
 
+test("Send: the single tip review places the editable recipient and amount above the keypad", async () => {
+  const names = tipNames({ carol: { registered: true, handle: "carol", name: "Carol Chen", address: "a".repeat(64) } });
+  const app = await harness({ names });
+  try {
+    await app.search("@carol");
+    await app.enter();
+    const field = handleField(app);
+    assert.ok(field);
+    const recipient = field.closest(".send-review-receivers");
+    const amount = app.host.querySelector('output[aria-label="Amount"]');
+    const keypad = app.host.querySelector('[aria-label="Number pad"]');
+    const total = [...app.host.querySelectorAll("span")].find((element) => element.textContent === "Total");
+    const tip = app.button("Tip");
+    assert.equal(field.value, "carol");
+    assert.ok(!field.readOnly && !field.disabled);
+    assert.ok(recipient?.contains(amount));
+    const summary = recipient.cloneNode(true);
+    summary.querySelector('input[aria-label="X handle"]').closest("label").remove();
+    assert.doesNotMatch(summary.textContent, /@carol/i, "the handle appears in its editable field only");
+    const follows = window.Node.DOCUMENT_POSITION_FOLLOWING;
+    assert.ok(recipient.compareDocumentPosition(keypad) & follows);
+    assert.ok(keypad.compareDocumentPosition(total) & follows);
+    assert.ok(total.compareDocumentPosition(tip) & follows);
+    await app.amountKey("5");
+    assert.equal(amount.value, "5");
+    assert.match(total.parentElement.textContent, /₿ 5/);
+    assert.equal(app.sent.length, 0);
+  } finally { await app.close(); }
+});
+
 test("Send: @handle of a registered wallet pays its kept address as a tip", async () => {
   const names = tipNames({ carol: { registered: true, handle: "carol", address: "a".repeat(64) } });
   const app = await harness({ names });
@@ -3056,7 +3086,7 @@ test("Send: @handle of a registered wallet pays its kept address as a tip", asyn
     assert.deepEqual(names.calls, [["resolve", "carol"]]);
     assert.equal(handleField(app).value, "carol");
     assert.match(app.host.textContent, new RegExp(`Their wallet · ${"a".repeat(10)}…${"a".repeat(10)}`));
-    assert.doesNotMatch(app.host.textContent, /They can claim this by signing in with X/);
+    assert.doesNotMatch(app.host.textContent, /They can claim the tip by signing in with X/);
     assert.equal(app.sent.length, 0, "a handle read on Send is shown, not tipped");
     assert.ok(!app.button("Slide to tip @carol"), "Tip on X has no slide");
     await app.click("Tip");
@@ -3078,8 +3108,8 @@ test("Send: @handle with no wallet says where the tip waits, and pays escrow", a
   try {
     assert.equal(handleField(app).value, "dave");
     assert.deepEqual(names.calls, [["resolve", "dave"]], "the handle is checked as Send opens");
-    assert.match(app.host.textContent, /They can claim this by signing in with X\. Until they do, you can take it back\./);
-    assert.match(app.host.textContent, /No wallet yet · held by the tip service/, "the row says who holds the tip before the slide");
+    assert.match(app.host.textContent, /They can claim the tip by signing in with X\. Until then, you can take it back from Activity\./);
+    assert.match(app.host.textContent, /No linked wallet · held by the tip service/, "the row says who holds the tip before confirmation");
     assert.equal(app.host.querySelector('output[aria-label="Amount"]')?.value, "3", "the amount it was opened with");
     assert.equal(app.sent.length, 0, "nothing is tipped until Tip is pressed");
     await app.click("Tip");
@@ -3171,7 +3201,7 @@ test("Send: an escrowed tip's handle shows its X profile, which goes with the ti
     await app.type("@carol");
     assert.deepEqual(calls, [["profile", "carol"], ["resolve", "carol"]], "one lookup beside the route");
     assert.match(app.host.textContent, /Carol \(the real one\)/);
-    assert.match(app.host.textContent, /No wallet yet/);
+    assert.match(app.host.textContent, /No linked wallet/);
     const picture = app.host.querySelector("img");
     assert.equal(picture?.getAttribute("src"), "https://names.test/profile/carol/picture");
     await app.click("5");
@@ -3224,8 +3254,8 @@ test("Send: a handle X has no account for is shown and not offered to send", asy
   try {
     await app.type("@ghost");
     assert.match(app.host.textContent, /No X account called @ghost/);
-    assert.doesNotMatch(app.host.textContent, /They can claim this by signing in with X/);
-    assert.doesNotMatch(app.host.textContent, /No wallet yet/);
+    assert.doesNotMatch(app.host.textContent, /They can claim the tip by signing in with X/);
+    assert.doesNotMatch(app.host.textContent, /No linked wallet/);
     await app.click("5");
     assert.equal(app.button("Tip").disabled, true, "nothing to tip");
     await app.settle(() => handleField(app).form.requestSubmit());
@@ -3242,8 +3272,8 @@ for (const how of ["unavailable", "failing", "absent"]) {
     const app = await harness({ names });
     try {
       await app.type("@dave");
-      assert.match(app.host.textContent, /Not checked against X\. Make sure the handle is right\./);
-      assert.match(app.host.textContent, /No wallet yet · held by the tip service/, "where the tip goes still shows");
+      assert.match(app.host.textContent, /Couldn’t look up this X profile\. Check the handle before sending\./);
+      assert.match(app.host.textContent, /No linked wallet · held by the tip service/, "where the tip goes still shows");
       assert.ok(!app.host.querySelector("img"));
       assert.ok(app.host.querySelector("[data-avatar=neutral]"));
       await app.click("3");
@@ -3277,12 +3307,12 @@ test("Send: Tip on X suggests only handles tipped before, and checks one only wh
     assert.equal(app.sent.length, 0, "a handle that could not be read is not tipped");
     await typeHandle(app, "car");
     await app.click("Tip Carmen M, @Carmen");
-    assert.equal(handleField(app).value, "carmen");
-    assert.match(app.host.textContent, /No wallet yet/);
+    assert.equal(handleField(app).value, "Carmen", "the editable field shows the profile’s handle spelling");
+    assert.match(app.host.textContent, /No linked wallet/);
     assert.equal(app.sent.length, 0, "a suggestion is shown, not tipped");
     assert.equal(app.button("Tip").disabled, false, "in X's case once found");
     await typeHandle(app, "carl");
-    assert.doesNotMatch(app.host.textContent, /No wallet yet/, "an edited handle's route is not shown");
+    assert.doesNotMatch(app.host.textContent, /No linked wallet/, "an edited handle's route is not shown");
     assert.equal(app.sent.length, 0);
   } finally { await app.close(); }
 });
@@ -3388,7 +3418,7 @@ test("Send: closing a tip returns to Send to and Onboard starts at zero", async 
     await app.search("@carol");
     await app.enter();
     await app.amountKey("6");
-    await app.click("Close gift");
+    await app.click("Close tip");
     assert.ok(app.button("Onboard someone new"));
     assert.ok(app.button("Scan"));
     assert.equal(handleField(app), null);
@@ -3458,7 +3488,7 @@ test("Send: a suggestion shows its handle's route, and Tip then tips it", async 
     await app.amountKey("4");
     await app.click("Tip @carol");
     assert.deepEqual(names.calls, [["resolve", "carol"]]);
-    assert.match(app.host.textContent, /No wallet yet · held by the tip service/);
+    assert.match(app.host.textContent, /No linked wallet · held by the tip service/);
     assert.equal(app.sent.length, 0, "a suggestion only shows");
     await app.amountKey("2");
     await app.click("Tip");
