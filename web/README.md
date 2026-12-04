@@ -518,6 +518,16 @@ backup bookkeeping instead of uploading the encrypted wallet again. Real wallet
 changes still make a backup due, failed uploads stay due, and a fresh page open
 keeps the normal once-per-session backup.
 
+## Staging wallet test guide
+
+The [wallet test guide](https://dev-wallet.shieldedcsv.com/test) walks through
+the staging wallet, from faucet funding and wallet payments to MutinyNet
+withdrawals and recovery. The staging workflow sets `WALLET_TEST_GUIDE=1`
+when building the app, which packages `client/test.html` for the wallet
+server's normal `/test` route. Use the same flag with `npm run build` to
+preview the guide locally. The page uses the public MutinyNet faucet refund
+destinations, so testers can return test sats without running a receiver.
+
 ## Loading without waiting
 
 Nothing on screen waits for the wasm (about 320 KB compressed: `scripts/build-wasm.sh` builds it for size, with libsecp256k1's small tables and URL parsing for ASCII hostnames only), which loads underneath:

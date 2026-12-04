@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  {{csp}}
+  <title>Wallet test guide · Shielded CSV</title>
+  <link rel="icon" href="/images/icon-192x192-transparent.png">
+  <style>
+    :root { color-scheme: light dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0 auto;
+      max-width: 47rem;
+      padding: 0 clamp(1rem, 5vw, 2.5rem) 3rem;
+      font: 1rem/1.6 system-ui, sans-serif;
+      background: Canvas;
+      color: CanvasText;
+    }
+    a { color: inherit; text-underline-offset: .18em; }
+    a:hover { text-decoration-thickness: .14em; }
+    :focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+    header, footer { padding-block: 1.1rem; }
+    header {
+      border-bottom: 1px solid GrayText;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: .5rem 1rem;
+    }
+    header a:first-child { font-size: 1.15rem; font-weight: 700; }
+    h1, h2 { line-height: 1.15; }
+    h1 { font-size: clamp(2.6rem, 8vw, 4.75rem); letter-spacing: -.05em; margin: 0; }
+    h2 { font-size: clamp(1.32rem, 4vw, 1.75rem); margin: 0 0 .8rem; }
+    p { margin: .65rem 0; }
+    .intro { padding-block: 2.5rem 1.5rem; }
+    .intro > p { max-width: 54ch; }
+    .notice { border-inline-start: 3px solid currentColor; padding-inline-start: .8rem; }
+    nav, section { border-top: 1px solid GrayText; padding-block: 1.5rem; }
+    nav ol { column-width: 15rem; column-gap: 2rem; }
+    nav li { break-inside: avoid; }
+    ol, ul { padding-inline-start: 1.5rem; margin: 0; }
+    li + li { margin-top: .35rem; }
+    section { scroll-margin-top: .5rem; }
+    .destination {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: .6rem 1rem;
+      border: 1px solid GrayText;
+      border-radius: .65rem;
+      padding: .65rem .8rem;
+      margin: 1rem 0;
+    }
+    .destination code { flex: 1 1 17rem; overflow-wrap: anywhere; }
+    button {
+      border: 1px solid currentColor;
+      border-radius: .4rem;
+      padding: .35rem .65rem;
+      font: inherit;
+      color: inherit;
+      background: Canvas;
+      cursor: pointer;
+    }
+    .copy-status { flex-basis: 100%; margin: 0; font-size: .875rem; }
+    .copy-status:empty { display: none; }
+    details { margin-top: 1rem; }
+    summary { cursor: pointer; font-weight: 600; }
+    pre {
+      border: 1px solid GrayText;
+      border-radius: .4rem;
+      padding: .8rem;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <a href="/">Shielded CSV</a>
+    <a href="/" target="_blank" rel="noopener">Open dev wallet</a>
+  </header>
+  <main>
+    <div class="intro">
+      <h1>Wallet test guide</h1>
+      <p>Try the Shielded CSV wallet on staging, from your first payment to Bitcoin and Lightning payouts on MutinyNet.</p>
+      <p class="notice"><strong>Use test funds only.</strong> This is experimental software. Staging resets on deploy, which clears test balances and courier backups.</p>
+      <p>Use two browser profiles, two devices, or a partner. Tabs in one profile share the same wallet.</p>
+    </div>
+    <nav aria-labelledby="contents">
+      <h2 id="contents">Tests</h2>
+      <ol>
+        <li><a href="#create">Create and fund a wallet</a></li>
+        <li><a href="#pay">Request and send a payment</a></li>
+        <li><a href="#contacts">Pay and request from contacts</a></li>
+        <li><a href="#gifts">Send and take back a gift</a></li>
+        <li><a href="#tips">Send and claim an X tip</a></li>
+        <li><a href="#bitcoin">Withdraw to Bitcoin</a></li>
+        <li><a href="#lightning">Withdraw to Lightning</a></li>
+        <li><a href="#coin-proof">Receive a coin proof</a></li>
+        <li><a href="#restore">Back up and restore</a></li>
+      </ol>
+    </nav>
+
+    <section id="create">
+      <h2>Create and fund a wallet</h2>
+      <ol>
+        <li>Open the dev wallet and select <strong>Create new wallet</strong>. Complete the human check if prompted.</li>
+        <li>Open <strong>Activity</strong> and look for the welcome payment. If it stalls, retry the welcome from its faucet row.</li>
+        <li>For more sats, copy an any-amount link from <strong>Request</strong>. Go to <strong>Activity → Get coins</strong>, paste the link and sign in with an eligible GitHub or X account. Return to Activity to check the credit.</li>
+      </ol>
+      <p>Use 1-sat amounts for payments between wallets and aim for about 1,030 sats to cover the whole guide. Faucet claims depend on an active campaign and account eligibility. If you need more sats, claim with a second eligible account, use a later daily claim, or ask another staging tester to pay your request.</p>
+    </section>
+
+    <section id="pay">
+      <h2>Request and send a payment</h2>
+      <ol>
+        <li>In the receiving wallet, open <strong>Request</strong>, set 1 sat, and select <strong>Copy link</strong>.</li>
+        <li>Open the link in the paying wallet. You can also use <strong>Send → Scan</strong> to scan the QR, or <strong>Enter payment request</strong> to paste the link.</li>
+        <li>Review the amount and slide to send. Check that the sender has a sent payment and the recipient's balance and Activity show the credit.</li>
+        <li>To try a batch, make two fresh requests for distinct receiving addresses. Paste both into <strong>Enter payment request</strong> on separate lines and review both amounts before sending. Check both receipts in Activity.</li>
+      </ol>
+    </section>
+
+    <section id="contacts">
+      <h2>Pay and request from contacts</h2>
+      <ol>
+        <li>Copy the receiving wallet's card from <strong>My contact</strong>, the QR button by the tabs. In the other wallet, open <strong>Send → Contact → +</strong>, give the contact a name and paste the card.</li>
+        <li>Open the new contact and choose <strong>Request</strong>. Ask for 1 sat. In the other wallet, open the request in <strong>Activity</strong>, name the contact and slide to add and pay.</li>
+        <li>Check that the request shows as paid. Send a second request, cancel it from the requesting wallet's Activity, and check that the other wallet sees the cancellation.</li>
+      </ol>
+    </section>
+
+    <section id="gifts">
+      <h2>Send and take back a gift</h2>
+      <ol>
+        <li>Choose <strong>Send → Gift</strong> and <strong>Gift link</strong> if a choice appears. Enter 1 sat and slide to fund the gift.</li>
+        <li>Copy the link and open it in the other test wallet. Check its Activity and the sender's gift status once it arrives.</li>
+        <li>Make a second gift and keep its link private. Before opening it anywhere else, use <strong>Take back</strong> from the gift or its Activity row. Check that the amount returns to the sender.</li>
+      </ol>
+    </section>
+
+    <section id="tips">
+      <h2>Send and claim an X tip</h2>
+      <ol>
+        <li>With a partner who has an X account, choose <strong>Send → Gift → Tip on X</strong>. Enter their @handle and a small amount, check the handle and select <strong>Tip</strong>.</li>
+        <li>To test claiming from escrow, use a handle that has yet to link a wallet. Have the recipient open <a href="/#claim">Claim tips</a> and sign in with that X account. Check that the tip appears in their Activity.</li>
+        <li>For a second tip sent to an unlinked handle, try <strong>Take back</strong> from Activity before it is claimed.</li>
+      </ol>
+    </section>
+
+    <section id="bitcoin">
+      <h2>Withdraw to Bitcoin</h2>
+      <p>Use the MutinyNet faucet's on-chain refund address.</p>
+      <div class="destination">
+        <code id="bitcoin-address">tb1qmt3ue2senlg6ddgmr76hwsk0rdvdk4rgeaen7l</code>
+        <button type="button" aria-label="Copy Bitcoin refund address" data-copy="bitcoin-address" hidden>Copy address</button>
+        <p class="copy-status" role="status"></p>
+      </div>
+      <ol>
+        <li>Open <strong>Activity → Withdraw → Bitcoin</strong>, paste the address and select <strong>Done</strong>. Choose 800 sats if it meets the displayed minimum, review the network fee and slide to withdraw.</li>
+        <li>If asked to unlock withdrawals, use the <a href="/x-standin/" target="_blank" rel="noopener">staging X stand-in</a>. Put the wallet's displayed code and required text in the post, submit it there, then paste the resulting URL into <strong>Link to your post</strong> in the wallet and select <strong>Unlock withdrawals</strong>. The stand-in keeps the post on staging.</li>
+        <li>Look for <strong>Payout recorded</strong> in Activity. Check broadcast and confirmations on the <a href="https://mutinynet.com/address/tb1qmt3ue2senlg6ddgmr76hwsk0rdvdk4rgeaen7l">MutinyNet address page</a>. It is a shared address, so match the payout by time and the amount after fees.</li>
+      </ol>
+    </section>
+
+    <section id="lightning">
+      <h2>Withdraw to Lightning</h2>
+      <p>Use the MutinyNet faucet's Lightning refund address.</p>
+      <div class="destination">
+        <code id="lightning-address">refund@lnurl.mutinynet.com</code>
+        <button type="button" aria-label="Copy Lightning refund address" data-copy="lightning-address" hidden>Copy address</button>
+        <p class="copy-status" role="status"></p>
+      </div>
+      <ol>
+        <li>Open <strong>Activity → Withdraw → Lightning</strong>. Paste the address, select <strong>Done</strong> and enter 100 sats if it meets the displayed minimum.</li>
+        <li>Review the recipient and routing fee, then slide to pay. Look for <strong>Paid over Lightning</strong> in Activity. If routing keeps failing, follow the refund status there.</li>
+        <li>Repeat with a fresh BOLT11 invoice from a MutinyNet Lightning wallet. A 100-sat invoice should fill in the amount for you.</li>
+      </ol>
+      <details>
+        <summary>Get a test invoice from the MutinyNet faucet</summary>
+        <p>Run this in a terminal and copy the response's <code>bolt11</code> value into the wallet. Generate a fresh invoice for each attempt.</p>
+        <pre><code>curl -fsS https://faucet.mutinynet.com/api/bolt11 \
+  -H 'Content-Type: application/json' \
+  --data '{"amount_sats":100}'</code></pre>
+      </details>
+      <p>Both refund addresses are published by the <a href="https://faucet.mutinynet.com/">MutinyNet faucet</a> so testers can return unused test sats.</p>
+    </section>
+
+    <section id="coin-proof">
+      <h2>Receive a coin proof</h2>
+      <ol>
+        <li>In the recipient's wallet, open <strong>Settings → Courier → No courier</strong>, then make and copy a fresh payment request.</li>
+        <li>Pay it from the other wallet. When the payment's <strong>Proof</strong> action becomes available in Activity, use it to save or share the coin proof.</li>
+        <li>In the recipient's wallet, open <strong>Settings</strong>, use the file import option and select the coin proof. Check that the payment appears in Activity, then switch the recipient back to its default courier.</li>
+      </ol>
+    </section>
+
+    <section id="restore">
+      <h2>Back up and restore</h2>
+      <ol>
+        <li>Let Activity settle. Open <strong>Settings → Hold for backup</strong>, record the 12 words privately and use <strong>Save wallet file</strong> to export a file.</li>
+        <li>In a fresh profile with no staging wallet, select <strong>I already have a wallet</strong>. Restore from the words while the same staging network and courier backup are still available. Check the balance, Activity and contacts.</li>
+        <li>Try <strong>From file</strong> in another fresh profile and compare the result with the balance and activity you saved. Keep the original profile until you've verified both restores.</li>
+      </ol>
+      <p>When you're done, you can return leftover test sats through <strong>Send → Contact → Faucet → Send</strong>.</p>
+    </section>
+  </main>
+  <footer>
+    <h2>Report what happened</h2>
+    <p>Include the test step, browser, expected result and what appeared in Activity. Keep your recovery words, wallet file and private links out of reports.</p>
+    <p>Send your report to the person who shared this guide, or <a href="https://github.com/idealgroup/shielded_csv/issues/new">open an issue</a> if you have repository access.</p>
+    <p><a href="/explorer">Open the staging explorer</a></p>
+  </footer>
+  <script>
+    for (const button of document.querySelectorAll("[data-copy]")) {
+      const address = document.getElementById(button.dataset.copy);
+      const status = button.parentElement.querySelector("[role=status]");
+      button.hidden = false;
+      button.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(address.textContent);
+          status.textContent = "Address copied.";
+        } catch {
+          const selection = window.getSelection();
+          if (selection) {
+            const range = document.createRange();
+            range.selectNodeContents(address);
+            selection.removeAllRanges();
+            selection.addRange(range);
+          }
+          status.textContent = "Copy the address manually.";
+        }
+      });
+    }
+  </script>
+</body>
+</html>
