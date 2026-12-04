@@ -1583,12 +1583,22 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
   );
 }
 
-// A contact: its name, the courier this wallet's cards for it name, and the
-// requests sent it, each to take back.
+// A contact: its name, the courier this wallet's cards for it name, the
+// requests sent it, each to take back, and Remove contact, which a second tap
+// confirms: the first says what becomes of the open requests sent to it,
+// cancelled by the removal, or only forgotten where it cannot be sent a
+// message (it is pending, or its card names no courier).
 function ContactDetail({ contact, contacts, sent, courier, nameField, actions, onBack }) {
   const [name, setName] = useState(contact.name);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  // Once a removal was tried, a contact the wallet no longer has (its
+  // removal saved though the call failed) leaves the page.
+  const tried = useRef(false);
+  useEffect(() => {
+    if (tried.current && !contacts.some((c) => c.id === contact.id)) onBack();
+  }, [contacts]);
   const run = async (action, fallback) => {
     setBusy(true);
     setError("");
@@ -1607,6 +1617,17 @@ function ContactDetail({ contact, contacts, sent, courier, nameField, actions, o
       await actions.rename(contact.id, name.trim());
       onBack();
     }, "Could not rename the contact");
+  };
+  const open = sent.filter((r) => r.state === "open").length;
+  const requests = `Your ${open === 1 ? "open request" : `${open} open requests`} to ${contact.name}`;
+  const reachable = !contact.pending && !!contact.card_courier;
+  const remove = () => {
+    if (!removing) return setRemoving(true);
+    tried.current = true;
+    run(async () => {
+      await actions.removeContact(contact.id);
+      onBack();
+    }, "Could not remove the contact");
   };
   const choices = [courier.standard, ...courier.known].filter((c, i, all) => c && all.indexOf(c) === i);
   const Choice = ({ value, title }) => {
@@ -1667,7 +1688,18 @@ function ContactDetail({ contact, contacts, sent, courier, nameField, actions, o
         </div>
       )}
       {error && <p role="alert" className="text-center text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
-      <div className="flex justify-end gap-2 pt-1">
+      {removing && (
+        <p role="status" className="text-[12px] leading-snug">
+          {open > 0 && (reachable
+            ? `${requests} will be cancelled. `
+            : `${requests} cannot be cancelled${contact.pending ? " before they accept" : ""}: ${open === 1 ? "it is" : "they are"} forgotten, and could still be paid. `)}
+          They are not told of the removal, and what they pay you still arrives, without their name.
+        </p>
+      )}
+      <div className="flex items-center justify-between gap-2 pt-1">
+        <TextAction icon={DELETE_ICON} onClick={remove} disabled={busy}>
+          {removing ? "Tap again to remove" : "Remove contact"}
+        </TextAction>
         <PressDepth onClick={rename} disabled={busy}>Save</PressDepth>
       </div>
     </div>
@@ -7735,6 +7767,16 @@ export function App() {
       rotatePublicCard: async () => { await opened; return contactBook.rotatePublicCard(view); },
       addContact: act(contactBook.add),
       rename: act(contactBook.rename),
+      // A removal that fails may have cancelled some of the requests first,
+      // or have been saved all the same: the screen is refreshed either way.
+      removeContact: async (id) => {
+        await opened;
+        try {
+          return await contactBook.remove(view, id);
+        } finally {
+          await refreshRef.current?.();
+        }
+      },
       acceptIntroduction: act(contactBook.acceptIntroduction),
       dismissIntroduction: act(contactBook.dismissIntroduction),
       sendRequest: act(contactBook.sendRequest),

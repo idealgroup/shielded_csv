@@ -15,6 +15,7 @@
 //! wallet contact list｜introductions            # contacts, and who asked to be one
 //! wallet contact accept <address> <name>｜dismiss <address>
 //! wallet contact share-card [on｜off]          # card with payments to non-contacts
+//! wallet contact remove <contact>              # cancel the open requests to a contact, then remove it
 //! wallet contact update [--contact N] [--courier URL｜--no-courier] [--new-card]
 //! wallet request send <contact> [--amount N] [--memo TEXT]  # ask a contact to pay
 //! wallet request cancel <contact> <hash>｜list [--all]｜dismiss <hash>
@@ -600,6 +601,16 @@ enum ContactCommand {
     },
     /// Change the name of a contact.
     Rename { contact: u32, name: String },
+    /// Remove a contact, by its number in `list`. The open requests sent to
+    /// them are cancelled first, which tells them, and are printed; if one
+    /// cannot be cancelled, the contact is not removed (run it again). A
+    /// contact that has not accepted, or names no courier, cannot be told:
+    /// those requests are forgotten and may still be paid. They are not
+    /// told of the removal. A payment to an address they were given still
+    /// arrives, without their name; the requests they sent stay in `request
+    /// list --all`, from "a removed contact", the open ones dismissed without
+    /// a decline.
+    Remove { contact: u32 },
     /// Show, or turn on or off, attaching a card to payments to payees that
     /// are no contact, so that they can add this wallet as a contact (off by
     /// default). A received payment's card is listed by `history`; add it
@@ -1520,6 +1531,18 @@ async fn contact(wallet: &mut WalletService, command: ContactCommand) -> anyhow:
             }
         },
         ContactCommand::Rename { contact, name } => wallet.rename_contact(contact, name).await?,
+        ContactCommand::Remove { contact } => {
+            let removed = wallet.remove_contact(contact).await?;
+            for hash in removed.cancelled {
+                println!("cancelled request {}", hex::encode(hash));
+            }
+            for hash in removed.forgotten {
+                println!(
+                    "forgot request {} (not cancelled: it may still be paid)",
+                    hex::encode(hash)
+                );
+            }
+        }
         ContactCommand::ShareCard { on } => {
             if let Some(on) = on {
                 wallet.set_share_card(on).await?;
@@ -1551,7 +1574,11 @@ async fn request(wallet: &mut WalletService, command: RequestCommand) -> anyhow:
             // What the keyfile holds is listed whether or not the courier
             // answers: every request a contact sent that is still open.
             refresh_requests(wallet).await;
-            let name = |id| wallet.contact(id).map_or("?", |c| c.name.as_str());
+            let name = |id| {
+                wallet
+                    .contact(id)
+                    .map_or("a removed contact", |c| c.name.as_str())
+            };
             let amount = |a: Option<Value>| a.map_or("any amount".to_string(), |a| a.0.to_string());
             let mut listed = false;
             for r in wallet.requests() {

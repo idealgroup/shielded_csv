@@ -97,6 +97,11 @@ test("WASM contacts: the public card, re-signed requests, contacts and bare addr
     assert.deepEqual(wallet.contacts()[0].requests.map((r) => r.hash), [sent.hash]);
     // It cannot be taken back until the contact has accepted.
     await assert.rejects(wallet.cancel_contact_request(id, sent.hash), /accepted/i);
+    // A pending contact cannot be sent a cancellation: removing it sends nothing and forgets its requests.
+    await wallet.remove_contact(id);
+    assert.equal(mailboxPosts(), before + 1);
+    assert.deepEqual([wallet.contacts(), wallet.sent_requests()], [[], []]);
+    await assert.rejects(wallet.remove_contact(id), /no contact/);
   } finally {
     wallet.free();
   }

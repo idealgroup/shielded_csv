@@ -270,6 +270,13 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
         contactCalls.push({ name: "rename", args: [id, name] });
         book.contacts = book.contacts.map(c => c.id === id ? { ...c, name } : c);
       },
+      remove: async id => {
+        contactCalls.push({ name: "remove", args: [id] });
+        book.contacts = book.contacts.filter(c => c.id !== id);
+        book.sent = book.sent.filter(r => r.contact !== id);
+        book.requested = book.requested.filter(r => r.from !== id);
+        book.received = book.received.map(r => r.contact !== id ? r : { ...r, contact_name: null, state: r.state === "open" ? "dismissed" : r.state });
+      },
       acceptIntroduction: async (address, name) => {
         contactCalls.push({ name: "acceptIntroduction", args: [address, name] });
         const intro = book.introductions.find(i => i.mailbox === address);
@@ -351,7 +358,7 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
     ownKeys: () => Reflect.ownKeys(target()),
     getOwnPropertyDescriptor: (_, name) => (name in target() ? { configurable: true, enumerable: true, writable: true, value: undefined } : undefined),
   });
-  const contactBook = boundTo(() => wallet.contactBook, new Set(["publicCard", "rotatePublicCard", "add", "rename", "acceptIntroduction", "dismissIntroduction", "dismissSettledIntroduction", "sendRequest", "cancelRequest", "dismissRequest", "shareCard", "setShareCard", "newCard", "setCourier"]), {
+  const contactBook = boundTo(() => wallet.contactBook, new Set(["publicCard", "rotatePublicCard", "add", "rename", "remove", "acceptIntroduction", "dismissIntroduction", "dismissSettledIntroduction", "sendRequest", "cancelRequest", "dismissRequest", "shareCard", "setShareCard", "newCard", "setCourier"]), {
     recipient: async (view, request) => ({ ...(await bind(() => wallet.contactBook, "recipient")(view, request)), view }),
     list: listing(() => wallet.contactBook, "list"),
   });
@@ -3589,6 +3596,85 @@ test("real App: a request is sent to a contact and taken back", async () => {
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "cancelRequest").args), '[1,"hash-1-5"]');
     assert.doesNotMatch(app.host.textContent, /Cancel the request/, "a cancelled request cannot be cancelled again");
     assert.match(app.host.textContent, /Cancelled/);
+  } finally { await app.close(); }
+});
+
+test("real App: a contact is removed on a second tap that says its open request is cancelled, and its requests stay in the history from Someone", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice]; app.book.requested = [fromAlice];
+  app.book.sent = [{ contact: 1, contact_name: "Alice", ...sentToAlice, address: "sent-to-alice", created: 1_800_000_000, state: "open", changed_at: 1_800_000_000 }];
+  app.book.received = [
+    { id: fromAlice.id, contact: 1, contact_name: "Alice", hash: fromAlice.hash, mailbox: "mailbox-of-alice-asks", amount: 5, memo: "lunch", received: 1_800_000_000, state: "open", changed_at: 1_800_000_000 },
+    { id: "taken-back-1", contact: 1, contact_name: "Alice", hash: "taken-back", mailbox: "mailbox-of-alice-taxi", amount: 3, memo: "taxi", received: 1_800_000_000, state: "cancelled", changed_at: 1_800_000_000 },
+  ];
+  try {
+    await app.activate("wallet-a");
+    for (const title of [/Alice requests/, /Alice deleted their request/, /You asked Alice/]) assert.match(app.host.textContent, title);
+    await app.click("Contacts");
+    await app.click("Alice"); await app.click("Edit Alice");
+    await app.click("Remove contact");
+    assert.equal(app.contactCalls.some(c => c.name === "remove"), false, "removing asks first");
+    assert.match(app.host.textContent, /Your open request to Alice will be cancelled\. They are not told of the removal.*still arrives, without their name\./);
+    await app.click("Tap again to remove");
+    assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "remove").args), "[1]");
+    assert.equal(app.host.querySelector('input[aria-label="Name"]'), null, "the list again");
+    assert.equal(app.button("Alice"), undefined);
+    await app.click("Show the history");
+    assert.doesNotMatch(app.host.textContent, /Alice|A contact|You asked/i);
+    assert.match(app.host.textContent, /Someone requests/, "their open request stays, declined here");
+    assert.match(app.host.textContent, /Never paid · lunch/);
+    assert.match(app.host.textContent, /Someone deleted their request/, "and the one they took back");
+    assert.equal(app.tappable("Someone requests"), false, "a declined request has nothing to open");
+  } finally { await app.close(); }
+});
+
+test("real App: Remove contact's first tap counts the open requests, says a pending contact's are only forgotten, and is plain with none", async () => {
+  const ask = (hash, state) => ({ contact: 1, contact_name: "Alice", request: hash, hash, address: hash, amount: 5, memo: "", created: 1_800_000_000, state, changed_at: 1_800_000_000 });
+  const warning = async (contact, sent) => {
+    const app = await harness({ initiallyActive: "wallet-a" });
+    app.book.contacts = [contact]; app.book.sent = sent;
+    try {
+      await contactsMode(app);
+      await app.click("Alice"); await app.click("Edit Alice");
+      await app.click("Remove contact");
+      assert.equal(app.contactCalls.some(c => c.name === "remove"), false);
+      return app.host.querySelector('[role="status"]').textContent;
+    } finally { await app.close(); }
+  };
+  const told = "They are not told of the removal, and what they pay you still arrives, without their name.";
+  const sent = [ask("a", "open"), ask("b", "open"), ask("c", "cancelled")];
+  assert.equal(await warning(alice, sent), `Your 2 open requests to Alice will be cancelled. ${told}`);
+  assert.equal(await warning({ ...alice, pending: true }, sent), `Your 2 open requests to Alice cannot be cancelled before they accept: they are forgotten, and could still be paid. ${told}`);
+  assert.equal(await warning({ ...alice, card_courier: null }, [ask("a", "open")]), `Your open request to Alice cannot be cancelled: it is forgotten, and could still be paid. ${told}`);
+  assert.equal(await warning(alice, [ask("c", "cancelled")]), told);
+});
+
+test("real App: a removal that fails shows what it cancelled first, and leaves the page if the contact went all the same", async () => {
+  const ask = (hash, state) => ({ contact: 1, contact_name: "Alice", request: hash, hash, address: hash, amount: 5, memo: "", created: 1_800_000_000, state, changed_at: 1_800_000_000 });
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice]; app.book.sent = [ask("a", "open"), ask("b", "open")];
+  // The first cancellation is sent and saved, the second cannot be.
+  app.wallet.contactBook.remove = async () => {
+    app.book.sent = [ask("a", "cancelled"), ask("b", "open")];
+    throw new Error("contact 1 was not removed: a request sent to it could not be cancelled (the courier is down); try again");
+  };
+  try {
+    await contactsMode(app);
+    await app.click("Alice"); await app.click("Edit Alice");
+    await app.click("Remove contact");
+    assert.match(app.host.querySelector('[role="status"]').textContent, /Your 2 open requests to Alice will be cancelled/);
+    await app.click("Tap again to remove");
+    assert.match(app.host.querySelector('[role="alert"]').textContent, /was not removed/);
+    assert.match(app.host.textContent, /Cancelled/, "the request cancelled first reads so");
+    assert.match(app.host.querySelector('[role="status"]').textContent, /Your open request to Alice will be cancelled/, "the count follows");
+    // Saved though the call failed: the next try finds the contact gone.
+    app.wallet.contactBook.remove = async () => {
+      app.book.contacts = []; app.book.sent = [];
+      throw new Error("the wallet could not be saved");
+    };
+    await app.click("Tap again to remove");
+    assert.equal(app.button("Tap again to remove"), undefined, "the page is left");
+    assert.equal(app.button("Alice"), undefined);
   } finally { await app.close(); }
 });
 

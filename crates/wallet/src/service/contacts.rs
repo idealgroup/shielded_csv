@@ -131,6 +131,17 @@ pub struct IntroducedRequest {
     pub(super) arrivals: Vec<Arrival>,
 }
 
+/// The open requests sent to a contact that was removed
+/// ([`WalletService::remove_contact`]), by request hash.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemovedContact {
+    /// Those cancelled first: the contact was told.
+    pub cancelled: Vec<Digest>,
+    /// Those dropped with nothing sent, since the contact could not be sent
+    /// a message: it may still pay them.
+    pub forgotten: Vec<Digest>,
+}
+
 impl<P: AccountProver> WalletService<P> {
     /// This wallet's contacts, oldest first.
     pub fn contacts(&self) -> &[Contact] {
@@ -167,6 +178,100 @@ impl<P: AccountProver> WalletService<P> {
             .ok_or(Error::NoSuchContact(id))?;
         contact.name = name;
         self.persist().await
+    }
+
+    /// Remove contact `id`, cancelling first the open requests sent to it
+    /// ([`Self::cancel_contact_request`]), so that it no longer offers to
+    /// pay them: it is told of each cancellation, and of nothing else. Each
+    /// cancellation is sent and saved before the next. If one cannot be
+    /// sent, the contact is not removed ([`Error::ContactNotRemoved`]): it
+    /// stays as it was, the requests cancelled so far cancelled, and a later
+    /// call cancels the rest. A contact that cannot be sent a message, one
+    /// that has not accepted or whose card names no courier, is removed with
+    /// nothing sent: the open requests sent to it are forgotten, and it may
+    /// still pay them. Returns which requests were cancelled or forgotten.
+    /// The cancellations are sent under this wallet's current card for the
+    /// contact, so a card rotation it has not acknowledged is posted again
+    /// first: a contact that missed it could not authenticate them.
+    ///
+    /// Every address the contact was given (this wallet's cards for it and
+    /// the addresses of the requests sent to it) stays issued and is
+    /// collected for good, with no expiry, each at the couriers it was
+    /// collected at when the contact was removed ([`Contact::couriers`]),
+    /// whatever courier the wallet moves to later, so a payment to one still
+    /// arrives, as an anonymous one: its attribution is no longer checked,
+    /// and any other message there no longer opens. The requests it sent
+    /// stay in [`Self::received_requests`], under its id: the open ones are
+    /// dismissed for it alone, undeclined, and their entries deleted from
+    /// the courier; the same request another contact sent stays open. A card
+    /// rotation still awaiting its acknowledgement, the declines and the
+    /// update owed are dropped.
+    ///
+    /// The open requests are also dismissed in the saved state of an
+    /// interrupted payment, so undoing that payment does not reopen them.
+    /// While a payment is interrupted no settled request's entries are
+    /// deleted, since undoing it can reopen a request it paid.
+    ///
+    /// The next backup ([`Self::back_up`]) reads the stored backup before it
+    /// replaces it, even one this session uploaded, and takes over the
+    /// routes it collects the contact's mailboxes at.
+    pub async fn remove_contact(&mut self, id: ContactId) -> Result<RemovedContact, Error> {
+        self.settle().await?;
+        let contact = self.contact(id)?;
+        let reachable = !contact.pending && contact.card.0.courier.is_some();
+        let open: Vec<Digest> = contact
+            .requests
+            .iter()
+            .filter(|sent| sent.state == RequestState::Open)
+            .filter_map(|sent| sent.request.0.request_hash().ok())
+            .collect();
+        if reachable {
+            let failed = |cause| Error::ContactNotRemoved {
+                id,
+                cause: Box::new(cause),
+            };
+            if !open.is_empty() && contact.pending_rotation.is_some() {
+                // A cancellation uses the new card. Its recipient needs the update first.
+                self.post_rotation(id).await.map_err(failed)?;
+            }
+            for request_hash in &open {
+                self.cancel_contact_request(id, *request_hash)
+                    .await
+                    .map_err(failed)?;
+            }
+        }
+        let at = self.now().unwrap_or(0);
+        let before = self.wallet.clone();
+        self.wallet
+            .remove_contact(id, self.network.courier.as_deref(), at);
+        // Forget which backup this session uploaded last: the next upload
+        // reads the stored backup and takes over the routes it collects the
+        // contact's mailboxes at, as another session's would. Uploading
+        // over it unread would drop a route this session told the contact
+        // before it last backed up and has moved off since, where the
+        // contact may still post. Forgotten before the save, since a save
+        // that fails can keep the removal; if it undoes the removal, the
+        // next upload only reads the stored backup once more.
+        self.backed_up = None;
+        self.backup_due = true;
+        self.persist_or_restore(before).await?;
+        self.unconfirmed_contact_saves.remove(&id);
+        self.unconfirmed_loaded_rotations.remove(&id);
+        // Other contacts may have requests whose payment can still be rolled back.
+        if self.wallet.interrupted_payment().is_none() {
+            self.forget_requests().await;
+        }
+        Ok(if reachable {
+            RemovedContact {
+                cancelled: open,
+                forgotten: Vec::new(),
+            }
+        } else {
+            RemovedContact {
+                cancelled: Vec::new(),
+                forgotten: open,
+            }
+        })
     }
 
     /// The introductions waiting for a decision, oldest first: what the last

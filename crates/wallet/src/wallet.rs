@@ -304,6 +304,10 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // Format 47 holds state under consensus version 24: each received coin
 // records its kind (sent or deposit), which fixes the ID its received set
 // holds; publications name nullifiers by digest and a publisher as optional.
+// Format 48 adds the contacts removed: each mailbox each was given (its
+// cards, and the address of each request sent it with that request's hash),
+// each with the couriers it is still collected at. A request's record may
+// name a removed contact.
 // Format 41 adds the keyfile's instance ([`Wallet::instance`]), which a
 // restore or an import makes afresh, so a copy put in place of another of the
 // same seed is told apart from it, and the requests dismissed with an
@@ -375,7 +379,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 /// The most opaque application data a wallet carries ([`Wallet::set_app_data`]).
 pub const MAX_APP_DATA_BYTES: usize = 64 * 1024;
 
-const KEYFILE_FORMAT: u32 = 47;
+const KEYFILE_FORMAT: u32 = 48;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Mailbox keys).
@@ -1362,6 +1366,7 @@ impl<P: AccountProver> Wallet<P> {
             .ok_or(WalletError::BadKeyfile)?;
         if !p.contacts.valid_rotations(p.addresses_issued)
             || !p.contacts.valid_requests(p.addresses_issued)
+            || !p.contacts.valid_removed(p.addresses_issued)
         {
             return Err(WalletError::BadKeyfile);
         }
@@ -1835,6 +1840,31 @@ impl<P: AccountProver> Wallet<P> {
 
     pub(crate) fn contacts_mut(&mut self) -> &mut Contacts {
         &mut self.contacts
+    }
+
+    /// Remove contact `id` at `at`, `default` being the wallet's courier
+    /// ([`Contacts::remove`]). The requests it sent are dismissed in the
+    /// snapshot of an interrupted payment too, so undoing that payment does
+    /// not reopen them.
+    pub(crate) fn remove_contact(&mut self, id: ContactId, default: Option<&str>, at: u64) {
+        if self.contacts.remove(id, default, at)
+            && let Some(attempt) = &mut self.attempt
+        {
+            Contacts::dismiss_removed_requests(&mut attempt.received, id, at);
+        }
+    }
+
+    /// Take over the routes `theirs`, an earlier state of this wallet about
+    /// to be replaced, collects removed contacts' mailboxes at, `default`
+    /// being the wallet's courier ([`Contacts::take_over_removed_routes`]).
+    /// True if any was added.
+    pub(crate) fn take_over_removed_routes(
+        &mut self,
+        theirs: &Self,
+        default: Option<&str>,
+    ) -> bool {
+        self.contacts
+            .take_over_removed_routes(&theirs.contacts, default)
     }
 
     /// How many addresses this wallet has issued.
@@ -4882,6 +4912,12 @@ mod tests {
             .signed_request(Chain::Local, payee.addresses_issued() - 1, None, None, None)
             .unwrap();
         let hash = request.request_hash().unwrap();
+        w.new_address();
+        let index = w.addresses_issued() - 1;
+        let id = w
+            .contacts_mut()
+            .add("payee".into(), request.clone(), index, false, 0, None);
+        assert_eq!(id, 0);
         let arrival = Arrival {
             courier: "http://courier.test".into(),
             index: 0,
@@ -4896,6 +4932,14 @@ mod tests {
         w.send(request.opening.address(), Value(3)).unwrap();
         w.contacts_mut().paid(hash, 2);
         w.begin_payment(&before);
+        let mut removed = w.clone();
+        removed.remove_contact(id, None, 3);
+        let mut removed = Wallet::from_keyfile(&removed.to_keyfile()).unwrap();
+        assert_eq!(removed.unmake_payment(), Some(vec![0]));
+        let record = &removed.contacts().received()[0];
+        assert_eq!(record.state, RequestState::Dismissed);
+        assert!(record.dismissed_by_removal);
+        assert_eq!(record.changed_at, 3);
         assert_eq!(w.unmake_payment(), Some(vec![0]));
         assert_eq!(w.contacts().received(), before.contacts().received());
         assert_eq!(w.contacts().received()[0].state, RequestState::Open);
@@ -6365,8 +6409,8 @@ mod tests {
                 ))
             ),
             (
-                3993,
-                "2e7878fc0f98255d6b4e6b478754abe3d1b7f3cf8cd6bd0eeb0fdf6955f6549b".to_string()
+                3994,
+                "3ef1f37b84bedb9160499617f2f8b262ff95ce65dd6145058555aca79b59b3fc".to_string()
             )
         );
     }
