@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Start the installed faucet only when its funded wallet matches the running
+# Verify the installed faucet under its wallet lock and serve the recorded
 # network. The deployment workflow runs this on the main demo host.
 set -euo pipefail
 
-binary=/usr/local/bin/glass
-config=/etc/glasscoins/glass_coins.toml
-record=/var/lib/glasscoins-deploy/network
-faucet_dir=/var/lib/glasscoins/faucet
+binary=${GLASS_BIN_DIR:-/usr/local/bin}/glass
+config=${GLASS_ETC:-/etc/glasscoins}/glass_coins.toml
+record=${GLASS_RECORD_DIR:-/var/lib/glasscoins-deploy}/network
+faucet_dir=${GLASS_FAUCET_DIR:-/var/lib/glasscoins/faucet}
+user=${GLASS_USER:-glasscoins}
 wallet=$faucet_dir/wallet/wallet.bin
+faucet=glasscoins-faucet
 
 fail() {
   echo "$*" >&2
@@ -25,17 +27,20 @@ configured=$(sed -n '/^\[genesis_deposit\]$/,/^\[/s/^recipient = "\([0-9a-f]*\)"
 [ "$configured" = "$recipient" ] || fail "The installed config names a different genesis recipient."
 [ "$("$binary" faucet --config "$config" network)" = "$network" ] || fail "The installed binary reports a different network."
 
-if ! systemctl is-active --quiet glasscoins-faucet; then
-  # The address command reads the wallet under its lock. The running service
-  # already holds that lock when the unit is active.
-  address=$(runuser -u glasscoins -- "$binary" faucet --config "$config" address)
-  [ "$address" = "$recipient" ] || fail "The existing wallet does not match the genesis recipient."
-  systemctl start glasscoins-faucet
-fi
+# The service holds the wallet lock for its lifetime. Stop it even if it is
+# between restarts so that the address check can take the service's lock.
+systemctl stop "$faucet" || fail "Could not stop the installed faucet to verify its wallet."
+[ -s "$wallet" ] || fail "The existing faucet keyfile disappeared before verification."
+address=$(runuser -u "$user" -- "$binary" faucet --config "$config" address) \
+  || fail "Could not verify the existing faucet wallet. The faucet remains stopped."
+[ "$address" = "$recipient" ] || fail "The existing wallet does not match the genesis recipient. The faucet remains stopped."
+systemctl reset-failed "$faucet" 2>/dev/null || true
+systemctl start "$faucet"
 
 for _ in $(seq 15); do
-  if curl -fsS -o /dev/null http://127.0.0.1:8140/status; then
-    echo "The installed faucet is serving on the existing network."
+  if systemctl is-active --quiet "$faucet" \
+    && curl --max-time 2 -fsS -o /dev/null http://127.0.0.1:8140/status; then
+    echo "Verified the recorded genesis recipient. The installed faucet is serving on the existing network."
     exit 0
   fi
   sleep 1

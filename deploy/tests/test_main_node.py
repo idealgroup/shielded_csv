@@ -52,6 +52,8 @@ if args[-1] == 'network':
     sys.exit(0)
 with open(os.environ['GLASS_LOG'], 'a') as log:
     log.write(json.dumps(args) + '\n')
+if os.environ.get('RECOVER_CHECK_LOCK') and json.loads(pathlib.Path(os.environ['HOST_STATE']).read_text())['faucet_active']:
+    sys.exit('faucet owns the wallet lock')
 directory = re.search(r'(?ms)^\[faucet\]$.*?^data_dir = "(.*?)"$', config).group(1)
 keyfile = pathlib.Path(directory) / 'wallet/wallet.bin'
 mode = os.environ.get('GLASS_INSTALLED_ADDRESS' if pathlib.Path(sys.argv[0]).name == 'glass'
@@ -109,7 +111,7 @@ if args[-1] == 'glasscoins-faucet':
     elif args[0] == 'start':
         status = 1 if os.environ.get('FAUCET_START_FAIL') else 0
         state['faucet_active'] = status == 0
-    else:
+    elif args[0] != 'reset-failed':
         raise AssertionError(args)
     path.write_text(json.dumps(state))
     sys.exit(status)
@@ -121,7 +123,10 @@ if args[:1] in (['start'], ['restart']) and args[-1] == 'glasscoins-node':
     ledger = pathlib.Path(re.search(r'(?ms)^\[archive\]$.*?^data_dir = "(.*?)"$', config).group(1))
     checkpoint = ledger / 'state.bin'
     found = permit.read_text() if permit.exists() else None
-    if checkpoint.exists():
+    candidate_status = os.environ.get('CANDIDATE_NODE_FAILURE')
+    if candidate_status and args[0] == 'restart':
+        outcome = 'failed'
+    elif checkpoint.exists():
         permit.unlink(missing_ok=True)
         outcome = 'resumed'
     elif found is not None and found.strip() == nonce:
@@ -136,15 +141,15 @@ if args[:1] in (['start'], ['restart']) and args[-1] == 'glasscoins-node':
         outcome = 'refused'
     with open(os.environ['NODE_LOG'], 'a') as log:
         log.write(json.dumps(dict(action=args[0], permit=found, outcome=outcome)) + '\n')
-    if outcome == 'refused':
-        refused.write_text('')
+    if outcome in ('refused', 'failed'):
+        refused.write_text('77' if outcome == 'refused' else candidate_status)
     else:
         refused.unlink(missing_ok=True)
 elif refused.exists() and args[-1] == 'glasscoins-node':
     if args[:1] == ['is-failed']:
         sys.exit(0)
     if args[:3] == ['show', '-p', 'ExecMainStatus']:
-        print(77)
+        print(refused.read_text())
         sys.exit(0)
 mock = os.environ['MOCK_SYSTEMCTL']
 os.execv(mock, [mock, *args])
@@ -242,8 +247,11 @@ class MainNode(unittest.TestCase):
                 if call[0] == 'systemctl' and call[-1] == 'glasscoins-node']
 
     def faucet_actions(self):
-        return [call[1] for call in self.calls()
-                if call[0] == 'systemctl' and call[-1] == 'glasscoins-faucet']
+        actions = [call[1] for call in self.calls() if call[0] == 'systemctl'
+                   and call[-1] == 'glasscoins-faucet' and call[1] != 'reset-failed']
+        # Readiness queries after the restart are separate from the initial
+        # activity check which determines whether the installer should restore it.
+        return actions[:1] + [action for action in actions[1:] if action != 'is-active']
 
     def address_calls(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
@@ -401,7 +409,7 @@ class MainNode(unittest.TestCase):
                     self.assertIn('Could not verify the faucet wallet', result.stderr)
                     self.assertIn('Nothing was reset', result.stderr)
                     self.assertEqual(self.everything(), before)
-                    self.assertEqual(self.node_actions(), [])
+                    self.assertEqual(self.node_actions(), ['is-active'] if active else [])
                     self.assertEqual(self.faucet_actions(), ['is-active', 'stop'] + (['start'] if active else []))
                     self.assertEqual(self.host.read()['faucet_active'], active)
                     expected = [['faucet', '--config', str(self.etc / 'glass_coins.toml.new'), 'address']]
@@ -468,6 +476,8 @@ class MainNode(unittest.TestCase):
                                          GLASS_VERSION='25' if mode == 'different version' else '24',
                                          GLASS_REQUIRE_EXISTING_NETWORK='yes' if mode == 'invalid flag' else '1')
                 self.assert_refused_before_anything_changes(result, before, 'GLASS_REQUIRE_EXISTING_NETWORK')
+                if mode in ('different nonce', 'different version'):
+                    self.assertIn('Deploy from main with reset_network=true', result.stderr)
 
     def test_preserve_mode_allows_a_redeploy_of_the_recorded_network(self):
         self.started()
@@ -489,7 +499,7 @@ class MainNode(unittest.TestCase):
                     result = self.run_script(statuses=status, new_address=SECOND)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(f'exit status {status}', result.stderr)
-                    self.assertEqual('ledger is lost' in result.stderr, status == '77')
+                    self.assertEqual('no ledger checkpoint and no start permit' in result.stderr, status == '77')
                     self.assertIn('never starts a started network over', result.stderr)
                     self.assertIn('new nonce in deploy/glass_coins.toml', result.stderr)
                     self.assertEqual((self.files(self.var), self.files(self.records)), before)
@@ -500,6 +510,31 @@ class MainNode(unittest.TestCase):
                     self.assertEqual(len(self.address_calls()), 1)
                 finally:
                     self.tearDown()
+
+    def test_failed_candidate_node_restores_the_previous_runtime_and_faucet(self):
+        self.started()
+        before = self.everything()
+        result = self.run_script(build='2', CANDIDATE_NODE_FAILURE='65',
+                                 change=lambda config: config.replace('retention = 400', 'retention = 500'))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('exit status 65', result.stderr)
+        self.assertIn('Started the previously running faucet', result.stderr)
+        self.assertEqual(self.node_starts(), [('restart', None, 'failed'), ('start', None, 'resumed')])
+        self.assertTrue(self.host.read()['faucet_active'])
+        self.assertEqual(len(self.address_calls()), 2)
+        self.assertEqual(self.everything(), before)
+        self.assertEqual(list(self.records.glob('.previous-release.*')), [])
+
+    def test_failed_candidate_node_does_not_start_an_unverified_previous_faucet(self):
+        self.started()
+        before = self.files(self.var)
+        result = self.run_script(build='2', CANDIDATE_NODE_FAILURE='65', GLASS_INSTALLED_ADDRESS='other')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('could not verify the recorded faucet wallet', result.stderr)
+        self.assertNotIn('Started the previously running faucet', result.stderr)
+        self.assertEqual(self.node_starts(), [('restart', None, 'failed'), ('start', None, 'resumed')])
+        self.assertFalse(self.host.read()['faucet_active'])
+        self.assertEqual(self.files(self.var), before)
 
     def test_a_started_network_whose_ledger_is_lost_is_refused_by_the_node(self):
         def remove_checkpoint():
@@ -531,7 +566,7 @@ class MainNode(unittest.TestCase):
                     result = self.run_script(change=change, new_address=SECOND)
                     self.assertNotEqual(result.returncode, 0)
                     for message in ['exit status 77', 'no ledger checkpoint and no start permit',
-                                    'ledger is lost', 'Nothing was reset', 'no new wallet or start permit',
+                                    'Nothing was reset', 'no new wallet or start permit',
                                     'never starts a started network over', 'new nonce in deploy/glass_coins.toml']:
                         self.assertIn(message, result.stderr)
                     # Nothing moved, no permit written or removed, the
@@ -542,8 +577,12 @@ class MainNode(unittest.TestCase):
                     self.assertEqual(self.permit_syncs(), [])
                     self.assertFalse(self.retired.exists())
                     found = OTHER_NONCE + '\n' if name == 'a permit naming another nonce' else None
-                    self.assertEqual(self.node_starts(), [('restart', found, 'refused')])
+                    expected = [('restart', found, 'refused')]
+                    if name != 'a permit naming another nonce':
+                        expected.append(('start', None, 'resumed' if name == 'ledger moved by the config' else 'refused'))
+                    self.assertEqual(self.node_starts(), expected)
                     self.assertEqual([call for call in self.calls() if call[0] == 'sleep'], [])
+                    self.assertEqual(self.host.read()['faucet_active'], name == 'ledger moved by the config')
                 finally:
                     self.tearDown()
 
@@ -777,8 +816,9 @@ class MainNode(unittest.TestCase):
         (self.var / 'node/archive/state.bin').unlink()
         result = self.run_script(new_address=SECOND)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('ledger is lost', result.stderr)
-        self.assertEqual(self.node_starts(), [('restart', None, 'refused')])
+        self.assertIn('no ledger checkpoint and no start permit', result.stderr)
+        self.assertEqual(self.node_starts(), [('restart', None, 'refused'), ('start', None, 'refused')])
+        self.assertFalse(self.host.read()['faucet_active'])
 
     def test_a_retired_nonce_never_names_a_network_again(self):
         self.started()
@@ -869,6 +909,45 @@ class MainNode(unittest.TestCase):
                         self.assert_refused_before_anything_changes(result, before, 'is not a list of network identities')
                     finally:
                         self.tearDown()
+
+    def recover_faucet(self, active=True, **env):
+        runuser = self.wrap / 'runuser'
+        runuser.write_text('#!/bin/bash\nshift 3\nexec "$@"\n')
+        runuser.chmod(0o755)
+        self.host.state.write_text(json.dumps(dict(calls=[], clock=0, curls=0, restarts=0,
+                                                   running=True, faucet_active=active)))
+        self.log.write_text('')
+        return self.host.run(
+            ROOT / 'deploy/recover-main-faucet.sh',
+            GLASS_ETC=str(self.etc), GLASS_BIN_DIR=str(self.bin), GLASS_RECORD_DIR=str(self.records),
+            GLASS_FAUCET_DIR=str(self.var / 'faucet'), GLASS_UNIT_DIR=str(self.units),
+            GLASS_LOG=str(self.log), NODE_LOG=str(self.node_log), RECOVER_CHECK_LOCK='1',
+            MOCK_SYSTEMCTL=str(self.host.bin / 'systemctl'), MOCK_CURL=str(self.host.bin / 'curl'),
+            PATH=f"{self.wrap}:{self.host.env['PATH']}", **env)
+
+    def test_recovery_verifies_the_wallet_even_when_the_faucet_was_active(self):
+        self.started()
+        before = self.everything()
+        for active in (True, False):
+            with self.subTest(active=active):
+                result = self.recover_faucet(active=active)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('Verified the recorded genesis recipient', result.stdout)
+                self.assertEqual(self.address_calls(),
+                                 [['faucet', '--config', str(self.etc / 'glass_coins.toml'), 'address']])
+                self.assertTrue(self.host.read()['faucet_active'])
+                self.assertEqual(self.everything(), before)
+
+    def test_recovery_cannot_report_success_after_a_failed_stop_or_wallet_check(self):
+        self.started()
+        for failure in ({'FAUCET_STOP_FAIL': '1'}, {'GLASS_INSTALLED_ADDRESS': 'fail'},
+                        {'GLASS_INSTALLED_ADDRESS': 'other'}):
+            with self.subTest(failure=failure):
+                result = self.recover_faucet(**failure)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('Verified', result.stdout)
+                self.assertNotIn('start', self.faucet_actions())
+                self.assertEqual(self.host.read()['faucet_active'], 'FAUCET_STOP_FAIL' in failure)
 
     def test_the_workflow_runs_the_script_and_resets_nothing_itself(self):
         step = workflow_step('Install and restart the node')

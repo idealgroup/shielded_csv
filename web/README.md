@@ -653,15 +653,23 @@ from its branch: `gh workflow run deploy-staging.yml --ref <branch>`. The run
 publishes that ref's browser app on dev-wallet and
 `dev-faucet.shieldedcsv.com` using the installed network configuration. Its
 backend services, ledger and wallets stay in place. Main's automatic staging
-call uses the same path. The main deployment runs from `main` and requires
-the recorded network by default. Starting a new main network requires a manual
-dispatch with `reset_network=true` and a new network identity.
+call uses the same path.
 
-If a failed deploy leaves the installed main faucet stopped, dispatch
-`Deploy` from `main` with `recover_faucet=true`. The recovery checks the installed binary
-and config against the recorded identity and verifies the existing wallet
-matches the genesis recipient before starting the faucet. It uses its own
-job, with no node restart or staging deployment.
+Main upgrades require the recorded network by default. To intentionally
+start a new main network, dispatch `Deploy` from `main` with
+`reset_network=true` and a new network identity.
+
+If a candidate node fails after the installed faucet was stopped for its
+wallet check, the main installer tries to resume the previously healthy
+node and faucet using their previous release. The old node must resume its
+checkpoint and the old binary must verify the recorded faucet wallet.
+
+To verify and recover the installed main faucet, dispatch `Deploy` from
+`main` with `recover_faucet=true`. The recovery checks the installed binary
+and config against the recorded identity. It stops the faucet to release
+its wallet lock, verifies the keyfile against the recorded genesis
+recipient, then starts the faucet and checks its status. The workflow
+requires the installed node to be running and runs only the faucet recovery job.
 
 Previews and main's own staging deploy share one concurrency group, so two
 deploys never overlap on the staging host. GitHub keeps a single waiting run

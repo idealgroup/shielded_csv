@@ -236,15 +236,16 @@ and any change to `[genesis_deposit]`. None of these is in the identity.
 
 A new identity is a new network: wallets of the network before are refused as
 another network's and offered to save themselves or start anew, and their
-coins are gone with its ledger. The deploy starts a new network only for an
-identity the host has never run: it keeps the identities of the networks
+coins are gone with its ledger. Dispatch `Deploy` from `main` with
+`reset_network=true` to start a new network. The host only accepts an
+identity it has never run: it keeps the identities of the networks
 before, and refuses one of them, so reverting to an earlier revision does not
 deploy. Under the identity it runs it changes nothing it cannot resume: if
 the faucet's wallet is no longer the one the genesis deposit pays, or the node
-refuses its data (a lost ledger among them), the deploy fails and leaves the
-data and the installed binary in place, and the demo is down until a new
-identity, or a revert that keeps the identity, is deployed
-([`deploy/install-node.sh`](deploy/install-node.sh)). The node itself refuses
+refuses its data (a lost ledger among them), the deploy fails and keeps
+the data in place. If the previous node was healthy and the faucet was
+running, the installer attempts to restore service with the previous
+binary, config and units ([`deploy/install-node.sh`](deploy/install-node.sh)). The node itself refuses
 to start a ledger from nothing without the start permit the deploy writes
 only for a new network (`ledger_start_permit`), and consumes that permit once
 the ledger's first checkpoint is durable, so a lost ledger is refused after a

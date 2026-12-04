@@ -27,9 +27,12 @@
 # the faucet's wallet must be the one it pays, and a node that cannot resume
 # its data (status 65, 66 or 77, the last a lost ledger) or fails otherwise
 # fails the job with its data, the wallet and the record left in place; the
-# new binary is installed only once those checks pass. A new identity (a
-# new nonce in deploy/glass_coins.toml, or a CONSENSUS_VERSION bump) is a
-# new network: the job adds the old identity to
+# candidate wallet must verify before the binary is installed. If the
+# candidate node then fails, the installer attempts to resume the previous
+# healthy node and its running faucet with their prior release.
+# A new nonce in deploy/glass_coins.toml or a CONSENSUS_VERSION bump needs
+# an intentional Deploy dispatch from main with reset_network=true. The
+# reset adds the old identity to
 # /var/lib/glasscoins-deploy/retired-networks, moves the node's data (all
 # but the courier's directory: mailboxes and account backups are not ledger
 # data) and the faucet's directory to timestamped backups beside them,
@@ -86,7 +89,7 @@ on:
   workflow_dispatch:
     inputs:
       recover_faucet:
-        description: Start the installed main faucet on its existing network
+        description: Verify the installed main faucet wallet and start its service
         type: boolean
         default: false
       reset_network:

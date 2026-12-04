@@ -74,8 +74,8 @@
 #   network` over the staged config) is on the retired list: refused.
 # - It is the record's (the recorded network): the amount must be the
 #   record's.
-# - GLASS_REQUIRE_EXISTING_NETWORK=1 requires a matching record. Use it
-#   for a recovery deploy that must only resume the existing network.
+# - GLASS_REQUIRE_EXISTING_NETWORK=1 requires a matching record. The
+#   workflow sets it unless the operator requests reset_network=true.
 #
 # Until every check has passed, the staged binary is installed only as
 # <bin>/glass.new, which no unit runs, and a refused deploy removes it: the
@@ -94,8 +94,10 @@
 # deploy of this network wrote and no start has consumed yet, or, with
 # neither, refuses with 77: the ledger is lost. Whatever fails (another
 # wallet or none, a node that exits 65, 66 or 77, anything else) fails the
-# deploy and leaves every data directory, the wallet and the record as
-# they are. A deploy never starts a started network over.
+# deploy without setting aside any data, wallet or record. If the previous
+# node was healthy and the faucet was running, restore their installed
+# release after a failed update. The previous node must be able to resume
+# the ledger and the installed faucet must verify its wallet before serving.
 #
 # No record, or another identity: a new network, which a deploy starts only
 # because the identity changed, by a new nonce in deploy/glass_coins.toml or
@@ -214,6 +216,11 @@ read_record() {
 as_service() {
   if [ "$(id -un)" = "$user" ]; then "$@"; else runuser -u "$user" -- "$@"; fi
 }
+node_ready() {
+  systemctl is-active --quiet "$node" \
+    && curl --max-time 2 -fsS http://127.0.0.1:8090/health >/dev/null \
+    && curl --max-time 2 -fsS http://127.0.0.1:8120/health >/dev/null
+}
 # `systemctl $1` the node, and wait until the vRPC and the validator answer.
 # A unit that has stopped for good (an exit status it is not restarted on)
 # ends the wait early. On failure the journal's tail, the node's reason
@@ -221,7 +228,7 @@ as_service() {
 run_node() {
   if systemctl "$1" "$node"; then
     for _ in $(seq 30); do
-      curl -fs http://127.0.0.1:8090/health && curl -fs http://127.0.0.1:8120/health && return
+      node_ready && return 0
       systemctl is-failed --quiet "$node" && break
       sleep 1
     done
@@ -319,7 +326,7 @@ if [ -e "$record" ]; then
   [ "$r_network" != "$network" ] || recorded=1
 fi
 if [ "$require_existing" = 1 ] && { [ -z "$recorded" ] || [ "$nonce" != "$r_nonce" ]; }; then
-  fail "GLASS_REQUIRE_EXISTING_NETWORK=1 requires a recorded network matching the staged identity and nonce. Nothing was changed."
+  fail "GLASS_REQUIRE_EXISTING_NETWORK=1 requires a recorded network matching the staged identity and nonce. Nothing was changed. For an intentional new network, dispatch Deploy from main with reset_network=true. $new_network"
 fi
 if [ -n "$recorded" ] && [ "$amount" != "$r_amount" ]; then
   fail "[genesis_deposit] amount is $amount, but the network this host runs ($network) was started with $r_amount: a started network keeps its genesis deposit. Nothing was changed. $new_network"
@@ -329,40 +336,97 @@ fi
 # for the faucet's wallet, until they are moved into place: until then no
 # unit runs either (see above).
 new_glass=$bin_dir/glass.new
-trap 'rm -f "$candidate" "$new_glass"' EXIT
+previous=
+restore_on_failure=
+release_restored=
+finish() {
+  local result=$?
+  if [ "$result" -ne 0 ] && [ -n "$restore_on_failure" ]; then
+    echo "The update failed. Restoring the previous main node and faucet release." >&2
+    if ! restore_release; then
+      if [ -z "$release_restored" ]; then
+        echo "Could not restore the installed main release files. Their snapshot is in $previous." >&2
+        rm -f "$candidate" "$new_glass"
+        exit "$result"
+      fi
+      echo "Restored the previous main release files, but could not bring both services back." >&2
+    fi
+  fi
+  [ -z "$previous" ] || rm -rf -- "$previous"
+  rm -f "$candidate" "$new_glass"
+  exit "$result"
+}
+trap finish EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 install -m 755 "$stage/glass" "$new_glass"
 install -d -m 755 "$etc"
 install -m 644 "$staged" "$candidate"
 
 if [ -n "$recorded" ]; then
   faucet_was_active=
+  verify_installed_network() {
+    local installed_network
+    [ -r "$config" ] && [ -x "$bin_dir/glass" ] \
+      && [ "$(top "$config" nonce)" = "$r_nonce" ] \
+      && [ "$(setting "$config" genesis_deposit recipient)" = "\"$r_recipient\"" ] \
+      && [ "$(setting "$config" genesis_deposit amount)" = "$r_amount" ] \
+      && installed_network=$("$bin_dir/glass" faucet --config "$config" network) \
+      && [ "$installed_network" = "$r_network" ]
+  }
   restore_faucet() {
-    local dir installed_network installed_address
-    if [ ! -r "$config" ] || [ ! -x "$bin_dir/glass" ] \
-      || [ "$(setting "$config" genesis_deposit recipient)" != "\"$r_recipient\"" ] \
-      || ! installed_network=$("$bin_dir/glass" faucet --config "$config" network) \
-      || [ "$installed_network" != "$r_network" ]; then
-      echo "The installed binary and config could not verify the recorded network. The faucet remains stopped." >&2
-      return
+    local dir installed_address
+    if ! verify_installed_network || ! node_ready; then
+      echo "The installed binary and config could not verify the recorded network and running node. The faucet remains stopped." >&2
+      return 1
     fi
     dir=$(setting "$config" faucet data_dir)
     dir=${dir#\"}
     dir=${dir%\"}
-    if [[ $dir != /* ]] || [ ! -f "$dir/wallet/wallet.bin" ] \
+    if [[ $dir != /* ]] || [ ! -s "$dir/wallet/wallet.bin" ] \
       || ! installed_address=$(as_service "$bin_dir/glass" faucet --config "$config" address) \
       || [ "$installed_address" != "$r_recipient" ]; then
       echo "The installed binary and config could not verify the recorded faucet wallet. The faucet remains stopped." >&2
-      return
+      return 1
     fi
+    systemctl reset-failed "$faucet" 2>/dev/null || true
     if systemctl start "$faucet"; then
-      echo "Started the previously running faucet with its installed binary and config." >&2
-    else
-      echo "Could not start the previously running faucet with its installed binary and config." >&2
+      for _ in $(seq 15); do
+        if systemctl is-active --quiet "$faucet" \
+          && curl --max-time 2 -fsS http://127.0.0.1:8140/status >/dev/null; then
+          echo "Started the previously running faucet with its installed binary and config." >&2
+          return 0
+        fi
+        sleep 1
+      done
     fi
+    echo "Could not start the previously running faucet with its installed binary and config." >&2
+    return 1
+  }
+  restore_release() {
+    # Use the prior binary, config, units and environment as a set. The
+    # previous node must resume its own checkpoint without a start permit.
+    systemctl stop "$node" \
+      && cp -p "$previous/glass" "$new_glass" \
+      && mv -f "$new_glass" "$bin_dir/glass" \
+      && cp -p "$previous/glass_coins.toml" "$candidate" \
+      && mv -f "$candidate" "$config" \
+      && sync "$config" "$etc" \
+      && cp -p "$previous/node.env" "$etc/node.env" \
+      && cp -p "$previous/"*.service "$unit_dir/" \
+      && systemctl daemon-reload || return 1
+    release_restored=1
+    verify_installed_network \
+      && [ "$(top "$config" ledger_start_permit)" = "$permit" ] \
+      && [ ! -e "$permit" ] && [ ! -L "$permit" ] \
+      && { systemctl reset-failed "$node" 2>/dev/null || true; } \
+      && run_node start \
+      && restore_faucet
   }
   refuse() {
     if [ -n "$faucet_was_active" ]; then
-      restore_faucet
+      restore_faucet || true
     fi
     fail "Could not verify the faucet wallet in $faucet_dir against this network's genesis deposit ($r_recipient): $1. Nothing was reset: the node, its data, the faucet's directory, the installed binary and config, and $record were kept."
   }
@@ -380,6 +444,16 @@ if [ -n "$recorded" ]; then
   address=$(as_service "$new_glass" faucet --config "$candidate" address) \
     || refuse "glass faucet address failed"
   [ "$address" = "$r_recipient" ] || refuse "glass faucet address printed ${address:-nothing}"
+  if [ -n "$faucet_was_active" ] && node_ready && verify_installed_network \
+    && [ "$(top "$config" ledger_start_permit)" = "$permit" ] \
+    && [ ! -e "$permit" ] && [ ! -L "$permit" ]; then
+    previous=$(mktemp -d "$record_dir/.previous-release.XXXXXXXXXX") \
+      || refuse "could not make space for rollback files"
+    cp -p "$bin_dir/glass" "$config" "$etc/node.env" \
+      "$unit_dir/$node.service" "$unit_dir/$faucet.service" "$previous/" \
+      || refuse "could not save the installed release for rollback"
+    restore_on_failure=1
+  fi
 else
   systemctl stop "$faucet" 2>/dev/null || true
   echo "starting a new network ($network, nonce $nonce): no network of this identity has started on this host"
@@ -450,13 +524,13 @@ if [ -n "$recorded" ]; then
   if ! run_node restart; then
     status=$(node_status)
     if [ "$status" = 77 ]; then
-      why="exit status 77: the node found no ledger checkpoint and no start permit, so this network's ledger is lost"
+      why="exit status 77: the candidate found no ledger checkpoint and no start permit in its configuration"
     elif [ "$status" = 65 ]; then
       why="exit status 65: the node refused its data"
     else
       why="exit status ${status:-unknown}"
     fi
-    fail "glasscoins-node is not healthy ($why). Nothing was reset: a deploy never starts a started network over, and if its ledger cannot be resumed, the network ends here. Its data in $node_dir, the faucet's wallet and $record are left in place, and no new wallet or start permit was made. $new_network"
+    fail "glasscoins-node is not healthy ($why). Nothing was reset: a deploy never starts a started network over. Its data in $node_dir, the faucet's wallet and $record are left in place, and no new wallet or start permit was made. $new_network"
   fi
 else
   run_node start || fail "the new network's node is not healthy (exit status $(node_status)). Its record and its start permit ($permit) are in place: unless it has stopped for good, the unit restarts it until it initialises the ledger and consumes the permit, and the next deploy of $network resumes it, or initialises it under the same permit. $new_network"
