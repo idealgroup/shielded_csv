@@ -1968,7 +1968,8 @@ function QrCard({ uri: current, memo, message, heading, editor, pad, cover, ask,
 
 // The currency button is separate so tapping the value always edits it.
 // `notice={false}`: the caller shows the pad's refusal itself, where the
-// field sits in a list too short for it.
+// field sits in a list too short for it. A `sub` given keeps its line while
+// empty (no price yet), so nothing under the field moves when it fills.
 function AmountField({ amount, price, label = "Amount", compact = false, current = false, sub, onEdit, notice = true }) {
   const unit = amount.inUsd ? "$" : "₿";
   return (
@@ -1984,7 +1985,7 @@ function AmountField({ amount, price, label = "Amount", compact = false, current
       {/* ₿ or $, the sliding toggle, beside a field of its own size. */}
       {price && !compact ? <CurrencyToggle amount={amount} className="shrink-0" /> : null}
       </div>
-      {amount.hit && notice ? <Notice>Not enough balance</Notice> : sub && <div className="wallet-amount-sub mt-1 text-center text-xs">{sub}</div>}
+      {amount.hit && notice ? <Notice>Not enough balance</Notice> : sub !== undefined && <div className="wallet-amount-sub mt-1 text-center text-xs">{sub || " "}</div>}
     </div>
   );
 }
