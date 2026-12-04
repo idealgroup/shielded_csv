@@ -4903,18 +4903,19 @@ function TipReview({ fieldRef, typed, onType, tipped, profiles, reading, error, 
           )}
         </div>
       </div>
-      {(paymentWarning || handleWarning || canCheck) && (
-        <div className="flex min-w-0 shrink-0 flex-col items-start gap-1 px-3.5 text-xs leading-snug wrap-anywhere" inert={sending || undefined}>
-          {paymentWarning && <Notice>{paymentWarning}</Notice>}
-          {handleWarning && <Notice>{handleWarning}</Notice>}
-          {canCheck && <TextAction onClick={() => onCheck(handle)}>Check handle</TextAction>}
-          {error && keyChanged && (
-            <PressDepth depth={0} onClick={onCheckNewWallet} className="h-6! border-0! px-0! text-[12px]! underline">
-              {`Check @${keyChanged.handle}'s new wallet`}
-            </PressDepth>
-          )}
-        </div>
-      )}
+      {/* Kept, Check handle's height at least, while empty: Check handle
+          goes as the check starts and a warning comes with its answer, and
+          the pad under them stays put. */}
+      <div className="flex min-h-7 min-w-0 shrink-0 flex-col items-start gap-1 px-3.5 text-xs leading-snug wrap-anywhere" inert={sending || undefined}>
+        {paymentWarning && <Notice>{paymentWarning}</Notice>}
+        {handleWarning && <Notice>{handleWarning}</Notice>}
+        {canCheck && <TextAction onClick={() => onCheck(handle)}>Check handle</TextAction>}
+        {error && keyChanged && (
+          <PressDepth depth={0} onClick={onCheckNewWallet} className="h-6! border-0! px-0! text-[12px]! underline">
+            {`Check @${keyChanged.handle}'s new wallet`}
+          </PressDepth>
+        )}
+      </div>
       <div data-wallet-keyboard-secondary className="wallet-keypad-slot send-review-keypad" inert={sending || keypadLocked || undefined}>
         <NumberPad amount={amount} onChange={onAmount} />
       </div>
