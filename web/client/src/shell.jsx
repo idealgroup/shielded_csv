@@ -94,11 +94,8 @@ export function useEscapeToClose(otherwise) {
 // back to All, and from there, as from Contacts and Settings, Home opens.
 export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, home, foot, full = false, children }) {
   useEscapeToClose(home);
-  // The page never scrolls: the wallet fills the screen (up to 620 px, centred
-  // beyond that), and what a taller screen adds goes to the pane, not to the
-  // padding above and below; the top section, the foot and the tab bar keep
-  // their sizes. The tab bar stays at the bottom while the top section,
-  // the pane and any actions in the foot change. A long pane scrolls inside.
+  // Extra height goes to the pane, which scrolls independently. The tab
+  // bar stays at the bottom of the viewport above the safe area.
   // The full frame's width until it is measured, as the prerendered page has it.
   const [maxWidth, setMaxWidth] = useState(widthFor(FRAME_HEIGHT));
   const frame = useCallback((el) => {
@@ -110,8 +107,8 @@ export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, h
     return () => watch.disconnect();
   }, []);
   return (
-    <main className="mx-auto flex h-dvh max-w-[480px] flex-col justify-center px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
-      <div ref={frame} style={{ maxWidth }} className="mx-auto flex h-full w-full max-h-[620px] min-h-0 flex-col">
+    <main className="mx-auto flex h-dvh max-w-[480px] flex-col px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
+      <div ref={frame} style={{ maxWidth }} className="mx-auto flex h-full w-full min-h-0 flex-col">
         {/* Keep the old screen's layout while it fades. The bottom
             navigation stays available during the transition. */}
         <AnimatePresence initial={false} mode="wait">
