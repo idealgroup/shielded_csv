@@ -1239,7 +1239,7 @@ function QrPanel({ text, label, disabled, onClick, children, bottomInset = 0, ke
   );
 }
 
-// One transfer's handoff, in its row's action bar: it exists only once the
+// One transfer's handoff, among its row's actions: it exists only once the
 // transfer's sigil is on-chain. Until then the action is greyed and a tap or
 // hover says why. A payment with no courier reaches its payee through this
 // action: its sealed handoff is prepared in advance, so the share call starts
@@ -1260,7 +1260,7 @@ function ProofAction({ id, ready, handOver }) {
   const prepared = handOver && handoff?.id === id && sameView(handoff.view, view) ? handoff : null;
   const shareable = ready && (!handOver || prepared);
   return shareable ? (
-    <BarAction icon={SHARE_ICON} label="Proof" name="Share handoff" onClick={() => wallet.shareHandoff(view, id, prepared).catch(() => {})} />
+    <ActivityAction icon={SHARE_ICON} label="Proof" name="Share handoff" onClick={() => wallet.shareHandoff(view, id, prepared).catch(() => {})} />
   ) : (
     <ProofNotReady />
   );
@@ -1275,19 +1275,14 @@ function ProofNotReady() {
     setOpen(over);
   };
   return (
-    <span className="flex min-w-0 flex-1" onPointerEnter={hover(true)} onPointerLeave={hover(false)}>
+    <span className="inline-flex max-w-full opacity-40" onPointerEnter={hover(true)} onPointerLeave={hover(false)}>
       <Popover
         label="Proof not ready"
         open={open}
         onOpenChange={(next) => setOpen(next || hovered.current)}
         side="top"
-        triggerClassName="flex min-w-0 flex-1"
         className="w-[200px] p-2.5! text-[12px] leading-snug"
-        trigger={
-          <span className="flex min-w-0 flex-1 opacity-40">
-            <BarAction icon={SHARE_ICON} label="Proof" name="Proof not ready yet" />
-          </span>
-        }
+        trigger={<ActivityAction icon={SHARE_ICON} label="Proof" name="Proof not ready yet" />}
       >
         Proof comes once the sigil is on-chain.
       </Popover>
@@ -6432,11 +6427,29 @@ function BarAction({ icon, label, name, onClick, disabled, primary }) {
   );
 }
 
-// Copy a gift's link, from its row's action bar; it says when it copied.
+// Activity actions sit on one line where they fit. Longer labels wrap
+// without cutting off any part of an action.
+function ActivityAction({ icon, label, name, onClick, disabled, primary }) {
+  return (
+    <PressDepth
+      depth={0}
+      onClick={onClick}
+      disabled={disabled}
+      aria-label={name}
+      wrapperClassName="max-w-full"
+      className={`h-auto! min-h-8 max-w-full gap-1.5! rounded-md! border-0! px-2! py-1! text-left text-[12px]! hover:bg-black/5! pointer-coarse:min-h-11 dark:hover:bg-white/10! ${primary ? "font-semibold!" : "font-normal!"}`}
+    >
+      <Icon path={icon} className="size-3.5 shrink-0" />
+      <span className="min-w-0 break-words">{label}</span>
+    </PressDepth>
+  );
+}
+
+// Copy a gift's link from its row and show the clipboard result.
 function CopyLinkAction({ value, disabled }) {
   const { copy, status } = useCopyToClipboard();
   return (
-    <BarAction
+    <ActivityAction
       icon={status === "copied" ? CHECK_ICON : COPY_ICON}
       label={status === "copied" ? "Copied" : status === "error" ? "Failed" : "Copy link"}
       name="Gift link"
@@ -6484,13 +6497,13 @@ function NameForm({ current, field, onSave, onDone }) {
 
 // A history row: its title and one meta line on the left, what it is worth
 // (or its state) on the right, the same height whatever the kind. A tap opens
-// its `actions` in place (`open`, one row at a time) below a line: `notes`
-// first, then an action bar, and under it `slide`, the slide that pays where a
-// row can be paid at once. A row with nothing to do is not tappable. The
+// its `actions` in place (`open`, one row at a time) below any `notes`
+// and `form`. A `slide` to pay sits below the actions where a row can be
+// paid at once. A row with nothing to do is not tappable. The
 // expansion's height animates, and the row comes into view if it opened
 // below the history's edge. `compact` (Home's recent activity) is the same
 // row with less padding.
-function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, open, onToggle, onPress, notes, actions, sideActions, form, slide, compact = false }) {
+function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, open, onToggle, onPress, notes, actions, sideActions, form, slide, compact = false, inlineActions = false }) {
   const li = useRef(null);
   const setRef = (el) => {
     li.current = el;
@@ -6568,7 +6581,7 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
             onAnimationComplete={(state) => state.height === "auto" && reveal()}
             style={{ overflow: "hidden" }}
           >
-            <div className="flex flex-col gap-2 border-t border-dotted border-black p-3 dark:border-white">
+            <div className={inlineActions ? "flex flex-col gap-2 px-3.5 pb-2" : "flex flex-col gap-2 border-t border-dotted border-black p-3 dark:border-white"}>
               {notes}
               <AnimatePresence initial={false}>
                 {form && (
@@ -6585,7 +6598,9 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
                   </motion.div>
                 )}
               </AnimatePresence>
-              {actions && <div className="flex gap-2">{actions}</div>}
+              {actions && (inlineActions ? (
+                <div role="group" aria-label="Activity actions" className="flex flex-wrap items-center gap-x-1">{actions}</div>
+              ) : <div className="flex gap-2">{actions}</div>)}
               {slide}
             </div>
           </motion.div>
@@ -6614,7 +6629,7 @@ function requestRow(entry, { status, onShow }) {
         {subOf(<Swap id={state}>{state}</Swap>)}
       </>
     ),
-    actions: <BarAction icon={QR_ICON} label="Show QR" name="Show this request" onClick={onShow} />,
+    actions: <ActivityAction icon={QR_ICON} label="Show QR" name="Show this request" onClick={onShow} />,
   };
 }
 
@@ -6657,7 +6672,7 @@ function useFaucetRow(entry, { busy, welcomeAvailable, coordinationAvailable, on
         {queued && <span className={note}>{stalled ? "The payment hasn't arrived yet. Retry to ask the faucet again." : "Retry if the payment does not arrive; an earlier payment may still arrive."}</span>}
       </>
     ),
-    actions: retryable ? <BarAction icon={RESEND_ICON} label={restart ? "Ask again" : "Retry"} onClick={onRetry} disabled={busy} /> : null,
+    actions: retryable ? <ActivityAction icon={RESEND_ICON} label={restart ? "Ask again" : "Retry"} onClick={onRetry} disabled={busy} /> : null,
   };
 }
 
@@ -6675,11 +6690,11 @@ function contactRequestRow(row, { payment, onPay, onDecline, onCancel }) {
   const sending = payment === "sending";
   const label = sending ? "Sending" : row.state === "open" && payment?.refused ? "Not sent" : row.label;
   const actions = row.muted || row.state !== "open" ? null : row.kind === "sent" ? (
-    onCancel && <BarAction icon={CLOSE_ICON} label="Cancel request" name={`Cancel the request for ${amount}`} onClick={onCancel} />
+    onCancel && <ActivityAction icon={CLOSE_ICON} label="Cancel request" name={`Cancel the request for ${amount}`} onClick={onCancel} />
   ) : (
     <>
-      <BarAction icon={CLOSE_ICON} label="Decline" name="Decline this request" onClick={onDecline} />
-      {row.request && <BarAction icon={SEND_ICON} label={sending ? "Sending…" : "Pay"} name="Pay this request" onClick={onPay} disabled={sending} primary />}
+      <ActivityAction icon={CLOSE_ICON} label="Decline" name="Decline this request" onClick={onDecline} />
+      {row.request && <ActivityAction icon={SEND_ICON} label={sending ? "Sending…" : "Pay"} name="Pay this request" onClick={onPay} disabled={sending} primary />}
     </>
   );
   return {
@@ -6759,9 +6774,9 @@ function introducedRow({ introduction, request }, { adding, payment, short, onAd
     ),
     actions: (
       <>
-        <BarAction icon={CLOSE_ICON} label="Dismiss" name="Dismiss this request" onClick={onDismiss} />
-        <BarAction icon={ADD_ICON} label="Add contact" name="Add them as a contact" onClick={onAdding} />
-        {!request.amount && <BarAction icon={SEND_ICON} label="Pay" name="Pay this request" onClick={onPay} primary />}
+        <ActivityAction icon={CLOSE_ICON} label="Dismiss" name="Dismiss this request" onClick={onDismiss} />
+        <ActivityAction icon={ADD_ICON} label="Add contact" name="Add them as a contact" onClick={onAdding} />
+        {!request.amount && <ActivityAction icon={SEND_ICON} label="Pay" name="Pay this request" onClick={onPay} primary />}
       </>
     ),
     slide: !request.amount ? null : sending ? (
@@ -7080,7 +7095,7 @@ function History({ compact = false, filter = "all", transfers: paying, queued, g
       <ul className="relative">
         <AnimatePresence initial={false}>
           {shown.map((tx) => {
-            const common = { compact, open: openId === tx.id, onToggle: toggle(tx.id) };
+            const common = { compact, inlineActions: true, open: openId === tx.id, onToggle: toggle(tx.id) };
             if (tx.asked?.faucet) {
               const context = { busy: faucetBusy, welcomeAvailable, coordinationAvailable, onRetry: () => onRetryFaucet(tx.asked) };
               return <FaucetHistoryRow key={tx.id} {...common} entry={tx.asked} context={context} />;
@@ -7122,7 +7137,7 @@ function History({ compact = false, filter = "all", transfers: paying, queued, g
             const confirmingGift = confirming?.id === tx.id ? confirming.action : null;
             let actions = null;
             if (tx.queued) {
-              actions = <BarAction icon={RESEND_ICON} label="Send again" onClick={() => onResend(tx.queued)} disabled={landing} />;
+              actions = <ActivityAction icon={RESEND_ICON} label="Send again" onClick={() => onResend(tx.queued)} disabled={landing} />;
             } else if (tx.gift) {
               // One the wallet never funded has no link to share. One with
               // neither its link nor Take back to offer has nothing to open.
@@ -7131,8 +7146,8 @@ function History({ compact = false, filter = "all", transfers: paying, queued, g
               const linked = !received && !tx.giftRefused && tx.giftFunded;
               actions = confirmingGift === "takeBack" && tx.canTakeBack ? (
                 <>
-                  <BarAction icon={CLOSE_ICON} label="Cancel" onClick={() => setConfirming(null)} />
-                  <BarAction icon={RESEND_ICON} label="Confirm take back" primary onClick={() => {
+                  <ActivityAction icon={CLOSE_ICON} label="Cancel" onClick={() => setConfirming(null)} />
+                  <ActivityAction icon={RESEND_ICON} label="Confirm take back" primary onClick={() => {
                     setConfirming(null);
                     onTakeBackGift(tx.gift);
                   }} />
@@ -7141,12 +7156,12 @@ function History({ compact = false, filter = "all", transfers: paying, queued, g
                 <>
                   {linked && <CopyLinkAction value={giftUrl(tx.gift.secret)} disabled={unverified || tx.giftTakingBack} />}
                   {tx.canTakeBack && (
-                    <BarAction icon={RESEND_ICON} label="Take back" disabled={tx.giftTakingBack} onClick={() => setConfirming({ id: tx.id, action: "takeBack" })} />
+                    <ActivityAction icon={RESEND_ICON} label="Take back" disabled={tx.giftTakingBack} onClick={() => setConfirming({ id: tx.id, action: "takeBack" })} />
                   )}
                 </>
               ) : null;
             } else {
-              const explorer = tx.nullifier && <BarAction key="explorer" icon={EXPLORE_ICON} label="Explorer" name="This payment's sigil in the explorer" onClick={() => location.assign(`/explorer#${tx.nullifier}`)} />;
+              const explorer = tx.nullifier && <ActivityAction key="explorer" icon={EXPLORE_ICON} label="Explorer" name="This payment's sigil in the explorer" onClick={() => location.assign(`/explorer#${tx.nullifier}`)} />;
               if (incoming) {
                 // The sender's sigil: the explorer's block that carries it,
                 // and its DA transaction once a node located it (only where
@@ -7154,25 +7169,25 @@ function History({ compact = false, filter = "all", transfers: paying, queued, g
                 // A payer that attached a card can be added as a contact, where
                 // cards are accepted.
                 const list = [
-                  tx.anchor && <BarAction key="sigil" icon={EXPLORE_ICON} label="Sigil" name="The sender's sigil in the explorer" onClick={() => location.assign(`/explorer#block=${tx.anchor}${tx.txid ? `&tx=${tx.txid}` : ""}`)} />,
-                  acceptCards && tx.payerCard && !contactCards.has(tx.payerCard) && <BarAction key="add" icon={PERSON_ICON} label="Add as contact" onClick={() => onAddContact(tx.payerCard)} />,
+                  tx.anchor && <ActivityAction key="sigil" icon={EXPLORE_ICON} label="Sigil" name="The sender's sigil in the explorer" onClick={() => location.assign(`/explorer#block=${tx.anchor}${tx.txid ? `&tx=${tx.txid}` : ""}`)} />,
+                  acceptCards && tx.payerCard && !contactCards.has(tx.payerCard) && <ActivityAction key="add" icon={PERSON_ICON} label="Add as contact" onClick={() => onAddContact(tx.payerCard)} />,
                 ].filter(Boolean);
                 actions = list.length ? list : null;
               } else {
                 const list = [
                   explorer,
-                  again && <BarAction key="again" icon={RESEND_ICON} label="Pay again" onClick={() => onPay(again.card)} />,
+                  again && <ActivityAction key="again" icon={RESEND_ICON} label="Pay again" onClick={() => onPay(again.card)} />,
                   // Only the payer hands a proof on.
                   // A payment to the Lightning payout service carries its
                   // instructions as the coin's note, which no file handoff
                   // carries: it is handed over through the courier alone.
                   !tx.withdrawal && !tx.lightning && <ProofAction key={`proof-${tx.coin}`} id={tx.id} ready={tx.status === "COMPLETED"} handOver={tx.courier === null} />,
-                  nameable && <BarAction key="name" icon={EDIT_ICON} label={labelOf(tx) ? "Rename" : "Name"} onClick={() => openName(tx.id)} />,
-                  tx.withdrawal?.needsToken && <BarAction key="unlock" icon={UNLOCK_ICON} label="Unlock" onClick={() => onUnlockWithdrawals(tx)} />,
+                  nameable && <ActivityAction key="name" icon={EDIT_ICON} label={labelOf(tx) ? "Rename" : "Name"} onClick={() => openName(tx.id)} />,
+                  tx.withdrawal?.needsToken && <ActivityAction key="unlock" icon={UNLOCK_ICON} label="Unlock" onClick={() => onUnlockWithdrawals(tx)} />,
                   // An escrowed tip can be taken back, that tip alone; while
                   // its own payment is landing there is nothing to take back
                   // yet, which its note says.
-                  tipRevocable(tx.tip) && <BarAction key="take-back" icon={RESEND_ICON} label="Take back" name={`Take back the tip to @${tx.tip.handle}`} onClick={() => { setOpenId(null); onTakeBack(tx.tip.handle, tx.tip.escrow); }} disabled={tx.status === "PENDING"} />,
+                  tipRevocable(tx.tip) && <ActivityAction key="take-back" icon={RESEND_ICON} label="Take back" name={`Take back the tip to @${tx.tip.handle}`} onClick={() => { setOpenId(null); onTakeBack(tx.tip.handle, tx.tip.escrow); }} disabled={tx.status === "PENDING"} />,
                 ].filter(Boolean);
                 actions = list.length ? list : null;
               }

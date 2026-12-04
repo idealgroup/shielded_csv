@@ -4315,6 +4315,46 @@ test("real App: Home's recent activity is never filtered and has no filter row",
   } finally { await app.close(); }
 });
 
+test("real App: Home and Activity show inline actions for one transaction at a time", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", openActivity: false });
+  app.book.contacts = [alice];
+  const transfers = [
+    {
+      id: "sent", coin: "out", direction: "OUTGOING", status: "COMPLETED", amount: 3,
+      counterparty: alice.card, payee: alice.id, payAgainTo: alice.id, courier: "https://courier.test",
+      nullifier: "a".repeat(64), memo: "SETTLED PAYMENT", created: "2026-11-20T00:00:00.000Z",
+    },
+    {
+      id: "received", coin: "in", direction: "INCOMING", status: "COMPLETED", amount: 4,
+      anchor: "b".repeat(64), memo: "RECEIVED PAYMENT", created: "2026-11-19T00:00:00.000Z",
+    },
+  ];
+  app.wallet.getHistory = async () => ({ transfers, requested: [], contacts: app.book.contacts, introductions: [], publicationFailure: null });
+  const groups = () => [...app.host.querySelectorAll('[role="group"][aria-label="Activity actions"]')];
+  const actionNames = () => groups().map((group) => [...group.querySelectorAll("button")].map((button) => button.getAttribute("aria-label") ?? button.textContent));
+  try {
+    await app.activate("wallet-a");
+    await app.emit();
+    for (const tab of ["Home", "Activity"]) {
+      await app.click(tab);
+      assert.equal(Boolean(app.button("View activity")), tab === "Home");
+      assert.deepEqual(groups(), []);
+      await app.expand("SETTLED PAYMENT");
+      assert.deepEqual(actionNames(), [["This payment's sigil in the explorer", "Pay again", "Share handoff"]]);
+      const first = groups()[0].closest("li").querySelector("button[aria-expanded]");
+      assert.equal(first.getAttribute("aria-expanded"), "true");
+
+      await app.expand("RECEIVED PAYMENT");
+      assert.equal(first.getAttribute("aria-expanded"), "false");
+      assert.deepEqual(actionNames(), [["The sender's sigil in the explorer"]]);
+    }
+    await app.click("Contacts");
+    await app.click("Alice");
+    assert.ok(app.button("Send to Alice"));
+    assert.deepEqual(groups(), []);
+  } finally { await app.close(); }
+});
+
 test("real App: Activity opened to show a payment just sent sets a filter that lists it", async () => {
   const app = await filterHarness();
   app.wallet.pay = async () => {};
