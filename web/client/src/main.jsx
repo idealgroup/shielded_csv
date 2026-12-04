@@ -4485,8 +4485,8 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                       : details(row);
                     const sub = price ? formatUsd(row.amount, price) : null;
                     return (
-                      <li key={rowKey(row)} className="flex items-center gap-2 px-3 py-2">
-                        <div className="min-w-0 flex-1">
+                      <li key={rowKey(row)} className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 px-3 py-2">
+                        <div className="min-w-0">
                           <p className="truncate text-[14px] font-medium">{name}</p>
                           {meta && <p className="truncate text-xs">{meta}</p>}
                         </div>
@@ -4499,6 +4499,9 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                     );
                   })}
                 </ul>
+                        {row.route === "escrow" && (
+                          <p className="col-span-full pt-1 text-xs leading-snug">Held in escrow. You can take it back from Activity until it’s claimed.</p>
+                        )}
               </div>
             </BoxFrame>
             <div className="flex shrink-0 flex-col gap-1" inert={submitting || undefined}>

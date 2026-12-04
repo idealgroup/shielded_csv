@@ -32,8 +32,16 @@ export function TipBatch({ names, onPaid, onActivity }) {
   const [ids, setIds] = useState([]);
   const [delivery, setDelivery] = useState([]);
   const { handles, invalid, overLimit } = parseTipList(text);
-  const entries = handles.map((handle) => ({ handle, amount: amounts.get(handle) ?? "" }));
+  const entries = handles.map((handle) => {
+    const amount = amounts.get(handle) ?? "";
+    return { handle, amount, invalidAmount: amount !== "" && tipBatchTotal([{ amount }]) === null };
+  });
   const total = tipBatchTotal(entries);
+  const amountError = entries.some(({ invalidAmount }) => invalidAmount)
+    ? "Enter a positive whole number of sats."
+    : total === null && entries.length > 0 && entries.every(({ amount }) => amount !== "")
+      ? "The total is too large."
+      : "";
   const sending = useRef(false);
 
   useEffect(() => {
@@ -55,14 +63,20 @@ export function TipBatch({ names, onPaid, onActivity }) {
   }, [names]);
 
   function changeHandles(nextText) {
-    const remaining = new Set(parseTipList(nextText).handles);
     setText(nextText);
-    setAmounts((current) => new Map([...current].filter(([handle]) => remaining.has(handle))));
     setKeyChanged(null);
     setError("");
   }
 
+  // A handle can disappear while its spelling is being edited. Drop its
+  // amount once the field is left or the current list is submitted.
+  function pruneAmounts() {
+    const remaining = new Set(handles);
+    setAmounts((current) => new Map([...current].filter(([handle]) => remaining.has(handle))));
+  }
+
   async function checkRoutes() {
+    pruneAmounts();
     setBusy("Checking tip routes…");
     setError("");
     setKeyChanged(null);
@@ -232,7 +246,7 @@ export function TipBatch({ names, onPaid, onActivity }) {
           <label className="block space-y-1">
             <span className="font-semibold">X handles</span>
             <textarea aria-label="X handles" className={fieldClass} rows={4} value={text}
-              onChange={(event) => changeHandles(event.target.value)}
+              onChange={(event) => changeHandles(event.target.value)} onBlur={pruneAmounts}
               placeholder={"@alice\n@bob"} autoCapitalize="none" spellCheck={false} disabled={!!busy} />
           </label>
           <p>Paste up to {MAX_TIP_RECIPIENTS} handles, separated by spaces, commas, or new lines. Each handle is included once.</p>
@@ -242,13 +256,13 @@ export function TipBatch({ names, onPaid, onActivity }) {
             <fieldset disabled={!!busy}>
               <legend className="font-semibold">Tip amounts</legend>
               <ul className="divide-y divide-black/20 dark:divide-white/20">
-                {entries.slice(0, MAX_TIP_RECIPIENTS).map(({ handle, amount }) => (
+                {entries.slice(0, MAX_TIP_RECIPIENTS).map(({ handle, amount, invalidAmount }) => (
                   <li key={handle}>
                     <label className="flex items-center justify-between gap-2 py-1.5">
                       <span className="min-w-0 break-words">@{handle}</span>
                       <span className="flex w-32 shrink-0 items-center gap-2">
                         <input aria-label={`Sats for @${handle}`} className={`${fieldClass} min-w-0 text-right tabular-nums`}
-                          inputMode="numeric" value={amount} onChange={(event) => {
+                          aria-invalid={invalidAmount || undefined} inputMode="numeric" value={amount} onChange={(event) => {
                             const value = event.target.value;
                             setAmounts((current) => new Map(current).set(handle, value));
                           }} />
@@ -260,7 +274,7 @@ export function TipBatch({ names, onPaid, onActivity }) {
               </ul>
             </fieldset>
           )}
-          {amounts.size > 0 && total === null && <p role="alert" className="text-center">Enter a positive whole number of sats for each handle.</p>}
+          {amountError && <p role="alert" className="text-center">{amountError}</p>}
           <PressDepth type="submit" disabled={!total || !!invalid.length || overLimit || !!busy || !!keyChanged}>Review tips</PressDepth>
           {keyChanged && <PressDepth type="button" disabled={!!busy} onClick={forgetChangedKey}>Check @{keyChanged}'s new wallet</PressDepth>}
         </form>

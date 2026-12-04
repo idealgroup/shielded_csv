@@ -1529,6 +1529,11 @@ test("Send: contacts and handles go on one review, the contacts paid first and t
     assert.ok(app.amountBox("Alice") && app.amountBox("@carol") && app.amountBox("@dave"));
     assert.match(app.host.textContent, /Carol · Tip on X · Direct/);
     assert.match(app.host.textContent, /Tip on X · Claimable/);
+    const escrowNote = /Held in escrow\. You can take it back from Activity until it’s claimed\./;
+    assert.match(app.amountBox("@dave").closest("li").textContent, escrowNote);
+    for (const payee of ["Alice", "@carol"]) {
+      assert.doesNotMatch(app.amountBox(payee).closest("li").textContent, escrowNote);
+    }
     await app.typeAmountFor("Alice", "5");
     await app.typeAmountFor("@carol", "3");
     assert.ok(app.button("Slide to send 3 payments").disabled, "every payee needs an amount");
