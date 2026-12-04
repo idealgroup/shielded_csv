@@ -257,8 +257,8 @@ export function createWalletDriver({
       wallet.tip(String(handle), BigInt(amount), 0, route, route === "registered" ? address : undefined), beforePay);
   }
 
-  // A pasted list's tips (`GlassWallet.tip_many`) on one sigil, in the
-  // wallet `view` names, classified as any payment (`attempt`);
+  // A pasted list's tips (`GlassWallet.tip_many`) on one sigil, each
+  // recipient tipped its own `amount`, in the wallet `view` names, classified as any payment (`attempt`);
   // `beforePay(wallet)` checks the saved list in the same turn.
   async function tipMany(view, batch, beforePay) {
     try {
@@ -266,7 +266,7 @@ export function createWalletDriver({
     } catch (error) {
       throw paymentFailure(error, "not-made");
     }
-    return attempt(view, (wallet) => wallet.tip_many(batch.id, batch.recipients, BigInt(batch.amount)), beforePay);
+    return attempt(view, (wallet) => wallet.tip_many(batch.id, batch.recipients), beforePay);
   }
 
   // Preserve the gift handle before paying; one wallet turn owns the

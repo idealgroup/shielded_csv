@@ -3716,21 +3716,35 @@ async fn a_tip_batch_rechecks_every_route_and_resumes_the_saved_payments() {
     sender.mint(Value(500)).await.unwrap();
 
     let batch = [19; 16];
-    let mut routes = vec![
-        ("bea".into(), ConfirmedRoute::Escrow),
-        ("@KIM".into(), ConfirmedRoute::Escrow),
-        ("eli".into(), ConfirmedRoute::Escrow),
+    // Each row is tipped its own amount.
+    let mut routes: Vec<(String, ConfirmedRoute, Value)> = vec![
+        ("bea".into(), ConfirmedRoute::Escrow, Value(10)),
+        ("@KIM".into(), ConfirmedRoute::Escrow, Value(20)),
+        ("eli".into(), ConfirmedRoute::Escrow, Value(5)),
     ];
+    // The balance covers each row (200) but not their sum (600).
+    let costly = routes
+        .iter()
+        .map(|(handle, route, _)| (handle.clone(), *route, Value(200)))
+        .collect();
     assert!(matches!(
-        sender.tip_many(batch, routes.clone(), Value(200)).await,
+        sender.tip_many(batch, costly).await,
         Err(Error::Balance(_))
+    ));
+    let mut free = routes.clone();
+    free[2].2 = Value(0);
+    assert!(matches!(
+        sender.tip_many(batch, free).await,
+        Err(Error::BadTipBatch(_))
     ));
     assert!(matches!(
         sender
             .tip_many(
                 batch,
-                vec![routes[0].clone(), ("@BEA".into(), ConfirmedRoute::Escrow)],
-                Value(1)
+                vec![
+                    routes[0].clone(),
+                    ("@BEA".into(), ConfirmedRoute::Escrow, Value(1))
+                ],
             )
             .await,
         Err(Error::BadTipBatch(_))
@@ -3740,9 +3754,8 @@ async fn a_tip_batch_rechecks_every_route_and_resumes_the_saved_payments() {
             .tip_many(
                 batch,
                 (0..26)
-                    .map(|i| (format!("user{i}"), ConfirmedRoute::Escrow))
+                    .map(|i| (format!("user{i}"), ConfirmedRoute::Escrow, Value(1)))
                     .collect(),
-                Value(1)
             )
             .await,
         Err(Error::BadTipBatch(_))
@@ -3758,7 +3771,7 @@ async fn a_tip_batch_rechecks_every_route_and_resumes_the_saved_payments() {
     browser.join(&kim, 12, "kim").await;
     kim.top_up_bundles("kim", "12", 2).await.unwrap();
     assert!(matches!(
-        sender.tip_many(batch, routes.clone(), Value(10)).await,
+        sender.tip_many(batch, routes.clone()).await,
         Err(Error::TipRouteChanged { handle }) if handle == "kim"
     ));
     assert!(sender.history().is_empty());
@@ -3775,8 +3788,7 @@ async fn a_tip_batch_rechecks_every_route_and_resumes_the_saved_payments() {
     // The publisher accepted the signed batch but its response was lost.
     let publisher = network.publisher.clone();
     gate.lose(move |method, url| method == "POST" && url == format!("{publisher}/tx"));
-    let Err(Error::PaymentAfterSpend { ids, .. }) =
-        sender.tip_many(batch, routes.clone(), Value(10)).await
+    let Err(Error::PaymentAfterSpend { ids, .. }) = sender.tip_many(batch, routes.clone()).await
     else {
         panic!("the response was lost after the coins were saved");
     };
@@ -3796,39 +3808,45 @@ async fn a_tip_batch_rechecks_every_route_and_resumes_the_saved_payments() {
     .unwrap();
     sender.set_clock(clock.boxed());
     assert_eq!(sender.tip_batch_ids(batch), ids);
-    assert_eq!(
-        sender
-            .tip_many(batch, routes.clone(), Value(10))
-            .await
-            .unwrap(),
-        ids
-    );
+    // Resuming pays nothing again: the recorded rows, amounts included,
+    // come back as the same payments.
+    assert_eq!(sender.tip_many(batch, routes.clone()).await.unwrap(), ids);
+    // One row's amount changed, or two rows' amounts traded (the same
+    // total): neither is the list the token was paid for.
+    let mut raised = routes.clone();
+    raised[2].2 = Value(6);
     assert!(matches!(
-        sender.tip_many(batch, routes.clone(), Value(11)).await,
+        sender.tip_many(batch, raised).await,
         Err(Error::BadTipBatch(_))
     ));
-    // The same handles and amount, but a destination changed: an escrowed
+    let mut traded = routes.clone();
+    (traded[0].2, traded[1].2) = (traded[1].2, traded[0].2);
+    assert!(matches!(
+        sender.tip_many(batch, traded).await,
+        Err(Error::BadTipBatch(_))
+    ));
+    // The same handles and amounts, but a destination changed: an escrowed
     // recipient now paid at an address, or two rows swapped. Neither is
     // the list the token was paid for, and no payment ids come back.
     let mut redirected = routes.clone();
     let escrowed = redirected
         .iter()
-        .position(|(_, route)| *route == ConfirmedRoute::Escrow)
+        .position(|(_, route, _)| *route == ConfirmedRoute::Escrow)
         .unwrap();
     redirected[escrowed].1 = ConfirmedRoute::Registered {
         address: request.opening.address(),
     };
     assert!(matches!(
-        sender.tip_many(batch, redirected, Value(10)).await,
+        sender.tip_many(batch, redirected).await,
         Err(Error::BadTipBatch(_))
     ));
     let mut swapped = routes.clone();
     swapped.swap(0, 2);
     assert!(matches!(
-        sender.tip_many(batch, swapped, Value(10)).await,
+        sender.tip_many(batch, swapped).await,
         Err(Error::BadTipBatch(_))
     ));
-    assert_eq!(sender.balance(), Value(470));
+    assert_eq!(sender.balance(), Value(465));
     assert_eq!(sender.pending_nullifier(), Some(nullifier));
     assert_eq!(sender.history().len(), 3);
     assert_eq!(
@@ -3838,6 +3856,14 @@ async fn a_tip_batch_rechecks_every_route_and_resumes_the_saved_payments() {
             .map(|t| t.tip.as_deref().unwrap())
             .collect::<Vec<_>>(),
         ["bea", "kim", "eli"]
+    );
+    assert_eq!(
+        sender
+            .history()
+            .iter()
+            .map(|t| t.amount)
+            .collect::<Vec<_>>(),
+        [Value(10), Value(20), Value(5)]
     );
     assert!(
         sender
@@ -3871,7 +3897,7 @@ async fn a_tip_batch_rechecks_every_route_and_resumes_the_saved_payments() {
     }
     assert!(sender.history().iter().all(|t| t.proof_delivered));
     kim.receive(Origin::Courier).await.unwrap();
-    assert_eq!(kim.balance(), Value(10));
+    assert_eq!(kim.balance(), Value(20));
     let _ = std::fs::remove_dir_all(dir);
 }
 

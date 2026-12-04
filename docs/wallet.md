@@ -2378,20 +2378,40 @@ by `glass faucet` under `/names`; [API](../API.md#names)), found at
 `Network::names` (`[wallet] names`, `--names`, the browser config's `names`).
 
 The browser also sends a confirmed list of up to 25 handles through
-`WalletService::tip_many`. It checks every confirmed route against the names
-service, verifies the total against the balance, and reserves distinct escrow
+`WalletService::tip_many`, each row a handle, its confirmed route and the
+positive amount that handle is tipped. It checks every confirmed route
+against the names service, verifies the sum of the rows' amounts against
+the balance, and reserves distinct escrow
 epochs within the wallet's available record slots. It then uses the ordinary
 multi-recipient payment flow. Each transfer's handle, the batch's random
 token and any escrow records are saved with the coins before publication.
 Each payment records the token with a digest of the list as confirmed
-(every row's handle, route and the address a direct tip pays, the amount,
-in order: `TipBatch`), and repeating a saved batch returns the original
-payment IDs only for that very list; a changed list under the same token
-is refused (`BadTipBatch`) before any ID is returned. The wallet's
-publication and delivery cycle finishes those transfers independently of
+(every row's handle, route, the address a direct tip pays and the row's
+amount, in order: `TipBatch`), and repeating a saved batch returns the
+original payment IDs only for that very list: each recorded payment must
+match its row's handle and amount and carry the list's digest. A changed
+list under the same token, one row's amount included, is refused
+(`BadTipBatch`) before any ID is returned. Earlier builds hashed a single
+shared amount before the ordered recipient rows. The wallet recognizes that
+digest only when looking up already-recorded payments for a batch whose rows
+all carry the original amount. It checks the recorded handles, amounts and
+digest before returning the original IDs. New payments use the per-row digest.
+This digest belongs only to wallet history and retry metadata. The wallet's publication and delivery cycle finishes
+those transfers independently of
 the browser's saved review. A changed or refused route leaves the batch
 unpaid. The batch token is local wallet history metadata and does not enter
 a coin, sigil or signed request.
+
+Send to multiple recipients in the browser can list contacts and handles
+together, each with its own amount. One confirmation pays them in a fixed
+order. The tip list is saved in the browser first, after the wallet's
+balance and escrow room are checked again for the whole send. Then the
+contacts and addresses are paid in one ordinary payment (`pay`, a batch
+where there are several). Then the handles go as one `tip_many` list. If
+the payment is not made, the saved list is cleared and no tip is sent. If
+the tips fail after the payment went out, the list stays saved, to resume
+from the browser's tip list. The two calls are separate wallet operations,
+so a send can end with the payment made and the tips not.
 
 The service has two roles.
 
@@ -4878,8 +4898,9 @@ The browser discovers support in the background: faucet `/status` supplies
 configured login providers, while the app server's `GET /welcome-retry` reports
 whether welcome submission is configured. These checks are independent and do
 not carry a wallet request. An unsupported action stays hidden. The web wallet
-lists the faucet among Request's contacts; on a welcomes-only faucet, Ask
-Faucet there (or Retry on a failed or queued ask's row in Activity) submits the saved
+does not list the faucet among its contacts: Home's Get coins opens the faucet
+page, and on a welcomes-only faucet, Ask Faucet there (or Retry on a failed or
+queued ask's row in Activity) submits the saved
 address directly through the app server's challenged `/welcome-retry` route,
 without checking balance or queue eligibility. The faucet answers a wallet
 it has already paid by delivering the existing proof again, without issuing
@@ -4975,13 +4996,14 @@ requests and change no signed or keyfile format.
 A pending welcome or another provider's sign-in keeps its own Activity row
 when a sign-in starts, and every retained ask is reconciled. A delayed welcome therefore
 cannot settle a cancelled sign-in, in either payment order or after reload.
-The canonical welcome address still controls welcome provenance and Send's
-single Faucet contact. Request receives every retained ask and shows each
+The canonical welcome address still controls welcome provenance and the
+Faucet label Activity gives a payment. The faucet page receives every retained
+ask and shows each
 welcome or provider's status independently; a newer failed sign-in does not
 hide a queued welcome or change its Retry welcome action. Provider discovery,
 receiving-request validation and button labels share one supported-provider
 catalog.
-Generated Faucet contacts are kept only for the active welcome, outstanding
+Generated Faucet payee labels are kept only for the active welcome, outstanding
 asks and the current twenty-transfer Activity view. Cleanup waits for a
 successful history read for the current wallet and generation, preserving
 visible payment labels while history is loading or unavailable. It prunes once

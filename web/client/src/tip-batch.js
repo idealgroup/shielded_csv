@@ -15,28 +15,57 @@ export function parseTipList(text) {
   return { handles: [...handles], invalid: [...invalid], overLimit: handles.size > MAX_TIP_RECIPIENTS };
 }
 
-export function tipBatchTotal(sats, count) {
-  if (!/^\d+$/.test(String(sats))) return null;
-  const total = Number(sats) * count;
-  return Number.isSafeInteger(total) && total > 0 ? total : null;
+export function parseTipAmount(amount) {
+  if (typeof amount !== "number" && (typeof amount !== "string" || !/^\d+$/.test(amount))) {
+    return { issue: "invalid" };
+  }
+  const sats = Number(amount);
+  if (sats > Number.MAX_SAFE_INTEGER) return { issue: "too_large" };
+  if (!Number.isSafeInteger(sats) || sats <= 0) return { issue: "invalid" };
+  return { sats };
 }
 
-export function readTipBatch(raw) {
+// The sum of a list's per-recipient amounts (`[{ amount }]`), each a
+// positive whole number of sats (or its digits); null when the list is
+// empty, any amount is not one, or the sum is not a safe integer.
+export function tipBatchTotal(recipients) {
+  if (!Array.isArray(recipients) || !recipients.length) return null;
+  let total = 0;
+  for (const row of recipients) {
+    const { sats, issue } = parseTipAmount(row?.amount);
+    if (issue) return null;
+    total += sats;
+  }
+  return Number.isSafeInteger(total) ? total : null;
+}
+
+// A saved list: `{ install, names?, draft: { id, recipients: [{ handle,
+// route, address, name?, amount }] } }`, each recipient tipped its own
+// `amount` (a positive whole number). Older lists kept one shared amount
+// on the draft. Read those with the amount on each row and leave storage
+// alone. New saves require the current format.
+export function readTipBatch(raw, { allowLegacy = true } = {}) {
   if (raw === null) return null;
   const saved = JSON.parse(raw);
   const batch = saved?.draft;
+  const sharedAmount = allowLegacy ? batch?.amount : undefined;
+  const legacy = sharedAmount !== undefined;
   if (!(saved?.install === null || typeof saved?.install === "string") ||
       !(saved.names === undefined || typeof saved.names === "string") ||
       typeof batch?.id !== "string" || !/^[0-9a-f]{32}$/.test(batch.id) ||
+      Object.keys(batch).some((key) => key !== "id" && key !== "recipients" && !(legacy && key === "amount")) ||
+      (legacy && typeof sharedAmount !== "number") ||
       !Array.isArray(batch.recipients) || batch.recipients.length > MAX_TIP_RECIPIENTS ||
-      typeof batch.amount !== "number" || tipBatchTotal(batch.amount, batch.recipients.length) === null ||
       !batch.recipients.every((row) => row?.handle && normaliseHandle(row.handle) === row.handle &&
+        (legacy ? !Object.hasOwn(row, "amount") : typeof row.amount === "number") &&
         (row.route === "escrow" && row.address === null ||
          row.route === "registered" && typeof row.address === "string" && /^[0-9a-f]{64}$/.test(row.address))) ||
       new Set(batch.recipients.map((row) => row.handle)).size !== batch.recipients.length) {
     throw new Error("Saved tip list could not be read");
   }
-  return saved;
+  const recipients = legacy ? batch.recipients.map((row) => ({ ...row, amount: sharedAmount })) : batch.recipients;
+  if (tipBatchTotal(recipients) === null) throw new Error("Saved tip list could not be read");
+  return legacy ? { ...saved, draft: { id: batch.id, recipients } } : saved;
 }
 
 // Match by payment ID so same-amount tips or later payments to the same

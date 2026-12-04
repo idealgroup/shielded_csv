@@ -378,7 +378,7 @@ test("a gift link whose secret this tab cannot keep stays in the address bar unt
   context.sessionStorage = { setItem() {}, removeItem() {} };
   assert.equal(context.keep(SECRET_A), true);
   // The boot takes the gift out of the address bar only where it was kept.
-  assert.match(main, /clearProtocolPayload\(giftKept \? \["pay", "gift"\] : \["pay"\]\);/);
+  assert.match(main, /clearProtocolPayload\(giftKept \? \["pay", "gift", "contact"\] : \["pay", "contact"\]\);/);
   // And a request's payload only, where `keys` says so.
   const clearStart = main.indexOf("function clearProtocolPayload(");
   const clearEnd = main.indexOf("function registerProtocolHandler", clearStart);

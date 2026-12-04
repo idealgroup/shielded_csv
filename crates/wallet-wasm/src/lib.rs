@@ -3951,20 +3951,18 @@ impl GlassWallet {
         to_js(&self.service()?.tip_batch_ids(parse_tip_batch(&id)?))
     }
 
-    /// Pay confirmed { handle, route, address? } entries on a single sigil.
-    /// Repeating a saved batch returns the original payment IDs. Fails as
-    /// `pay` does (`paymentOutcome`, and `paymentIds` when coins were made).
-    pub async fn tip_many(
-        &self,
-        id: String,
-        recipients: JsValue,
-        amount: u64,
-    ) -> Result<JsValue, JsValue> {
+    /// Pay confirmed `{ handle, route, address?, amount }` entries on a
+    /// single sigil, each handle tipped its own `amount`. Repeating a saved
+    /// batch returns the original payment IDs; one whose rows or amounts
+    /// differ from what the batch paid is refused. Fails as `pay` does
+    /// (`paymentOutcome`, and `paymentIds` when coins were made).
+    pub async fn tip_many(&self, id: String, recipients: JsValue) -> Result<JsValue, JsValue> {
         #[derive(serde::Deserialize)]
         struct TipInput {
             handle: String,
             route: String,
             address: Option<String>,
+            amount: u64,
         }
         let not_made = |e| with_outcome(e, PaymentOutcome::NotMade);
         let batch = parse_tip_batch(&id).map_err(not_made)?;
@@ -3975,6 +3973,7 @@ impl GlassWallet {
                 Ok((
                     input.handle,
                     confirmed_tip_route(&input.route, input.address)?,
+                    Value(input.amount),
                 ))
             })
             .collect::<Result<Vec<_>, JsValue>>()
@@ -3984,7 +3983,7 @@ impl GlassWallet {
         let service = self.service.clone();
         let ids = service
             .borrow_mut()
-            .tip_many(batch, recipients, Value(amount))
+            .tip_many(batch, recipients)
             .await
             .map_err(payment_error)?;
         to_js(&ids)

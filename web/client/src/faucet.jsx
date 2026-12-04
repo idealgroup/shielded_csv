@@ -1,8 +1,8 @@
-// The faucet is a contact: every contacts card lists it, first while it has
-// something to pay, and asking it is an ask like any other, kept as an
-// Asked Faucet row in Activity until its payment shows there (main.jsx
-// keeps the row). This file is what the faucet offers this browser, the
-// pane a picked Faucet shows, and what a sign-in came back with.
+// The faucet is opened from Home's Get coins, not listed among the contacts;
+// asking it is an ask like any other, kept as an Asked Faucet row in Activity
+// until its payment shows there (main.jsx keeps the row). This file is what
+// the faucet offers this browser, the faucet page's pane, and what a sign-in
+// came back with.
 //
 // The faucet pays sign-ins during a campaign of a fixed run of days. A
 // sign-in pays nothing itself: it gets the wallet a first claim token and
@@ -70,28 +70,6 @@ const signable = (offers, claims) => claims?.signable ?? offers.providers;
 
 // What the claim on offer pays: more for a sign-in's first.
 export const claimAmount = (offers, claims) => (claims?.first ? offers.amounts.first ?? offers.amounts.claim : offers.amounts.claim);
-
-// What a sign-in is paid, in a line.
-function signInPays(offers) {
-  const { first, claim } = offers.amounts;
-  if (first && claim && first !== claim) return `Pays ${formatBtc(first)}, then ${formatBtc(claim)} a day, to each sign-in`;
-  return claim ? `Pays ${formatBtc(claim)} a day to each sign-in` : "Pays each sign-in once a day";
-}
-
-// Whether there is something to ask the faucet for: a sign-in's daily
-// coins, or the welcome of a wallet it has not paid yet.
-export function faucetPays({ offers, welcomed, claims }) {
-  return Boolean(claims?.claimable) || signable(offers, claims).length > 0 || (offers.welcome && !welcomed);
-}
-
-// The line under the Faucet's name among the contacts.
-export function faucetLine({ offers, welcomed, welcomedAgo, claims }) {
-  if (claims?.claimable) return claimAmount(offers, claims) ? `${formatBtc(claimAmount(offers, claims))} to claim today` : "Today's coins to claim";
-  if (offers.providers.length && !signable(offers, claims).length && !(offers.welcome && !welcomed)) return claims?.enrolled === false ? "Not taking sign-ins now" : "Claimed today, more tomorrow";
-  if (offers.welcome && !welcomed) return offers.amounts.welcome ? `Pays ${formatBtc(offers.amounts.welcome)} to each new wallet` : "Pays each new wallet its first coins";
-  if (signable(offers, claims).length) return signInPays(offers);
-  return welcomed ? `Welcomed ${welcomedAgo}` : "Nothing to ask for now";
-}
 
 // Render again when the next queued ask among `asks` becomes stalled, so
 // its wording changes without waiting for some other update.

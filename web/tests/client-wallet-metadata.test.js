@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import test from "node:test";
 import vm from "node:vm";
 import { transformSync } from "esbuild";
+import { readTipBatch, tipBatchTotal } from "../client/src/tip-batch.js";
 import { createWalletMetadata, formerNetworkScopes, TIP_BATCH_KEY } from "../client/src/wallet-metadata.js";
 import { requireView, sameView, walletChanged } from "../client/src/wallet-view.js";
 
@@ -169,9 +170,9 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     export_keyfile: () => { fixture.walletCalls.push({ export_keyfile: fixture.appData.get(identity) ?? "" }); return new TextEncoder().encode(values.get(KEYFILE)); },
     history: () => fixture.history.get(identity) ?? [],
     tip_batch_ids: () => [],
-    tip_many: async (id, rows, amount) => {
+    tip_many: async (id, rows) => {
       assert.ok(lock.holding, "batch spending runs under the wallet lock");
-      nameCalls.push([identity, "tip_many", id, rows, amount]);
+      nameCalls.push([identity, "tip_many", id, rows]);
       return [1];
     },
     incoming: () => fixture.incoming.get(identity) ?? [],
@@ -981,7 +982,7 @@ test("a browser handoff import passes unmodified text to the shared wire parser"
   await assert.rejects(adapter.importProof(await viewOf(adapter), {
     size: HANDOFF_FILE_LIMIT + 1,
     arrayBuffer() { assert.fail("an oversized file must be refused before reading"); },
-  }), /Handoff file is too large/);
+  }), /Coin proof file is too large/);
   assert.deepEqual(receivedHandoffs, inputs);
 });
 
@@ -3002,8 +3003,15 @@ test("a cancelled saved tip list cannot spend from another browser tab", async (
   await second.adapter.unlockStored();
   const one = first.adapter.names.as(await viewOf(first.adapter));
   const two = second.adapter.names.as(await viewOf(second.adapter));
-  const draft = { id: "a".repeat(32), recipients: [{ handle: "bea", route: "escrow", address: null }], amount: 5 };
-  const later = { ...draft, id: "b".repeat(32) };
+  const draft = { id: "a".repeat(32), recipients: [{ handle: "bea", route: "escrow", address: null, amount: 5 }] };
+  // Each recipient carries its own amount, passed to the wallet as saved.
+  const later = {
+    id: "b".repeat(32),
+    recipients: [
+      { handle: "bea", route: "escrow", address: null, amount: 5 },
+      { handle: "kim", route: "registered", address: "c".repeat(64), amount: 12 },
+    ],
+  };
   await one.saveTipBatch(draft);
   await assert.rejects(two.saveTipBatch(later), /already saved/);
   assert.deepEqual((await two.loadTipBatch()).draft, draft);
@@ -3012,7 +3020,84 @@ test("a cancelled saved tip list cannot spend from another browser tab", async (
   await assert.rejects(two.sendTipBatch(draft), /list changed/);
   assert.deepEqual(second.nameCalls, []);
   assert.deepEqual(await two.sendTipBatch(later), [1]);
-  assert.deepEqual(second.nameCalls, [[ownerA, "tip_many", later.id, later.recipients, 5n]]);
+  assert.deepEqual(second.nameCalls, [[ownerA, "tip_many", later.id, later.recipients]]);
+  assert.deepEqual(second.nameCalls[0][3].map((row) => row.amount), [5, 12]);
+});
+
+test("new tip lists require per-recipient amounts and saved shared amounts are normalized", async () => {
+  const id = "a".repeat(32);
+  const mixed = {
+    id,
+    recipients: [
+      { handle: "bea", route: "escrow", address: null, amount: 5 },
+      { handle: "kim", route: "registered", address: "c".repeat(64), amount: 12 },
+    ],
+  };
+  assert.equal(tipBatchTotal(mixed.recipients), 17);
+  assert.deepEqual(readTipBatch(JSON.stringify({ draft: mixed, install: null })).draft, mixed);
+  const legacy = {
+    id,
+    amount: 5,
+    recipients: mixed.recipients.map(({ amount, ...row }) => row),
+  };
+  const raw = JSON.stringify({ draft: legacy, install: null });
+  const normalized = readTipBatch(raw).draft;
+  assert.deepEqual(normalized, { id, recipients: legacy.recipients.map((row) => ({ ...row, amount: 5 })) });
+  assert.equal(tipBatchTotal(normalized.recipients), 10);
+  assert.throws(() => readTipBatch(raw, { allowLegacy: false }), /could not be read/);
+  for (const draft of [
+    { ...mixed, amount: 5 },
+    { ...legacy, amount: "5" },
+    { ...legacy, amount: 0 },
+    { ...legacy, amount: Number.MAX_SAFE_INTEGER },
+    { id, recipients: [{ ...mixed.recipients[0], amount: 0 }] },
+    { id, recipients: [{ ...mixed.recipients[0], amount: "5" }] },
+    { id, recipients: [] },
+  ]) {
+    assert.throws(() => readTipBatch(JSON.stringify({ draft, install: null })), /could not be read/);
+  }
+
+  const app = harness({ driver: "real", names: "https://names.test/names" });
+  await app.adapter.unlockStored();
+  const names = app.adapter.names.as(await viewOf(app.adapter));
+  await assert.rejects(names.saveTipBatch(legacy), /could not be read/);
+  assert.equal((await names.loadTipBatch()).draft, null);
+  assert.deepEqual(app.nameCalls, []);
+});
+
+test("a legacy tip list can reopen, retry, and clear while ordinary tips remain available", async () => {
+  const origin = "https://names.test";
+  const app = harness({ driver: "real", names: `${origin}/names` });
+  await app.adapter.unlockStored();
+  const view = await viewOf(app.adapter);
+  const metadata = app.adapter.metadata.bind();
+  const names = app.adapter.names.as(view);
+  const legacy = {
+    id: "a".repeat(32),
+    amount: 5,
+    recipients: [
+      { handle: "bea", route: "escrow", address: null, name: "Bea" },
+      { handle: "kim", route: "registered", address: "c".repeat(64) },
+    ],
+  };
+  const raw = JSON.stringify({ draft: legacy, install: view.instance, names: origin });
+  await metadata.transact((tx) => tx.setItem(TIP_BATCH_KEY, raw));
+
+  const { draft, resumable } = await names.loadTipBatch();
+  assert.equal(resumable, true);
+  assert.deepEqual(draft, { id: legacy.id, recipients: legacy.recipients.map((row) => ({ ...row, amount: 5 })) });
+  assert.deepEqual(app.nameCalls, []);
+  assert.equal(metadata.getItem(TIP_BATCH_KEY), raw);
+
+  await names.tip("max", 2, { route: "escrow" });
+  assert.equal(app.nameCalls[0][1], "tip");
+  assert.equal(metadata.getItem(TIP_BATCH_KEY), raw);
+  assert.deepEqual(await names.sendTipBatch(draft), [1]);
+  assert.deepEqual(app.nameCalls[1], [ownerA, "tip_many", draft.id, draft.recipients]);
+
+  await names.clearTipBatch(draft.id, false);
+  assert.equal(metadata.getItem(TIP_BATCH_KEY), null);
+  assert.equal((await names.loadTipBatch()).draft, null);
 });
 
 // The App opens the list panel with the calls bound to the wallet shown
@@ -3023,7 +3108,7 @@ test("a tip list is saved, read, sent and cleared through the calls bound to the
   await app.adapter.unlockStored();
   const view = await viewOf(app.adapter);
   const names = app.adapter.names.as(view);
-  const draft = { id: "a".repeat(32), recipients: [{ handle: "bea", route: "escrow", address: null }], amount: 5 };
+  const draft = { id: "a".repeat(32), recipients: [{ handle: "bea", route: "escrow", address: null, amount: 5 }] };
   assert.equal((await names.loadTipBatch()).draft, null);
   await names.saveTipBatch(draft);
   assert.deepEqual((await names.loadTipBatch()).draft, draft);
@@ -3040,7 +3125,7 @@ test("a tip list is saved, read, sent and cleared through the calls bound to the
 test("restoring the same wallet does not resume a tip list from its earlier installation", async () => {
   const app = harness({ driver: "real", names: "https://names.test/names" });
   await app.adapter.unlockStored();
-  const draft = { id: "a".repeat(32), recipients: [{ handle: "bea", route: "escrow", address: null }], amount: 5 };
+  const draft = { id: "a".repeat(32), recipients: [{ handle: "bea", route: "escrow", address: null, amount: 5 }] };
   await app.adapter.names.as(await viewOf(app.adapter)).saveTipBatch(draft);
   assert.equal((await app.adapter.names.as(await viewOf(app.adapter)).loadTipBatch()).resumable, true);
   // Another copy of the same wallet: a new keyfile instance.
@@ -3055,7 +3140,7 @@ test("restoring the same wallet does not resume a tip list from its earlier inst
 // with: its handles, and the X accounts a signup list names, go to no other
 // service configured since. One already paid is still read back.
 test("a saved tip list is sent only through the names service it was made with", async () => {
-  const draft = { id: "a".repeat(32), recipients: [{ handle: "bea", route: "escrow", address: null }], amount: 5 };
+  const draft = { id: "a".repeat(32), recipients: [{ handle: "bea", route: "escrow", address: null, amount: 5 }] };
   const first = harness({ driver: "real", names: "https://old-names.test/names" });
   await first.adapter.unlockStored();
   const one = first.adapter.names.as(await viewOf(first.adapter));
@@ -3067,7 +3152,7 @@ test("a saved tip list is sent only through the names service it was made with",
   assert.deepEqual(second.nameCalls, []);
   assert.deepEqual((await two.loadTipBatch()).draft, draft);
   assert.deepEqual(await one.sendTipBatch(draft), [1]);
-  assert.deepEqual(first.nameCalls, [[ownerA, "tip_many", draft.id, draft.recipients, 5n]]);
+  assert.deepEqual(first.nameCalls, [[ownerA, "tip_many", draft.id, draft.recipients]]);
 });
 
 // Work begun under a view (a claim's retry, a tip pad's route) is refused

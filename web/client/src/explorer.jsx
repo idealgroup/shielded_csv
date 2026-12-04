@@ -19,7 +19,7 @@
 import { createBlockRefresh, refreshExplorer, createPublicationLookup, pendingSummary, pendingBundleKey, pendingKeys, pendingState, standsOpen, readPublications, walletPublication, publicationNotice, bundleParts, sigilParts } from "./explorer-data.js";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { AnimatePresence, MotionConfig, motion, useReducedMotion } from "motion/react";
+import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import { CopyButton, useCopyToClipboard } from "./components/interior/copy-button";
 import { Popover } from "./components/interior/popover";
 import { PressDepth } from "./components/interior/press-depth";
@@ -28,6 +28,7 @@ import { SegmentedControl } from "./components/interior/segmented-control";
 import { ValueFlash } from "./components/interior/value-flash";
 import { Collapse, FADE, IN, Pane, SPRING, Swap } from "./motion.jsx";
 import { TEXT_ACTION, formatDigits } from "./shell.jsx";
+import { watchSystemTheme } from "./theme.js";
 
 const WALLET_ICON = "M200-200v-560 560Zm0 80q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h560q33 0 56.5 23.5T840-760v100h-80v-100H200v560h560v-100h80v100q0 33-23.5 56.5T760-120H200Zm320-160q-33 0-56.5-23.5T440-360v-240q0-33 23.5-56.5T520-680h280q33 0 56.5 23.5T880-600v240q0 33-23.5 56.5T800-280H520Zm280-80v-240H520v240h280Zm-160-60q25 0 42.5-17.5T700-480q0-25-17.5-42.5T640-540q-25 0-42.5 17.5T580-480q0 25 17.5 42.5T640-420Z";
 
@@ -647,7 +648,47 @@ function Yours({ mine, blocks, pending, focus, sequencing }) {
   );
 }
 
+function returnToWallet() {
+  location.assign("/");
+}
+
+function useWalletBackSwipe() {
+  useEffect(() => {
+    let start = null;
+    const cancel = () => { start = null; };
+    const begin = ({ touches }) => {
+      const touch = touches[0];
+      start = touches.length === 1 && touch.clientX <= 24 ? touch : null;
+    };
+    const move = ({ touches }) => {
+      if (!start) return;
+      const touch = touches[0];
+      if (touches.length !== 1 || touch.identifier !== start.identifier) return cancel();
+      const across = touch.clientX - start.clientX;
+      const down = Math.abs(touch.clientY - start.clientY);
+      if (down > 20 && down >= Math.abs(across)) cancel();
+    };
+    const end = ({ changedTouches, touches }) => {
+      const origin = start;
+      cancel();
+      if (!origin || touches.length || changedTouches.length !== 1) return;
+      const touch = changedTouches[0];
+      const across = touch.clientX - origin.clientX;
+      if (touch.identifier === origin.identifier && across >= 72 && across > 1.5 * Math.abs(touch.clientY - origin.clientY)) {
+        returnToWallet();
+      }
+    };
+
+    const listeners = { touchstart: begin, touchmove: move, touchend: end, touchcancel: cancel };
+    for (const [type, listener] of Object.entries(listeners)) document.addEventListener(type, listener, { passive: true });
+    return () => {
+      for (const [type, listener] of Object.entries(listeners)) document.removeEventListener(type, listener);
+    };
+  }, []);
+}
+
 function Explorer() {
+  useWalletBackSwipe();
   const { status, blocks, pending, error, more, loadMore, catchingUp } = useExplorer();
   const mine = useMemo(() => new Set(ownNullifiers()), [blocks, pending]);
   // A wallet links here as /explorer#<nullifier>: open on its sigil. A
@@ -666,20 +707,15 @@ function Explorer() {
     return { root: params.get("block"), txid: params.get("tx") };
   }, [hash]);
   const focus = target ? "" : hash;
-  const [{ tab, dir }, setView] = useState({ tab: focus ? "yours" : "landed", dir: 1 });
+  const [tab, select] = useState(focus ? "yours" : "landed");
   // Older pages are loaded, up to a limit, until the target block is among them.
   const found = target && blocks.some((block) => block.root === target.root);
   const searching = target && !found && more && blocks.length > 0 && blocks.length < 10 * PAGE;
   useEffect(() => {
     if (searching) loadMore();
   }, [searching, blocks]);
-  const shift = useReducedMotion() ? 0 : dir;
   const validator = status?.sequencing === "validator";
   const TABS = tabs(validator);
-  const select = (next) => {
-    const order = (value) => TABS.findIndex((t) => t.value === value);
-    setView((prev) => ({ tab: next, dir: order(next) < order(prev.tab) ? -1 : 1 }));
-  };
   const { count: waiting, atLeast } = pendingSummary(pending);
 
   return (
@@ -709,8 +745,8 @@ function Explorer() {
           <SegmentedControl label="Explorer" options={TABS} value={tab} onValueChange={select} className="w-full" />
         </div>
         <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-          <AnimatePresence initial={false} mode="popLayout" custom={shift}>
-            <Pane key={tab} dir={shift}>
+          <AnimatePresence initial={false} mode="wait">
+            <Pane key={tab}>
               {tab === "landed" && (
                 <Landed catchingUp={catchingUp} blocks={blocks} mine={mine} more={more && blocks.length > 0} onMore={loadMore} validator={validator} target={target} missing={target && blocks.length > 0 && !found && !searching} />
               )}
@@ -720,7 +756,7 @@ function Explorer() {
           </AnimatePresence>
         </div>
         <div className="mt-3 flex justify-center">
-          <PressDepth depth={0} onClick={() => location.assign("/")} className={TEXT_ACTION}>
+          <PressDepth depth={0} onClick={returnToWallet} className={TEXT_ACTION}>
             <svg viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true" className="size-[14px]">
               <path d={WALLET_ICON} />
             </svg>
@@ -732,6 +768,7 @@ function Explorer() {
   );
 }
 
+watchSystemTheme();
 createRoot(document.getElementById("root")).render(
   <MotionConfig reducedMotion="user">
     <TooltipGroup>
