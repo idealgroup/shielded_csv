@@ -43,6 +43,14 @@ html.dark {
     color-scheme: dark;
 }
 
+/* While the theme changes (theme.js), so that no colour trails the page. */
+html.theme-change,
+html.theme-change *,
+html.theme-change *::before,
+html.theme-change *::after {
+    transition: none !important;
+}
+
 html {
     --wallet-amount-top-padding: clamp(8px, calc(18dvh - 76px), 36px);
     --wallet-frame-top-gap: 8px;

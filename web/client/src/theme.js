@@ -19,7 +19,17 @@ export function readTheme() {
 
 export function applyTheme(theme = readTheme()) {
   const dark = theme === "dark" || (theme === "system" && !!systemDark()?.matches);
-  document.documentElement.classList.toggle("dark", dark);
+  // The page changes at once, so nothing eases across the change: a colour
+  // in transition (a switch's fill, the balance) would trail it, dark on
+  // dark for a moment. Reading the layout applies the change with the
+  // transitions off (`theme-change`, styles.css).
+  const root = document.documentElement;
+  if (root.classList.contains("dark") !== dark) {
+    root.classList.toggle("theme-change", true);
+    root.classList.toggle("dark", dark);
+    void root.offsetWidth;
+    root.classList.toggle("theme-change", false);
+  }
   for (const meta of document.querySelectorAll('meta[name="theme-color"]')) {
     meta.removeAttribute("media");
     meta.content = dark ? "#000000" : "#ffffff";
