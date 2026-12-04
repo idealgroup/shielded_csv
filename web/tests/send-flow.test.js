@@ -78,6 +78,7 @@ const SEND_VIEW = makeView("wallet-a", "copy-1", 1);
 
 const PAYEE_ACTION = /^(?:Change|Remove) the payment to (.*)$/;
 const PAY = /^Pay (.*)$/;
+const tipSlide = "Slide to fund tip";
 const recentGroup = '[aria-label="Onboard and recent recipients"]';
 
 // `passWarnings`: a withdrawal destination typed, pasted, scanned or opened
@@ -87,13 +88,13 @@ const recentGroup = '[aria-label="Onboard and recent recipients"]';
 // (screen-history.js), whose back does what Escape does in the app: the
 // frame's × (`closeRef`) where Send has one, else Send's innermost × that
 // Escape presses. Without it they are kept nowhere, as without a History API.
-async function harness({ browser = false, passWarnings = true, props = {}, book = defaultBook, requested = [], shareCard = false, readShareCard = async () => shareCard, faucet = null, start = {}, compact = false, draft = { current: null }, isGiftSecret = () => false, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, lightning = {}, names = null, now = () => performance.now(), onSend = () => ({ accepted: true }), parseRequest = async value => {
+async function harness({ browser = false, passWarnings = true, props = {}, book = defaultBook, requested = [], shareCard = false, readShareCard = async () => shareCard, faucet = null, start = {}, compact = false, draft = { current: null }, isGiftSecret = () => false, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, lightning = {}, names = null, onSend = () => ({ accepted: true }), parseRequest = async value => {
   if (value === "alice" || value === "original") return invoice(value);
   throw new Error("Not a payment request");
 }, recipient = decide(book, requested, parseRequest), onGift = async () => "https://wallet.test/#gift=test", getUserMedia } = {}) {
   const stored = new Map();
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
-  const sent = [], gifts = [], shares = [], navigationTimers = new Map(), quoteTimers = new Map(), tipTimers = new Map();
+  const sent = [], gifts = [], shares = [], navigationTimers = new Map(), quoteTimers = new Map();
   let shortcutWidth = 330;
   const shortcutObservers = new Map();
   let scanner, done = 0;
@@ -132,7 +133,6 @@ async function harness({ browser = false, passWarnings = true, props = {}, book 
     module: { exports: {} }, h: React.createElement, React,
     window, document, crypto: webcrypto, btoa: window.btoa.bind(window), location: window.location, history: window.history,
     navigator: { userAgent: "Test", clipboard: { readText: clipboard }, mediaDevices: { getUserMedia } }, localStorage: storage, AbortController, URL, URLSearchParams,
-    performance: { now },
     testCamera: !!getUserMedia,
     matchMedia: () => ({ matches: false }),
     addEventListener() {}, removeEventListener() {},
@@ -140,10 +140,9 @@ async function harness({ browser = false, passWarnings = true, props = {}, book 
       if (delay === 450) { const timer = {}; navigationTimers.set(timer, () => fn(...args)); return timer; }
       // The wait for a typed Lightning amount to settle, run when a test says.
       if (delay === 350) { const timer = {}; quoteTimers.set(timer, () => fn(...args)); return timer; }
-      if (delay === 5_000) { const timer = {}; tipTimers.set(timer, () => fn(...args)); return timer; }
       return setTimeout(fn, delay, ...args);
     },
-    clearTimeout(timer) { if (!navigationTimers.delete(timer) && !quoteTimers.delete(timer) && !tipTimers.delete(timer)) clearTimeout(timer); },
+    clearTimeout(timer) { if (!navigationTimers.delete(timer) && !quoteTimers.delete(timer)) clearTimeout(timer); },
     setInterval, clearInterval,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
     ResizeObserver: class {
@@ -212,8 +211,9 @@ async function harness({ browser = false, passWarnings = true, props = {}, book 
     onGiftLink() {}, onDone: () => { done++; }, ...props,
   };
   // Shown for the wallet the tests send from, as the App shows Send.
+  let shownWallet = SEND_VIEW;
   const render = (changed = {}) => {
-    const flow = React.createElement(context.module.exports.WalletViewContext.Provider, { value: SEND_VIEW },
+    const flow = React.createElement(context.module.exports.WalletViewContext.Provider, { value: shownWallet },
       React.createElement(context.module.exports.SendFlow, Object.assign(sendProps, changed)));
     root.render(getUserMedia ? React.createElement(React.StrictMode, null, flow) : flow);
   };
@@ -225,6 +225,10 @@ async function harness({ browser = false, passWarnings = true, props = {}, book 
     host, sent, gifts, shares, wallet, draft, done: () => done, isFull: () => full,
     recentPayees: context.module.exports.recentPayees,
     async setProps(changed) { await act(async () => { render(changed); await tick(); }); },
+    async setWalletView(view) {
+      shownWallet = view;
+      await this.settle(() => render());
+    },
     async resizeShortcuts(width) {
       shortcutWidth = width;
       assert.ok(shortcutObservers.size, "the shortcut strip is observed");
@@ -353,11 +357,6 @@ async function harness({ browser = false, passWarnings = true, props = {}, book 
     // Whether a typed amount's routing fee quote is still waited out.
     quoteWaiting() { return quoteTimers.size; },
     async settleQuote() { await this.settle(() => { for (const [timer, finish] of quoteTimers) { quoteTimers.delete(timer); finish(); } }); },
-    async expireTipConfirmation() {
-      assert.equal(tipTimers.size, 1, "one five-second confirmation window is scheduled");
-      const [timer, finish] = tipTimers.entries().next().value;
-      await this.settle(() => { tipTimers.delete(timer); finish(); });
-    },
     async finishNavigation() { await this.settle(() => { for (const [timer, finish] of navigationTimers) { navigationTimers.delete(timer); finish(); } }); },
     // The browser's history: where it stands and how many steps Send shows
     // (`steps`), its own back and forward, each once the history and
@@ -966,7 +965,7 @@ test("Send: an X handle typed on Send to reaches Tip on X", async () => {
     assert.ok(!app.button("Slide to fund gift"));
     assert.match(app.host.textContent, /Their wallet/);
     await app.amountKey("3");
-    await confirmTip(app);
+    await app.click(tipSlide);
     assert.equal(app.sent[0].tip.handle, "carol");
     assert.equal(app.sent[0].tip.amount, 3);
   } finally { await app.close(); }
@@ -1043,7 +1042,7 @@ test("Send: contacts, starter X handles and past tip recipients share an alphabe
     assert.deepEqual(names.calls, [["resolve", "robin_linus"], ["resolve", "alexa"]]);
     assert.equal(app.sent.length, 0);
     await app.amountKey("3");
-    await confirmTip(app);
+    await app.click(tipSlide);
     assert.equal(app.sent[0].tip.handle, "alexa");
     assert.equal(app.sent[0].tip.amount, 3);
   } finally { await app.close(); }
@@ -1097,7 +1096,7 @@ test("Send: a contact's chip opens its review, and a handle's opens Tip on X wit
   try {
     await tip.click(tip.host.querySelector(`${recentGroup} button[aria-label="Tip @carol on X"]`));
     assert.equal(handleField(tip)?.value, "carol");
-    assert.ok(tip.button("Tip"));
+    assert.ok(tip.button(tipSlide));
     assert.ok(!tip.button("Slide to fund gift"));
     assert.deepEqual(names.calls, [["resolve", "carol"]]);
   } finally { await tip.close(); }
@@ -3096,11 +3095,12 @@ async function openTipForEditing(app, calls) {
   calls.length = 0;
 }
 
-async function confirmTip(app) {
-  const attempts = app.sent.length;
-  await app.click("Tip");
-  assert.equal(app.sent.length, attempts, "the first press only arms the tip");
-  await app.click("Looks good to me");
+async function pressTipEnter(app) {
+  await app.settle(() => {
+    const field = handleField(app);
+    const enter = new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    if (field.dispatchEvent(enter)) field.form?.requestSubmit();
+  });
 }
 
 test("Send: the single tip review places the editable recipient and amount above the keypad", async () => {
@@ -3115,7 +3115,7 @@ test("Send: the single tip review places the editable recipient and amount above
     const amount = app.host.querySelector('output[aria-label="Amount"]');
     const keypad = app.host.querySelector('[aria-label="Number pad"]');
     const total = [...app.host.querySelectorAll("span")].find((element) => element.textContent === "Total");
-    const tip = app.button("Tip");
+    const tip = app.button(tipSlide);
     assert.equal(field.value, "carol");
     assert.ok(!field.readOnly && !field.disabled);
     assert.ok(recipient?.contains(amount));
@@ -3133,27 +3133,16 @@ test("Send: the single tip review places the editable recipient and amount above
   } finally { await app.close(); }
 });
 
-test("Send: Tip arms once and Looks good to me submits the reviewed tip once", async () => {
+test("Send: completing the single-tip slide hands the displayed tip off once", async () => {
   const names = tipNames({ carol: { registered: true, handle: "carol", address: "a".repeat(64) } });
-  let now = 0;
-  const app = await harness({ names, start: { address: "@carol", amount: 3 }, now: () => now });
+  const app = await harness({ names, start: { address: "@carol", amount: 3 } });
   try {
-    assert.equal(app.button("Looks good to me"), undefined);
-    await app.click("Tip");
+    const slide = app.button(tipSlide);
+    assert.ok(slide && !slide.disabled);
     assert.equal(app.sent.length, 0);
-    const confirm = app.button("Looks good to me");
-    assert.ok(confirm && !confirm.disabled);
     await app.settle(() => {
-      for (const [target, key] of [[handleField(app), "Enter"], [confirm, " "]]) {
-        const held = new window.KeyboardEvent("keydown", { key, repeat: true, bubbles: true, cancelable: true });
-        assert.equal(target.dispatchEvent(held), false, "holding the key cannot confirm a second press");
-      }
-    });
-    assert.equal(app.sent.length, 0);
-    now += 4_999;
-    await app.settle(() => {
-      confirm.click();
-      confirm.click();
+      slide.release();
+      slide.release();
     });
     assert.equal(app.sent.length, 1);
     assert.equal(app.sent[0].tip.handle, "carol");
@@ -3162,60 +3151,69 @@ test("Send: Tip arms once and Looks good to me submits the reviewed tip once", a
   } finally { await app.close(); }
 });
 
-test("Send: the five-second tip confirmation expires and the next Tip only re-arms", async () => {
-  const names = tipNames({ carol: { registered: false, handle: "carol", address: null } });
-  let now = 0;
-  const app = await harness({ names, start: { address: "@carol", amount: 3 }, now: () => now });
-  try {
-    await app.click("Tip");
-    assert.ok(app.button("Looks good to me"));
-    now += 5_000;
-    await app.expireTipConfirmation();
-    assert.ok(app.button("Tip"));
-    assert.equal(app.button("Looks good to me"), undefined);
-    assert.equal(app.sent.length, 0);
-    await confirmTip(app);
-    assert.equal(app.sent.length, 1);
-    assert.equal(app.sent[0].tip.amount, 3);
-  } finally { await app.close(); }
-});
-
-test("Send: a tip submit at the deadline cannot use an armed control left on screen", async () => {
-  const names = tipNames({ carol: { registered: false, handle: "carol", address: null } });
-  let now = 0;
-  const app = await harness({ names, start: { address: "@carol", amount: 3 }, now: () => now });
-  try {
-    await app.click("Tip");
-    const stale = app.button("Looks good to me");
-    assert.ok(stale);
-    now += 5_000;
-    await app.click(stale);
-    assert.equal(app.sent.length, 0, "the deadline still applies if the timer has not run");
-  } finally { await app.close(); }
-});
-
-test("Send: changing an armed tip's amount or handle requires fresh confirmation", async () => {
+test("Send: release from before a tip amount or handle edit cannot fund the new tip", async () => {
   const names = tipNames({
     carol: { registered: true, handle: "carol", address: "a".repeat(64) },
     dave: { registered: false, handle: "dave", address: null },
   });
   const app = await harness({ names, start: { address: "@carol", amount: 3 } });
   try {
-    await app.click("Tip");
-    assert.ok(app.button("Looks good to me"));
+    const beforeAmount = app.button(tipSlide);
     await app.amountKey("2");
     assert.equal(app.host.querySelector('output[aria-label="Amount"]')?.value, "32");
-    assert.ok(app.button("Tip"), "changing the amount disarms the tip");
-    await app.click("Tip");
-    assert.ok(app.button("Looks good to me"));
+    await app.settle(() => beforeAmount.release());
+    assert.equal(app.sent.length, 0, "release begun at 3 cannot fund 32");
+    const beforeHandle = app.button(tipSlide);
     await typeHandle(app, "@dave");
-    assert.ok(app.button("Tip"), "editing the handle disarms the tip");
+    assert.equal(app.button(tipSlide).disabled, true, "an edited handle needs a route");
     assert.deepEqual(names.calls, [["resolve", "carol"]]);
-    await confirmTip(app);
+    await app.click("Check handle");
+    assert.equal(app.button(tipSlide).disabled, false);
+    await app.settle(() => beforeHandle.release());
+    assert.equal(app.sent.length, 0, "release begun for Carol cannot fund Dave");
     assert.deepEqual(names.calls, [["resolve", "carol"], ["resolve", "dave"]]);
+    await app.click(tipSlide);
     assert.equal(app.sent.length, 1);
     assert.equal(app.sent[0].tip.handle, "dave");
     assert.equal(app.sent[0].tip.amount, 32);
+  } finally { await app.close(); }
+});
+
+test("Send: replacing the wallet invalidates an open single-tip slide", async () => {
+  const names = tipNames({ carol: { registered: false, handle: "carol", address: null } });
+  const app = await harness({ names, start: { address: "@carol", amount: 3 } });
+  try {
+    const slide = app.button(tipSlide);
+    assert.ok(!slide.disabled);
+    await app.setWalletView(makeView("wallet-a", "copy-2", 2));
+    assert.equal(app.button(tipSlide).disabled, true);
+    await app.settle(() => slide.release());
+    assert.equal(app.sent.length, 0);
+  } finally { await app.close(); }
+});
+
+test("Send: an X tip uses whole sats and keeps warnings beside the keypad", async () => {
+  const names = tipNames({ carol: { registered: false, handle: "carol", address: null } });
+  const app = await harness({ names, start: { address: "@carol", amount: 30 }, props: { price: 100_000 } });
+  try {
+    const amount = app.host.querySelector('output[aria-label="Amount"]');
+    assert.equal(app.host.querySelector('[aria-label="Currency"]'), null);
+    assert.match(amount.parentElement.textContent, /₿/);
+    assert.match(app.host.textContent, /\$0\.03/);
+    assert.equal(app.button("Decimal point").disabled, true);
+
+    const warning = (text) => [...app.host.querySelectorAll('[role="alert"]')].find((el) => text.test(el.textContent));
+    await app.amountKey("0");
+    const balance = warning(/Not enough balance/);
+    assert.ok(balance);
+    assert.equal(balance.closest(".send-review-receivers"), null);
+    assert.equal(amount.value, "30");
+
+    await typeHandle(app, "@not-a-handle");
+    const handle = warning(/Not an X handle/);
+    assert.ok(handle);
+    assert.equal(handle.closest(".send-review-receivers"), null);
+    assert.equal(app.button(tipSlide).disabled, true);
   } finally { await app.close(); }
 });
 
@@ -3229,21 +3227,19 @@ test("Send: @handle of a registered wallet pays its kept address as a tip", asyn
     assert.match(app.host.textContent, new RegExp(`Their wallet · ${"a".repeat(10)}…${"a".repeat(10)}`));
     assert.doesNotMatch(app.host.textContent, /They can claim the tip by signing in with X/);
     assert.equal(app.sent.length, 0, "a handle read on Send is shown, not tipped");
-    assert.ok(!app.button("Slide to tip @carol"), "Tip on X has no slide");
-    await app.click("Tip");
-    assert.match(app.host.textContent, /Choose an amount/, "nothing to tip before an amount");
+    assert.equal(app.button(tipSlide).disabled, true, "nothing to tip before an amount");
+    await app.click(tipSlide);
     assert.equal(app.sent.length, 0);
-    assert.equal(app.button("Looks good to me"), undefined);
     await app.amountKey("5");
     assert.match(app.host.textContent, /Their wallet/, "the keypad sets the amount and keeps the row");
-    await confirmTip(app);
+    await app.click(tipSlide);
     assert.equal(JSON.stringify(app.sent), JSON.stringify([{ tip: { handle: "carol", amount: 5, registered: true, address: "a".repeat(64), view: SEND_VIEW } }]), "the tip names the wallet its route was read for");
     assert.ok(names.views.length && names.views.every((view) => view === SEND_VIEW), "the route is read in Send's wallet");
   } finally { await app.close(); }
 });
 
 // A tip link, or a tip's Check again, opens Send with the handle (`start`).
-// The displayed route is ready for the two presses.
+// The displayed route is ready for the slide once an amount is entered.
 test("Send: @handle with no wallet says where the tip waits, and pays escrow", async () => {
   const names = tipNames({ dave: { registered: false, handle: "dave", address: null } });
   const app = await harness({ names, start: { address: "@dave", amount: 3 } });
@@ -3254,7 +3250,7 @@ test("Send: @handle with no wallet says where the tip waits, and pays escrow", a
     assert.match(app.host.textContent, /No linked wallet · held by the tip service/, "the row says who holds the tip before confirmation");
     assert.equal(app.host.querySelector('output[aria-label="Amount"]')?.value, "3", "the amount it was opened with");
     assert.equal(app.sent.length, 0, "nothing is tipped when the link opens");
-    await confirmTip(app);
+    await app.click(tipSlide);
     assert.equal(JSON.stringify(app.sent), JSON.stringify([{ tip: { handle: "dave", amount: 3, registered: false, address: null, view: SEND_VIEW } }]));
   } finally { await app.close(); }
 });
@@ -3263,10 +3259,10 @@ test("Send: a tip link opens Tip on X with its handle checked", async () => {
   const names = tipNames({ dave: { registered: false, handle: "dave", address: null } });
   const app = await harness({ names, start: { address: "https://wallet.test/#tip=@Dave" } });
   try {
-    assert.ok(app.button("Tip"));
+    assert.ok(app.button(tipSlide));
     assert.equal(handleField(app).value, "dave");
     assert.deepEqual(names.calls, [["resolve", "dave"]]);
-    assert.equal(app.button("Tip").disabled, false);
+    assert.equal(app.button(tipSlide).disabled, true, "the link has no amount");
     assert.equal(app.sent.length, 0, "the link shows the handle, and tips nothing by itself");
   } finally { await app.close(); }
 });
@@ -3294,7 +3290,8 @@ test("Send: an exhausted tip pool offers a retry and leaves payment unavailable"
     await app.amountKey("2");
     assert.match(app.host.textContent, /@carol has no unique address available for your tip\. Nothing was sent\. Try again later\./);
     assert.equal(app.sent.length, 0);
-    assert.equal(app.button("Tip").disabled, false, "the handle can be tried again");
+    assert.equal(app.button(tipSlide).disabled, true, "there is no route to fund");
+    assert.equal(app.button("Check handle").disabled, false, "the check can be tried again");
   } finally { await app.close(); }
 });
 
@@ -3315,7 +3312,7 @@ test("Send: a handle whose wallet changed is paid anew only once the user asks",
     assert.ok(names.views.every((view) => view === SEND_VIEW), "the forget and the read again are of the wallet that read the handle");
     assert.match(app.host.textContent, /Their wallet/);
     assert.equal(app.sent.length, 0, "checking the new wallet does not pay it");
-    await confirmTip(app);
+    await app.click(tipSlide);
     assert.equal(JSON.stringify(app.sent), JSON.stringify([{ tip: { handle: "carol", amount: 3, registered: true, address: "b".repeat(64), view: SEND_VIEW } }]), "the confirmed new wallet is paid");
   } finally { await app.close(); }
 });
@@ -3349,7 +3346,7 @@ test("Send: an escrowed tip's handle shows its X profile, which goes with the ti
     const picture = app.host.querySelector("img");
     assert.equal(picture?.getAttribute("src"), "https://names.test/profile/carol/picture");
     await app.click("5");
-    await confirmTip(app);
+    await app.click(tipSlide);
     assert.equal(app.sent.length, 1);
     assert.equal(app.sent[0].tip.handle, "carol", "the handle stays the identity");
     assert.equal(app.sent[0].tip.profile.name, "Carol (the real one)", "kept by the wallet once the tip is paid");
@@ -3369,7 +3366,7 @@ test("Send: a registered handle shows the account its address pays, not whoever 
     assert.ok(!app.host.querySelector("img"), "no picture of the handle's current holder");
     assert.match(app.host.textContent, /Their wallet/);
     await app.click("5");
-    await confirmTip(app);
+    await app.click(tipSlide);
     assert.equal(app.sent[0].tip.profile.name, "Carol (registered)");
     assert.equal(app.sent[0].tip.profile.picture, null);
   } finally { await app.close(); }
@@ -3401,8 +3398,8 @@ test("Send: a handle X has no account for is shown and not offered to send", asy
     assert.doesNotMatch(app.host.textContent, /They can claim the tip by signing in with X/);
     assert.doesNotMatch(app.host.textContent, /No linked wallet/);
     await app.click("5");
-    assert.equal(app.button("Tip").disabled, true, "nothing to tip");
-    await app.settle(() => handleField(app).form.requestSubmit());
+    assert.equal(app.button(tipSlide).disabled, true, "nothing to tip");
+    await pressTipEnter(app);
     assert.equal(app.sent.length, 0, "Enter tips nothing either");
   } finally { await app.close(); }
 });
@@ -3421,7 +3418,7 @@ for (const how of ["unavailable", "failing", "absent"]) {
       assert.ok(!app.host.querySelector("img"));
       assert.ok(app.host.querySelector("[data-avatar=neutral]"));
       await app.click("3");
-      await confirmTip(app);
+      await app.click(tipSlide);
       assert.equal(app.sent.length, 1);
       assert.equal(app.sent[0].tip.profile, undefined, "nothing to keep for an unchecked handle");
     } finally { await app.close(); }
@@ -3444,7 +3441,7 @@ test("Send: Tip on X suggests only handles tipped before, and checks one only wh
     assert.ok(app.button("Tip Carmen M, @Carmen"), "a tipped handle starting with it");
     assert.ok(!app.button("Tip @bob"), "not one that does not start with it");
     assert.deepEqual(calls, [], "nothing is asked of any server while typing");
-    await app.click("Tip");
+    await app.click("Check handle");
     // Not a tipped handle and no answer for it: its reason shows in the row.
     assert.deepEqual(calls, [["profile", "ca"], ["resolve", "ca"]]);
     assert.ok(handleField(app));
@@ -3454,7 +3451,7 @@ test("Send: Tip on X suggests only handles tipped before, and checks one only wh
     assert.equal(handleField(app).value, "Carmen", "the editable field shows the profile’s handle spelling");
     assert.match(app.host.textContent, /No linked wallet/);
     assert.equal(app.sent.length, 0, "a suggestion is shown, not tipped");
-    assert.equal(app.button("Tip").disabled, false, "in X's case once found");
+    assert.equal(app.button(tipSlide).disabled, false, "in X's case once found");
     await typeHandle(app, "carl");
     assert.doesNotMatch(app.host.textContent, /No linked wallet/, "an edited handle's route is not shown");
     assert.equal(app.sent.length, 0);
@@ -3472,9 +3469,11 @@ test("Send: Tip on X refuses a handle too long rather than tip a shorter one", a
     const field = handleField(app);
     assert.ok(field.maxLength === -1 || field.maxLength >= 16, "the field does not cut a pasted @handle short");
     await typeHandle(app, "@abcdefghijklmno");
-    assert.equal(app.button("Tip").disabled, false, "the 15-character handle pasted with its @");
+    assert.equal(app.button("Check handle").disabled, false, "the 15-character handle pasted with its @");
+    assert.equal(app.button(tipSlide).disabled, true, "the route has not been checked");
     await typeHandle(app, "abcdefghijklmnop");
-    assert.equal(app.button("Tip").disabled, true, "not the first 15 of a longer one");
+    assert.equal(app.button(tipSlide).disabled, true, "not the first 15 of a longer one");
+    assert.ok(!app.button("Check handle") || app.button("Check handle").disabled);
     assert.match(app.host.textContent, /Not an X handle: 1 to 15 letters, digits or _/);
     assert.deepEqual(calls, []);
   } finally { await app.close(); }
@@ -3493,12 +3492,14 @@ test("Send: Tip on X refuses a malformed handle as typed", async () => {
     for (const value of ["@@max", "@ max", "ma x"]) {
       await typeHandle(app, value);
       assert.equal(field.value, value, "shown as typed");
-      assert.equal(app.button("Tip").disabled, true, value);
+      assert.equal(app.button(tipSlide).disabled, true, value);
+      assert.ok(!app.button("Check handle") || app.button("Check handle").disabled, value);
       assert.ok(!app.button("Tip @max"), value);
       assert.match(app.host.textContent, /Not an X handle: 1 to 15 letters, digits or _/, value);
     }
     await typeHandle(app, " @Max ");
-    assert.equal(app.button("Tip").disabled, false, "one @ and the space around it are fine");
+    assert.equal(app.button("Check handle").disabled, false, "one @ and the space around it are fine");
+    assert.equal(app.button(tipSlide).disabled, true, "the route has not been checked");
     assert.deepEqual(calls, []);
   } finally { await app.close(); }
 });
@@ -3510,7 +3511,7 @@ test("Send: without a names service an @handle cannot open Tip on X", async () =
     assert.equal(app.typedRow(), undefined);
     await app.enter();
     assert.equal(handleField(app), null);
-    assert.ok(!app.button("Tip"));
+    assert.ok(!app.button(tipSlide));
   } finally { await app.close(); }
 });
 
@@ -3537,7 +3538,7 @@ test("Send: Onboard only funds gifts with a names service, and an @handle opens 
     assert.ok(!app.button("Slide to fund gift"));
     assert.equal(app.sent.length, 0);
     await app.amountKey("5");
-    await confirmTip(app);
+    await app.click(tipSlide);
     assert.equal(app.sent[0].tip.handle, "carol");
     assert.equal(app.sent[0].tip.amount, 5);
     assert.deepEqual(app.gifts, [4]);
@@ -3550,7 +3551,7 @@ test("Send: Tip on X offers no list of its own", async () => {
   try {
     await app.search("@carol");
     await app.enter();
-    assert.ok(app.button("Tip"));
+    assert.ok(app.button(tipSlide));
     assert.ok(!app.button("Paste a list"));
   } finally { await app.close(); }
 });
@@ -3562,13 +3563,14 @@ test("Send: closing a tip returns to Send to and Onboard starts at zero", async 
     await app.search("@carol");
     await app.enter();
     await app.amountKey("6");
-    await app.click("Tip");
-    assert.ok(app.button("Looks good to me"));
+    const slide = app.button(tipSlide);
+    assert.ok(!slide.disabled);
     await app.click("Close tip");
     assert.ok(app.button("Onboard someone new"));
     assert.ok(app.button("Scan"));
     assert.equal(handleField(app), null);
-    assert.equal(app.button("Looks good to me"), undefined);
+    assert.equal(app.button(tipSlide), undefined);
+    await app.settle(() => slide.release());
     await app.click("Onboard someone new");
     assert.equal(handleField(app), null);
     assert.equal(app.host.querySelector('output[aria-label="Amount"]').value, "0");
@@ -3577,8 +3579,7 @@ test("Send: closing a tip returns to Send to and Onboard starts at zero", async 
   } finally { await app.close(); }
 });
 
-// Enter submits the same confirmation as the visible Tip button.
-test("Send: Enter in Tip on X reads the handle once and Enter again confirms its tip", async () => {
+test("Send: Enter on an edited tip handle checks the route for a separate slide", async () => {
   const names = tipNames({ carol: { registered: true, handle: "carol", address: "a".repeat(64) } });
   const app = await harness({ names });
   try {
@@ -3586,19 +3587,21 @@ test("Send: Enter in Tip on X reads the handle once and Enter again confirms its
     await app.amountKey("5");
     await typeHandle(app, "@Carol");
     assert.deepEqual(names.calls, [], "nothing is asked while typing");
-    await app.settle(() => handleField(app).form.requestSubmit());
+    assert.equal(app.button(tipSlide).disabled, true);
+    await pressTipEnter(app);
     assert.deepEqual(names.calls, [["resolve", "carol"]], "the first submit reads the route");
     assert.match(app.host.textContent, /Their wallet/);
-    assert.ok(app.button("Looks good to me"));
-    assert.equal(app.sent.length, 0, "resolving the route arms the tip without paying");
-    await app.settle(() => handleField(app).form.requestSubmit());
-    assert.deepEqual(names.calls, [["resolve", "carol"]], "the second submit uses the displayed route");
+    assert.equal(app.button(tipSlide).disabled, false);
+    assert.equal(app.sent.length, 0);
+    await pressTipEnter(app);
+    assert.deepEqual(names.calls, [["resolve", "carol"]], "Enter on an already shown route does not read again");
+    assert.equal(app.sent.length, 0, "Enter cannot complete the slide");
+    await app.click(tipSlide);
     assert.equal(JSON.stringify(app.sent), JSON.stringify([{ tip: { handle: "carol", amount: 5, registered: true, address: "a".repeat(64), view: SEND_VIEW } }]));
-    assert.equal(app.button("Sending")?.disabled, true, "Tip reads Sending while it goes");
   } finally { await app.close(); }
 });
 
-test("Send: Tip with no amount asks the tip service nothing", async () => {
+test("Send: Check handle can show a route at zero without enabling a tip", async () => {
   const names = tipNames({ carol: { registered: true, handle: "carol", address: "a".repeat(64) } });
   const app = await harness({ names });
   try {
@@ -3607,11 +3610,14 @@ test("Send: Tip with no amount asks the tip service nothing", async () => {
     await app.click("Delete");
     assert.equal(app.host.querySelector('output[aria-label="Amount"]')?.value, "0");
     await typeHandle(app, "carol");
-    await app.click("Tip");
-    assert.match(app.host.textContent, /Choose an amount/);
-    assert.deepEqual(names.calls, [], "the handle is not read");
+    assert.equal(app.button(tipSlide).disabled, true);
+    await app.click(tipSlide);
+    assert.deepEqual(names.calls, [], "the disabled slide reads nothing");
+    await app.click("Check handle");
+    assert.deepEqual(names.calls, [["resolve", "carol"]]);
+    assert.match(app.host.textContent, /Their wallet/);
+    assert.equal(app.button(tipSlide).disabled, true);
     assert.equal(app.sent.length, 0);
-    assert.equal(app.button("Looks good to me"), undefined);
   } finally { await app.close(); }
 });
 
@@ -3624,15 +3630,15 @@ test("Send: a handle entered that X has no account for is shown and not tipped",
     await openTipForEditing(app, calls);
     await app.amountKey("5");
     await typeHandle(app, "ghost");
-    await app.click("Tip");
+    await app.click("Check handle");
     assert.deepEqual(calls, [["profile", "ghost"], ["resolve", "ghost"]]);
     assert.match(app.host.textContent, /No X account called @ghost/);
     assert.equal(app.sent.length, 0);
-    assert.equal(app.button("Tip").disabled, true, "nothing to tip");
+    assert.equal(app.button(tipSlide).disabled, true, "nothing to tip");
   } finally { await app.close(); }
 });
 
-test("Send: a suggestion shows its handle's route for the two-press tip", async () => {
+test("Send: a suggestion shows its handle's route for the tip slide", async () => {
   const names = tipNames({ carol: { registered: false, handle: "carol", address: null } });
   const app = await harness({ names, props: { tipped: ["carol"] } });
   try {
@@ -3643,7 +3649,7 @@ test("Send: a suggestion shows its handle's route for the two-press tip", async 
     assert.match(app.host.textContent, /No linked wallet · held by the tip service/);
     assert.equal(app.sent.length, 0, "a suggestion only shows");
     await app.amountKey("2");
-    await confirmTip(app);
+    await app.click(tipSlide);
     assert.deepEqual(names.calls, [["resolve", "carol"]], "the route shown is tipped, not read again");
     assert.equal(JSON.stringify(app.sent), JSON.stringify([{ tip: { handle: "carol", amount: 42, registered: false, address: null, view: SEND_VIEW } }]));
   } finally { await app.close(); }
@@ -3667,9 +3673,9 @@ for (const how of ["edited", "closed"]) {
       await openTipForEditing(app, calls);
       await app.amountKey("5");
       await typeHandle(app, "carol");
-      await app.click("Tip");
+      await app.click("Check handle");
       assert.match(app.host.textContent, /Checking @carol…/);
-      assert.equal(app.button("Tip").disabled, true, "no second Tip while it reads");
+      assert.equal(app.button(tipSlide).disabled, true, "no slide while the check runs");
       await app.amountKey("7");
       assert.equal(shown(), "5", "the keypad is locked while the handle is read");
       if (how === "edited") await typeHandle(app, "caro");
@@ -3688,7 +3694,7 @@ for (const how of ["edited", "closed"]) {
   });
 }
 
-test("Send: a tip refused because its route changed shows the new route and waits for Tip", async () => {
+test("Send: a tip refused because its route changed requires a new slide", async () => {
   const calls = [];
   let linked = false;
   const names = { calls, resolve: async (handle) => {
@@ -3707,15 +3713,17 @@ test("Send: a tip refused because its route changed shows the new route and wait
     await app.search("@erin");
     await app.enter();
     await app.amountKey("4");
-    await confirmTip(app);
+    const original = app.button(tipSlide);
+    await app.click(tipSlide);
     assert.equal(app.sent.length, 1);
     assert.equal(app.sent[0].tip.registered, false, "the route read first");
     assert.deepEqual(calls, [["resolve", "erin"], ["resolve", "erin"]], "read again once refused");
     assert.match(app.host.textContent, /@erin's tip route changed/);
     assert.match(app.host.textContent, /Their wallet · /, "the new route shows");
     assert.equal(app.sent.length, 1, "and is not tipped by itself");
-    assert.ok(app.button("Tip"), "the new route requires fresh confirmation");
-    await confirmTip(app);
+    await app.settle(() => original.release());
+    assert.equal(app.sent.length, 1, "stale release cannot use the new route");
+    await app.click(tipSlide);
     assert.equal(app.sent.length, 2);
     assert.equal(JSON.stringify(app.sent[1]), JSON.stringify({ tip: { handle: "erin", amount: 4, registered: true, address: "e".repeat(64), view: SEND_VIEW } }));
   } finally { await app.close(); }

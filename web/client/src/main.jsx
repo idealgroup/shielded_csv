@@ -2289,23 +2289,11 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   const [tipTyped, setTipTyped] = useState(startTip ?? "");
   const [tipTo, setTipTo] = useState(null);
   const [tipError, setTipError] = useState("");
-  const [tipConfirmation, setTipConfirmation] = useState(null);
-  const armedTip = useRef(null);
-  const clearTipConfirmation = () => {
-    clearTimeout(armedTip.current?.timer);
-    armedTip.current = null;
-    setTipConfirmation(null);
-  };
-  useEffect(() => () => {
-    clearTimeout(armedTip.current?.timer);
-    armedTip.current = null;
-  }, []);
   // The read a tip waits on (`readTipForReview`, its number in `reads`): while
   // it runs the keypad is locked (`tipLocked`).
   const [tipEntry, setTipEntry] = useState(null);
   const tipField = useRef(null);
   const cancelGift = () => {
-    clearTipConfirmation();
     activeGiftReview.current = null;
     setGiftReview(null);
     setGiftKind("link");
@@ -2457,9 +2445,6 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     });
   }, []);
   const present = useIsPresent();
-  useEffect(() => {
-    if (!present || replaced) clearTipConfirmation();
-  }, [present, replaced]);
   useLayoutEffect(() => () => { activeGiftReview.current = null; }, [present]);
   useEffect(() => {
     if (!present) {
@@ -2628,6 +2613,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     if (handle) {
       setAddress("");
       setRecipient(null);
+      if (amount.inUsd) amount.set(preserve ? sats : entryAmount.current);
       showTip(handle);
       const looking = Promise.resolve(NAMES.profile?.(handle)).catch(() => null);
       let view = null;
@@ -3664,7 +3650,6 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
 
   // The tip review opens with the handle that Send is checking.
   const showTip = (handle) => {
-    clearTipConfirmation();
     if (!activeGiftReview.current) {
       const review = { amount: sats };
       activeGiftReview.current = review;
@@ -3681,20 +3666,12 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // The handle typed changed: where it goes is not known until it is
   // checked again.
   const typeTip = (value) => {
-    clearTipConfirmation();
     if (reading) cancelRead();
     setTipTyped(value);
     setTipTo(null);
     setTipError("");
     setKeyChanged(null);
   };
-  // A suggestion's handle is read and shown for the usual tip confirmation.
-  const checkTip = (handle) => {
-    if (!handle || submitting) return;
-    setTipEntry(null);
-    resolve(`@${handle}`, { preserve: true });
-  };
-
   const validTipAmount = (amount) => {
     if (amount && !exceeds(amount)) return true;
     setSendError(!amount ? "Choose an amount" : "Not enough balance");
@@ -3708,57 +3685,26 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // view the route was read under (`tipView`). A handle X says has no
   // account is never tipped.
   const tipRoute = (route, amount) => {
-    if (!present || submitting || replaced || giftKind !== "tip" || !route || route.profile?.state === "missing") return false;
+    if (!present || !activeGiftReview.current || submitting || replaced || reading ||
+        mode !== "amount" || giftKind !== "tip" || !route || route.profile?.state === "missing") return false;
     if (!validTipAmount(amount)) return false;
     // Its profile goes with it, kept for the suggestions and Activity once
     // the wallet has made the payment (`sendTip`).
     const keep = route.profile?.state === "found" || (route.profile?.state === "registered" && route.profile.name) ? { profile: route.profile } : {};
     return dispatch({ tip: { handle: route.tip, amount, registered: route.registered, address: route.registered ? route.tipAddress : null, view: route.tipView, ...keep } });
   };
-  const armTip = (route, amount) => {
-    if (!present || submitting || replaced || giftKind !== "tip" || route.profile?.state === "missing") return false;
-    if (!validTipAmount(amount)) return false;
-    clearTimeout(armedTip.current?.timer);
-    const confirmation = { route, amount, deadline: performance.now() + TIP_CONFIRM_MS };
-    confirmation.timer = setTimeout(() => {
-      if (armedTip.current === confirmation) clearTipConfirmation();
-    }, TIP_CONFIRM_MS);
-    armedTip.current = confirmation;
-    setTipConfirmation(confirmation);
-    return true;
-  };
-  // A route read asynchronously must arm against the current wallet view.
-  const armTipAfterRead = useRef(null);
-  armTipAfterRead.current = armTip;
-
-  // Only the confirmation shown for this route and amount can send. Check
-  // its deadline again at submission in case the expiry timer was delayed.
-  const enterTip = (handle, shown) => {
-    if (!present || submitting || replaced || reading || giftKind !== "tip") return false;
-    if (!tipTo) return !!handle && readTipForReview(handle);
-    if (!shown) return armTip(tipTo, sats);
-    if (shown !== armedTip.current) return false;
-    clearTipConfirmation();
-    if (shown.route !== tipTo || shown.amount !== sats || shown.deadline <= performance.now()) return false;
-    return tipRoute(shown.route, shown.amount);
-  };
-
-  // Lock the amount until this check ends. Tip starts the countdown only
-  // after a current route arrives. Checking a replacement wallet just
-  // shows the route, so a new Tip press starts its review.
-  const readTipForReview = (handle, { within = null, before, arm = true } = {}) => {
-    if (!present || submitting || replaced || reading) return false;
-    const tipped = sats;
-    if (!validTipAmount(tipped)) return false;
+  // Check an edited or suggested handle before enabling the slide. Lock the
+  // amount during the read so the reviewed terms are stable.
+  const readTipForReview = (handle, { within = null, before } = {}) => {
+    if (!handle || !present || submitting || replaced || reading) return false;
     const read = ++reads.current;
     setTipEntry(read);
     setReading(true);
     setSendError("");
     Promise.resolve(before?.())
       .then(() => (read === reads.current ? resolve(`@${handle}`, { preserve: true, read, within }) : undefined))
-      .then((route) => {
+      .then(() => {
         setTipEntry((entry) => (entry === read ? null : entry));
-        if (arm && route && read === reads.current) armTipAfterRead.current(route, tipped);
       });
     return true;
   };
@@ -3889,10 +3835,10 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // is forgotten. Refused if another wallet is installed: the check again
   // then fails as any check does.
   const checkNewWallet = () => {
+    if (!validTipAmount(sats)) return;
     const { handle, view } = keyChanged;
     readTipForReview(handle, {
       within: view,
-      arm: false,
       before: async () => {
         setKeyChanged(null);
         await NAMES.as(view).forget(handle).catch(() => {});
@@ -3995,8 +3941,9 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
 
   // A released pointer or keyboard hold belongs to the terms it began on.
   // Include every payee because their disclosure decisions resolve independently.
-  // On the review of a list, its handles (each route and amount) too.
-  const slideTerms = JSON.stringify([confirmation, mode, feeCap, ...standing.map(p => [
+  // Include the handle routes and amounts for tips, whether alone or listed.
+  const tipTerms = mode === "amount" && giftKind === "tip" ? [tipTo ? reads.current : null, sats, present, replaced, reading] : null;
+  const slideTerms = JSON.stringify([confirmation, mode, feeCap, tipTerms, ...standing.map(p => [
     p.address, p.amount, p.recipient?.attribution?.contact, told(p), carries(p),
   ]), ...(mode === "list" ? tips.map((t) => [t.handle, t.route, t.address, t.amount]) : [])]);
   const slide = useMemo(() => ({}), [slideTerms]);
@@ -4355,10 +4302,10 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
               error={tipError}
               to={tipTo}
               keyChanged={keyChanged}
-              onCheck={checkTip}
-              onTip={enterTip}
+              onCheck={readTipForReview}
+              onFund={() => control.current === slide && tipRoute(tipTo, sats)}
+              slideKey={slideTerms}
               onCheckNewWallet={checkNewWallet}
-              confirmation={tipConfirmation?.route === tipTo && tipConfirmation.amount === sats ? tipConfirmation : null}
               sending={submitting}
               blocked={replaced}
               amount={amount}
@@ -4368,7 +4315,6 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
               keypadLocked={tipLocked}
               onAmount={(text) => {
                 if (submitting || tipLocked) return;
-                clearTipConfirmation();
                 setSendError("");
                 amount.enter(text);
               }}
@@ -4571,7 +4517,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                 <p className="px-2 text-center text-xs"><Notice>{status || listRefusal()}</Notice></p>
               )}
             </div>
-            <div className="send-review-confirmation shrink-0" inert={submitting || undefined}>
+            <div className="send-review-confirmation shrink-0 px-1" inert={submitting || undefined}>
               {paymentTotal}
               {sendSlider}
             </div>
@@ -4697,7 +4643,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                 <NumberPad amount={amount} onChange={text => { setStatus(""); amount.enter(text); }} />
               </div>
             )}
-            <div className={`shrink-0 ${recipient?.lightning ? "" : "send-review-confirmation"}`} inert={submitting || undefined}>
+            <div className={`shrink-0 px-1 ${recipient?.lightning ? "" : "send-review-confirmation"}`} inert={submitting || undefined}>
               {paymentTotal}
               {sendSlider}
             </div>
@@ -4875,27 +4821,28 @@ function AmountBox({ label, text, sub, onChange }) {
 
 // Use the same recipient, keypad and total layout as Send's contact review.
 // Only the handle and the status of its tip route are specific to X.
-const TIP_CONFIRM_MS = 5000;
-
-function TipReview({ fieldRef, typed, onType, tipped, profiles, reading, error, to, keyChanged, onCheck, onTip, onCheckNewWallet, confirmation, sending, blocked, amount, price, total, sendError, keypadLocked, onAmount, close }) {
+function TipReview({ fieldRef, typed, onType, tipped, profiles, reading, error, to, keyChanged, onCheck, onFund, slideKey, onCheckNewWallet, sending, blocked, amount, price, total, sendError, keypadLocked, onAmount, close }) {
   const { rows, typed: handle } = tipSuggestions(tipped, profiles, typed, 3);
   const notHandle = String(typed ?? "").trim() !== "" && !handle;
   const chips = !to && !reading && !error && !notHandle ? rows.filter((r) => r.handle !== handle) : [];
   const missing = to?.profile?.state === "missing";
-  const tipOff = !handle || reading || sending || blocked || missing;
+  const unavailable = !handle || reading || sending || blocked || missing;
+  const canCheck = !unavailable && !to && !keyChanged;
+  const paymentWarning = sendError ? sentence(sendError) : amount.hit ? "Not enough balance" : "";
+  const handleWarning = error || (notHandle ? namesErrorMessage({ namesCode: "handle" }) : missing ? noXAccount(to.tip) : "");
   return (
     <form
+      data-wallet-keyboard-pane
       className="send-review flex min-h-0 flex-1 flex-col gap-1 overflow-hidden"
       onSubmit={(event) => {
         event.preventDefault();
-        if (!tipOff) onTip(handle, confirmation);
+        if (canCheck) onCheck(handle);
       }}
       onKeyDown={(event) => {
         if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
       }}
     >
-      <div className="send-review-receivers no-scrollbar min-h-[100px] flex-1 overflow-y-auto" inert={sending || undefined}>
-        <CardError message={sendError} />
+      <div data-wallet-keyboard-list className="send-review-receivers no-scrollbar min-h-[100px] flex-1 overflow-y-auto" inert={sending || undefined}>
         <div className="border-b border-black/15 px-3.5 py-3 dark:border-white/20">
           <div className="flex min-w-0 items-start gap-2">
             <TipAvatar src={to?.profile?.picture ?? null} size={32} badge />
@@ -4919,7 +4866,7 @@ function TipReview({ fieldRef, typed, onType, tipped, profiles, reading, error, 
               </label>
             </div>
             <div className="shrink-0 [&>div]:w-20 [&>div]:pr-0">
-              <AmountField amount={amount} price={price} compact current notice={false} sub={amount.inUsd ? formatBtc(amount.sats) : formatUsd(amount.sats, price)} />
+              <AmountField amount={amount} compact current notice={false} sub={formatUsd(amount.sats, price)} />
             </div>
             {close}
           </div>
@@ -4930,19 +4877,6 @@ function TipReview({ fieldRef, typed, onType, tipped, profiles, reading, error, 
             </div>
           )}
           {reading && handle && <p role="status" className="mt-1 text-[12px] leading-snug">Checking @{handle}…</p>}
-          {(error || notHandle) && (
-            <div className="mt-1 flex flex-wrap items-center gap-x-2">
-              <p role="alert" className="text-[12px] leading-snug text-red-600 dark:text-red-400">{error || namesErrorMessage({ namesCode: "handle" })}</p>
-              {/* A kept address can change. Check the replacement before
-                  asking the user to confirm it. */}
-              {error && keyChanged && (
-                <PressDepth depth={0} onClick={onCheckNewWallet} className="h-6! border-0! px-0! text-[12px]! underline">
-                  {`Check @${keyChanged.handle}'s new wallet`}
-                </PressDepth>
-              )}
-            </div>
-          )}
-          {missing && <p role="alert" className="mt-1 text-[12px] font-semibold leading-snug">{noXAccount(to.tip)}</p>}
           {chips.length > 0 && (
             <div className="mt-2 grid grid-cols-3 gap-1">
               {chips.map((r) => (
@@ -4962,27 +4896,25 @@ function TipReview({ fieldRef, typed, onType, tipped, profiles, reading, error, 
           )}
         </div>
       </div>
-      {(price || amount.hit) && (
-        <div className="flex shrink-0 items-center justify-end gap-2 px-2" inert={sending || keypadLocked || undefined}>
-          {amount.hit && <span className="text-xs"><Notice>Not enough balance</Notice></span>}
-          {price ? <CurrencyToggle amount={amount} compact /> : null}
+      {(paymentWarning || handleWarning || canCheck) && (
+        <div className="flex min-w-0 shrink-0 flex-col items-start gap-1 px-3.5 text-xs leading-snug wrap-anywhere" inert={sending || undefined}>
+          {paymentWarning && <Notice>{paymentWarning}</Notice>}
+          {handleWarning && <Notice>{handleWarning}</Notice>}
+          {canCheck && <TextAction onClick={() => onCheck(handle)}>Check handle</TextAction>}
+          {error && keyChanged && (
+            <PressDepth depth={0} onClick={onCheckNewWallet} className="h-6! border-0! px-0! text-[12px]! underline">
+              {`Check @${keyChanged.handle}'s new wallet`}
+            </PressDepth>
+          )}
         </div>
       )}
-      <div className="wallet-keypad-slot send-review-keypad" inert={sending || keypadLocked || undefined}>
+      <div data-wallet-keyboard-secondary className="wallet-keypad-slot send-review-keypad" inert={sending || keypadLocked || undefined}>
         <NumberPad amount={amount} onChange={onAmount} />
       </div>
-      <div className="send-review-confirmation shrink-0">
+      <div className="send-review-confirmation shrink-0 px-1">
         {total}
-        <PressDepth type="submit" disabled={tipOff} depth={confirmation ? 0 : undefined} wrapperClassName="w-full"
-          className={`w-full overflow-hidden ${confirmation ? "h-12! bg-transparent! dark:bg-transparent!" : "h-11!"}`}>
-          {confirmation && (
-            <motion.span key={confirmation.deadline} aria-hidden="true"
-              className="pointer-events-none absolute inset-x-0 bottom-0 h-1 origin-left bg-current opacity-25 motion-reduce:hidden"
-              initial={{ scaleX: 1 }} animate={{ scaleX: 0 }}
-              transition={{ duration: Math.max(0, confirmation.deadline - performance.now()) / 1000, ease: "linear" }} />
-          )}
-          {sending ? "Sending" : confirmation ? "Looks good to me" : "Tip"}
-        </PressDepth>
+        <SlideToConfirm key={slideKey} label="Slide to fund tip" confirmedLabel="Funding"
+          disabled={unavailable || !to || !amount.sats} onConfirm={onFund} />
       </div>
     </form>
   );
@@ -5170,10 +5102,7 @@ function useAmount({ price, initial = 0, limit = () => false, fixed = false }) {
 }
 
 // ₿ or $ for the amount being typed (`useAmount`).
-function CurrencyToggle({ amount, className = "", compact = false }) {
-  const size = compact
-    ? "w-16 p-0.5! [&_span:not(.sr-only)]:px-0! [&_span:not(.sr-only)]:py-[3px]!"
-    : "w-24";
+function CurrencyToggle({ amount, className = "" }) {
   return (
     <SegmentedControl
       label="Currency"
@@ -5183,7 +5112,7 @@ function CurrencyToggle({ amount, className = "", compact = false }) {
       ]}
       value={amount.inUsd ? "usd" : "btc"}
       onValueChange={(value) => amount.setCurrency(value === "usd")}
-      className={`${size} ${className}`}
+      className={`w-24 ${className}`}
     />
   );
 }

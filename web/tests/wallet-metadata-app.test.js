@@ -404,7 +404,6 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
   const context = {
     module: { exports: {} }, h: React.createElement, React,
     window, document, crypto: webcrypto, btoa: window.btoa.bind(window), location: window.location, history: window.history,
-    performance: clock ? { now: clock } : performance,
     navigator: { share, mediaDevices: { getUserMedia }, userAgent: "Test", storage: { persist: async () => false }, ...(faucet ? { locks } : {}) }, localStorage: storage,
     sessionStorage: tabSession, AbortController,
     matchMedia: () => ({ matches: false }), URL, URLSearchParams, setTimeout: appSetTimeout, clearTimeout: appClearTimeout, setInterval, clearInterval,
@@ -493,10 +492,12 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
       if (name.includes("segmented-control")) return { SegmentedControl: ({ label, options, value, onValueChange }) =>
         React.createElement("div", { role: "radiogroup", "aria-label": label }, options.map(option =>
           React.createElement("input", { key: option.value, type: "radio", "aria-label": option.label, checked: value === option.value, onChange: () => onValueChange(option.value) }))) };
-      if (name.includes("slide-to-confirm")) return { SlideToConfirm: ({ onConfirm, label, confirmedLabel }) => {
+      if (name.includes("slide-to-confirm")) return { SlideToConfirm: ({ onConfirm, label, confirmedLabel, disabled }) => {
         const [confirmed, setConfirmed] = React.useState(false);
         return React.createElement("button", {
+          type: "button",
           "aria-label": label,
+          "aria-disabled": disabled || confirmed || undefined,
           "data-confirmed-label": confirmed ? confirmedLabel : undefined,
           onClick: () => { if (onConfirm() !== false) setConfirmed(true); },
         }, confirmed ? confirmedLabel : label);
@@ -1774,9 +1775,7 @@ test("real App: an earlier tip to @dave keeps its label after paying @dave's new
     const checked = [["resolve", "dave"], ["forget", "dave"], ["resolve", "dave"]];
     assert.deepEqual(calls, checked, "checking the new wallet does not tip it");
     assert.match(app.host.textContent, /Their wallet · /);
-    await app.click("Tip");
-    assert.deepEqual(calls, checked);
-    await app.click("Looks good to me");
+    await app.click("Slide to fund tip");
     assert.deepEqual(calls, [...checked, ["tip", "dave", 2, "registered", "b".repeat(64)]], "only the confirmed new wallet is tipped");
     await app.click("Activity"); await app.emit();
     assert.match(app.host.textContent, /Tip to @dave/);
@@ -1816,10 +1815,8 @@ test("real App: a tip confirmed for escrow is checked again once the handle's ro
     await app.amountKey("4");
     assert.equal(app.host.querySelector('output[aria-label="Amount"]')?.value, "4", "with the amount typed on the keypad");
     assert.deepEqual(calls, [["resolve", "erin"]], "a handle entered on Send is shown, not tipped");
-    await app.click("Tip");
-    assert.deepEqual(calls, [["resolve", "erin"]], "the first press only opens confirmation");
-    assert.equal(app.pendingSendTransitions(), 0, "nothing is handed over before confirmation");
-    await app.click("Looks good to me");
+    assert.equal(app.pendingSendTransitions(), 0, "nothing is handed over before the slide");
+    await app.click("Slide to fund tip");
     assert.deepEqual(calls, [["resolve", "erin"], ["tip", "erin", 4, "escrow", null], ["resolve", "erin"]], "the handle is read afresh");
     assert.equal(app.pendingSendTransitions(), 0, "Send stays open");
     const alert = app.host.querySelector('[role="alert"]');
@@ -1828,55 +1825,47 @@ test("real App: a tip confirmed for escrow is checked again once the handle's ro
     assert.doesNotMatch(app.host.textContent, /No linked wallet/);
     assert.equal(app.host.querySelector('output[aria-label="Amount"]')?.value, "4", "the amount typed is kept");
     assert.equal(calls.length, 3, "the new route is not tipped by itself");
-    assert.equal(app.button("Looks good to me"), undefined, "the old confirmation is gone");
-    await app.click("Tip");
-    assert.equal(calls.length, 3, "the new route needs its own confirmation");
-    await app.click("Looks good to me");
-    assert.deepEqual(calls.at(-1), ["tip", "erin", 4, "registered", "e".repeat(64)], "the fresh confirmation pays the route shown");
+    assert.equal(app.button("Slide to fund tip").getAttribute("aria-disabled"), null, "the new route has its own fresh slide");
+    await app.click("Slide to fund tip");
+    assert.deepEqual(calls.at(-1), ["tip", "erin", 4, "registered", "e".repeat(64)], "the new slide pays the route shown");
     await app.finishSendTransition();
     assert.equal(app.host.querySelector("input[aria-label='X handle']"), null, "Send has closed");
   } finally { await app.close(); }
 });
 
-test("real App: a single tip's confirmation expires after five seconds without sending", async (t) => {
-  let now = Date.now();
-  const paid = [];
+test("real App: Enter resolves the edited tip handle and a completed slide funds it only once", async () => {
+  const resolved = [], paid = [];
   const names = {
-    resolve: async handle => ({ registered: false, handle, address: null }),
+    resolve: async handle => {
+      resolved.push(handle);
+      return { registered: false, handle, address: null };
+    },
     tip: async (handle, amount, { route, address }) => { paid.push([handle, amount, route, address]); },
     refresh: async () => [], list: async () => ({ tips: [] }),
   };
-  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true, names, clock: () => now });
+  const app = await harness({ initiallyActive: "wallet-a", controlSendTransition: true, names });
   app.wallet.getBalance = async () => ({ available: 20 });
   try {
     await app.activate("wallet-a"); await app.click("Send");
     await app.chooseSendOption("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@erin"); await app.click("Done");
     assert.match(app.host.textContent, /No linked wallet · held by the tip service/);
+    const tipSlide = () => app.button("Slide to fund tip");
+    assert.equal(tipSlide().getAttribute("aria-disabled"), "true", "a resolved tip needs an amount");
     await app.amountKey("4");
-    t.mock.timers.enable({ apis: ["setTimeout"] });
-    const advance = (ms) => app.settle(() => { now += ms; t.mock.timers.tick(ms); });
-    await app.click("Tip");
-    assert.ok(app.button("Looks good to me"));
-    assert.deepEqual(paid, []);
-    await advance(4999);
-    assert.ok(app.button("Looks good to me"), "confirmation is available before five seconds");
-    await advance(1);
-    assert.equal(app.button("Looks good to me"), undefined);
-    assert.ok(app.button("Tip"), "the unconfirmed tip is ready to review again");
-    assert.deepEqual(paid, [], "expiry sends nothing");
+    assert.equal(tipSlide().getAttribute("aria-disabled"), null);
     await app.fill("X handle", "@dave");
+    assert.equal(tipSlide().getAttribute("aria-disabled"), "true", "the previous route cannot fund the edited handle");
     const form = app.host.querySelector('input[aria-label="X handle"]').form;
     await app.settle(() => form.requestSubmit());
+    assert.deepEqual(resolved, ["erin", "dave"]);
     assert.match(app.host.textContent, /No linked wallet · held by the tip service/);
-    assert.ok(app.button("Looks good to me"), "Enter checks the edited handle and arms a new confirmation");
-    assert.deepEqual(paid, [], "submitting the edited handle once sends nothing");
-    await app.click("Looks good to me");
-    assert.deepEqual(paid, [["dave", 4, "escrow", null]]);
+    assert.deepEqual(paid, [], "Enter checks the edited handle and sends nothing");
+    assert.equal(tipSlide().getAttribute("aria-disabled"), null, "the checked route can now be funded");
+    const slide = tipSlide();
+    await app.settle(() => { slide.click(); slide.click(); });
+    assert.deepEqual(paid, [["dave", 4, "escrow", null]], "a repeated completion does not hand over another tip");
     await app.finishSendTransition();
-  } finally {
-    await app.close();
-    t.mock.timers.reset();
-  }
+  } finally { await app.close(); }
 });
 
 test("real App: tips sent from Send to multiple recipients resume from the saved list after a route change, and recover after reload", async () => {
@@ -2041,9 +2030,8 @@ test("real App: a tipped handle's X profile is kept in its own wallet and pictur
     await app.chooseSendOption("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@erin_x"); await app.click("Done");
     assert.equal(app.host.querySelector('input[aria-label="X handle"]').value, "Erin_X");
     await app.click("4");
-    await app.click("Tip");
-    assert.equal(app.stored.get(metadataKey("wallet-a", "glass_x_profiles")), undefined, "opening confirmation does not save a profile");
-    await app.click("Looks good to me");
+    assert.equal(app.stored.get(metadataKey("wallet-a", "glass_x_profiles")), undefined, "reviewing a tip does not save a profile");
+    await app.click("Slide to fund tip");
     await app.finishSendTransition();
     await act(async () => { await tick(); await tick(); });
     const kept = JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_profiles")));
@@ -2087,9 +2075,8 @@ test("real App: a tip that failed unpaid keeps no X profile", async () => {
     await app.activate("wallet-a"); await app.click("Send");
     await app.chooseSendOption("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@erin_x"); await app.click("Done");
     await app.click("4");
-    await app.click("Tip");
     assert.equal(attempts, 0);
-    await app.click("Looks good to me");
+    await app.click("Slide to fund tip");
     assert.equal(attempts, 1);
     await act(async () => { await tick(); await tick(); });
     if (app.pendingSendTransitions()) await app.finishSendTransition();
