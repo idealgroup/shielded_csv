@@ -4356,19 +4356,23 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
         )}
         {mode === "to" && (
           <Fade instantExit key="to" className="relative flex min-h-0 flex-1 flex-col">
+            <div className="shrink-0">
             <AnimatePresence initial={false}>
               {!typing && (recipientError || sendError) && (
                 // The text keeps most of the row: a choice it comes with
                 // (another address) wraps under it.
-                <motion.div key={recipientError || sendError} {...FADE} className="mb-2 flex shrink-0 flex-wrap items-center gap-x-2 px-2">
-                  <p role="alert" className="text-center min-w-[60%] flex-1 text-[12px] text-red-600 dark:text-red-400">{sentence(recipientError || sendError)}</p>
-                  {reuseChoice}
-                  <PressDepth depth={0} aria-label="Dismiss" onClick={() => { setRecipientError(""); setSendError(""); }} className="h-8! w-8! shrink-0 border-0! px-0!">
-                    <Icon path={CLOSE_ICON} className="size-[12px]" />
-                  </PressDepth>
-                </motion.div>
+                <Collapse key={recipientError || sendError}>
+                  <div className="mb-2 flex flex-wrap items-center gap-x-2 px-2">
+                    <p role="alert" className="text-center min-w-[60%] flex-1 text-[12px] text-red-600 dark:text-red-400">{sentence(recipientError || sendError)}</p>
+                    {reuseChoice}
+                    <PressDepth depth={0} aria-label="Dismiss" onClick={() => { setRecipientError(""); setSendError(""); }} className="h-8! w-8! shrink-0 border-0! px-0!">
+                      <Icon path={CLOSE_ICON} className="size-[12px]" />
+                    </PressDepth>
+                  </div>
+                </Collapse>
               )}
             </AnimatePresence>
+            </div>
             <BoxFrame flat view="contacts">
               {!typing && (
                 <>
@@ -4400,7 +4404,10 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                     </PressDepth>
                     </div>
                   </div>
-                  {reading && <p role="status" className="shrink-0 px-3 py-1 text-[12px]">Reading request…</p>}
+                  {/* Often read within a frame: it opens rather than flashing. */}
+                  <AnimatePresence initial={false}>
+                    {reading && <Collapse key="reading"><p role="status" className="px-3 py-1 text-[12px]">Reading request…</p></Collapse>}
+                  </AnimatePresence>
                   {!filter && (
                     <SendShortcuts rowRef={onboardRow} recents={recents} contacts={contacts} profiles={profiles}
                       onOnboard={openGift} onPick={resolve} reading={reading} replaced={replaced} />
@@ -4745,7 +4752,11 @@ function ManyRecipients({ kinds, kind, handles, onKind, close, fieldRef, chips, 
           {`A tip list takes up to ${MAX_TIP_RECIPIENTS} handles. Remove ${handleCount - MAX_TIP_RECIPIENTS} to continue.`}
         </p>
       )}
-      {pending && <p role="status" className="shrink-0 px-3 pt-2 text-center text-[12px]">Reading…</p>}
+      {/* Read in a moment or in a while: it opens, so the rows move down
+          under it rather than jumping. */}
+      <AnimatePresence initial={false}>
+        {pending && <Collapse key="reading"><p role="status" className="px-3 pt-2 text-center text-[12px]">Reading…</p></Collapse>}
+      </AnimatePresence>
       {kind === "contacts" ? (
         <ul aria-label={handles ? "Recipients" : "Contacts"} data-wallet-keyboard-list className="no-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-y-contain">
           {options.map((chip) => {
@@ -5772,12 +5783,15 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
         </div>
       ))}
       <ul aria-label={onPick ? "Recipients" : undefined} className={`relative ${bottomDivider ? "border-current not-empty:border-b" : ""}`}>
+        {/* A picker's rows have no exit: outside AnimatePresence, which
+            would keep one filtered out for a frame, beside the empty line. */}
+        {recipients ? recipients.map(picked) : onRequestPick ? contacts.map((c) => picked({
+          key: c.id, title: c.name,
+          description: c.card_courier ? hostOf(c.card_courier) : "No courier: requests cannot reach them",
+          onClick: c.card_courier && (() => onRequestPick(c)),
+        })) : (
         <AnimatePresence initial={false}>
-          {recipients ? recipients.map(picked) : contacts.map((c) => onRequestPick ? picked({
-            key: c.id, title: c.name,
-            description: c.card_courier ? hostOf(c.card_courier) : "No courier: requests cannot reach them",
-            onClick: c.card_courier && (() => onRequestPick(c)),
-          }) : (
+          {contacts.map((c) => (
             <HistoryRow
               key={c.id}
               title={c.name}
@@ -5795,10 +5809,11 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
               }
             />
           ))}
-          {!onPick && !onRequestPick && tipRecipients.map(({ key, title, label, onClick }) => (
+          {tipRecipients.map(({ key, title, label, onClick }) => (
             <HistoryRow key={key} title={title} meta="Tip on X" right={xMark} label={label} onPress={onClick} />
           ))}
         </AnimatePresence>
+        )}
       </ul>
       {!inline && noMatches && (empty ? (
         <EmptyState icon={PERSON_ICON}>{onPick ? "No contacts yet" : "No contacts yet. Add one with their contact card, or share yours so they can add you."}</EmptyState>
@@ -6265,57 +6280,69 @@ function GiftLanding({ secret, onCreate }) {
     if (status === "claimed") keepLandingGift(null);
   }, [status]);
   return (
-    <main className="mx-auto flex min-h-dvh max-w-[400px] flex-col justify-center gap-3 px-6">
+    <main className="mx-auto flex min-h-dvh max-w-[400px] flex-col justify-center px-6">
       <h1 className="mb-3 text-center text-[22px] font-semibold tracking-tight">
         {status === "claimed" ? "This gift was already received" : status === "ready" ? `You've been sent ${formatBtc(gift.amount)}` : "You've been sent a gift"}
       </h1>
-      {status === "claimed" && (
-        <PressDepth onClick={() => { keepLandingGift(null); location.assign(`${location.origin}${location.pathname}`); }} className="h-11! w-full text-[15px]!">
-          Open the app
-        </PressDepth>
-      )}
-      {status === "not_ready" && (
-        <>
-          <p className="text-center text-[12px] leading-snug">This gift isn't ready yet, try again in a minute.</p>
-          <PressDepth onClick={() => setAsks((n) => n + 1)} className="h-11! w-full text-[15px]!">
-            Retry
-          </PressDepth>
-        </>
-      )}
-      {status === "ready" && inApp && (
-        <p className="text-center text-[12px] leading-snug">
-          This page opened inside the messenger. A wallet created here can be lost, along with the gift.
-          {!android && " Tap Open in browser, then choose Safari in the sheet."}
-        </p>
-      )}
-      {status === "ready" && (
-        <AnimatePresence initial={false} mode="popLayout">
-          <motion.div key={have ? "have" : "choose"} {...FADE} className="flex flex-col gap-3">
-            {have ? (
+      {/* The answer opens under the heading, which moves up with it rather
+          than jumping when it arrives. */}
+      <div className="-mx-0.5">
+      <AnimatePresence initial={false}>
+        {status && (
+          <Collapse key="answer">
+            <div className="flex flex-col gap-3 px-0.5 pt-3">
+            {status === "claimed" && (
+              <PressDepth onClick={() => { keepLandingGift(null); location.assign(`${location.origin}${location.pathname}`); }} className="h-11! w-full text-[15px]!">
+                Open the app
+              </PressDepth>
+            )}
+            {status === "not_ready" && (
               <>
-                <p className="text-center text-[12px] leading-snug">Copy the link, then open your wallet in your browser, go to Send and paste it there.</p>
-                <CopyPress value={giftUrl(secret)} label="Copy link" wrapperClassName="w-full" className="h-11! w-full text-[15px]!" />
-                <span className="fixed right-3 top-3"><FlatClose label="Close" onClick={() => setHave(false)} /></span>
-              </>
-            ) : (
-              <>
-                {inApp && (
-                  <PressDepth onClick={openInBrowser} className="h-11! w-full text-[15px]!">
-                    Open in browser
-                  </PressDepth>
-                )}
-                <PressDepth onClick={() => setHave(true)} className="h-11! w-full text-[15px]!">
-                  I have a wallet on this device
+                <p className="text-center text-[12px] leading-snug">This gift isn't ready yet, try again in a minute.</p>
+                <PressDepth onClick={() => setAsks((n) => n + 1)} className="h-11! w-full text-[15px]!">
+                  Retry
                 </PressDepth>
-                <PressDepth onClick={onCreate} className="h-11! w-full text-[15px]!">
-                  Create a new wallet here
-                </PressDepth>
-                {copied && <p className="text-center text-[12px] leading-snug">Link copied. Open your browser and paste it there.</p>}
               </>
             )}
-          </motion.div>
-        </AnimatePresence>
-      )}
+            {status === "ready" && inApp && (
+              <p className="text-center text-[12px] leading-snug">
+                This page opened inside the messenger. A wallet created here can be lost, along with the gift.
+                {!android && " Tap Open in browser, then choose Safari in the sheet."}
+              </p>
+            )}
+            {status === "ready" && (
+              <AnimatePresence initial={false} mode="popLayout">
+                <motion.div key={have ? "have" : "choose"} {...FADE} className="flex flex-col gap-3">
+                  {have ? (
+                    <>
+                      <p className="text-center text-[12px] leading-snug">Copy the link, then open your wallet in your browser, go to Send and paste it there.</p>
+                      <CopyPress value={giftUrl(secret)} label="Copy link" wrapperClassName="w-full" className="h-11! w-full text-[15px]!" />
+                      <span className="fixed right-3 top-3"><FlatClose label="Close" onClick={() => setHave(false)} /></span>
+                    </>
+                  ) : (
+                    <>
+                      {inApp && (
+                        <PressDepth onClick={openInBrowser} className="h-11! w-full text-[15px]!">
+                          Open in browser
+                        </PressDepth>
+                      )}
+                      <PressDepth onClick={() => setHave(true)} className="h-11! w-full text-[15px]!">
+                        I have a wallet on this device
+                      </PressDepth>
+                      <PressDepth onClick={onCreate} className="h-11! w-full text-[15px]!">
+                        Create a new wallet here
+                      </PressDepth>
+                      {copied && <p className="text-center text-[12px] leading-snug">Link copied. Open your browser and paste it there.</p>}
+                    </>
+                  )}
+                </motion.div>
+              </AnimatePresence>
+            )}
+            </div>
+          </Collapse>
+        )}
+      </AnimatePresence>
+      </div>
     </main>
   );
 }
@@ -6632,8 +6659,11 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
       initial={{ opacity: 0, height: 0, overflow: "hidden" }}
       animate={{ opacity: 1, height: "auto", transition: { height: SPRING, opacity: IN }, transitionEnd: { overflow: "visible" } }}
       exit={{ opacity: 0, height: 0, overflow: "hidden", transition: { height: SPRING, opacity: OUT } }}
-      className={`border-b border-black/15 last:border-b-0 dark:border-white/20 ${sideActions ? "flex items-center" : ""}`}
     >
+      {/* The line under a row is inside its clip: on the row itself it
+          would keep a closed row 1px tall, for the rows below to jump by
+          when it is removed. */}
+      <div className={`border-b border-black/15 dark:border-white/20 [li:last-child>&]:border-b-0 ${sideActions ? "flex items-center" : ""}`}>
       {expandable || onPress ? (
         <button
           type="button"
@@ -6675,9 +6705,13 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
                     onUpdate={follow("form")}
                     onAnimationComplete={(state) => state.height === "auto" && reveal()}
                     style={{ overflow: "hidden" }}
+                    // The gap under the form is inside it (the padding below),
+                    // so it opens and closes with the form instead of coming
+                    // and going at once with the element.
+                    className="-mb-2"
                   >
                     {/* Padding inside the clip, so the field's ring is not cut. */}
-                    <div className="p-0.5">{form}</div>
+                    <div className="p-0.5 pb-2.5">{form}</div>
                   </motion.div>
                 )}
               </AnimatePresence>
@@ -6689,6 +6723,7 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
           </motion.div>
         )}
       </AnimatePresence>
+      </div>
     </motion.li>
   );
 }
@@ -7177,154 +7212,164 @@ function History({ compact = false, filter = "all", transfers: paying, queued, g
   const empty = !compact && !shown.length && ACTIVITY_FILTERS.find((f) => f.value === filter)?.empty;
   return (
     <section>
-      {empty && <EmptyState icon={HISTORY_ICON}>{empty}</EmptyState>}
-      <ul className="relative">
-        <AnimatePresence initial={false}>
-          {shown.map((tx) => {
-            const common = { compact, inlineActions: true, open: openId === tx.id, onToggle: toggle(tx.id) };
-            if (tx.asked?.faucet) {
-              const context = { busy: faucetBusy, welcomeAvailable, coordinationAvailable, onRetry: () => onRetryFaucet(tx.asked) };
-              return <FaucetHistoryRow key={tx.id} {...common} entry={tx.asked} context={context} />;
-            }
-            if (tx.asked) return <HistoryRow key={tx.id} {...common} {...requestRow(tx.asked, { status: requestStatus[tx.asked.request], onShow: () => onShowRequest(tx.asked) })} />;
-            if (tx.contactRequest) {
-              const entry = tx.contactRequest;
-              if (entry.kind === "sent") return <SentRequestHistoryRow key={tx.id} {...common} row={entry}
-                onCancel={pendingContacts.has(entry.contact) ? null : () => onCancelRequested(entry)} />;
-              return <HistoryRow key={tx.id} {...common} {...contactRequestRow(entry, { payment: rowPayments[entry.request], onPay: () => onPay(entry.request, { requireUnpaid: true, listed: { received: { contact: entry.contact, hash: entry.hash } } }), onDecline: () => onDismissRequested(entry) })} />;
-            }
-            if (tx.introduced) {
-              const { introduction, request } = tx.introduced;
-              const adding = naming === tx.id;
-              const short = balance !== null && request.amount > balance;
-              return (
-                <HistoryRow
-                  key={tx.id}
-                  {...common}
-                  {...introducedRow(tx.introduced, {
-                    adding,
-                    payment: rowPayments[request.request],
-                    short,
-                    onAdding: () => openName(adding ? null : tx.id),
-                    onPay: () => onPay(request.request, { requireUnpaid: true, listed: { introduced: { card: introduction.mailbox, hash: request.hash } } }),
-                    onPayNow: () => onPayNow(request.request, request.amount, { listed: { introduced: { card: introduction.mailbox, hash: request.hash } } }),
-                    onDismiss: () => onDismissIntroduction(introduction),
-                  })}
-                  form={adding ? <IntroducedForm contacts={contacts} request={request} short={short} field={nameField} onAdd={(name, pay) => onAcceptIntroduction(introduction, request, name, pay)} onDone={() => setNaming(null)} /> : null}
-                />
-              );
-            }
-            const incoming = tx.direction === "INCOMING";
-            const contact = tx.counterparty && !tx.withdrawal ? contactOf(tx) : undefined;
-            // Only a payment to a contact's card is paid again, at the card
-            // that contact holds now.
-            const again = !incoming && !tx.withdrawal ? payAgainOf(tx) : undefined;
-            const nameable = !incoming && tx.recipientMailbox && !tx.withdrawal && !contact && !gifts.some((g) => g.address === tx.counterparty) && (nameOf(tx) === undefined || labelOf(tx) !== undefined);
-            const confirmingGift = confirming?.id === tx.id ? confirming.action : null;
-            let actions = null;
-            if (tx.queued) {
-              actions = <ActivityAction icon={RESEND_ICON} label="Send again" onClick={() => onResend(tx.queued)} disabled={landing} />;
-            } else if (tx.gift) {
-              // One the wallet never funded has no link to share. One with
-              // neither its link nor Take back to offer has nothing to open.
-              const received = tx.gift.status === "claimed" || tx.giftHere === false;
-              const unverified = tx.giftHere === undefined && !tx.giftRefused;
-              const linked = !received && !tx.giftRefused && tx.giftFunded;
-              actions = confirmingGift === "takeBack" && tx.canTakeBack ? (
-                <>
-                  <ActivityAction icon={CLOSE_ICON} label="Cancel" onClick={() => setConfirming(null)} />
-                  <ActivityAction icon={RESEND_ICON} label="Confirm take back" primary onClick={() => {
-                    setConfirming(null);
-                    onTakeBackGift(tx.gift);
-                  }} />
-                </>
-              ) : linked || tx.canTakeBack ? (
-                <>
-                  {linked && <CopyLinkAction value={giftUrl(tx.gift.secret)} disabled={unverified || tx.giftTakingBack} />}
-                  {tx.canTakeBack && (
-                    <ActivityAction icon={RESEND_ICON} label="Take back" disabled={tx.giftTakingBack} onClick={() => setConfirming({ id: tx.id, action: "takeBack" })} />
-                  )}
-                </>
-              ) : null;
-            } else {
-              const explorer = tx.nullifier && <ActivityAction key="explorer" icon={EXPLORE_ICON} label="Explorer" name="This payment's sigil in the explorer" onClick={() => location.assign(`/explorer#${tx.nullifier}`)} />;
-              if (incoming) {
-                // The sender's sigil: the explorer's block that carries it,
-                // and its DA transaction once a node located it (only where
-                // the block carries one publication). Who sent it stays unknown.
-                // A payer that attached a card can be added as a contact, where
-                // cards are accepted.
-                const list = [
-                  tx.anchor && <ActivityAction key="sigil" icon={EXPLORE_ICON} label="Sigil" name="The sender's sigil in the explorer" onClick={() => location.assign(`/explorer#block=${tx.anchor}${tx.txid ? `&tx=${tx.txid}` : ""}`)} />,
-                  acceptCards && tx.payerCard && !contactCards.has(tx.payerCard) && <ActivityAction key="add" icon={PERSON_ICON} label="Add as contact" onClick={() => onAddContact(tx.payerCard)} />,
-                ].filter(Boolean);
-                actions = list.length ? list : null;
-              } else {
-                const list = [
-                  explorer,
-                  again && <ActivityAction key="again" icon={RESEND_ICON} label="Pay again" onClick={() => onPay(again.card)} />,
-                  // Only the payer hands a proof on.
-                  // A payment to the Lightning payout service carries its
-                  // instructions as the coin's note, which no file handoff
-                  // carries: it is handed over through the courier alone.
-                  !tx.withdrawal && !tx.lightning && <ProofAction key={`proof-${tx.coin}`} id={tx.id} ready={tx.status === "COMPLETED"} handOver={tx.courier === null} />,
-                  nameable && <ActivityAction key="name" icon={EDIT_ICON} label={labelOf(tx) ? "Rename" : "Name"} onClick={() => openName(tx.id)} />,
-                  tx.withdrawal?.needsToken && <ActivityAction key="unlock" icon={UNLOCK_ICON} label="Unlock" onClick={() => onUnlockWithdrawals(tx)} />,
-                  // An escrowed tip can be taken back, that tip alone; while
-                  // its own payment is landing there is nothing to take back
-                  // yet, which its note says.
-                  tipRevocable(tx.tip) && <ActivityAction key="take-back" icon={RESEND_ICON} label="Take back" name={`Take back the tip to @${tx.tip.handle}`} onClick={() => { setOpenId(null); onTakeBack(tx.tip.handle, tx.tip.escrow); }} disabled={tx.status === "PENDING"} />,
-                ].filter(Boolean);
-                actions = list.length ? list : null;
-              }
-            }
-            const right = (
-              <>
-                {amountOf(
-                  <>
-                    {/* A gift counts as sent once its payment left the wallet. */}
-                    {tx.gift && !tx.giftFunded ? "" : incoming ? "+" : "-"}
-                    {formatBtc(tx.amount)}
-                  </>,
-                  tx.queued || (tx.gift && !tx.giftFunded) ? "" : incoming ? "text-green-700 dark:text-[#4caf50]" : "text-red-600 dark:text-[#f44336]",
-                )}
-                {subOf(formatUsd(tx.amount, price))}
-              </>
-            );
-            const label = historyLabel(tx, nameOf);
-            const desc = historyDescription(tx);
-            return (
-              <HistoryRow
-                key={tx.id}
-                {...common}
-                // A tip: its recipient's picture, kept as the tip service
-                // relays it, with the X mark; neutral where none is known.
-                avatar={tx.tip && (
-                  <TipAvatar
-                    src={savedProfile(profiles, String(tx.tip.handle).toLowerCase())?.picture && NAMES?.pictureUrl ? NAMES.pictureUrl(String(tx.tip.handle).toLowerCase()) : null}
-                    size={34}
-                    badge
-                  />
-                )}
-                label={tx.queued ? "Queued payment" : undefined}
-                // Not sent yet: dimmed beside the payments that were.
-                muted={!!tx.queued || (!!tx.gift && !tx.giftFunded)}
-                title={<Swap id={label}>{label}</Swap>}
-                meta={[tx.created && timeAgo(tx.created), desc, tx.tip && tipExpiry(tx.tip)].filter(Boolean).join(" · ")}
-                right={right}
-                notes={
-                  tx.queued && landing ? <p className="text-[12px] leading-snug">The last payment is still landing</p>
-                    : tipRevocable(tx.tip) && tx.status === "PENDING" ? <p className="text-[12px] leading-snug">The tip is still landing</p>
-                    : confirmingGift === "takeBack" && tx.canTakeBack ? <p className="text-[12px] leading-snug">Move this gift back to your wallet if it is still unclaimed.</p>
-                    : null
+      {/* A filter that leaves nothing: the rows fade out before its line
+          fades in, and the line before the rows, so the two never show
+          together and neither is pushed about by the other. */}
+      <AnimatePresence initial={false} mode="wait">
+        {empty ? (
+          <motion.div key={empty} {...FADE}>
+            <EmptyState icon={HISTORY_ICON}>{empty}</EmptyState>
+          </motion.div>
+        ) : (
+          <motion.ul key="rows" {...FADE} className="relative">
+            <AnimatePresence initial={false}>
+              {shown.map((tx) => {
+                const common = { compact, inlineActions: true, open: openId === tx.id, onToggle: toggle(tx.id) };
+                if (tx.asked?.faucet) {
+                  const context = { busy: faucetBusy, welcomeAvailable, coordinationAvailable, onRetry: () => onRetryFaucet(tx.asked) };
+                  return <FaucetHistoryRow key={tx.id} {...common} entry={tx.asked} context={context} />;
                 }
-                actions={actions}
-                form={naming === tx.id && <NameForm current={labelOf(tx)} field={nameField} onSave={(text) => onName(tx, text)} onDone={() => setNaming(null)} />}
-              />
-            );
-          })}
-        </AnimatePresence>
-      </ul>
+                if (tx.asked) return <HistoryRow key={tx.id} {...common} {...requestRow(tx.asked, { status: requestStatus[tx.asked.request], onShow: () => onShowRequest(tx.asked) })} />;
+                if (tx.contactRequest) {
+                  const entry = tx.contactRequest;
+                  if (entry.kind === "sent") return <SentRequestHistoryRow key={tx.id} {...common} row={entry}
+                    onCancel={pendingContacts.has(entry.contact) ? null : () => onCancelRequested(entry)} />;
+                  return <HistoryRow key={tx.id} {...common} {...contactRequestRow(entry, { payment: rowPayments[entry.request], onPay: () => onPay(entry.request, { requireUnpaid: true, listed: { received: { contact: entry.contact, hash: entry.hash } } }), onDecline: () => onDismissRequested(entry) })} />;
+                }
+                if (tx.introduced) {
+                  const { introduction, request } = tx.introduced;
+                  const adding = naming === tx.id;
+                  const short = balance !== null && request.amount > balance;
+                  return (
+                    <HistoryRow
+                      key={tx.id}
+                      {...common}
+                      {...introducedRow(tx.introduced, {
+                        adding,
+                        payment: rowPayments[request.request],
+                        short,
+                        onAdding: () => openName(adding ? null : tx.id),
+                        onPay: () => onPay(request.request, { requireUnpaid: true, listed: { introduced: { card: introduction.mailbox, hash: request.hash } } }),
+                        onPayNow: () => onPayNow(request.request, request.amount, { listed: { introduced: { card: introduction.mailbox, hash: request.hash } } }),
+                        onDismiss: () => onDismissIntroduction(introduction),
+                      })}
+                      form={adding ? <IntroducedForm contacts={contacts} request={request} short={short} field={nameField} onAdd={(name, pay) => onAcceptIntroduction(introduction, request, name, pay)} onDone={() => setNaming(null)} /> : null}
+                    />
+                  );
+                }
+                const incoming = tx.direction === "INCOMING";
+                const contact = tx.counterparty && !tx.withdrawal ? contactOf(tx) : undefined;
+                // Only a payment to a contact's card is paid again, at the card
+                // that contact holds now.
+                const again = !incoming && !tx.withdrawal ? payAgainOf(tx) : undefined;
+                const nameable = !incoming && tx.recipientMailbox && !tx.withdrawal && !contact && !gifts.some((g) => g.address === tx.counterparty) && (nameOf(tx) === undefined || labelOf(tx) !== undefined);
+                const confirmingGift = confirming?.id === tx.id ? confirming.action : null;
+                let actions = null;
+                if (tx.queued) {
+                  actions = <ActivityAction icon={RESEND_ICON} label="Send again" onClick={() => onResend(tx.queued)} disabled={landing} />;
+                } else if (tx.gift) {
+                  // One the wallet never funded has no link to share. One with
+                  // neither its link nor Take back to offer has nothing to open.
+                  const received = tx.gift.status === "claimed" || tx.giftHere === false;
+                  const unverified = tx.giftHere === undefined && !tx.giftRefused;
+                  const linked = !received && !tx.giftRefused && tx.giftFunded;
+                  actions = confirmingGift === "takeBack" && tx.canTakeBack ? (
+                    <>
+                      <ActivityAction icon={CLOSE_ICON} label="Cancel" onClick={() => setConfirming(null)} />
+                      <ActivityAction icon={RESEND_ICON} label="Confirm take back" primary onClick={() => {
+                        setConfirming(null);
+                        onTakeBackGift(tx.gift);
+                      }} />
+                    </>
+                  ) : linked || tx.canTakeBack ? (
+                    <>
+                      {linked && <CopyLinkAction value={giftUrl(tx.gift.secret)} disabled={unverified || tx.giftTakingBack} />}
+                      {tx.canTakeBack && (
+                        <ActivityAction icon={RESEND_ICON} label="Take back" disabled={tx.giftTakingBack} onClick={() => setConfirming({ id: tx.id, action: "takeBack" })} />
+                      )}
+                    </>
+                  ) : null;
+                } else {
+                  const explorer = tx.nullifier && <ActivityAction key="explorer" icon={EXPLORE_ICON} label="Explorer" name="This payment's sigil in the explorer" onClick={() => location.assign(`/explorer#${tx.nullifier}`)} />;
+                  if (incoming) {
+                    // The sender's sigil: the explorer's block that carries it,
+                    // and its DA transaction once a node located it (only where
+                    // the block carries one publication). Who sent it stays unknown.
+                    // A payer that attached a card can be added as a contact, where
+                    // cards are accepted.
+                    const list = [
+                      tx.anchor && <ActivityAction key="sigil" icon={EXPLORE_ICON} label="Sigil" name="The sender's sigil in the explorer" onClick={() => location.assign(`/explorer#block=${tx.anchor}${tx.txid ? `&tx=${tx.txid}` : ""}`)} />,
+                      acceptCards && tx.payerCard && !contactCards.has(tx.payerCard) && <ActivityAction key="add" icon={PERSON_ICON} label="Add as contact" onClick={() => onAddContact(tx.payerCard)} />,
+                    ].filter(Boolean);
+                    actions = list.length ? list : null;
+                  } else {
+                    const list = [
+                      explorer,
+                      again && <ActivityAction key="again" icon={RESEND_ICON} label="Pay again" onClick={() => onPay(again.card)} />,
+                      // Only the payer hands a proof on.
+                      // A payment to the Lightning payout service carries its
+                      // instructions as the coin's note, which no file handoff
+                      // carries: it is handed over through the courier alone.
+                      !tx.withdrawal && !tx.lightning && <ProofAction key={`proof-${tx.coin}`} id={tx.id} ready={tx.status === "COMPLETED"} handOver={tx.courier === null} />,
+                      nameable && <ActivityAction key="name" icon={EDIT_ICON} label={labelOf(tx) ? "Rename" : "Name"} onClick={() => openName(tx.id)} />,
+                      tx.withdrawal?.needsToken && <ActivityAction key="unlock" icon={UNLOCK_ICON} label="Unlock" onClick={() => onUnlockWithdrawals(tx)} />,
+                      // An escrowed tip can be taken back, that tip alone; while
+                      // its own payment is landing there is nothing to take back
+                      // yet, which its note says.
+                      tipRevocable(tx.tip) && <ActivityAction key="take-back" icon={RESEND_ICON} label="Take back" name={`Take back the tip to @${tx.tip.handle}`} onClick={() => { setOpenId(null); onTakeBack(tx.tip.handle, tx.tip.escrow); }} disabled={tx.status === "PENDING"} />,
+                    ].filter(Boolean);
+                    actions = list.length ? list : null;
+                  }
+                }
+                const right = (
+                  <>
+                    {amountOf(
+                      <>
+                        {/* A gift counts as sent once its payment left the wallet. */}
+                        {tx.gift && !tx.giftFunded ? "" : incoming ? "+" : "-"}
+                        {formatBtc(tx.amount)}
+                      </>,
+                      tx.queued || (tx.gift && !tx.giftFunded) ? "" : incoming ? "text-green-700 dark:text-[#4caf50]" : "text-red-600 dark:text-[#f44336]",
+                    )}
+                    {subOf(formatUsd(tx.amount, price))}
+                  </>
+                );
+                const label = historyLabel(tx, nameOf);
+                const desc = historyDescription(tx);
+                return (
+                  <HistoryRow
+                    key={tx.id}
+                    {...common}
+                    // A tip: its recipient's picture, kept as the tip service
+                    // relays it, with the X mark; neutral where none is known.
+                    avatar={tx.tip && (
+                      <TipAvatar
+                        src={savedProfile(profiles, String(tx.tip.handle).toLowerCase())?.picture && NAMES?.pictureUrl ? NAMES.pictureUrl(String(tx.tip.handle).toLowerCase()) : null}
+                        size={34}
+                        badge
+                      />
+                    )}
+                    label={tx.queued ? "Queued payment" : undefined}
+                    // Not sent yet: dimmed beside the payments that were.
+                    muted={!!tx.queued || (!!tx.gift && !tx.giftFunded)}
+                    title={<Swap id={label}>{label}</Swap>}
+                    meta={[tx.created && timeAgo(tx.created), desc, tx.tip && tipExpiry(tx.tip)].filter(Boolean).join(" · ")}
+                    right={right}
+                    notes={
+                      tx.queued && landing ? <p className="text-[12px] leading-snug">The last payment is still landing</p>
+                        : tipRevocable(tx.tip) && tx.status === "PENDING" ? <p className="text-[12px] leading-snug">The tip is still landing</p>
+                        : confirmingGift === "takeBack" && tx.canTakeBack ? <p className="text-[12px] leading-snug">Move this gift back to your wallet if it is still unclaimed.</p>
+                        : null
+                    }
+                    actions={actions}
+                    form={naming === tx.id && <NameForm current={labelOf(tx)} field={nameField} onSave={(text) => onName(tx, text)} onDone={() => setNaming(null)} />}
+                  />
+                );
+              })}
+            </AnimatePresence>
+          </motion.ul>
+        )}
+      </AnimatePresence>
     </section>
   );
 }

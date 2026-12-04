@@ -610,7 +610,7 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
     // Whether the history row that shows `text` opens: a row with nothing
     // to do is no button at all, so it has no `aria-expanded`.
     expandable(text) { return [...host.querySelectorAll("button[aria-expanded]")].some(button => button.textContent.includes(text)); },
-    tappable(text) { return [...host.querySelectorAll("li > button")].some(button => button.textContent.includes(text)); },
+    tappable(text) { return [...host.querySelectorAll("li > div > button")].some(button => button.textContent.includes(text)); },
     amountKey(key) { return typeAmount(host, key); },
     async click(label) {
       if (typeof label === "string" && PAYEE_ACTION.test(label) && this.button(label)?.getAttribute("aria-label") !== label) await this.click(`Payment to ${label.match(PAYEE_ACTION)[1]}`);
