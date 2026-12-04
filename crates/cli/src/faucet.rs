@@ -1059,13 +1059,10 @@ fn data_dir(section: &FaucetSection) -> PathBuf {
 /// address`). A wallet made here asks no service for a root, so it binds
 /// the genesis ledger: the network it is made for need not exist yet.
 ///
-/// Unlike the faucet's own start, this never sets a wallet aside: a keyfile
-/// saved by an older version or made on another network is refused and left
-/// untouched. The answer is consensus configuration (`[genesis_deposit]
-/// recipient`), so a deploy asking it must get the address the deposit
-/// pays, or an error, never a new wallet's; moving the old wallet aside for
-/// a new network is a deliberate step of its own. It takes the faucet's
-/// data-directory lock, so it fails while the faucet runs.
+/// The address is consensus configuration (`[genesis_deposit] recipient`).
+/// This accepts the current keyfile and format 47, leaves unreadable
+/// wallets in place and never rewrites an existing keyfile. It takes the
+/// faucet's data-directory lock, so it fails while the faucet runs.
 pub async fn address(network: Network, section: &FaucetSection) -> anyhow::Result<Address> {
     let offline = Network {
         vrpc: None,
@@ -1073,23 +1070,16 @@ pub async fn address(network: Network, section: &FaucetSection) -> anyhow::Resul
         validator_url: None,
         ..network
     };
-    let wallet = crate::own_wallet::open_keeping(
-        offline,
-        &data_dir(section),
-        "faucet",
-        "it is the wallet this network's genesis deposit pays (`[genesis_deposit] recipient`), \
-         so `glass faucet address` neither sets it aside nor makes another; for a new network, \
-         move the directory aside deliberately and run this again",
-    )
-    .await?;
+    let wallet = crate::own_wallet::open_faucet(offline, &data_dir(section), None).await?;
     Ok(wallet.wallet.address())
 }
 
 impl Faucet {
-    /// Open the faucet's wallet in `[faucet] data_dir`, or create it, and
-    /// the providers whose client id and secret are set. A wallet that never
-    /// held coins credits `genesis_deposit`, which must pay it, waiting for
-    /// block 1 to be served; with none it starts empty.
+    /// Open the faucet's wallet in `[faucet] data_dir` and the providers
+    /// whose client id and secret are set. When configured, the genesis
+    /// deposit must pay the existing wallet. A wallet that never held coins
+    /// waits for block 1 and credits that deposit. A faucet without a deposit
+    /// can create a wallet and start empty.
     pub async fn open(
         network: Network,
         section: &FaucetSection,
@@ -1171,10 +1161,8 @@ impl Faucet {
             )?),
             None => None,
         };
-        // The wallet and its claims live in a subdirectory, so that setting
-        // them aside and the lock stay inside `data_dir`: the faucet needs
-        // write access to that directory only, not to its parent. The lock
-        // is held for the rest of this function, over the token records too.
+        // The wallet and its claims live below `data_dir`. The lock is
+        // held for the rest of this function, over the token records too.
         let chain = network.chain;
         let network_id = network.id();
         let crate::own_wallet::OwnWallet {
@@ -1182,21 +1170,18 @@ impl Faucet {
             dir,
             dir_lock: _dir_lock,
             ..
-        } = crate::own_wallet::open(network, &data_dir, "faucet").await?;
+        } = match genesis_deposit {
+            Some(deposit) => {
+                crate::own_wallet::open_faucet(network, &data_dir, Some(deposit.recipient)).await?
+            }
+            None => crate::own_wallet::open(network, &data_dir, "faucet").await?,
+        };
         // Once, into a wallet that never held coins: a crash between its
         // creation and the credit leaves one.
         if let Some(deposit) = genesis_deposit
             && wallet.balance() == Value(0)
             && wallet.history().is_empty()
         {
-            anyhow::ensure!(
-                wallet
-                    .wallet()
-                    .index_of_address(deposit.recipient)
-                    .is_some(),
-                "[genesis_deposit] recipient is not this faucet's address: `glass faucet address` \
-                 prints it"
-            );
             credit_genesis_deposit(&mut wallet, &deposit).await?;
         }
         let campaign = match &section.campaign_start {

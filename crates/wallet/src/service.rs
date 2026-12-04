@@ -1572,12 +1572,15 @@ enum PublicationRefresh {
     Linked,
 }
 
+type KeyfileReader<P> = fn(&[u8], P) -> Result<Wallet<P>, WalletError>;
+
 /// A wallet and the network it operates on.
 pub struct WalletService<P: AccountProver = Mock> {
     wallet: Wallet<P>,
     network: Network,
     transport: SharedTransport,
     storage: Arc<dyn Storage>,
+    keyfile_reader: KeyfileReader<P>,
     clock: Option<SharedClock>,
     /// How far the couriers' clocks are ahead of this wallet's own, which
     /// courier clients keep up to date ([`CourierClient::with_clock`]).
@@ -2225,13 +2228,14 @@ impl<P: AccountProver> WalletService<P> {
     /// changes keep the new service's backup due. Callers must serialize the
     /// read with shared storage writes, just as when opening a wallet.
     pub async fn reopen(&self, storage: Box<dyn Storage>) -> Result<Self, Error> {
-        let mut reopened = Self::open_with_prover(
+        let mut reopened = Self::open_loaded(
             self.network.clone(),
             self.transport.clone(),
             storage,
-            self.wallet.prover().clone(),
+            |bytes| self.read_keyfile(bytes),
         )
         .await?;
+        reopened.keyfile_reader = self.keyfile_reader;
         if reopened.wallet.same_backup_state(&self.wallet) {
             reopened.backed_up = self.backed_up;
             reopened.backup_due = self.backup_due;
@@ -2310,6 +2314,7 @@ impl<P: AccountProver> WalletService<P> {
             network,
             transport,
             storage: storage.into(),
+            keyfile_reader: Wallet::from_keyfile_with_prover,
             clock: default_clock(),
             courier_skew: Arc::default(),
             proofs_seen: ProofsSeen::default(),
@@ -5097,7 +5102,7 @@ impl<P: AccountProver> WalletService<P> {
             .storage
             .load()
             .await?
-            .map(|stored| Wallet::from_keyfile_with_prover(&stored, self.wallet.prover().clone()))
+            .map(|stored| self.read_keyfile(&stored))
             .transpose()?;
         if let Some(stored) = stored
             && stored.revision() == revision
@@ -6035,8 +6040,7 @@ impl<P: AccountProver> WalletService<P> {
         let Some(committed) = self.committed.as_ref().filter(|_| self.backup_due) else {
             return Ok(());
         };
-        let mut wallet =
-            Wallet::from_keyfile_with_prover(&committed.keyfile, self.wallet.prover().clone())?;
+        let mut wallet = self.read_keyfile(&committed.keyfile)?;
         let client = self.courier_client(&url)?;
         let key = wallet.backup_key();
         let signing_key = wallet.backup_signing_key();
@@ -6064,10 +6068,7 @@ impl<P: AccountProver> WalletService<P> {
                                 .committed
                                 .as_ref()
                                 .expect("a save that succeeded commits its keyfile");
-                            wallet = Wallet::from_keyfile_with_prover(
-                                &committed.keyfile,
-                                self.wallet.prover().clone(),
-                            )?;
+                            wallet = self.read_keyfile(&committed.keyfile)?;
                             backup = wallet.seal_backup(&mut rand::make_rng());
                         }
                         backup_digest(&held)
@@ -9227,6 +9228,10 @@ impl<P: AccountProver> WalletService<P> {
             .map(|committed| committed.durable)
     }
 
+    fn read_keyfile(&self, bytes: &[u8]) -> Result<Wallet<P>, WalletError> {
+        (self.keyfile_reader)(bytes, self.wallet.prover().clone())
+    }
+
     /// [`Self::persist`] the wallet unless it is the keyfile committed, as a
     /// pull does at its end: a wallet storage reads back but that no save
     /// is known to have written is left as it is, so confirming it writes
@@ -9335,15 +9340,11 @@ impl<P: AccountProver> WalletService<P> {
                     balance: self.wallet.balance(),
                     durable: false,
                 }),
-                Ok(Some(stored)) => {
-                    Wallet::from_keyfile_with_prover(&stored, self.wallet.prover().clone())
-                        .ok()
-                        .map(|saved| Committed {
-                            balance: saved.balance(),
-                            keyfile: stored,
-                            durable: false,
-                        })
-                }
+                Ok(Some(stored)) => self.read_keyfile(&stored).ok().map(|saved| Committed {
+                    balance: saved.balance(),
+                    keyfile: stored,
+                    durable: false,
+                }),
                 _ => None,
             },
         };
@@ -9407,7 +9408,8 @@ impl<P: AccountProver> WalletService<P> {
         let Some(bytes) = self.storage.load().await? else {
             return Ok(false);
         };
-        let stored = Wallet::from_keyfile_with_prover(&bytes, self.wallet.prover().clone())
+        let stored = self
+            .read_keyfile(&bytes)
             .map_err(|_| Error::PaymentOutcomeUncertain)?;
         Ok(stored.pending_sigil().is_some()
             && stored.pending_sigil() == self.wallet.pending_sigil())
@@ -9521,6 +9523,28 @@ impl WalletService {
         storage: Box<dyn Storage>,
     ) -> Result<Self, Error> {
         Self::open_loaded(network, transport, storage, Wallet::from_keyfile).await
+    }
+
+    /// Open an existing genesis-backed faucet wallet without writing it.
+    /// The faucet can also resume format 47, since the network's genesis
+    /// deposit is committed to its receiving address. The caller checks
+    /// that address against the configured deposit before using the wallet.
+    pub async fn open_faucet(
+        network: Network,
+        transport: SharedTransport,
+        storage: Box<dyn Storage>,
+    ) -> Result<Self, Error> {
+        let mut service =
+            Self::open_loaded(network, transport, storage, Wallet::from_faucet_keyfile).await?;
+        // A write can fail before replacing the old keyfile. Read it back
+        // with the same decoder when resolving a failed or interrupted save.
+        service.keyfile_reader = |bytes, prover| {
+            let wallet = Wallet::from_faucet_keyfile(bytes)?;
+            (wallet.prover() == &prover)
+                .then_some(wallet)
+                .ok_or(WalletError::BadKeyfile)
+        };
+        Ok(service)
     }
 
     /// Restore from the backup courier with [`Mock`]; see

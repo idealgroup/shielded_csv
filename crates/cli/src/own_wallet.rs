@@ -2,11 +2,9 @@
 //! a keyfile in `<data_dir>/wallet/`, beside whatever the service keeps
 //! with it there, opened under a lock on `<data_dir>/<service>.lock`.
 //!
-//! A running service sets aside a keyfile it cannot open as this network's
-//! current-format wallet and makes another ([`open`]). Where the wallet's
-//! address is configuration elsewhere, as the faucet's is the network's
-//! genesis deposit recipient, [`open_keeping`] makes one only where there is
-//! no keyfile and otherwise refuses, changing nothing on disk.
+//! A service may set aside a keyfile it cannot open and make another
+//! ([`open`]). The genesis deposit commits to the faucet's address, so
+//! [`open_faucet`] instead preserves that wallet and can resume format 47.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,9 +12,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::io::Write;
 
 use anyhow::Context;
+use glass_core::resource::id::Address;
 use glass_wallet::storage::FileStorage;
 use glass_wallet::transport::ReqwestTransport;
-use glass_wallet::{Network, Wallet, WalletService};
+use glass_wallet::{Network, Wallet, WalletError, WalletService, service::Error};
 
 /// A service's wallet, opened or made by [`open`].
 pub struct OwnWallet {
@@ -58,20 +57,72 @@ pub async fn open(network: Network, data_dir: &Path, service: &str) -> anyhow::R
     open_with(network, data_dir, service, Unreadable::SetAside).await
 }
 
-/// [`open`], except that a keyfile it would set aside (an older format, or
-/// another network's) is kept where it is and refused, with `kept` saying
-/// why it must be kept, and nothing on disk changes: a wallet is made only
-/// where there is no keyfile. For a wallet whose address is configured
-/// elsewhere, so that a new one in its place would silently change what that
-/// configuration names (the faucet's, which the genesis deposit pays). The
-/// same lock is taken, so it fails while the service runs.
-pub async fn open_keeping(
+/// Open the wallet which the genesis deposit pays, retaining its keyfile
+/// if it cannot be opened. The address command passes no recipient so that
+/// it can create a wallet before a new network has a configured deposit.
+pub async fn open_faucet(
     network: Network,
     data_dir: &Path,
-    service: &str,
-    kept: &'static str,
+    recipient: Option<Address>,
 ) -> anyhow::Result<OwnWallet> {
-    open_with(network, data_dir, service, Unreadable::Keep(kept)).await
+    let dir = data_dir.join("wallet");
+    let keyfile = dir.join("wallet.bin");
+    let dir_lock = lock_data_dir(data_dir, "faucet")?;
+    let wallet = match std::fs::symlink_metadata(&keyfile) {
+        Ok(_) => {
+            let opened = WalletService::open_faucet(
+                network,
+                ReqwestTransport::shared(),
+                Box::new(FileStorage::open(&keyfile)?),
+            )
+            .await;
+            let why = match &opened {
+                Err(Error::OtherNetwork { .. }) => Some("was made on another network"),
+                Err(Error::Wallet(WalletError::BadKeyfile))
+                    if Wallet::keyfile_is_older(&std::fs::read(&keyfile)?) =>
+                {
+                    Some("was saved by an older version or is damaged")
+                }
+                _ => None,
+            };
+            if let Some(why) = why {
+                anyhow::bail!(
+                    "the faucet's wallet in {} {why}; it is the wallet this network's genesis \
+                     deposit pays (`[genesis_deposit] recipient`) and has been kept in place",
+                    dir.display()
+                );
+            }
+            let wallet = opened?;
+            if let Some(recipient) = recipient {
+                anyhow::ensure!(
+                    wallet.wallet().index_of_address(recipient).is_some(),
+                    "[genesis_deposit] recipient is not this faucet's address: `glass faucet \
+                     address` prints it"
+                );
+            }
+            wallet
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && recipient.is_none() => {
+            WalletService::create(
+                network,
+                ReqwestTransport::shared(),
+                Box::new(FileStorage::open(&keyfile)?),
+            )
+            .await?
+            .0
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("finding the faucet's wallet at {}", keyfile.display()));
+        }
+    };
+    Ok(OwnWallet {
+        wallet,
+        dir,
+        dir_lock,
+        set_aside: None,
+        set_aside_record: None,
+    })
 }
 
 /// [`open`], for a service that takes what an earlier wallet paid outside its
@@ -101,9 +152,6 @@ enum Unreadable {
     SetAside,
     /// The same, recording the setting aside ([`open_recording_set_aside`]).
     SetAsideRecorded,
-    /// Refuse, saying why the wallet is kept, and change nothing
-    /// ([`open_keeping`]).
-    Keep(&'static str),
 }
 
 /// Remove the record [`open_recording_set_aside`] keeps of a setting aside,
@@ -132,21 +180,12 @@ async fn open_with(
     let record = matches!(unreadable, Unreadable::SetAsideRecorded)
         .then(|| data_dir.join(format!("{service}.set-aside")));
     let record = record.as_deref();
-    // Sets `dir` aside, or refuses to with `kept`.
-    let set_aside_or_keep = |why: &str| match unreadable {
-        Unreadable::Keep(kept) => Err(anyhow::anyhow!(
-            "the {service}'s wallet in {} {why}; {kept}",
-            dir.display()
-        )),
-        Unreadable::SetAside | Unreadable::SetAsideRecorded => {
-            set_aside_wallet(&dir, service, why, record)
-        }
-    };
+    let set_aside_wallet = |why: &str| set_aside_wallet(&dir, service, why, record);
     let mut set_aside = None;
     let opened = if !keyfile.exists() {
         None
     } else if Wallet::keyfile_is_older(&std::fs::read(&keyfile)?) {
-        set_aside = Some(set_aside_or_keep("was saved by an older version")?);
+        set_aside = Some(set_aside_wallet("was saved by an older version")?);
         None
     } else {
         match WalletService::open(
@@ -159,8 +198,8 @@ async fn open_with(
             Ok(wallet) => Some(wallet),
             // A network started anew (a consensus change) cannot resume a
             // wallet made on the one before: set aside like an older one.
-            Err(glass_wallet::service::Error::OtherNetwork { .. }) => {
-                set_aside = Some(set_aside_or_keep("was made on another network")?);
+            Err(Error::OtherNetwork { .. }) => {
+                set_aside = Some(set_aside_wallet("was made on another network")?);
                 None
             }
             Err(e) => return Err(e.into()),
