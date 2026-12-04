@@ -4116,8 +4116,11 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
       )}
     </>
   );
+  // A Lightning payment's total keeps the three lines of the routing fee's
+  // answer while it is asked again for each amount typed, so the pad above
+  // it does not move as the answer arrives.
   const paymentTotal = recipient?.lightning ? (
-    <div className="px-2 py-1 text-[13px]" aria-live="polite">
+    <div className="min-h-[calc(3lh+0.5rem)] px-2 py-1 text-[13px]" aria-live="polite">
       {feeCap != null && recipientSats > 0 ? (
         <><dl className="grid grid-cols-[1fr_auto] gap-x-3">
           <dt>Recipient gets</dt><dd className="text-right">{formatBtc(recipientSats)}</dd>
