@@ -405,7 +405,15 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
     addEventListener: window.addEventListener.bind(window), removeEventListener: window.removeEventListener.bind(window),
     fetch: async () => ({ json: async () => ({ USD: 100 }) }),
-    ResizeObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class {
+      constructor(report) { this.report = report; }
+      observe(target) {
+        if (target.matches('[aria-label="Onboard and recent recipients"]')) {
+          this.report([{ target, contentRect: { width: 330 } }]);
+        }
+      }
+      disconnect() {}
+    },
     // The app's clock, moved on by a test that gives one.
     ...(clock ? { Date: class extends Date { static now() { return clock(); } } } : {}),
     require(name) {

@@ -78,6 +78,7 @@ const SEND_VIEW = makeView("wallet-a", "copy-1", 1);
 
 const PAYEE_ACTION = /^(?:Change|Remove) the payment to (.*)$/;
 const PAY = /^Pay (.*)$/;
+const recentGroup = '[aria-label="Onboard and recent recipients"]';
 
 // `passWarnings`: a withdrawal destination typed, pasted, scanned or opened
 // with goes on past the page before its review, as Continue there does,
@@ -93,6 +94,8 @@ async function harness({ browser = false, passWarnings = true, props = {}, book 
   const stored = new Map();
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
   const sent = [], gifts = [], shares = [], navigationTimers = new Map(), quoteTimers = new Map();
+  let shortcutWidth = 330;
+  const shortcutObservers = new Map();
   let scanner, done = 0;
   // Each render's onUnlocked, so a check can answer after Back.
   const checks = [];
@@ -141,7 +144,16 @@ async function harness({ browser = false, passWarnings = true, props = {}, book 
     clearTimeout(timer) { if (!navigationTimers.delete(timer) && !quoteTimers.delete(timer)) clearTimeout(timer); },
     setInterval, clearInterval,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
-    ResizeObserver: class { observe() {} disconnect() {} },
+    ResizeObserver: class {
+      constructor(callback) { this.callback = callback; }
+      observe(target) {
+        if (!target.matches(recentGroup)) return;
+        const report = () => this.callback([{ target, contentRect: { width: shortcutWidth } }]);
+        shortcutObservers.set(this, report);
+        report();
+      }
+      disconnect() { shortcutObservers.delete(this); }
+    },
     TestScanner: props => { scanner = props; return React.createElement("section", { "data-scanning": true }, props.close, "Scanning"); },
     TestGiftQr: ({ link, amount, onClose }) => React.createElement("section", null, link && `Gift QR for ${amount}`, React.createElement("button", { onClick: onClose }, "Close gift")),
     TestUnlock: ({ onUnlocked }) => { checks.push(onUnlocked); return React.createElement("section", null, "Unlock form", React.createElement("button", { onClick: onUnlocked }, "Post checked")); },
@@ -211,6 +223,13 @@ async function harness({ browser = false, passWarnings = true, props = {}, book 
     host, sent, gifts, shares, wallet, draft, done: () => done, isFull: () => full,
     recentPayees: context.module.exports.recentPayees,
     async setProps(changed) { await act(async () => { render(changed); await tick(); }); },
+    async resizeShortcuts(width) {
+      shortcutWidth = width;
+      assert.ok(shortcutObservers.size, "the shortcut strip is observed");
+      await this.settle(() => {
+        for (const report of shortcutObservers.values()) report();
+      });
+    },
     async passWarning() { if (passWarnings && host.textContent.includes("You’re leaving the private pool") && this.button("Continue")) await this.click("Continue"); },
     async postChecked() { assert.ok(checks.length, "unlock step shown"); await this.settle(() => checks.at(-1)()); },
     checkAnswers() { assert.ok(checks.length, "unlock step shown"); checks.at(-1)(); },
@@ -1014,7 +1033,6 @@ test("Send: contacts and remembered X recipients share an alphabetical list and 
   } finally { await app.close(); }
 });
 
-const recentGroup = '[aria-label="Onboard and recent recipients"]';
 const chipButtons = (app) => [...app.host.querySelectorAll(`${recentGroup} button`)];
 const chipNames = (app) => chipButtons(app).map((button) => button.getAttribute("aria-label"));
 
@@ -1090,7 +1108,7 @@ test("Send: Send to lists contacts by name alone", async () => {
   } finally { await app.close(); }
 });
 
-test("Send: recent payees are the newest sent transfers' contacts and tipped handles, each once, at most four", async () => {
+test("Send: recent payees include every paid contact and tipped handle once, newest first", async () => {
   const app = await harness({ names: tipNames({}) });
   try {
     const contacts = { p1: { id: 1 }, p2: { id: 2 } };
@@ -1109,12 +1127,33 @@ test("Send: recent payees are the newest sent transfers' contacts and tipped han
     assert.deepEqual(plain(app.recentPayees(transfers, (tx) => contacts[tx.payee])), [{ handle: "dave" }, { contact: 1 }, { handle: "carol" }, { contact: 2 }]);
     const many = Array.from({ length: 9 }, (_, i) => ({ direction: "OUTGOING", created: `2026-01-1${i}`, tip: { handle: `h${i}` } }));
     const recents = app.recentPayees(many, () => undefined);
-    assert.deepEqual(plain(recents.map((r) => r.handle)), ["h8", "h7", "h6", "h5"]);
-    await app.setProps({ recents, tipped: many.map((tx) => tx.tip.handle) });
-    assert.deepEqual(chipNames(app), [
-      "Onboard someone new", "Tip @h8 on X", "Tip @h7 on X", "Tip @h6 on X", "Tip @h5 on X",
-    ]);
-    assert.equal(recipientNames(app).filter((label) => /^Tip @h\d on X$/.test(label)).length, many.length, "older remembered handles stay in the list");
+    assert.deepEqual(plain(recents.map((r) => r.handle)), ["h8", "h7", "h6", "h5", "h4", "h3", "h2", "h1", "h0"]);
+  } finally { await app.close(); }
+});
+
+test("Send: shortcut slots fit the measured strip and leave older recipients in the list", async () => {
+  const handles = ["h8", "h7", "h6", "h5", "h4", "h3", "h2", "h1", "h0"];
+  const recents = handles.map((handle) => ({ handle }));
+  const app = await harness({ names: tipNames({}), props: { recents } });
+  try {
+    const onboard = "Onboard someone new";
+    const shortcuts = [onboard, ...handles.map((handle) => `Tip @${handle} on X`)];
+    for (const [width, count] of [[280, 4], [285, 4], [286, 5], [343, 5], [344, 6]]) {
+      await app.resizeShortcuts(width);
+      assert.deepEqual(chipNames(app), shortcuts.slice(0, count), `${count} chips fit at ${width}px`);
+    }
+    assert.deepEqual(recipientNames(app).filter((label) => /^Tip @h\d on X$/.test(label)), shortcuts.slice(1).reverse(),
+      "every handle remains in the alphabetically ordered mixed list");
+    const lastShortcut = chipButtons(app).at(-1);
+    lastShortcut.focus();
+    assert.equal(document.activeElement, lastShortcut);
+    await app.resizeShortcuts(343);
+    assert.ok(!lastShortcut.isConnected, "the last shortcut no longer fits");
+    assert.equal(document.activeElement, chipButtons(app)[0], "focus moves to Onboard");
+    const keptShortcut = chipButtons(app)[1];
+    keptShortcut.focus();
+    await app.resizeShortcuts(280);
+    assert.equal(document.activeElement, keptShortcut, "a shortcut that still fits keeps focus");
   } finally { await app.close(); }
 });
 

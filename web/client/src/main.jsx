@@ -1889,10 +1889,8 @@ function undecideSendDraft(saved) {
 // Send: the balance in the top section, and under it one card. Send opens
 // on Send to: one field for a contact's name, an X handle, an address or a
 // request, with Scan at its end, then a row of chips: Onboard someone new
-// (Gift's page: the amount on its keypad, a gift link funded by its slide
-// or, where the network has a tip service, Tip on X, a tip to an X handle,
-// `TipRow`), the recent payees and the developers' X handles. Then the
-// contacts by name, a tap on one paying it, and at the foot Send to
+// (Gift's page) and the recent payees that fit. Then the contacts and
+// previously tipped X handles by name, and at the foot Send to
 // multiple recipients. What is typed filters the contacts, or, where it
 // is no contact's name, shows the one recipient Send reads in it. A
 // recipient chosen opens its review, its amount typed on the number pad.
@@ -2073,11 +2071,9 @@ const SEND_AMOUNT_REQUIRED = "Choose an amount";
 // Project handles suggested when choosing multiple recipients on a
 // network with a tip service.
 const DEVELOPER_HANDLES = ["idealgroup", "shieldedcsv", "therealyingtong", "liameagen", "robin_linus", "lucidLuckyLee"];
-// The most recent payees Send to offers as chips.
-const RECENTS_SHOWN = 4;
 
-// Whom this wallet paid most recently, newest first, each once, at most
-// RECENTS_SHOWN: `{ handle }` (lower case) for a tip, by the handle its
+// Whom this wallet paid most recently, newest first, each once:
+// `{ handle }` (lower case) for a tip, by the handle its
 // transfer was marked with (`tx.tip`), and `{ contact }` (a contact's id)
 // for a payment the wallet records as made to a contact (`contactOf`, the
 // App's `contactOfTransfer`). Read from the sent transfers alone; other
@@ -2092,7 +2088,6 @@ function recentPayees(transfers, contactOf) {
   const seen = new Set();
   const recents = [];
   for (const { tx } of newest) {
-    if (recents.length >= RECENTS_SHOWN) break;
     const handle = typeof tx.tip?.handle === "string" ? tx.tip.handle.toLowerCase() : null;
     const contact = handle ? null : contactOf(tx)?.id;
     const key = handle ? `x:${handle}` : contact != null ? `c:${contact}` : null;
@@ -2107,14 +2102,72 @@ function recentPayees(transfers, contactOf) {
 // line; `name`, what it does in full. The circle holds `face` (a letter or
 // an icon), or is `avatar`, a TipAvatar of that size.
 const CHIP_SIZE = 34;
+const CHIP_WIDTH = 54;
+const CHIP_GAP = 4;
 function SendChip({ face, avatar, label, name, onClick, disabled }) {
   return (
     <PressDepth depth={0} aria-label={name} onClick={onClick} disabled={disabled}
-      wrapperClassName="w-[54px] shrink-0"
+      wrapperClassName="w-(--send-chip-width) max-w-full shrink-0"
       className="h-auto! w-full flex-col! gap-1! rounded-lg! border-0! px-0! py-1! font-normal!">
       {avatar ?? <span className="grid size-[34px] shrink-0 place-items-center rounded-full border border-black text-[15px] font-semibold dark:border-white">{face}</span>}
       <span className="block w-full truncate text-center text-[11px] leading-tight">{label}</span>
     </PressDepth>
+  );
+}
+
+// Measure the strip itself as the wallet pane changes size. Only mount
+// shortcuts that fit, so Tab moves from the last visible chip to the list.
+function SendShortcuts({ rowRef, recents, contacts, profiles, onOnboard, onPick, reading, replaced }) {
+  const [slots, setSlots] = useState(1);
+  useLayoutEffect(() => {
+    const row = rowRef.current;
+    const fit = (width) => {
+      const next = Math.max(1, Math.floor((width + CHIP_GAP) / (CHIP_WIDTH + CHIP_GAP)));
+      // Keep focus in the group if a resize removes its focused shortcut.
+      if ([...row.children].slice(next).includes(row.ownerDocument.activeElement)) {
+        row.firstElementChild.focus({ preventScroll: true });
+      }
+      setSlots(next);
+    };
+    fit(row.getBoundingClientRect().width);
+    const watch = new ResizeObserver(([entry]) => fit(entry.contentRect.width));
+    watch.observe(row);
+    return () => watch.disconnect();
+  }, [rowRef]);
+
+  const chips = [];
+  for (const r of recents) {
+    if (chips.length >= slots - 1) break;
+    if (r.handle) {
+      if (!NAMES) continue;
+      const key = r.handle.toLowerCase();
+      const saved = savedProfile(profiles, key);
+      const shown = saved?.handle ?? r.handle;
+      chips.push(
+        <SendChip key={`x:${key}`} name={`Tip @${shown} on X`} label={`@${shown}`}
+          onClick={() => onPick(`@${key}`)} disabled={reading || replaced}
+          avatar={<TipAvatar src={saved?.picture && NAMES.pictureUrl ? NAMES.pictureUrl(key) : null} size={CHIP_SIZE} />} />
+      );
+    } else {
+      const contact = contacts.find((entry) => entry.id === r.contact);
+      if (!contact) continue;
+      const label = contact.name.trim().split(/\s+/)[0];
+      chips.push(
+        <SendChip key={`c:${contact.id}`} name={`Pay ${contact.name}`} label={label} face={Array.from(label)[0]?.toUpperCase()}
+          onClick={() => onPick(contact.card)} disabled={reading || replaced} />
+      );
+    }
+  }
+
+  return (
+    <div className="shrink-0 border-b border-black px-2 py-1.5 dark:border-white">
+      <div ref={rowRef} role="group" aria-label="Onboard and recent recipients" className="flex"
+        style={{ "--send-chip-width": `${CHIP_WIDTH}px`, gap: CHIP_GAP }}>
+        <SendChip name="Onboard someone new" label="Onboard" face={<Icon path={ADD_ICON} className="size-5" />}
+          onClick={onOnboard} disabled={replaced} />
+        {chips}
+      </div>
+    </div>
   );
 }
 
@@ -4182,34 +4235,13 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     : 1;
   useBackSteps(present && stepsBack(mode));
 
-  // Onboard and up to four recent payees. Recent X handles use their saved
-  // picture when available.
-  const handleChip = (handle) => {
-    const key = handle.toLowerCase();
-    const saved = savedProfile(profiles, key);
-    const shown = saved?.handle ?? handle;
-    return (
-      <SendChip key={`x:${key}`} name={`Tip @${shown} on X`} label={`@${shown}`} onClick={() => resolve(`@${key}`)} disabled={reading || replaced}
-        avatar={<TipAvatar src={saved?.picture && NAMES?.pictureUrl ? NAMES.pictureUrl(key) : null} size={CHIP_SIZE} />} />
-    );
-  };
-  const sendChips = [
-    <SendChip key="onboard" name="Onboard someone new" label="Onboard" face={<Icon path={ADD_ICON} className="size-5" />} onClick={openGift} disabled={replaced} />,
-    ...recents.slice(0, RECENTS_SHOWN).flatMap((r) => {
-      if (r.handle) return NAMES ? [handleChip(r.handle)] : [];
-      const c = contacts.find((entry) => entry.id === r.contact);
-      if (!c) return [];
-      return [<SendChip key={`c:${c.id}`} name={`Pay ${c.name}`} label={c.name.trim().split(/\s+/)[0]} face={Array.from(c.name.trim())[0]?.toUpperCase()} onClick={() => resolve(c.card)} disabled={reading || replaced} />];
-    }),
-  ];
-
   // What Send to multiple recipients' Contacts lists under its box: the
   // contacts whose names hold the text typed, then, where the network has
   // a batch tip service, matching recent handles and project suggestions.
   // A typed `@handle` is also offered when it is not already listed.
   const manyFilter = manyText.trim().toLowerCase();
   const suggestedHandles = onTipList && NAMES
-    ? [...new Set([...recentHandles, ...DEVELOPER_HANDLES.map((h) => h.toLowerCase())])] : [];
+    ? [...new Set([...recents.slice(0, 4).flatMap((r) => r.handle ? [r.handle.toLowerCase()] : []), ...DEVELOPER_HANDLES.map((h) => h.toLowerCase())])] : [];
   const manyOptions = [
     ...contacts.map(contactChip).filter((chip) => chip.label.toLowerCase().includes(manyFilter)),
     ...suggestedHandles.filter((h) => h.includes(manyFilter.replace(/^@/, ""))).map(handleChipOf),
@@ -4378,10 +4410,8 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                   </div>
                   {reading && <p role="status" className="shrink-0 px-3 py-1 text-[12px]">Reading request…</p>}
                   {!filter && (
-                    <div ref={onboardRow} role="group" aria-label="Onboard and recent recipients"
-                      className="no-scrollbar flex shrink-0 gap-2.5 overflow-x-auto border-b border-black px-2 py-1.5 dark:border-white">
-                      {sendChips}
-                    </div>
+                    <SendShortcuts rowRef={onboardRow} recents={recents} contacts={contacts} profiles={profiles}
+                      onOnboard={openGift} onPick={resolve} reading={reading} replaced={replaced} />
                   )}
                 </>
               )}
