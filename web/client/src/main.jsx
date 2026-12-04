@@ -996,6 +996,9 @@ const COURIER_ICON = "M240-160q-50 0-85-35t-35-85H40v-440q0-33 23.5-56.5T120-800
 // One arrow splitting into two: Send to multiple recipients.
 const SPLIT_ICON = "M440-160v-304L240-664v104h-80v-240h240v80H296l224 224v336h-80Zm154-376-58-58 128-126H560v-80h240v240h-80v-104L594-536Z";
 const CHEVRON_RIGHT_ICON = "M504-480 320-664l56-56 240 240-240 240-56-56 184-184Z";
+const MONITOR_ICON = "M160-840h640q33 0 56.5 23.5T880-760v440q0 33-23.5 56.5T800-240H520v80h160v80H280v-80h160v-80H160q-33 0-56.5-23.5T80-320v-440q0-33 23.5-56.5T160-840Zm0 80v440h640v-440H160Z";
+const SUN_ICON = "M480-690a210 210 0 1 1 0 420 210 210 0 1 1 0-420Zm0 75a135 135 0 1 0 0 270 135 135 0 1 0 0-270ZM440-900h80v120h-80zM440-180h80v120h-80zM60-520h120v80H60zM780-520h120v80H780zM155-750l55-55 90 90-55 55zM715-660l-55-55 90-90 55 55zM155-210l90-90 55 55-90 90zM715-300l90 90-55 55-90-90z";
+const MOON_ICON = "M520-120q-150 0-255-105T160-480q0-135 89-236t219-121q-30 52-30 116 0 128 90 218t218 90q55 0 102-20-17 134-110 224t-218 89Zm0-80q83 0 148-41.5T769-340l-23 2q-159 0-272.5-113.5T360-724v-8q-59 39-89.5 106T240-480q0 116 82 198t198 82Z";
 const EDIT_ICON = "M200-200h57l391-391-57-57-391 391v57Zm-80 80v-170l528-527q12-11 26.5-17t30.5-6q16 0 31 6t26 18l55 56q12 11 17.5 26t5.5 30q0 16-5.5 30.5T817-647L290-120H120Zm640-584-56-56 56 56Zm-141 85-28-29 57 57-29-28Z";
 const REDEEM_ICON = "M160-280v80h640v-80H160Zm0-440h88q-5-9-6.5-19t-1.5-21q0-50 35-85t85-35q30 0 55.5 15.5T460-826l20 26 20-26q18-24 44-39t56-15q50 0 85 35t35 85q0 11-1.5 21t-6.5 19h88q33 0 56.5 23.5T880-640v440q0 33-23.5 56.5T800-120H160q-33 0-56.5-23.5T80-200v-440q0-33 23.5-56.5T160-720Zm0 320h640v-240H596l84 114-64 46-136-184-136 184-64-46 82-114H160v240Zm200-320q17 0 28.5-11.5T400-760q0-17-11.5-28.5T360-800q-17 0-28.5 11.5T320-760q0 17 11.5 28.5T360-720Zm240 0q17 0 28.5-11.5T640-760q0-17-11.5-28.5T600-800q-17 0-28.5 11.5T560-760q0 17 11.5 28.5T600-720Z";
 const BACKSPACE_ICON = "m456-320 104-104 104 104 56-56-104-104 104-104-56-56-104 104-104-104-56 56 104 104-104 104 56 56Zm-96 160q-19 0-36-8.5T296-192L80-480l216-288q11-15 28-23.5t36-8.5h440q33 0 56.5 23.5T880-720v480q0 33-23.5 56.5T800-160H360ZM180-480l180 240h440v-480H360L180-480Zm400 0Z";
@@ -5930,23 +5933,31 @@ function SettingsList({ courier, onCourier, acceptCards, onBackup, shareCard, on
   );
 }
 
-// Light, Dark, or the device's (System): this browser's choice (theme.js).
+const THEME_OPTIONS = {
+  light: { label: "Light", icon: SUN_ICON, next: "dark" },
+  dark: { label: "Dark", icon: MOON_ICON, next: "system" },
+  system: { label: "System", icon: MONITOR_ICON, next: "light" },
+};
+
+// Cycle this browser's appearance choice (theme.js).
 function ThemeSetting() {
   const [theme, setTheme] = useState(readTheme);
+  const { label, icon, next } = THEME_OPTIONS[theme];
   return (
-    <div className="flex items-center justify-between gap-3 border-b border-black py-2.5 pl-3.5 pr-2.5 dark:border-white">
-      <span className="text-[14px] font-medium">Appearance</span>
-      <SegmentedControl
-        label="Appearance"
-        options={[{ value: "system", label: "System" }, { value: "light", label: "Light" }, { value: "dark", label: "Dark" }]}
-        value={theme}
-        onValueChange={(next) => {
-          setTheme(next);
-          saveTheme(next);
-        }}
-        className="w-52 shrink-0"
-      />
-    </div>
+    <button type="button"
+      className="flex min-h-12 w-full cursor-pointer items-center justify-between gap-2 border-b border-black px-3.5 text-left text-[14px] font-medium hover:bg-black/5 active:bg-black/10 focus-visible:outline-2 focus-visible:-outline-offset-2 dark:border-white dark:hover:bg-white/5 dark:active:bg-white/10"
+      aria-label={`Appearance, ${label}. Switch to ${THEME_OPTIONS[next].label}`}
+      onClick={() => {
+        setTheme(next);
+        saveTheme(next);
+      }}
+    >
+      <span>Appearance</span>
+      <span className="flex items-center gap-2 text-[12px] font-normal">
+        <span className="opacity-75">{label}</span>
+        <Icon path={icon} className="size-5 shrink-0" />
+      </span>
+    </button>
   );
 }
 
