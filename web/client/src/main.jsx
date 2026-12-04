@@ -1968,7 +1968,8 @@ function QrCard({ uri: current, memo, message, heading, editor, pad, cover, ask,
 
 // The currency button is separate so tapping the value always edits it.
 // `notice={false}`: the caller shows the pad's refusal itself, where the
-// field sits in a list too short for it.
+// field sits in a list too short for it. A `sub` given keeps its line while
+// empty (no price yet), so nothing under the field moves when it fills.
 function AmountField({ amount, price, label = "Amount", compact = false, current = false, sub, onEdit, notice = true }) {
   const unit = amount.inUsd ? "$" : "₿";
   return (
@@ -1981,10 +1982,11 @@ function AmountField({ amount, price, label = "Amount", compact = false, current
         {/* Typed on the wallet's own number pad, never the system keyboard. */}
         <output aria-label={label} data-current-amount={current || undefined} className={`min-w-0 flex-1 py-1 text-right tabular-nums ${compact ? "text-base" : "text-3xl"}`}>{amount.amountStr || "0"}</output>
       </div>
-      {/* ₿ or $, the sliding toggle, beside a field of its own size. */}
-      {price && !compact ? <CurrencyToggle amount={amount} className="shrink-0" /> : null}
+      {/* ₿ or $, the sliding toggle, beside a field of its own size; its
+          room is kept, hidden, until there is a price to switch to. */}
+      {!compact && <CurrencyToggle amount={amount} className={`shrink-0 ${price ? "" : "invisible"}`} />}
       </div>
-      {amount.hit && notice ? <Notice>Not enough balance</Notice> : sub && <div className="wallet-amount-sub mt-1 text-center text-xs">{sub}</div>}
+      {amount.hit && notice ? <Notice>Not enough balance</Notice> : sub !== undefined && <div className="wallet-amount-sub mt-1 text-center text-xs">{sub || " "}</div>}
     </div>
   );
 }
@@ -4114,8 +4116,11 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
       )}
     </>
   );
+  // A Lightning payment's total keeps the three lines of the routing fee's
+  // answer while it is asked again for each amount typed, so the pad above
+  // it does not move as the answer arrives.
   const paymentTotal = recipient?.lightning ? (
-    <div className="px-2 py-1 text-[13px]" aria-live="polite">
+    <div className="min-h-[calc(3lh+0.5rem)] px-2 py-1 text-[13px]" aria-live="polite">
       {feeCap != null && recipientSats > 0 ? (
         <><dl className="grid grid-cols-[1fr_auto] gap-x-3">
           <dt>Recipient gets</dt><dd className="text-right">{formatBtc(recipientSats)}</dd>
@@ -4639,8 +4644,9 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
               {recipient?.withdraw && <p className="pb-2 text-[12px]">From a demo pool, while it lasts</p>}
               {/* A Bitcoin payout pays the address the amount less its
                   network fee, as the bridge estimates it for the address's
-                  type. */}
-              {onchainFee && <p className="pb-2 text-[12px]">{onchainFee}</p>}
+                  type. Its line is kept while the bridge is asked, so the
+                  pad does not move when the fee arrives. */}
+              {onchainTo && <p className="pb-2 text-[12px]">{onchainFee || " "}</p>}
               {recipient?.lightning && <p className="pb-2 text-[12px] leading-snug">Paid within seconds. If Lightning fails, your coins come back automatically.</p>}
               {status && <Notice>{status}</Notice>}
               </div>
@@ -4806,7 +4812,8 @@ function ManyRecipients({ kinds, kind, handles, onKind, close, fieldRef, chips, 
 }
 
 // A multisend amount in whole sats, with its approximate dollar value
-// below it when a price is available.
+// below it when a price is available. The line is kept while there is
+// none, so the rows under it do not move when the price arrives.
 function AmountBox({ label, text, sub, onChange }) {
   return (
     <div className="w-28 shrink-0">
@@ -4825,7 +4832,7 @@ function AmountBox({ label, text, sub, onChange }) {
           className="h-9 min-w-0 flex-1 bg-transparent text-right text-base tabular-nums outline-none"
         />
       </div>
-      {sub && <div className="mt-0.5 text-right text-[11px]">{sub}</div>}
+      <div className="mt-0.5 text-right text-[11px]">{sub || " "}</div>
     </div>
   );
 }
@@ -4911,18 +4918,19 @@ function TipReview({ fieldRef, typed, onType, tipped, profiles, reading, error, 
           )}
         </div>
       </div>
-      {(paymentWarning || handleWarning || canCheck) && (
-        <div className="flex min-w-0 shrink-0 flex-col items-start gap-1 px-3.5 text-xs leading-snug wrap-anywhere" inert={sending || undefined}>
-          {paymentWarning && <Notice>{paymentWarning}</Notice>}
-          {handleWarning && <Notice>{handleWarning}</Notice>}
-          {canCheck && <TextAction onClick={() => onCheck(handle)}>Check handle</TextAction>}
-          {error && keyChanged && (
-            <PressDepth depth={0} onClick={onCheckNewWallet} className="h-6! border-0! px-0! text-[12px]! underline">
-              {`Check @${keyChanged.handle}'s new wallet`}
-            </PressDepth>
-          )}
-        </div>
-      )}
+      {/* Kept, Check handle's height at least, while empty: Check handle
+          goes as the check starts and a warning comes with its answer, and
+          the pad under them stays put. */}
+      <div className="flex min-h-7 min-w-0 shrink-0 flex-col items-start gap-1 px-3.5 text-xs leading-snug wrap-anywhere" inert={sending || undefined}>
+        {paymentWarning && <Notice>{paymentWarning}</Notice>}
+        {handleWarning && <Notice>{handleWarning}</Notice>}
+        {canCheck && <TextAction onClick={() => onCheck(handle)}>Check handle</TextAction>}
+        {error && keyChanged && (
+          <PressDepth depth={0} onClick={onCheckNewWallet} className="h-6! border-0! px-0! text-[12px]! underline">
+            {`Check @${keyChanged.handle}'s new wallet`}
+          </PressDepth>
+        )}
+      </div>
       <div data-wallet-keyboard-secondary className="wallet-keypad-slot send-review-keypad" inert={sending || keypadLocked || undefined}>
         <NumberPad amount={amount} onChange={onAmount} />
       </div>
@@ -5380,7 +5388,9 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
       {/* Two rows, "Ask [amount]" over "from [contact]", where one is too
           narrow. The rows' tops line up, so the line under the amount's
           blank (its other currency, a saved message) hangs below it alone,
-          centred on it, and never moves "from [contact]". */}
+          centred on it, and never moves "from [contact]". It keeps its room
+          while empty (any amount, no price yet), so the card under it does
+          not move when it fills. */}
       <div className="flex flex-wrap items-start justify-center gap-x-2 gap-y-1.5 text-[15px]">
         <div ref={amount.scope} className="flex items-start gap-2">
           <span className="flex h-9 items-center">Ask</span>
@@ -5390,7 +5400,7 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
               {/* Typed on the wallet's own number pad, never the system keyboard. */}
               <output aria-label="Amount" className={`min-w-0 truncate tabular-nums ${blankAmount ? "opacity-50" : ""}`}>{blankAmount ? "any amount" : displayedAmount.amountStr}</output>
             </AskBlank>
-            {sub && <div className="wallet-amount-sub mt-1 max-w-44 truncate text-center text-xs">{sub}</div>}
+            <div className="wallet-amount-sub mt-1 max-w-44 truncate text-center text-xs">{sub || " "}</div>
           </div>
         </div>
         <div className="flex min-w-0 items-center gap-2">
