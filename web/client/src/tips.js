@@ -1016,13 +1016,24 @@ export function pictureUrl(base, handle) {
 const NAME_CHARS = 64;
 
 // A display name as a remote party gave it (the tip service's profile or
-// lookup, or one saved from either), for showing: control characters and
-// the invisible and direction-changing ones dropped, as the service and the
-// wallet drop them (glass_wallet::names::display_name), so a name cannot
-// reorder or hide what is shown beside it; at most NAME_CHARS characters.
-const HIDDEN = /[\p{Cc}\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/gu;
+// lookup, or one saved from either), for showing, cleaned as the service and
+// the wallet clean it (glass_wallet::names::display_name): control
+// characters, the zero-width space, the direction marks, the bidi
+// embeddings, overrides and isolates, and the byte-order mark dropped, so a
+// name cannot reorder or hide what is shown beside it; the zero-width joiner
+// and non-joiner dropped from its start and end; at most NAME_CHARS
+// characters. Inside the name the joiners stay: emoji such as a family or a
+// technologist and scripts like Persian need them, and they only join
+// characters within the name, so they cannot reorder or hide what is beside
+// it (the identity shown beside it is the @handle).
+const HIDDEN = /[\p{Cc}\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/gu;
+// The end is trimmed only after the cap: on the uncapped name a run of
+// joiners would make the end match retry from each of them.
+const JOINERS_BEFORE = /^[\u200c\u200d]+/u;
+const JOINERS_AFTER = /[\u200c\u200d]+$/u;
 export function displayName(name) {
-  return Array.from(String(name ?? "").replace(HIDDEN, "")).slice(0, NAME_CHARS).join("");
+  const kept = String(name ?? "").replace(HIDDEN, "").replace(JOINERS_BEFORE, "");
+  return Array.from(kept).slice(0, NAME_CHARS).join("").replace(JOINERS_AFTER, "");
 }
 
 // One lookup of `handle` (lowercase) at the names service `base`, as Send's

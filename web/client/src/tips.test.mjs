@@ -519,6 +519,16 @@ test("a profile's name, however it comes, loses controls and direction overrides
   assert.equal(displayName("é".repeat(70)), "é".repeat(64), "at most 64 characters");
 });
 
+test("a profile's name keeps its joiners inside and loses them at the ends", () => {
+  const family = "\u{1F468}\u200d\u{1F469}\u200d\u{1F467}";
+  const technologist = "\u{1F9D1}\u200d\u{1F4BB}";
+  const persian = "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645";
+  for (const name of [family, technologist, persian]) assert.equal(displayName(name), name);
+  assert.equal(displayName("\u200d\u200c\u202eCarol\u200c\ufeff\u200d"), "Carol");
+  assert.equal(displayName("\u200b\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\ufeff"), "");
+  assert.equal(displayName(`${"a".repeat(63)}\u200dx`), "a".repeat(63), "a cap just after a joiner leaves none at the end");
+});
+
 // A profiles object as a plain one, for comparing: they have no prototype.
 const plain = (profiles) => ({ ...profiles });
 
