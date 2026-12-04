@@ -4356,12 +4356,13 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
         )}
         {mode === "to" && (
           <Fade instantExit key="to" className="relative flex min-h-0 flex-1 flex-col">
+            <div className="shrink-0">
             <AnimatePresence initial={false}>
               {!typing && (recipientError || sendError) && (
                 // The text keeps most of the row: a choice it comes with
                 // (another address) wraps under it.
                 <Collapse key={recipientError || sendError}>
-                  <div className="mb-2 flex shrink-0 flex-wrap items-center gap-x-2 px-2">
+                  <div className="mb-2 flex flex-wrap items-center gap-x-2 px-2">
                     <p role="alert" className="text-center min-w-[60%] flex-1 text-[12px] text-red-600 dark:text-red-400">{sentence(recipientError || sendError)}</p>
                     {reuseChoice}
                     <PressDepth depth={0} aria-label="Dismiss" onClick={() => { setRecipientError(""); setSendError(""); }} className="h-8! w-8! shrink-0 border-0! px-0!">
@@ -4371,6 +4372,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                 </Collapse>
               )}
             </AnimatePresence>
+            </div>
             <BoxFrame flat view="contacts">
               {!typing && (
                 <>
@@ -6280,10 +6282,11 @@ function GiftLanding({ secret, onCreate }) {
       </h1>
       {/* The answer opens under the heading, which moves up with it rather
           than jumping when it arrives. */}
+      <div className="-mx-0.5">
       <AnimatePresence initial={false}>
         {status && (
           <Collapse key="answer">
-            <div className="flex flex-col gap-3 pt-3">
+            <div className="flex flex-col gap-3 px-0.5 pt-3">
             {status === "claimed" && (
               <PressDepth onClick={() => { keepLandingGift(null); location.assign(`${location.origin}${location.pathname}`); }} className="h-11! w-full text-[15px]!">
                 Open the app
@@ -6335,6 +6338,7 @@ function GiftLanding({ secret, onCreate }) {
           </Collapse>
         )}
       </AnimatePresence>
+      </div>
     </main>
   );
 }
