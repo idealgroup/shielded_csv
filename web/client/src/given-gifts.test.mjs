@@ -254,3 +254,19 @@ test("a refresh during a slow look at the gifts does not start a second one", as
   await checker.check();
   assert.equal(asked.length, 4);
 });
+
+test("a take-back marker names its wallet, sits beside its record without the secret, and goes once settled", () => {
+  const storage = memoryStorage();
+  const store = createGivenGiftStore(storage);
+  const a = store.add(A);
+  assert.equal(store.takingBack(a.id), null);
+  store.markTakingBack(a.id, { identity: "wallet-a", instance: "copy-2" });
+  assert.deepEqual(store.takingBack(a.id), { identity: "wallet-a", instance: "copy-2" });
+  for (let i = 0; i < storage.length; i++) {
+    assert.doesNotMatch(storage.key(i), new RegExp(A.secret));
+    if (storage.key(i).endsWith(":taking_back")) assert.doesNotMatch(storage.getItem(storage.key(i)), new RegExp(A.secret));
+  }
+  assert.equal(store.list().length, 1, "not listed as a record of its own");
+  store.settleTakingBack(a.id);
+  assert.equal(store.takingBack(a.id), null);
+});

@@ -2202,21 +2202,28 @@ async function createRequest(view, amount, memo) {
   return bound(view, (w) => w.new_request(amount ? BigInt(amount) : undefined, memo || undefined));
 }
 
+// Which of `addresses` (gift accounts) the wallet `view` names has paid,
+// and which of those payments it still holds unsent: read from its whole
+// history, sent payments only, not from the transfers Activity lists.
+// `{ paid, unsent }`, each a list of addresses; `unsent` those with a
+// payment whose confirmation is still "pending" (the publisher does not
+// hold it yet), whose coin cannot reach the courier until it is sent.
+function giftsFunded(view, addresses) {
+  const wanted = new Set(addresses);
+  return bound(view, (w) => {
+    const sent = w.history().filter((t) => t.direction === "sent" && wanted.has(t.counterparty));
+    return {
+      paid: [...new Set(sent.map((t) => t.counterparty))],
+      unsent: [...new Set(sent.filter((t) => t.confirmation === "pending").map((t) => t.counterparty))],
+    };
+  });
+}
+
 // How each of `requests`, this wallet's own (`createRequest`), stands, as
 // the wallet `view` names reads its history (`request_status`): `{ [request]:
 // { received, payments, pending, status } }`, the amounts decimal strings,
 // `status` "open", "partly_paid" or "paid" by confirmed payments alone;
 // null for one it cannot read.
-// Which of `addresses` (gift accounts) the wallet `view` names has paid:
-// read from its whole history, sent payments only, not from the transfers
-// Activity lists.
-function giftsFunded(view, addresses) {
-  const wanted = new Set(addresses);
-  return bound(view, (w) => [...new Set(w.history()
-    .filter((t) => t.direction === "sent" && wanted.has(t.counterparty))
-    .map((t) => t.counterparty))]);
-}
-
 function requestStatus(view, requests) {
   return bound(view, (w) => Object.fromEntries(requests.map((request) => {
     try {

@@ -2906,18 +2906,21 @@ test("gift records still restoring beside more unclaimed gifts than fit give bot
   assert.match(adapter.backupError(), /free some browser storage so this wallet's gift records can finish restoring, and send unclaimed links or paste one into Send/);
 });
 
-test("which gifts the wallet paid is read from its whole history, sent payments only, for the view's wallet", async () => {
+test("which gifts the wallet paid, and which of those payments are unsent, is read from its whole history, sent payments only, for the view's wallet", async () => {
   const app = harness({ sharedDb: new Map() });
   const { adapter, fixture } = app;
   await adapter.unlockStored();
   const view = await viewOf(adapter);
   const rows = [
     ...Array.from({ length: 30 }, (_, i) => ({ id: i, direction: "received", counterparty: `addr-other-${i}` })),
-    { id: 40, direction: "sent", counterparty: "addr-gift-old" },
-    { id: 41, direction: "received", counterparty: "addr-gift-in" },
+    { id: 40, direction: "sent", counterparty: "addr-gift-old", confirmation: "published" },
+    { id: 41, direction: "received", counterparty: "addr-gift-in", confirmation: "pending" },
+    { id: 42, direction: "sent", counterparty: "addr-gift-unsent", confirmation: "pending" },
   ];
   fixture.history.set(ownerA, rows);
-  assert.deepEqual([...(await adapter.giftsFunded(view, ["addr-gift-old", "addr-gift-in", "addr-gift-none"]))], ["addr-gift-old"]);
+  const { paid, unsent } = await adapter.giftsFunded(view, ["addr-gift-old", "addr-gift-in", "addr-gift-unsent", "addr-gift-none"]);
+  assert.deepEqual([...paid], ["addr-gift-old", "addr-gift-unsent"]);
+  assert.deepEqual([...unsent], ["addr-gift-unsent"], "a sent payment the publisher does not hold yet");
   // Asked of a wallet replaced since, it is refused.
   await app.runLocked(async () => app.shareFromAnotherTab(ownerA, "copy-2"));
   await assert.rejects(adapter.giftsFunded(view, ["addr-gift-old"]), (e) => e.walletChanged === true);

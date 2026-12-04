@@ -133,6 +133,26 @@ export function createGivenGiftStore(storage) {
       storage.setItem(`${keyFor(id)}:address`, address);
     },
 
+    // A take-back of the gift `id` started in this browser, by the wallet
+    // `by` names (`identity`, `instance`): kept beside the record, as a
+    // status is, from before its claim starts until that claim settles, so
+    // that the claim, resumed after a reload, still reads as a take-back for
+    // that wallet alone. Never holds the gift's secret.
+    markTakingBack(id, by) {
+      storage.setItem(`${keyFor(id)}:taking_back`, JSON.stringify({ identity: by.identity, instance: by.instance ?? null }));
+    },
+    takingBack(id) {
+      try {
+        const by = read(`${keyFor(id)}:taking_back`);
+        return typeof by?.identity === "string" ? { identity: by.identity, instance: typeof by.instance === "string" ? by.instance : null } : null;
+      } catch {
+        return null;
+      }
+    },
+    settleTakingBack(id) {
+      storage.removeItem(`${keyFor(id)}:taking_back`);
+    },
+
     handlesStorageEvent(event) {
       return event.key === null || event.key === LEGACY_KEY || event.key?.startsWith(PREFIX);
     },
