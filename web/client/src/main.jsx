@@ -4360,13 +4360,15 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
               {!typing && (recipientError || sendError) && (
                 // The text keeps most of the row: a choice it comes with
                 // (another address) wraps under it.
-                <motion.div key={recipientError || sendError} {...FADE} className="mb-2 flex shrink-0 flex-wrap items-center gap-x-2 px-2">
-                  <p role="alert" className="text-center min-w-[60%] flex-1 text-[12px] text-red-600 dark:text-red-400">{sentence(recipientError || sendError)}</p>
-                  {reuseChoice}
-                  <PressDepth depth={0} aria-label="Dismiss" onClick={() => { setRecipientError(""); setSendError(""); }} className="h-8! w-8! shrink-0 border-0! px-0!">
-                    <Icon path={CLOSE_ICON} className="size-[12px]" />
-                  </PressDepth>
-                </motion.div>
+                <Collapse key={recipientError || sendError}>
+                  <div className="mb-2 flex shrink-0 flex-wrap items-center gap-x-2 px-2">
+                    <p role="alert" className="text-center min-w-[60%] flex-1 text-[12px] text-red-600 dark:text-red-400">{sentence(recipientError || sendError)}</p>
+                    {reuseChoice}
+                    <PressDepth depth={0} aria-label="Dismiss" onClick={() => { setRecipientError(""); setSendError(""); }} className="h-8! w-8! shrink-0 border-0! px-0!">
+                      <Icon path={CLOSE_ICON} className="size-[12px]" />
+                    </PressDepth>
+                  </div>
+                </Collapse>
               )}
             </AnimatePresence>
             <BoxFrame flat view="contacts">
