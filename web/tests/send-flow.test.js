@@ -198,8 +198,11 @@ async function harness({ browser = false, passWarnings = true, props = {}, book 
     onGiftLink() {}, onDone: () => { done++; }, ...props,
   };
   // Shown for the wallet the tests send from, as the App shows Send.
-  const render = (changed = {}) => root.render(React.createElement(context.module.exports.WalletViewContext.Provider, { value: SEND_VIEW },
-    React.createElement(context.module.exports.SendFlow, Object.assign(sendProps, changed))));
+  const render = (changed = {}) => {
+    const flow = React.createElement(context.module.exports.WalletViewContext.Provider, { value: SEND_VIEW },
+      React.createElement(context.module.exports.SendFlow, Object.assign(sendProps, changed)));
+    root.render(getUserMedia ? React.createElement(React.StrictMode, null, flow) : flow);
+  };
   await act(async () => {
     render();
     await tick();
@@ -1760,32 +1763,68 @@ test("Send: a QR with only whitespace leaves a message and a working scan retry"
   } finally { await app.close(); }
 });
 
-test("Send: requesting the camera requires Click to scan on every visit", async () => {
-  let requests = 0;
-  const app = await harness({ getUserMedia: async () => {
-    requests++;
+test("Send: camera denial shows site settings, retry and dismissal without another automatic request", async () => {
+  const requests = [];
+  const app = await harness({ getUserMedia: async ({ video }) => {
+    requests.push(video?.facingMode?.ideal ?? video);
     throw Object.assign(new Error("Blocked"), { name: "NotAllowedError" });
   } });
   try {
+    assert.deepEqual(requests, []);
     await app.choose("Scan");
-    assert.equal(requests, 0);
-    await app.click("Click to scan");
+    assert.deepEqual(requests, ["environment"], "the initial request runs once under StrictMode and denial does not fall back");
     const scanner = app.host.querySelector('[aria-label="QR scanner"]');
-    const alert = app.host.querySelector('[role="alert"]');
-    assert.equal(alert.textContent, "Camera permission denied. If Try again skips the prompt, allow camera access in this site’s browser settings.");
-    assert.ok(scanner.contains(alert));
-    assert.ok(app.button("Try again").compareDocumentPosition(alert) & window.Node.DOCUMENT_POSITION_FOLLOWING);
-    assert.equal(requests, 1, "a denial ends the first attempt");
+    assert.match(scanner.querySelector('[role="alert"]').textContent, /site's browser settings, then try again/i);
     await app.click("Try again");
-    assert.equal(requests, 2);
+    assert.deepEqual(requests, ["environment", "environment"], "retry makes one new request");
+    assert.ok(scanner.querySelector('[role="alert"]'));
+    await app.click("Dismiss");
+    assert.ok(scanner.contains(app.button("Click to scan")));
+    assert.equal(scanner.querySelector('[role="alert"]'), null);
     assert.ok(scanner.contains(app.button("Close scanner")));
-    assert.ok(!app.button("Back"));
     await app.click("Close scanner");
     assert.ok(!app.host.querySelector('[aria-label="QR scanner"]'));
     await app.choose("Scan");
-    assert.equal(requests, 2, "opening the scanner again does not request the camera");
+    assert.equal(requests.length, 2, "reopening requires a tap");
+    assert.ok(app.button("Click to scan"));
     await app.click("Click to scan");
-    assert.equal(requests, 3);
+    assert.deepEqual(requests, ["environment", "environment", "environment"]);
+  } finally { await app.close(); }
+});
+
+test("Send: a missing environment camera falls back and closing stops a late stream", async () => {
+  const request = deferred();
+  const requests = [];
+  let stopped = 0;
+  const app = await harness({ getUserMedia: async ({ video, audio }) => {
+    assert.equal(audio, false);
+    requests.push(video?.facingMode?.ideal ?? video);
+    if (video !== true) throw Object.assign(new Error("No environment-facing camera"), { name: "OverconstrainedError" });
+    return request.promise;
+  } });
+  try {
+    await app.choose("Scan");
+    assert.deepEqual(requests, ["environment", true]);
+    await app.click("Close scanner");
+    await app.settle(() => request.resolve({ getTracks: () => [{ stop: () => { stopped++; } }] }));
+    assert.equal(stopped, 1);
+    assert.deepEqual(requests, ["environment", true]);
+    assert.ok(!app.host.querySelector('[aria-label="QR scanner"]'));
+  } finally { await app.close(); }
+});
+
+test("Send: a camera failure after closing Scan does not fall back", async () => {
+  const request = deferred();
+  let requests = 0;
+  const app = await harness({ getUserMedia: () => {
+    requests++;
+    return request.promise;
+  } });
+  try {
+    await app.choose("Scan");
+    await app.click("Close scanner");
+    await app.settle(() => request.reject(Object.assign(new Error("No environment-facing camera"), { name: "NotFoundError" })));
+    assert.equal(requests, 1);
   } finally { await app.close(); }
 });
 

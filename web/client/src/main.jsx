@@ -1343,6 +1343,9 @@ function ScanButton({ onClick, compact = false }) {
   );
 }
 
+// Both places that scan share the first automatic camera request in this page.
+let scannerStartedOnEntry = false;
+
 function Scanner({ close, onResult, onCancel, instruction, active = true }) {
   const video = useRef(null);
   const result = useRef(onResult);
@@ -1350,29 +1353,20 @@ function Scanner({ close, onResult, onCancel, instruction, active = true }) {
   const visible = useIsPresent();
   const cardOpen = useContext(MyCardOpen);
   const present = active && visible && !cardOpen;
-  const [attempt, setAttempt] = useState(0);
+  const [attempt, setAttempt] = useState(() => scannerStartedOnEntry ? null : "entry");
   const [error, setError] = useState("");
   const start = () => {
     setError("");
-    setAttempt((number) => number + 1);
+    setAttempt("tap");
   };
-
-  // Away (sliding out, hidden, or under My contact) the camera is off but the
-  // view stays as it was; coming back, it waits for Click to scan again.
-  const away = useRef(false);
 
   useLayoutEffect(() => {
     if (!present) {
-      away.current = true;
+      // A scanner that stays mounted while hidden stops and waits for a tap
+      // afterward, unless it has yet to make the page's first request.
+      if (attempt !== "entry" || scannerStartedOnEntry) setAttempt(null);
+      setError("");
       return;
-    }
-    if (away.current) {
-      away.current = false;
-      if (attempt || error) {
-        setAttempt(0);
-        setError("");
-        return;
-      }
     }
     if (!attempt) return;
     let stream = null;
@@ -1385,15 +1379,20 @@ function Scanner({ close, onResult, onCancel, instruction, active = true }) {
       stream = null;
     };
     (async () => {
+      // Let any effect cleanup run before asking the browser for the camera.
+      await Promise.resolve();
+      if (stopped) return;
+      if (attempt === "entry") {
+        if (scannerStartedOnEntry) return setAttempt(null);
+        scannerStartedOnEntry = true;
+      }
       try {
-        try {
-          stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false });
-        } catch (failure) {
-          // Retry without camera preferences only when choosing a device
-          // failed. A denial should end this attempt after a single prompt.
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false }).catch((failure) => {
+          // An unavailable facing mode can be retried with any camera. A
+          // permission decision or a scanner that closed must end the attempt.
           if (stopped || !["OverconstrainedError", "NotFoundError"].includes(failure?.name)) throw failure;
-          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-        }
+          return navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+        });
         if (stopped) return stop();
         video.current.srcObject = stream;
         await video.current.play();
@@ -1433,10 +1432,14 @@ function Scanner({ close, onResult, onCancel, instruction, active = true }) {
       } catch (failure) {
         if (stopped) return;
         stop();
-        const denied = failure?.name === "NotAllowedError";
-        const message = denied ? "Camera permission denied" : "QR scanner not available";
+        setAttempt(null);
+        if (failure?.name === "NotAllowedError") {
+          setError("Camera access was denied. Allow camera access in this site's browser settings, then try again.");
+          return;
+        }
+        const message = "QR scanner not available";
         if (onCancel) onCancel(message);
-        else setError(denied ? "Camera permission denied. If Try again skips the prompt, allow camera access in this site’s browser settings." : message);
+        else setError(message);
       }
     })();
     return stop;
@@ -1449,8 +1452,11 @@ function Scanner({ close, onResult, onCancel, instruction, active = true }) {
       <div className="flex min-h-0 w-full flex-1 items-center justify-center">
         {error ? (
           <div className="flex max-w-72 flex-col items-center gap-2 text-center">
-            <TextAction icon={SCAN_ICON} onClick={start}>Try again</TextAction>
             <CardError message={error} />
+            <div className="flex flex-wrap justify-center gap-2">
+              <TextAction icon={SCAN_ICON} onClick={start}>Try again</TextAction>
+              <TextAction icon={CLOSE_ICON} onClick={() => setError("")}>Dismiss</TextAction>
+            </div>
           </div>
         ) : attempt ? (
           <video
@@ -2188,8 +2194,8 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     awaitingPost.current = null;
     if (next === "scan") {
       scanFrom.current = mode;
-      // Reopening while the last pane is animating out mounts a new scanner,
-      // which waits for Click to scan.
+      // Reopening while the last pane is animating out mounts a new scanner
+      // and starts its camera attempt.
       scanVisit.current += 1;
     }
     setSendError("");

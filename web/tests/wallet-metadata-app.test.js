@@ -69,7 +69,7 @@ function boundNames(names, view, current) {
 // The names service origin the harness's adapter is configured with.
 const NAMES_ORIGIN = "https://names.test";
 
-async function harness({ openActivity = true, share, initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false, giftSecret = null, givenGifts = [], markStands = false, markGone = false, carriedGifts = [], lightning = {}, names = null, clock = null, stored: shared = null, browser = false } = {}) {
+async function harness({ openActivity = true, share, getUserMedia, initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false, giftSecret = null, givenGifts = [], markStands = false, markGone = false, carriedGifts = [], lightning = {}, names = null, clock = null, stored: shared = null, browser = false } = {}) {
   const faucetOffers = { providers: faucet ? faucet.providers ?? ["github"] : [], welcome: Boolean(faucet), amounts: faucet ? { welcome: 5, claim: 100 } : {}, status: faucet?.status ?? null };
   // A `stored` map shared with an earlier harness is the same browser
   // reopened, or another tab of it.
@@ -399,7 +399,7 @@ async function harness({ openActivity = true, share, initiallyActive = null, see
   const context = {
     module: { exports: {} }, h: React.createElement, React,
     window, document, crypto: webcrypto, btoa: window.btoa.bind(window), location: window.location, history: window.history,
-    navigator: { share, userAgent: "Test", storage: { persist: async () => false }, ...(faucet ? { locks } : {}) }, localStorage: storage,
+    navigator: { share, mediaDevices: { getUserMedia }, userAgent: "Test", storage: { persist: async () => false }, ...(faucet ? { locks } : {}) }, localStorage: storage,
     sessionStorage: tabSession, AbortController,
     matchMedia: () => ({ matches: false }), URL, URLSearchParams, setTimeout: appSetTimeout, clearTimeout: appClearTimeout, setInterval, clearInterval,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
@@ -2957,6 +2957,42 @@ test("real App: a contact card's link opens Add contact as a step the browser's 
     assert.equal(window.history.state?.glassScreen?.depth, 1, "back on the Contacts tab's entry");
     assert.equal(form(), null);
   } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+test("real App: Add contact and Send share the initial camera request and permit explicit retry", async () => {
+  const requests = [];
+  const app = await harness({
+    initiallyActive: "wallet-a",
+    getUserMedia: async ({ video, audio }) => {
+      assert.equal(audio, false);
+      requests.push(video?.facingMode?.ideal ?? video);
+      const name = requests.length === 1 ? "NotFoundError" : "NotAllowedError";
+      throw Object.assign(new Error("Camera unavailable"), { name });
+    },
+  });
+  try {
+    await contactsMode(app);
+    await app.click("Add contact");
+    await app.fill("Name", "Bob");
+    assert.deepEqual(requests, []);
+    const scan = app.host.querySelector('[aria-label="Contact card input"] input[aria-label="Scan"]');
+    await app.click(scan);
+    assert.deepEqual(requests, ["environment", true], "a missing preferred camera retries once without constraints");
+    assert.ok(scan.checked, "the form stays on its Scan tab");
+    assert.equal(app.host.querySelector('input[aria-label="Name"]').value, "Bob");
+    assert.match(app.host.querySelector('[aria-label="QR scanner"] [role="alert"]').textContent, /site's browser settings/i);
+    await app.click("Dismiss");
+    assert.ok(app.button("Click to scan"));
+    await app.click("Close contact details");
+    await app.click("Home");
+    await app.click("Send");
+    await app.click("Scan");
+    assert.ok(app.button("Click to scan"));
+    assert.deepEqual(requests, ["environment", true], "Send waits for a tap after Add contact requested access");
+    await app.click("Click to scan");
+    assert.deepEqual(requests, ["environment", true, "environment"], "denial does not trigger a fallback");
+    assert.ok(app.button("Try again"));
+  } finally { await app.close(); }
 });
 
 test("real App: a contact is added from a card and a name, and sends nothing", async () => {
