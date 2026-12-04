@@ -1,4 +1,4 @@
-# Network configuration installed by the explicit reset mode of
+# Network configuration template for
 # .github/workflows/deploy-staging.yml: a wallet on a network of its own
 # that differs from the demo network (deploy/glass_coins.toml) in five ways.
 # The validator sequences it (`sequencing`, [validator] block_time_ms); the
@@ -19,7 +19,7 @@
 # hand and no deploy reads or writes them.
 
 da = "mutinynet"
-# deploy/staging/fresh-network.py sets the scan start, marker and nonce for
+# deploy/staging/fresh-network.py sets the scan start and marker for
 # an explicit reset. The values here are for tests and local runs.
 # The height the node starts scanning at: a little below the DA chain's tip
 # at the deploy, so there is nothing to replay.
@@ -133,8 +133,7 @@ oembed = "http://127.0.0.1:9570/oembed"
 # takes coins paid to its quotes and the funded Mutinynet LND on the staging
 # host pays them on, or the coins are paid back. Its wallet and payout log are
 # kept under /var/lib (the unit's StateDirectory), since a refund is owed
-# from them across restarts. A deploy, which starts a new network, sets
-# both aside (deploy/staging/restart-node.sh). The operator installs the
+# from them across upgrades and restarts. A reset sets both aside (deploy/staging/restart-node.sh). The operator installs the
 # restricted macaroon and CA certificate locally.
 [lightning]
 addr = "127.0.0.1:9575"

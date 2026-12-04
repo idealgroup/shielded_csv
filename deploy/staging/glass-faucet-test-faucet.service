@@ -17,8 +17,8 @@ ExecStart=/opt/glass-faucet-test/glass faucet --config /opt/glass-faucet-test/gl
 RuntimeDirectory=glass-faucet-test-faucet
 RuntimeDirectoryMode=0700
 ExecStartPre=/usr/bin/find /run/glass-faucet-test-faucet -mindepth 1 -delete
-# Kept across restarts, writable under ProtectSystem=strict, until the next
-# deploy empties them with the rest of the old network (restart-node.sh):
+# Kept across upgrades and restarts, and writable under ProtectSystem=strict.
+# An explicit reset sets them aside (restart-node.sh).
 # - /var/lib/glass-faucet-test/faucet ([faucet] data_dir): the faucet's
 #   wallet, which the network's genesis deposit pays, made by the deploy
 #   before the node first starts, and its token secret and enrolment records.

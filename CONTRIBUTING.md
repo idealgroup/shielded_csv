@@ -256,9 +256,10 @@ of its coins.
 
 While the network has no users, a new network is the whole cost of such a
 change. Once it has users the network must not change, so such a change then
-needs a migration and cannot be deployed as a new network. Staging is not
-under this rule: every staging deploy starts a new network under a new DA
-marker.
+needs a migration and cannot be deployed as a new network. Staging checks
+upgrades against its independent network identity and requires an explicit
+`Deploy staging` dispatch with `reset_staging_network=true` to replace it
+under a fresh DA marker.
 
 Use memory DA for development (the default in
 [the example config](config/glass_coins.example.toml)).

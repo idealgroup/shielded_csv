@@ -649,15 +649,17 @@ token issuer stays the
 same in both modes, and neither mode uses browser minting for new wallets.
 
 To try a change on staging before it merges, dispatch `Deploy staging` by hand
-from its branch: `gh workflow run deploy-staging.yml --ref <branch>`. The run
-publishes that ref's browser app on dev-wallet and
-`dev-faucet.shieldedcsv.com` using the installed network configuration. Its
-backend services, ledger and wallets stay in place. Main's automatic staging
-call uses the same path.
+from its branch: `gh workflow run deploy-staging.yml --ref <branch>`. That
+ref upgrades dev-wallet, `dev-faucet.shieldedcsv.com` and their backend
+together when compatible with the installed staging network. Main's
+automatic staging call uses the same path.
 
 Main upgrades require the recorded network by default. To intentionally
 start a new main network, dispatch `Deploy` from `main` with
-`reset_network=true` and a new network identity.
+`reset_network=true` and a new network identity. The staging call still
+checks compatibility with staging's own installed identity. A main-only
+nonce change leaves staging's identity in place. A consensus-version
+change that also changes staging's identity requires its own explicit reset.
 
 If a candidate node fails after the installed faucet was stopped for its
 wallet check, the main installer tries to resume the previously healthy
@@ -827,9 +829,55 @@ installers must hold the same host lock and refuse changes while a recovery
 snapshot exists. The main deployment owns the transition from an older
 admin-off host. See [Caddy's admin documentation](https://caddyserver.com/docs/caddyfile/options#admin).
 
-**Staging.** [The reusable dev workflow](../.github/workflows/deploy-staging.yml) is called by main after a successful deployment and can run manually from a branch. The default path copies the installed public `network.json`, verifies the new browser wallet derives the installed network's identity, and publishes the browser app with rollback if the app fails to start. Node and faucet binaries, configuration, wallets and ledger stay in place. It is a network of its own whose configuration differs from the demo network's in four ways, all in [`deploy/staging/glass_coins.toml`](../deploy/staging/glass_coins.toml): the validator sequences it, the faucet runs a campaign with GitHub and X sign-ins, a bridge pays [withdrawals](../docs/wallet.md#withdrawals) on Mutinynet behind a post gate, and the faucet serves the names service for [tips to X handles](#tips-to-x-handles). The gate looks posts up at a stand-in for X the site serves under `/x-standin/` ([`x-standin.mjs`](../deploy/staging/x-standin.mjs)), which answers for posts made on its own page and asks X for any other, so a withdrawal can be tried without posting anywhere. [`network-json.py`](../deploy/staging/network-json.py) writes the app's `network.json` from that config: the staging origin, the sequencing mode, the validator and publisher keys the node runs with, the bridge's address as `withdraw` (the bridge's status names its key and the Lightning payout service, `[bridge] lightning` in that config), and `names` when `[names]` is enabled, read as [`node_config.py`](../deploy/node_config.py) reads the network settings: `enable = true` or `false`, and any other form stops the build rather than guess. The job runs on the runner labelled `chat-demo`, in the `staging` GitHub Environment, which holds `DEPLOY_HOST` (the site's host name), `DEPLOY_HOST_KEY` and `DEPLOY_SSH_KEY` and nothing else. The keys stay on the host, in `/etc/glass-faucet-test/node.env` (`GLASS_DA_SECRET`, `GLASS_VALIDATOR_SECRET`, `GLASS_BRIDGE_PAYOUT_SECRET`) and `/etc/glass-faucet-test/faucet.env` (the two OAuth client secrets), made there by hand; the job neither reads nor writes them, and the explicit network reset fails before installing anything on a host without them, without the `glass-faucet-test` user, or whose Caddyfile does not import `/etc/caddy/conf.d/*.caddy`, where the site ([`site.caddy`](../deploy/staging/site.caddy)) is installed as a file of its own and put back as it was if Caddy refuses it. An explicitly requested staging reset starts a new network. Before the app is built, [`fresh-network.py`](../deploy/staging/fresh-network.py) gives the config a DA marker no staging network has had and a scan start height six blocks below the tip Mutinynet reports; the marker is part of the network identity, so the app is built for that network alone. The marker is two bytes, since the publisher grinds a txid to it within a bounded number of tries, and two bytes are few enough for two deploys to share one: a wallet of the earlier network would then open on the later one's ledger, where its coins are not, with no word of a reset, the scan start height being no part of the identity. So the host keeps a record of every marker staging has had (`/var/lib/glass-faucet-test-deploy/network-markers`, one to a line, in a directory of root's own that no service writes and that is there before systemd has made the services' state directory); the job reads it over ssh and takes the first two bytes of the hash of the run's id and attempt that are not in it, are not a demo network's marker and are not one staging had before the record was kept (`d3a7`, `d3b6`); and before the job installs anything, [`reserve-marker.sh`](../deploy/staging/reserve-marker.sh) refuses a marker on the record, or adds the new one and syncs it. The order matters because the node unit is enabled: once a config is on the host, a reboot can start the network it names, so its marker is on the record first, and a deploy that fails later has only spent a marker. On the host, [`restart-node.sh`](../deploy/staging/restart-node.sh) stops the node, moves what the network before left in `/var/lib/glass-faucet-test` (the ledger with its signed-block log, queue and publication records, the courier's mailboxes and backups, the bridge's claim log and gate, and the names registries) to `previous-network` there, in place of the network before that, and starts the node on the emptied directories, where it has nothing to replay; if it does not serve within five minutes, the job fails. Every coin of the network before is gone. A browser wallet made on it shows "This wallet is from before a restart" and offers to save itself or start anew ([Storage](#storage)), a backup made on it is gone with the courier's data, and every account can earn withdrawal tokens again, the gate's key being new. During a reset the node installer sets the old faucet wallet aside and creates the new network's faucet wallet for its genesis deposit. The faucet's persistent wallet and enrolment records live under `/var/lib/glass-faucet-test/faucet`, so service and app restarts keep them. The payout service's directory cannot simply be emptied, so `restart-node.sh` sets its wallet and payout log aside as that service does it, and as that service's user, since the service can write the directory: moved to `wallet.bak-<seconds>` beside them, with the name written to `lightning.set-aside`, and synced, first. The service takes that record for a setting aside of its own that a stop cut short, makes a new wallet, starts its log at LND's latest payment and removes the record; on a directory simply emptied it would hold payouts back over the payments LND still lists. The wallets set aside at earlier deploys go to `previous-network`. The bridge refuses a store of another format, even an empty one, so its directory is named for the store format (`bridge-v5`); a format change points the config at a fresh directory and leaves the old stores in place. Between deploys the node unit does not restart on status 65, 66 or 78 (data it cannot resume, a log of another consensus version, a claim log its verifier cannot decide); the next deploy clears all three. The faucet also serves the [names service](#tips-to-x-handles) (`[names]`): `network.json` names it at `https://<faucet host>/faucet/names`, which the faucet host's `/faucet/*` route already reaches, its X sign-in uses the X callback the faucet's campaign already registers and comes back to the wallet's origin, and its registry and escrowed tips are kept across restarts in `/var/lib/glass-faucet-test/names`, which the faucet's unit keeps writable (`StateDirectory`), until the next deploy empties it with the rest of the old network: a tip escrowed there is a coin of that network. Changing the campaign's dates or amounts, the gate's epoch or a client id is a backend config change, outside the default browser deploy.
+**Staging.** The [reusable staging workflow](../.github/workflows/deploy-staging.yml)
+runs after a successful main deployment or by manual dispatch from a branch.
+Staging has its own validator, faucet campaign with GitHub and X sign-ins,
+courier, Mutinynet bridge and Lightning payout service. The bridge's post
+gate uses the [stand-in for X](../deploy/staging/x-standin.mjs) served under
+`/x-standin/`, so a withdrawal can be tried without posting to X. The
+faucet also serves the [names service](#tips-to-x-handles) under
+`https://<faucet host>/faucet/names`.
 
-To intentionally replace the staging network, dispatch `Deploy staging` with `reset_staging_network=true`. That job installs the backend and creates a new network. Normal previews and automatic calls preserve the current network. The checked-in `marker` and `scan_start_height` are for tests and local runs.
+A normal staging upgrade carries forward the installed marker, nonce, scan
+start height and genesis recipient. It checks that the candidate binary
+and browser wallet derive the installed staging identity, that the genesis
+amount and configured data paths match, and that the candidate can open
+the existing faucet and Lightning wallets. The node must resume its ledger
+checkpoint. The binary, app, config, units and Caddy routing are installed
+as one release. The installer checks the local services and attempts to
+restore the previous release if activation fails. The ledger, courier
+mailboxes and backups, bridge claims and gate, faucet wallet and enrolments,
+Lightning wallet and payout log, and names registry and escrow survive
+normal upgrades and service restarts. An incompatible identity or store
+fails the deployment. Campaign settings and client IDs can change in a
+normal release when the stored state remains compatible.
+
+[The app's network.json generator](../deploy/staging/network-json.py)
+uses the prepared node config for the network settings and public service
+URLs. The workflow runs on the `chat-demo` runner in the `staging` GitHub
+Environment, which supplies `DEPLOY_HOST`, `DEPLOY_HOST_KEY` and
+`DEPLOY_SSH_KEY`. The host keeps the node and OAuth secrets in
+`/etc/glass-faucet-test/node.env` and `/etc/glass-faucet-test/faucet.env`.
+The workflow expects the `glass-faucet-test` user and a Caddyfile that
+imports `/etc/caddy/conf.d/*.caddy`.
+
+To intentionally replace staging, dispatch `Deploy staging` with
+`reset_staging_network=true`. [The reset script](../deploy/staging/fresh-network.py)
+chooses an unused two-byte DA marker and a scan start height six blocks
+below Mutinynet's reported tip. [The host reserves the marker](../deploy/staging/reserve-marker.sh)
+in `/var/lib/glass-faucet-test-deploy/network-markers` before installing
+the config, so a later reset cannot reuse the old network identity.
+[The node restart script](../deploy/staging/restart-node.sh) sets the
+previous network's state aside under
+`/var/lib/glass-faucet-test/previous-network`. It creates a new faucet wallet
+and funds it with the new network's genesis deposit. The payout service's
+old wallet and payout log are set aside with a durable marker so the new
+wallet takes up LND's history at its latest payment. The names registry and
+escrow, bridge claims and post gate, and courier mailboxes and backups belong
+to the old network. The next reset replaces the previous-network archive.
+Browser wallets recognize the old identity and offer to save themselves
+or start anew. The checked-in marker and scan start height are for tests
+and local runs.
 
 **The validator-sequenced network.** On the `validator-demo` branch, [the deploy workflow](../.github/workflows/deploy-l2.yml) is a second workflow beside main's: a standalone demo of validator sequencing, triggered only by that branch (and by hand), running in the `l2-demo` GitHub Environment and rolling out only a second network beside the first on the same host. It never installs or restarts the first network's node, app, faucet, config or data, and only adds the site import to `/etc/caddy/Caddyfile` if absent, so a push to that branch cannot change the web wallet main deploys. It installs: a second node ([`deploy/glass_coins_l2.toml`](../deploy/glass_coins_l2.toml), [`glasscoins-node-l2.service`](../deploy/glasscoins-node-l2.service), the binary as `/usr/local/bin/glass-l2`) running `sequencing = "validator"` with a two-second block time, its own data directory under `/var/lib/glasscoins/node-l2`, its own DA marker and its services on `127.0.0.2:9280`–`9330` (a loopback address of its own, so the other nodes on the host, all on `127.0.0.1`, cannot take its ports; the job refuses to install while any of them is held by another process); a build of this app with a `network.json` of its own (`"sequencing": "validator"`, that network's DA marker, its validator and publisher keys, every endpoint under `https://<host>:8443`), served by a second `server.js` on `127.0.0.2:3001` ([`glasscoins-app-l2.service`](../deploy/glasscoins-app-l2.service), its own metrics file under `/var/lib/glasscoins/app-l2`, no faucet: new wallets mint their starting coins in the browser); and Caddy's site for both on port 8443 of the same address ([`deploy/l2.caddy`](../deploy/l2.caddy)), installed as `/etc/caddy/sites/l2.caddy`. That site shares the first site's certificate (the ACME challenges still run on 80 and 443), and the host's firewall has to let 8443 in.
 
@@ -953,8 +1001,9 @@ its receipts and signed roots still verify under those keys
 ([status](../docs/status.md)). The job page shows a warning when this
 happens. Courier
 data stays. The demo's backups
-are removed after seven days by the prune job. Staging starts a new network
-on every deploy instead, and keeps only the one before (above).
+are removed after seven days by the prune job. Staging also preserves its
+ledger across routine upgrades. An explicit staging reset keeps the previous
+network's state until the next reset.
 
 The L2 app archive includes the runtime's local modules, including
 `create-handler.js`. Its package regression executes the workflow's tar recipe,

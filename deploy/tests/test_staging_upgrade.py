@@ -1,0 +1,228 @@
+"""Exercise a staged release without contacting staging or the DA chain."""
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+
+from deploy_test_support import ROOT, workflow_step
+
+WORKFLOW = 'deploy-staging.yml'
+STAGING = ROOT / 'deploy/staging'
+NETWORK = 'ab' * 32
+ADDRESS = 'cd' * 32
+OLD_MARKER = '8bf6'
+OLD_NONCE = 'ef' * 32
+UNIT_FILES = [path.name for path in STAGING.glob('*.service')] + ['glass-faucet-test-ip-intel.timer']
+
+
+class StagingUpgrade(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
+        self.install, self.stage, self.units, self.caddy, self.bin, self.data = [
+            self.base / name for name in ('install', 'stage', 'units', 'caddy', 'bin', 'data')]
+        self.calls = self.base / 'calls'
+        self.permit = self.install / 'first-start'
+        self.installed = self.install / 'glass_coins.toml'
+        self.candidate = self.stage / 'glass_coins.toml'
+        self.site = self.caddy / 'conf.d/faucet-test.caddy'
+        for directory in [self.install / 'app/dist', self.stage, self.units, self.site.parent, self.bin]:
+            directory.mkdir(parents=True)
+        (self.caddy / 'Caddyfile').write_text('import /etc/caddy/conf.d/*.caddy\n')
+        self.site.write_text('old site')
+        (self.install / 'app/dist/index.html').write_text('old app')
+        (self.install / 'app/dist/network.json').write_text('old network JSON')
+        (self.install / 'x-standin.mjs').write_text('old stand-in')
+        for unit in UNIT_FILES:
+            (self.units / unit).write_text(f'old {unit}')
+            (self.stage / unit).write_text(f'new {unit}')
+        (self.stage / 'site.caddy').write_text('new site')
+        (self.stage / 'x-standin.mjs').write_text('new stand-in')
+        self.config = (STAGING / 'glass_coins.toml').read_text().replace('/var/lib/glass-faucet-test/', f'{self.data}/')
+        installed = re.sub(r'(?m)^nonce = ".*"$', f'nonce = "{OLD_NONCE}"', self.config)
+        installed = installed.replace('d3b6', OLD_MARKER).replace('3599933', '3633993')
+        self.installed.write_text(installed.replace('FAUCET_ADDRESS', ADDRESS))
+        (self.stage / 'staging-network-id').write_text(NETWORK + '\n')
+        digest = hashlib.sha256(self.installed.read_bytes()).hexdigest()
+        (self.stage / 'staging-config.sha256').write_text(f'{digest}  -\n')
+
+        self.durable = {
+            'node-v12/archive/state.bin': 'checkpoint',
+            'node-v12/courier/messages': 'message',
+            'bridge-v6/claims': 'claims',
+            'faucet/wallet/wallet.bin': ADDRESS,
+            'names/registry': 'names',
+            'lightning/wallet/wallet.bin': 'payout wallet',
+            'lightning/wallet/payouts.jsonl': 'payouts',
+        }
+        for relative, content in self.durable.items():
+            path = self.data / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        self.stub(self.install / 'glass', 'old')
+        self.stub(self.stage / 'glass', 'new')
+        self.write_stub('systemctl', '''
+echo "systemctl $*" >> "$CALLS"
+if [[ $1 == start && $2 == glass-faucet-test-node && ${BAD_NODE:-0} == 1 ]] &&
+   grep -q 'BUILD=new' "$INSTALL/glass"; then exit 1; fi
+if [[ $1 == stop && $2 == glass-faucet-test-faucet ]]; then touch "$CALLS.unlocked"; fi
+if [[ $1 == start && $2 == glass-faucet-test-faucet ]]; then rm -f "$CALLS.unlocked"; fi
+exit 0
+''')
+        self.write_stub('curl', '''
+if [[ ${!#} == */network.json ]]; then
+  cp "$INSTALL/app/dist/network.json" "$5"
+fi
+''')
+        self.write_stub('caddy', '''
+echo "caddy $*" >> "$CALLS"
+if [[ ${BAD_CADDY:-0} == 1 ]] && grep -q 'new site' "$SITE"; then exit 1; fi
+''')
+        self.write_stub('sleep', ':')
+        self.write_stub('journalctl', ':')
+
+    def write_stub(self, name, body):
+        path = self.bin / name
+        path.write_text('#!/bin/bash\nset -euo pipefail\n' + body)
+        path.chmod(0o755)
+
+    def stub(self, path, build):
+        path.write_text(f'#!/bin/bash\nset -euo pipefail\nBUILD={build}\n' + '''
+if [[ ${!#} == network ]]; then
+  if [[ $BUILD == new && ${NEW_CONSENSUS:-0} == 1 ]]; then
+    printf '%064d\n' 2
+  else
+    printf '%s\n' "$NETWORK"
+  fi
+elif [[ ${!#} == address ]]; then
+  [[ -f "$CALLS.unlocked" ]]
+  echo "verify faucet $BUILD" >> "$CALLS"
+  [[ $BUILD != new || ${BAD_WALLET:-0} != 1 ]]
+  cat "$DATA/faucet/wallet/wallet.bin"
+else
+  [[ ${!#} == balance && -f "$CALLS.unlocked" ]]
+  echo "verify lightning $BUILD" >> "$CALLS"
+  [[ $BUILD != new || ${BAD_LIGHTNING:-0} != 1 ]]
+fi
+''')
+        path.chmod(0o755)
+
+    def prepare(self, config):
+        self.candidate.write_text(config)
+        return subprocess.run([sys.executable, str(STAGING / 'preserve-network.py'),
+                               str(self.installed), str(self.candidate)], text=True, capture_output=True)
+
+    def upgrade(self, **changes):
+        result = self.prepare(self.config.replace('mailbox_cap = 64', 'mailbox_cap = 96'))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.candidate.write_text(self.candidate.read_text().replace(
+            '/run/glass-faucet-test-node/first-start', str(self.permit)))
+        dist = self.base / 'dist'
+        dist.mkdir()
+        (dist / 'index.html').write_text('new app')
+        (dist / 'network.json').write_text('new network JSON')
+        with tarfile.open(self.stage / 'app-staging.tar.gz', 'w:gz') as archive:
+            archive.add(dist, arcname='dist')
+        env = {**os.environ, 'INSTALL': str(self.install), 'CALLS': str(self.calls), 'NETWORK': NETWORK,
+               'DATA': str(self.data), 'SITE': str(self.site), 'PATH': f'{self.bin}{os.pathsep}{os.environ["PATH"]}',
+               **changes}
+        result = subprocess.run(['bash', str(STAGING / 'upgrade.sh'), str(self.stage), str(self.install),
+                                 str(self.units), str(self.caddy), env['USER'], str(self.permit), str(self.bin / 'caddy')],
+                                text=True, capture_output=True, env=env, timeout=15)
+        self.assertEqual({str(path.relative_to(self.data)): path.read_text()
+                          for path in self.data.rglob('*') if path.is_file()}, self.durable)
+        self.assertFalse(list(self.install.glob('.release.*')), result.stderr)
+        return result
+
+    def test_same_network_updates_backend_routing_and_app_together(self):
+        result = self.upgrade()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('BUILD=new', (self.install / 'glass').read_text())
+        self.assertIn('mailbox_cap = 96', self.installed.read_text())
+        self.assertIn(f'marker = "{OLD_MARKER}"', self.installed.read_text())
+        self.assertIn(f'nonce = "{OLD_NONCE}"', self.installed.read_text())
+        self.assertIn('scan_start_height = 3633993', self.installed.read_text())
+        self.assertIn(f'recipient = "{ADDRESS}"', self.installed.read_text())
+        self.assertTrue(all((self.units / unit).read_text() == f'new {unit}' for unit in UNIT_FILES))
+        self.assertEqual(self.site.read_text(), 'new site')
+        self.assertEqual((self.install / 'app/dist/index.html').read_text(), 'new app')
+        calls = self.calls.read_text().splitlines()
+        self.assertLess(calls.index('verify faucet new'), calls.index('systemctl start glass-faucet-test-node'))
+        self.assertIn('systemctl start glass-faucet-test-faucet glass-faucet-test-lightning', calls)
+        self.assertFalse(self.permit.exists())
+
+    def test_consensus_change_requires_a_separate_staging_reset(self):
+        result = self.upgrade(NEW_CONSENSUS='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('reset_staging_network=true', result.stderr)
+        self.assertFalse(self.calls.exists())
+        self.assert_installed_release()
+
+    def test_stale_config_snapshot_is_refused_before_services_stop(self):
+        self.installed.write_text(self.installed.read_text() + '\n# local edit\n')
+        result = self.upgrade()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('changed during the build', result.stderr)
+        self.assertFalse(self.calls.exists())
+        self.assert_installed_release()
+
+    def test_changed_data_paths_and_genesis_amount_require_operator_action(self):
+        for old, new in [('bridge-v6', 'bridge-v7'), ('4000000', '5000000')]:
+            with self.subTest(setting=old):
+                result = self.prepare(self.config.replace(old, new))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('reset_staging_network=true', result.stderr)
+        self.assertFalse(self.calls.exists())
+
+    def assert_installed_release(self):
+        self.assertIn('BUILD=old', (self.install / 'glass').read_text())
+        self.assertIn('mailbox_cap = 64', self.installed.read_text())
+        self.assertEqual((self.install / 'app/dist/index.html').read_text(), 'old app')
+        self.assertEqual(self.site.read_text(), 'old site')
+        self.assertTrue(all((self.units / unit).read_text() == f'old {unit}' for unit in UNIT_FILES))
+
+    def test_failed_candidate_wallet_resumes_the_installed_payout_services(self):
+        result = self.upgrade(BAD_LIGHTNING='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Could not open the existing staging Lightning wallet', result.stderr)
+        self.assertIn('verify faucet old', self.calls.read_text())
+        self.assertNotIn('systemctl start glass-faucet-test-node', self.calls.read_text())
+        self.assert_installed_release()
+
+    def test_failed_node_restart_restores_the_backend_and_app_as_a_set(self):
+        result = self.upgrade(BAD_NODE='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('previous staging release is serving again', result.stderr)
+        self.assertEqual(self.calls.read_text().count('systemctl start glass-faucet-test-node\n'), 2)
+        self.assert_installed_release()
+
+    def test_main_reset_does_not_authorize_staging_reset(self):
+        main = (ROOT / '.github/workflows/deploy.yml').read_text().split('  deploy-dev:\n', 1)[1]
+        self.assertNotIn('reset_network', main)
+        self.assertNotIn('reset_staging_network', main)
+        source = (ROOT / '.github/workflows' / WORKFLOW).read_text()
+        self.assertIn('  workflow_call:\n  workflow_dispatch:\n', source)
+        conditions = dict(re.findall(r'(?m)^      - name: (.*)\n        if: (.*)$', source))
+        for step in ["Choose this deploy's network", 'Install and restart the node']:
+            self.assertEqual(conditions[step],
+                             "github.event_name == 'workflow_dispatch' && inputs.reset_staging_network == true")
+        for step in ['Read the installed staging network', 'Upgrade the installed staging network']:
+            self.assertEqual(conditions[step],
+                             "github.event_name != 'workflow_dispatch' || inputs.reset_staging_network != true")
+        for step in ['Build the staging binary', 'Build the web app', 'Verify the candidate staging identity',
+                     'Copy the binary, config, units, app and Caddy site']:
+            self.assertNotIn(step, conditions)
+        self.assertIn('target/release/glass', workflow_step('Copy the binary, config, units, app and Caddy site', WORKFLOW))
+        guard = workflow_step('Verify the candidate staging identity', WORKFLOW)
+        self.assertIn('GlassWallet.network_id(network) !== process.argv[2]', guard)
+        self.assertIn('"$candidate" != "$(cat "$RUNNER_TEMP/staging-network-id")"', guard)
+
+
+if __name__ == '__main__':
+    unittest.main()

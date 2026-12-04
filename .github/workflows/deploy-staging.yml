@@ -1,8 +1,8 @@
 # Called by deploy.yml after main succeeds. By default, including on manual
-# dispatch, the workflow publishes the selected ref's web app against the
-# installed staging network. The app uses the site's existing network.json.
-# Its compiled wallet must derive the same network identity as the installed
-# binary. The node, faucet, other backend services and their data stay in place.
+# dispatch, the selected ref upgrades the backend and web app together on
+# staging's own network. The new binary and browser wallet must derive the
+# installed identity from the prepared config. An incompatible identity or
+# store needs a deliberate staging reset. Main's reset input never grants one.
 #
 # A manual dispatch with reset_staging_network=true installs the binaries, app,
 # config, units and Caddy site from deploy/staging and starts a fresh network.
@@ -98,8 +98,7 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Build the staging binary for a new network
-        if: github.event_name == 'workflow_dispatch' && inputs.reset_staging_network == true
+      - name: Build the staging binary
         run: cargo build --release -p glass-cli
 
       - name: Build the browser wallet
@@ -154,36 +153,43 @@ jobs:
             "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$tip" "$RUNNER_TEMP/staging-markers" \
             deploy/glass_coins.toml deploy/glass_coins_l2.toml
 
-      # The app for this network: its network.json names the staging origin
-      # and pins the keys, consensus windows, sequencing mode and DA marker
-      # from the node config it deploys.
-      - name: Build the web app
-        if: github.event_name == 'workflow_dispatch' && inputs.reset_staging_network == true
-        env:
-          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
-        run: |
-          python3 deploy/staging/network-json.py "$DEPLOY_HOST" "$FAUCET_HOST" deploy/staging/glass_coins.toml web/client/network.json
-          cd web
-          sed -i -e "s#DEPLOY_HOST#$DEPLOY_HOST#g" -e "s#FAUCET_HOST#$FAUCET_HOST#g" \
-            ../deploy/staging/glass_coins.toml ../deploy/staging/site.caddy
-
       - name: Read the installed staging network
         if: github.event_name != 'workflow_dispatch' || inputs.reset_staging_network != true
         run: |
+          umask 077
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy \
-            'cat /opt/glass-faucet-test/app/dist/network.json' > web/client/network.json
+            'cat /opt/glass-faucet-test/glass_coins.toml' > "$RUNNER_TEMP/staging-installed.toml"
+          sha256sum < "$RUNNER_TEMP/staging-installed.toml" > "$RUNNER_TEMP/staging-config.sha256"
           ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy \
             '/opt/glass-faucet-test/glass faucet --config /opt/glass-faucet-test/glass_coins.toml network' \
             > "$RUNNER_TEMP/staging-network-id"
-          node --input-type=module - "$RUNNER_TEMP/staging-network-id" <<'NODE'
+          python3 deploy/staging/preserve-network.py "$RUNNER_TEMP/staging-installed.toml" deploy/staging/glass_coins.toml
+
+      - name: Build the web app
+        env:
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+        run: |
+          sed -i -e "s#DEPLOY_HOST#$DEPLOY_HOST#g" -e "s#FAUCET_HOST#$FAUCET_HOST#g" \
+            deploy/staging/glass_coins.toml deploy/staging/site.caddy
+          python3 deploy/staging/network-json.py "$DEPLOY_HOST" "$FAUCET_HOST" deploy/staging/glass_coins.toml web/client/network.json
+
+      - name: Verify the candidate staging identity
+        env:
+          RESET_STAGING: ${{ github.event_name == 'workflow_dispatch' && inputs.reset_staging_network && 'true' || 'false' }}
+        run: |
+          candidate=$(target/release/glass faucet --config deploy/staging/glass_coins.toml network)
+          if [ "$RESET_STAGING" = false ] && [ "$candidate" != "$(cat "$RUNNER_TEMP/staging-network-id")" ]; then
+            echo "::error::This build changes staging's network identity. For an intentional new network, dispatch Deploy staging with reset_staging_network=true."
+            exit 1
+          fi
+          node --input-type=module - "$candidate" <<'NODE'
           import { readFile } from 'node:fs/promises';
           import init, { GlassWallet } from './web/client/pkg/glass_wallet.js';
 
-          const installedNetwork = (await readFile(process.argv[2], 'utf8')).trim();
           const network = JSON.parse(await readFile('web/client/network.json', 'utf8'));
           await init({ module_or_path: await readFile('web/client/pkg/glass_wallet_bg.wasm') });
-          if (GlassWallet.network_id(network) !== installedNetwork) {
-            throw new Error('The browser wallet is incompatible with the installed staging network.');
+          if (GlassWallet.network_id(network) !== process.argv[2]) {
+            throw new Error('The staging browser wallet and backend derive different network identities.');
           }
           NODE
 
@@ -195,23 +201,13 @@ jobs:
           npm prune --omit=dev
           tar czf ../app-staging.tar.gz dist server.js create-handler.js derive-pool.js derive-worker.js ip-intel.js ip-intel-update.mjs client/src/argon2-key.js package.json package-lock.json node_modules
 
-      - name: Install the app on the existing network
-        if: github.event_name != 'workflow_dispatch' || inputs.reset_staging_network != true
-        run: |
-          stage=$(ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mktemp -d /tmp/glass-staging-web.XXXXXXXXXX')
-          [[ "$stage" =~ ^/tmp/glass-staging-web\.[a-zA-Z0-9]+$ ]]
-          echo "STAGE=$stage" >> "$GITHUB_ENV"
-          scp -F "$RUNNER_TEMP/deploy-ssh/config" app-staging.tar.gz deploy/staging/install-web.sh \
-            "$RUNNER_TEMP/staging-network-id" "deploy:$stage/"
-          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy "bash '$stage/install-web.sh' '$stage'"
-
       # Everything the host installs is copied into a directory `mktemp -d`
       # makes there (0700, root's), so that no other account on the host can
       # place or swap a file between the copy and the install.
       - name: Copy the binary, config, units, app and Caddy site
-        if: github.event_name == 'workflow_dispatch' && inputs.reset_staging_network == true
         run: |
-          stage=$(ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mktemp -d')
+          stage=$(ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mktemp -d /tmp/glass-staging.XXXXXXXXXX')
+          [[ "$stage" =~ ^/tmp/glass-staging\.[a-zA-Z0-9]+$ ]]
           echo "STAGE=$stage" >> "$GITHUB_ENV"
           scp -F "$RUNNER_TEMP/deploy-ssh/config" \
             target/release/glass app-staging.tar.gz \
@@ -220,8 +216,15 @@ jobs:
             deploy/staging/glass-faucet-test-app.service deploy/staging/glass-faucet-test-xstandin.service \
             deploy/staging/glass-faucet-test-lightning.service \
             deploy/staging/glass-faucet-test-ip-intel.service deploy/staging/glass-faucet-test-ip-intel.timer \
-            deploy/staging/reserve-marker.sh deploy/staging/restart-node.sh \
+            deploy/staging/reserve-marker.sh deploy/staging/restart-node.sh deploy/staging/upgrade.sh \
             "deploy:$stage/"
+
+      - name: Upgrade the installed staging network
+        if: github.event_name != 'workflow_dispatch' || inputs.reset_staging_network != true
+        run: |
+          scp -F "$RUNNER_TEMP/deploy-ssh/config" "$RUNNER_TEMP/staging-network-id" \
+            "$RUNNER_TEMP/staging-config.sha256" "deploy:$STAGE/"
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy "bash '$STAGE/upgrade.sh' '$STAGE'"
 
       # Remote shell payloads travel over literal stdin, so nothing in them
       # is expanded on the runner.
@@ -399,4 +402,6 @@ jobs:
       # ... and the runner keeps no copy of the deploy key.
       - name: Remove the ssh key and config
         if: always()
-        run: rm -rf "$RUNNER_TEMP/deploy-ssh"
+        run: |
+          rm -rf "$RUNNER_TEMP/deploy-ssh"
+          rm -f "$RUNNER_TEMP/staging-installed.toml" "$RUNNER_TEMP/staging-config.sha256" "$RUNNER_TEMP/staging-network-id"

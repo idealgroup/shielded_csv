@@ -349,11 +349,8 @@ class DeployAutomation(unittest.TestCase):
                 (root / 'deploy/staging' / name).write_text((STAGING_DIR / name).read_text())
             (root / 'deploy/node_config.py').write_text((ROOT / 'deploy/node_config.py').read_text())
             (root / 'web/client/network.json').write_text((ROOT / 'web/client/network.json').read_text())
-            result = subprocess.run(['bash', '-c', build.replace('python3 ', f'{sys.executable} ', 1)],
-                                    cwd=root, env=env, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            result = subprocess.run(['bash', '-c', bsd(sed)], cwd=root / 'web', env=env,
-                                    capture_output=True, text=True)
+            script = bsd(sed) + '\n' + build.replace('python3 ', f'{sys.executable} ', 1)
+            result = subprocess.run(['bash', '-e', '-c', script], cwd=root, env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             network = json.loads((root / 'web/client/network.json').read_text())
             caddy = (root / 'deploy/staging/site.caddy').read_text()

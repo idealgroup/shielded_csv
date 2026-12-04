@@ -320,7 +320,7 @@ class StagingSite(unittest.TestCase):
         for name in ['node', 'faucet', 'lightning']:
             unit = (STAGING / f'glass-faucet-test-{name}.service').read_text()
             self.assertIn(f'glass {name} --config /opt/glass-faucet-test/glass_coins.toml', unit)
-        self.assertIn('RestartPreventExitStatus=65 66 78\n', (STAGING / 'glass-faucet-test-node.service').read_text())
+        self.assertIn('RestartPreventExitStatus=65 66 77 78\n', (STAGING / 'glass-faucet-test-node.service').read_text())
 
     # What a network leaves on the host, by the section of the config whose
     # data_dir holds it.
@@ -398,7 +398,7 @@ class StagingSite(unittest.TestCase):
         self.assertNotIn('ExecMainStatus', step)
         self.assertNotIn('rm -rf /var/lib', step)
 
-    def test_every_deploy_sets_the_network_before_aside_and_starts_empty(self):
+    def test_explicit_reset_sets_the_network_before_aside_and_starts_empty(self):
         with tempfile.TemporaryDirectory() as temporary:
             host, data, result = self.restart(Path(temporary) / 'first')
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -814,10 +814,10 @@ class StagingSite(unittest.TestCase):
         self.assertEqual(order, sorted(order))
 
     def test_every_node_unit_leaves_statuses_65_and_66_to_its_deploy(self):
-        for unit in [STAGING / 'glass-faucet-test-node.service', ROOT / 'deploy/glasscoins-node-l2.service']:
-            self.assertIn('RestartPreventExitStatus=65 66 78\n', unit.read_text(), unit.name)
-        # The L1 demo's node, the one with a start permit, also stops on 77.
-        self.assertIn('RestartPreventExitStatus=65 66 77 78\n', (ROOT / 'deploy/glasscoins-node.service').read_text())
+        l2_unit = ROOT / 'deploy/glasscoins-node-l2.service'
+        self.assertIn('RestartPreventExitStatus=65 66 78\n', l2_unit.read_text())
+        for unit in [STAGING / 'glass-faucet-test-node.service', ROOT / 'deploy/glasscoins-node.service']:
+            self.assertIn('RestartPreventExitStatus=65 66 77 78\n', unit.read_text(), unit.name)
         # The L1 demo fails its deploy for either, with the data in place
         # (deploy/tests/test_main_node.py).
         restart = workflow_step('Install and restart the node', 'deploy.yml')
