@@ -64,7 +64,7 @@ use crate::{
     CoinCode, Direction, LightningDestination, LightningPayment, LightningState, SentCoin, Status,
     Transfer, Wallet, WalletError, Withdrawal, WithdrawalOutcome,
 };
-pub use contacts::{IntroducedRequest, Introduction};
+pub use contacts::{IntroducedRequest, Introduction, RemovedContact};
 use glass_core::account::BalanceError;
 use glass_core::backup::backup_digest;
 use glass_core::claim::coin::{CoinHandoff, PendingCoin};
@@ -1030,6 +1030,12 @@ pub enum Error {
     NoCourier,
     /// No contact with this id.
     NoSuchContact(ContactId),
+    /// The contact was not removed: an open request sent to it could not be
+    /// cancelled first, for `cause`.
+    ContactNotRemoved {
+        id: ContactId,
+        cause: Box<Error>,
+    },
     /// The contact has not accepted this wallet's introduction yet, so only
     /// its public card is known, which takes introductions alone.
     ContactPending(ContactId),
@@ -1359,6 +1365,11 @@ impl std::fmt::Display for Error {
                 "the contact's request names no courier to send a request through"
             ),
             Error::NoSuchContact(id) => write!(f, "no contact {id}"),
+            Error::ContactNotRemoved { id, cause } => write!(
+                f,
+                "contact {id} was not removed: a request sent to it could not be cancelled \
+                 ({cause}); try again"
+            ),
             Error::ContactPending(id) => write!(
                 f,
                 "contact {id} has not accepted the introduction yet; wait for it"
@@ -2389,7 +2400,9 @@ impl<P: AccountProver> WalletService<P> {
     /// The mailbox of each address this wallet has issued, which it pulls,
     /// with its blind index, grouped by the courier it is collected at: the
     /// wallet's own, or the one the cards and requests kept for contacts name,
-    /// and for a contact also the one its last card told it, and every
+    /// and for a contact also the one its last card told it; for a mailbox
+    /// kept for a removed contact, only the couriers its record keeps for
+    /// that mailbox, whatever courier the wallet moves to later; and every
     /// collection courier. The cards kept for contacts come first, so that a
     /// contact update is applied before the messages sealed under the card it
     /// brings.
@@ -2406,36 +2419,7 @@ impl<P: AccountProver> WalletService<P> {
             match contacts.role(index) {
                 Role::Contact(id) => {
                     if let Some(contact) = contacts.get(id) {
-                        // Where the contact was last told to post, and where
-                        // the cards name now if that has changed since.
-                        couriers.extend(contact.told.as_deref());
-                        let now = contact.courier.as_deref().or(shared);
-                        couriers.extend(now.filter(|now| !couriers.contains(now)));
-                        if let Some(rotation) = &contact.pending_rotation {
-                            for courier in &rotation.couriers {
-                                if !couriers.contains(&courier.as_str()) {
-                                    couriers.push(courier);
-                                }
-                            }
-                        }
-                        // A request's address also where the request names,
-                        // whatever came of it, since a payment to it may be
-                        // in flight there; and while the contact is pending,
-                        // this wallet's card for it where each request sent
-                        // in an introduction names, since the acceptance is
-                        // posted there. Whatever courier is set since.
-                        let card = contact.pending && contact.mine.contains(&index);
-                        for sent in contact
-                            .requests
-                            .iter()
-                            .filter(|sent| card || sent.index == index)
-                        {
-                            if let Some(courier) = sent.request.0.courier.as_deref()
-                                && !couriers.contains(&courier)
-                            {
-                                couriers.push(courier);
-                            }
-                        }
+                        couriers = contact.couriers(shared, index);
                     }
                 }
                 // A card given with a payment is collected at the courier it
@@ -2445,7 +2429,10 @@ impl<P: AccountProver> WalletService<P> {
                     Some(given) => couriers.push(given),
                     None => couriers.extend(shared),
                 },
-                Role::Other => couriers.extend(default),
+                Role::Other => match contacts.removed_couriers(index) {
+                    Some(kept) => couriers.extend(kept.iter().map(String::as_str)),
+                    None => couriers.extend(default),
+                },
             }
             // Where an entry of a request still open was found in this
             // mailbox, whatever the mailbox is now (a retired public card,
@@ -2826,7 +2813,8 @@ impl<P: AccountProver> WalletService<P> {
     /// The requests contacts sent this wallet, one record for each request
     /// and contact, oldest first, with how each stands: open, paid,
     /// dismissed or cancelled by the contact. Every open one is kept, and
-    /// the newest 100 settled.
+    /// the newest 100 settled. A removed contact's stay, under its id
+    /// ([`crate::contacts::Contacts::is_removed`]), none of them open.
     pub fn received_requests(&self) -> &[ReceivedRequest] {
         self.wallet.contacts().received()
     }
@@ -6029,9 +6017,12 @@ impl<P: AccountProver> WalletService<P> {
     /// A backup that is an earlier state of this wallet is replaced only
     /// once this wallet has taken over what of it is not otherwise kept
     /// ([`Self::take_over`]): its pending coins that carry a note, its kept
-    /// proofs, and the states of its Lightning payments that are further
-    /// along there. That change is saved first, and the backup uploaded is
-    /// the one of the merged state.
+    /// proofs, the states of its Lightning payments that are further along
+    /// there, and the routes of contacts removed here. That change is saved
+    /// first, and the backup uploaded is the one of the merged state. The
+    /// backup is read even when this session uploaded it last if a contact
+    /// was removed since ([`Self::remove_contact`]): the routes it collects
+    /// that contact's mailboxes at are in no other place.
     pub async fn back_up(&mut self) -> Result<(), Error> {
         let Some(url) = self.network.backup.clone() else {
             return Ok(());
@@ -6133,8 +6124,15 @@ impl<P: AccountProver> WalletService<P> {
     /// it over again. A Lightning payment both hold that is further along
     /// there takes that state ([`take_over_lightning`]): `precedes` does not
     /// compare payment states, so a copy that never learnt a payment was paid
-    /// would otherwise replace the only backup of its preimage. True if
-    /// anything was taken.
+    /// would otherwise replace the only backup of its preimage. A contact
+    /// removed here takes over the routes theirs collects its mailboxes at
+    /// ([`Wallet::take_over_removed_routes`]), each for the mailboxes theirs
+    /// collects there alone, so a mailbox issued later is never shown to a
+    /// courier it was not advertised at: `precedes` does not compare
+    /// them, since no copy can tell from its own state that it knew every
+    /// route another copy told the contact, so the removing copy would
+    /// otherwise stop collecting where the contact was last told to post.
+    /// True if anything was taken.
     async fn take_over(&mut self, theirs: Box<Wallet<P>>) -> Result<bool, Error> {
         let before = self.wallet.clone();
         let mut taken = false;
@@ -6163,6 +6161,9 @@ impl<P: AccountProver> WalletService<P> {
         for payment in theirs.lightning_payments() {
             taken |= take_over_lightning(&mut self.wallet, payment);
         }
+        taken |= self
+            .wallet
+            .take_over_removed_routes(&theirs, self.network.courier.as_deref());
         if taken {
             self.persist_or_restore(before).await?;
         }
@@ -10136,6 +10137,82 @@ mod tests {
             ReqwestTransport::shared(),
             Box::new(MemoryStorage::new()),
         )
+    }
+
+    #[tokio::test]
+    async fn removing_a_contact_keeps_each_mailbox_at_its_own_couriers() {
+        let mut alice = service();
+        let mut bob = service();
+        let default = "https://default.test";
+        let card_courier = "https://card.test";
+        let request_courier = "https://request.test";
+        alice.set_courier(Some(default.into())).unwrap();
+        let bob_card = bob.public_card().await.unwrap();
+        let card = alice.wallet.addresses_issued();
+        alice.wallet.new_address();
+        let request = alice.wallet.addresses_issued();
+        alice.wallet.new_address();
+        let ask = alice
+            .wallet
+            .signed_request(
+                alice.network.chain,
+                request,
+                Some(request_courier.into()),
+                None,
+                None,
+            )
+            .unwrap();
+        let id = alice.wallet.contacts_mut().add(
+            "Bob".into(),
+            bob_card,
+            card,
+            false,
+            0,
+            Some(card_courier.into()),
+        );
+        let contact = alice.wallet.contacts_mut().get_mut(id).unwrap();
+        contact.courier = Some(card_courier.into());
+        contact.requests.push(SentRequest {
+            index: request,
+            request: Card(ask),
+            created_at: 0,
+            state: RequestState::Cancelled,
+            changed_at: 0,
+        });
+
+        let routes = |wallet: &WalletService, index| {
+            wallet
+                .mailboxes(wallet.network.courier.as_deref())
+                .into_iter()
+                .filter_map(|(courier, mailboxes)| {
+                    mailboxes
+                        .iter()
+                        .any(|(i, _)| *i == index)
+                        .then_some(courier)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(routes(&alice, card), [card_courier]);
+        assert_eq!(routes(&alice, request), [card_courier, request_courier]);
+
+        alice.remove_contact(id).await.unwrap();
+        assert_eq!(routes(&alice, card), [card_courier]);
+        assert_eq!(routes(&alice, request), [card_courier, request_courier]);
+
+        alice.set_courier(None).unwrap();
+        let unrouted = alice.wallet.addresses_issued();
+        alice.wallet.new_address();
+        let id = alice.wallet.contacts_mut().add(
+            "Bob".into(),
+            bob.public_card().await.unwrap(),
+            unrouted,
+            true,
+            0,
+            None,
+        );
+        alice.remove_contact(id).await.unwrap();
+        alice.set_courier(Some(default.into())).unwrap();
+        assert!(routes(&alice, unrouted).is_empty());
     }
 
     /// A status answered before one already kept (two scans crossing) never
