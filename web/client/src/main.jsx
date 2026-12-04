@@ -6152,11 +6152,11 @@ function GiftQr({ link, amount, claimed, onTakeBack, onClose }) {
       <p role={status ? "alert" : "status"} className={`shrink-0 px-2 pt-2 text-center text-[12px] leading-tight ${claimed || status ? "" : "gift-hint"}`}>
         {claimed ? "This gift was already received." : status || "Anyone with this link can claim the gift."}
       </p>
-      {!claimed && <>
-        <div className="gift-qr flex min-h-0 flex-1 justify-center px-4 py-2">
+      {!claimed && <div className="flex min-h-0 flex-1 flex-col justify-center">
+        <div className="gift-qr mx-4 my-2 flex aspect-square min-h-0 justify-center">
           <QrTile text={link} label="Copy gift QR link" onClick={copyLink} />
         </div>
-        <div className="flex shrink-0 flex-wrap items-center justify-evenly border-t border-current px-1 py-1 text-[12px]">
+        <div className="flex shrink-0 flex-wrap items-center justify-evenly px-1 py-1 text-[12px]">
           {confirming && onTakeBack ? (
             <>
               <TextAction icon={CLOSE_ICON} onClick={() => setConfirming(false)}>Cancel</TextAction>
@@ -6172,7 +6172,7 @@ function GiftQr({ link, amount, claimed, onTakeBack, onClose }) {
             </>
           )}
         </div>
-      </>}
+      </div>}
     </BoxFrame>
   );
 }

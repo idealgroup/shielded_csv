@@ -298,7 +298,7 @@ main[data-wallet-keyboard] .send-review-confirmation > :first-child {
     .gift-heading { padding-top: 4px; }
     .gift-heading h2 { display: flex; align-items: baseline; justify-content: center; gap: 6px; }
     .gift-heading h2 > :last-child { --fit-max: 20; }
-    .gift-qr { padding-block: 2px; }
+    .gift-qr { margin-block: 2px; }
 
     [data-request-card] .wallet-amount-sub { display: none; }
     main:has([data-request-card]) { --wallet-amount-top-padding: 4px; }
