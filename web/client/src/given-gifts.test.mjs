@@ -270,3 +270,32 @@ test("a take-back marker names its wallet, sits beside its record without the se
   store.settleTakingBack(a.id);
   assert.equal(store.takingBack(a.id), null);
 });
+
+test("a taken-back marker sits beside its record, names the returned coin, and stays out of the records", () => {
+  const storage = memoryStorage();
+  const store = createGivenGiftStore(storage);
+  const a = store.add(A);
+  const b = store.add(B);
+  assert.equal(store.takenBack(a.id), null);
+  store.markTakenBack(a.id, "cd".repeat(32));
+  store.markTakenBack(b.id, null);
+  assert.deepEqual(store.takenBack(a.id), { coin: "cd".repeat(32) });
+  assert.deepEqual(store.takenBack(b.id), { coin: null }, "taken back, its coin unknown");
+  assert.equal(store.list().length, 2, "not listed as a record of its own");
+  assert.ok(store.list().every((gift) => !("takenBack" in gift)), "the records, which the backup carries, are unchanged");
+});
+
+test("the coins returned are read from the taken-back markers, whatever the records", () => {
+  const storage = memoryStorage();
+  const store = createGivenGiftStore(storage);
+  const a = store.add(A);
+  const b = store.add(B);
+  assert.deepEqual([...store.returnedCoins()], []);
+  store.markTakenBack(a.id, "cd".repeat(32));
+  store.markTakenBack(b.id, null);
+  storage.setItem("glass_given_gift:x:taken_back_other", "ef".repeat(32));
+  storage.setItem("glass_other:y:taken_back", "ef".repeat(32));
+  assert.deepEqual([...store.returnedCoins()], ["cd".repeat(32)], "a coin unknown, and keys not markers, add none");
+  storage.removeItem(`glass_given_gift:${a.id}`);
+  assert.deepEqual([...store.returnedCoins()], ["cd".repeat(32)], "kept with no record beside it");
+});

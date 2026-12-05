@@ -120,7 +120,9 @@ const REQUESTS_KEY = "glass_requests";
 const SHOWN_REQUEST_KEY = "glass_shown_request";
 // Who this wallet paid, for Activity's rows once the request it paid is
 // gone: `{ [address hex]: contact id, or "faucet" }`, the newest 200. The
-// contacts themselves are the wallet's.
+// contacts themselves are the wallet's. A gift claimed into this wallet
+// marks the coin its sweep paid, `{ "coin:<coin>": "gift" }`, so its row
+// reads Gift claimed.
 const PAYEES_KEY = "glass_payees";
 const PAYEES_KEPT = 200;
 // Settled requests between contacts kept out of Activity (their markers):
@@ -595,7 +597,7 @@ function historyLabel(tx, nameOf) {
   }
   if (tx.tip) return tipLabel(tx.tip);
   if (tx.receivedTip) return receivedTipLabel(tx.receivedTip);
-  if (tx.status === "GIFT") return tx.gift.status === "claimed" ? "Gift received" : tx.giftHere === false ? "Gift from before a restart" : tx.gift.status === "not_ready" ? "Gift on its way" : "Gift link";
+  if (tx.status === "GIFT") return tx.gift.status === "claimed" ? (tx.giftTakenBack ? "Gift taken back" : "Gift received") : tx.giftHere === false ? "Gift from before a restart" : tx.gift.status === "not_ready" ? "Gift on its way" : "Gift link";
   if (tx.withdrawal) return withdrawalLabel(tx.withdrawal);
   if (tx.lightning) return lightningLabel(tx.lightning);
   const recipient = nameOf?.(tx);
@@ -609,6 +611,8 @@ function historyLabel(tx, nameOf) {
   if (tx.paidRequest) return tx.paidRequest.kind === "sent" ? `${tx.paidRequest.name} paid your request` : tx.paidRequest.name ? `Paid ${tx.paidRequest.name}'s request` : "Paid a request";
   if (tx.status === "PRECONFIRMED") return recipient ? `Preconfirmed from ${recipient}` : "Preconfirmed";
   if (tx.status === "PENDING") return "Pending";
+  if (tx.giftReturned) return "Gift returned";
+  if (tx.giftClaimed) return "Gift claimed";
   if (tx.ownRequest) return "Request paid";
   if (recipient) return tx.direction === "INCOMING" ? `Received from ${recipient}` : `Paid ${recipient}`;
   if (tx.direction === "INCOMING") return "Received";
@@ -2609,7 +2613,8 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
       setPayments((list) => list.map((p, i) => i === at ? { ...p, intent: {}, queued: undefined, slid: null, requireUnpaid: false, listed: null, kept: false, pasted: false, chosen: false, shown: null } : p));
     }
     const fail = (message) => failRead(message, read);
-    // A gift link is swept into this wallet, as when it is opened.
+    // A gift link is swept into this wallet, as when it is opened: taken
+    // back, where this wallet made the gift.
     const gift = giftFromLink(value);
     if (gift) {
       setAddress("");
@@ -6211,15 +6216,27 @@ function takeBackSettled(secret) {
   } catch {}
 }
 
+// The gift `secret` names was taken back here, its coins returned as
+// `coin`: Activity then reads it Gift taken back, not Gift received, and
+// that coin's row Gift returned. Best effort: a refused write only loses
+// that wording.
+function giftTakenBack(secret, coin) {
+  try {
+    for (const g of allGifts()) if (g.secret === secret) givenGiftStore.markTakenBack(g.id, coin);
+  } catch {}
+}
+
 // The receiver's side of a gift, opened from the giver's link: the wallet
 // screen shows at once. A browser that has a wallet keeps it, and the gift
 // account is swept into it, as an ordinary payment that needs the publisher.
 // With none, the landing asks first, and `create` makes the wallet and then
-// sweeps. A gift link pasted into Send is swept the same way, by `take`,
-// into the wallet of Send's view (`view`); one opened is swept into the
-// wallet open once it has opened, and the claim is that wallet's alone.
+// sweeps. A gift link pasted or scanned into Send is swept the same way, by
+// `take`, into the wallet of Send's view (`view`); one opened is swept into
+// the wallet open once it has opened, and the claim is that wallet's alone.
+// Either is a take-back where that wallet made the gift (`givenBy`).
 // Returns the banner text, or null, and these.
-function useGift() {
+// `rememberPayees`: marks the coin a gift claimed here paid, for its row.
+function useGift(rememberPayees) {
   const [notice, setNotice] = useState(giftLink && !freshGift ? { title: "Opening your gift" } : null);
 
   // `takingBack`: true for a take-back, false for a gift received, null to
@@ -6234,7 +6251,7 @@ function useGift() {
         takingBack = givenBy(secret, claimer);
         if (takingBack) setNotice({ title: "Taking back the gift" });
       }
-      const { alreadyReceived } = await wallet.claimGift(claimer, secret, (stage) =>
+      const { alreadyReceived, coin } = await wallet.claimGift(claimer, secret, (stage) =>
         stage === "saved" ? (keptLandingGift() === secret && keepLandingGift(null), giftFromLink(location.href) === secret && clearProtocolPayload(["gift"])) : setNotice(
           stage === "waiting"
             ? {
@@ -6247,6 +6264,8 @@ function useGift() {
         ),
       );
       if (keptLandingGift() === secret) keepLandingGift(null);
+      if (takingBack && !alreadyReceived) giftTakenBack(secret, coin);
+      if (!takingBack && !alreadyReceived && typeof coin === "string" && coin) rememberPayees({ [`coin:${coin}`]: "gift" });
       takeBackSettled(secret);
       setNotice({ title: alreadyReceived ? "This gift was already received" : takingBack ? "Gift returned to your wallet" : "Gift received" });
       return true;
@@ -7225,6 +7244,7 @@ function History({ compact = false, filter = "all", transfers: paying, queued, g
       giftFunded: funded,
       giftRefused: refused,
       giftTakingBack: takingBack,
+      giftTakenBack: g.status === "claimed" && !!givenGiftStore.takenBack(g.id),
       canTakeBack: here === true && funded && !giving && g.status !== "claimed" && !!walletIdentity &&
         (g.owner ? g.owner === walletIdentity : said === true || !!funding),
     };
@@ -7232,9 +7252,13 @@ function History({ compact = false, filter = "all", transfers: paying, queued, g
   // One payment, one row: a request of this wallet's own that was paid is
   // the payment's row, and the transfer that funds a gift is the gift's.
   const asked = new Map(requests.filter((entry) => !entry.faucet && requestStatus[entry.request]?.status === "paid").map((entry) => [entry.address, entry]));
+  // The coins gifts taken back here returned, each read Gift returned:
+  // from the markers, so a coin's row keeps it once its gift's row is gone.
+  const returned = givenGiftStore.returnedCoins();
   const transfers = paying
     .filter((t) => !(t.direction === "OUTGOING" && gifts.some((g) => g.address === t.counterparty)))
-    .map((t) => (paidRequests[t.id] ? { ...t, paidRequest: paidRequests[t.id] } : t.direction === "INCOMING" && asked.has(t.counterparty) ? { ...t, ownRequest: asked.get(t.counterparty) } : t));
+    .map((t) => (paidRequests[t.id] ? { ...t, paidRequest: paidRequests[t.id] } : t.direction === "INCOMING" && asked.has(t.counterparty) ? { ...t, ownRequest: asked.get(t.counterparty) } : t))
+    .map((t) => (t.direction === "INCOMING" && t.coin && returned.has(t.coin) ? { ...t, giftReturned: true } : t));
   const rows = [...transfers];
   const merged = new Set(transfers.filter((t) => t.ownRequest).map((t) => t.ownRequest.request));
   for (const row of [
@@ -7640,8 +7664,8 @@ export function App() {
   };
   const [backupFailure, setBackupFailure] = useState(null);
   const [publicationFailure, setPublicationFailure] = useState(null);
-  const [giftNotice, setGiftNotice, takeGift, createGiftWallet] = useGift();
   const [payees, rememberPayees] = usePayees();
+  const [giftNotice, setGiftNotice, takeGift, createGiftWallet] = useGift(rememberPayees);
   // The wallet's contacts and introductions, the requests contacts sent it,
   // and the addresses of its cards and requests for each contact, as the last
   // refresh read them. They are the wallet's, not this browser's.
@@ -8130,9 +8154,10 @@ export function App() {
   // handle this browser keeps for the account, else "Tip via X".
   const tipAccounts = useMemo(() => accountHandles(tipEntries), [tipEntries]);
   const shownTransfers = useMemo(() => {
-    const marked = needingToken.length ? transfers.map((t) => (t.withdrawal && needingToken.includes(t.id) ? { ...t, withdrawal: { ...t.withdrawal, needsToken: true } } : t)) : transfers;
+    const marked = transfers.map((t) => (t.withdrawal && needingToken.includes(t.id) ? { ...t, withdrawal: { ...t.withdrawal, needsToken: true } }
+      : t.direction === "INCOMING" && t.coin && payees[`coin:${t.coin}`] === "gift" ? { ...t, giftClaimed: true } : t));
     return NAMES ? markReceivedTips(markTips(marked, tipBook.tips), tipAccounts) : marked;
-  }, [transfers, needingToken, tipBook, tipAccounts]);
+  }, [transfers, needingToken, tipBook, tipAccounts, payees]);
   const contactRequests = useMemo(
     () => contactRequestRows({ sent: book.sent, received: book.received, requested: shownRequested, transfers: shownTransfers, mailboxPayments: book.mailboxPayments, hidden: hiddenRequests }),
     [book.sent, book.received, shownRequested, shownTransfers, book.mailboxPayments, hiddenRequests],
@@ -9051,8 +9076,20 @@ export function App() {
     offers, requests, welcome: savedWelcome, transfers, context: faucetContext, view: walletView,
     openContext: async () => (await requestContextWhenReady(metadataIdentity, renderedGeneration)).faucet,
   });
+  // The faucet page's own claim is paid to a request made for it alone,
+  // which no ask stands for: its address is labelled the Faucet's before
+  // the page has it, so the claim's payment reads Received from Faucet, as
+  // an ask's does.
+  const faucetPageDestination = async (provider) => {
+    const destination = await faucetDestination(provider);
+    if (provider === "direct") {
+      const { address } = await wallet.parseRequest(destination);
+      rememberPayees({ [address]: "faucet" });
+    }
+    return destination;
+  };
   const faucetTab = useFaucetTab({
-    scope: faucetContext.token, onAsk: askFaucet, onDestination: faucetDestination, onReturn: returnToFaucet,
+    scope: faucetContext.token, onAsk: askFaucet, onDestination: faucetPageDestination, onReturn: returnToFaucet,
     offers, asks: faucetAsks, welcomed, busy: faucetBusy,
     coordinationAvailable: canCoordinateFaucet, claims: faucetClaims, notice: faucetNotice,
     tipsFull: tipEntries.links.length >= MAX_LINKED_HANDLES,
@@ -10191,7 +10228,9 @@ export function App() {
         showActivity("sent");
         takeBackGift(entry, view);
       }}
-      onGiftLink={takeGift}
+      // A link to a gift this wallet made takes it back, as when it is
+      // opened (`givenBy`).
+      onGiftLink={(secret, view) => takeGift(secret, view, null)}
       onDone={() => { setActivityView("history"); showActivity("sent"); }}
       onUnlocked={claimAfterUnlock}
       tipped={tipped}
