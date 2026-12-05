@@ -539,8 +539,12 @@ withdrawals and recovery. The staging workflow sets `WALLET_TEST_GUIDE=1`
 when building the app, which packages `client/test.html` for the wallet
 server's normal `/test` route. Use the same flag with `npm run build` to
 preview the guide locally. Its last section sends testers to
-[Report an issue](#report-an-issue) (`/#report`). The page uses the public MutinyNet faucet refund
-destinations, so testers can return test sats without running a receiver.
+[Report an issue](#report-an-issue) (`/#report`). The Bitcoin step pays the
+public MutinyNet faucet's on-chain refund address, checked on the MutinyNet
+explorer. Lightning payments show on no explorer, so the Lightning step pays
+`test@lnurl.2-29-129-43.sslip.io`, a Mutinynet receiving node whose
+[received payments page](https://lnurl.2-29-129-43.sslip.io/received) lists
+recent payments by settle time, amount and payment-hash prefix.
 
 ## Loading without waiting
 
