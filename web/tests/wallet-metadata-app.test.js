@@ -69,7 +69,7 @@ function boundNames(names, view, current) {
 // The names service origin the harness's adapter is configured with.
 const NAMES_ORIGIN = "https://names.test";
 
-async function harness({ openActivity = true, share, getUserMedia, initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false, giftSecret = null, givenGifts = [], takeBacks = new Map(), takenBacks = new Map(), markStands = false, markGone = false, carriedGifts = [], lightning = {}, names = null, clock = null, stored: shared = null, browser = false, report = false } = {}) {
+async function harness({ openActivity = true, share, getUserMedia, initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false, giftSecret = null, givenGifts = [], takeBacks = new Map(), takenBacks = new Map(), markStands = false, markGone = false, carriedGifts = [], lightning = {}, names = null, clock = null, stored: shared = null, browser = false, walletBusy = null, report = false } = {}) {
   // `report`: network.json names the server's `report`, and its `GET /report`
   // says reports are taken ("off": named, but it says they are not, or could
   // not be read). The report page stands in here; tests/report-page.test.js
@@ -158,6 +158,8 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
     if (!sendTransitions.delete(id)) clearTimeout(id);
   };
   const wallet = {
+    // Whether a call has waited a while for the lock another tab holds.
+    ...(walletBusy ? { walletBusy } : {}),
     metadata, cleanupMetadata: async () => { metadata.activate(metadata.identity); return metadata.cleanup(); }, DEMO_STARTING_BALANCE: 5, FAUCET: faucet ? "/faucet" : null,
     hasStoredWallet: () => storedWallet, hasTakenWallet: () => storedWallet && !unusedStored, stillUnused: async () => !markGone, settleUnusedHint: async () => markStands, unlockStored: unlockStored ?? (() => { if (unusedStored) assert.fail("a wallet still marked unused is not opened by the page"); return opening; }),
     storedIsOtherNetwork: () => false, storedIsUnreadable: () => false,
@@ -523,9 +525,9 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
       if (name === "./motion.jsx") return { FADE: { exit: {} }, Fade: element("div"), Swap: element("span"), Collapse: wrapper };
       if (name === "./shell.jsx") return {
         ...shellActions(React), TABS: tabs, formatBtc: amount => `₿ ${amount}`, useFit: () => () => {},
-        WalletFrame: ({ title, top, close, foot, children, onSelect }) => React.createElement("main", null,
+        WalletFrame: ({ title, top, close, foot, notice, children, onSelect }) => React.createElement("main", null,
           title && React.createElement("h1", null, title), top,
-          close && React.createElement("button", { "aria-label": close.label, onClick: close.onClick, "data-esc-close": "" }), children, foot,
+          close && React.createElement("button", { "aria-label": close.label, onClick: close.onClick, "data-esc-close": "" }), children, foot, notice,
           React.createElement("nav", null, tabs.map(tab => React.createElement("button", { key: tab.value, onClick: () => onSelect(tab.value) }, tab.label)))),
         WalletHome: ({ balance, activity, banner, children, onSend, onReceive, onGetCoins, onActivity }) => React.createElement("section", null,
           React.createElement("p", { "data-balance": "" }, `Balance ${balance}`),
@@ -747,6 +749,36 @@ test("real App: Home opens with the balance, Send, Request and an Activity previ
     assert.match(app.host.textContent, /No transactions yet/);
     await app.click("Contacts");
     assert.ok(app.button("Share my contact"));
+  } finally { await app.close(); }
+});
+
+test("real App: a wallet busy in another tab is said above the tab bar, covering no control, until this tab has it", async () => {
+  const listeners = new Set();
+  let busy = false;
+  const walletBusy = { now: () => busy, subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); } };
+  const app = await harness({ openActivity: false, walletBusy });
+  const tell = (now) => act(async () => { busy = now; for (const listener of listeners) listener(now); await tick(); });
+  const said = /The wallet is busy in another tab\. Switch to that tab or close it to continue\./;
+  try {
+    assert.doesNotMatch(app.host.textContent, said);
+    // In the wallet's frame, just above the tab bar, in the flow: over no
+    // title, ×, slide or tab.
+    const placed = () => {
+      const notice = [...app.host.querySelectorAll('[role="status"]')].find((el) => said.test(el.textContent));
+      assert.ok(notice, "the notice shows");
+      const nav = app.host.querySelector("main > nav");
+      assert.equal(notice.closest("main > *")?.nextElementSibling, nav, "just above the tab bar");
+      for (let el = notice; el && el !== app.host; el = el.parentElement) assert.doesNotMatch(el.className ?? "", /\b(fixed|absolute)\b/);
+    };
+    await tell(true);
+    assert.match(app.host.textContent, said);
+    placed();
+    await app.click("Send");
+    assert.match(app.host.textContent, said, "on every screen");
+    placed();
+    assert.ok(app.host.querySelector("main > [data-esc-close]"), "Send's × is still there");
+    await tell(false);
+    assert.doesNotMatch(app.host.textContent, said);
   } finally { await app.close(); }
 });
 

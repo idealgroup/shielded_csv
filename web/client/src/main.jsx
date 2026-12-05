@@ -722,6 +722,53 @@ function ReceivedNotice({ text, onOpen, onDismiss, inline = false }) {
   );
 }
 
+// Whether a wallet call here has waited a while for the wallet's lock,
+// which another tab holds (client-wallet.js, `walletBusy`). A browser can
+// freeze a hidden tab while it holds it (Android does), and then every call
+// here waits until that tab is shown again: said, rather than left to look
+// like a hang.
+function useWalletBusy() {
+  const [busy, setBusy] = useState(() => wallet.walletBusy?.now() ?? false);
+  useEffect(() => {
+    const unsubscribe = wallet.walletBusy?.subscribe(setBusy);
+    setBusy(wallet.walletBusy?.now() ?? false);
+    return unsubscribe;
+  }, []);
+  return busy;
+}
+
+const WALLET_BUSY = "The wallet is busy in another tab. Switch to that tab or close it to continue.";
+
+// While the wallet is busy in another tab, gone once this tab has the
+// wallet. In the flow, never over the page: the wallet's frame shows it
+// just above the tab bar (`notice` on `WalletFrame`), where it takes room
+// from the pane and leaves the title, ×, slide and tabs clear; the screens
+// without that frame (the login, a gift's landing) show it above their
+// content. It opens and closes rather than popping in.
+function WalletBusyNotice({ className = "" }) {
+  const busy = useWalletBusy();
+  return (
+    <AnimatePresence initial={false}>
+      {busy && (
+        <Collapse key="busy">
+          <div className={className}>
+            <div role="status" className="flex items-center gap-2.5 rounded-[11px] border border-black bg-white p-2.5 text-[14px] font-medium dark:border-white dark:bg-black">
+              <Icon path={HOURGLASS_ICON} className="size-[20px] shrink-0" />
+              <span className="min-w-0 flex-1">{WALLET_BUSY}</span>
+            </div>
+          </div>
+        </Collapse>
+      )}
+    </AnimatePresence>
+  );
+}
+
+// "Reading request…", or what it waits for while the wallet is busy in
+// another tab.
+function ReadingRequest() {
+  return useWalletBusy() ? "Waiting for the wallet in another tab…" : "Reading request…";
+}
+
 // Onboarding
 
 function randomToken(bytes) {
@@ -4494,7 +4541,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                   </div>
                   {/* Often read within a frame: it opens rather than flashing. */}
                   <AnimatePresence initial={false}>
-                    {reading && <Collapse key="reading"><p role="status" className="px-3 py-1 text-[12px]">Reading request…</p></Collapse>}
+                    {reading && <Collapse key="reading"><p role="status" className="px-3 py-1 text-[12px]"><ReadingRequest /></p></Collapse>}
                   </AnimatePresence>
                   {!filter && (
                     <SendShortcuts rowRef={onboardRow} recents={recents} contacts={contacts} profiles={profiles}
@@ -4606,7 +4653,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                   </Switch>
                 )}
               </div>
-              {reading && <p role="status">Reading request…</p>}
+              {reading && <p role="status"><ReadingRequest /></p>}
               {/* Why the slide is held, once there is more than an amount
                   still to type. */}
               {(status || (listRefusal() !== "Choose an amount for each payment" && listRefusal())) && (
@@ -4699,7 +4746,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
           <Fade instantExit key="pad" className="send-review no-scrollbar flex min-h-0 flex-1 flex-col gap-1 overflow-x-hidden overflow-y-auto">
             <div className="send-review-receivers min-h-[100px] flex-1">{paymentList}</div>
             {recipient?.withdraw && !warned && <WithdrawalPrivacy rail={recipient.lightning ? "lightning" : "bitcoin"} />}
-            {reading && <p role="status">Reading request…</p>}
+            {reading && <p role="status"><ReadingRequest /></p>}
             {/* The pad shrinks to its floor first; then the notes scroll under
                 the switches (and the review's own × where Send has no
                 frame), which stay in view. */}
@@ -8140,6 +8187,17 @@ export function App() {
   // fallback timer (below).
   const refreshedAt = useRef(0);
   const checkTipsRef = useRef(null);
+  // A refresh asked for while the tab was hidden, made once it is shown.
+  const refreshWhenShown = useRef(false);
+  useEffect(() => {
+    const shown = () => {
+      if (document.visibilityState === "hidden" || !refreshWhenShown.current) return;
+      refreshWhenShown.current = false;
+      refreshRef.current?.();
+    };
+    document.addEventListener("visibilitychange", shown);
+    return () => document.removeEventListener("visibilitychange", shown);
+  }, []);
 
   // An introduction whose every request the wallet calls settled has
   // nothing left to decide: it is dismissed, which tells its sender nothing.
@@ -8207,6 +8265,13 @@ export function App() {
   };
 
   const refresh = useCallback(async () => {
+    // A hidden tab reads the wallet once it is shown again: its calls would
+    // wait for that all the same (client-wallet.js), and refreshes asked
+    // for meanwhile would pile up behind them.
+    if (document.visibilityState === "hidden") {
+      refreshWhenShown.current = true;
+      return;
+    }
     refreshedAt.current = Date.now();
     try {
       await opened;
@@ -8981,7 +9046,9 @@ export function App() {
     // The fallback refresh, at most a minute apart; while a handle is
     // linked, its tips' sync (`checkTips`) on the same timer whenever it
     // is due, so a tip waiting for it is claimed within half a minute.
+    // Neither runs in a hidden tab, which is refreshed once shown (`refresh`).
     const poll = setInterval(() => {
+      if (document.visibilityState === "hidden") return;
       // Bridge availability can recover independently of wallet history.
       wallet.withdrawRails?.recheck();
       const now = Date.now();
@@ -8991,7 +9058,9 @@ export function App() {
     // An open Lightning payment settles in seconds, sooner than the wallet
     // has reason to refresh: it is asked about on its own clock, for the
     // wallet Activity last showed.
-    const lightningPoll = setInterval(() => checkLightningRef.current?.(shownView.current), LIGHTNING_CHECK_MS);
+    const lightningPoll = setInterval(() => {
+      if (document.visibilityState !== "hidden") checkLightningRef.current?.(shownView.current);
+    }, LIGHTNING_CHECK_MS);
     return () => {
       cancelled = true;
       unsubscribe();
@@ -10525,6 +10594,7 @@ export function App() {
   return (
     <WalletViewContext.Provider value={walletView}>
     <div className="relative">
+      {screen !== "wallet" && <WalletBusyNotice className="mx-auto max-w-[400px] px-6 pt-3" />}
       <AnimatePresence initial={false} mode="wait">
         {screen === "gift" ? (
           <Fade key="gift">
@@ -10575,6 +10645,7 @@ export function App() {
               onSelect={selectTab}
               title={tab === "send" ? "Send" : tab === "request" ? "Request" : undefined}
               close={close}
+              notice={<WalletBusyNotice className="mb-1" />}
               home={onTab ? () => (filtered ? setActivityFilter("all") : selectTab("home")) : undefined}
               full={tab === "send" ? sendFull : tab !== "request"}
               foot={

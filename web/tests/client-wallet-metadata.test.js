@@ -282,16 +282,19 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     gift_address: (network, secret) => `addr-${secret}`,
     max_handoff_file_bytes: () => HANDOFF_FILE_LIMIT,
   };
+  const pageListeners = {};
   const context = {
     fetch: async url => { fetched.push(url); return { ok: true, text: async () => "OK" }; }, AbortSignal,
     module: { exports: {} }, URL, crypto: globalThis.crypto, File: class extends File { constructor(parts, ...rest) { super(parts, ...rest); exported.push(typeof parts[0] === "string" ? parts[0] : new TextDecoder().decode(parts[0])); } }, Date, Math, JSON, Promise, Uint8Array, TextDecoder,
     location: { origin: "https://wallet.test", hostname: "wallet.test" },
-    document: { visibilityState: "hidden", createElement: () => ({ click() { downloads.push(this.download); } }), getElementById: () => ({ textContent: JSON.stringify({ chain: "local", publisher_key: "publisher", validator: "validator", sequencing: "l1", courier, ...(names ? { names } : {}) }) }) },
+    // Shown, unless a test hides it (`page.show`): a hidden tab's calls
+    // wait until it is shown (wallet-lock.js).
+    document: { visibilityState: "visible", addEventListener(type, listener) { (pageListeners[type] ??= new Set()).add(listener); }, removeEventListener(type, listener) { pageListeners[type]?.delete(listener); }, createElement: () => ({ click() { downloads.push(this.download); } }), getElementById: () => ({ textContent: JSON.stringify({ chain: "local", publisher_key: "publisher", validator: "validator", sequencing: "l1", courier, ...(names ? { names } : {}) }) }) },
     localStorage: storage,
     // `sessionFull`: this tab's sessionStorage takes no more writes.
     sessionStorage: { getItem: key => session.get(key) ?? null, setItem: (key, value) => { if (sessionFull) throw new DOMException("Session storage is full", "QuotaExceededError"); session.set(key, value); }, removeItem: key => session.delete(key) },
     // `share`: the device's share sheet, taking every file.
-    navigator: { locks: { request(name, body) { locks.push(name); return runLocked(body); } }, ...(share ? { canShare: () => true, share } : {}) }, addEventListener(type, listener) { (windowListeners[type] ??= []).push(listener); },
+    navigator: { locks: { request(name, ...args) { locks.push(name); return runLocked(args.at(-1)); } }, ...(share ? { canShare: () => true, share } : {}) }, addEventListener(type, listener) { (windowListeners[type] ??= []).push(listener); },
     // Timers are recorded, never run: `timers` holds each one's delay.
     setTimeout: (fn, ms) => { timers.push(ms); return timers.length; }, clearTimeout() {},
     // `sharedDb`: the keyfile store shared between tabs, as a Map; its
@@ -382,6 +385,7 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       if (name === "./gift-claims.js") return { createGiftClaims: (deps) => { giftDeps = deps; return {}; }, isGiftSecret: () => false };
       if (name === "./wallet-metadata.js") return { formerNetworkScopes, TIP_BATCH_KEY, createWalletMetadata(options) { manager = createWalletMetadata(options); return manager; } };
       if (name === "./wallet-view.js") return require("../client/src/wallet-view.js");
+      if (name === "./wallet-lock.js") return require("../client/src/wallet-lock.js");
       if (name === "./wallet-driver.js" && driver === "real") return require("../client/src/wallet-driver.js");
       if (name === "./wallet-view.js") return require("../client/src/wallet-view.js");
       if (name === "./wallet-driver.js") return { createWalletDriver({ locked, getWallet, viewOf }) {
@@ -418,6 +422,13 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     adapter: context.module.exports, observed, exported, storage, values, session, locks, courierCalls, contactCouriers, fetched, requestOwners, metadataWrites, runLocked, fixture, timers, nameCalls, lock, sharedDb,
     receivedHandoffs,
     isLocked: () => lock.holding,
+    // The tab shown or hidden, as the browser tells it.
+    page: {
+      show(shown) {
+        context.document.visibilityState = shown ? "visible" : "hidden";
+        for (const listener of [...(pageListeners.visibilitychange ?? [])]) listener();
+      },
+    },
     blockRestoreWrites(blocked) { restoreWritesBlocked = blocked; },
     blockCouriersWrites(blocked) { couriersWritesBlocked = blocked; },
     blockCouriersReads(blocked) { couriersReadsBlocked = blocked; },
@@ -2840,17 +2851,25 @@ test("a gift status the browser could not write is shown from the wallet's copy 
   assert.equal(adapter.carriedGifts().length, 0);
 });
 
-test("a background cycle whose time cannot be written still schedules the next one", async () => {
+test("a hidden tab asks for the wallet's lock only once it is shown", async () => {
   const app = harness();
-  const { adapter, storage, timers } = app;
-  const setItem = storage.setItem;
-  storage.setItem = (key, value) => {
-    if (key === "glass_cycled_at") throw new DOMException("Local storage is full", "QuotaExceededError");
-    return setItem.call(storage, key, value);
-  };
+  const { adapter, locks, timers, page } = app;
   await adapter.unlockStored();
+  // Shown, the background cycle ran and the next is scheduled.
   for (let i = 0; i < 20 && !timers.includes(4000); i++) await new Promise((resolve) => setImmediate(resolve));
   assert.ok(timers.includes(4000), "the next cycle is scheduled");
+  const view = await viewOf(adapter);
+  page.show(false);
+  const before = locks.length;
+  let read = null;
+  adapter.getBalance().then((balance) => { read = balance; });
+  for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(locks.length, before, "no lock is asked for while hidden");
+  assert.equal(read, null);
+  page.show(true);
+  for (let i = 0; i < 20 && !read; i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(locks.length, before + 1);
+  assert.ok(sameView(read.view, view));
 });
 
 test("gift records still restoring that fill the app data say to free storage, not to send links", async () => {

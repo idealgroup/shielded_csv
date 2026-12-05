@@ -91,7 +91,7 @@ const recentGroup = '[aria-label="Onboard and recent recipients"]';
 async function harness({ browser = false, passWarnings = true, props = {}, book = defaultBook, requested = [], shareCard = false, readShareCard = async () => shareCard, faucet = null, start = {}, compact = false, draft = { current: null }, isGiftSecret = () => false, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, lightning = {}, names = null, onSend = () => ({ accepted: true }), parseRequest = async value => {
   if (value === "alice" || value === "original") return invoice(value);
   throw new Error("Not a payment request");
-}, recipient = decide(book, requested, parseRequest), onGift = async () => "https://wallet.test/#gift=test", getUserMedia } = {}) {
+}, recipient = decide(book, requested, parseRequest), onGift = async () => "https://wallet.test/#gift=test", getUserMedia, walletBusy } = {}) {
   const stored = new Map();
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
   const sent = [], gifts = [], shares = [], navigationTimers = new Map(), quoteTimers = new Map();
@@ -121,6 +121,8 @@ async function harness({ browser = false, passWarnings = true, props = {}, book 
     // Bound calls (`as`) are the same calls here: Send has one wallet. The
     // views they were bound to are kept (`views`).
     ...(names ? { names: { available: true, ...names, as(view) { (names.views ??= []).push(view); return this; } } } : {}),
+    // Whether a call has waited a while for the lock another tab holds.
+    ...(walletBusy ? { walletBusy } : {}),
   };
   // The bridge's status comes with the view of the wallet that read it, as
   // client-wallet.js gives it, unless a test says otherwise.
@@ -787,6 +789,25 @@ test("Send: a slide begun before a row was removed cannot send what is left", as
     assert.equal(app.sent.length, 0, "the old slide confirmed a batch that no longer exists");
     await app.click("Slide to send");
     assert.deepEqual([app.sent[0].address, app.sent[0].amount], ["alice", 7]);
+  } finally { await app.close(); }
+});
+
+test("Send: a request read waiting for the wallet another tab holds says so, until it has it", async () => {
+  const parsing = deferred();
+  const listeners = new Set();
+  let busy = false;
+  const walletBusy = { now: () => busy, subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); } };
+  const tell = (now) => { busy = now; for (const listener of listeners) listener(now); };
+  const app = await harness({ start: { address: "alice", amount: 5 }, parseRequest: () => parsing.promise, walletBusy });
+  try {
+    assert.match(app.host.textContent, /Reading request…/);
+    await app.settle(() => tell(true));
+    assert.match(app.host.textContent, /Waiting for the wallet in another tab…/);
+    assert.doesNotMatch(app.host.textContent, /Reading request/);
+    await app.settle(() => tell(false));
+    assert.match(app.host.textContent, /Reading request…/);
+    await app.settle(() => parsing.resolve(invoice("alice")));
+    assert.doesNotMatch(app.host.textContent, /Reading request|Waiting for the wallet/);
   } finally { await app.close(); }
 });
 

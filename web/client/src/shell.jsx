@@ -148,7 +148,10 @@ function useWalletKeyboardViewport(frameRef) {
 // `home`: what a step back (Escape, the browser's back) does on a
 // tab other than Home with no close button on show: Activity's filter goes
 // back to All, and from there, as from Contacts and Settings, Home opens.
-export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, home, foot, full = false, children }) {
+// `notice`: a status the whole wallet shows (the wallet busy in another
+// tab), in the flow just above the tab bar, where it takes room from the
+// pane rather than covering a control.
+export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, home, foot, full = false, notice = null, children }) {
   useEscapeToClose(home);
   const walletFrame = useRef(null);
   useWalletKeyboardViewport(walletFrame);
@@ -196,6 +199,7 @@ export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, h
             </div>
           </Fade>
         </AnimatePresence>
+        {notice}
         <nav aria-label="Wallet" className="grid shrink-0 grid-cols-4 border-t border-black/15 pt-1 dark:border-white/20">
           {TABS.filter((item) => item.icon).map(({ value, label, icon }) => (
             <button
