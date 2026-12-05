@@ -109,7 +109,7 @@
       <ol>
         <li>Open the dev wallet and select <strong>Create new wallet</strong>. Complete the human check if prompted.</li>
         <li>Open <strong>Activity</strong> and look for the welcome payment. If it stalls, retry the welcome from its faucet row.</li>
-        <li>For more sats, copy an any-amount link from <strong>Request</strong>. Go to <strong>Activity → Get coins</strong>, paste the link and sign in with an eligible GitHub or X account. Return to Activity to check the credit.</li>
+        <li>For more sats, select <strong>Get coins</strong> on Home. The faucet opens in a new tab with one of your wallet's addresses filled in. Sign in with an eligible GitHub or X account to claim, then return to the wallet's Activity to check the credit.</li>
       </ol>
       <p>Use 1-sat amounts for payments between wallets and aim for about 1,030 sats to cover the whole guide. Faucet claims depend on an active campaign and account eligibility. If you need more sats, claim with a second eligible account, use a later daily claim, or ask another staging tester to pay your request.</p>
     </section>
@@ -117,37 +117,37 @@
     <section id="pay">
       <h2>Request and send a payment</h2>
       <ol>
-        <li>In the receiving wallet, open <strong>Request</strong>, set 1 sat, and select <strong>Copy link</strong>.</li>
-        <li>Open the link in the paying wallet. You can also use <strong>Send → Scan</strong> to scan the QR, or <strong>Enter payment request</strong> to paste the link.</li>
+        <li>In the receiving wallet, open <strong>Request</strong>, tap the amount, enter 1 sat and select <strong>Done</strong>, then <strong>Copy link</strong>.</li>
+        <li>Open the link in the paying wallet. You can also open <strong>Send</strong> and paste the link into the <strong>Contact, X @handle or address</strong> field, then choose the payment request row below it, or use the field's scan button to scan the QR.</li>
         <li>Review the amount and slide to send. Check that the sender has a sent payment and the recipient's balance and Activity show the credit.</li>
-        <li>To try a batch, make two fresh requests for distinct receiving addresses. Paste both into <strong>Enter payment request</strong> on separate lines and review both amounts before sending. Check both receipts in Activity.</li>
+        <li>To try a batch, make two fresh 1-sat requests for distinct receiving addresses. In the paying wallet, open <strong>Send → Send to multiple recipients</strong> and the <strong>Addresses</strong> tab, paste both links and select <strong>Continue with 2</strong>. Review both amounts, slide to send and check both receipts in Activity.</li>
       </ol>
     </section>
 
     <section id="contacts">
       <h2>Pay and request from contacts</h2>
       <ol>
-        <li>Copy the receiving wallet's card from <strong>My contact</strong>, the QR button by the tabs. In the other wallet, open <strong>Send → Contact → +</strong>, give the contact a name and paste the card.</li>
-        <li>Open the new contact and choose <strong>Request</strong>. Ask for 1 sat. In the other wallet, open the request in <strong>Activity</strong>, name the contact and slide to add and pay.</li>
-        <li>Check that the request shows as paid. Send a second request, cancel it from the requesting wallet's Activity, and check that the other wallet sees the cancellation.</li>
+        <li>In the receiving wallet, open <strong>Contacts → Share my contact</strong> and copy the card. In the other wallet, open <strong>Contacts → Add contact</strong>, give the contact a name, paste the card and select <strong>Add</strong>.</li>
+        <li>In that wallet, tap the new contact in Contacts and choose <strong>Request</strong>. Enter 1 sat, select <strong>Done</strong> and then <strong>Ask</strong> with the contact's name. Check that the requesting wallet's Activity shows one open <strong>You asked</strong> row for it, with no separate <strong>You requested</strong> row. In the receiving wallet, open the <strong>Someone requests</strong> row in Activity and choose <strong>Add contact</strong>. Enter a name, then use <strong>Slide to add and pay</strong> at the foot of the form. The form's <strong>Add contact</strong> button adds the contact without paying; the request then stays in Activity with <strong>Pay</strong>.</li>
+        <li>Check that the request shows as paid. Send a second request the same way, then open its <strong>You asked</strong> row in the requesting wallet's Activity and select <strong>Cancel request</strong>. The row offers <strong>Cancel request</strong> only once the other wallet has added you as a contact, as it did in the previous step; until then it offers <strong>Copy link</strong> alone. Check that the other wallet shows the request as deleted.</li>
       </ol>
     </section>
 
     <section id="gifts">
       <h2>Send and take back a gift</h2>
       <ol>
-        <li>Choose <strong>Send → Gift</strong> and <strong>Gift link</strong> if a choice appears. Enter 1 sat and slide to fund the gift.</li>
-        <li>Copy the link and open it in the other test wallet. Check its Activity and the sender's gift status once it arrives.</li>
-        <li>Make a second gift and keep its link private. Before opening it anywhere else, use <strong>Take back</strong> from the gift or its Activity row. Check that the amount returns to the sender.</li>
+        <li>Open <strong>Send</strong> and choose <strong>Onboard</strong>. Enter 1 sat and slide to fund the gift.</li>
+        <li>Copy the link and open it in the other test wallet. Check its Activity, and check that the sender's gift row reads <strong>Gift received</strong> once it arrives.</li>
+        <li>Make a second gift and keep its link private. Before opening it anywhere else, use <strong>Take back</strong> on the gift's card or its Activity row and confirm. Check that the gift reads <strong>Gift taken back</strong> and the amount returns to the sender as <strong>Gift returned</strong>.</li>
       </ol>
     </section>
 
     <section id="tips">
       <h2>Send and claim an X tip</h2>
       <ol>
-        <li>With a partner who has an X account, choose <strong>Send → Gift → Tip on X</strong>. Enter their @handle and a small amount, check the handle and select <strong>Tip</strong>.</li>
-        <li>To test claiming from escrow, use a handle that has yet to link a wallet. Have the recipient open <a href="/#claim">Claim tips</a> and sign in with that X account. Check that the tip appears in their Activity.</li>
-        <li>For a second tip sent to an unlinked handle, try <strong>Take back</strong> from Activity before it is claimed.</li>
+        <li>With a partner who has an X account, open <strong>Send</strong>, type their @handle in the <strong>Contact, X @handle or address</strong> field and choose the <strong>Tip on X</strong> row. Enter a small amount, check where the tip will go under the handle and slide to fund the tip.</li>
+        <li>To test claiming from escrow, use a handle that has yet to link a wallet. Have the recipient open <strong>Settings → Link X handle</strong>, or the <a href="/#claim">Claim tips</a> link, and sign in with that X account. Check that the tip appears in their Activity.</li>
+        <li>For a second tip sent to an unlinked handle, try <strong>Take back</strong> from its Activity row before it is claimed.</li>
       </ol>
     </section>
 
@@ -160,7 +160,7 @@
         <p class="copy-status" role="status"></p>
       </div>
       <ol>
-        <li>Open <strong>Activity → Withdraw → Bitcoin</strong>, paste the address and select <strong>Done</strong>. Choose 800 sats if it meets the displayed minimum, review the network fee and slide to withdraw.</li>
+        <li>Open <strong>Send</strong>, paste the address into the <strong>Contact, X @handle or address</strong> field and choose the <strong>Bitcoin</strong> row. Read the page about leaving the private pool and select <strong>Continue</strong>. Enter 800 sats if it meets the displayed minimum, review the network fee and slide to withdraw.</li>
         <li>If asked to unlock withdrawals, use the <a href="/x-standin/" target="_blank" rel="noopener">staging X stand-in</a>. Put the wallet's displayed code and required text in the post, submit it there, then paste the resulting URL into <strong>Link to your post</strong> in the wallet and select <strong>Unlock withdrawals</strong>. The stand-in keeps the post on staging.</li>
         <li>Look for <strong>Payout recorded</strong> in Activity. Check broadcast and confirmations on the <a href="https://mutinynet.com/address/tb1qmt3ue2senlg6ddgmr76hwsk0rdvdk4rgeaen7l">MutinyNet address page</a>. It is a shared address, so match the payout by time and the amount after fees.</li>
       </ol>
@@ -175,7 +175,7 @@
         <p class="copy-status" role="status"></p>
       </div>
       <ol>
-        <li>Open <strong>Activity → Withdraw → Lightning</strong>. Paste the address, select <strong>Done</strong> and enter 100 sats if it meets the displayed minimum.</li>
+        <li>Open <strong>Send</strong>, paste the address into the <strong>Contact, X @handle or address</strong> field and choose the <strong>Lightning</strong> row. Read the page about leaving the private pool, select <strong>Continue</strong> and enter an amount a little above the displayed minimum, such as 110 sats. The routing fee cap comes out of the amount entered, so an amount at the minimum can leave the recipient below it; the review then shows the service's reason.</li>
         <li>Review the recipient and routing fee, then slide to pay. Look for <strong>Paid over Lightning</strong> in Activity. If routing keeps failing, follow the refund status there.</li>
         <li>Repeat with a fresh BOLT11 invoice from a MutinyNet Lightning wallet. A 100-sat invoice should fill in the amount for you.</li>
       </ol>
@@ -192,25 +192,24 @@
     <section id="coin-proof">
       <h2>Receive a coin proof</h2>
       <ol>
-        <li>In the recipient's wallet, open <strong>Settings → Courier → No courier</strong>, then make and copy a fresh payment request.</li>
+        <li>In the recipient's wallet, open <strong>Settings → Courier → No courier</strong>, then copy a payment request from <strong>Request</strong>.</li>
         <li>Pay it from the other wallet. When the payment's <strong>Proof</strong> action becomes available in Activity, use it to save or share the coin proof.</li>
-        <li>In the recipient's wallet, open <strong>Settings</strong>, use the file import option and select the coin proof. Check that the payment appears in Activity, then switch the recipient back to its default courier.</li>
+        <li>In the recipient's wallet, open <strong>Settings → Import a coin proof</strong> and select the coin proof. Check that the payment appears in Activity, then switch the recipient back to its default courier.</li>
       </ol>
     </section>
 
     <section id="restore">
       <h2>Back up and restore</h2>
       <ol>
-        <li>Let Activity settle. Open <strong>Settings → Hold for backup</strong>, record the 12 words privately and use <strong>Save wallet file</strong> to export a file.</li>
+        <li>Let Activity settle. Open <strong>Settings</strong>, press and hold <strong>Hold to backup</strong>, record the 12 words privately and use <strong>Save wallet file</strong> to export a file.</li>
         <li>In a fresh profile with no staging wallet, select <strong>I already have a wallet</strong>. Restore from the words while the same staging network and courier backup are still available. Check the balance, Activity and contacts.</li>
         <li>Try <strong>From file</strong> in another fresh profile and compare the result with the balance and activity you saved. Keep the original profile until you've verified both restores.</li>
       </ol>
-      <p>When you're done, you can return leftover test sats through <strong>Send → Contact → Faucet → Send</strong>.</p>
     </section>
   </main>
   <footer>
     <h2>Report what happened</h2>
-    <p>In the wallet, open <strong>Settings → Report an issue</strong> (or tap <em>Report an issue</em> at the bottom of the sign-in screen), or <a href="/#report">report an issue now</a>. No GitHub account needed. Mention which test step you were on. Keep your recovery words, wallet file and private links out of reports.</p>
+    <p>In the wallet, open <strong>Settings → Report an issue</strong> (or select <strong>Report an issue</strong> at the foot of the sign-in screen), or <a href="/#report">report an issue now</a>. No GitHub account needed. Mention which test step you were on. Keep your recovery words, wallet file and private links out of reports.</p>
     <p>With repository access, you can also <a href="https://github.com/idealgroup/shielded_csv/issues/new">open an issue on GitHub</a>.</p>
     <p><a href="/explorer">Open the staging explorer</a></p>
   </footer>
