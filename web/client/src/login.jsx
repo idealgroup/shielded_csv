@@ -12,8 +12,11 @@ import { pickFile } from "./shell.jsx";
 // wallet server asks for a captcha first (captcha.js): Create then reads
 // Verify you're human, and its tap has `onSolve` solve the challenge for
 // `onCreate` to try again. `createNow`: Create was tapped before the app
-// took over.
-export function Login({ error: initialError = "", restoring: initialRestoring = false, createNow = false, onCreate, onSolve, onRestore, onRestoreFile }) {
+// took over. `onReport(screen)`: where the wallet server takes reports
+// (report.jsx), the quiet Report an issue link at the foot opens them, with
+// `login` or `restore` for the view it was tapped in; the prerendered login
+// has none, and the link appears once the app has loaded.
+export function Login({ error: initialError = "", restoring: initialRestoring = false, createNow = false, onCreate, onSolve, onRestore, onRestoreFile, onReport }) {
   const [restoring, setRestoring] = useState(initialRestoring);
   const [words, setWords] = useState(() => Array(WORD_COUNT).fill(""));
   const [error, setError] = useState(initialError);
@@ -104,6 +107,14 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
           </PressDepth>
           {error && <p className="text-center text-[12.5px] text-red-600 dark:text-red-400">{error}</p>}
         </>
+      )}
+      {/* Last in both views, below any error: plain text, as quiet as the
+          Appearance value in Settings. */}
+      {onReport && (
+        <button type="button" onClick={() => onReport(restoring ? "restore" : "login")}
+          className="mt-3 cursor-pointer self-center text-[12px] underline underline-offset-2 opacity-60 hover:opacity-100 focus-visible:opacity-100">
+          Report an issue
+        </button>
       )}
     </main>
   );

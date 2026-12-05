@@ -538,7 +538,8 @@ the staging wallet, from faucet funding and wallet payments to MutinyNet
 withdrawals and recovery. The staging workflow sets `WALLET_TEST_GUIDE=1`
 when building the app, which packages `client/test.html` for the wallet
 server's normal `/test` route. Use the same flag with `npm run build` to
-preview the guide locally. The page uses the public MutinyNet faucet refund
+preview the guide locally. Its last section sends testers to
+[Report an issue](#report-an-issue) (`/#report`). The page uses the public MutinyNet faucet refund
 destinations, so testers can return test sats without running a receiver.
 
 ## Loading without waiting
@@ -616,6 +617,161 @@ and challenge creation. A failed initial result also remains cached; retrying
 the listener requires `/welcome-retry` and its captcha. Beyond the bound,
 requests are not remembered. This memory resets on restart; existing wallets recover through `/welcome-retry`, which never
 spends free creates and requires its own captcha exchange on every attempt.
+
+## Report an issue
+
+Anyone using the wallet can report a problem without a GitHub account: the
+wallet sends a short report to its own server, which files it as an issue in
+`idealgroup/shielded_csv` with a GitHub App's credential. Reporters never
+touch GitHub. The routes are in [the HTTP API](../API.md#report-an-issue).
+
+**Where it shows.** Only where `client/network.json` has `report`, the URL of
+a wallet server's `/report` (`https://example.org/report`); the checked-in
+file has none, so local and self-hosted builds show nothing unless it is
+added by hand. The deploys write it, with `network` (`main` or `staging`) and
+`build` (the short commit), for both networks. The app asks `GET /report` once
+a page load; the Settings row and the login link show only once it answers
+`enabled: true` (not while it is unanswered, nor when it fails). Then:
+
+- Settings has a **Report an issue** row above Appearance, opening the form as
+  a page under Settings (a step back in the browser's history);
+- the login screen has a quiet **Report an issue** text link at the foot, in
+  the start and restore views, for someone whose wallet will not open; the
+  prerendered login has none until the app has loaded;
+- `/#report` opens the form full screen over the login screen or the open
+  wallet. It is read as the page loads, or when the fragment changes, and
+  taken out of the address bar like the other fragment links, whatever
+  `GET /report` says: when reports are off, or the answer cannot be read,
+  the page says "Reports aren't being accepted right now.", with its ×, in
+  place of the form. The staging
+  [test guide](#staging-wallet-test-guide) links to it.
+
+**The form** (`client/src/report.jsx`) asks What happened? (required, 2,000
+characters), Steps to make it happen again (2,000) and, only where the server
+keeps one (`GET /report` answers `contact: true`), a contact (200), which is
+never published. It warns that the repository will become public. Review
+shows exactly what is sent, in two blocks: **Published on GitHub**, the issue's
+title and body as `client/src/report-format.js` builds them (the server builds
+the issue with the same module, so the preview is the issue), its Context
+table ending with a **Reference** row, and **Kept private**, the contact or
+Nothing. Send asks the server for a challenge,
+solves it in the captcha's workers without a tap (about 1.2 s on a desktop
+core), and posts the report; a refused challenge is replaced once. The answer
+is the issue's number (Thanks, report #N sent) and whether the contact was
+kept: Done says the team may follow up only when the server says it saved the
+contact; when a contact was given but not kept, it says the report was filed
+but the contact was not, and to note the number. Each draft carries a random
+submission id (128 bits, base64url), the same for every send of it (Send, the
+replaced challenge, Check status) and new whenever What happened, Steps or
+the contact changes, or Check status finds no record of it. The id is the draft's receipt credential (the server
+answers a send of it with its issue), so it is never shown, published or
+copied: the Reference row holds its reference,
+`base64url(SHA-256("shielded-csv report reference\n" + id))` cut to 22
+characters, which `report-format.js` (`reportRef`) derives for the form, with
+`crypto.subtle`, and for the server alike; Review waits until the current
+draft's is ready. When a send may have filed the issue without the page
+learning its number (the server cannot tell, or the post's answer is not one
+the server gives: no answer, a timeout, a body that does not parse, a `2xx`
+without an issue number, a proxy's or crashed server's error), the review says "We couldn't
+confirm whether your report was filed" and offers **Check status** and
+**Copy report**, never a second send: Check status posts the report without a
+challenge only, so it files nothing, and shows the number once the server
+finds the issue, the same state while it still cannot tell or no answer
+comes, or, when the server has no record of the id (the send never reached
+it, a restart, a day gone by), says so and offers Send report to file it
+again with a fresh challenge, under a new id whose new Reference the review
+shows, so the forgotten id is never sent again; the review keeps the forgotten
+Reference on show as "Earlier reference", with its own Copy, and offers Copy
+report, until a send files or the text changes. A challenge that cannot be fetched (nothing
+posted) offers Try
+again; too many reports says how many minutes to wait; when reports are not
+being taken (GitHub down, no credential, the day's cap) **Copy report** puts
+the public text, never the contact, on the clipboard to paste to the team.
+Every failure keeps the draft. The draft lives in the component's state only:
+nothing is written to storage, and leaving the page discards it.
+
+**What is attached** is only `build`, `network`, `screen` (the open tab, or
+`settings`, `login`, `restore`), the browser's user agent and language, each
+shown in the review. `report.jsx` and `report-format.js` import nothing of the
+wallet SDK, `client-wallet.js`, `wallet-driver.js` or any storage, so backup
+words, keys, addresses, balances, activity, the page's URL and error messages
+cannot be attached; `tests/report.test.js` checks the imports. Reporter text
+is quoted in fenced blocks longer than any backtick run inside, so mentions,
+issue references, links and images in it stay inert; in the title, which is
+not fenced, every `@` and `#` is followed by a zero-width space to the same
+end. Context values that fail their patterns are dropped.
+
+**Limits** (in memory, reset by a restart): a client (an address, an IPv6
+`/64`) may file 5 reports an hour and 20 a day, and the server 100 a UTC day,
+`REPORT_HOURLY`, `REPORT_DAILY` and `REPORT_DAILY_TOTAL` overriding each. The
+first two must be whole numbers of at least 1 and the total at least 0 (0
+takes no reports); any other value is replaced by the default, with one log
+line naming the variable. Each challenge's solution counts once. Filed
+submission ids are remembered for a day (the newest 10,000), so a send of
+one is answered with its issue without a challenge or counting against a
+limit; a restart forgets them, after which Check status finds no record. A filing
+GitHub refused gives its place back and is forgotten. One whose answer was
+lost (no answer, a timeout, a `5xx`) may have created the issue, so the id is
+kept as unknown, holding its place, answered `unknown`, and never filed
+again: its next send looks among the issues the app's bot opened since
+shortly before the attempt, whatever their labels, for the one whose
+generated Reference row (`referenceOf`: in the Context table, outside every
+fenced block, so a reference quoted in a report's text never matches) holds
+the id's reference, and answers that one (saving the contact then); when none
+is listed, or GitHub cannot be asked, it stays unknown, since a miss does not
+prove the create failed. Once the id is forgotten with the filed ones, a send
+of it is a new submission, which may file a second issue. The proof of work is a cost, not a gate: a
+script solves it as the app does, so the caps are what bound a spammer, and
+cleaning up is closing issues by hand.
+
+**Configuration** (`server.js`, environment):
+
+| Variable | |
+|---|---|
+| `REPORT_GITHUB_APP_ID` | The GitHub App's id |
+| `REPORT_GITHUB_INSTALLATION_ID` | Its installation on the repository |
+| `REPORT_GITHUB_PRIVATE_KEY_B64` | The app's private key, the PEM file base64-encoded on one line (`base64 < key.pem \| tr -d '\n'`) |
+| `REPORT_GITHUB_REPO` | Where issues are filed; default `idealgroup/shielded_csv` |
+| `REPORT_CONTACTS_FILE` | Where contacts are kept; unset, the contact field is hidden |
+| `REPORT_GITHUB_API` | The GitHub API's base, default `https://api.github.com` (the tests point it at a stand-in) |
+
+Reports are on only when the first three are set and the key parses; the
+server signs an RS256 JWT with the key, exchanges it for an installation
+token, keeps the token until five minutes before it expires, and drops it on
+a `401`. The contacts file holds one JSON line per report that gave a contact,
+`{ "issue", "time", "contact" }`, mode 0600, appended only after the issue is
+created; lines older than 90 days are dropped when the server starts.
+Maintainers read it over SSH. Nothing of a report, its contact, the client's
+address, the token or the key is logged: a GitHub failure logs its HTTP
+status only.
+
+**Operator setup**, once:
+
+1. Create a GitHub App owned by the organization with the repository
+   permission **Issues: read and write** and nothing else, no webhook, and
+   install it on `idealgroup/shielded_csv` only. Issues are then filed as the
+   app's bot, not as a person. Note its app id and the installation id (the
+   number in the installation's settings URL), and generate a private key.
+2. Create the labels `user-report`, `network:main` and `network:staging` in
+   the repository; the server never creates labels.
+3. Main: set the repository secrets `REPORT_GITHUB_APP_ID`,
+   `REPORT_GITHUB_INSTALLATION_ID` and `REPORT_GITHUB_PRIVATE_KEY` (the PEM
+   file as it is). The deploy encodes the key and installs
+   `/etc/glasscoins/app.env` (root, 0600), which `glasscoins-app.service`
+   reads, and fails if the app then does not answer `GET /report` with
+   `enabled: true`. Without the secrets it sends an empty file and the host
+   keeps the one it has, as for `faucet.env`; contacts go to
+   `/var/lib/glasscoins/app/report-contacts.jsonl`.
+4. Staging: the staging job never reads or writes keys, so place
+   `/etc/glass-faucet-test/app.env` (root, 0600) on the host by hand, with
+   the three `REPORT_GITHUB_*` lines above, and restart
+   `glass-faucet-test-app`. Contacts go to
+   `/var/lib/glass-faucet-test-app/report-contacts.jsonl`.
+
+Both networks file into the same repository; the `network:` label tells them
+apart. The server takes it, and the issue's Network row, from the `network`
+of the `dist/network.json` it serves, never from the client. Check with `curl https://<host>/report`, then file one report from the
+wallet and look for its issue, labels and contacts line.
 
 ## Deploy
 

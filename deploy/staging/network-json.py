@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Write the staging app's network.json:
-`network-json.py <host> <faucet-host> <config> <file>`.
+`network-json.py <host> <faucet-host> <config> <file> [<build>]`.
 
-Rewrites <file> (web/client/network.json) to name the node services under
-https://<host> and the faucet URLs `url` and `app` of <config>'s [faucet],
-with <faucet-host> in place of FAUCET_HOST, and, where <config> enables
+Rewrites <file> (web/client/network.json) to name the node services, and
+the app server's metrics, captcha and Report an issue routes, under
+https://<host>; `network` "staging" and `build`, the short commit <build>
+(hex, at most 40 digits; left out when absent or empty), which reports
+attach as context; the faucet URLs `url` and `app` of <config>'s [faucet],
+with <faucet-host> in place of FAUCET_HOST; and, where <config> enables
 [names] (`enable = true`), the names service at `<faucet url>/names`.
 `withdraw` is the bridge's address: its status names the bridge's key and
 the Lightning payout service ([bridge] lightning in <config>), so neither is
@@ -45,10 +48,13 @@ def enabled(config, section):
     return node_config.boolean(config, section, "enable") is True
 
 
-def main(host, faucet_host, config_path, network_path):
+def main(host, faucet_host, config_path, network_path, build=None):
     for name in (host, faucet_host):
         if not re.fullmatch(r"[A-Za-z0-9.-]+", name):
             raise SystemExit("each host must be a bare host name")
+    build = build or None
+    if build is not None and not re.fullmatch(r"[0-9a-f]{1,40}", build):
+        raise SystemExit("the build must be a commit's hex digits")
     config = node_config.read_file(config_path)
     with open(network_path, encoding="utf-8") as file:
         network = json.load(file)
@@ -62,6 +68,7 @@ def main(host, faucet_host, config_path, network_path):
         ("explorer_api", "explorer-api"),
         ("metrics", "metrics"),
         ("captcha", "create"),
+        ("report", "report"),
         ("withdraw", "bridge"),
     ]:
         network[key] = f"{origin}/{path}"
@@ -76,6 +83,11 @@ def main(host, faucet_host, config_path, network_path):
     else:
         network.pop("names", None)
     network["chain"] = "test"
+    network["network"] = "staging"
+    if build is not None:
+        network["build"] = build
+    else:
+        network.pop("build", None)
     node_config.apply(network, node_config.app_settings(config))
     with open(network_path, "w", encoding="utf-8") as file:
         json.dump(network, file, indent=2)
@@ -83,6 +95,6 @@ def main(host, faucet_host, config_path, network_path):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 5:
+    if len(sys.argv) not in (5, 6):
         raise SystemExit(__doc__)
     main(*sys.argv[1:])

@@ -12,7 +12,10 @@
 # The host holds the keys, and the job never reads or writes them:
 # /etc/glass-faucet-test/node.env (GLASS_DA_SECRET, GLASS_VALIDATOR_SECRET,
 # GLASS_BRIDGE_PAYOUT_SECRET) and /etc/glass-faucet-test/faucet.env
-# (GLASS_FAUCET_GITHUB_SECRET, GLASS_FAUCET_X_SECRET). It also expects the
+# (GLASS_FAUCET_GITHUB_SECRET, GLASS_FAUCET_X_SECRET), and, for Report an
+# issue, /etc/glass-faucet-test/app.env (REPORT_GITHUB_APP_ID,
+# REPORT_GITHUB_INSTALLATION_ID, REPORT_GITHUB_PRIVATE_KEY_B64), which the
+# operator places by hand; without it reports are off. It also expects the
 # `glass-faucet-test` user, Node.js, and a Caddy whose Caddyfile imports
 # /etc/caddy/conf.d/*.caddy, and fails before installing anything otherwise.
 #
@@ -171,7 +174,7 @@ jobs:
         run: |
           sed -i -e "s#DEPLOY_HOST#$DEPLOY_HOST#g" -e "s#FAUCET_HOST#$FAUCET_HOST#g" \
             deploy/staging/glass_coins.toml deploy/staging/site.caddy
-          python3 deploy/staging/network-json.py "$DEPLOY_HOST" "$FAUCET_HOST" deploy/staging/glass_coins.toml web/client/network.json
+          python3 deploy/staging/network-json.py "$DEPLOY_HOST" "$FAUCET_HOST" deploy/staging/glass_coins.toml web/client/network.json "${GITHUB_SHA::7}"
 
       - name: Verify the candidate staging identity
         env:
@@ -199,7 +202,7 @@ jobs:
           npm ci
           WALLET_TEST_GUIDE=1 npm run build
           npm prune --omit=dev
-          tar czf ../app-staging.tar.gz dist server.js create-handler.js derive-pool.js derive-worker.js ip-intel.js ip-intel-update.mjs client/src/argon2-key.js package.json package-lock.json node_modules
+          tar czf ../app-staging.tar.gz dist server.js create-handler.js report-handler.js derive-pool.js derive-worker.js ip-intel.js ip-intel-update.mjs client/src/argon2-key.js client/src/report-format.js package.json package-lock.json node_modules
 
       # Everything the host installs is copied into a directory `mktemp -d`
       # makes there (0700, root's), so that no other account on the host can

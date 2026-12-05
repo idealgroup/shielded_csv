@@ -69,7 +69,18 @@ function boundNames(names, view, current) {
 // The names service origin the harness's adapter is configured with.
 const NAMES_ORIGIN = "https://names.test";
 
-async function harness({ openActivity = true, share, getUserMedia, initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false, giftSecret = null, givenGifts = [], takeBacks = new Map(), markStands = false, markGone = false, carriedGifts = [], lightning = {}, names = null, clock = null, stored: shared = null, browser = false } = {}) {
+async function harness({ openActivity = true, share, getUserMedia, initiallyActive = null, seed = () => {}, blockReads = false, blockRemovals = false, blockCardReads = false, blockRegistryWrites = false, transact = null, faucet = null, newWallet = false, controlSendTransition = false, unlockStored = null, unusedStored = false, giftSecret = null, givenGifts = [], takeBacks = new Map(), markStands = false, markGone = false, carriedGifts = [], lightning = {}, names = null, clock = null, stored: shared = null, browser = false, report = false } = {}) {
+  // `report`: network.json names the server's `report`, and its `GET /report`
+  // says reports are taken ("off": named, but it says they are not, or could
+  // not be read). The report page stands in here; tests/report-page.test.js
+  // runs the real one.
+  const reportModule = {
+    REPORT: "https://wallet.test/report",
+    useReportStatus: () => ({ enabled: report !== "off", contact: true }),
+    ReportPage: ({ screen, onDone }) => React.createElement("section", { "aria-label": "Report page", "data-screen": screen }, React.createElement("button", { onClick: onDone }, "Done")),
+    ReportScreen: ({ screen, onClose }) => React.createElement("section", { "aria-label": "Report an issue full screen", "data-screen": screen },
+      React.createElement("button", { "aria-label": "Close report an issue", "data-esc-close": "", onClick: onClose })),
+  };
   const faucetOffers = { providers: faucet ? faucet.providers ?? ["github"] : [], welcome: Boolean(faucet), amounts: faucet ? { welcome: 5, claim: 100 } : {}, status: faucet?.status ?? null };
   // A `stored` map shared with an earlier harness is the same browser
   // reopened, or another tab of it.
@@ -454,7 +465,10 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
         welcome: async request => { faucetSubmissions.push(request); return faucet?.submit?.(request) ?? "new"; },
         retryWelcome: async request => { faucetSubmissions.push(request); return faucet?.submit?.(request) ?? "new"; },
       };
-      if (name === "./login.jsx" && (newWallet || unusedStored || markStands)) return { Login: ({ onCreate }) => React.createElement("button", { onClick: () => onCreate() }, "Create new wallet") };
+      if (name === "./login.jsx" && (newWallet || unusedStored || markStands)) return { Login: ({ onCreate, onReport }) => React.createElement(React.Fragment, null,
+        React.createElement("button", { onClick: () => onCreate() }, "Create new wallet"),
+        onReport && React.createElement("button", { onClick: () => onReport("login") }, "Report an issue")) };
+      if (name === "./report.jsx") return report ? reportModule : {};
       if (name === "./faucet.jsx") return {
         // One object, as the real hook's state is: the faucet hook's
         // effects follow its status and providers.
@@ -7255,4 +7269,110 @@ test("real App: a tip list checks the wallet's balance at handoff and sends once
     assert.equal(sends, 1, "the slide submits the list immediately");
     assert.equal(saved, null, "cleared once the wallet made the tips");
   } finally { await app.close(); }
+});
+
+// Report an issue (report.jsx), where network.json names the server's
+// `report`: a Settings row, the login screen's link and the `/#report` link.
+const reportScreen = app => app.host.querySelector('[aria-label="Report an issue full screen"]');
+
+test("real App: Settings offers Report an issue above Appearance, a page with a × back, only where reports are taken", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", openActivity: false, report: true });
+  try {
+    await app.activate("wallet-a");
+    await app.click("Settings");
+    const row = app.button("Report an issue");
+    assert.ok(row, "the row");
+    assert.match(row.textContent, /Tell us what went wrong\. No account needed\./);
+    const appearance = app.host.querySelector('button[aria-label^="Appearance"]');
+    assert.ok(row.compareDocumentPosition(appearance) & window.Node.DOCUMENT_POSITION_FOLLOWING, "above Appearance");
+    await app.click("Report an issue");
+    assert.equal(app.host.querySelector('[aria-label="Report page"]')?.dataset.screen, "settings");
+    assert.equal(app.button("Report an issue"), undefined, "in place of the list");
+    await app.click("Close report an issue");
+    assert.equal(app.host.querySelector('[aria-label="Report page"]'), null);
+    assert.ok(app.button("Report an issue"), "back on Settings");
+    await app.click("Report an issue");
+    await app.click("Done");
+    assert.ok(app.button("Report an issue"), "Done goes back to Settings too");
+  } finally { await app.close(); }
+  const off = await harness({ initiallyActive: "wallet-a", openActivity: false });
+  try {
+    await off.activate("wallet-a");
+    await off.click("Settings");
+    assert.ok(off.host.querySelector('button[aria-label^="Appearance"]'));
+    assert.equal(off.button("Report an issue"), undefined, "no row without `report`");
+  } finally { await off.close(); }
+  const refused = await harness({ initiallyActive: "wallet-a", openActivity: false, report: "off" });
+  try {
+    await refused.activate("wallet-a");
+    await refused.click("Settings");
+    assert.ok(refused.host.querySelector('button[aria-label^="Appearance"]'));
+    assert.equal(refused.button("Report an issue"), undefined, "no row while the server takes no reports");
+  } finally { await refused.close(); }
+});
+
+test("real App: the login screen's Report an issue opens the page full screen, and × goes back", async () => {
+  const app = await harness({ newWallet: true, report: true });
+  try {
+    await app.click("Report an issue");
+    assert.equal(reportScreen(app)?.dataset.screen, "login");
+    assert.ok(app.button("Create new wallet"), "over the login screen");
+    await app.click("Close report an issue");
+    assert.equal(reportScreen(app), null);
+  } finally { await app.close(); }
+  const off = await harness({ newWallet: true });
+  try {
+    assert.equal(off.button("Report an issue"), undefined, "no link without `report`");
+  } finally { await off.close(); }
+  const refused = await harness({ newWallet: true, report: "off" });
+  try {
+    assert.ok(refused.button("Create new wallet"));
+    assert.equal(refused.button("Report an issue"), undefined, "no link while the server takes no reports");
+  } finally { await refused.close(); }
+});
+
+test("real App: /#report opens the page even while the server takes no reports (the page says so)", async () => {
+  window.history.replaceState(null, "", "/#report");
+  const app = await harness({ newWallet: true, report: "off" });
+  try {
+    assert.equal(reportScreen(app)?.dataset.screen, "login");
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+test("real App: /#report opens the page over the login screen, and is taken out of the address bar", async () => {
+  window.history.replaceState(null, "", "/#report");
+  const app = await harness({ newWallet: true, report: true });
+  try {
+    assert.equal(window.location.hash, "", "read and cleared as the page loads");
+    assert.equal(reportScreen(app)?.dataset.screen, "login");
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+test("real App: /#report opens the page over the open wallet, at load and as the link changes", async () => {
+  window.history.replaceState(null, "", "/#report");
+  const app = await harness({ initiallyActive: "wallet-a", openActivity: false, report: true });
+  try {
+    assert.equal(window.location.hash, "");
+    await app.activate("wallet-a");
+    assert.equal(reportScreen(app)?.dataset.screen, "home", "the tab open under it");
+    await app.click("Close report an issue");
+    assert.equal(reportScreen(app), null);
+    await app.click("Contacts");
+    await act(async () => {
+      window.location.hash = "report";
+      await new Promise(resolve => setTimeout(resolve, 20));
+      await tick();
+    });
+    assert.equal(reportScreen(app)?.dataset.screen, "contacts", "a link opened on the loaded page");
+    assert.equal(window.location.hash, "", "and cleared");
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+test("real App: without `report`, /#report opens nothing", async () => {
+  window.history.replaceState(null, "", "/#report");
+  const app = await harness({ initiallyActive: "wallet-a", openActivity: false });
+  try {
+    await app.activate("wallet-a");
+    assert.equal(reportScreen(app), null);
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
 });

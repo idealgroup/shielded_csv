@@ -148,7 +148,7 @@ class DeployAutomation(unittest.TestCase):
         script = script.replace('${{ env.FAUCET_HOST }}', faucet_host(self.main))
         self.assertNotIn('${{', script)
         env = {**os.environ, 'HOST': 'wallet.shieldedcsv.com', 'FAUCET_HOST': faucet_host(self.main),
-               'FAUCET_SOCIAL_ENABLED': enabled}
+               'FAUCET_SOCIAL_ENABLED': enabled, 'GITHUB_SHA': '65d314904aa1b2c3d4e5f60718293a4b5c6d7e8f'}
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             copy_main_fixture(root)
@@ -175,6 +175,11 @@ class DeployAutomation(unittest.TestCase):
                 self.assertEqual(network['captcha'], 'https://wallet.shieldedcsv.com/create')
                 self.assertEqual(network['metrics'], 'https://wallet.shieldedcsv.com/metrics')
                 self.assertEqual(network['chain'], 'test')
+                # Report an issue: the app server's route, and the context
+                # reports attach.
+                self.assertEqual(network['report'], 'https://wallet.shieldedcsv.com/report')
+                self.assertEqual(network['network'], 'main')
+                self.assertEqual(network['build'], '65d3149')
                 # The wallet's network identity is the node's: same marker
                 # as the config deployed beside it.
                 top = (ROOT / 'deploy/glass_coins.toml').read_text().split('\n[', 1)[0]
@@ -339,7 +344,7 @@ class DeployAutomation(unittest.TestCase):
         build = re.search(r'(?m)^python3 deploy/staging/network-json\.py .*$', step).group()
         sed = re.search(r'(?ms)^sed -i -e "s#DEPLOY_HOST.*?site\.caddy$', step).group()
         env = {'PATH': '/usr/bin:/bin', 'DEPLOY_HOST': 'dev-wallet.shieldedcsv.com',
-               'FAUCET_HOST': faucet_host(self.dev)}
+               'FAUCET_HOST': faucet_host(self.dev), 'GITHUB_SHA': '65d314904aa1b2c3d4e5f60718293a4b5c6d7e8f'}
         import sys
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -358,6 +363,9 @@ class DeployAutomation(unittest.TestCase):
         self.assertEqual(network['faucet'], 'https://dev-faucet.shieldedcsv.com/faucet')
         self.assertEqual(network['faucet_page'], 'https://dev-faucet.shieldedcsv.com/')
         self.assertEqual(network['faucet_wallet_origin'], 'https://dev-wallet.shieldedcsv.com')
+        self.assertEqual(network['report'], 'https://dev-wallet.shieldedcsv.com/report')
+        self.assertEqual(network['network'], 'staging')
+        self.assertEqual(network['build'], '65d3149')
         self.assertRegex(caddy, r'(?m)^dev-faucet\.shieldedcsv\.com \{$')
         self.assertRegex(caddy, r'(?m)^dev-wallet\.shieldedcsv\.com \{$')
         faucet = config.split('\n[faucet]\n', 1)[1].split('\n[', 1)[0]

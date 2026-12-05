@@ -23,8 +23,8 @@ class L2AppPackage(unittest.TestCase):
             # Real runtime source and metadata; the browser bundle is irrelevant
             # to server module loading, so use a small static network document.
             (source / 'client/src').mkdir(parents=True)
-            for name in ['server.js', 'create-handler.js', 'derive-pool.js', 'derive-worker.js', 'ip-intel.js', 'ip-intel-update.mjs',
-                         'client/src/argon2-key.js', 'package.json', 'package-lock.json']:
+            for name in ['server.js', 'create-handler.js', 'report-handler.js', 'derive-pool.js', 'derive-worker.js', 'ip-intel.js', 'ip-intel-update.mjs',
+                         'client/src/argon2-key.js', 'client/src/report-format.js', 'package.json', 'package-lock.json']:
                 shutil.copy2(ROOT / 'web' / name, source / name)
             (source / 'dist').mkdir()
             network = {'sequencing': 'validator', 'publisher': 'fixture-only'}
@@ -71,7 +71,8 @@ export const verifySolution = createChallenge;
                             break
                         time.sleep(0.02)
                     self.assertIsNotNone(listening, 'packaged server did not start:\n' + stderr_path.read_text())
-                    for path, expected in [('/network.json', network), ('/welcome-retry', {'enabled': False})]:
+                    for path, expected in [('/network.json', network), ('/welcome-retry', {'enabled': False}),
+                                           ('/report', {'enabled': False, 'contact': False})]:
                         connection = http.client.HTTPConnection('127.0.0.1', int(listening[1]), timeout=5)
                         try:
                             connection.request('GET', path)

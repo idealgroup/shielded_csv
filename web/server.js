@@ -1,10 +1,12 @@
 // The web app's server: static files, the anonymous onboarding metrics
-// (client/src/metrics.js) and the captcha on wallet creation
+// (client/src/metrics.js), the captcha on wallet creation
 // (client/src/captcha.js), which, with a faucet, decides which new wallets
-// it welcomes. The wallet runs in the browser and talks to the node's
-// services itself, so the metrics' counts and the day's
-// wallet creations are the only state here, and any static file server that
-// serves dist/ the same way would do for the app without either.
+// it welcomes, and Report an issue (report-handler.js), which files a
+// report as a GitHub issue. The wallet runs in the browser and talks to the
+// node's services itself, so the metrics' counts, the day's wallet
+// creations and reports, and the reports' contacts file are the only state
+// here, and any static file server that serves dist/ the same way would do
+// for the app without them.
 import dotenv from "dotenv";
 dotenv.config({ path: ".env.local" });
 import { createChallenge, randomInt, verifySolution } from "altcha-lib";
@@ -15,6 +17,7 @@ import http from "node:http";
 import https from "node:https";
 import { MAX_LEVEL, busy, challengeLimiter, createAdmissionHandler, json } from "./create-handler.js";
 import { watchIntel } from "./ip-intel.js";
+import { createContactStore, createReportHandler, gitHubFromEnv } from "./report-handler.js";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -86,6 +89,8 @@ for (const signal of ["SIGTERM", "SIGINT"]) {
 const CAPTCHA_KEY = process.env.CAPTCHA_HMAC_KEY || crypto.randomBytes(32).toString("hex");
 // Status proofs cannot authorize creation/recovery, or vice versa.
 const STATUS_CAPTCHA_KEY = crypto.createHmac("sha256", CAPTCHA_KEY).update("welcome-status").digest("hex");
+// Nor can either be spent on a report, or a report's on them.
+const REPORT_CAPTCHA_KEY = crypto.createHmac("sha256", CAPTCHA_KEY).update("report").digest("hex");
 // Each challenge carries its key's signature under a key of its own, so a
 // solution is checked by that signature and not by deriving the key again.
 const keySecret = (secret) => crypto.createHmac("sha256", secret).update("derived-key").digest("hex");
@@ -321,6 +326,60 @@ const create = createAdmissionHandler({
   ...(process.env.IP_INTEL_FILE ? { intel: watchIntel(process.env.IP_INTEL_FILE) } : {}),
 });
 
+// Report an issue (report-handler.js): on when a GitHub App is configured
+// (REPORT_GITHUB_APP_ID, REPORT_GITHUB_INSTALLATION_ID and
+// REPORT_GITHUB_PRIVATE_KEY_B64, filing in REPORT_GITHUB_REPO), and a
+// reporter's contact kept only where REPORT_CONTACTS_FILE names a file. Its
+// challenges are a fixed level 2 (about 1.2 s on a desktop core) under a key
+// of their own, and limited per client as /create's are.
+const github = gitHubFromEnv(process.env);
+// The caps: a whole number of at least `least` (1 for a client's, so a cap
+// cannot be removed by setting it to 0; 0 for the server's, which then takes
+// no reports), else the default, said once in the log.
+const limit = (name, fallback, least) => {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const value = Number(raw);
+  if (Number.isInteger(value) && value >= least) return value;
+  console.error(`report: ${name} must be a whole number of at least ${least}; using ${fallback}`);
+  return fallback;
+};
+// A contacts file that cannot be read or written turns contacts off rather
+// than stopping the server.
+let saveContact = null;
+if (process.env.REPORT_CONTACTS_FILE) {
+  try {
+    saveContact = createContactStore(process.env.REPORT_CONTACTS_FILE);
+  } catch (err) {
+    console.error(`report: REPORT_CONTACTS_FILE is unusable (${err.code ?? "error"}); contacts are off`);
+  }
+}
+// The network this server serves, from its own network.json (`main` or
+// `staging`): the issue's `network:` label and Context row are this, never
+// what a client says. Anything else, or no readable file, names none.
+let servedNetwork = null;
+try {
+  const served = JSON.parse(fs.readFileSync(path.join(STATIC_ROOT, "network.json"), "utf8"))?.network;
+  if (served === "main" || served === "staging") servedNetwork = served;
+} catch {}
+const report = createReportHandler({
+  enabled: Boolean(github),
+  network: servedNetwork,
+  contacts: Boolean(saveContact),
+  verify: (payload) => verifiedSolution(payload, REPORT_CAPTCHA_KEY),
+  createChallenge: () => captchaChallenge(REPORT_CAPTCHA_KEY, { purpose: "report" }, 2),
+  challengeWait: challengeLimiter(),
+  overloaded,
+  fileIssue: github?.fileIssue,
+  findIssue: github?.findIssue,
+  ...(saveContact ? { saveContact } : {}),
+  clientAddress: statusAddress,
+  clientKey: statusClientKey,
+  hourly: limit("REPORT_HOURLY", 5, 1),
+  daily: limit("REPORT_DAILY", 20, 1),
+  dailyTotal: limit("REPORT_DAILY_TOTAL", 100, 0),
+});
+
 // Static file serving: hashed files under assets/ are cached for good,
 // everything else is revalidated. A file's .br or .gz sibling (written by the
 // build) is sent instead when the browser accepts it.
@@ -400,6 +459,11 @@ async function route(req, res) {
   }
   if (req.method === "POST" && requestUrl.pathname === "/welcome-status") return welcomeStatus(req, res);
   if (req.method === "POST" && requestUrl.pathname === "/create") return create(req, res);
+  if (requestUrl.pathname === "/report") {
+    if (req.method === "GET") return report.status(req, res);
+    if (req.method === "POST") return report.submit(req, res);
+  }
+  if (req.method === "POST" && requestUrl.pathname === "/report/challenge") return report.challenge(req, res);
   const root = STATIC_ROOT;
   const requestedPath = requestUrl.pathname === "/" ? "/index.html" : decodeURIComponent(requestUrl.pathname);
   const filePath = path.join(root, requestedPath);
