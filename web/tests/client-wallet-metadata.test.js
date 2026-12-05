@@ -974,7 +974,7 @@ test("a browser handoff import passes unmodified text to the shared wire parser"
   const handoff = `glass-handoff-v1:${"ab".repeat(128)}`;
   const inputs = [handoff, `${handoff}\r\n`, `\ufeff${handoff}`, ` ${handoff}`, `${handoff}\n\n`];
   for (const input of inputs) {
-    await adapter.importProof(await viewOf(adapter), new File([input], "glass-handoff.txt"));
+    await adapter.importProof(await viewOf(adapter), new File([input], "any-name.bin"));
   }
   const placeholder = new File(["Shielded CSV coin proof for transfer 1\n"], "glass-coin-proof-1.txt");
   assert.equal((await adapter.importProof(await viewOf(adapter), placeholder)).placeholder, true);
@@ -1233,7 +1233,7 @@ test("a prepared handoff is handed out only while the wallet it was prepared in 
   // Prepared in the wallet open now, it is shared and marked.
   const now = await viewOf(adapter);
   await adapter.shareHandoff(now, 3, await adapter.prepareHandoff(now, 3));
-  assert.deepEqual(shared, ["glass-handoff.txt"]);
+  assert.deepEqual(shared.map((name) => name.replace(/\d{4}-\d{2}-\d{2}/, "<date>")), ["shielded-csv-coin-proof-<date>.txt"]);
   assert.deepEqual(fixture.walletCalls.map((call) => Object.keys(call)[0]), ["prepare_handoff", "mark_handoff_shared"]);
 });
 
@@ -1247,7 +1247,7 @@ test("a share the browser refuses is saved instead, and one the user closes is n
     const handoff = await adapter.prepareHandoff(view, 3);
     fixture.walletCalls.length = 0;
     await adapter.shareHandoff(view, 3, handoff);
-    assert.deepEqual(app.downloads, saved ? ["glass-handoff.txt"] : [], `${name}: ${saved ? "downloaded" : "nothing saved"}`);
+    assert.deepEqual(app.downloads.map((file) => file.replace(/\d{4}-\d{2}-\d{2}/, "<date>")), saved ? ["shielded-csv-coin-proof-<date>.txt"] : [], `${name}: ${saved ? "downloaded" : "nothing saved"}`);
     assert.deepEqual(fixture.walletCalls.map((call) => Object.keys(call)[0]), saved ? ["mark_handoff_shared"] : []);
   }
 });

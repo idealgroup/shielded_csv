@@ -32,11 +32,18 @@ export function handleFromInput(value) {
 // The handle a tip link (`/#tip=@handle`, from any site serving the app)
 // names, lowercased; null for anything else.
 export function tipFromLink(value, base) {
+  const written = tipLinkHandle(value, base);
+  return written === null ? null : written.toLowerCase();
+}
+
+// The handle a tip link names as the link writes it, without its `@`, to
+// show (`tipFromLink` reads it for lookups); null for anything else.
+export function tipLinkHandle(value, base) {
   try {
     const url = new URL(String(value ?? "").trim(), base);
     const tip = new URLSearchParams(url.hash.slice(1)).get("tip");
-    if (tip === null) return null;
-    return normaliseHandle(tip);
+    if (tip === null || normaliseHandle(tip) === null) return null;
+    return tip.trim().replace(/^@/, "");
   } catch {
     return null;
   }

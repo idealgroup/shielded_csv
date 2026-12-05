@@ -1176,7 +1176,9 @@ async function shareHandoff(view, id, handoff = null) {
   if (handoff && (!sameView(handoff.view, view) || handoff.id !== id)) return;
   const note = `${PROOF_PLACEHOLDER_HEADER}${id}\nPlaceholder: recursive proofs are stubs, so this file proves nothing.\n`;
   const content = handoff?.text ?? note.padEnd(PROOF_PLACEHOLDER_SIZE, ".");
-  const filename = handoff ? "glass-handoff.txt" : `glass-coin-proof-${id}.txt`;
+  // Named as the wallet file is (`shielded-csv-wallet-<date>.wallet`); Import
+  // a coin proof reads any file, whatever its name.
+  const filename = handoff ? `shielded-csv-coin-proof-${new Date().toISOString().slice(0, 10)}.txt` : `shielded-csv-coin-proof-${id}.txt`;
   const file = new File([content], filename, { type: "text/plain" });
   // A share that fails falls back to a download, started only once the
   // wallet is checked again under its lock: the share sheet may have been

@@ -785,6 +785,43 @@ test("real App: Send opens on Send to, and a withdrawal shows the page before it
   } finally { await app.close(); }
 });
 
+test("real App: a tip link opens its tip review in the case the link writes", async () => {
+  window.history.replaceState(null, "", "/#tip=@MixedExample");
+  const looked = [];
+  const names = {
+    resolve: async handle => { looked.push(handle); return { registered: false, handle, address: null }; },
+    // The account's preview answers in lowercase: it says nothing of the case.
+    profile: async handle => ({ state: "found", handle, name: "Mixed", picture: null }),
+    refresh: async () => [], list: async () => ({ tips: [] }),
+  };
+  const app = await harness({ initiallyActive: "wallet-a", names, openActivity: false });
+  try {
+    await app.activate("wallet-a");
+    await app.settle(() => {});
+    assert.equal(app.host.querySelector('input[aria-label="X handle"]')?.value, "MixedExample");
+    assert.match(app.host.textContent, /Mixed/, "the preview has answered");
+    assert.deepEqual([...new Set(looked)], ["mixedexample"], "looked up lowercased");
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
+test("real App: a starter X handle picked on Send to opens its tip review in the case the list shows", async () => {
+  const names = {
+    resolve: async handle => ({ registered: false, handle, address: null }),
+    // The account's preview answers in lowercase: it says nothing of the
+    // case, so the starter's stays.
+    profile: async handle => ({ state: "found", handle, name: "Liam", picture: null }),
+    refresh: async () => [], list: async () => ({ tips: [] }),
+  };
+  const app = await harness({ initiallyActive: "wallet-a", names });
+  try {
+    await app.activate("wallet-a"); await app.click("Send");
+    await app.click("Tip @LiamEagen on X");
+    await app.settle(() => {});
+    assert.equal(app.host.querySelector('input[aria-label="X handle"]')?.value, "LiamEagen");
+    assert.match(app.host.textContent, /Liam/, "the preview has answered");
+  } finally { await app.close(); }
+});
+
 test("real App: identity activation hydrates its stored requests and selected QR without overwriting it", async () => {
   const selected = request("selected", "NEW WALLET REQUEST");
   const app = await harness({ seed({ metadata }) {
@@ -861,7 +898,7 @@ test("real App: a Bitcoin address on Send to shows the Bitcoin wording before it
     await enterSendTo(app, "bitcoin-destination");
     await app.click("Continue");
     assert.ok(app.button("Slide to withdraw"));
-    assert.match(app.host.textContent, /Bitcoin withdrawals make the payout amount/);
+    assert.doesNotMatch(app.host.textContent, /Bitcoin withdrawals make the payout amount/, "the page just passed is not repeated");
   } finally { await app.close(); }
 });
 

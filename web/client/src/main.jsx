@@ -64,7 +64,7 @@ function CardAction({ children }) {
   const present = useIsPresent();
   return present && host ? createPortal(children, host) : present ? children : null;
 }
-import { afterBackgroundClaim, CLAIM_ROW_STATES, CLAIMED_TIP, claimActivityNote, claimableTips, FRAGMENT_KEYS, TIP_CHECK_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, FAUCET_AFTER_LINK, faucetAfterLink, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, noXAccount, PAYOUT_CHECK_MS, receivedTipLabel, releases, rememberProfile, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreRecovery, restoreQuestion, RESTORE_SAVE_FAILED, restoreSaved, restoreShown, RESTORE_UNSAVED, savedProfile, rowSettled, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipHandles, tippedHandles, tipProfile, tipProfiles, tipRevocable, tipState, tipSuggestions, topUpLow, unlinked, WALLET_CHANGED, coinsToCheck, withClaim, withPayouts, withReceived, accountHandles, alreadyLinkedMessage, isAccountId, LINK_CAP_MESSAGE, linkedAccount, linkFull, linkPrivacy, markReceivedTips, MAX_LINKED_HANDLES, overCapMessage, payoutEntries, restoreOverCap, RESTORE_TOO_MANY, typedHandles } from "./tips.js";
+import { afterBackgroundClaim, CLAIM_ROW_STATES, CLAIMED_TIP, claimActivityNote, claimableTips, FRAGMENT_KEYS, TIP_CHECK_MS, TOP_UP_MS, claim as claimTips, claimLanded, claimSummary, closedClaimRow, FAUCET_AFTER_LINK, faucetAfterLink, handleFromInput, isClaimLink, linkAndClaim, collecting, linkedTo, markTips, namesErrorMessage, notLinkedMessage, noXAccount, PAYOUT_CHECK_MS, receivedTipLabel, releases, rememberProfile, RESTORE_KEY, restoreAnswered, restoreDone, restoredHandles, restoreOpen, restoreRecovery, restoreQuestion, RESTORE_SAVE_FAILED, restoreSaved, restoreShown, RESTORE_UNSAVED, savedProfile, rowSettled, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipLabel, tipLinkHandle, tipHandles, tippedHandles, tipProfile, tipProfiles, tipRevocable, tipState, tipSuggestions, topUpLow, unlinked, WALLET_CHANGED, coinsToCheck, withClaim, withPayouts, withReceived, accountHandles, alreadyLinkedMessage, isAccountId, LINK_CAP_MESSAGE, linkedAccount, linkFull, linkPrivacy, markReceivedTips, MAX_LINKED_HANDLES, overCapMessage, payoutEntries, restoreOverCap, RESTORE_TOO_MANY, typedHandles } from "./tips.js";
 
 const metadata = wallet.metadata;
 // The network's names service, for tips to X handles, where network.json
@@ -505,8 +505,9 @@ function linkParam(url, key) {
 }
 
 function protocolPayload() {
-  // A tip link, /#tip=@handle: Send opens with the handle filled in.
-  const tip = NAMES && tipFromLink(location.href, location.href);
+  // A tip link, /#tip=@handle: Send opens with the handle filled in, in
+  // the case the link writes it (read lowercased for lookups).
+  const tip = NAMES && tipLinkHandle(location.href, location.href);
   if (tip) return `@${tip}`;
   const payload = linkParam(new URL(location.href), "pay");
   if (!payload) return null;
@@ -2008,7 +2009,7 @@ function AmountField({ amount, price, label = "Amount", compact = false, current
           room is kept, hidden, until there is a price to switch to. */}
       {!compact && <CurrencyToggle amount={amount} className={`shrink-0 ${price ? "" : "invisible"}`} />}
       </div>
-      {amount.hit && notice ? <Notice>Not enough balance</Notice> : sub !== undefined && <div className="wallet-amount-sub mt-1 text-center text-xs">{sub || " "}</div>}
+      {amount.hit && notice ? <Notice>{amount.refusal}</Notice> : sub !== undefined && <div className="wallet-amount-sub mt-1 text-center text-xs">{sub || " "}</div>}
     </div>
   );
 }
@@ -2374,6 +2375,10 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // the page before a withdrawal's review): the user takes a new one or
   // asks for it all the same.
   const [reused, setReused] = useState(null);
+  // Whether the withdrawal on the review was shown the page saying it
+  // leaves the private pool: its review then does not say so again, and
+  // one that skipped the page (a Retry, a kept draft) says it in a line.
+  const [warned, setWarned] = useState(false);
   // Unset (null, which reads as off) until the switch is turned or a kept
   // payment restores it.
   const [tell, setTell] = useState(() => padRestored?.list[padRestored.at].tell ?? start.tell ?? null);
@@ -2494,7 +2499,8 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
 
   const exceeds = (value) => balance !== null && value > balance;
   // A request that names its amount fixes the pad.
-  const amount = useAmount({ price, initial: start.amount, limit: exceeds, fixed: requested !== null });
+  const amount = useAmount({ price, initial: start.amount, limit: exceeds, fixed: requested !== null,
+    refusal: balance !== null ? `Only ${formatBtc(balance)} available` : undefined });
   const { sats, shake } = amount;
   const [feeAnswer, setFeeAnswer] = useState(null);
   const [quoteAttempt, setQuoteAttempt] = useState(0);
@@ -2639,7 +2645,12 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
       setAddress("");
       setRecipient(null);
       if (amount.inUsd) amount.set(preserve ? sats : entryAmount.current);
-      showTip(handle);
+      // Shown as the user or the tip link wrote it, or else as the list
+      // shows it (a saved profile's or a starter's casing): `handle` is
+      // lowercased for the lookup, and the field is read the same way
+      // whatever its case.
+      const written = tipLinkHandle(value, location.href) ?? String(value ?? "").trim().replace(/^@/, "");
+      showTip(written !== handle && written.toLowerCase() === handle ? written : displayHandle(handle));
       const looking = Promise.resolve(NAMES.profile?.(handle)).catch(() => null);
       let view = null;
       try {
@@ -2663,7 +2674,10 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
         if (read !== reads.current) return;
         const profile = tipProfile(found, live);
         const route = { tip: found.handle, registered: found.registered, tipAddress: found.address ?? null, tipView: view, profile };
-        if (profile.state === "found") setTipTyped(profile.handle);
+        // X's own case where it says more than the lowercased handle; an
+        // all-lowercase answer keeps the case the field shows (the user's,
+        // a starter's).
+        if (profile.state === "found" && profile.handle !== handle) setTipTyped(profile.handle);
         setTipTo(route);
         setReading(false);
         return route;
@@ -2714,6 +2728,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
       setBridge(null);
       setPayout(null);
       setReading(false);
+      setWarned(warn);
       move(warn ? "leaving" : "pad");
       wallet.lightning.terms(sendView).then(
         async (terms) => {
@@ -2762,6 +2777,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
       setBridge(null);
       setPayout(null);
       setReading(false);
+      setWarned(warn);
       move(warn ? "leaving" : "pad");
       wallet.withdrawals.status(sendView).then(
         async (status) => {
@@ -2867,9 +2883,15 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
       ...[...tipped, ...recentHandles].map((handle) => handleFromInput(`@${handle}`)).filter(Boolean),
     ])]
     : [];
-  const displayHandle = (handle) => savedProfile(profiles, handle)?.handle
-    ?? STARTER_X_CONTACTS.find((contact) => contact.handle === handle)?.shown
-    ?? handle;
+  // A saved profile's case, a starter's, else the handle: a saved
+  // all-lowercase handle (a registered route's, as the tip service names
+  // it) says nothing of its case, so a starter's case wins over it.
+  const displayHandle = (handle) => {
+    const saved = savedProfile(profiles, handle)?.handle;
+    return (saved !== handle && saved)
+      || STARTER_X_CONTACTS.find((contact) => contact.handle === handle)?.shown
+      || saved || handle;
+  };
   const handleMatches = knownHandles.filter((handle) => handle.includes(filter.replace(/^@/, "")));
   const typedHandle = NAMES ? handleFromInput(query) : null;
   const hasMatches = contactMatches.length > 0 || handleMatches.length > 0;
@@ -4363,6 +4385,8 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
               heading={<>
               <div className="wallet-send-amount relative shrink-0">
                 {needsAmount && <p role="alert" className="absolute inset-x-0 bottom-full mb-1 text-center text-xs leading-none text-red-600 dark:text-red-400">{sendError}</p>}
+                {/* What the slide makes, said as the funded gift's card says it. */}
+                <h2 className="mb-1 text-center text-[12px] leading-tight">Fund a gift link. Anyone with it can claim the gift.</h2>
                 <AmountField amount={amount} price={price} pad sub={amount.inUsd ? formatBtc(amount.sats) : formatUsd(amount.sats, price)} />
               </div>
               <div className="wallet-keypad-slot">
@@ -4609,7 +4633,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
             <BoxFrame flat view="fixed-review">
               <div className="min-h-0 flex-1 overflow-y-auto p-3" inert={submitting || undefined}>
                 {paymentError}
-                {recipient?.withdraw && <WithdrawalPrivacy rail={recipient.lightning ? "lightning" : "bitcoin"} />}
+                {recipient?.withdraw && !warned && <WithdrawalPrivacy rail={recipient.lightning ? "lightning" : "bitcoin"} />}
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
                     <p className="text-xs">Recipient</p>
@@ -4637,7 +4661,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
         {mode === "pad" && !fixedScan && (
           <Fade instantExit key="pad" className="send-review no-scrollbar flex min-h-0 flex-1 flex-col gap-1 overflow-x-hidden overflow-y-auto">
             <div className="send-review-receivers min-h-[100px] flex-1">{paymentList}</div>
-            {recipient?.withdraw && <WithdrawalPrivacy rail={recipient.lightning ? "lightning" : "bitcoin"} />}
+            {recipient?.withdraw && !warned && <WithdrawalPrivacy rail={recipient.lightning ? "lightning" : "bitcoin"} />}
             {reading && <p role="status">Reading request…</p>}
             {/* The pad shrinks to its floor first; then the notes scroll under
                 the switches (and the review's own × where Send has no
@@ -4647,7 +4671,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                 {sharingControls}
                 {/* The pad's refusal, over the pad: the payee's row is too
                     short for it, and here no key moves under the finger. */}
-                {amount.hit && <span className="shrink-0 text-xs"><Notice>Not enough balance</Notice></span>}
+                {amount.hit && <span className="shrink-0 text-xs"><Notice>{amount.refusal}</Notice></span>}
                 {/* Where Send has no frame × (opened in Activity), the review's
                     own × drops every payment kept and goes back to choosing
                     a payee. */}
@@ -4869,7 +4893,7 @@ function TipReview({ fieldRef, typed, onType, tipped, profiles, reading, error, 
   const missing = to?.profile?.state === "missing";
   const unavailable = !handle || reading || sending || blocked || missing;
   const canCheck = !unavailable && !to && !keyChanged;
-  const paymentWarning = sendError ? sentence(sendError) : amount.hit ? "Not enough balance" : "";
+  const paymentWarning = sendError ? sentence(sendError) : amount.hit ? amount.refusal : "";
   const handleWarning = error || (notHandle ? namesErrorMessage({ namesCode: "handle" }) : missing ? noXAccount(to.tip) : "");
   return (
     <form
@@ -5096,7 +5120,9 @@ function requestState(status) {
 // The amount typed on the number pad, in ₿ or, at `price`, in dollars.
 // A key that would take it over `limit` (Send's balance) or a pad that is
 // `fixed` (a request that names its amount) shakes the figure instead.
-function useAmount({ price, initial = 0, limit = () => false, fixed = false }) {
+// `refusal`: what the pad says of a key refused for the limit, the most it
+// allows named, since the refused figure itself is not shown.
+function useAmount({ price, initial = 0, limit = () => false, fixed = false, refusal = "Not enough balance" }) {
   const [amountStr, setAmountStr] = useState(initial ? String(initial) : "");
   const [inUsd, setInUsd] = useState(false);
   const [sats, setSats] = useState(initial || 0);
@@ -5145,7 +5171,7 @@ function useAmount({ price, initial = 0, limit = () => false, fixed = false }) {
     setInUsd(usd);
     setSats(value);
   };
-  return { amountStr, inUsd, sats, scope, shake, hit, enter, setCurrency, set };
+  return { amountStr, inUsd, sats, scope, shake, hit, refusal, enter, setCurrency, set };
 }
 
 // ₿ or $ for the amount being typed (`useAmount`).
