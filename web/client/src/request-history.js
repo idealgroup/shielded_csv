@@ -1,10 +1,24 @@
-// Requests made have a rolling history. A faucet ask stays until its own
-// receipt matching settles or removes it.
+// Requests made have a rolling history, newest first. A faucet ask stays
+// until its own receipt matching settles or removes it. Retired requests
+// (asked of a contact instead, `retire`) keep the newest
+// REQUEST_HISTORY_LIMIT of their own, beside as many of the rest: hidden
+// while open, they would otherwise push out the requests Activity shows,
+// and one paid shows as any request does, so it is evicted only by newer
+// retired ones, never ahead of an older request. The newest request, until
+// it is retired, counts toward neither: Request makes it for its code before
+// it can tell whether Ask <name> will retire it, and counting it then would
+// evict the oldest request Activity shows for one that may never show. The
+// next request made counts it, as one not retired, or `retire` as retired.
+// Only Request makes requests other than faucet asks, so the newest one is
+// always that unclassified one; every trim (here, the app-data merge and
+// the faucet history) applies the same rule.
 export const REQUEST_HISTORY_LIMIT = 50;
 
 export function keepRequestHistory(entries) {
-  let completed = 0;
-  return entries.filter((entry) => entry.faucet || completed++ < REQUEST_HISTORY_LIMIT);
+  const newest = entries.find((entry) => !entry.faucet);
+  const waiting = newest && !newest.retired ? newest : null;
+  let shown = 0, retired = 0;
+  return entries.filter((entry) => entry.faucet || entry === waiting || (entry.retired ? retired++ : shown++) < REQUEST_HISTORY_LIMIT);
 }
 
 // Complete the durable write before asking a courier. Bound wallet storage
@@ -71,6 +85,21 @@ export function answeredIn(turn, request) {
   }
 }
 
+// Whether Activity leaves out `entry`, a request of this wallet's own, as
+// the wallet last read it (`status`, from `request_status`): a retired one
+// (asked of a contact instead) while the wallet says it is open with no
+// payment on its way, or has not said yet. Paid in part or in full, or a
+// payment to it on its way, it shows as any request does.
+export function retiredOpen(entry, status) {
+  if (!entry?.retired) return false;
+  if (!status) return true;
+  try {
+    return status.status === "open" && BigInt(status.pending ?? 0) === 0n;
+  } catch {
+    return false;
+  }
+}
+
 // `view` is the wallet's whose Request screen asks (wallet-view.js), which
 // issues the request and whose history is written.
 export function createRequestActions({ wallet, ready, history, view }) {
@@ -92,5 +121,13 @@ export function createRequestActions({ wallet, ready, history, view }) {
     }, view);
     return entry;
   };
-  return { create };
+  // Mark `request` retired: one made for the code on Request and then sent
+  // to a contact instead (Ask <name>), which asks under a request of its
+  // own. It stays in the history, as its code may have been scanned and a
+  // payment to it can still arrive; Activity leaves it out only while it
+  // is open and unanswered (`retiredOpen`), so one ask reads as one row.
+  // Retired, it counts among the retired requests (`keepRequestHistory`).
+  const retire = (request) =>
+    history.update((list) => keepRequestHistory(list.map((e) => (e.request === request && !e.retired ? { ...e, retired: true } : e))), view);
+  return { create, retire };
 }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import fs from "node:fs";
 import vm from "node:vm";
-import { createRequestActions, createRequestHistory, keepRequestHistory } from "./request-history.js";
+import { createRequestActions, createRequestHistory, keepRequestHistory, retiredOpen } from "./request-history.js";
 import { createWalletMetadata } from "./wallet-metadata.js";
 
 const key = "requests";
@@ -33,14 +33,15 @@ function harness(entries = [], paid = new Set(), unread = new Set()) {
 const fullHistory = () => Array.from({ length: 50 }, (_, i) => ({ request: `kept-${i}` }));
 
 test("rolling history retains unresolved faucet asks in their existing order", () => {
-  const ordinary = [...fullHistory(), { request: "oldest-ordinary" }];
+  // The newest, which Request may yet retire, waits to be counted.
+  const ordinary = [{ request: "newest" }, ...fullHistory(), { request: "oldest-ordinary" }];
   for (const state of ["asked", "queued", "recovering", "interrupted", "failed", "acknowledged"]) {
     const faucet = { request: "faucet", faucet: true, state, amount: 5, payment_coins: ["missing-proof"] };
     const entries = [...ordinary, faucet];
     const kept = keepRequestHistory(entries);
-    assert.deepEqual(kept, [...ordinary.slice(0, 50), faucet]);
+    assert.deepEqual(kept, [...ordinary.slice(0, 51), faucet]);
     assert.equal(kept.at(-1), faucet, `${state} faucet metadata stays intact`);
-    assert.equal(kept.length, 51);
+    assert.equal(kept.length, 52);
   }
 });
 
@@ -49,7 +50,9 @@ test("editing the oldest paid request preserves its row and the history limit, a
   const state = harness([...fullHistory().slice(0, 49), original], new Set([original.request]));
   const edited = await state.actions().create(7, "edited", original.request);
   assert.deepEqual(state.rows().slice(0, 2).map((row) => row.request), [edited.request, original.request]);
-  assert.equal(state.rows().length, 50);
+  // Fifty counted, beside the edited one, newest, which waits to be.
+  assert.equal(state.rows().length, 51);
+  assert.equal(state.rows().at(-1).request, "kept-48");
   assert.equal(state.rows()[0].memo, "edited");
   // How each stands is the wallet's to say: the browser keeps no sum.
   assert.ok(state.rows().every((row) => !("paid" in row) && !("payments" in row)));
@@ -168,4 +171,66 @@ test("Retry loading clears its banner whether the update answers at once or late
     await context.retryData();
     assert.deepEqual(shown, [expected]);
   }
+});
+
+test("a request asked of a contact instead stays in the history, marked retired", async () => {
+  const state = harness([{ request: "code", amount: 5 }, { request: "other" }]);
+  await state.actions().retire("code");
+  assert.deepEqual(state.rows(), [{ request: "code", amount: 5, retired: true }, { request: "other" }], "its code may have been scanned");
+  assert.deepEqual(state.turns, ["view"], "written in the turn of the Request screen's wallet");
+});
+
+test("Activity leaves out a retired request only while it is open and unanswered", () => {
+  const open = { status: "open", pending: 0 };
+  assert.equal(retiredOpen({ request: "code" }, open), false, "one not retired shows");
+  assert.equal(retiredOpen({ request: "code", retired: true }, open), true);
+  assert.equal(retiredOpen({ request: "code", retired: true }, undefined), true, "nor before the wallet says");
+  assert.equal(retiredOpen({ request: "code", retired: true }, null), true);
+  assert.equal(retiredOpen({ request: "code", retired: true }, { status: "open", pending: "3" }), false, "a payment on its way shows it");
+  assert.equal(retiredOpen({ request: "code", retired: true }, { status: "partly_paid", received: "2", pending: 0 }), false);
+  assert.equal(retiredOpen({ request: "code", retired: true }, { status: "paid", pending: 0 }), false);
+});
+
+test("retired requests keep a rolling history of their own and never push out the rest", async () => {
+  // Fifty contact asks after an outstanding request: each makes the QR's
+  // request and retires it.
+  const state = harness([{ request: "outstanding", amount: 5 }]);
+  for (let i = 0; i < 50; i++) {
+    const { request } = await state.actions().create(1, `ask ${i}`);
+    await state.actions().retire(request);
+  }
+  assert.equal(state.rows().length, 51);
+  assert.equal(state.rows().at(-1).request, "outstanding", "the request Activity shows stays");
+  assert.equal(state.rows().filter((row) => row.retired).length, 50);
+
+  // Each kind keeps its newest fifty, in order: a retired one, which shows
+  // once paid, goes only for newer retired ones, never ahead of an older
+  // request.
+  const retired = Array.from({ length: 51 }, (_, i) => ({ request: `retired-${i}`, retired: true }));
+  const entries = [...retired.slice(0, 25), ...fullHistory(), ...retired.slice(25), { request: "oldest" }];
+  const kept = keepRequestHistory(entries);
+  assert.deepEqual(kept, [...retired.slice(0, 25), ...fullHistory(), ...retired.slice(25, 50)]);
+});
+
+test("asking a contact evicts no request: the newest counts only once it is retired or another is made", async () => {
+  // Fifty requests Activity shows; Request makes one for its code and Ask
+  // <name> retires it.
+  const state = harness(fullHistory());
+  const { request } = await state.actions().create(1, "");
+  assert.equal(state.rows().length, 51, "made for the code, it waits to be counted");
+  await state.actions().retire(request);
+  assert.deepEqual(state.rows().filter((row) => !row.retired), fullHistory(), "all fifty stay");
+  assert.deepEqual(state.rows().filter((row) => row.retired).map((row) => row.request), [request]);
+
+  // One left on show, never asked of a contact, counts once the next is
+  // made: the oldest then goes, and only it.
+  const shown = harness(fullHistory());
+  const first = await shown.actions().create(1, "");
+  const second = await shown.actions().create(2, "");
+  assert.deepEqual(shown.rows().map((row) => row.request), [second.request, first.request, ...fullHistory().slice(0, 49).map((row) => row.request)]);
+
+  // The app-data merge and the faucet history trim by the same rule, so
+  // neither drops what Request's own write keeps.
+  assert.deepEqual(keepRequestHistory(state.rows()), state.rows());
+  assert.deepEqual(keepRequestHistory(shown.rows()), shown.rows());
 });

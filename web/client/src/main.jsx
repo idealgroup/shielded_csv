@@ -21,7 +21,7 @@ import * as wallet from "./client-wallet.js";
 import { isView, keptView, ownerOf, sameView } from "./wallet-view.js";
 import { intentFor, keptIntent, makeIntent } from "./payment-intent.js";
 import { contactAddresses } from "./contact-book.js";
-import { createRequestActions, createRequestHistory } from "./request-history.js";
+import { createRequestActions, createRequestHistory, retiredOpen } from "./request-history.js";
 import { FAUCET_WELCOME_KEY } from "./wallet-metadata.js";
 import { createGivenGiftStore } from "./given-gifts.js";
 import { milestone } from "./metrics.js";
@@ -112,8 +112,9 @@ const sameWallet = (a, b) => !!a && !!b && a.identity === b.identity && a.instan
 const CACHE_KEY = "glass_app_cache";
 const SEEN_INCOMING_TRANSFERS_KEY = "seen_incoming_transfers";
 // Requests made with an amount, newest first:
-// `[{ request, address, amount, memo, created }]`. How each stands is the
-// wallet's to say (`requestStatus`), not kept here; an entry an earlier
+// `[{ request, address, amount, memo, created, retired? }]` (`retired`: asked
+// of a contact instead, `retiredOpen`). How each stands is the wallet's to
+// say (`requestStatus`), not kept here; an entry an earlier
 // version saved may still carry its own `paid` and `payments`, unread.
 const REQUESTS_KEY = "glass_requests";
 // The request Request shows, kept across tabs and reloads (its `request`).
@@ -5285,7 +5286,7 @@ function AskBlank({ label, open, onOpen, clear, children }) {
 // number pad while the amount is being entered; the address book while a
 // contact is being chosen. The frame's × steps back: from the pad or the
 // address book to the card, and from the card it closes Request.
-export function RequestPanel({ request, shown, checked = null, book, price, balance = null, header, contact = null, onCreate, onReveal = async () => {}, onShow, actions, onAsk, viewRef, closeRef }) {
+export function RequestPanel({ request, shown, checked = null, book, price, balance = null, header, contact = null, onCreate, onRetire = async () => {}, onReveal = async () => {}, onShow, actions, onAsk, viewRef, closeRef }) {
   const present = useIsPresent();
   const active = useRef(false);
   useLayoutEffect(() => {
@@ -5379,12 +5380,19 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
   } : amount;
   const savedNote = view === "pad" && sameTerms ? askedMemo : "";
   const offered = useOffered(uri && onCode ? uri : "", checked);
+  // The requests this panel's Copy link or Share handed out: one of them
+  // stays in Activity when a contact is asked.
+  const handed = useRef(new Set());
   const copyCurrent = () => {
-    if (uri) handOut(current, offered, (check) => copy(uri, offered, check));
+    if (!uri) return;
+    handed.current.add(current);
+    handOut(current, offered, (check) => copy(uri, offered, check));
   };
   const handOutCode = () => {
-    if (uri && canShare) handOut(current, offered, share);
-    else copyCurrent();
+    if (uri && canShare) {
+      handed.current.add(current);
+      handOut(current, offered, share);
+    } else copyCurrent();
   };
   const openPad = () => {
     if (onCode && !sameTerms) amount.set(askedAmount, true);
@@ -5441,11 +5449,24 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
     else openRequest();
   };
   const [busy, setBusy] = useState(false);
+  // Ask <name> sends the contact a request of its own, signed on a fresh
+  // address, which Activity shows as "You asked <name>" until it is paid or
+  // cancelled. The code's request made here for the same amount (by Done,
+  // or by choosing the contact) is then retired, unless Copy link or Share
+  // handed it out: Activity leaves it out while it stays open and unpaid,
+  // so one ask does not read as two open requests, the plain one never
+  // closed by the contact's payment. Its code may have been scanned, so a
+  // payment to it still shows its row.
   const askContact = async () => {
     setBusy(true);
     setError("");
     try {
       await onAsk(picked, askedAmount, "");
+      const own = made.current;
+      if (own && own === current && !handed.current.has(own)) {
+        made.current = undefined;
+        await onRetire(own).catch(() => {});
+      }
       setAsked(true);
     } catch (e) {
       setError(uiError(e, `Could not ask ${picked.name}`));
@@ -6964,17 +6985,26 @@ function contactRequestRow(row, { payment, onPay, onDecline, onCancel }) {
   };
 }
 
+// A tap on the row opens it, as any row's does; its link is copied only by
+// Copy link there, beside Cancel request, so opening the row to cancel
+// copies nothing.
 function SentRequestHistoryRow({ row, onCancel, ...common }) {
   const present = useIsPresent();
   const request = present && row.state === "open" ? row.request : null;
   const offered = useOffered(request);
   const { copy, status } = useCopyToClipboard();
   const details = contactRequestRow(row, { onCancel });
+  const copyLink = request && (
+    <ActivityAction
+      icon={status === "copied" ? CHECK_ICON : COPY_ICON}
+      label={status === "copied" ? "Copied" : status === "error" ? "Failed" : "Copy link"}
+      name="Copy the request link"
+      onClick={() => handOut(request, offered, checked => copy(payUrl(request), offered, checked))}
+    />
+  );
   return (
     <HistoryRow {...common} {...details}
-      meta={status === "copied" ? <span role="status">Copied</span> : details.meta}
-      label={request ? `${details.title}, copy request` : undefined}
-      onPress={request ? () => handOut(request, offered, checked => copy(payUrl(request), offered, checked)) : undefined} />
+      actions={copyLink || details.actions ? <>{copyLink}{details.actions}</> : null} />
   );
 }
 
@@ -7327,7 +7357,7 @@ function History({ compact = false, filter = "all", transfers: paying, queued, g
   const rows = [...transfers];
   const merged = new Set(transfers.filter((t) => t.ownRequest).map((t) => t.ownRequest.request));
   for (const row of [
-    ...requests.filter((entry) => !merged.has(entry.request)).map((entry) => ({
+    ...requests.filter((entry) => !merged.has(entry.request) && !retiredOpen(entry, requestStatus[entry.request])).map((entry) => ({
       id: entry.faucet ? JSON.stringify(["faucet", entry.attempt ?? null, entry.request, entry.created]) : entry.request,
       created: entry.created, asked: entry,
     })),
@@ -7898,6 +7928,11 @@ export function App() {
     // none can be told, that one is not left on screen in its place.
     await revealHeld();
     return entry;
+  };
+  // A request made for Request's code and then asked of a contact instead.
+  const retireRequest = async (request) => {
+    const { actions } = await requestContextWhenReady(metadataIdentity, renderedGeneration);
+    await actions.retire(request);
   };
   // The contact calls, each for the wallet the book shown was read under
   // (`book.view`) and followed by a refresh so the screen shows them.
@@ -10576,6 +10611,7 @@ export function App() {
                       contact={requestContact}
                       header={requestTop}
                       onCreate={createRequest}
+                      onRetire={retireRequest}
                       onReveal={revealHeld}
                       onShow={showRequest}
                       actions={contactActions}

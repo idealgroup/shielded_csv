@@ -2649,6 +2649,30 @@ test("real App: a request of this wallet's own shows how the wallet says it stan
   } finally { await app.close(); }
 });
 
+// A request made for the code and then asked of a contact instead is
+// retired: left out of Activity while open, shown once a payment to it (its
+// code scanned before the ask) is on its way or in.
+test("real App: a retired request shows in Activity once it is answered", async () => {
+  const { paid: _paid, ...asked } = { ...request("retired-request", "SCANNED", 7), address: "retired-request", retired: true };
+  const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+    metadata.activate("wallet-a"); metadata.setItem("glass_requests", JSON.stringify([asked]));
+  } });
+  let status = { received: 0, payments: [], pending: 0, status: "open" };
+  app.wallet.requestStatusOf = (r) => (r === asked.request ? status : { received: 0, payments: [], pending: 0, status: "open" });
+  try {
+    await app.activate("wallet-a");
+    await app.emit();
+    assert.doesNotMatch(app.host.textContent, /SCANNED/, "open and unanswered, it is left out");
+    status = { received: 0, payments: [], pending: "7", status: "open" };
+    await app.emit();
+    assert.match(app.host.textContent, /SCANNED/, "a payment on its way shows it");
+    status = { received: 5, payments: [{ id: 1, amount: 5 }], pending: 0, status: "partly_paid" };
+    await app.emit();
+    assert.match(app.host.textContent, /₿ 5 paid/);
+    assert.equal(JSON.parse(app.metadata.getItem("glass_requests"))[0].retired, true, "the mark is kept");
+  } finally { await app.close(); }
+});
+
 test("real App: an old refresh cannot show another generation's received requests", async () => {
   const old = { request: "old-generation-request", hash: "961b6dd3ede3cb8ecbaacbd68de040cd78eb2ed5889130cceb4c49268ea4d506", from: 1, fromName: "Old contact", address: "old", amount: 7, memo: "OLD GENERATION", timestamp: 1, paid: false };
   const app = await harness({ initiallyActive: "wallet-a" });
@@ -4254,18 +4278,18 @@ test("real App: Activity offers no Cancel for a request to a contact still pendi
   try {
     await app.activate("wallet-a");
     assert.match(app.host.textContent, /You asked Alice/);
-    await app.click("You asked Alice, copy request");
+    const copies = app.copied.length;
+    await app.expand("You asked Alice");
+    assert.equal(app.copied.length, copies, "opening the row copies nothing");
+    await app.click("Copy the request link");
     assert.equal(app.handedOut.at(-1), "r");
     assert.ok(app.copied.at(-1).endsWith("#pay=r"));
     // Copy works before Alice accepts; Cancel is available once she does.
-    const expandable = () => [...app.host.querySelectorAll("button[aria-expanded]")].some(button => button.textContent.includes("You asked Alice"));
-    assert.equal(expandable(), false, "the wallet refuses to cancel it while Alice is pending");
-    assert.equal(app.button("Cancel the request for ₿ 5"), undefined);
+    assert.equal(app.button("Cancel the request for ₿ 5"), undefined, "the wallet refuses to cancel it while Alice is pending");
     // Alice accepted; the wallet then cannot reach her courier.
     app.book.contacts = [alice];
     app.book.cancelFailure = new Error("courier unreachable");
     await app.emit();
-    await app.expand("You asked Alice");
     await app.click("Cancel the request for ₿ 5");
     await tick();
     assert.match(app.host.textContent, /Could not cancel the request/);
