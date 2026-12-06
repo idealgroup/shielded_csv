@@ -422,7 +422,7 @@ test("reload starts every pending gift and deduplicates the opened link", async 
   const context = vm.createContext({
     giftLink: { secret: SECRET_A }, freshGift: false,
     opened: Promise.resolve(),
-    useState: () => [null, () => {}], useEffect: (effect) => effect(),
+    useState: () => [null, () => {}], useEffect: (effect) => effect(), useRef: (current) => ({ current }),
     keptLandingGift: () => kept, keepLandingGift: (secret) => { kept = secret; },
     giftFromLink: () => null, clearProtocolPayload() {}, location: { href: "https://wallet.test/" },
     // The gifts this browser made, which decide a resumed claim's wording
@@ -475,7 +475,7 @@ test("a gift sweep never starts if its recovery entry cannot be saved", async ()
 test("pending recovery does not create or claim into an unchosen wallet", () => {
   const context = vm.createContext({
     giftLink: null, freshGift: false, opened: null,
-    useState: () => [null, () => {}], useEffect: (effect) => effect(),
+    useState: () => [null, () => {}], useEffect: (effect) => effect(), useRef: (current) => ({ current }),
     wallet: {
       hasStoredWallet: () => false,
       pendingGifts: () => { assert.fail("must wait for a chosen wallet"); },

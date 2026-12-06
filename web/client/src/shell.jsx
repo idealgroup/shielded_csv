@@ -169,10 +169,13 @@ export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, h
   return (
     <main ref={walletFrame} className="mx-auto flex h-dvh max-w-[480px] flex-col px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
       <div ref={frame} style={{ maxWidth }} className="mx-auto flex h-full w-full min-h-0 flex-col">
-        {/* Keep the old screen's layout while it fades. The bottom
-            navigation stays available during the transition. */}
-        <AnimatePresence initial={false} mode="wait">
-          <Fade key={viewKey} className="relative flex min-h-0 flex-1 flex-col">
+        {/* The old screen goes at once and the new one fades in: while a
+            long wallet call keeps the page busy, a screen that waited for
+            the old one's fade to finish showed only seconds after its tab
+            was tapped, and one that faded in under it overlapped it. The
+            bottom navigation stays available during the transition. */}
+        <AnimatePresence initial={false} mode="popLayout">
+          <Fade instantExit key={viewKey} className="relative flex min-h-0 flex-1 flex-col">
             {(title || close) && (
               <header className="relative z-20 flex h-8 shrink-0 items-center gap-2">
                 {title && <h1 className="text-xl font-bold">{title}</h1>}

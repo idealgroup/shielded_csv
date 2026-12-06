@@ -554,6 +554,7 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
       if (name === "./time-ago.js") return require("../client/src/time-ago.js");
       if (name === "./theme.js") return { readTheme: () => "system", saveTheme: () => {}, watchSystemTheme: () => () => {} };
       if (name === "./request-history.js") return require("../client/src/request-history.js");
+      if (name === "./reveal.js") return require("../client/src/reveal.js");
       if (name === "./faucet-history.js") return require("../client/src/faucet-history.js");
       if (name === "./faucet-asks.js") return require("../client/src/faucet-asks.js");
       if (name === "./faucet-attempts.js") return faucetAttempts;
@@ -5405,6 +5406,34 @@ for (const [active, instance] of [["wallet-b", undefined], ["wallet-a", "copy-ot
   });
 }
 
+// A claim keeps sweeping and waiting in the background: once its notice is
+// dismissed, its later steps do not raise it again; its outcome is told.
+test("real App: a dismissed gift notice stays dismissed while the claim goes on, until its outcome", async () => {
+  const secret = "4".repeat(32);
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.wallet.pendingGifts = () => [secret];
+  let step, finish;
+  app.wallet.claimGift = (value, onProgress) => {
+    step = onProgress;
+    onProgress("waiting");
+    return new Promise((resolve) => { finish = () => resolve({ alreadyReceived: false }); });
+  };
+  try {
+    await app.activate("wallet-a");
+    await app.settle(() => {});
+    assert.match(app.host.textContent, /Waiting for your gift/);
+    await app.click("Dismiss");
+    assert.doesNotMatch(app.host.textContent, /Waiting for your gift/);
+    await app.settle(() => step("sweeping"));
+    await app.settle(() => step("waiting"));
+    assert.doesNotMatch(app.host.textContent, /your gift/, "the claim's steps raise nothing");
+    await app.settle(finish);
+    assert.match(app.host.textContent, /Gift received/);
+    await app.click("Dismiss");
+    assert.doesNotMatch(app.host.textContent, /Gift received/);
+  } finally { await app.close(); }
+});
+
 test("real App: a gift claimed into this wallet reads Gift claimed", async () => {
   const secret = "5".repeat(32);
   const coin = "ef".repeat(32);
@@ -5424,6 +5453,115 @@ test("real App: a gift claimed into this wallet reads Gift claimed", async () =>
     assert.match(app.host.textContent, /Gift claimed/);
     assert.match(app.host.textContent, /Received/, "another payment still reads Received");
   } finally { await app.close(); }
+});
+
+// Two claims resumed together: dismissing the notice on show quiets only
+// the gift it belongs to.
+test("real App: dismissing one gift's notice leaves another gift's claim to tell its steps", async () => {
+  const first = "5".repeat(32), second = "6".repeat(32);
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.wallet.pendingGifts = () => [first, second];
+  const steps = {}, finish = {};
+  app.wallet.claimGift = (value, onProgress) => {
+    steps[value] = onProgress;
+    onProgress("waiting");
+    return new Promise((resolve) => { finish[value] = () => resolve({ alreadyReceived: false }); });
+  };
+  try {
+    await app.activate("wallet-a");
+    await app.settle(() => {});
+    assert.deepEqual(Object.keys(steps).sort(), [first, second]);
+    assert.match(app.host.textContent, /Waiting for your gift/);
+    // The notice on show is the second gift's, the last to raise it.
+    await app.click("Dismiss");
+    assert.doesNotMatch(app.host.textContent, /your gift/);
+    await app.settle(() => steps[first]("sweeping"));
+    assert.match(app.host.textContent, /Moving your gift into your wallet/, "the other gift's step still shows");
+    await app.click("Dismiss");
+    await app.settle(() => steps[first]("waiting"));
+    await app.settle(() => steps[second]("waiting"));
+    assert.doesNotMatch(app.host.textContent, /your gift/, "each dismissed claim stays quiet");
+    await app.settle(() => finish[first]());
+    assert.match(app.host.textContent, /Gift received/);
+  } finally { await app.close(); }
+});
+
+// Dismiss quiets the gift of the notice the banner shows, even where
+// another gift's claim has set its own since and the banner has yet to
+// show it.
+test("real App: Dismiss quiets the gift whose notice is on show, not one set since", async () => {
+  const first = "8".repeat(32), second = "9".repeat(32);
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.wallet.pendingGifts = () => [first, second];
+  const steps = {};
+  app.wallet.claimGift = (value, onProgress) => {
+    steps[value] = onProgress;
+    onProgress("waiting");
+    return new Promise(() => {});
+  };
+  try {
+    await app.activate("wallet-a");
+    await app.settle(() => {});
+    assert.deepEqual(Object.keys(steps).sort(), [first, second]);
+    await app.settle(() => steps[first]("sweeping"));
+    assert.match(app.host.textContent, /Moving your gift into your wallet/, "the first gift's notice is on show");
+    const dismiss = app.button("Dismiss");
+    assert.ok(dismiss);
+    // The second gift's step is set, and Dismiss tapped on the first's
+    // banner before it re-renders.
+    await app.settle(() => { steps[second]("receiving"); dismiss.click(); });
+    assert.match(app.host.textContent, /Verifying your gift/, "the second gift's step stays");
+    await app.settle(() => steps[first]("waiting"));
+    assert.doesNotMatch(app.host.textContent, /Waiting for your gift/, "the first gift, dismissed, stays quiet");
+    assert.match(app.host.textContent, /Verifying your gift/);
+    await app.settle(() => steps[second]("sweeping"));
+    assert.match(app.host.textContent, /Moving your gift into your wallet/, "the second gift still tells its steps");
+  } finally { await app.close(); }
+});
+
+// The claim's outcome set while the banner still shows one of its steps:
+// Dismiss on that step leaves the outcome, unseen, to show; a later step of
+// the same gift it takes down.
+test("real App: dismissing a gift's step leaves its outcome set since, and takes down a later step", async () => {
+  const secret = "3".repeat(32);
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.wallet.pendingGifts = () => [secret];
+  let step, finish;
+  app.wallet.claimGift = (value, onProgress) => {
+    step = onProgress;
+    onProgress("waiting");
+    return new Promise((resolve) => { finish = () => resolve({ alreadyReceived: false }); });
+  };
+  try {
+    await app.activate("wallet-a");
+    await app.settle(() => {});
+    assert.match(app.host.textContent, /Waiting for your gift/);
+    // A later step of the same gift is set, and Dismiss tapped on the
+    // earlier one before the banner re-renders: both go.
+    const dismiss = app.button("Dismiss");
+    await app.settle(() => { step("sweeping"); dismiss.click(); });
+    assert.doesNotMatch(app.host.textContent, /your gift/, "the later step goes with the one dismissed");
+  } finally { await app.close(); }
+
+  const again = await harness({ initiallyActive: "wallet-a" });
+  again.wallet.pendingGifts = () => [secret];
+  again.wallet.claimGift = (value, onProgress) => {
+    step = onProgress;
+    onProgress("waiting");
+    return new Promise((resolve) => { finish = () => resolve({ alreadyReceived: false }); });
+  };
+  try {
+    await again.activate("wallet-a");
+    await again.settle(() => {});
+    assert.match(again.host.textContent, /Waiting for your gift/);
+    const dismiss = again.button("Dismiss");
+    // The claim ends, its outcome set, and Dismiss is tapped on the step
+    // still on show.
+    await act(async () => { finish(); await tick(); dismiss.click(); });
+    assert.match(again.host.textContent, /Gift received/, "the outcome stays");
+    await again.click("Dismiss");
+    assert.doesNotMatch(again.host.textContent, /Gift received/);
+  } finally { await again.close(); }
 });
 
 test("real App: a take-back resumed as the app opens says it is taking the gift back", async () => {

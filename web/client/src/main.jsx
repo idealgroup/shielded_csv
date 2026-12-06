@@ -22,6 +22,7 @@ import { isView, keptView, ownerOf, sameView } from "./wallet-view.js";
 import { intentFor, keptIntent, makeIntent } from "./payment-intent.js";
 import { contactAddresses } from "./contact-book.js";
 import { createRequestActions, createRequestHistory, retiredOpen } from "./request-history.js";
+import { reveal as revealIn } from "./reveal.js";
 import { FAUCET_WELCOME_KEY } from "./wallet-metadata.js";
 import { createGivenGiftStore } from "./given-gifts.js";
 import { milestone } from "./metrics.js";
@@ -6323,22 +6324,67 @@ function giftTakenBack(secret, coin) {
 // Returns the banner text, or null, and these.
 // `rememberPayees`: marks the coin a gift claimed here paid, for its row.
 function useGift(rememberPayees) {
-  const [notice, setNotice] = useState(giftLink && !freshGift ? { title: "Opening your gift" } : null);
+  // A notice carries the gift whose claim raised it (`secret`, null for one
+  // the app raises itself), so Dismiss quiets the gift of the notice on show.
+  const [notice, setShown] = useState(giftLink && !freshGift ? { title: "Opening your gift", secret: giftLink.secret, outcome: false } : null);
+  // The gifts whose claims are under way, and those whose notice was
+  // dismissed: a claim keeps sweeping and waiting in the background, and
+  // each of its steps would otherwise raise again the notice the user
+  // closed. Their outcome is told once: a failure, or the gift received,
+  // which a later claim of the same gift (opened again, or resumed) does not
+  // raise again once dismissed. Dismissing quiets only the gift of the
+  // notice dismissed (`shown`, the one the banner rendered, not whichever
+  // was set last): another gift's claim, resumed beside it, still tells its
+  // steps and outcome, even one set before the banner caught up.
+  const running = useRef(new Set());
+  const quiet = useRef(new Set());
+  const told = useRef(new Set());
+  // The notice set last, which the banner may not have rendered yet.
+  const latest = useRef(notice);
+  const put = (next) => {
+    latest.current = next;
+    setShown(next);
+  };
+  // `outcome`: the claim's outcome (received, returned, already received or
+  // failed), as against a step of it.
+  const show = (secret, next, outcome = false) => put(next && { ...next, secret, outcome });
+  // A notice the app raises itself belongs to no claim.
+  const setNotice = (next) => show(null, next);
+  const dismiss = (shown) => {
+    const secret = shown?.secret ?? null;
+    const current = latest.current;
+    const same = secret !== null && current?.secret === secret;
+    // A step dismissed after the claim's outcome was set, before the banner
+    // showed it: the outcome, still unseen, stays, and the gift is not
+    // quieted, as that outcome was never dismissed.
+    const outcomeUnseen = same && current.outcome && !shown.outcome;
+    if (secret !== null && !outcomeUnseen) quiet.current.add(secret);
+    // Take down the notice dismissed, or a later step of the same gift; one
+    // another gift's claim set since stays.
+    if (current === shown || (same && !outcomeUnseen)) put(null);
+  };
 
   // `takingBack`: true for a take-back, false for a gift received, null to
   // decide once the claiming wallet is known: a take-back where that wallet
   // made the gift (`givenBy`).
   const take = async (secret, view = null, takingBack = false) => {
-    setNotice({ title: takingBack ? "Taking back the gift" : "Opening your gift" });
+    // A claim begun anew is the user's to follow again, unless it is one
+    // already under way, which only joins it.
+    if (!running.current.has(secret) && !told.current.has(secret)) quiet.current.delete(secret);
+    running.current.add(secret);
+    const progress = (next) => {
+      if (!quiet.current.has(secret)) show(secret, next);
+    };
+    progress({ title: takingBack ? "Taking back the gift" : "Opening your gift" });
     try {
       await opened;
       const claimer = view ?? (await wallet.getBalance()).view;
       if (takingBack === null) {
         takingBack = givenBy(secret, claimer);
-        if (takingBack) setNotice({ title: "Taking back the gift" });
+        if (takingBack) progress({ title: "Taking back the gift" });
       }
       const { alreadyReceived, coin } = await wallet.claimGift(claimer, secret, (stage) =>
-        stage === "saved" ? (keptLandingGift() === secret && keepLandingGift(null), giftFromLink(location.href) === secret && clearProtocolPayload(["gift"])) : setNotice(
+        stage === "saved" ? (keptLandingGift() === secret && keepLandingGift(null), giftFromLink(location.href) === secret && clearProtocolPayload(["gift"])) : progress(
           stage === "waiting"
             ? {
                 title: takingBack ? "Waiting to take back the gift" : "Waiting for your gift",
@@ -6353,11 +6399,19 @@ function useGift(rememberPayees) {
       if (takingBack && !alreadyReceived) giftTakenBack(secret, coin);
       if (!takingBack && !alreadyReceived && typeof coin === "string" && coin) rememberPayees({ [`coin:${coin}`]: "gift" });
       takeBackSettled(secret);
-      setNotice({ title: alreadyReceived ? "This gift was already received" : takingBack ? "Gift returned to your wallet" : "Gift received" });
+      const outcome = { title: alreadyReceived ? "This gift was already received" : takingBack ? "Gift returned to your wallet" : "Gift received" };
+      if (!told.current.has(secret) || !quiet.current.has(secret)) {
+        quiet.current.delete(secret);
+        show(secret, outcome, true);
+      }
+      told.current.add(secret);
       return true;
     } catch (e) {
-      setNotice({ title: takingBack ? "Could not take back the gift" : "Gift not received", description: uiError(e, "Could not open the gift") });
+      quiet.current.delete(secret);
+      show(secret, { title: takingBack ? "Could not take back the gift" : "Gift not received", description: uiError(e, "Could not open the gift") }, true);
       return false;
+    } finally {
+      running.current.delete(secret);
     }
   };
 
@@ -6382,7 +6436,7 @@ function useGift(rememberPayees) {
     return making;
   };
 
-  return [notice, setNotice, take, create];
+  return [notice, setNotice, take, create, dismiss];
 }
 
 // A gift link opened where this browser holds no wallet. In a messenger's own
@@ -6787,15 +6841,9 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
       {!sideActions && <div className={`shrink-0 text-right tabular-nums transition-opacity ${muted ? "opacity-60" : ""}`}>{right}</div>}
     </>
   );
-  const reveal = (behavior = "smooth") => {
-    const row = li.current;
-    const scroller = row?.closest(".overflow-y-auto");
-    if (!scroller) return;
-    const shown = scroller.getBoundingClientRect();
-    const at = row.getBoundingClientRect();
-    if (at.bottom > shown.bottom) scroller.scrollBy({ top: at.bottom - shown.bottom, behavior });
-    else if (at.top < shown.top) scroller.scrollBy({ top: at.top - shown.top, behavior });
-  };
+  // Within every box that scrolls up to the wallet's frame, so an opened
+  // row's form and actions never stay under the tab bar (reveal.js).
+  const reveal = (behavior = "smooth") => revealIn(li.current, li.current?.closest("main"), behavior);
   // While a part opens, the box scrolls with it frame by frame, so its
   // actions come into view as they appear rather than after; closing
   // scrolls nothing.
@@ -7718,6 +7766,16 @@ export function App() {
   const [sendTop, setSendTop] = useState(null);
   // Request's top section: the amount it asks, which Request puts there.
   const [requestTop, setRequestTop] = useState(null);
+  // A slot going (its screen left, WalletFrame) clears only itself, not
+  // the one of a Send or Request opened anew in the same render.
+  const sendTopSlot = useCallback((el) => {
+    setSendTop(el);
+    return () => setSendTop((now) => (now === el ? null : now));
+  }, []);
+  const requestTopSlot = useCallback((el) => {
+    setRequestTop(el);
+    return () => setRequestTop((now) => (now === el ? null : now));
+  }, []);
   // Whether Send's card takes the top section's room too.
   const [sendFull, setSendFull] = useState(false);
   // Send's scanner footer above the tab bar.
@@ -7760,7 +7818,7 @@ export function App() {
   const [backupFailure, setBackupFailure] = useState(null);
   const [publicationFailure, setPublicationFailure] = useState(null);
   const [payees, rememberPayees] = usePayees();
-  const [giftNotice, setGiftNotice, takeGift, createGiftWallet] = useGift(rememberPayees);
+  const [giftNotice, setGiftNotice, takeGift, createGiftWallet, dismissGiftNotice] = useGift(rememberPayees);
   // The wallet's contacts and introductions, the requests contacts sent it,
   // and the addresses of its cards and requests for each contact, as the last
   // refresh read them. They are the wallet's, not this browser's.
@@ -10173,7 +10231,7 @@ export function App() {
         title={giftNotice.title}
         description={giftNotice.description}
         icon={<Icon path={QR_ICON} className="size-[20px]" />}
-        onDismiss={() => setGiftNotice(null)}
+        onDismiss={() => dismissGiftNotice(giftNotice)}
         dismissLabel="Dismiss"
       />
     ),
@@ -10525,7 +10583,7 @@ export function App() {
                 ) : null
               }
               top={(tab === "send" || tab === "request") &&
-                <div ref={tab === "send" ? setSendTop : setRequestTop} className="absolute inset-0" />
+                <div ref={tab === "send" ? sendTopSlot : requestTopSlot} className="absolute inset-0" />
               }
             >
               <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
