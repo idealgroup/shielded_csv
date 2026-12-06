@@ -51,7 +51,7 @@ import { contactRequestRows, requestMeta, requestTitle } from "./contact-request
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, Fade, IN, OUT, SPRING, Swap } from "./motion.jsx";
 import { claimWithdrawals, createWithdrawalTokens, isPostAddress, ADDRESS_USED_WARNING, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
-import { LIGHTNING_CHECK_MS, isLightningInvoice, lightningAddress, lightningAddressRange, lightningLabel, lightningMemo, lightningRefusal, openLightning } from "./lightning.js";
+import { LIGHTNING_CHECK_MS, isLightningInvoice, lightningAddress, lightningAddressRange, lightningLabel, lightningMemo, lightningRefusal, lightningTotalRefusal, openLightning } from "./lightning.js";
 import { routeReceived } from "./received-notice.js";
 import { ActivityLayout, Balance, BackupWordsButton, BoxFrame, CARD_AMOUNT_SIZE, CLOSE_ICON, EXPLORE_ICON, EmptyState, ExplorerLink, FlatClose, HISTORY_ICON, NoTransactions, PERSON_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WalletHome, formatBtc, pickFile, useBox, useEscapeToClose, useFit } from "./shell.jsx";
 import { useBackSteps } from "./screen-history.js";
@@ -2519,6 +2519,13 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     // Only an amount being typed is waited out: the first quote for a
     // destination, new terms and Retry ask at once.
     const typing = previous && previous.payee === quotePayee && previous.payout === payout && previous.quoteAttempt === quoteAttempt && previous.sats !== sats;
+    // A total under the minimum leaves the recipient less than it after
+    // any routing fee: it is refused here, with no quote asked.
+    const short = requested == null ? lightningTotalRefusal(payout, recipient.lightning, sats, formatBtc) : "";
+    if (short) {
+      setFeeAnswer({ to: quoteTo, sats, payout, error: short, final: true, quoteAttempt });
+      return;
+    }
     const abort = new AbortController();
     let current = true;
     const ask = () => {
@@ -2532,7 +2539,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     const timer = typing ? setTimeout(ask, QUOTE_SETTLE_MS) : null;
     if (!typing) ask();
     return () => { current = false; clearTimeout(timer); abort.abort(); };
-  }, [quotePayee, quoteTo, sats, payout, quoteAttempt]);
+  }, [quotePayee, quoteTo, sats, payout, quoteAttempt, requested]);
   const quote = quoteTo && feeAnswer?.to === quoteTo && feeAnswer.sats === sats && feeAnswer.payout === payout && feeAnswer.quoteAttempt === quoteAttempt ? feeAnswer : null;
   const feeCap = quote?.cap;
   const recipientSats = requested == null ? sats - feeCap : sats;
@@ -4077,7 +4084,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
       if (!payout) return "Checking Lightning";
       if (request.lightning.address) {
         const { min, max } = lightningAddressRange(payout, request.lightning);
-        return `${formatBtc(min)} to ${formatBtc(max)}`;
+        return `${formatBtc(min)} to ${formatBtc(max)} plus routing fee`;
       }
       return "Choose a total including routing fee";
     }
@@ -4197,6 +4204,8 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
           <dt>Routing fee cap</dt><dd className="text-right">{formatBtc(feeCap)}</dd>
           <dt className="font-semibold">Max debit</dt><dd className="text-right font-semibold">{formatBtc(maxDebit)}</dd>
         </dl>{exceeds(maxDebit) && <p>Max debit exceeds your balance</p>}</>
+      ) : quote?.final ? (
+        <p>{quote.error}</p>
       ) : quote?.error ? (
         <button type="button" onClick={() => setQuoteAttempt(n => n + 1)}>{quote.error} · Retry</button>
       ) : sats > 0 ? (feeCap != null ? "Amount must cover the routing fee" : "Checking routing fee…") : "Enter an amount to estimate the fee"}

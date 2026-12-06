@@ -54,7 +54,7 @@ export function createLightning({ serialized, bound, attempt, requireWallet, vie
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ to, sats }), signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]), credentials: "omit", redirect: "error",
       });
-      if (!response.ok) throw new Error("No routing fee quote available");
+      if (!response.ok) throw new Error(await quoteRefusal(response));
       const { fee_cap_sats: cap } = await response.json();
       if (!Number.isSafeInteger(cap) || cap < 0) throw new Error("Invalid routing fee quote");
       return cap;
@@ -336,6 +336,17 @@ export function lightningAddressRefusal(payee, sats, format = String) {
   return "";
 }
 
+// Why the payout service gave no routing fee quote: its own reason when it
+// refuses the amount or the payee (422, plain text, one short line), else
+// that none is available.
+async function quoteRefusal(response) {
+  if (response.status === 422) {
+    const reason = (await response.text().catch(() => "")).trim();
+    if (reason && reason.length <= 200 && !/[\r\n<]/.test(reason)) return reason;
+  }
+  return "No routing fee quote available";
+}
+
 // Why `sats` cannot be paid over Lightning under the Lightning payout service's
 // `terms`, or by `payee` (a Lightning address's terms, if one), or "".
 export function lightningRefusal(terms, payee, sats, format = String) {
@@ -344,6 +355,19 @@ export function lightningRefusal(terms, payee, sats, format = String) {
     if (terms.max_sats != null && sats > terms.max_sats) return `Pay at most ${format(terms.max_sats)} over Lightning at a time`;
   }
   return lightningAddressRefusal(payee, sats, format);
+}
+
+// Why `sats`, a total the routing fee cap comes out of (an amountless
+// invoice's, an address's), is too small to pay over Lightning under the
+// payout service's `terms` and `payee`'s (a Lightning address's terms, if
+// one), or "": the recipient's share must meet the minimum after the cap,
+// so a total under it is refused without asking for a quote. One at the
+// minimum is quoted, since the cap can be nothing.
+export function lightningTotalRefusal(terms, payee, sats, format = String) {
+  const floor = payee?.address ? lightningAddressRange(terms, payee).min : terms?.min_sats ?? 0;
+  if (sats >= floor) return "";
+  const refusal = lightningRefusal(terms, payee, sats, format);
+  return / at least /.test(refusal) ? `${refusal}, plus the routing fee` : refusal;
 }
 
 // The amounts a payment to `payee` can be under the Lightning payout service's `terms`

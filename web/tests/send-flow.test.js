@@ -3048,6 +3048,36 @@ test("Send: a Lightning address's own limits refuse an amount before confirmatio
   } finally { await app.close(); }
 });
 
+// The total on the pad is what the routing fee cap comes out of: one under
+// the minimum is refused with no quote asked, and the service's own reason
+// for refusing a total at the minimum (a cap leaving the recipient short) is
+// shown rather than a generic one.
+test("Send: a Lightning total under the minimum is refused unquoted, and the service's refusal is shown", async () => {
+  const log = quoteLog(async (sats) => {
+    if (sats < 12) throw new Error("Recipient amount outside payout limits after routing fee");
+    return 2;
+  });
+  const app = await harness({
+    start: { address: "refund@lnurl.mutinynet.com" },
+    lightning: { available: true, quote: log.quote, address: async () => payRequest({ min_msat: 10_000, max_msat: 50_000 }) },
+  });
+  try {
+    assert.match(app.host.textContent, /₿ 10 to ₿ 50 plus routing fee/);
+    await app.click("9");
+    await app.settleQuote();
+    assert.deepEqual(log.asked, [], "no quote for a total under the minimum");
+    assert.match(app.host.textContent, /takes at least ₿ 10, plus the routing fee/);
+    assert.ok(![...app.host.querySelectorAll("button")].some(button => / · Retry$/.test(button.textContent)), "nothing to retry");
+    assert.equal(slide(app).disabled, true);
+    await app.click("Delete");
+    await app.click("1"); await app.click("0");
+    await app.settleQuote();
+    assert.deepEqual(log.asked.map(q => q.sats), [10]);
+    assert.match(app.host.textContent, /Recipient amount outside payout limits after routing fee · Retry/);
+    assert.equal(slide(app).disabled, true);
+  } finally { await app.close(); }
+});
+
 for (const failure of ["unreachable", "refused", "no payout service"]) {
   test(`Send: a Lightning address that is ${failure} cannot start a payment`, async () => {
     const app = await harness({

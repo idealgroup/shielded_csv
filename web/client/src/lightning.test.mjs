@@ -4,7 +4,7 @@ import { makeView, requireView, sameView, walletChanged } from "./wallet-view.js
 
 import {
   LIGHTNING_LOOKUP_MS, createLightning, isLightningInvoice, lightningAddress, lightningAddressLimits, lightningAddressRange, lightningAddressRefusal, lightningDescription,
-  lightningLabel, lightningMemo, lightningRefusal, openLightning,
+  lightningLabel, lightningMemo, lightningRefusal, lightningTotalRefusal, openLightning,
 } from "./lightning.js";
 
 function queued() {
@@ -441,4 +441,39 @@ test("a routing fee quote is asked of the service the bridge names", async () =>
   } finally {
     globalThis.fetch = original;
   }
+});
+
+// The service's reason for refusing a quote is given; anything else, or a
+// reason that is not one short line of text, reads as no quote available.
+test("a refused routing fee quote gives the service's reason", async () => {
+  const original = globalThis.fetch;
+  const answers = [
+    new Response("Recipient amount outside payout limits after routing fee", { status: 422 }),
+    new Response("<html>bad gateway</html>", { status: 422 }),
+    new Response("Try again shortly", { status: 503 }),
+  ];
+  globalThis.fetch = async () => answers.shift();
+  try {
+    const rails = { available: true, lightning: async () => "https://pay.test/lightning" };
+    const lightning = createLightning({ ...turns({ wallet: sdkWallet("wallet-a") }), rails });
+    const signal = new AbortController().signal;
+    await assert.rejects(lightning.quote("bob@example.com", 100, signal), { message: "Recipient amount outside payout limits after routing fee" });
+    await assert.rejects(lightning.quote("bob@example.com", 100, signal), { message: "No routing fee quote available" });
+    await assert.rejects(lightning.quote("bob@example.com", 100, signal), { message: "No routing fee quote available" });
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+// A total the routing fee comes out of must reach the minimum before any
+// fee; at the minimum it is the quote's to say, since the cap can be nothing.
+test("a Lightning total under the minimum is refused before a quote", () => {
+  const terms = { min_sats: 100, max_sats: 20000 };
+  assert.equal(lightningTotalRefusal(terms, null, 99), "Pay at least 100 over Lightning, plus the routing fee");
+  assert.equal(lightningTotalRefusal(terms, null, 100), "");
+  const payee = { address: "bob@example.com", min_msat: 150000, max_msat: 5000000 };
+  assert.equal(lightningTotalRefusal(terms, payee, 120), "bob@example.com takes at least 150, plus the routing fee");
+  assert.equal(lightningTotalRefusal(terms, payee, 150), "");
+  const none = { address: "bob@example.com", min_msat: 5000, max_msat: 4000 };
+  assert.equal(lightningTotalRefusal({ min_sats: 1 }, none, 2), "bob@example.com takes no whole-sat amount");
 });
