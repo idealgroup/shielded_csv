@@ -2194,7 +2194,10 @@ function SendShortcuts({ rowRef, recents, contacts, profiles, onOnboard, onPick,
     } else {
       const contact = contacts.find((entry) => entry.id === r.contact);
       if (!contact) continue;
-      const label = contact.name.trim().split(/\s+/)[0];
+      // The whole name, cut short with an ellipsis where the chip is too
+      // narrow: a first word alone can name two contacts alike ("Wallet A",
+      // "Wallet B").
+      const label = contact.name.trim();
       chips.push(
         <SendChip key={`c:${contact.id}`} name={`Pay ${contact.name}`} label={label} face={Array.from(label)[0]?.toUpperCase()}
           onClick={() => onPick(contact.card)} disabled={reading || replaced} />
@@ -3336,6 +3339,9 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   const [manyErrors, setManyErrors] = useState([]);
   const [manyPending, setManyPending] = useState(0);
   const manyGen = useRef(0);
+  // Edits to the box's text, counted: a Continue that reads the entry left
+  // in it goes on only where nothing was typed while it read.
+  const manyEdits = useRef(0);
   const manyQueue = useRef(Promise.resolve());
   const manyField = useRef(null);
   const manyKept = useRef({ payments: [], tips: [] });
@@ -3397,18 +3403,22 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   };
   // Entries finished on Addresses, read in turn, each against the chips
   // there are by then.
+  // Resolves to how many were refused (null where the page moved on).
   const addRequests = (values) => {
     const gen = manyGen.current;
     setManyPending((n) => n + 1);
-    manyQueue.current = manyQueue.current.then(async () => {
-      if (gen !== manyGen.current) return;
+    const read = manyQueue.current.then(async () => {
+      if (gen !== manyGen.current) return null;
       const rows = await readListEntries(values, chipsNow.current.map((k) => k.key), { rails: true });
-      if (gen !== manyGen.current) return;
+      if (gen !== manyGen.current) return null;
       setManyPending((n) => n - 1);
       setChips([...chipsNow.current, ...rows.filter((row) => !row.error).map((row) => ({ key: row.recipient.address, label: shortAddress(row.recipient.address), value: row.address, row }))]);
       const refused = rows.filter((row) => row.error).map((row) => ({ value: row.value, message: row.error }));
       if (refused.length) setManyErrors((errors) => [...errors, ...refused]);
-    }).catch(() => {});
+      return refused.length;
+    }).catch(() => null);
+    manyQueue.current = read;
+    return read;
   };
   // The handle typed on Contacts (`@handle`, read as Send to reads one),
   // where the network has a batch tip service; null for anything else.
@@ -3417,14 +3427,19 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // The box's text. On Contacts it filters the list; on Addresses each
   // entry finished by a line break, a space or a comma (or by `finish`:
   // Enter, a paste, leaving the box) is taken from it and read.
+  // Resolves, where entries were finished, to how many were refused.
   const typeMany = (text, finish = false) => {
+    manyEdits.current += 1;
     setManyErrors([]);
     if (manyKind === "contacts") return setManyText(text);
     const { done, draft } = listParts(finish ? `${text}\n` : text, { spaces: true });
     setManyText(draft);
-    if (!done.length) return;
-    addRequests(done);
+    if (!done.length) return Promise.resolve(0);
+    return addRequests(done);
   };
+  // On Addresses, an entry typed or pasted in full with nothing after it
+  // counts as one more: Continue reads it first, as a separator would.
+  const manyTrailing = manyKind === "paste" && manyText.trim() ? 1 : 0;
   // Enter on Contacts: an `@handle` typed is added as a chip.
   const enterMany = () => {
     if (!typedManyHandle) return false;
@@ -3485,11 +3500,21 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // what cannot be paid stays on the page with the reason. A payee listed
   // before, and still a chip, keeps its amount.
   const continueMany = async () => {
-    if (!chips.length || manyPending || tooManyHandles || replaced) return;
+    if (!(chips.length + manyTrailing) || manyPending || tooManyHandles || replaced) return;
     const gen = manyGen.current;
     const kept = manyKept.current;
     if (manyKind === "paste") {
-      const entries = chips.map((k) => kept.payments.find((p) => p.pasted && p.address === k.row.address) ?? {
+      // The entry left in the box is read first: one refused stays, with
+      // why, and nothing goes on. Nor does it where the box was typed in
+      // while the entry read: what was typed is read as any entry is, and
+      // Continue is pressed again.
+      if (manyTrailing) {
+        const read = typeMany(manyText, true);
+        const edits = manyEdits.current;
+        if ((await read) !== 0 || edits !== manyEdits.current) return;
+      }
+      if (gen !== manyGen.current || !chipsNow.current.length) return;
+      const entries = chipsNow.current.map((k) => kept.payments.find((p) => p.pasted && p.address === k.row.address) ?? {
         ...fresh(), address: k.row.address, recipient: k.row.recipient, amount: k.row.amount, kept: k.row.amount > 0, pasted: true,
       });
       setOpenPayee(null);
@@ -4495,6 +4520,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                 close={!closeRef && <FlatClose label="Close multiple recipients" onClick={leaveMany} />}
                 fieldRef={manyField}
                 chips={chips}
+                trailing={manyTrailing}
                 text={manyText}
                 onText={typeMany}
                 onEnter={enterMany}
@@ -4733,10 +4759,11 @@ const shownEntry = (value) => (value.length > 24 ? shortAddress(value) : value);
 // continued with (`errors`) shows under the box. Backspace in the empty
 // box drops the last chip. A tip list saved and not sent yet is offered
 // above the foot (`savedTipList`, its Open tip list). Continue with N, at
-// the foot, is for the N chips: offered once there is one, while nothing
+// the foot, is for the N chips, and on Addresses the entry left in the box
+// (`trailing`), which it reads first: offered once there is one, while nothing
 // is being read (`pending`) and while the handles are no more than a tip
 // list takes (`tooMany`).
-function ManyRecipients({ kinds, kind, handles, onKind, close, fieldRef, chips, text, onText, onEnter, onRemove, errors, pending, tooMany, options, noContacts, chosen, onToggle, disabled, onContinue, savedTipList }) {
+function ManyRecipients({ kinds, kind, handles, onKind, close, fieldRef, chips, trailing = 0, text, onText, onEnter, onRemove, errors, pending, tooMany, options, noContacts, chosen, onToggle, disabled, onContinue, savedTipList }) {
   const typed = kind !== "contacts";
   const placeholder = typed ? "Address or payment request" : handles ? "Contact or X @handle" : "Find a contact";
   const fieldLabel = typed ? "Addresses or payment requests" : handles ? placeholder : "Contacts to pay";
@@ -4851,8 +4878,11 @@ function ManyRecipients({ kinds, kind, handles, onKind, close, fieldRef, chips, 
           {savedTipList}
         </div>
       )}
-      <div className="flex shrink-0 justify-end border-t border-black p-2 dark:border-white">
-        <PressDepth disabled={disabled || !chips.length || pending || tooMany} onClick={onContinue}>{`Continue with ${chips.length}`}</PressDepth>
+      {/* A press on Continue leaves the box focused: its blur would read the
+          entry left in it, holding Continue back until that is read, so
+          the tap would be lost; Continue reads it itself. */}
+      <div className="flex shrink-0 justify-end border-t border-black p-2 dark:border-white" onMouseDown={(event) => event.preventDefault()}>
+        <PressDepth disabled={disabled || !(chips.length + trailing) || pending || tooMany} onClick={onContinue}>{`Continue with ${chips.length + trailing}`}</PressDepth>
       </div>
     </div>
   );

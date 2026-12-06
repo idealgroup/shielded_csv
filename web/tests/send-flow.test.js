@@ -1081,7 +1081,9 @@ test("Send: Onboard and four recent payees fill the shortcut strip", async () =>
   try {
     assert.deepEqual(chipNames(app), ["Onboard someone new", "Tip @carol on X", "Pay Bob", "Tip @shieldedcsv on X", "Pay Alice Rivera"]);
     const labels = chipButtons(app).map((button) => button.textContent);
-    assert.deepEqual(labels, ["Onboard", "@carol", "BBob", "@shieldedcsv", "AAlice"]);
+    assert.deepEqual(labels, ["Onboard", "@carol", "BBob", "@shieldedcsv", "AAlice Rivera"], "a contact's whole name, which the chip cuts short with an ellipsis");
+    const label = chipButtons(app).at(-1).querySelector("span:last-child");
+    assert.match(label.className, /\btruncate\b/);
     assert.deepEqual(names.calls, [], "no chip asks the tip service anything");
     assert.equal(app.host.querySelector(`${recentGroup} img`), null, "no picture where none is saved");
   } finally { await app.close(); }
@@ -1470,6 +1472,7 @@ test("Send: the Addresses tab reads each entry into a chip, refuses what a batch
     assert.match(app.host.textContent, /bob: Duplicate recipient/);
     await app.manyType("fixed");
     assert.deepEqual(app.chips(), ["bob…bob", "cara…cara"], "an entry still being typed is no chip");
+    assert.equal(app.continueButton().textContent, "Continue with 3", "but counts, as Continue reads it first");
     await app.manyKey("Enter");
     assert.equal(app.continueButton().textContent, "Continue with 3");
     // Another tab drops what this one collected.
@@ -1479,7 +1482,15 @@ test("Send: the Addresses tab reads each entry into a chip, refuses what a batch
     await app.click("Choose Alice");
     await app.tab("Addresses");
     assert.deepEqual(app.chips(), [], "nothing is carried from tab to tab");
-    await app.manyPaste("fixed\nbob");
+    await app.manyPaste("fixed\n");
+    // An entry left in the box that does not read stays, with why.
+    await app.manyType("nope");
+    await app.manyContinue();
+    assert.match(app.host.textContent, /nope: Use a Glass payment request/);
+    assert.deepEqual(app.chips(), ["fixed…fixed"], "Continue goes no further");
+    // The last entry typed in full, with no separator after it.
+    await app.manyType("bob");
+    assert.deepEqual(app.chips(), ["fixed…fixed"]);
     await app.manyContinue();
     assert.equal(app.host.querySelector('output[aria-label="Amount for fixed…fixed"]').textContent, "₿ 7", "a request's own amount is kept");
     assert.ok(app.button("Slide to send 2 payments").disabled);
@@ -1487,6 +1498,33 @@ test("Send: the Addresses tab reads each entry into a chip, refuses what a batch
     await app.click("Slide to send 2 payments");
     assert.deepEqual(Array.from(app.sent[0].batch, ({ address, amount }) => [address, amount]), [["fixed", 7], ["bob", 4]]);
     assert.equal(app.sent[0].tips, undefined, "addresses are sent on their own");
+  } finally { await app.close(); }
+});
+
+test("Send: an address typed while Continue reads the last entry is not left behind", async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const app = await harness({
+    parseRequest: async value => {
+      if (value === "slow") await gate;
+      if (["slow", "bob", "cara"].includes(value)) return invoice(value);
+      throw new Error("Not a payment request");
+    },
+  });
+  try {
+    await app.many("Addresses");
+    await app.manyPaste("bob\n");
+    await app.manyType("slow");
+    await app.manyContinue();
+    // While "slow" reads, another address is typed, then one finished.
+    await app.manyType("cara");
+    await app.settle(() => release());
+    assert.equal(app.amountBox("bob…bob"), null, "the review does not open over what was typed");
+    assert.deepEqual(app.chips(), ["bob…bob", "slow…slow"]);
+    assert.equal(app.continueButton().textContent, "Continue with 3", "the address typed counts");
+    await app.manyContinue();
+    assert.ok(app.amountBox("cara…cara"), "and Continue pressed again lists it");
+    assert.ok(app.amountBox("slow…slow"));
   } finally { await app.close(); }
 });
 
