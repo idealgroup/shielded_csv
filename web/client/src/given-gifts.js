@@ -5,6 +5,7 @@ const PREFIX = "glass_given_gift:";
 const SECRET = /^[0-9a-f]{32}$/;
 const ID = /^[a-z0-9-]+$/;
 const STATUSES = ["not_ready", "ready", "claimed"];
+const TAKEN_BACK = ":taken_back";
 
 // Legacy records need a stable identity before WASM has loaded. SHA-256 of
 // this fixed-size, domain-tagged input keeps markers independent of array
@@ -151,6 +152,41 @@ export function createGivenGiftStore(storage) {
     },
     settleTakingBack(id) {
       storage.removeItem(`${keyFor(id)}:taking_back`);
+    },
+
+    // The gift `id` was taken back by a wallet in this browser, its coins
+    // returned as the coin `coin` (or none known): kept beside the record,
+    // as a status is, so Activity tells a gift taken back from one received
+    // and names the returned coin's row. Never holds the gift's secret.
+    markTakenBack(id, coin) {
+      storage.setItem(`${keyFor(id)}${TAKEN_BACK}`, typeof coin === "string" ? coin : "");
+    },
+    // `{ coin }` for a gift taken back here (`coin` null where none is
+    // known), null for one that was not.
+    takenBack(id) {
+      try {
+        const coin = storage.getItem(`${keyFor(id)}${TAKEN_BACK}`);
+        return coin === null ? null : { coin: coin || null };
+      } catch {
+        return null;
+      }
+    },
+
+    // The coins the gifts taken back here returned, read from the markers
+    // alone (`markTakenBack`): a returned coin's row outlasts its gift's
+    // record, which Activity stops listing once claimed 7 days ago.
+    returnedCoins() {
+      const coins = new Set();
+      try {
+        for (let i = 0; i < storage.length; i++) {
+          const key = storage.key(i);
+          if (!key?.startsWith(PREFIX) || !key.endsWith(TAKEN_BACK)) continue;
+          if (!ID.test(key.slice(PREFIX.length, -TAKEN_BACK.length))) continue;
+          const coin = storage.getItem(key);
+          if (coin) coins.add(coin);
+        }
+      } catch {}
+      return coins;
     },
 
     handlesStorageEvent(event) {

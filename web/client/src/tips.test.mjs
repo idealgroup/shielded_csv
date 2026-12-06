@@ -3,7 +3,7 @@ import test from "node:test";
 
 import {
   claim, claimLanded, claimRows, claimSummary, closedClaimRow, collecting, handleFromInput, normaliseHandle, isClaimLink, linkAndClaim, linkedTo, markTips, namesErrorMessage, NETWORK_CHANGED, payoutEntries, payoutSettled,
-  notLinkedMessage, releases, RESTORE_ASKED, RESTORE_NONE, restoreAnswered, restoreAsked, restoreDone, restoredHandles, restoreOpen, restoreOwed, restoreQuestion, restoreRecovery, restoreSaved, restoreShown, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipHandles, tipLabel, tipRevocable, tipState, tipUrl, topUpLow, typedHandle, typedHandles, unlinked, WALLET_CHANGED, claimRowAfter, coinsToCheck, withPayouts, withReceived,
+  notLinkedMessage, releases, RESTORE_ASKED, RESTORE_NONE, restoreAnswered, restoreAsked, restoreDone, restoredHandles, restoreOpen, restoreOwed, restoreQuestion, restoreRecovery, restoreSaved, restoreShown, settled, signInMessage, signInReturn, tipExpiry, tipFromLink, tipHandles, tipLinkHandle, tipLabel, tipRevocable, tipState, tipUrl, topUpLow, typedHandle, typedHandles, unlinked, WALLET_CHANGED, claimRowAfter, coinsToCheck, withPayouts, withReceived,
   afterBackgroundClaim, BACKGROUND_CLAIM_TRIES, claimableTips, rowSettled, TIP_CHECK_MS, withClaim,
   CLAIMED_TIP, claimActivityNote, markReceivedTips, receivedTipLabel, FAUCET_AFTER_LINK, faucetAfterLink,
   accountHandles, alreadyLinkedMessage, faucetNamesReturn, faucetOffer, faucetTipOffer, namesOrigin, OTHER_SERVICE_TIP, isAccountId, LINK_CAP_MESSAGE, linkFull, linkPrivacy, MAX_LINKED_HANDLES, overCapMessage, restoreOverCap, RESTORE_TOO_MANY, signInFragment, walletLinkUrl,
@@ -34,6 +34,11 @@ test("every handle is read once, its @ taken off before its length is checked, a
   assert.equal(typedHandle(`${longest}p`), null);
   assert.equal(tipFromLink(`https://wallet.test/#tip=@${longest}p`, base), null);
   assert.equal(tipFromLink(`https://wallet.test/#tip=${longest}`, base), longest);
+  // Shown as the link writes it; read lowercased.
+  assert.equal(tipLinkHandle("https://wallet.test/#tip=@MixedExample", base), "MixedExample");
+  assert.equal(tipFromLink("https://wallet.test/#tip=@MixedExample", base), "mixedexample");
+  assert.equal(tipLinkHandle(`https://wallet.test/#tip=@${longest}p`, base), null);
+  assert.equal(tipLinkHandle("@MixedExample", base), null, "a handle typed is no link");
   assert.equal(signInReturn(`#names=signed_in&code=AbC-d_e012345678901&handle=${longest}p`).handle, null);
   // One `@` and the space around the whole come off, once: a second `@`,
   // or a space inside, is no handle, however it comes in.

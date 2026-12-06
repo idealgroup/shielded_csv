@@ -11,12 +11,58 @@ export function createWalletDriver({
   locked, getWallet, publicationRetries, network, couriersUsed, emitWalletEvent,
   parseRequest, ensureReady, defaultCourier, giftSecret, viewOf,
 }) {
-  let queue = Promise.resolve();
+  // The calls made here and not yet settled, in the order made. They run
+  // one at a time, each once those before it have settled, with one
+  // exception. A routine call that stands aside while the tab is hidden
+  // (wallet-lock.js, `standAside`) holds neither the lock nor a place in its
+  // line, and the first urgent call behind it, past routine calls only,
+  // runs meanwhile: a payment confirmed before the tab was hidden is not
+  // held up by a read. Only a lock manager makes a call stand aside, and
+  // both calls then run holding its lock, so still one at a time. The
+  // routine call asks again once the tab is shown and the urgent calls that
+  // went past it have settled; the calls behind it keep their order.
+  const line = [];
+  function next() {
+    const head = line[0];
+    if (!head) return;
+    if (head.state === "queued") {
+      head.state = "running";
+      head.start();
+    } else if (head.state === "aside") {
+      if (head.shown && line.every((call) => call === head || call.state !== "running")) {
+        head.state = "running";
+        head.resume();
+        return;
+      }
+      const urgent = line.find((call) => call.urgent);
+      if (urgent?.state === "queued") {
+        urgent.state = "running";
+        urgent.start();
+      }
+    }
+  }
 
   // Every effect takes the latest wallet under the browser lock. Errors are
   // classified before that same turn releases it; later calls remain queued.
-  function serialized(fn) {
-    const call = () => locked(async () => {
+  // `urgent`: a call that must finish, which a hidden tab still makes; the
+  // lock holds a hidden tab's other calls until it is shown (wallet-lock.js).
+  function serialized(fn, options) {
+    const urgent = options?.urgent === true;
+    const call = { urgent, state: "queued", shown: false, start: null, resume: null };
+    // Resolves once the call may ask for the lock again: `whenVisible`
+    // resolves once the tab is shown.
+    const standAside = (whenVisible) => new Promise((resume) => {
+      call.state = "aside";
+      call.shown = false;
+      call.resume = resume;
+      whenVisible().then(() => {
+        if (call.resume !== resume || call.state !== "aside") return;
+        call.shown = true;
+        next();
+      });
+      next();
+    });
+    const run = new Promise((start) => { call.start = start; }).then(() => locked(async () => {
       try {
         return await fn();
       } catch (e) {
@@ -28,9 +74,15 @@ export function createWalletDriver({
         }
         throw e;
       }
-    });
-    const run = queue.then(call, call);
-    queue = run.catch(() => {});
+    }, { urgent, standAside }));
+    const settled = () => {
+      call.state = "settled";
+      line.splice(line.indexOf(call), 1);
+      next();
+    };
+    run.then(settled, settled);
+    line.push(call);
+    next();
     return run;
   }
 
@@ -47,7 +99,8 @@ export function createWalletDriver({
   // before `fn` runs, so another tab's replacement, a same-seed one
   // included, is refused (`walletChanged`) before anything is read or sent.
   // A missing or malformed view is a TypeError, rejected before any turn.
-  function bound(view, fn) {
+  function bound(view, fn, options) {
+    const urgent = options?.urgent === true;
     let expected;
     try {
       expected = requireView(view);
@@ -64,7 +117,7 @@ export function createWalletDriver({
       const now = viewOf(wallet);
       if (now.generation === null || !sameView(now, expected)) throw walletChanged();
       return fn(wallet);
-    });
+    }, { urgent });
   }
 
   // Never mutate a binding's error: it may be frozen, and its publisher or
@@ -98,6 +151,7 @@ export function createWalletDriver({
   async function attempt(view, call, before) {
     let outcome = "not-made";
     try {
+      // A spend is urgent: once asked for, it is made in a tab hidden since.
       return await bound(view, async (wallet) => {
         before?.(wallet);
         outcome = "unknown";
@@ -109,7 +163,7 @@ export function createWalletDriver({
           outcome = OUTCOMES.has(error?.paymentOutcome) ? error.paymentOutcome : "unknown";
           throw error;
         }
-      });
+      }, { urgent: true });
     } catch (error) {
       // A lock adapter can also fail after the body returns. Retain the
       // outcome already established inside that turn rather than calling
@@ -198,7 +252,7 @@ export function createWalletDriver({
       const published = await w.publish();
       publicationRetries.clear(w);
       return published;
-    });
+    }, { urgent: true });
   }
 
   // A payment intent (payment-intent.js) as the wasm pays it: its request,
@@ -299,7 +353,7 @@ export function createWalletDriver({
         }
         funded = true;
         return secret;
-      });
+      }, { urgent: true });
     } catch (e) {
       if (funded) return secret;
       throw e;

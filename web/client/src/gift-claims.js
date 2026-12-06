@@ -170,6 +170,9 @@ export function createGiftClaims({
     const lockName = `glass-gift-${giftAddress(secret)}`;
     let delivered = false;
     let alreadyReceived = false;
+    // The coin the sweep paid into the wallet: how Activity tells a gift's
+    // returned coin from another payment received.
+    let coin = null;
     const sweep = () => {
       const body = async () => {
         // Read under the gift lock: another tab may have started its sweep
@@ -227,6 +230,7 @@ export function createGiftClaims({
         if (!result.delivered) return false;
         delivered = true;
         if (!result.coin) throw new Error("The gift's delivered payment has no coin identifier");
+        coin = result.coin;
         onProgress("receiving");
         const credited = await bound(view, async (w) => {
           const received = () => w.history().some((t) => t.direction === "received" && t.coin === result.coin);
@@ -259,7 +263,7 @@ export function createGiftClaims({
           try {
             finishGift(secret);
           } catch {}
-          return { alreadyReceived: true };
+          return { alreadyReceived: true, coin: null };
         }
         if (now() > deadline) {
           const empty = e?.giftCode === "NothingToSweep";
@@ -276,7 +280,7 @@ export function createGiftClaims({
     try {
       finishGift(secret);
     } catch {}
-    return { alreadyReceived };
+    return { alreadyReceived, coin };
   }
 
   return { pendingGifts, rememberGift, forgetGift, giftAddress, givenHere, locateGiven, giftStatus, claimGift, sweepGift };

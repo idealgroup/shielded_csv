@@ -9,8 +9,9 @@ export function timeAgo(dateStr) {
   const hours = Math.floor(minutes / 60);
   if (hours < 24) return `${hours} hr ago`;
   const days = Math.floor(hours / 24);
-  if (days < 30) return `${days} days ago`;
-  return `${Math.floor(days / 30)} months ago`;
+  if (days < 30) return `${days} ${days === 1 ? "day" : "days"} ago`;
+  const months = Math.floor(days / 30);
+  return `${months} ${months === 1 ? "month" : "months"} ago`;
 }
 
 // A Unix time in seconds as an ISO string, or null where it is none. A time

@@ -42,3 +42,31 @@ test("a view that starts to leave takes no taps while it fades out", async () =>
   assert.equal(next.closest(".foot").hasAttribute("inert"), false);
   await act(async () => root.unmount());
 });
+
+// The wallet's frame shows a tab's screen as soon as the tab is chosen and
+// drops the screen before at once, rather than holding the new one back
+// until the old one's fade has finished, which a long wallet call keeping
+// the page busy could put off for seconds, or letting the two overlap.
+test("a wallet tab tapped shows its screen at once, and the one before goes", async () => {
+  const { buildSync } = await import("esbuild");
+  const built = buildSync({
+    entryPoints: [new URL("../client/src/shell.jsx", import.meta.url).pathname], bundle: true, write: false, format: "cjs",
+    jsx: "transform", jsxFactory: "React.createElement", jsxFragment: "React.Fragment", external: ["react", "react-dom", "motion/react", "motion"],
+    banner: { js: "const React = require('react');" }, logLevel: "silent",
+  });
+  const shell = { exports: {} };
+  globalThis.ResizeObserver ??= class { observe() {} disconnect() {} };
+  globalThis.matchMedia ??= () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+  for (const name of ["addEventListener", "removeEventListener"]) globalThis[name] ??= window[name].bind(window);
+  new Function("require", "module", "exports", "window", "document", built.outputFiles[0].text)(require, shell, shell.exports, window, document);
+  const { WalletFrame } = shell.exports;
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  const frame = (tab) => React.createElement(WalletFrame, { tab, onSelect() {} }, React.createElement("p", { "data-screen": tab }, tab));
+  await act(async () => root.render(frame("home")));
+  const home = host.querySelector('[data-screen="home"]');
+  await act(async () => root.render(frame("contacts")));
+  assert.ok(host.querySelector('[data-screen="contacts"]'), "the tab's screen is on the page at once");
+  assert.equal(home.isConnected, false, "the screen before is gone, not fading over it");
+  await act(async () => root.unmount());
+});

@@ -91,7 +91,7 @@ const recentGroup = '[aria-label="Onboard and recent recipients"]';
 async function harness({ browser = false, passWarnings = true, props = {}, book = defaultBook, requested = [], shareCard = false, readShareCard = async () => shareCard, faucet = null, start = {}, compact = false, draft = { current: null }, isGiftSecret = () => false, clipboard = async () => { throw new Error("Clipboard unavailable"); }, withdrawals = {}, lightning = {}, names = null, onSend = () => ({ accepted: true }), parseRequest = async value => {
   if (value === "alice" || value === "original") return invoice(value);
   throw new Error("Not a payment request");
-}, recipient = decide(book, requested, parseRequest), onGift = async () => "https://wallet.test/#gift=test", getUserMedia } = {}) {
+}, recipient = decide(book, requested, parseRequest), onGift = async () => "https://wallet.test/#gift=test", getUserMedia, walletBusy } = {}) {
   const stored = new Map();
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
   const sent = [], gifts = [], shares = [], navigationTimers = new Map(), quoteTimers = new Map();
@@ -121,6 +121,8 @@ async function harness({ browser = false, passWarnings = true, props = {}, book 
     // Bound calls (`as`) are the same calls here: Send has one wallet. The
     // views they were bound to are kept (`views`).
     ...(names ? { names: { available: true, ...names, as(view) { (names.views ??= []).push(view); return this; } } } : {}),
+    // Whether a call has waited a while for the lock another tab holds.
+    ...(walletBusy ? { walletBusy } : {}),
   };
   // The bridge's status comes with the view of the wallet that read it, as
   // client-wallet.js gives it, unless a test says otherwise.
@@ -790,6 +792,25 @@ test("Send: a slide begun before a row was removed cannot send what is left", as
   } finally { await app.close(); }
 });
 
+test("Send: a request read waiting for the wallet another tab holds says so, until it has it", async () => {
+  const parsing = deferred();
+  const listeners = new Set();
+  let busy = false;
+  const walletBusy = { now: () => busy, subscribe: (listener) => { listeners.add(listener); return () => listeners.delete(listener); } };
+  const tell = (now) => { busy = now; for (const listener of listeners) listener(now); };
+  const app = await harness({ start: { address: "alice", amount: 5 }, parseRequest: () => parsing.promise, walletBusy });
+  try {
+    assert.match(app.host.textContent, /Reading request…/);
+    await app.settle(() => tell(true));
+    assert.match(app.host.textContent, /Waiting for the wallet in another tab…/);
+    assert.doesNotMatch(app.host.textContent, /Reading request/);
+    await app.settle(() => tell(false));
+    assert.match(app.host.textContent, /Reading request…/);
+    await app.settle(() => parsing.resolve(invoice("alice")));
+    assert.doesNotMatch(app.host.textContent, /Reading request|Waiting for the wallet/);
+  } finally { await app.close(); }
+});
+
 test("Send: confirming during restoration leaves its request read running", async () => {
   const parsing = deferred();
   const app = await harness({ start: { address: "alice", amount: 5 }, parseRequest: () => parsing.promise });
@@ -930,6 +951,7 @@ test("Send: Onboard someone new opens Gift's page at zero, and funds only once a
   try {
     await app.click("Onboard someone new");
     assert.equal(app.host.querySelector('output[aria-label="Amount"]').value, "0");
+    assert.equal(app.host.querySelector("h2")?.textContent, "Fund a gift link. Anyone with it can claim the gift.", "the page says what it makes");
     assert.equal(app.button("Slide to fund gift").disabled, true, "no amount, no funding");
     assert.doesNotMatch(app.host.textContent, /Choose an amount/);
     await app.click("Slide to fund gift");
@@ -980,7 +1002,7 @@ test("Send: Enter resolves an explicit @handle even when a contact matches the q
     assert.ok(app.typedRow(), "a matching contact does not hide the exact X handle");
     assert.deepEqual(names.calls, []);
     await app.enter();
-    assert.equal(handleField(app)?.value, "carol");
+    assert.equal(handleField(app)?.value, "Carol", "shown as typed, looked up lowercased");
     assert.match(app.host.textContent, /Their wallet/);
     assert.deepEqual(names.calls, [["resolve", "carol"]]);
     assert.equal(app.sent.length, 0);
@@ -1036,15 +1058,37 @@ test("Send: contacts, starter X handles and past tip recipients share an alphabe
     assert.equal(app.sent.length, 0);
     await app.click("Close tip");
 
+    // The review shows a handle as the list does: a starter's casing, a
+    // saved profile's; it is still looked up lowercased.
+    await app.click(recipientRows(app).find((row) => row.getAttribute("aria-label") === "Tip @lucidLuckyLee on X"));
+    assert.equal(handleField(app)?.value, "lucidLuckyLee");
+    assert.deepEqual(names.calls.at(-1), ["resolve", "lucidluckylee"]);
+    await app.click("Close tip");
+    await app.click(recipientRows(app).find((row) => row.getAttribute("aria-label") === "Tip @LIAMEagen on X"));
+    assert.equal(handleField(app)?.value, "LIAMEagen");
+    await app.click("Close tip");
+
     await app.click(recipientRows(app).find((row) => row.getAttribute("aria-label") === "Tip @alexa on X"));
     assert.equal(handleField(app)?.value, "alexa");
     assert.match(app.host.textContent, /Their wallet/);
-    assert.deepEqual(names.calls, [["resolve", "robin_linus"], ["resolve", "alexa"]]);
+    assert.deepEqual(names.calls, [["resolve", "robin_linus"], ["resolve", "lucidluckylee"], ["resolve", "liameagen"], ["resolve", "alexa"]]);
     assert.equal(app.sent.length, 0);
     await app.amountKey("3");
     await app.click(tipSlide);
     assert.equal(app.sent[0].tip.handle, "alexa");
     assert.equal(app.sent[0].tip.amount, 3);
+  } finally { await app.close(); }
+});
+
+test("Send: a starter handle keeps its case over a saved all-lowercase profile", async () => {
+  const names = tipNames({ liameagen: { registered: true, handle: "liameagen", address: "a".repeat(64) } });
+  const app = await harness({ names, props: { profiles: { liameagen: { handle: "liameagen", name: "Liam", picture: false, at: 1 } } } });
+  try {
+    const row = recipientRows(app).find((r) => r.getAttribute("aria-label") === "Tip @LiamEagen on X");
+    assert.ok(row, "the list shows the starter's case");
+    await app.click(row);
+    assert.equal(handleField(app)?.value, "LiamEagen", "and so does the review");
+    assert.deepEqual(names.calls, [["resolve", "liameagen"]]);
   } finally { await app.close(); }
 });
 
@@ -1058,7 +1102,9 @@ test("Send: Onboard and four recent payees fill the shortcut strip", async () =>
   try {
     assert.deepEqual(chipNames(app), ["Onboard someone new", "Tip @carol on X", "Pay Bob", "Tip @shieldedcsv on X", "Pay Alice Rivera"]);
     const labels = chipButtons(app).map((button) => button.textContent);
-    assert.deepEqual(labels, ["Onboard", "@carol", "BBob", "@shieldedcsv", "AAlice"]);
+    assert.deepEqual(labels, ["Onboard", "@carol", "BBob", "@shieldedcsv", "AAlice Rivera"], "a contact's whole name, which the chip cuts short with an ellipsis");
+    const label = chipButtons(app).at(-1).querySelector("span:last-child");
+    assert.match(label.className, /\btruncate\b/);
     assert.deepEqual(names.calls, [], "no chip asks the tip service anything");
     assert.equal(app.host.querySelector(`${recentGroup} img`), null, "no picture where none is saved");
   } finally { await app.close(); }
@@ -1206,12 +1252,13 @@ test("Send: a Bitcoin address typed shows one row, then the page before its revi
     await app.settle(() => closeRef.current());
     assert.ok(app.button("Onboard someone new"));
     assert.equal(app.draft.current, null);
-    // Continue: the review, with its short warning and Slide to withdraw.
+    // Continue: the review, with Slide to withdraw, and no repeat of the
+    // page just passed.
     await app.search("bc1-target");
     await app.click(app.typedRow());
     await app.click("Continue");
     assert.ok(app.host.querySelector('[aria-label="Number pad"]'));
-    assert.match(app.host.textContent, /You’re leaving the private pool\. Bitcoin withdrawals make the payout amount/);
+    assert.doesNotMatch(app.host.textContent, /You’re leaving the private pool/);
     await app.amountKey("5");
     await app.click("Slide to withdraw");
     assert.equal(app.sent[0].withdraw.to, "bc1-target");
@@ -1240,6 +1287,7 @@ test("Send: a withdrawal tried again, or kept from before, skips the page before
   try {
     assert.doesNotMatch(app.host.textContent, /Continue/);
     assert.ok(app.button("Slide to withdraw"), "straight to the review");
+    assert.match(app.host.textContent, /You’re leaving the private pool\. Bitcoin withdrawals make the payout amount/, "the review says it in a line, the page skipped");
   } finally { await app.close(); }
   // Opened with a new destination (a link), it shows the page.
   app = await harness({ passWarnings: false, withdrawals, start: { address: "bc1-target" } });
@@ -1445,6 +1493,7 @@ test("Send: the Addresses tab reads each entry into a chip, refuses what a batch
     assert.match(app.host.textContent, /bob: Duplicate recipient/);
     await app.manyType("fixed");
     assert.deepEqual(app.chips(), ["bob…bob", "cara…cara"], "an entry still being typed is no chip");
+    assert.equal(app.continueButton().textContent, "Continue with 3", "but counts, as Continue reads it first");
     await app.manyKey("Enter");
     assert.equal(app.continueButton().textContent, "Continue with 3");
     // Another tab drops what this one collected.
@@ -1454,7 +1503,15 @@ test("Send: the Addresses tab reads each entry into a chip, refuses what a batch
     await app.click("Choose Alice");
     await app.tab("Addresses");
     assert.deepEqual(app.chips(), [], "nothing is carried from tab to tab");
-    await app.manyPaste("fixed\nbob");
+    await app.manyPaste("fixed\n");
+    // An entry left in the box that does not read stays, with why.
+    await app.manyType("nope");
+    await app.manyContinue();
+    assert.match(app.host.textContent, /nope: Use a Glass payment request/);
+    assert.deepEqual(app.chips(), ["fixed…fixed"], "Continue goes no further");
+    // The last entry typed in full, with no separator after it.
+    await app.manyType("bob");
+    assert.deepEqual(app.chips(), ["fixed…fixed"]);
     await app.manyContinue();
     assert.equal(app.host.querySelector('output[aria-label="Amount for fixed…fixed"]').textContent, "₿ 7", "a request's own amount is kept");
     assert.ok(app.button("Slide to send 2 payments").disabled);
@@ -1462,6 +1519,33 @@ test("Send: the Addresses tab reads each entry into a chip, refuses what a batch
     await app.click("Slide to send 2 payments");
     assert.deepEqual(Array.from(app.sent[0].batch, ({ address, amount }) => [address, amount]), [["fixed", 7], ["bob", 4]]);
     assert.equal(app.sent[0].tips, undefined, "addresses are sent on their own");
+  } finally { await app.close(); }
+});
+
+test("Send: an address typed while Continue reads the last entry is not left behind", async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const app = await harness({
+    parseRequest: async value => {
+      if (value === "slow") await gate;
+      if (["slow", "bob", "cara"].includes(value)) return invoice(value);
+      throw new Error("Not a payment request");
+    },
+  });
+  try {
+    await app.many("Addresses");
+    await app.manyPaste("bob\n");
+    await app.manyType("slow");
+    await app.manyContinue();
+    // While "slow" reads, another address is typed, then one finished.
+    await app.manyType("cara");
+    await app.settle(() => release());
+    assert.equal(app.amountBox("bob…bob"), null, "the review does not open over what was typed");
+    assert.deepEqual(app.chips(), ["bob…bob", "slow…slow"]);
+    assert.equal(app.continueButton().textContent, "Continue with 3", "the address typed counts");
+    await app.manyContinue();
+    assert.ok(app.amountBox("cara…cara"), "and Continue pressed again lists it");
+    assert.ok(app.amountBox("slow…slow"));
   } finally { await app.close(); }
 });
 
@@ -1908,8 +1992,8 @@ test("Send: a key the balance does not cover is refused beside the review's clos
   try {
     await app.pay("Alice");
     await app.amountKey("9"); await app.amountKey("9"); await app.amountKey("9");
-    const alert = [...app.host.querySelectorAll('[role="alert"]')].find(el => el.textContent === "Not enough balance");
-    assert.ok(alert, "the refusal shows");
+    const alert = [...app.host.querySelectorAll('[role="alert"]')].find(el => el.textContent === "Only ₿ 100 available");
+    assert.ok(alert, "the refusal shows, naming the most the pad takes");
     assert.equal(alert.closest(".send-review-receivers"), null, "outside the payee list, which is too short for it");
     assert.ok(alert.parentElement.parentElement.contains(app.button("Cancel the payment")), "in the row over the pad");
   } finally { await app.close(); }
@@ -2985,6 +3069,36 @@ test("Send: a Lightning address's own limits refuse an amount before confirmatio
   } finally { await app.close(); }
 });
 
+// The total on the pad is what the routing fee cap comes out of: one under
+// the minimum is refused with no quote asked, and the service's own reason
+// for refusing a total at the minimum (a cap leaving the recipient short) is
+// shown rather than a generic one.
+test("Send: a Lightning total under the minimum is refused unquoted, and the service's refusal is shown", async () => {
+  const log = quoteLog(async (sats) => {
+    if (sats < 12) throw new Error("Recipient amount outside payout limits after routing fee");
+    return 2;
+  });
+  const app = await harness({
+    start: { address: "refund@lnurl.mutinynet.com" },
+    lightning: { available: true, quote: log.quote, address: async () => payRequest({ min_msat: 10_000, max_msat: 50_000 }) },
+  });
+  try {
+    assert.match(app.host.textContent, /₿ 10 to ₿ 50 plus routing fee/);
+    await app.click("9");
+    await app.settleQuote();
+    assert.deepEqual(log.asked, [], "no quote for a total under the minimum");
+    assert.match(app.host.textContent, /takes at least ₿ 10, plus the routing fee/);
+    assert.ok(![...app.host.querySelectorAll("button")].some(button => / · Retry$/.test(button.textContent)), "nothing to retry");
+    assert.equal(slide(app).disabled, true);
+    await app.click("Delete");
+    await app.click("1"); await app.click("0");
+    await app.settleQuote();
+    assert.deepEqual(log.asked.map(q => q.sats), [10]);
+    assert.match(app.host.textContent, /Recipient amount outside payout limits after routing fee · Retry/);
+    assert.equal(slide(app).disabled, true);
+  } finally { await app.close(); }
+});
+
 for (const failure of ["unreachable", "refused", "no payout service"]) {
   test(`Send: a Lightning address that is ${failure} cannot start a payment`, async () => {
     const app = await harness({
@@ -3204,7 +3318,7 @@ test("Send: an X tip uses whole sats and keeps warnings beside the keypad", asyn
 
     const warning = (text) => [...app.host.querySelectorAll('[role="alert"]')].find((el) => text.test(el.textContent));
     await app.amountKey("0");
-    const balance = warning(/Not enough balance/);
+    const balance = warning(/^Only ₿ \d+ available$/);
     assert.ok(balance);
     assert.equal(balance.closest(".send-review-receivers"), null);
     assert.equal(amount.value, "30");
@@ -3223,7 +3337,7 @@ test("Send: @handle of a registered wallet pays its kept address as a tip", asyn
   try {
     await app.type("@Carol");
     assert.deepEqual(names.calls, [["resolve", "carol"]]);
-    assert.equal(handleField(app).value, "carol");
+    assert.equal(handleField(app).value, "Carol");
     assert.match(app.host.textContent, new RegExp(`Their wallet · ${"a".repeat(10)}…${"a".repeat(10)}`));
     assert.doesNotMatch(app.host.textContent, /They can claim the tip by signing in with X/);
     assert.equal(app.sent.length, 0, "a handle read on Send is shown, not tipped");
@@ -3257,13 +3371,26 @@ test("Send: @handle with no wallet says where the tip waits, and pays escrow", a
 
 test("Send: a tip link opens Tip on X with its handle checked", async () => {
   const names = tipNames({ dave: { registered: false, handle: "dave", address: null } });
+  // The account's preview answers lowercased: it says nothing of the case.
+  names.profile = async (handle) => ({ state: "found", handle, name: "Dave", picture: null });
   const app = await harness({ names, start: { address: "https://wallet.test/#tip=@Dave" } });
   try {
     assert.ok(app.button(tipSlide));
-    assert.equal(handleField(app).value, "dave");
+    assert.equal(handleField(app).value, "Dave", "shown as the link writes it, looked up lowercased");
     assert.deepEqual(names.calls, [["resolve", "dave"]]);
     assert.equal(app.button(tipSlide).disabled, true, "the link has no amount");
     assert.equal(app.sent.length, 0, "the link shows the handle, and tips nothing by itself");
+  } finally { await app.close(); }
+});
+
+test("Send: a tip link pasted into Send to shows its handle as the link writes it", async () => {
+  const names = tipNames({ mixedexample: { registered: false, handle: "mixedexample", address: null } });
+  names.profile = async (handle) => ({ state: "found", handle, name: "Mixed", picture: null });
+  const app = await harness({ names });
+  try {
+    await app.type("https://wallet.test/#tip=@MixedExample");
+    assert.equal(handleField(app)?.value, "MixedExample");
+    assert.deepEqual(names.calls, [["resolve", "mixedexample"]]);
   } finally { await app.close(); }
 });
 

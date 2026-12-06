@@ -37,6 +37,7 @@ async function harness({ preferredMode = "qr", shown = { request: "original", am
   const alice = { id: 1, name: "Alice", card: "alice-card", pending: false, courier: null, card_courier: "https://courier.test", applied_at: 0, sent_at: 0, requests: [] };
   const book = { contacts: [alice], introductions, requested: [], sent: [], received: [], addresses: {} };
   const asked = [];
+  const retired = [];
   const closeRef = { current: null };
   const wallet = {
     subscribeEvents: () => () => {},
@@ -107,6 +108,7 @@ async function harness({ preferredMode = "qr", shown = { request: "original", am
       request: "any-amount", shown: entry, book, price,
       header, foot, onFoot() {}, actions: {}, contact: contact && (contact === true ? alice : contact), closeRef,
       onAsk: async (...args) => { asked.push(args); },
+      onRetire: async (request) => { retired.push(request); },
       onCreate: async (...args) => {
         requests.push(args);
         return create ? create(...args) : { request: `new-${requests.length}`, amount: args[0], memo: args[1] };
@@ -116,7 +118,7 @@ async function harness({ preferredMode = "qr", shown = { request: "original", am
   }
   await act(async () => { root.render(React.createElement(App)); await tick(); });
   return {
-    host, stored, requests, copied, asked,
+    host, stored, requests, copied, asked, retired,
     output(label) { return host.querySelector(`output[aria-label="${label}"]`)?.textContent; },
     pad() { return host.querySelector('[aria-label="Number pad"]'); },
     book() { return host.querySelector('input[aria-label="Find a contact"]'); },
@@ -284,7 +286,34 @@ test("real RequestPanel: choosing a contact keeps the amount and shows Ask <name
     assert.equal(app.asked[0][0].name, "Alice");
     assert.deepEqual(app.asked[0].slice(1), [7, ""]);
     assert.equal(app.requests.length, 1, "asking a contact makes no other code");
+    assert.deepEqual(app.retired, [], "a code handed out by Copy link stays in Activity");
   } finally { await app.close(); }
+});
+
+// Ask <name> sends a request of its own: the code's request made for the
+// same amount, never handed out, leaves Activity, so one ask is one row.
+test("real RequestPanel: asking a contact drops the code's own request unless it was handed out", async () => {
+  const app = await harness({ shown: null });
+  try {
+    await app.click("Add amount");
+    await app.amountKey("1");
+    await app.click("Done");
+    await app.click("Choose a contact to ask");
+    await app.click("Alice");
+    await app.click("Ask Alice");
+    assert.deepEqual(app.asked[0].slice(1), [1, ""]);
+    assert.deepEqual(app.retired, ["new-1"]);
+  } finally { await app.close(); }
+
+  // A request opened from Activity was made before: it stays.
+  const saved = await harness();
+  try {
+    await saved.click("Choose a contact to ask");
+    await saved.click("Alice");
+    await saved.click("Ask Alice");
+    assert.equal(saved.asked.length, 1);
+    assert.deepEqual(saved.retired, []);
+  } finally { await saved.close(); }
 });
 
 test("real RequestPanel: an amount typed and left for the address book is the one asked of the contact", async () => {

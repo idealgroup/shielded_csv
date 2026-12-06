@@ -148,7 +148,10 @@ function useWalletKeyboardViewport(frameRef) {
 // `home`: what a step back (Escape, the browser's back) does on a
 // tab other than Home with no close button on show: Activity's filter goes
 // back to All, and from there, as from Contacts and Settings, Home opens.
-export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, home, foot, full = false, children }) {
+// `notice`: a status the whole wallet shows (the wallet busy in another
+// tab), in the flow just above the tab bar, where it takes room from the
+// pane rather than covering a control.
+export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, home, foot, full = false, notice = null, children }) {
   useEscapeToClose(home);
   const walletFrame = useRef(null);
   useWalletKeyboardViewport(walletFrame);
@@ -169,10 +172,13 @@ export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, h
   return (
     <main ref={walletFrame} className="mx-auto flex h-dvh max-w-[480px] flex-col px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-[max(12px,env(safe-area-inset-top))]">
       <div ref={frame} style={{ maxWidth }} className="mx-auto flex h-full w-full min-h-0 flex-col">
-        {/* Keep the old screen's layout while it fades. The bottom
-            navigation stays available during the transition. */}
-        <AnimatePresence initial={false} mode="wait">
-          <Fade key={viewKey} className="relative flex min-h-0 flex-1 flex-col">
+        {/* The old screen goes at once and the new one fades in: while a
+            long wallet call keeps the page busy, a screen that waited for
+            the old one's fade to finish showed only seconds after its tab
+            was tapped, and one that faded in under it overlapped it. The
+            bottom navigation stays available during the transition. */}
+        <AnimatePresence initial={false} mode="popLayout">
+          <Fade instantExit key={viewKey} className="relative flex min-h-0 flex-1 flex-col">
             {(title || close) && (
               <header className="relative z-20 flex h-8 shrink-0 items-center gap-2">
                 {title && <h1 className="text-xl font-bold">{title}</h1>}
@@ -193,6 +199,7 @@ export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, h
             </div>
           </Fade>
         </AnimatePresence>
+        {notice}
         <nav aria-label="Wallet" className="grid shrink-0 grid-cols-4 border-t border-black/15 pt-1 dark:border-white/20">
           {TABS.filter((item) => item.icon).map(({ value, label, icon }) => (
             <button

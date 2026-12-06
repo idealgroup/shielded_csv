@@ -330,7 +330,7 @@ export function HoldToConfirm({
       </motion.span>
 
       <span id={hintId} className="sr-only">
-        Press and hold for {seconds} seconds to confirm. Releasing early cancels
+        Press and hold for {seconds} {seconds === 1 ? "second" : "seconds"} to confirm. Releasing early cancels
         and nothing happens.
       </span>
 

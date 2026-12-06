@@ -194,7 +194,7 @@ test("a legacy gift interrupted before its first sweep keyfile resumes after rel
   recovered.rememberGift(SECRET_B);
   const [legacy] = recovered.pendingGifts();
   assert.equal(legacy, SECRET_A);
-  assert.deepEqual(await recovered.claimGift(legacy), { alreadyReceived: false });
+  assert.deepEqual(await recovered.claimGift(legacy), { alreadyReceived: false, coin: COIN_A });
   assert.equal(checks, 3);
   assert.deepEqual(giftContext({ stored }).pendingGifts(), [SECRET_B]);
 });
@@ -228,7 +228,7 @@ test("a legacy gift set aside is claimed from its link and then forgotten", asyn
   assert.deepEqual(unanswered.pendingGifts(), [SECRET_B]);
   // The link opened again once the gift has arrived.
   const arrived = giftContext({ stored, sweep: async () => ({ delivered: true }) });
-  assert.deepEqual(await arrived.claimGift(SECRET_A), { alreadyReceived: false });
+  assert.deepEqual(await arrived.claimGift(SECRET_A), { alreadyReceived: false, coin: COIN_A });
   assert.deepEqual([...stored.keys()].filter((key) => /pending|absent/.test(key)), []);
 });
 
@@ -279,7 +279,7 @@ test("a marker change preserves pending gifts for the original network", async (
   current.forgetGift(SECRET_B);
   assert.deepEqual(new Set(old.pendingGifts()), new Set([SECRET_A, SECRET_B]));
   old.giftStatus = async () => ({ status: "claimed" });
-  assert.deepEqual(await old.claimGift(SECRET_A), { alreadyReceived: false });
+  assert.deepEqual(await old.claimGift(SECRET_A), { alreadyReceived: false, coin: COIN_A });
   assert.deepEqual(old.pendingGifts(), [SECRET_B]);
   assert.deepEqual(current.pendingGifts(), []);
 });
@@ -422,7 +422,7 @@ test("reload starts every pending gift and deduplicates the opened link", async 
   const context = vm.createContext({
     giftLink: { secret: SECRET_A }, freshGift: false,
     opened: Promise.resolve(),
-    useState: () => [null, () => {}], useEffect: (effect) => effect(),
+    useState: () => [null, () => {}], useEffect: (effect) => effect(), useRef: (current) => ({ current }),
     keptLandingGift: () => kept, keepLandingGift: (secret) => { kept = secret; },
     giftFromLink: () => null, clearProtocolPayload() {}, location: { href: "https://wallet.test/" },
     // The gifts this browser made, which decide a resumed claim's wording
@@ -475,7 +475,7 @@ test("a gift sweep never starts if its recovery entry cannot be saved", async ()
 test("pending recovery does not create or claim into an unchosen wallet", () => {
   const context = vm.createContext({
     giftLink: null, freshGift: false, opened: null,
-    useState: () => [null, () => {}], useEffect: (effect) => effect(),
+    useState: () => [null, () => {}], useEffect: (effect) => effect(), useRef: (current) => ({ current }),
     wallet: {
       hasStoredWallet: () => false,
       pendingGifts: () => { assert.fail("must wait for a chosen wallet"); },

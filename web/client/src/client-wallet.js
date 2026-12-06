@@ -18,7 +18,9 @@
 // calls take turns, but a plain call made while one is in flight throws
 // rather than waits. Across tabs, each call holds a Web Lock and starts from
 // the keyfile the last call in any tab saved, so tabs share one wallet and
-// none saves over another's payment.
+// none saves over another's payment. A hidden tab takes that lock only to
+// finish a payment (wallet-lock.js): a browser that freezes it would
+// otherwise hold every other tab up.
 //
 // Importing this module starts loading the wasm, so it compiles while the
 // page renders.
@@ -30,6 +32,7 @@ import { isFaucetProvider } from "./faucet-providers.js";
 import { milestone } from "./metrics.js";
 import { createPublicationRetries } from "./publication-retry.js";
 import { createWalletDriver } from "./wallet-driver.js";
+import { createWalletLock } from "./wallet-lock.js";
 import { createWithdrawRails, createWithdrawals } from "./withdraw.js";
 import { createLightning } from "./lightning.js";
 import { lookupProfile, namesOrigin, pictureUrl, RESTORE_KEY, restoreAsked, restoreSaved } from "./tips.js";
@@ -173,6 +176,9 @@ const KEYFILE_KEY = "glass_wallet_keyfile";
 // out one address twice. The list an older version kept for all tabs goes.
 const NEXT_REQUEST_KEY = "glass_next_request";
 localStorage.removeItem(NEXT_REQUEST_KEY);
+// When a tab last ran the background cycle, which an older version kept so
+// that a hidden tab ran it when none shown had.
+try { localStorage.removeItem("glass_cycled_at"); } catch {}
 // Under validator sequencing a block takes seconds, not a Bitcoin block, so
 // the wallet looks for its payments' blocks more often.
 const BACKGROUND_MS_VALIDATOR_SEQUENCED = 1000;
@@ -191,6 +197,8 @@ const publicationRetries = createPublicationRetries({
   storage: localStorage, network,
   changed: () => emitWalletEvent({ type: "publication_changed" }),
 });
+// The wallet's Web Lock (wallet-lock.js), shared by every tab.
+const walletLock = createWalletLock({ locks: navigator.locks, document });
 // The view token of the wallet `w` open now (wallet-view.js): its identity,
 // its keyfile's instance and the generation of its metadata. Only inside a
 // turn, where the wallet answers.
@@ -204,7 +212,9 @@ const { serialized, bound, attempt, requireWallet, cycle, retryPublication, pay,
 });
 const { pendingGifts, giftAddress, givenHere, locateGiven, giftStatus, claimGift } = createGiftClaims({
   storage: localStorage, network, defaultCourier: DEFAULT_COURIER,
-  walletDriver: { bound }, ensureReady, glassWallet: GlassWallet,
+  // A claim's crediting turn runs while it holds the gift's lock, which a
+  // tab opening the same link waits for: it is urgent (wallet-lock.js).
+  walletDriver: { bound: (view, fn) => bound(view, fn, { urgent: true }) }, ensureReady, glassWallet: GlassWallet,
   takeRequest: takeIssuedRequest,
   // A request of the claim's wallet's own, issued only while it is the one
   // `view` names.
@@ -215,6 +225,7 @@ const { pendingGifts, giftAddress, givenHere, locateGiven, giftStatus, claimGift
   // refused before any destination is chosen in it. A saved unsigned
   // payment already has a destination, which must be held before signing.
   // A new payment can use a fresh request.
+  // Urgent (wallet-lock.js): a sweep signs while holding its gift's lock.
   signSweep: (view, issued, recipient, sign) =>
     bound(view, async (w) => {
       const addresses = await savedAddresses();
@@ -240,7 +251,7 @@ const { pendingGifts, giftAddress, givenHere, locateGiven, giftStatus, claimGift
       const fresh = await w.new_request(undefined, undefined);
       await requireShared();
       return sign(fresh, w);
-    }),
+    }, { urgent: true }),
 });
 
 function isLocalDebugOrigin() {
@@ -667,7 +678,12 @@ function unverified() {
   emitWalletEvent({ type: "wallet_changed" });
 }
 
-function locked(fn) {
+// `urgent`: a call that must finish, which a hidden tab still makes
+// (wallet-lock.js); every other call there waits until the tab is shown,
+// or as `standAside` says (wallet-driver.js).
+function locked(fn, options) {
+  const urgent = options?.urgent === true;
+  const standAside = options?.standAside;
   const body = async () => {
     // A restore staged by a call that did not get to commit it (its lock
     // was lost, or its cleanup threw) is not this call's to commit.
@@ -852,7 +868,7 @@ function locked(fn) {
       }
     }
   };
-  return navigator.locks ? navigator.locks.request("glass-wallet", body) : body();
+  return walletLock.request(body, { urgent, standAside });
 }
 
 // Another tab saved the wallet: show what it did.
@@ -949,12 +965,12 @@ function forwardEvent(event) {
   }
 }
 
-// The tabs shown cycle; a hidden one only when no tab has for a while
-// (`CYCLED_KEY`, when one last did), so the others follow its saves through
-// the keyfile and a hidden tab's slowed timers do not hold payments up.
-// (A lock held for as long as a tab is open would do it too, but WebKit
-// then never finishes reloading that tab.)
-const CYCLED_KEY = "glass_cycled_at";
+// The tabs shown run the background cycle; a hidden one waits until it is
+// shown again. A browser can freeze a hidden tab (Android does) in the
+// middle of a cycle's call, holding the wallet's lock, and every other tab,
+// a payment link just opened included, would wait for it until it is shown
+// (wallet-lock.js). The deliveries, retries and backups a hidden tab would
+// make are made by the next tab shown.
 
 function startBackground() {
   stopBackground();
@@ -962,17 +978,13 @@ function startBackground() {
   // One cycle at a time, the next scheduled only once this one has finished:
   // a slow courier then delays the cycle instead of piling calls up in the
   // queue ahead of the user's own.
-  // The next is scheduled whatever this one met: a full `localStorage`
-  // that refuses the time it ran must not stop backups and retries.
   const tick = async () => {
     try {
-      const last = Number(localStorage.getItem(CYCLED_KEY)) || 0;
-      if (document.visibilityState === "visible" || Date.now() - last > 3 * BACKGROUND_MS) {
-        await cycle().catch(() => {});
-        // Whatever changed since the last cycle, this one's changes included.
-        if (backups) await backUp();
-        try { localStorage.setItem(CYCLED_KEY, String(Date.now())); } catch {}
-      }
+      await walletLock.whenVisible();
+      if (run !== backgroundRun) return;
+      await cycle().catch(() => {});
+      // Whatever changed since the last cycle, this one's changes included.
+      if (backups) await backUp();
     } finally {
       const every = network.sequencing === "validator" ? BACKGROUND_MS_VALIDATOR_SEQUENCED : BACKGROUND_MS;
       if (run === backgroundRun) backgroundTimer = setTimeout(tick, every);
@@ -1176,7 +1188,9 @@ async function shareHandoff(view, id, handoff = null) {
   if (handoff && (!sameView(handoff.view, view) || handoff.id !== id)) return;
   const note = `${PROOF_PLACEHOLDER_HEADER}${id}\nPlaceholder: recursive proofs are stubs, so this file proves nothing.\n`;
   const content = handoff?.text ?? note.padEnd(PROOF_PLACEHOLDER_SIZE, ".");
-  const filename = handoff ? "glass-handoff.txt" : `glass-coin-proof-${id}.txt`;
+  // Named as the wallet file is (`shielded-csv-wallet-<date>.wallet`); Import
+  // a coin proof reads any file, whatever its name.
+  const filename = handoff ? `shielded-csv-coin-proof-${new Date().toISOString().slice(0, 10)}.txt` : `shielded-csv-coin-proof-${id}.txt`;
   const file = new File([content], filename, { type: "text/plain" });
   // A share that fails falls back to a download, started only once the
   // wallet is checked again under its lock: the share sheet may have been
@@ -2358,6 +2372,15 @@ function subscribeEvents(listener) {
   };
 }
 
+// Whether a call here has waited a while for the wallet's lock, which
+// another tab holds (wallet-lock.js), and `listener(busy)` each time that
+// changes; returns the unsubscribe. The app says the wallet is busy in
+// another tab meanwhile.
+const walletBusy = {
+  now: () => walletLock.busy(),
+  subscribe: (listener) => walletLock.subscribe(listener),
+};
+
 // Prepare a sealed share while the wallet is available, before the gesture,
 // for payment `id` of the wallet `view` names (the history row's), with the
 // view it was prepared under.
@@ -2436,6 +2459,7 @@ export {
   handOutRequest,
   storedMnemonic,
   subscribeEvents,
+  walletBusy,
   takeIssuedRequest,
   storedOwner,
   checkStored,
