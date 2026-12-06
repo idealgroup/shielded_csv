@@ -111,7 +111,7 @@
         <li>Open <strong>Activity</strong> and look for the welcome payment. If it stalls, retry the welcome from its faucet row.</li>
         <li>For more sats, select <strong>Get coins</strong> on Home. The faucet opens in a new tab with one of your wallet's addresses filled in. Sign in with an eligible GitHub or X account to claim, then return to the wallet's Activity to check the credit.</li>
       </ol>
-      <p>Use 1-sat amounts for payments between wallets and aim for about 1,030 sats to cover the whole guide. Faucet claims depend on an active campaign and account eligibility. If you need more sats, claim with a second eligible account, use a later daily claim, or ask another staging tester to pay your request.</p>
+      <p>Use 1-sat amounts for payments between wallets and aim for about 1,100 sats to cover the whole guide, more than a first claim and one daily claim give. Faucet claims depend on an active campaign and account eligibility. To get the rest, claim with a second eligible account, use a later daily claim, or ask another staging tester to pay your request.</p>
     </section>
 
     <section id="pay">
@@ -168,25 +168,24 @@
 
     <section id="lightning">
       <h2>Withdraw to Lightning</h2>
-      <p>Use the MutinyNet faucet's Lightning refund address.</p>
+      <p>Use this test Lightning address. Its received payments are listed publicly.</p>
       <div class="destination">
-        <code id="lightning-address">refund@lnurl.mutinynet.com</code>
-        <button type="button" aria-label="Copy Lightning refund address" data-copy="lightning-address" hidden>Copy address</button>
+        <code id="lightning-address">test@lnurl.2-29-129-43.sslip.io</code>
+        <button type="button" aria-label="Copy test Lightning address" data-copy="lightning-address" hidden>Copy address</button>
         <p class="copy-status" role="status"></p>
       </div>
       <ol>
-        <li>Open <strong>Send</strong>, paste the address into the <strong>Contact, X @handle or address</strong> field and choose the <strong>Lightning</strong> row. Read the page about leaving the private pool, select <strong>Continue</strong> and enter an amount a little above the displayed minimum, such as 110 sats. The routing fee cap comes out of the amount entered, so an amount at the minimum can leave the recipient below it; the review then shows the service's reason.</li>
+        <li>Open <strong>Send</strong>, paste the address into the <strong>Contact, X @handle or address</strong> field and choose the <strong>Lightning</strong> row. Read the page about leaving the private pool, select <strong>Continue</strong> and enter 110 sats. The review subtracts the <strong>Routing fee cap</strong> and shows what the address receives as <strong>Recipient gets</strong>, which must meet the displayed minimum; if it does not, the review shows the service's reason, so enter more. Note the Recipient gets amount.</li>
         <li>Review the recipient and routing fee, then slide to pay. Look for <strong>Paid over Lightning</strong> in Activity. If routing keeps failing, follow the refund status there.</li>
-        <li>Repeat with a fresh BOLT11 invoice from a MutinyNet Lightning wallet. A 100-sat invoice should fill in the amount for you.</li>
+        <li>Open the <a href="https://lnurl.2-29-129-43.sslip.io/received">received payments page</a> and find a payment of your Recipient gets amount at the time you paid (times are UTC). The address is shared, so other testers' payments appear too.</li>
+        <li>Repeat with a fresh BOLT11 invoice from the same node for an amount of your own choosing between 101 and 120 sats, so it is unlikely to match another tester's. The invoice fixes the amount, so the wallet fills it in and charges the routing fee on top; find your amount on the received payments page at the time you paid.</li>
       </ol>
       <details>
-        <summary>Get a test invoice from the MutinyNet faucet</summary>
-        <p>Run this in a terminal and copy the response's <code>bolt11</code> value into the wallet. Generate a fresh invoice for each attempt.</p>
-        <pre><code>curl -fsS https://faucet.mutinynet.com/api/bolt11 \
-  -H 'Content-Type: application/json' \
-  --data '{"amount_sats":100}'</code></pre>
+        <summary>Get a test invoice from the receiving node</summary>
+        <p>Run this in a terminal and copy the response's <code>pr</code> value into the wallet. Set <code>amount</code> to your chosen sats times 1000; 113000 is 113 sats. Generate a fresh invoice for each attempt.</p>
+        <pre><code>curl -fsS 'https://lnurl.2-29-129-43.sslip.io/lnurlp/test/callback?amount=113000'</code></pre>
       </details>
-      <p>Both refund addresses are published by the <a href="https://faucet.mutinynet.com/">MutinyNet faucet</a> so testers can return unused test sats.</p>
+      <p>To return unused test sats, use the refund addresses published by the <a href="https://faucet.mutinynet.com/">MutinyNet faucet</a>: the Bitcoin step's address on-chain, or <code>refund@lnurl.mutinynet.com</code> over Lightning.</p>
     </section>
 
     <section id="coin-proof">
