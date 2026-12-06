@@ -55,3 +55,27 @@ test("Login: I already have a wallet puts the focused word grid in place of the 
     assert.ok(button("Create new wallet") && button("I already have a wallet"), "the buttons again");
   } finally { await act(async () => root.unmount()); host.remove(); }
 });
+
+test("Login: Report an issue sits at the foot of the start and restore views, below any error, only where reports are taken", async () => {
+  const host = document.createElement("div"); document.body.append(host);
+  let root = createRoot(host);
+  const button = text => [...host.querySelectorAll("button")].find(b => b.textContent === text);
+  const opened = [];
+  try {
+    await act(async () => { root.render(React.createElement(Login, { onCreate: async () => null, onRestore: async () => {} })); });
+    assert.equal(button("Report an issue"), undefined, "no link without onReport (no `report` in network.json, or the prerender)");
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await act(async () => { root.render(React.createElement(Login, { error: "Could not create the wallet", onCreate: async () => null, onRestore: async () => {}, onReport: screen => opened.push(screen) })); });
+    const main = host.querySelector("main");
+    assert.equal(main.lastElementChild, button("Report an issue"), "last in the card, below the error");
+    assert.ok(main.querySelector("p.text-red-600"), "the error is shown above it");
+    assert.match(button("Report an issue").className, /text-\[12px\]/);
+    assert.match(button("Report an issue").className, /opacity-/);
+    await act(async () => { button("Report an issue").click(); });
+    await act(async () => { button("I already have a wallet").click(); });
+    assert.equal(main.lastElementChild, button("Report an issue"), "still last in the restore view");
+    await act(async () => { button("Report an issue").click(); });
+    assert.deepEqual(opened, ["login", "restore"]);
+  } finally { await act(async () => root.unmount()); host.remove(); }
+});

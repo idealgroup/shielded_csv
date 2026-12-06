@@ -175,7 +175,7 @@ jobs:
                  -e 's#http://127.0.0.1:8110#https://${{ vars.DEPLOY_HOST }}/courier#' \
                  -e 's#http://127.0.0.1:8120#https://${{ vars.DEPLOY_HOST }}/validator#' \
                  -e 's#http://127.0.0.1:8130#https://${{ vars.DEPLOY_HOST }}/explorer-api#' \
-                 -e 's#"chain": "local"#"chain": "test", "metrics": "https://${{ vars.DEPLOY_HOST }}/metrics", "captcha": "https://${{ vars.DEPLOY_HOST }}/create"#' client/network.json
+                 -e 's#"chain": "local"#"chain": "test", "metrics": "https://${{ vars.DEPLOY_HOST }}/metrics", "captcha": "https://${{ vars.DEPLOY_HOST }}/create", "report": "https://${{ vars.DEPLOY_HOST }}/report", "network": "main", "build": "'"${GITHUB_SHA::7}"'"#' client/network.json
           python3 ../deploy/configure-main-faucet.py "$HOST" "$FAUCET_HOST" "$FAUCET_SOCIAL_ENABLED"
           # The app's network settings are the node's: its DA marker,
           # consensus windows, sequencing mode and pinned publisher
@@ -185,7 +185,7 @@ jobs:
           cat client/network.json
           npm run build
           npm prune --omit=dev
-          tar czf ../app.tar.gz dist server.js create-handler.js derive-pool.js derive-worker.js ip-intel.js ip-intel-update.mjs client/src/argon2-key.js package.json package-lock.json node_modules
+          tar czf ../app.tar.gz dist server.js create-handler.js report-handler.js derive-pool.js derive-worker.js ip-intel.js ip-intel-update.mjs client/src/argon2-key.js client/src/report-format.js package.json package-lock.json node_modules
           sed -i 's#https://DEPLOY_HOST#https://${{ vars.DEPLOY_HOST }}#g' ../deploy/Caddyfile ../deploy/glass_coins.toml
           # The site's former address, if it had one, sends its visitors on:
           # a link or a bookmark to it would otherwise find an empty page.
@@ -257,8 +257,11 @@ jobs:
           GLASS_VALIDATOR_SECRET: ${{ secrets.GLASS_VALIDATOR_SECRET }}
           FAUCET_GITHUB_SECRET: ${{ secrets.FAUCET_GITHUB_SECRET }}
           FAUCET_X_SECRET: ${{ secrets.FAUCET_X_SECRET }}
+          REPORT_GITHUB_APP_ID: ${{ secrets.REPORT_GITHUB_APP_ID }}
+          REPORT_GITHUB_INSTALLATION_ID: ${{ secrets.REPORT_GITHUB_INSTALLATION_ID }}
+          REPORT_GITHUB_PRIVATE_KEY: ${{ secrets.REPORT_GITHUB_PRIVATE_KEY }}
         run: |
-          trap 'rm -f node.env faucet.env' EXIT
+          trap 'rm -f node.env faucet.env app.env' EXIT
           stage=$(ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy 'mktemp -d')
           echo "STAGE=$stage" >> "$GITHUB_ENV"
           # Set this before the shell opens node.env for the redirection below.
@@ -277,8 +280,20 @@ jobs:
               [ -z "$FAUCET_X_SECRET" ] || printf 'GLASS_FAUCET_X_SECRET=%s\n' "$FAUCET_X_SECRET"
             ) > faucet.env
           fi
+          # The GitHub App the app server files Report an issue reports
+          # with (web/report-handler.js), its key base64 on one line for
+          # the unit's EnvironmentFile. Empty unless all three are set: the
+          # host then keeps the file it has.
+          : > app.env
+          if [ -n "$REPORT_GITHUB_APP_ID" ] && [ -n "$REPORT_GITHUB_INSTALLATION_ID" ] && [ -n "$REPORT_GITHUB_PRIVATE_KEY" ]; then
+            (
+              printf 'REPORT_GITHUB_APP_ID=%s\n' "$REPORT_GITHUB_APP_ID"
+              printf 'REPORT_GITHUB_INSTALLATION_ID=%s\n' "$REPORT_GITHUB_INSTALLATION_ID"
+              printf 'REPORT_GITHUB_PRIVATE_KEY_B64=%s\n' "$(printf '%s\n' "$REPORT_GITHUB_PRIVATE_KEY" | base64 | tr -d '\n')"
+            ) > app.env
+          fi
           scp -F "$RUNNER_TEMP/deploy-ssh/config" \
-            target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service deploy/glasscoins-faucet.service node.env faucet.env \
+            target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service deploy/glasscoins-faucet.service node.env faucet.env app.env \
             deploy/glasscoins-prune deploy/glasscoins-prune.service deploy/glasscoins-prune.timer deploy/install-node.sh \
             app.tar.gz deploy/glasscoins-app.service deploy/glasscoins-ip-intel.service deploy/glasscoins-ip-intel.timer deploy/caddy.service deploy/Caddyfile deploy/caddy-transaction.sh deploy/recover-l2-caddy.sh \
             "deploy:$stage/"
@@ -336,6 +351,12 @@ jobs:
             stage=${{ env.STAGE }}
             install -d -o glasscoins -g glasscoins /opt/glasscoins/app
             install -d -o glasscoins -g glasscoins /var/lib/glasscoins/app
+            # The GitHub App for reports, when the repository sets it;
+            # otherwise the file the host has, if any, stays.
+            if [ -s "$stage/app.env" ]; then
+              install -d -m 755 /etc/glasscoins
+              install -m 600 "$stage/app.env" /etc/glasscoins/app.env
+            fi
             rm -rf /opt/glasscoins/app/*
             tar xzf "$stage/app.tar.gz" -C /opt/glasscoins/app
             chown -R glasscoins:glasscoins /opt/glasscoins/app
@@ -346,13 +367,23 @@ jobs:
             systemctl enable --now glasscoins-ip-intel.timer
             systemctl enable --now glasscoins-app
             systemctl restart glasscoins-app
+            ready=
             for _ in $(seq 30); do
-              if systemctl is-active --quiet glasscoins-app && curl -fsS -o /dev/null http://127.0.0.1:3000/network.json; then exit 0; fi
+              if systemctl is-active --quiet glasscoins-app && curl -fsS -o /dev/null http://127.0.0.1:3000/network.json; then ready=1; break; fi
               systemctl is-failed --quiet glasscoins-app && break
               sleep 1
             done
-            journalctl -u glasscoins-app -n 20 --no-pager
-            exit 1
+            if [ -z "$ready" ]; then
+              journalctl -u glasscoins-app -n 20 --no-pager
+              exit 1
+            fi
+            # Reports must be on when this deploy sent the GitHub App: a key
+            # that does not parse turns them off.
+            if [ -s "$stage/app.env" ] && ! curl -fsS http://127.0.0.1:3000/report | grep -q "\"enabled\":true"; then
+              echo "The app does not take reports with the GitHub App this deploy sent"
+              journalctl -u glasscoins-app -n 20 --no-pager
+              exit 1
+            fi
           '
 
       # The host keeps its lock and recovery snapshot while the runner checks

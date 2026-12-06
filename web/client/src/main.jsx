@@ -39,6 +39,7 @@ import { readTheme, saveTheme, watchSystemTheme } from "./theme.js";
 import { SlideToConfirm } from "./components/interior/slide-to-confirm";
 import { MnemonicInput } from "./mnemonic-input.jsx";
 import { Login } from "./login.jsx";
+import { REPORT, ReportPage, ReportScreen, useReportStatus } from "./report.jsx";
 import { GATED, WELCOME_RETRY, askCreate, solve } from "./captcha.js";
 import { useFaucetOffers, useFaucetStalled } from "./faucet.jsx";
 import { createFaucetHistory } from "./faucet-history.js";
@@ -817,11 +818,28 @@ let pendingProtocolPayment = protocolPayload();
 clearProtocolPayload(giftKept ? ["pay", "gift", "contact"] : ["pay", "contact"]);
 // The tip, claim and sign-in fragments, where tips are on.
 if (NAMES) clearProtocolPayload(FRAGMENT_KEYS);
+// The Report an issue link (`/#report`), where the wallet server takes
+// reports (report.jsx): the page opens over the login screen or the wallet.
+// It carries nothing else; it is taken out of the address bar as it is read.
+// The Settings row and the login link show only once the server says it
+// takes reports (`useReportStatus`); the link opens the page regardless,
+// which then says when reports are off.
+const useReportsOn = REPORT ? () => useReportStatus()?.enabled === true : () => false;
+const isReportLink = (href) => new URLSearchParams(new URL(href).hash.slice(1)).has("report");
+const pendingReport = Boolean(REPORT) && isReportLink(location.href);
+if (pendingReport) clearProtocolPayload(["report"]);
+// Told when the link is opened on a page already loaded (the App's).
+const reportLinkListeners = new Set();
 // A link to this page that differs only in its fragment (`#pay=…`,
 // `#gift=…`) does not load it again by itself: it is read as it loads.
-addEventListener("hashchange", () => {
+addEventListener("hashchange", (event) => {
   if (protocolPayload() || giftFromLink(location.href) || linkParam(new URL(location.href), "contact")) location.reload();
   else if (NAMES && (isClaimLink(location.hash) || signInReturn(location.hash))) location.reload();
+  // Read from the address the link went to (`newURL`), which this event carries.
+  else if (REPORT && isReportLink(event.newURL ?? location.href)) {
+    clearProtocolPayload(["report"]);
+    for (const open of reportLinkListeners) open();
+  }
 });
 const earlyTap = globalThis.__earlyTap ?? null;
 // Create tapped on the prerendered login: its wallet is on screen already,
@@ -5517,6 +5535,7 @@ function WalletSettings({ actions, acceptCards, onCourierChanged, handles = null
   // A page under Settings is a step back in the browser's history (screen-history.js).
   useBackSteps(useIsPresent() && name !== "settings");
   const [courier, setCourier] = useState(() => wallet.courier());
+  const reportsOn = useReportsOn();
   const [shareCard, setShareCard] = useState(null);
   useEffect(() => {
     let live = true;
@@ -5535,6 +5554,14 @@ function WalletSettings({ actions, acceptCards, onCourierChanged, handles = null
       <ActivityLayout history={<BackupWords />} />
     </>
   );
+  if (name === "report") return (
+    <>
+      <div className="flex shrink-0 justify-end"><FlatClose label="Close report an issue" onClick={() => open("settings")} /></div>
+      <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto px-0.5 pb-4">
+        <ReportPage screen="settings" onDone={() => open("settings")} />
+      </div>
+    </>
+  );
   if (name === "courier") {
     const take = async (url) => {
       await wallet.setCourier(view, url);
@@ -5543,7 +5570,7 @@ function WalletSettings({ actions, acceptCards, onCourierChanged, handles = null
     };
     return <CourierList courier={courier} onPick={take} onAdd={async url => { await wallet.checkCourier(url); await take(url); }} onBack={() => open("settings")} />;
   }
-  return <SettingsList courier={courier} onCourier={() => open("courier")} acceptCards={acceptCards} onBackup={() => open("backup")} shareCard={shareCard} onShareCard={toggleShareCard} name={handles} />;
+  return <SettingsList courier={courier} onCourier={() => open("courier")} acceptCards={acceptCards} onBackup={() => open("backup")} shareCard={shareCard} onShareCard={toggleShareCard} name={handles} onReport={reportsOn ? () => open("report") : null} />;
 }
 
 // A short message as the first row of a list card, above its rows: it opens
@@ -5858,7 +5885,8 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
 
 // Settings, a page of Request: the courier the requests name (a page
 // deeper), and Import, for the proof file a payer with no courier hands over.
-function SettingsList({ courier, onCourier, acceptCards, onBackup, shareCard, onShareCard, name = null }) {
+// `onReport`: Report an issue, where the wallet server takes reports.
+function SettingsList({ courier, onCourier, acceptCards, onBackup, shareCard, onShareCard, name = null, onReport = null }) {
   const box = useBox();
   return (
     <div className={`no-scrollbar min-h-0 flex-1 overflow-y-auto ${box}`}>
@@ -5925,6 +5953,17 @@ function SettingsList({ courier, onCourier, acceptCards, onBackup, shareCard, on
         <Switch on={shareCard === true} onClick={onShareCard} label="Attach my card by default">Attach my card by default</Switch>
         <p className="pl-[calc(0.5rem+1px)] text-[12px] leading-snug">Include your contact card by default when paying someone outside your contacts.</p>
       </div>
+      {onReport && (
+        <div className="border-b border-black dark:border-white">
+          <PressDepth depth={0} aria-label="Report an issue" onClick={onReport} wrapperClassName="w-full" className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-3.5! py-3! text-left font-normal!">
+            <span className="flex w-full items-center justify-between gap-2 text-[14px] font-medium">
+              Report an issue
+              <Icon path={CHEVRON_RIGHT_ICON} className="size-[20px]" />
+            </span>
+            <span className="w-full truncate text-[12px]">Tell us what went wrong. No account needed.</span>
+          </PressDepth>
+        </div>
+      )}
       <ThemeSetting />
     </div>
   );
@@ -7457,6 +7496,15 @@ export function App() {
     return pending.promise;
   };
   const [screen, setScreen] = useState(initialScreen);
+  // Report an issue full screen (report.jsx), over whatever is open:
+  // `{ screen }`, where it was opened from, null for the screen under it.
+  const [reportOpen, setReportOpen] = useState(() => (pendingReport ? { screen: null } : null));
+  const reportsOn = useReportsOn();
+  useEffect(() => {
+    const open = () => setReportOpen({ screen: null });
+    reportLinkListeners.add(open);
+    return () => reportLinkListeners.delete(open);
+  }, []);
   const [loginError, setLoginError] = useState("");
   const [balance, setBalance] = useState(cache.balance ?? null);
   const [transfers, setTransfers] = useState(cache.transfers ?? []);
@@ -10300,6 +10348,7 @@ export function App() {
               createNow={earlyTap === "Create new wallet" && GATED}
               onCreate={create}
               onSolve={solve}
+              onReport={reportsOn ? (from) => setReportOpen({ screen: from }) : undefined}
               onRestoreFile={async (file) => {
                 try {
                   await replaceOpened(wallet.restoreKeyfile(file));
@@ -10480,6 +10529,9 @@ export function App() {
           </Fade>
         )}
       </AnimatePresence>
+      {REPORT && reportOpen && (
+        <ReportScreen screen={reportOpen.screen ?? (screen === "wallet" ? tab : screen)} onClose={() => setReportOpen(null)} />
+      )}
     </div>
     </WalletViewContext.Provider>
   );

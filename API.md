@@ -713,6 +713,50 @@ A missing endpoint on an older faucet remains unavailable; inspection never
 falls back to `/welcome` or schedules proof delivery. This additive read-only
 contract changes no signed, keyfile, consensus, or protocol encoding.
 
+## Report an issue
+
+The web wallet's own server (`web/server.js`, the wallet's origin) takes
+reports from its Report an issue form and files each as a GitHub issue under a
+GitHub App's installation token (`web/report-handler.js`), so reporters need
+no GitHub account. Off unless `REPORT_GITHUB_APP_ID`,
+`REPORT_GITHUB_INSTALLATION_ID` and `REPORT_GITHUB_PRIVATE_KEY_B64` are all set
+and the key parses ([web app: Report an issue](web/README.md#report-an-issue)).
+Every answer is `Cache-Control: no-store`.
+
+| Route | Returns |
+|---|---|
+| `GET /report` | `{ "enabled": e, "contact": c }`: whether reports are filed, and whether a contact is kept (`REPORT_CONTACTS_FILE` is set and usable, and reports are on). |
+| `POST /report/challenge` | No body. `200 { "challenge": … }`, an ALTCHA proof-of-work challenge at a fixed level 2, signed under a key of its own (derived from `CAPTCHA_HMAC_KEY` with `report`), so a creation or welcome-status solution is not taken here, nor one of these there. `429 { "error": "busy", "retry_after": s }` with `Retry-After` past the client's share of challenges (as `/create`'s) or while challenge making is backed up; `503 { "error": "unavailable" }` when reports are off. |
+| `POST /report` | `Content-Type: application/json` (else `415`), at most 8 KiB (`413 { "error": "too_large" }` past it). Body `{ "challenge": …, "solution": …, "report": { "id", "what", "steps", "contact", "context" } }`: `id` 22–64 of `[A-Za-z0-9_-]`, required, the submission's (the form draws 128 random bits per draft), never published, since it is the receipt credential (a client never sends a reference: an unknown key); `what` 1–2,000 characters, not blank; `steps` up to 2,000; `contact` up to 200; `context` any of `build` (hex, ≤ 40), `network` (`main`, `staging` or `local`), `screen` (`[a-z-]`, ≤ 40), `user_agent` (printable, no backtick, ≤ 300), `language` (`[A-Za-z0-9-]`, ≤ 35). `200 { "issue": n, "contact": "saved" \| "failed" \| "none" }`, the new issue's number and whether the contact was kept (`none`: none given, or none kept). `challenge` and `solution` may be left out of a send that only asks after its id (the form's Check status): an `id` already filed in the last day (the newest 10,000 kept, in memory) with the same issue and contact gets that first answer again, before any limit or challenge check, without filing; one being filed waits for its answer, as does one whose send arrives while another of it is being verified. A filing GitHub refused is not remembered. One whose outcome is unknown (GitHub not answering, a timeout or a `5xx` after the create was sent) answers `503 { "error": "unknown" }`, keeps its place under the limits and is remembered as unknown, likewise for a day; it is never filed again. A later send of it (no challenge needed) lists the issues the GitHub App's bot opened (`<slug>[bot]`, from `GET /app`) updated since a little before the attempt, labels aside, and one whose body's generated `Reference` row (in the Context table, outside every fenced block of reporter text) holds the id's reference is its issue: `200` then, the contact saved. When none is listed, or GitHub cannot be asked, `503 { "error": "unknown" }` again. Once the id is forgotten (a day, the 10,000 newest, a restart) a send of it is a new submission, which may file a second issue. `400 { "error": "invalid" }` for an `id` filed or being filed with another issue or contact, for any other key at any level, a field of another type or past its limit; a `context` value failing its pattern is dropped, not refused. `400 { "error": "challenge" }` without an unexpired solved report challenge, or with one already spent (each nonce counts once). `429 { "error": "rate_limited" }` with `Retry-After` past a client's 5 reports an hour or 20 a day (`REPORT_HOURLY`, `REPORT_DAILY`, whole numbers ≥ 1; another value falls back to the default with a log line naming it). `503 { "error": "unavailable" }` when reports are off, after 100 issues in the UTC day (`REPORT_DAILY_TOTAL`, ≥ 0; 0 takes none), when GitHub refuses or cannot be reached (a refused report counts against no limit; one of unknown outcome holds its place), or when the store of spent nonces is full. |
+
+The issue is built by `web/client/src/report-format.js`, which the form's
+review uses too, so the reporter sees exactly what is published: title
+`[report] ` and the first line of `what` (80 characters at most, then a
+zero-width space after every `@` and `#`, so a mention or issue reference in
+it stays inert), labels `user-report` and `network:main` or `network:staging`
+(the `network` of the server's own `dist/network.json`, which also replaces
+any `context.network` the client sends in the Context table; neither when it
+names neither; the labels must exist in the repository, the server never
+creates any), and a
+body quoting `what` and `steps` in fenced `text` blocks longer than any
+backtick run inside, so mentions, issue references, links and images in them
+stay inert, then a table of the context, `|` escaped, ending with a
+`Reference` row holding the submission's reference as inline code:
+`base64url(SHA-256("shielded-csv report reference\n" + id))` cut to 22
+characters (`reportRef`), which the server derives from the `id` it is sent.
+The server finds a filing whose answer it lost by that row (`referenceOf`,
+which reads only the generated table, never a row quoted in reporter text);
+the `id` itself is never published, so reading an issue gives no way to ask
+after it or to test a guessed contact against it. The contact is never
+part of the issue: it is appended to `REPORT_CONTACTS_FILE` as
+`{ "issue", "time", "contact" }` once the issue exists. A client is its address,
+an IPv6 address by its `/64`, behind Caddy with `TRUST_PROXY=loopback` the last
+`X-Forwarded-For` address; limits, spent nonces and filed submission ids are
+kept in memory, so a restart resets them (after one, a send of a forgotten id
+is answered `400 { "error": "challenge" }` without proof and files a new issue
+with one). Nothing of a report, its contact or the client's address
+is logged; a GitHub failure logs its HTTP status only.
+
 ## Lightning payout service
 
 `glass lightning` (`[lightning]`, default port `:8160`), a separate process from
