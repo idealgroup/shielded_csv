@@ -6,6 +6,7 @@ export const shellActions = (React) => ({
   // Marked as the real one is for Escape, unless it removes something.
   FlatClose: ({ label, onClick, disabled, escape = true }) => React.createElement("button", { type: "button", "aria-label": label, onClick, disabled, "data-esc-close": escape ? "" : undefined }),
   useEscapeToClose() {},
+  useYieldingTop() {},
   CARD_AMOUNT_SIZE: 36,
   BoxFrame: ({ children }) => React.createElement("div", { "data-card": "" }, children),
   useBox: () => "",
