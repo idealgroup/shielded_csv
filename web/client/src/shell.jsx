@@ -5,7 +5,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { HoldToConfirm } from "./components/interior/hold-to-confirm";
 import { PressDepth } from "./components/interior/press-depth";
 import { ValueFlash } from "./components/interior/value-flash";
-import { Fade, IN, SPRING, Swap } from "./motion.jsx";
+import { Fade, IN, Swap } from "./motion.jsx";
 
 export const TABS = [
   { value: "home", label: "Home", icon: "m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-7H9v7H4a1 1 0 0 1-1-1Z" },
@@ -153,7 +153,6 @@ function useWalletKeyboardViewport(frameRef) {
 // pane rather than covering a control.
 export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, home, foot, full = false, notice = null, children }) {
   useEscapeToClose(home);
-  const onTab = TABS.some((t) => t.icon && t.value === tab);
   const walletFrame = useRef(null);
   useWalletKeyboardViewport(walletFrame);
   // Extra height goes to the pane, which scrolls independently. The tab
@@ -201,29 +200,20 @@ export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, h
           </Fade>
         </AnimatePresence>
         {notice}
-        {/* Screens outside the tabs (Send, Request) close back to one, so the bar folds away. */}
-        <motion.div
-          initial={false}
-          animate={{ height: onTab ? "auto" : 0, opacity: onTab ? 1 : 0 }}
-          transition={SPRING}
-          inert={!onTab}
-          className="shrink-0 overflow-hidden"
-        >
-          <nav aria-label="Wallet" className="grid grid-cols-4 border-t border-black/15 pt-1 dark:border-white/20">
-            {TABS.filter((item) => item.icon).map(({ value, label, icon }) => (
-              <button
-                key={value}
-                type="button"
-                aria-current={tab === value ? "page" : undefined}
-                onClick={() => onSelect(value)}
-                className="flex min-h-12 flex-col items-center justify-center gap-1 rounded-md text-xs font-medium opacity-65 hover:opacity-100 focus-visible:outline-2 aria-[current=page]:font-bold aria-[current=page]:opacity-100"
-              >
-                <WalletIcon path={icon} className="size-5" />
-                {label}
-              </button>
-            ))}
-          </nav>
-        </motion.div>
+        <nav aria-label="Wallet" className="grid shrink-0 grid-cols-4 border-t border-black/15 pt-1 dark:border-white/20">
+          {TABS.filter((item) => item.icon).map(({ value, label, icon }) => (
+            <button
+              key={value}
+              type="button"
+              aria-current={tab === value ? "page" : undefined}
+              onClick={() => onSelect(value)}
+              className="flex min-h-12 flex-col items-center justify-center gap-1 rounded-md text-xs font-medium opacity-65 hover:opacity-100 focus-visible:outline-2 aria-[current=page]:font-bold aria-[current=page]:opacity-100"
+            >
+              <WalletIcon path={icon} className="size-5" />
+              {label}
+            </button>
+          ))}
+        </nav>
       </div>
     </main>
   );
