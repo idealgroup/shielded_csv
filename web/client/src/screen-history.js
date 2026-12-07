@@ -24,7 +24,15 @@
 //   show, so forward never opens anything;
 // - an entry of this page from before it loaded again (a reload on a
 //   screen) opens nothing: the page starts at Home, and the entry it
-//   loaded on is its own again, without the marker.
+//   loaded on is its own again, without the marker;
+// - a page shown again from the back-forward cache finds the entry it is
+//   on, and keeps the entries ahead only while they are still the ones it
+//   made, both by the Navigation API entry's key (on such a restore
+//   Firefox can report the history.state of another entry): a link away
+//   (to the explorer, say) replaced them. Without the Navigation API
+//   (Safari before 26.2) the entry is read from its marker and those ahead
+//   are all kept, as before, so a screen opened after coming back from a
+//   page left by a link can go forward onto it.
 //
 // Without a usable History API (a test's DOM, the prerender) it does
 // nothing, and × and Escape work as they do anyway.
@@ -57,10 +65,12 @@ export function createScreenHistory(win, { back } = {}) {
   };
   const escape = back ?? (() => win.document.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
 
-  // The entry the history is on (0: the page's own), and the address each
-  // entry up to the last known one was made at.
+  // The entry the history is on (0: the page's own), and for each entry up
+  // to the last known one the address it was made at and its Navigation API
+  // key (none without the API).
   let depth = 0;
   let entries = [];
+  let keys = [];
   // A move asked of the history and not yet landed; steps back still to
   // take for a back over several entries; a reconcile already queued.
   let moving = null;
@@ -72,6 +82,7 @@ export function createScreenHistory(win, { back } = {}) {
   const session = `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
 
   const href = () => win.location.href;
+  const key = () => win.navigation?.currentEntry?.key;
   const travel = (delta) => {
     win.clearTimeout(moving);
     moving = win.setTimeout(lost, LOST_MS);
@@ -92,10 +103,12 @@ export function createScreenHistory(win, { back } = {}) {
     if (want === depth) return;
     const at = href();
     if (entries.length > want && entries.slice(depth + 1, want + 1).every((made) => made === at)) return travel(want - depth);
-    entries.length = depth + 1;
+    entries.length = keys.length = depth + 1;
     for (let i = depth + 1; i <= want; i++) {
       history.pushState({ [KEY]: { session, depth: i } }, "");
       entries.push(at);
+      // pushState makes its entry the current one at once.
+      keys.push(key());
     }
     depth = want;
   }
@@ -150,21 +163,55 @@ export function createScreenHistory(win, { back } = {}) {
     else {
       // The page's own entry, or one a link's fragment made: then the
       // entries made ahead of it are gone.
-      if (entries[0] !== href()) entries = [href()];
+      if (entries[0] !== href()) {
+        entries = [href()];
+        keys = [key()];
+      }
       depth = 0;
     }
     if (!ours && depth < steps()) closeSteps(steps() - depth);
     else changed();
   };
 
+  // Back to this page from another, without loading it again: a move asked
+  // then never landed here.
+  const onPageShow = (event) => {
+    if (!event.persisted) return;
+    win.clearTimeout(moving);
+    moving = null;
+    const marker = markerOf(history.state);
+    const byMarker = marker?.session === session ? marker.depth : 0;
+    const nav = win.navigation;
+    const current = nav?.currentEntry;
+    if (current?.index >= 0 && typeof nav.entries === "function") {
+      // The entry it is on and those ahead, all by their keys: history.state
+      // can be another entry's then (Firefox). An entry this page did not
+      // make (a link's fragment) falls back to its marker, and keeps none
+      // ahead.
+      const found = current.key === undefined ? -1 : keys.indexOf(current.key);
+      depth = found >= 0 ? found : byMarker;
+      const real = nav.entries();
+      let keep = depth + 1;
+      if (found >= 0) while (keep < entries.length && keys[keep] !== undefined && real[current.index + keep - depth]?.key === keys[keep]) keep++;
+      entries.length = keys.length = Math.min(entries.length, keep);
+    } else depth = byMarker;
+    // Shown again on an entry under the screens on show (back several
+    // entries in one move): back closes those it went over, as a popstate
+    // there would, rather than the history going forward to them.
+    if (depth < steps()) closeSteps(steps() - depth);
+    else changed();
+  };
+
   if (active) {
     entries = [href()];
+    keys = [key()];
     const marker = markerOf(history.state);
     if (marker) {
       reloaded = marker;
       history.replaceState(withoutMarker(history.state), "");
     }
     win.addEventListener("popstate", onPopState);
+    win.addEventListener("pageshow", onPageShow);
   }
 
   // `count`: how many steps back the caller's screen stands for while it
@@ -188,7 +235,10 @@ export function createScreenHistory(win, { back } = {}) {
     // For tests: where the history and the screens stand.
     status: () => ({ depth, steps: steps(), moving: !!moving, stepping }),
     dispose: () => {
-      if (active) win.removeEventListener("popstate", onPopState);
+      if (active) {
+        win.removeEventListener("popstate", onPopState);
+        win.removeEventListener("pageshow", onPageShow);
+      }
       win?.clearTimeout?.(moving);
     },
   };
