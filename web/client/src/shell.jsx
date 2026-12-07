@@ -216,7 +216,7 @@ export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, h
                 type="button"
                 aria-current={tab === value ? "page" : undefined}
                 onClick={() => onSelect(value)}
-                className="flex min-h-12 flex-col items-center justify-center gap-1 rounded-md text-xs font-medium opacity-65 hover:opacity-100 focus-visible:outline-2 aria-[current=page]:font-bold aria-[current=page]:opacity-100"
+                className="flex min-h-12 flex-col items-center justify-center gap-1 rounded-md text-xs font-medium opacity-65 hover:opacity-100 focus-visible:outline-2 focus-visible:-outline-offset-2 aria-[current=page]:font-bold aria-[current=page]:opacity-100"
               >
                 <WalletIcon path={icon} className="size-5" />
                 {label}
