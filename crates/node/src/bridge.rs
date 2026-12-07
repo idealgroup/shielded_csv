@@ -45,19 +45,31 @@
 //! Routes:
 //! - `GET /health` — `200` while the claim log is writable; `503` after a
 //!   write failure until restart.
-//! - `GET /status` — the bridge key, depth and policy (JSON).
+//! - `GET /status` — the bridge key, depth and policy, and the withdrawal
+//!   window's `opens` and `closes` days when set, and, on a DA backend that
+//!   does not date its blocks, its `closed_at` ledger point once resolved
+//!   ([`Bridge::closing_point`]) (JSON).
 //! - `POST /claims` — a [`WithdrawalClaim`] as bincode bytes (its hex form
 //!   decoded); `201` acknowledged, `200` already held, JSON
 //!   `{ key, acknowledgement, new, state }`; `400` undecodable; `422`
-//!   refused, with the reason as text.
+//!   refused, with the reason as text: among them a coin the bridge holds
+//!   no claim for before the withdrawal window opens
+//!   ([`Bridge::with_window`]), or after its deadline one not published by
+//!   it ([`Bridge::closing_point`]); `503` for such a coin while the bridge
+//!   cannot yet tell ([`SubmitError::ClosingPointPending`],
+//!   [`SubmitError::PublicationUndated`]), to be claimed again.
 //! - `POST /gated-claims` — a withdrawal token and then the claim: how a
 //!   coin the bridge holds no claim for is admitted when it has a post gate
 //!   ([`crate::gate`]). There and on `POST /claims`, `403` is a claim
 //!   refused for its token: missing, not this epoch's, or spent.
 //! - `POST /tokens` — the withdrawal tokens a post on X earns (JSON
-//!   `{ post, secret, requests }` to `{ responses }`); `404` without a gate.
+//!   `{ post, secret, requests }` to `{ responses }`); `404` without a gate;
+//!   outside the withdrawal window `422` for a new batch, while a batch on
+//!   record is signed again, so a restored wallet recovers its tokens.
 //! - `POST /tokens/check` — whether a withdrawal token would admit a new
-//!   coin now: `204`, or `403` with the reason.
+//!   coin now: `204`, or `403` with the reason (`422` outside the window,
+//!   when no new coin is to be made; a claim for a coin made in time goes
+//!   to `POST /gated-claims` with its token all the same).
 //! - `GET /claims/{key}` — the claim's record: its state, script, value and
 //!   payout if any, and the payout transaction's `txid`, `fee` and `paid`
 //!   once it is signed (JSON); `404` unknown. An acknowledged completed
@@ -95,7 +107,8 @@ use ::bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
 use glass_core::claim::coin::{CoinHandoff, PendingCoin};
 use glass_core::claim::sigil::{Signature, verify_receipt};
 use glass_core::claim::withdrawal::{
-    BridgeKey, ClaimError, ScriptType, WithdrawalClaim, WithdrawalPolicy,
+    BridgeKey, ClaimError, ScriptType, WindowShut, WithdrawalClaim, WithdrawalPolicy,
+    WithdrawalWindow,
 };
 use glass_core::hash::Digest;
 use glass_core::ledger::serving::{WithLedger, consistency_between_roots};
@@ -128,7 +141,10 @@ const LOCK_POLL: Duration = Duration::from_millis(2);
 /// coin is a prepare proof with its paths and publication, not a coin proof.
 /// Version 6 holds them under consensus version 24: a sigil record names its
 /// nullifier by digest and its publisher as optional.
-const STORE_FORMAT: u32 = 6;
+/// Version 7 logs when the withdrawal window's close was resolved
+/// ([`Bridge::closing_point`]) and the deadline each claim first admitted
+/// after it is judged by ([`Record::cutoff`]).
+const STORE_FORMAT: u32 = 7;
 const FORMAT_FILE: &str = "withdrawals.format";
 /// Largest claim body accepted: a handoff with its Merkle paths, and room
 /// for a PCD-sized proof.
@@ -139,6 +155,15 @@ pub const SETTLE_SECS: u64 = 5;
 /// lock, which ingest and proof serving share: a pass over many claims
 /// releases it between batches instead of holding it throughout.
 const SETTLE_BATCH: usize = 16;
+/// How long after the withdrawal window closes its deadline falls
+/// ([`Bridge::closing_point`]): coins published up to then (on Bitcoin, in
+/// a block whose median time past is before then) still count,
+/// so a coin made before the close, by the wallet or the web app, which
+/// make none after it, is claimable however late its sigil is published
+/// within that time and however late its claim comes. A coin made after
+/// the close by a wallet that ignores the window is claimable too if its
+/// sigil lands within it: the bound on such coins.
+pub const CLAIM_GRACE_SECS: u64 = 6 * 60 * 60;
 /// Why a completed proof stays acknowledged when confirmations are not what
 /// it waits for.
 const NO_PUBLICATION_EVIDENCE: &str = "no complete publication of the ledger block at this proof's anchor is indexed here, so its confirmations cannot be counted; the claim settles once one is indexed, and a completed proof at an indexed anchor replaces it";
@@ -226,6 +251,11 @@ pub struct Record<P: AccountProver = Mock> {
     /// other than its sigil landing with depth. Not logged: each settlement
     /// pass says it anew.
     pub waiting: Option<String>,
+    /// For a claim first admitted after the withdrawal window's deadline
+    /// ([`CLAIM_GRACE_SECS`] after its close), that deadline in Unix
+    /// seconds: every replacement of it is judged again against it, by
+    /// its own publication ([`Bridge::closing_point`]).
+    pub cutoff: Option<u64>,
 }
 
 impl<P: AccountProver> Record<P> {
@@ -295,6 +325,11 @@ enum LogEntry {
         /// on a replacement of a held claim.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
+        /// The deadline a claim first admitted after the withdrawal
+        /// window's deadline is judged by ([`Record::cutoff`]): absent
+        /// otherwise. A replacement keeps the first admission's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cutoff: Option<u64>,
     },
     Settled {
         key: String,
@@ -305,6 +340,19 @@ enum LogEntry {
         /// payout and kept by later settlements.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         completed: Option<String>,
+    },
+    /// The close of the withdrawal window whose last day is `closes`
+    /// (`YYYY-MM-DD`) resolved, at `at` (Unix seconds): the scan had read
+    /// the DA chain past the deadline ([`Bridge::closing_point`]). On a DA
+    /// backend that does not date its blocks, `ordinal` is the newest
+    /// ledger block then, the last a claim's coin may be published in;
+    /// on one that does there is none, since each claim is judged by its
+    /// own carrier. Logged once for a closing day.
+    Closed {
+        closes: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ordinal: Option<u64>,
+        at: u64,
     },
     /// The signed Bitcoin payout transaction, written before its first broadcast.
     Signed {
@@ -322,6 +370,9 @@ struct Store<P: AccountProver = Mock> {
     signing_order: Vec<Digest>,
     /// The nonces of the withdrawal tokens claims were admitted with.
     spent: HashSet<String>,
+    /// The resolved close of each closing day, with its ledger point on an
+    /// undated backend ([`LogEntry::Closed`]).
+    closed: BTreeMap<String, Option<u64>>,
     // Drop after the log handle; never unlink a lock file another opener can use.
     _lock: Option<File>,
 }
@@ -334,6 +385,7 @@ impl<P: AccountProver> Default for Store<P> {
             write_failed: false,
             signing_order: Vec::new(),
             spent: HashSet::new(),
+            closed: BTreeMap::new(),
             _lock: None,
         }
     }
@@ -469,6 +521,7 @@ impl<P: AccountProver> Store<P> {
                 acknowledgement,
                 received_at,
                 token,
+                cutoff,
             } => {
                 let key = parse_digest(&key).ok_or_else(|| invalid("bad key"))?;
                 // The store format matched, so a claim that does not decode
@@ -491,6 +544,8 @@ impl<P: AccountProver> Store<P> {
                 if let Some(nonce) = token {
                     self.spent.insert(nonce);
                 }
+                // A replacement is judged by its first admission's deadline.
+                let cutoff = self.find(&key).map_or(cutoff, |held| held.cutoff);
                 self.put(Record {
                     key,
                     claim,
@@ -500,7 +555,20 @@ impl<P: AccountProver> Store<P> {
                     transaction: None,
                     completed: None,
                     waiting: None,
+                    cutoff,
                 });
+            }
+            LogEntry::Closed {
+                closes, ordinal, ..
+            } => {
+                if glass_core::date::parse_date(&closes).is_none() {
+                    return Err(invalid("bad closing day"));
+                }
+                // Resolved once: a second point for a day would move it.
+                if self.closed.contains_key(&closes) {
+                    return Err(invalid("a second closing point for one day"));
+                }
+                self.closed.insert(closes, ordinal);
             }
             LogEntry::Signed {
                 key,
@@ -654,6 +722,69 @@ pub enum SubmitError {
     Unpayable {
         min: u64,
     },
+    /// A coin the bridge holds no claim for, before the withdrawal window
+    /// opens ([`Bridge::with_window`]); and of tokens, outside it.
+    Shut(WindowShut),
+    /// After the withdrawal window closed on `closes`: a coin the bridge
+    /// holds no claim for, or a replacement of one first admitted after the
+    /// deadline, published after it ([`Bridge::closing_point`]).
+    PublishedAfterClose {
+        closes: String,
+    },
+    /// As [`Self::PublishedAfterClose`], for a pending coin whose sigil this
+    /// node's ledger does not hold: it may be published by the deadline and
+    /// not yet indexed here, so the claim may be made again, or with the
+    /// coin's completed proof.
+    PublicationNotFound {
+        closes: String,
+    },
+    /// After the withdrawal window closed on `closes`, a coin the bridge
+    /// holds no claim for, once the deadline has passed
+    /// ([`CLAIM_GRACE_SECS`] after the close) and before the bridge has
+    /// resolved it ([`Bridge::closing_point`]): whether it was published by
+    /// the deadline cannot be told yet, so it is neither admitted nor
+    /// refused. Served as `503`, to be claimed again.
+    ClosingPointPending {
+        closes: String,
+    },
+    /// As [`Self::ClosingPointPending`], for a coin on the ledger whose
+    /// publication's DA block is not indexed on the branch the scan follows
+    /// now, or is but not yet dated (an entry an older node wrote, until
+    /// the scan dates it): served as `503`, to be claimed again.
+    PublicationUndated {
+        closes: String,
+    },
+}
+
+/// How a withdrawal window's close was resolved ([`Bridge::closing_point`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosingPoint {
+    /// On a DA backend that dates its blocks: each claim is judged by the
+    /// median time past of its own carrier on the current branch.
+    ByCarrier,
+    /// On one that does not: the ordinal of the ledger's newest block when
+    /// resolved, the last a claim's coin may be published in.
+    Ordinal(u64),
+}
+
+impl ClosingPoint {
+    fn of(ordinal: Option<u64>) -> Self {
+        ordinal.map_or(Self::ByCarrier, Self::Ordinal)
+    }
+}
+
+/// The deadline of a window whose last day is `closes` (`YYYY-MM-DD`):
+/// [`CLAIM_GRACE_SECS`] after that day ends.
+fn deadline_of(closes: &str) -> Option<u64> {
+    let day = glass_core::date::parse_date(closes)?;
+    Some((u64::from(day) + 1) * glass_core::date::DAY_SECS + CLAIM_GRACE_SECS)
+}
+
+/// The last day, as `YYYY-MM-DD`, of the window whose deadline is
+/// `deadline` ([`deadline_of`]).
+fn closes_of(deadline: u64) -> String {
+    let end = deadline.saturating_sub(CLAIM_GRACE_SECS) / glass_core::date::DAY_SECS;
+    glass_core::date::date_of_day(u32::try_from(end.saturating_sub(1)).unwrap_or(u32::MAX))
 }
 
 impl std::fmt::Display for SubmitError {
@@ -680,6 +811,23 @@ impl std::fmt::Display for SubmitError {
             Self::Unpayable { min } => write!(
                 f,
                 "below the {min} sats a payout to this script needs: its fee plus the script's dust limit"
+            ),
+            Self::Shut(shut) => shut.fmt(f),
+            Self::PublishedAfterClose { closes } => write!(
+                f,
+                "withdrawals closed on {closes} (UTC): this coin was not published by the close"
+            ),
+            Self::PublicationNotFound { closes } => write!(
+                f,
+                "withdrawals closed on {closes} (UTC): this coin's publication is not on this ledger yet; claim it again once it is, or with its completed proof"
+            ),
+            Self::ClosingPointPending { closes } => write!(
+                f,
+                "withdrawals closed on {closes} (UTC): this bridge cannot yet tell which coins were published by the close; claim again later"
+            ),
+            Self::PublicationUndated { closes } => write!(
+                f,
+                "withdrawals closed on {closes} (UTC): this bridge cannot yet tell when this coin was published; claim again later"
             ),
         }
     }
@@ -740,6 +888,11 @@ pub struct Bridge<S: SigilStore, P: AccountProver = Mock> {
     payer: Option<Payer>,
     /// The post gate; without one any verified claim is admitted.
     gate: Option<Gate>,
+    /// The days new coins are admitted on; always, by default.
+    window: WithdrawalWindow,
+    /// Unix seconds, which the window is judged at: the system's, by
+    /// default.
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// One payout pass at a time: two would spend the same outputs.
     paying: Mutex<()>,
     /// The held completed proofs that verified, with their times, so one
@@ -807,6 +960,11 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
     ) -> io::Result<Self> {
         let uniqueness_window = ledger_window(&ledger).await;
         let store = Store::open(dir, &prover, uniqueness_window)?;
+        // A claim held to a deadline has its replacements judged by their
+        // carriers, whatever the window says now.
+        if store.records.iter().any(|record| record.cutoff.is_some()) {
+            index.want_dates();
+        }
         Ok(Self {
             config,
             prover,
@@ -816,6 +974,8 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             store: std::sync::Mutex::new(store),
             payer: None,
             gate: None,
+            window: WithdrawalWindow::default(),
+            clock: Arc::new(now),
             paying: Mutex::new(()),
             verified_proofs: Default::default(),
             final_payouts: Default::default(),
@@ -854,6 +1014,245 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
         Ok(self)
     }
 
+    /// Admit a coin the bridge holds no claim for only from the day
+    /// `window` opens, and from its deadline, [`CLAIM_GRACE_SECS`] after it
+    /// closes, only one published by then ([`Self::closing_point`]); issue
+    /// withdrawal tokens only within it. Like the policy and the gate it is
+    /// an admission check: a claim admitted is still settled and paid, and
+    /// its retries and replacements taken, after the close.
+    pub fn with_window(mut self, window: WithdrawalWindow) -> Self {
+        if window.closes().is_some() {
+            // Claims after the deadline are judged by their carriers'
+            // dates: the scan dates any entry an older node left undated.
+            self.index.want_dates();
+        }
+        self.window = window;
+        self
+    }
+
+    /// Judge the window at `clock`'s Unix seconds instead of the system's.
+    pub fn with_clock(mut self, clock: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+        self.clock = Arc::new(clock);
+        self
+    }
+
+    /// The withdrawal window ([`Self::with_window`]).
+    pub fn window(&self) -> &WithdrawalWindow {
+        &self.window
+    }
+
+    /// Whether new withdrawals are taken now: [`SubmitError::Shut`] outside
+    /// the window. What tokens are issued and checked by; claims after the
+    /// close are judged by where their coins are on the ledger instead
+    /// ([`Self::closing_point`]).
+    pub fn open_now(&self) -> Result<(), SubmitError> {
+        self.window.check((self.clock)()).map_err(SubmitError::Shut)
+    }
+
+    /// How the withdrawal window's close was resolved: `None` with no
+    /// closing day, before its deadline ([`CLAIM_GRACE_SECS`] after the end
+    /// of the window's last day), and until the bridge can tell which coins
+    /// were published by then. After the deadline a claim for a coin the
+    /// bridge holds no claim for is judged by where its coin was published,
+    /// however late the claim comes ([`Self::published_by`]), and only once
+    /// the close is resolved.
+    ///
+    /// It is resolved once the scan feeding the ledger has read the DA
+    /// chain to its tip as it stood at the deadline or later, with nothing
+    /// held back, and, on a backend that dates its blocks, holding a block
+    /// of the branch it follows whose median time past is the deadline or
+    /// later ([`PublicationIndex::caught_up_by`]): every block dated before
+    /// the deadline is then on the ledger. A scan that lags, a DA replica
+    /// stuck in the past, a reorganisation not yet rescanned, or a DA
+    /// backend out of reach puts it off. Meanwhile such a claim is neither
+    /// admitted nor refused ([`SubmitError::ClosingPointPending`]).
+    ///
+    /// On a DA backend that dates its blocks (Bitcoin) that is all it
+    /// says ([`ClosingPoint::ByCarrier`]): each claim is judged by its own
+    /// carrier, so a coin counts if the DA block carrying its publication
+    /// on the chain the scan follows now has a median time past before the
+    /// deadline. On a backend that does not (the in-memory one, for tests
+    /// and local demos) it is the ledger's newest block when resolved
+    /// ([`ClosingPoint::Ordinal`]): blocks accepted before a late
+    /// resolution count too. The evidence and the point are read under the
+    /// scan's rewind guard ([`PublicationIndex::hold_rewinds`]). It is
+    /// logged the first time it is resolved and never moved: the settler
+    /// looks every [`SETTLE_SECS`] ([`spawn_settler`]), and a claim or
+    /// `GET /status` looks too. A bridge with no data directory keeps it in
+    /// memory.
+    pub async fn closing_point(&self) -> Result<Option<ClosingPoint>, SubmitError> {
+        let (Some(closes), Some(closed_from)) = (self.window.closes(), self.window.closed_from())
+        else {
+            return Ok(None);
+        };
+        if let Some(&point) = self.store.lock().unwrap().closed.get(&closes) {
+            return Ok(Some(ClosingPoint::of(point)));
+        }
+        let now = (self.clock)();
+        let due = closed_from.saturating_add(CLAIM_GRACE_SECS);
+        if now < due {
+            return Ok(None);
+        }
+        let _rewinds = self.index.hold_rewinds().await;
+        // Never from a ledger behind the DA chain: a block published by then
+        // and not yet scanned would be left out for good.
+        if !self.index.caught_up_by(due) {
+            return Ok(None);
+        }
+        let ordinal = if self.index.dates_blocks() {
+            None
+        } else {
+            let ledger = self.ledger.lock().await;
+            let ledger = ledger.ledger().lock().unwrap();
+            Some(ledger.history_leaf_count().saturating_sub(1))
+        };
+        let mut store = self.store.lock().unwrap();
+        // Another look may have resolved it meanwhile: the first stands.
+        if let Some(&point) = store.closed.get(&closes) {
+            return Ok(Some(ClosingPoint::of(point)));
+        }
+        store
+            .append(&LogEntry::Closed {
+                closes: closes.clone(),
+                ordinal,
+                at: now,
+            })
+            .map_err(|e| {
+                eprintln!("bridge: cannot log the withdrawal window's closing point: {e}");
+                SubmitError::Storage
+            })?;
+        match ordinal {
+            Some(ordinal) => println!(
+                "bridge: withdrawals closed on {closes} (UTC); coins published up to ledger block {ordinal} are still claimed"
+            ),
+            None => println!(
+                "bridge: withdrawals closed on {closes} (UTC); coins published in a DA block whose median time past is before {due} are still claimed"
+            ),
+        }
+        store.closed.insert(closes, ordinal);
+        Ok(Some(ClosingPoint::of(ordinal)))
+    }
+
+    /// What the window says of a claim of `handoff` for a coin the bridge
+    /// holds no claim for: refused before the window opens; within it, and
+    /// after it closes until the deadline ([`CLAIM_GRACE_SECS`] later),
+    /// admitted and held to nothing; from the deadline on, admitted only if
+    /// published by it ([`Self::published_by`]), and then judged by it
+    /// again on a replacement (the deadline returned).
+    async fn window_admits(
+        &self,
+        handoff: &CoinHandoff<P>,
+    ) -> Result<Result<Option<u64>, SubmitError>, SubmitError> {
+        let now = (self.clock)();
+        match self.window.check(now) {
+            Ok(()) => return Ok(Ok(None)),
+            Err(shut @ WindowShut::NotYetOpen { .. }) => {
+                return Ok(Err(SubmitError::Shut(shut)));
+            }
+            Err(WindowShut::Closed { .. }) => {}
+        }
+        let Some(due) =
+            (self.window.closed_from()).map(|from| from.saturating_add(CLAIM_GRACE_SECS))
+        else {
+            return Ok(Ok(None));
+        };
+        if now < due {
+            return Ok(Ok(None));
+        }
+        Ok(self.published_by(due, handoff).await.map(|()| Some(due)))
+    }
+
+    /// How the close whose deadline is `deadline` was resolved: the
+    /// current window's by [`Self::closing_point`]; one a held claim keeps
+    /// from an earlier configuration (its `closes` since moved or removed)
+    /// by the point logged when it was resolved, which was before any claim
+    /// was held to it. Failing that, on a backend that dates its blocks,
+    /// by the same evidence for that deadline
+    /// ([`PublicationIndex::caught_up_by`]).
+    async fn closing_point_of(&self, deadline: u64) -> Result<Option<ClosingPoint>, SubmitError> {
+        let current = (self.window.closed_from()).map(|from| from.saturating_add(CLAIM_GRACE_SECS));
+        if current == Some(deadline) {
+            return self.closing_point().await;
+        }
+        let logged = (self.store.lock().unwrap().closed.iter())
+            .find(|(closes, _)| deadline_of(closes) == Some(deadline))
+            .map(|(_, &point)| ClosingPoint::of(point));
+        if logged.is_some() {
+            return Ok(logged);
+        }
+        if self.index.dates_blocks() {
+            let _rewinds = self.index.hold_rewinds().await;
+            if self.index.caught_up_by(deadline) {
+                return Ok(Some(ClosingPoint::ByCarrier));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether `handoff`'s coin was published by `deadline`, once the
+    /// window's close is resolved ([`Self::closing_point`];
+    /// [`SubmitError::ClosingPointPending`] until then). Its publication is
+    /// the ledger block that published its sigil: for a completed proof,
+    /// the block its time names, checked with the claim and a root this
+    /// ledger has had; for a pending coin, only the block this ledger
+    /// accepted its own signed sigil in, within its anchor's admissible
+    /// blocks, as settlement finds it; one not found is refused as not yet
+    /// found ([`SubmitError::PublicationNotFound`]), never placed by where
+    /// it might land.
+    ///
+    /// On a DA backend that dates its blocks the coin counts if the
+    /// earliest DA block carrying that ledger block complete (and, for a
+    /// pending coin, its sigil) on the branch the scan follows now has a
+    /// median time past before `deadline`
+    /// ([`PublicationIndex::carrier_time`]); one at or after it is refused
+    /// ([`SubmitError::PublishedAfterClose`]). With no such carrier
+    /// indexed, or an undated one (written by an older node, until the scan
+    /// dates it), it is put off ([`SubmitError::PublicationUndated`]):
+    /// never admitted undated. Being read anew for each claim, the carrier
+    /// follows a reorganisation, and each block of a validator's is judged
+    /// by its own carrier, whatever order they reached the DA chain in. On
+    /// a backend that does not date its blocks the coin counts if its block
+    /// is at or before the ledger point resolved ([`ClosingPoint::Ordinal`]).
+    async fn published_by(
+        &self,
+        deadline: u64,
+        handoff: &CoinHandoff<P>,
+    ) -> Result<(), SubmitError> {
+        let closes = closes_of(deadline);
+        let Some(point) = self.closing_point_of(deadline).await? else {
+            return Err(SubmitError::ClosingPointPending { closes });
+        };
+        // The ledger and the index read as one branch.
+        let _rewinds = self.index.hold_rewinds().await;
+        let (ordinal, root, nullifier) = match handoff {
+            CoinHandoff::Coin(coin) => {
+                let Some(time) = coin.time() else {
+                    return Err(SubmitError::PublishedAfterClose { closes });
+                };
+                (time.n.checked_sub(1), StateRoot::of(&time), None)
+            }
+            CoinHandoff::Pending(pending) => {
+                let Some((ordinal, root)) =
+                    pending_publication(self.ledger.lock().await.ledger(), pending)
+                else {
+                    return Err(SubmitError::PublicationNotFound { closes });
+                };
+                (Some(ordinal), root, Some(pending.nullifier().0))
+            }
+        };
+        match point {
+            ClosingPoint::Ordinal(point) => match ordinal {
+                Some(ordinal) if ordinal <= point => Ok(()),
+                _ => Err(SubmitError::PublishedAfterClose { closes }),
+            },
+            ClosingPoint::ByCarrier => match self.index.carrier_time(&root, nullifier.as_ref()) {
+                Some(Some(time)) if time < deadline => Ok(()),
+                Some(Some(_)) => Err(SubmitError::PublishedAfterClose { closes }),
+                Some(None) | None => Err(SubmitError::PublicationUndated { closes }),
+            },
+        }
+    }
+
     /// The post gate, if this bridge has one.
     pub fn gate(&self) -> Option<&Gate> {
         self.gate.as_ref()
@@ -864,8 +1263,10 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
     /// admitted with. A wallet asks before it makes a coin, since a coin
     /// made with a token the bridge will not take is spent all the same.
     /// Nothing is reserved: of two wallets told yes for one token, the
-    /// second to claim is refused. Always `Ok` without a gate.
+    /// second to claim is refused. Always `Ok` without a gate, but outside
+    /// the withdrawal window, when no token would admit one.
     pub async fn check_token(&self, token: &[u8]) -> Result<(), SubmitError> {
+        self.open_now()?;
         let Some(gate) = &self.gate else {
             return Ok(());
         };
@@ -928,7 +1329,11 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
     /// payer's own floor: a coin worth less than a payout's fee plus the
     /// script's dust limit ([`Payer::minimum_value`]) is refused
     /// ([`SubmitError::Unpayable`]), since it would be recorded and
-    /// no transaction could ever pay it.
+    /// no transaction could ever pay it. The withdrawal window is one too
+    /// ([`Self::with_window`]): a coin the bridge holds no claim for is
+    /// refused before it opens ([`SubmitError::Shut`]), and after its
+    /// deadline unless published by it
+    /// ([`SubmitError::PublishedAfterClose`]), whatever else it carries.
     pub async fn submit(&self, claim: WithdrawalClaim<P>) -> Result<Acknowledged, SubmitError> {
         self.submit_with(claim, None).await
     }
@@ -986,10 +1391,39 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             },
         }
         let key = claim.key();
-        let mut store = self.store.lock().unwrap();
+        // Judged before the store is locked, since it may read the ledger,
+        // and again if the claim was taken meanwhile. Only a coin the bridge
+        // holds no claim for is judged by the window. A claim first admitted
+        // after the deadline has every replacement judged again by it, by
+        // the replacement's own publication; one admitted before is held to
+        // nothing. A repeat of the held claim, or
+        // any claim for a recorded payout, is answered from the store below
+        // without being judged again: its evidence may have aged out of the
+        // ledger since it was admitted.
+        let held_as = |record: &Record<P>| {
+            let repeat =
+                matches!(record.state, ClaimState::Recorded { .. }) || record.claim == claim;
+            (record.cutoff, repeat)
+        };
+        let (mut store, cutoff) = loop {
+            let held = self.store.lock().unwrap().find(&key).map(held_as);
+            let admitted = match held {
+                Some((cutoff, true)) | Some((cutoff @ None, false)) => Ok(cutoff),
+                Some((Some(deadline), false)) => self
+                    .published_by(deadline, &claim.handoff)
+                    .await
+                    .map(|()| Some(deadline)),
+                None => self.window_admits(&claim.handoff).await?,
+            };
+            let store = self.store.lock().unwrap();
+            if store.find(&key).map(held_as) == held {
+                break (store, admitted);
+            }
+        };
         if store.write_failed {
             return Err(SubmitError::Storage);
         }
+        let cutoff = cutoff?;
         if let Some(error) = policy_error
             && store.find(&key).is_none()
         {
@@ -1058,6 +1492,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
                 acknowledgement: hex::encode(acknowledgement.0.serialize()),
                 received_at,
                 token: spend.clone(),
+                cutoff,
             })
             .map_err(|e| {
                 eprintln!("bridge: cannot log a claim: {e}");
@@ -1075,6 +1510,7 @@ impl<S: SigilStore, P: AccountProver> Bridge<S, P> {
             transaction: None,
             completed: None,
             waiting: None,
+            cutoff,
         });
         // What was verified was the claim this one replaced.
         self.verified_proofs.lock().unwrap().remove(&key);
@@ -1671,6 +2107,37 @@ fn pending_outcome<S: SigilStore, P: AccountProver>(
     }
 }
 
+/// The ordinal and the root after it of the block of `ledger` that
+/// accepted a pending coin's own signed sigil, found as settlement finds it
+/// ([`pending_outcome`]): the first occurrence of its key after its anchor,
+/// within the anchor's admissible blocks, verified and matching the sigil.
+/// `None` when there is none, or the anchor is not a root of `ledger`.
+fn pending_publication<S: SigilStore, P: AccountProver>(
+    ledger: &impl WithLedger<S>,
+    pending: &PendingCoin<P>,
+) -> Option<(u64, StateRoot)> {
+    let start = InclusionStart::After(StateRoot(pending.sigil.anchor));
+    let (first, consensus) =
+        ledger.with_ledger(|ledger| (start.ordinal(ledger), ledger.config().consensus));
+    let first = first?;
+    let deadline = first
+        .checked_sub(1)?
+        .checked_add(u64::from(consensus.max_anchor_age))?;
+    let nullifier = pending.nullifier();
+    vrpc::canonical_inclusion_from(ledger, nullifier, start)
+        .filter(|proof| {
+            (first..=deadline).contains(&proof.inclusion.block.ordinal)
+                && proof.verify(&nullifier)
+                && proof.matches_sigil(&pending.sigil)
+        })
+        .map(|proof| {
+            (
+                proof.inclusion.block.ordinal,
+                StateRoot::of(&proof.inclusion.block.ledger()),
+            )
+        })
+}
+
 /// Whether `landed`'s DA block is on the branch the scan holds, by the
 /// scan trail of its last blocks. A block below the trail is past the
 /// deepest reorganisation the node repairs; with no trail (an in-memory
@@ -1726,6 +2193,21 @@ struct StatusResponse {
     /// The post gate, when a new coin needs a withdrawal token.
     #[serde(skip_serializing_if = "Option::is_none")]
     gate: Option<GateResponse>,
+    /// The first day new withdrawals are taken (`YYYY-MM-DD`, UTC), when
+    /// there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opens: Option<String>,
+    /// The last day new withdrawals are taken (`YYYY-MM-DD`, UTC,
+    /// inclusive), when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    closes: Option<String>,
+    /// On a DA backend that does not date its blocks, the closing ledger
+    /// point once resolved ([`ClosingPoint::Ordinal`]): the ordinal of the
+    /// newest ledger block a coin claimed after the close may have been
+    /// published in. Absent on one that does, where each claim is judged
+    /// by its own carrier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    closed_at: Option<u64>,
     claims: usize,
     payouts_recorded: usize,
     /// `recorded`: no L1 transaction is made. `broadcast`: each payout is
@@ -1945,7 +2427,9 @@ where
     crate::rpc::serve_with(listener, router(bridge), header_timeout).await
 }
 
-/// Run a settlement pass every [`SETTLE_SECS`], and a payout pass after it.
+/// Run a settlement pass every [`SETTLE_SECS`], and a payout pass after it,
+/// resolving the withdrawal window's close first once its deadline has
+/// passed ([`Bridge::closing_point`]).
 pub fn spawn_settler<S, P>(bridge: SharedBridge<S, P>)
 where
     S: SigilStore + Send + 'static,
@@ -1954,6 +2438,10 @@ where
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(SETTLE_SECS)).await;
+            // Resolved when due whether or not any claim comes.
+            if let Err(e) = bridge.closing_point().await {
+                eprintln!("bridge: closing point: {e}");
+            }
             match bridge.settle().await {
                 Ok(settled) => {
                     for key in &settled.recorded {
@@ -1994,6 +2482,11 @@ where
     S: SigilStore + Send + 'static,
     P: BridgeProver,
 {
+    // Taken here too once due, so the status never lags the settler.
+    let closed_at = match bridge.closing_point().await {
+        Ok(Some(ClosingPoint::Ordinal(point))) => Some(point),
+        _ => None,
+    };
     let store = bridge.store.lock().unwrap();
     let records = &store.records;
     let config = bridge.config();
@@ -2027,6 +2520,9 @@ where
             tokens: gate.config().tokens,
             require: gate.config().require.clone(),
         }),
+        opens: bridge.window.opens(),
+        closes: bridge.window.closes(),
+        closed_at,
         claims: records.len(),
         payouts_recorded,
         payouts: if bridge.payer.is_some() {
@@ -2066,7 +2562,12 @@ where
 }
 
 /// `POST /tokens/check`: whether a withdrawal token would admit a new coin
-/// now. `204` if so, and on a bridge with no gate; `403` with the reason.
+/// now. `204` if so, and on a bridge with no gate; `403` with the reason;
+/// `422` outside the withdrawal window, for any token, a recovered one
+/// included: a wallet asks only before it makes a coin, and makes none
+/// then. The claim of a coin made in time is not asked about; with its
+/// token it is judged by where the coin was published
+/// ([`Bridge::submit_with`]).
 async fn check_token<S, P>(State(bridge): State<SharedBridge<S, P>>, body: Bytes) -> Response
 where
     S: SigilStore + Send + 'static,
@@ -2074,12 +2575,20 @@ where
 {
     match bridge.check_token(&body).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        // Not the token's fault: no token would admit a coin now.
+        Err(e @ SubmitError::Shut(_)) => {
+            (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response()
+        }
         Err(e) => (StatusCode::FORBIDDEN, e.to_string()).into_response(),
     }
 }
 
 /// `POST /tokens`: the withdrawal tokens a post earns. A lookup of the post
-/// is counted against the request's [`Caller`].
+/// is counted against the request's [`Caller`]. Outside the withdrawal
+/// window no new batch is issued (`422`, the window's reason), but a batch
+/// the gate has on record is signed again as at any time: a restored wallet
+/// gets back the tokens for coins it made in time, whose claims are judged
+/// by their publication, not by the window ([`Bridge::submit_with`]).
 async fn tokens<S, P>(
     State(bridge): State<SharedBridge<S, P>>,
     caller: Caller,
@@ -2092,13 +2601,20 @@ where
     let Some(gate) = bridge.gate() else {
         return (StatusCode::NOT_FOUND, "this bridge has no post gate").into_response();
     };
+    // Tokens admit new coins, which the bridge takes only within its
+    // window: outside it the gate only signs again a batch on record.
+    let shut = bridge.open_now().err();
     let (Some(secret), Ok(requests)) = (
         parse_digest(&request.secret),
         hex::decode(&request.requests),
     ) else {
         return (StatusCode::BAD_REQUEST, "malformed secret or requests").into_response();
     };
-    match gate.issue(caller, &request.post, &secret, &requests).await {
+    let fresh = shut.is_none();
+    match gate
+        .issue(caller, &request.post, &secret, &requests, fresh)
+        .await
+    {
         Ok(responses) => Json(TokensResponse {
             responses: hex::encode(responses),
         })
@@ -2111,6 +2627,10 @@ where
         }
         Err(e @ (IssueError::NotAPost | IssueError::Requests)) => {
             (StatusCode::BAD_REQUEST, e.to_string()).into_response()
+        }
+        Err(IssueError::Shut) => {
+            let shut = shut.map_or_else(|| IssueError::Shut.to_string(), |shut| shut.to_string());
+            (StatusCode::UNPROCESSABLE_ENTITY, shut).into_response()
         }
         Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response(),
     }
@@ -2150,6 +2670,10 @@ where
         Err(e @ (SubmitError::TokenRequired | SubmitError::BadToken | SubmitError::TokenSpent)) => {
             (StatusCode::FORBIDDEN, e.to_string()).into_response()
         }
+        // Neither admitted nor refused: the claim is to be made again.
+        Err(
+            e @ (SubmitError::ClosingPointPending { .. } | SubmitError::PublicationUndated { .. }),
+        ) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
         Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response(),
     }
 }
@@ -2256,6 +2780,7 @@ mod tests {
                     txid: format!("{:064x}", 2),
                     nullifiers: vec![nullifier.to_string()],
                 }],
+                median_time: None,
             })
             .unwrap();
         let bridge = Bridge::open(config(1), Arc::new(Mutex::new(vrpc)), index.clone(), None)
@@ -2417,7 +2942,7 @@ mod tests {
         assert!(
             matches!(Store::<Mock>::open(Some(&dir), &MOCK, B), Err(error) if error.kind() == io::ErrorKind::InvalidData && error.to_string().contains("older bridge store format"))
         );
-        for older in [b"1\n", b"2\n", b"3\n", b"4\n"] {
+        for older in [b"1\n", b"2\n", b"3\n", b"4\n", b"5\n", b"6\n"] {
             std::fs::write(dir.join(FORMAT_FILE), older).unwrap();
             assert!(
                 matches!(Store::<Mock>::open(Some(&dir), &MOCK, B), Err(error) if error.kind() == io::ErrorKind::InvalidData && error.to_string().contains("incompatible bridge store format"))
@@ -2651,6 +3176,7 @@ mod tests {
                     txid: format!("{height:064x}"),
                     nullifiers: vec![nullifier.to_string()],
                 }],
+                median_time: None,
             })
             .unwrap();
     }
@@ -2668,6 +3194,7 @@ mod tests {
                 acknowledgement: hex::encode(acknowledgement.0.serialize()),
                 received_at: 0,
                 token: None,
+                cutoff: None,
             })
             .unwrap();
         store.put(Record {
@@ -2679,6 +3206,7 @@ mod tests {
             transaction: None,
             completed: None,
             waiting: None,
+            cutoff: None,
         });
     }
 
@@ -3370,6 +3898,7 @@ mod tests {
                     ),
                     received_at: 1,
                     token: Some("aa".repeat(32)),
+                    cutoff: None,
                 })
                 .unwrap();
         }
@@ -3435,6 +3964,7 @@ mod tests {
                 txid: hex::encode(block_hash),
                 nullifiers: vec![nullifier.to_string()],
             }],
+            median_time: None,
         };
         let none: [&[u8]; 0] = [];
         {
@@ -3497,6 +4027,7 @@ mod tests {
                 txid: hex::encode(block_hash),
                 nullifiers: vec![nullifier.to_string()],
             }],
+            median_time: None,
         }
     }
 
@@ -3687,6 +4218,7 @@ mod tests {
                 txid: "partial".into(),
                 nullifiers: vec![nullifier.to_string()],
             }],
+            median_time: None,
         };
         index.record(partial).unwrap();
         assert_eq!(bridge.settle().await.unwrap().waiting, 1);
@@ -3703,6 +4235,7 @@ mod tests {
                     txid: "unrelated".into(),
                     nullifiers: vec![sigil(9_999_999).nullifier().to_string()],
                 }],
+                median_time: None,
             })
             .unwrap();
         assert_eq!(bridge.settle().await.unwrap().waiting, 1);
@@ -3766,6 +4299,7 @@ mod tests {
                         .map(|sigil| sigil.nullifier().to_string())
                         .collect(),
                 }],
+                median_time: None,
             })
             .unwrap();
 
@@ -4789,6 +5323,8 @@ mod tests {
             hex::encode(bridge_key().public().to_bytes())
         );
         assert_eq!(status["lightning"], LIGHTNING_URL);
+        // No window: always open, and none reported.
+        assert!(status.get("opens").is_none() && status.get("closes").is_none());
 
         assert_eq!(
             http.get(format!("{url}/health"))
@@ -5292,5 +5828,754 @@ mod tests {
         land(&index, 2, root, nullifier);
         assert_eq!(bridge.settle().await.unwrap().recorded, vec![claim.key()]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The tip ordinal of the bridge's ledger.
+    async fn tip_ordinal(vrpc: &Mutex<FullVrpc>) -> u64 {
+        vrpc.lock()
+            .await
+            .ledger()
+            .lock()
+            .unwrap()
+            .history_leaf_count()
+            - 1
+    }
+
+    /// A completed proof of `pending`, whose sigil has landed in `vrpc`.
+    fn completed(vrpc: &FullVrpc, pending: &PendingCoin) -> SentCoin {
+        let publication = vrpc.inclusion(pending.nullifier()).unwrap();
+        let chain = vrpc.chain(&StateRoot(pending.sigil.anchor), &publication.root);
+        pending.clone().complete(publication, chain, &MOCK).unwrap()
+    }
+
+    /// Withdrawals are admitted from 00:00 UTC on the window's first day.
+    /// Tokens stop at the end of its last; claims are then judged by where
+    /// their coins were published: until the deadline, [`CLAIM_GRACE_SECS`]
+    /// after the close, a new coin is admitted, and from then on (on this
+    /// undated ledger, by the point resolved at the tip) one published by
+    /// it is, however late its claim comes, and its replacements judged by
+    /// that deadline; one published after it is refused, and a
+    /// pending one not found here refused until it is, over the API too. A
+    /// claim admitted before is taken again and paid after the close.
+    #[tokio::test]
+    async fn new_withdrawals_are_judged_by_the_window_and_the_closing_point() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let day = |date| u64::from(glass_core::date::parse_date(date).unwrap()) * 86_400;
+        let window = WithdrawalWindow::parse(Some("2026-12-25"), Some("2026-12-31")).unwrap();
+        let coin = |i: u8| withdrawal(p2wpkh(i), i, 5_000, i);
+        let claim_of = |opening: &WithdrawalOpening, pending: &PendingCoin| WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending.clone())),
+            opening: opening.clone(),
+        };
+        let mut vrpc = range_vrpc();
+        vrpc.ingest_block(1, [bundle(&[sigil(1_000_000)])]);
+        // Each sender an account of its own, so each sigil lands apart:
+        // `first` within the window, `grace` within the grace, `early` and
+        // `early_proof` (one sigil) before the closing point, `late` after.
+        let (first_opening, first_coin) = coin(1);
+        let first = pending_at(&vrpc, IDSeed([5; 32]), &[first_coin], 0, B);
+        let (grace_opening, grace_coin) = coin(2);
+        let grace = pending_at(&vrpc, IDSeed([6; 32]), &[grace_coin], 0, B);
+        let ((early_opening, early_coin), (proof_opening, proof_coin)) = (coin(3), coin(4));
+        let early_coins = [early_coin, proof_coin];
+        let early = pending_at(&vrpc, IDSeed([7; 32]), &early_coins, 0, B);
+        let early_proof = pending_at(&vrpc, IDSeed([7; 32]), &early_coins, 1, B);
+        let (late_opening, late_coin) = coin(5);
+        let late = pending_at(&vrpc, IDSeed([8; 32]), &[late_coin], 0, B);
+        let (unlanded_opening, unlanded_coin) = coin(6);
+        let first_claim = claim_of(&first_opening, &first);
+
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let index = PublicationIndex::default();
+        let clock = Arc::new(AtomicU64::new(day("2026-12-25") - 1));
+        let time = clock.clone();
+        let bridge = Arc::new(
+            Bridge::open(config(1), vrpc.clone(), index.clone(), None)
+                .await
+                .unwrap()
+                .with_window(window)
+                .with_clock(move || time.load(Ordering::SeqCst)),
+        );
+        let url = crate::testing::spawn_router(router(bridge.clone())).await;
+        let http = reqwest::Client::new();
+        let status = || async {
+            http.get(format!("{url}/status"))
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        };
+        let post = |claim: WithdrawalClaim| {
+            let request = http
+                .post(format!("{url}/claims"))
+                .body(glass_core::wire::encode(&claim));
+            async move {
+                let response = request.send().await.unwrap();
+                (response.status().as_u16(), response.text().await.unwrap())
+            }
+        };
+        let check = || async {
+            http.post(format!("{url}/tokens/check"))
+                .body(vec![0u8; TOKEN_LEN])
+                .send()
+                .await
+                .unwrap()
+        };
+        let status_now = status().await;
+        assert_eq!(status_now["opens"], "2026-12-25");
+        assert_eq!(status_now["closes"], "2026-12-31");
+        assert!(status_now.get("closed_at").is_none());
+
+        // The last second before it opens: no claim, and no token would do.
+        assert_eq!(
+            post(first_claim.clone()).await,
+            (422, "withdrawals open on 2026-12-25 (UTC)".into())
+        );
+        assert_eq!(
+            check().await.status().as_u16(),
+            422,
+            "not the token's fault"
+        );
+        assert!(bridge.records().is_empty());
+
+        // The first second of the first day, and the last of the last.
+        clock.store(day("2026-12-25"), Ordering::SeqCst);
+        assert!(bridge.submit(first_claim.clone()).await.unwrap().new);
+        assert_eq!(bridge.check_token(&[0u8; TOKEN_LEN]).await, Ok(()));
+        clock.store(day("2027-01-01") - 1, Ordering::SeqCst);
+        assert_eq!(bridge.check_token(&[0u8; TOKEN_LEN]).await, Ok(()));
+
+        // An hour after the close: no token is good, but no closing point
+        // is pinned yet, so a new coin is still admitted, published or not.
+        clock.store(day("2027-01-01") + 3_600, Ordering::SeqCst);
+        let refused = check().await;
+        assert_eq!(refused.status().as_u16(), 422);
+        assert!(
+            refused
+                .text()
+                .await
+                .unwrap()
+                .contains("closed on 2026-12-31")
+        );
+        assert_eq!(post(claim_of(&grace_opening, &grace)).await.0, 201);
+        assert!(status().await.get("closed_at").is_none());
+
+        // The sigils of `first` and `early` land within the grace.
+        vrpc.lock()
+            .await
+            .ingest_block(2, [bundle(&[first.sigil, early.sigil])]);
+        let pinned = tip_ordinal(&vrpc).await;
+
+        // At the grace's end the closing point is the tip, which the status
+        // reports, and blocks after it do not move it.
+        clock.store(day("2027-01-01") + CLAIM_GRACE_SECS, Ordering::SeqCst);
+        assert_eq!(status().await["closed_at"], pinned);
+        vrpc.lock().await.ingest_block(3, [bundle(&[late.sigil])]);
+        assert_eq!(
+            bridge.closing_point().await,
+            Ok(Some(ClosingPoint::Ordinal(pinned)))
+        );
+        let early_completed = completed(&*vrpc.lock().await, &early_proof);
+        let late_completed = completed(&*vrpc.lock().await, &late);
+        let unlanded = pending_at(&*vrpc.lock().await, IDSeed([9; 32]), &[unlanded_coin], 0, B);
+
+        // A month on, a coin published by the closing point is admitted,
+        // pending or proved; one published after it, or not yet published,
+        // is refused, as a pending coin and as a completed proof.
+        clock.store(day("2027-02-01"), Ordering::SeqCst);
+        assert_eq!(post(claim_of(&early_opening, &early)).await.0, 201);
+        let proved = WithdrawalClaim {
+            handoff: CoinHandoff::Coin(Box::new(early_completed)),
+            opening: proof_opening,
+        };
+        assert!(bridge.submit(proved).await.unwrap().new);
+        let after =
+            "withdrawals closed on 2026-12-31 (UTC): this coin was not published by the close";
+        assert_eq!(
+            post(claim_of(&late_opening, &late)).await,
+            (422, after.into())
+        );
+        let late_proved = WithdrawalClaim {
+            handoff: CoinHandoff::Coin(Box::new(late_completed)),
+            opening: late_opening.clone(),
+        };
+        assert_eq!(
+            bridge.submit(late_proved).await,
+            Err(SubmitError::PublishedAfterClose {
+                closes: "2026-12-31".into()
+            })
+        );
+        // Not found here, so not placed: refused, to be claimed again.
+        let (status, reason) = post(claim_of(&unlanded_opening, &unlanded)).await;
+        assert_eq!(status, 422);
+        assert!(
+            reason.contains("publication is not on this ledger yet"),
+            "{reason}"
+        );
+        let held = bridge
+            .record(&claim_of(&early_opening, &early).key())
+            .unwrap();
+        assert_eq!(
+            held.cutoff,
+            Some(day("2027-01-01") + CLAIM_GRACE_SECS),
+            "judged by the deadline"
+        );
+        assert_eq!(bridge.record(&first_claim.key()).unwrap().cutoff, None);
+
+        // The claims held are taken again, paid, and still reported.
+        let again = bridge.submit(first_claim.clone()).await.unwrap();
+        assert!(!again.new, "held, so taken again after the close");
+        let root = vrpc.lock().await.inclusion(first.nullifier()).unwrap().root;
+        index
+            .record(PublishedBlock {
+                ordinal: None,
+                height: 2,
+                block_hash: format!("{:064x}", 2),
+                root: hex::encode(root.digest()),
+                complete: true,
+                txs: vec![PublishedTx {
+                    txid: format!("{:064x}", 2),
+                    nullifiers: vec![first.nullifier().to_string(), early.nullifier().to_string()],
+                }],
+                median_time: None,
+            })
+            .unwrap();
+        let recorded = bridge.settle().await.unwrap().recorded;
+        assert!(
+            recorded.contains(&first_claim.key()),
+            "paid after the close"
+        );
+        assert!(recorded.contains(&claim_of(&early_opening, &early).key()));
+        let record = http
+            .get(format!("{url}/claims/{}", hex::encode(first_claim.key())))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(record.status().as_u16(), 200, "still served");
+    }
+
+    /// The closing point is the tip at the first look due, logged once and
+    /// kept across a restart, whatever the ledger does after. A bridge that
+    /// first looks long after the close (its node was down when it fell
+    /// due) pins the tip it finds then: blocks accepted meanwhile count.
+    #[tokio::test]
+    async fn the_closing_point_is_pinned_once_and_kept_across_restarts() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let day = |date| u64::from(glass_core::date::parse_date(date).unwrap()) * 86_400;
+        let window = WithdrawalWindow::parse(None, Some("2026-12-31")).unwrap();
+        let mut vrpc = range_vrpc();
+        vrpc.ingest_block(1, [bundle(&[sigil(1_000_000)])]);
+        // Accepted three days after the close, before the bridge first looks.
+        let (opening, coin) = withdrawal(p2wpkh(1), 1, 5_000, 1);
+        let pending = pending_at(&vrpc, IDSeed([5; 32]), &[coin], 0, B);
+        vrpc.ingest_block(2, [bundle(&[pending.sigil])]);
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let pinned = tip_ordinal(&vrpc).await;
+        let clock = Arc::new(AtomicU64::new(day("2027-01-04")));
+        let dir = temp_dir("closing-point");
+        let open = || {
+            let (vrpc, time) = (vrpc.clone(), clock.clone());
+            let dir = dir.clone();
+            async move {
+                Bridge::open(config(1), vrpc, PublicationIndex::default(), Some(&dir))
+                    .await
+                    .unwrap()
+                    .with_window(window)
+                    .with_clock(move || time.load(Ordering::SeqCst))
+            }
+        };
+        let bridge = open().await;
+        assert_eq!(
+            bridge.closing_point().await,
+            Ok(Some(ClosingPoint::Ordinal(pinned)))
+        );
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending)),
+            opening,
+        };
+        assert!(bridge.submit(claim).await.unwrap().new, "pinned late");
+        // Looked at again and after more blocks: the same point, logged once.
+        vrpc.lock()
+            .await
+            .ingest_block(3, [bundle(&[sigil(2_000_000)])]);
+        assert_eq!(
+            bridge.closing_point().await,
+            Ok(Some(ClosingPoint::Ordinal(pinned)))
+        );
+        drop(bridge);
+        clock.store(day("2027-03-01"), Ordering::SeqCst);
+        let reopened = open().await;
+        assert_eq!(
+            reopened.closing_point().await,
+            Ok(Some(ClosingPoint::Ordinal(pinned)))
+        );
+        let log = std::fs::read_to_string(dir.join(LOG_FILE)).unwrap();
+        assert_eq!(log.matches("\"event\":\"closed\"").count(), 1, "{log}");
+        assert!(log.contains("\"closes\":\"2026-12-31\""), "{log}");
+        drop(reopened);
+
+        // A second point for the same day in the log is refused.
+        let line = log
+            .lines()
+            .find(|line| line.contains("\"closed\""))
+            .unwrap();
+        std::fs::write(dir.join(LOG_FILE), format!("{log}{line}\n")).unwrap();
+        assert!(matches!(
+            Store::<Mock>::open(Some(&dir), &MOCK, B),
+            Err(error) if error.to_string().contains("a second closing point")
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The closing point waits for the scan: from a ledger behind the DA
+    /// chain at the time it falls due, none is pinned, and a new claim is
+    /// put off (`503`) rather than admitted held to nothing; once the scan
+    /// has caught up with the tip as it stood then or later, the point is
+    /// the tip, blocks scanned late included, and the claim is admitted. On
+    /// a backend that dates its blocks, being at its tip is not enough: the
+    /// ledger must hold a block whose median time past is the due time or
+    /// later.
+    #[tokio::test]
+    async fn the_closing_point_waits_for_a_lagging_scan() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let day = |date| u64::from(glass_core::date::parse_date(date).unwrap()) * 86_400;
+        let window = WithdrawalWindow::parse(None, Some("2026-12-31")).unwrap();
+        let due = day("2027-01-01") + CLAIM_GRACE_SECS;
+        let mut vrpc = range_vrpc();
+        vrpc.ingest_block(1, [bundle(&[sigil(1_000_000)])]);
+        let (opening, coin) = withdrawal(p2wpkh(1), 1, 5_000, 1);
+        let pending = pending_at(&vrpc, IDSeed([5; 32]), &[coin], 0, B);
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let index = PublicationIndex::default();
+        index.track_scan(false);
+        // The scan last stood at the tip a second before the point is due.
+        index.mark_caught_up(due - 1);
+        let clock = Arc::new(AtomicU64::new(due + 600));
+        let time = clock.clone();
+        let bridge = Arc::new(
+            Bridge::open(config(1), vrpc.clone(), index.clone(), None)
+                .await
+                .unwrap()
+                .with_window(window)
+                .with_clock(move || time.load(Ordering::SeqCst)),
+        );
+        assert_eq!(bridge.closing_point().await, Ok(None), "the scan lags");
+        // A claim held before is answered from the store; a new one is put
+        // off, not admitted held to nothing, over the API too.
+        let (early_opening, early_coin) = withdrawal(p2wpkh(2), 2, 5_000, 2);
+        let early = pending_at(&*vrpc.lock().await, IDSeed([6; 32]), &[early_coin], 0, B);
+        let early_claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(early)),
+            opening: early_opening,
+        };
+        clock.store(due - 1, Ordering::SeqCst);
+        assert!(
+            bridge.submit(early_claim.clone()).await.unwrap().new,
+            "within the grace"
+        );
+        clock.store(due + 600, Ordering::SeqCst);
+        let again = bridge.submit(early_claim.clone()).await.unwrap();
+        assert!(!again.new, "a repeat of a held claim is answered");
+        let pending_claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending.clone())),
+            opening: opening.clone(),
+        };
+        let closes = "2026-12-31".to_string();
+        assert_eq!(
+            bridge.submit(pending_claim.clone()).await,
+            Err(SubmitError::ClosingPointPending {
+                closes: closes.clone()
+            })
+        );
+        let url = crate::testing::spawn_router(router(bridge.clone())).await;
+        let response = reqwest::Client::new()
+            .post(format!("{url}/claims"))
+            .body(glass_core::wire::encode(&pending_claim))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 503);
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains("cannot yet tell which coins were published by the close")
+        );
+        assert!(bridge.record(&pending_claim.key()).is_none(), "not held");
+
+        // The coin's sigil, on the DA chain before the point fell due, is
+        // scanned late; then the scan reaches the tip.
+        vrpc.lock()
+            .await
+            .ingest_block(2, [bundle(&[pending.sigil])]);
+        index.mark_caught_up(due + 300);
+        let pinned = tip_ordinal(&vrpc).await;
+        assert_eq!(
+            bridge.closing_point().await,
+            Ok(Some(ClosingPoint::Ordinal(pinned)))
+        );
+        let proved = completed(&*vrpc.lock().await, &pending);
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Coin(Box::new(proved)),
+            opening,
+        };
+        assert!(bridge.submit(claim.clone()).await.unwrap().new, "counted");
+        assert_eq!(
+            bridge.record(&early_claim.key()).unwrap().cutoff,
+            None,
+            "admitted within the grace, held to nothing"
+        );
+
+        // A backend that dates its blocks: at its tip after the deadline,
+        // but its newest block dated before it (a replica stuck in the
+        // past), so not resolved; once a block dated at the deadline is
+        // scanned and the scan has caught up, it is, by carrier. The coin's
+        // carrier is indexed undated (as an older node wrote it): its claim
+        // is put off, never admitted undated, until the carrier is dated.
+        let root = vrpc
+            .lock()
+            .await
+            .inclusion(pending.nullifier())
+            .unwrap()
+            .root;
+        let carrier = |median_time| PublishedBlock {
+            ordinal: None,
+            height: 2,
+            block_hash: format!("{:064x}", 2),
+            root: hex::encode(root.digest()),
+            complete: true,
+            txs: vec![PublishedTx {
+                txid: format!("{:064x}", 2),
+                nullifiers: vec![pending.nullifier().to_string()],
+            }],
+            median_time,
+        };
+        let dated = PublicationIndex::default();
+        dated.track_scan(true);
+        dated.record(carrier(None)).unwrap();
+        dated.scanned_median_time(2, due - 1);
+        dated.mark_caught_up(due + 300);
+        let stuck = Bridge::open(config(1), vrpc.clone(), dated.clone(), None)
+            .await
+            .unwrap()
+            .with_window(window)
+            .with_clock(move || due + 600);
+        assert_eq!(stuck.closing_point().await, Ok(None), "dated too early");
+        dated.scanned_median_time(3, due);
+        assert_eq!(stuck.closing_point().await, Ok(None), "not caught up since");
+        dated.mark_caught_up(due + 400);
+        assert_eq!(
+            stuck.closing_point().await,
+            Ok(Some(ClosingPoint::ByCarrier))
+        );
+        let closes = || "2026-12-31".to_string();
+        assert_eq!(
+            stuck.submit(claim.clone()).await,
+            Err(SubmitError::PublicationUndated { closes: closes() }),
+            "undated"
+        );
+        dated.date_block(2, &format!("{:064x}", 2), due).unwrap();
+        assert_eq!(
+            stuck.submit(claim.clone()).await,
+            Err(SubmitError::PublishedAfterClose { closes: closes() }),
+            "dated at the deadline"
+        );
+        let dated = PublicationIndex::default();
+        dated.track_scan(true);
+        dated.record(carrier(None)).unwrap();
+        dated.scanned_median_time(3, due);
+        dated.mark_caught_up(due + 400);
+        dated
+            .date_block(2, &format!("{:064x}", 2), due - 1)
+            .unwrap();
+        let on_time = Bridge::open(config(1), vrpc.clone(), dated, None)
+            .await
+            .unwrap()
+            .with_window(window)
+            .with_clock(move || due + 600);
+        assert!(on_time.submit(claim).await.unwrap().new, "dated before it");
+
+        // A ledger no scan feeds is current: the point is pinned when due.
+        let direct = Bridge::open(config(1), vrpc, PublicationIndex::default(), None)
+            .await
+            .unwrap()
+            .with_window(window)
+            .with_clock(move || due);
+        assert_eq!(
+            direct.closing_point().await,
+            Ok(Some(ClosingPoint::Ordinal(pinned)))
+        );
+    }
+
+    /// The closing point is read under the scan's rewind guard: while a
+    /// rewind holds it, the bridge waits rather than pin from evidence the
+    /// rewind is about to take away.
+    #[tokio::test]
+    async fn the_closing_point_waits_for_a_rewind_under_way() {
+        let day = |date| u64::from(glass_core::date::parse_date(date).unwrap()) * 86_400;
+        let window = WithdrawalWindow::parse(None, Some("2026-12-31")).unwrap();
+        let due = day("2027-01-01") + CLAIM_GRACE_SECS;
+        let mut vrpc = range_vrpc();
+        vrpc.ingest_block(1, [bundle(&[sigil(1_000_000)])]);
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let pinned = tip_ordinal(&vrpc).await;
+        let index = PublicationIndex::default();
+        index.track_scan(false);
+        index.mark_caught_up(due);
+        let bridge = Bridge::open(config(1), vrpc, index.clone(), None)
+            .await
+            .unwrap()
+            .with_window(window)
+            .with_clock(move || due);
+        let rewinding = index.hold_rewinds().await;
+        let waiting =
+            tokio::time::timeout(std::time::Duration::from_millis(50), bridge.closing_point())
+                .await;
+        assert!(waiting.is_err(), "waits for the rewind");
+        // The rewind lands: the scan must catch up again.
+        index.rewind_to(None).unwrap();
+        drop(rewinding);
+        assert_eq!(bridge.closing_point().await, Ok(None));
+        index.mark_caught_up(due);
+        assert_eq!(
+            bridge.closing_point().await,
+            Ok(Some(ClosingPoint::Ordinal(pinned)))
+        );
+    }
+
+    /// After the close a pending handoff is placed only by its own sigil
+    /// found on the ledger by the point: one that never landed (expired), or
+    /// whose key landed under another sigil, is refused, however old its
+    /// anchor, and one landed after the point too. A claim first admitted
+    /// after the deadline keeps it across a restart: a replacement not
+    /// found by the point is refused and the held claim stands; one
+    /// published by it replaces it, judged by the same deadline.
+    #[tokio::test]
+    async fn after_the_close_a_pending_coin_needs_its_own_publication() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let day = |date| u64::from(glass_core::date::parse_date(date).unwrap()) * 86_400;
+        let window = WithdrawalWindow::parse(None, Some("2026-12-31")).unwrap();
+        let (expired_opening, expired_coin) = withdrawal(p2wpkh(1), 1, 5_000, 1);
+        let (held_opening, held_coin) = withdrawal(p2wpkh(2), 2, 5_000, 2);
+        let mut vrpc = range_vrpc();
+        vrpc.ingest_block(1, [bundle(&[sigil(1_000_000)])]);
+        let expired = pending_at(&vrpc, IDSeed([5; 32]), &[expired_coin], 0, B);
+        let first = pending_at(&vrpc, IDSeed([6; 32]), &[held_coin], 0, B);
+        vrpc.ingest_block(2, [bundle(&[first.sigil])]);
+        // The expired coin's sigil never lands, past its last admissible
+        // block.
+        let age = u64::from(vrpc.max_anchor_age());
+        for height in 3..(4 + age as u32) {
+            let root = vrpc.ledger().lock().unwrap().root();
+            vrpc.ingest_block(
+                height,
+                [bundle(&[sigil_anchored(
+                    u128::from(height) + 500_000,
+                    root,
+                )])],
+            );
+        }
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let pinned = tip_ordinal(&vrpc).await;
+        let due = day("2027-01-01") + CLAIM_GRACE_SECS;
+        let clock = Arc::new(AtomicU64::new(day("2027-02-01")));
+        let dir = temp_dir("pending-after-close");
+        let open = || {
+            let (vrpc, time, dir) = (vrpc.clone(), clock.clone(), dir.clone());
+            async move {
+                Bridge::open(config(1), vrpc, PublicationIndex::default(), Some(&dir))
+                    .await
+                    .unwrap()
+                    .with_window(window)
+                    .with_clock(move || time.load(Ordering::SeqCst))
+            }
+        };
+        let bridge = open().await;
+        assert_eq!(
+            bridge.closing_point().await,
+            Ok(Some(ClosingPoint::Ordinal(pinned)))
+        );
+        let closes = || "2026-12-31".to_string();
+        let claim = |opening: &WithdrawalOpening, pending: &PendingCoin| WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending.clone())),
+            opening: opening.clone(),
+        };
+        assert_eq!(
+            bridge.submit(claim(&expired_opening, &expired)).await,
+            Err(SubmitError::PublicationNotFound { closes: closes() }),
+            "expired, so never placed by where it might have landed"
+        );
+        // The same coin re-signed, now landed after the point.
+        let later = pending_at(&*vrpc.lock().await, IDSeed([5; 32]), &[expired_coin], 0, B);
+        vrpc.lock()
+            .await
+            .ingest_block(200, [bundle(&[later.sigil])]);
+        assert_eq!(
+            bridge.submit(claim(&expired_opening, &later)).await,
+            Err(SubmitError::PublishedAfterClose { closes: closes() })
+        );
+
+        // A coin published by the point: admitted, and held to it.
+        let held = claim(&held_opening, &first);
+        assert!(bridge.submit(held.clone()).await.unwrap().new);
+        drop(bridge);
+        let bridge = open().await;
+        assert_eq!(bridge.record(&held.key()).unwrap().cutoff, Some(due));
+        // Its replacement, re-signed at a later anchor, is not found by the
+        // point (its key landed already, under the first sigil): refused,
+        // and the held claim stands.
+        let replacement = pending_at(&*vrpc.lock().await, IDSeed([6; 32]), &[held_coin], 0, B);
+        let replaced = claim(&held_opening, &replacement);
+        assert_eq!(
+            bridge.submit(replaced).await,
+            Err(SubmitError::PublicationNotFound { closes: closes() })
+        );
+        assert_eq!(bridge.record(&held.key()).unwrap().claim, held, "stands");
+        // Its completed proof, published by the point, replaces it, still
+        // judged by the deadline.
+        let proved = WithdrawalClaim {
+            handoff: CoinHandoff::Coin(Box::new(completed(&*vrpc.lock().await, &first))),
+            opening: held_opening.clone(),
+        };
+        assert!(bridge.submit(proved.clone()).await.unwrap().new);
+        assert_eq!(bridge.record(&held.key()).unwrap().cutoff, Some(due));
+        let held = proved;
+        assert_eq!(bridge.record(&held.key()).unwrap().claim, held, "stands");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A claim held to a deadline keeps it when the window is
+    /// reconfigured: restarted with no closing day, its completed proof,
+    /// published by the original deadline, replaces it, judged by that
+    /// deadline and the point logged for it, not put off for a close the
+    /// configuration no longer names; a pending replacement not found by
+    /// that point is still refused, named by the original closing day.
+    #[tokio::test]
+    async fn a_held_claim_is_judged_by_its_own_deadline_after_the_window_changes() {
+        let day = |date| u64::from(glass_core::date::parse_date(date).unwrap()) * 86_400;
+        let (opening, coin) = withdrawal(p2wpkh(4), 4, 5_000, 4);
+        let mut vrpc = range_vrpc();
+        vrpc.ingest_block(1, [bundle(&[sigil(1_000_000)])]);
+        let first = pending_at(&vrpc, IDSeed([7; 32]), &[coin], 0, B);
+        vrpc.ingest_block(2, [bundle(&[first.sigil])]);
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let due = day("2027-01-01") + CLAIM_GRACE_SECS;
+        assert_eq!(deadline_of("2026-12-31"), Some(due));
+        assert_eq!(closes_of(due), "2026-12-31");
+        let dir = temp_dir("held-deadline-reconfigured");
+        let open = |window: WithdrawalWindow| {
+            let (vrpc, dir) = (vrpc.clone(), dir.clone());
+            async move {
+                Bridge::open(config(1), vrpc, PublicationIndex::default(), Some(&dir))
+                    .await
+                    .unwrap()
+                    .with_window(window)
+                    .with_clock(move || day("2027-02-01"))
+            }
+        };
+        let bridge = open(WithdrawalWindow::parse(None, Some("2026-12-31")).unwrap()).await;
+        let held = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(first.clone())),
+            opening: opening.clone(),
+        };
+        assert!(bridge.submit(held.clone()).await.unwrap().new);
+        assert_eq!(bridge.record(&held.key()).unwrap().cutoff, Some(due));
+        drop(bridge);
+
+        // Restarted with no closing day.
+        let bridge = open(WithdrawalWindow::default()).await;
+        assert_eq!(bridge.closing_point().await, Ok(None));
+        let replacement = pending_at(&*vrpc.lock().await, IDSeed([7; 32]), &[coin], 0, B);
+        assert_eq!(
+            bridge
+                .submit(WithdrawalClaim {
+                    handoff: CoinHandoff::Pending(Box::new(replacement)),
+                    opening: opening.clone(),
+                })
+                .await,
+            Err(SubmitError::PublicationNotFound {
+                closes: "2026-12-31".into()
+            })
+        );
+        let proved = WithdrawalClaim {
+            handoff: CoinHandoff::Coin(Box::new(completed(&*vrpc.lock().await, &first))),
+            opening,
+        };
+        assert!(bridge.submit(proved.clone()).await.unwrap().new);
+        let record = bridge.record(&held.key()).unwrap();
+        assert_eq!((record.claim, record.cutoff), (proved, Some(due)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A repeat of a claim judged by the deadline is answered with its
+    /// acknowledgement once the sigil that placed it has aged out of the
+    /// ledger's retained blocks: it is not judged again. A replacement is.
+    #[tokio::test]
+    async fn a_repeated_claim_is_answered_after_its_evidence_ages_out() {
+        let day = |date| u64::from(glass_core::date::parse_date(date).unwrap()) * 86_400;
+        let window = WithdrawalWindow::parse(None, Some("2026-12-31")).unwrap();
+        let (opening, coin) = withdrawal(p2wpkh(3), 3, 5_000, 3);
+        let mut vrpc = Vrpc::new(VrpcConfig {
+            uniqueness_window: 4,
+            max_anchor_age: 2,
+            retention: 4,
+        });
+        vrpc.ingest_block(1, [bundle(&[sigil(1_000_000)])]);
+        let pending = pending_at(&vrpc, IDSeed([6; 32]), &[coin], 0, 4);
+        vrpc.ingest_block(2, [bundle(&[pending.sigil])]);
+        let vrpc = Arc::new(Mutex::new(vrpc));
+        let bridge = Bridge::open(config(1), vrpc.clone(), PublicationIndex::default(), None)
+            .await
+            .unwrap()
+            .with_window(window)
+            .with_clock(move || day("2027-02-01"));
+        let Some(ClosingPoint::Ordinal(pinned)) = bridge.closing_point().await.unwrap() else {
+            panic!("resolved at the tip");
+        };
+        let due = day("2027-01-01") + CLAIM_GRACE_SECS;
+        let claim = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending.clone())),
+            opening: opening.clone(),
+        };
+        let first = bridge.submit(claim.clone()).await.unwrap();
+        assert!(first.new);
+        assert_eq!(bridge.record(&claim.key()).unwrap().cutoff, Some(due));
+
+        // The sigil's block leaves the retained blocks.
+        for height in 3..12 {
+            let mut vrpc = vrpc.lock().await;
+            let root = vrpc.ledger().lock().unwrap().root();
+            let filler = sigil_anchored(u128::from(height) + 500_000, root);
+            assert_eq!(vrpc.ingest_block(height, [bundle(&[filler])]).accepted, 1);
+        }
+        assert!(
+            vrpc.lock()
+                .await
+                .ledger()
+                .lock()
+                .unwrap()
+                .first_retained_ordinal()
+                > pinned
+        );
+        assert!(bridge.published_by(due, &claim.handoff).await.is_err());
+
+        let again = bridge.submit(claim.clone()).await.unwrap();
+        assert!(!again.new);
+        assert_eq!(again.acknowledgement, first.acknowledgement);
+        assert_eq!(again.state, ClaimState::Acknowledged);
+        // A replacement, re-signed at the tip, is still judged by the point.
+        let replacement = pending_at(&*vrpc.lock().await, IDSeed([6; 32]), &[coin], 0, 4);
+        let replaced = WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(replacement)),
+            opening,
+        };
+        assert!(matches!(
+            bridge.submit(replaced).await,
+            Err(SubmitError::PublicationNotFound { .. })
+        ));
+        assert_eq!(bridge.record(&claim.key()).unwrap().claim, claim, "stands");
     }
 }

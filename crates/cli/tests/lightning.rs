@@ -732,6 +732,7 @@ async fn instructions_are_checked_on_receipt() {
         max_sats: 20_000,
         daily_sats: 25_000,
         retry_secs: 600,
+        ..Policy::default()
     };
     let mut s = setup("instructions", policy).await;
     let mut alice = wallet(&s.nodes.network).await;
@@ -2510,6 +2511,59 @@ async fn a_wallet_pays_nothing_to_a_service_whose_request_binds_no_coin() {
     assert!(alice.lightning_payments().is_empty());
 }
 
+/// A wallet pays nothing to a payout service outside the withdrawal window
+/// its status names: the coin would only come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wallet_pays_nothing_to_a_service_outside_its_window() {
+    let s = setup("shut", Policy::default()).await;
+    let (payouts, _) = restorable(&s).await;
+    payouts.reconcile().await;
+    for (window, refusal) in [
+        (
+            serde_json::json!({ "opens": "2999-01-01" }),
+            "withdrawals open on 2999-01-01 (UTC); no coin was made",
+        ),
+        (
+            serde_json::json!({ "opens": "1999-01-01", "closes": "2000-01-01" }),
+            "withdrawals closed on 2000-01-01 (UTC); no coin was made",
+        ),
+    ] {
+        let mut status = serde_json::to_value(payouts.status()).unwrap();
+        status
+            .as_object_mut()
+            .unwrap()
+            .extend(window.as_object().unwrap().clone());
+        let url = spawn_router(axum::Router::new().route(
+            "/status",
+            axum::routing::get(move || {
+                let status = status.clone();
+                async move { axum::Json(status) }
+            }),
+        ))
+        .await;
+        let network = Network {
+            withdraw: Some(withdraw_at(&url).await),
+            ..s.nodes.network.clone()
+        };
+        let mut alice = wallet(&network).await;
+        alice.mint(Value(50_000)).await.unwrap();
+        let refused = alice
+            .pay_lightning(
+                "bob@pay.test",
+                Value(1_000),
+                Some(METADATA),
+                None,
+                Duration::ZERO,
+                |_| async {},
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.to_string(), refusal);
+        assert_eq!(alice.balance(), Value(50_000));
+        assert!(alice.lightning_payments().is_empty());
+    }
+}
+
 /// The terms a wallet takes for a Lightning address are those of the address
 /// it asked about: an answer naming another address is refused, in whatever
 /// letter case the address was asked.
@@ -3231,6 +3285,302 @@ async fn coins_past_the_cap_or_extra_are_paid_back_without_lightning() {
     alice.receive(Origin::Courier).await.unwrap();
     assert_eq!(alice.balance(), Value(48_000), "paid back once");
     assert_eq!(s.lnd.sends.load(Ordering::SeqCst), 1);
+}
+
+/// The service keeps the bridge's withdrawal window: a coin received before
+/// its first day or after its last goes back, and one received within it is
+/// paid even once the window has closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coins_received_outside_the_withdrawal_window_are_paid_back() {
+    use glass_core::claim::withdrawal::WithdrawalWindow;
+    use glass_core::date::{DAY_SECS, date_of_day, day_of};
+    // A window of one day, the day after the clock's start.
+    let open = day_of(START) + 1;
+    let date = date_of_day(open);
+    let policy = Policy {
+        window: WithdrawalWindow::parse(Some(&date), Some(&date)).unwrap(),
+        // Long enough for a coin received on the day to be paid the next.
+        retry_secs: 2 * DAY_SECS,
+        ..Policy::default()
+    };
+    let mut s = setup("window", policy).await;
+    let status = serde_json::to_value(s.payouts.status()).unwrap();
+    assert_eq!(status["opens"], date.as_str());
+    assert_eq!(status["closes"], date.as_str());
+    let mut alice = wallet(&s.nodes.network).await;
+    alice.mint(Value(50_000)).await.unwrap();
+    // Pasted invoices that outlast the days the clock is moved through.
+    let pasted = |n: u8| {
+        s.lnd.knows([n; 32]);
+        invoice([n; 32], None, 4 * DAY_SECS)
+    };
+    let (early, within, late) = (pasted(71), pasted(72), pasted(73));
+
+    // The last second before it opens: paid back, never paid out.
+    s.clock
+        .store(u64::from(open) * DAY_SECS - 1, Ordering::SeqCst);
+    let early = withdraw(&s.payouts, &mut alice, &early, 1_000).await;
+    land(&mut s.nodes, &mut alice).await;
+    s.payouts.receive().await;
+    pay_out(&s.payouts).await;
+    let status = s.payouts.payout(&early).unwrap();
+    assert_eq!(status.state, "refunding");
+    assert_eq!(
+        status.reason.as_deref(),
+        Some(format!("withdrawals open on {date} (UTC)").as_str())
+    );
+
+    // On the day: received, and paid after the window closed.
+    s.clock.store(u64::from(open) * DAY_SECS, Ordering::SeqCst);
+    let within = withdraw(&s.payouts, &mut alice, &within, 1_000).await;
+    land(&mut s.nodes, &mut alice).await;
+    s.payouts.receive().await;
+    s.clock
+        .store(u64::from(open + 1) * DAY_SECS, Ordering::SeqCst);
+    pay_out(&s.payouts).await;
+    assert_eq!(s.payouts.payout(&within).unwrap().state, "paid");
+
+    // The day after: paid back.
+    let late = withdraw(&s.payouts, &mut alice, &late, 1_000).await;
+    land(&mut s.nodes, &mut alice).await;
+    s.payouts.receive().await;
+    pay_out(&s.payouts).await;
+    let status = s.payouts.payout(&late).unwrap();
+    assert_eq!(status.state, "refunding");
+    assert_eq!(
+        status.reason.as_deref(),
+        Some(format!("withdrawals closed on {date} (UTC)").as_str())
+    );
+    assert_eq!(s.lnd.sends.load(Ordering::SeqCst), 1);
+
+    // The window does not hold refunds back.
+    s.payouts.refund().await;
+    s.nodes.flush_and_scan().await;
+    s.payouts.refund().await;
+    assert_eq!(s.payouts.payout(&early).unwrap().state, "refunded");
+    assert_eq!(s.payouts.payout(&late).unwrap().state, "refunded");
+    alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!(alice.balance(), Value(49_000));
+}
+
+/// The window judges each coin at the time the service's wallet saved it,
+/// logged before the coin is decided: of one pull that spans the close, the
+/// coin saved before it is paid and the coin saved after it goes back, and
+/// a coin whose time was logged before a restart is judged at that time,
+/// however late after the close it is decided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_coin_is_judged_by_the_window_when_it_was_taken_in() {
+    use glass_core::claim::withdrawal::WithdrawalWindow;
+    use glass_core::date::{DAY_SECS, date_of_day, day_of};
+    // Open until the end of the clock's first day.
+    let date = date_of_day(day_of(START));
+    let close = (u64::from(day_of(START)) + 1) * DAY_SECS;
+    let policy = Policy {
+        window: WithdrawalWindow::parse(None, Some(&date)).unwrap(),
+        retry_secs: 2 * DAY_SECS,
+        ..Policy::default()
+    };
+    let mut s = setup("taken-in", policy.clone()).await;
+    // The service over its own wallet, on a clock that moves on by `jump`
+    // once read: as if the pull went on that long after the first coin.
+    let jump = Arc::new(AtomicU64::new(0));
+    let (storage, network, clock) = (s.storage.clone(), s.nodes.network.clone(), s.clock.clone());
+    let (log, lnd, pay) = (s.dir.join(LOG_FILE), s.lnd.clone(), s.pay.clone());
+    let service = |jump: Arc<AtomicU64>| {
+        let (storage, network, time) = (storage.clone(), network.clone(), clock.clone());
+        let (log, lnd, pay, policy) = (log.clone(), lnd.clone(), pay.clone(), policy.clone());
+        async move {
+            let receiving = own_wallet(&storage, network).await;
+            Arc::new(
+                Payouts::new(receiving, Some(&log), lnd, pay, policy)
+                    .await
+                    .unwrap()
+                    .with_clock(move || {
+                        let now = time.load(Ordering::SeqCst);
+                        time.fetch_add(jump.swap(0, Ordering::SeqCst), Ordering::SeqCst);
+                        now
+                    }),
+            )
+        }
+    };
+    s.payouts = service(jump.clone()).await;
+    let mut alice = wallet(&s.nodes.network).await;
+    alice.mint(Value(50_000)).await.unwrap();
+    let pasted = |n: u8| {
+        s.lnd.knows([n; 32]);
+        invoice([n; 32], None, 4 * DAY_SECS)
+    };
+    let (crossing, after, restarted) = (pasted(81), pasted(83), pasted(82));
+
+    // Two coins sent before the close and pulled together: the first is
+    // saved ten seconds before it, the second an hour after.
+    s.clock.store(close - 10, Ordering::SeqCst);
+    let crossing = withdraw(&s.payouts, &mut alice, &crossing, 1_000).await;
+    land(&mut s.nodes, &mut alice).await;
+    let taken = alice.history().last().unwrap().coin;
+    let after = withdraw(&s.payouts, &mut alice, &after, 1_000).await;
+    land(&mut s.nodes, &mut alice).await;
+    jump.store(3_600, Ordering::SeqCst);
+    s.payouts.receive().await;
+    assert!(
+        s.clock.load(Ordering::SeqCst) > close,
+        "the pull ended after"
+    );
+    pay_out(&s.payouts).await;
+    let status = s.payouts.payout(&crossing).unwrap();
+    assert_eq!((status.state, status.reason), ("paid", None));
+    let status = s.payouts.payout(&after).unwrap();
+    assert_eq!(status.state, "refunding");
+    assert_eq!(
+        status.reason.as_deref(),
+        Some(format!("withdrawals closed on {date} (UTC)").as_str())
+    );
+    let log = std::fs::read_to_string(s.dir.join(LOG_FILE)).unwrap();
+    let arrived = |coin: &[u8; 32], at: u64| {
+        format!(
+            "{{\"event\":\"arrived\",\"coin\":\"{}\",\"at\":{at}}}",
+            hex::encode(coin)
+        )
+    };
+    assert!(log.contains(&arrived(&taken, close - 10)), "{log}");
+
+    // A coin whose taking in, before the close, the log records, and whose
+    // decision a restart cut off: decided after the close, by that time.
+    s.clock.store(close - 5, Ordering::SeqCst);
+    let restarted = withdraw(&s.payouts, &mut alice, &restarted, 1_000).await;
+    land(&mut s.nodes, &mut alice).await;
+    let coin = alice.history().last().unwrap().coin;
+    let mut log = std::fs::OpenOptions::new()
+        .append(true)
+        .open(s.dir.join(LOG_FILE))
+        .unwrap();
+    std::io::Write::write_all(
+        &mut log,
+        format!("{}\n", arrived(&coin, close - 5)).as_bytes(),
+    )
+    .unwrap();
+    s.payouts = service(jump.clone()).await;
+    s.clock.store(close + 2 * 3_600, Ordering::SeqCst);
+    s.payouts.receive().await;
+    pay_out(&s.payouts).await;
+    let status = s.payouts.payout(&restarted).unwrap();
+    assert_eq!((status.state, status.reason), ("paid", None));
+    let log = std::fs::read_to_string(s.dir.join(LOG_FILE)).unwrap();
+    assert_eq!(
+        log.matches(&arrived(&coin, close - 5)).count(),
+        1,
+        "kept, not taken again"
+    );
+    assert_eq!(s.lnd.sends.load(Ordering::SeqCst), 2);
+}
+
+/// [`Shared`] storage whose saves fail while `failing` is set: a disk that
+/// fails, or a process that stops, just as the wallet saves.
+#[derive(Clone)]
+struct Failing {
+    inner: Shared,
+    failing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl glass_wallet::storage::Storage for Failing {
+    fn load(
+        &self,
+    ) -> glass_wallet::transport::BoxFuture<
+        '_,
+        Result<Option<Vec<u8>>, glass_wallet::storage::StorageError>,
+    > {
+        self.inner.load()
+    }
+    fn save<'a>(
+        &'a self,
+        bytes: &'a [u8],
+    ) -> glass_wallet::transport::BoxFuture<'a, Result<(), glass_wallet::storage::StorageError>>
+    {
+        if self.failing.load(Ordering::SeqCst) {
+            return Box::pin(async { Err("the wallet's save stopped".into()) });
+        }
+        self.inner.save(bytes)
+    }
+    fn describe(&self) -> String {
+        "storage that can fail".into()
+    }
+}
+
+/// A coin's arrival is logged before the wallet first saves it: a save
+/// that fails (as a crash between the two would) leaves the arrival line
+/// of a coin never saved, which nothing acts on, and a service restarted
+/// after the close that then takes the coin judges it by that time, before
+/// the close: paid, not sent back as received after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_coin_is_timed_before_the_wallet_saves_it() {
+    use glass_core::claim::withdrawal::WithdrawalWindow;
+    use glass_core::date::{DAY_SECS, date_of_day, day_of};
+    use std::sync::atomic::AtomicBool;
+    let date = date_of_day(day_of(START));
+    let close = (u64::from(day_of(START)) + 1) * DAY_SECS;
+    let policy = Policy {
+        window: WithdrawalWindow::parse(None, Some(&date)).unwrap(),
+        retry_secs: 2 * DAY_SECS,
+        ..Policy::default()
+    };
+    let mut s = setup("timed-before-saved", policy.clone()).await;
+    let failing = Arc::new(AtomicBool::new(false));
+    let storage = Failing {
+        inner: s.storage.clone(),
+        failing: failing.clone(),
+    };
+    let (network, clock) = (s.nodes.network.clone(), s.clock.clone());
+    let (log, lnd, pay) = (s.dir.join(LOG_FILE), s.lnd.clone(), s.pay.clone());
+    let service = || {
+        let (storage, network, time) = (storage.clone(), network.clone(), clock.clone());
+        let (log, lnd, pay, policy) = (log.clone(), lnd.clone(), pay.clone(), policy.clone());
+        async move {
+            let receiving =
+                WalletService::open(network, ReqwestTransport::shared(), Box::new(storage))
+                    .await
+                    .unwrap();
+            Arc::new(
+                Payouts::new(receiving, Some(&log), lnd, pay, policy)
+                    .await
+                    .unwrap()
+                    .with_clock(move || time.load(Ordering::SeqCst)),
+            )
+        }
+    };
+    drop(std::mem::replace(&mut s.payouts, service().await));
+    let mut alice = wallet(&s.nodes.network).await;
+    alice.mint(Value(50_000)).await.unwrap();
+    s.lnd.knows([91; 32]);
+    let pasted = invoice([91; 32], None, 4 * DAY_SECS);
+
+    // Received ten seconds before the close; the wallet's save fails.
+    s.clock.store(close - 10, Ordering::SeqCst);
+    let id = withdraw(&s.payouts, &mut alice, &pasted, 1_000).await;
+    land(&mut s.nodes, &mut alice).await;
+    let coin = alice.history().last().unwrap().coin;
+    failing.store(true, Ordering::SeqCst);
+    s.payouts.receive().await;
+    assert!(s.payouts.payout(&id).is_none(), "not taken");
+    let arrived = format!(
+        "{{\"event\":\"arrived\",\"coin\":\"{}\",\"at\":{}}}",
+        hex::encode(coin),
+        close - 10
+    );
+    let log = std::fs::read_to_string(s.dir.join(LOG_FILE)).unwrap();
+    assert!(log.contains(&arrived), "logged before the save: {log}");
+
+    // Restarted two hours after the close: the coin is taken now, and
+    // judged by the time logged before its first save.
+    failing.store(false, Ordering::SeqCst);
+    drop(std::mem::replace(&mut s.payouts, service().await));
+    s.clock.store(close + 2 * 3_600, Ordering::SeqCst);
+    s.payouts.receive().await;
+    pay_out(&s.payouts).await;
+    let status = s.payouts.payout(&id).unwrap();
+    assert_eq!((status.state, status.reason), ("paid", None));
+    let log = std::fs::read_to_string(s.dir.join(LOG_FILE)).unwrap();
+    assert_eq!(log.matches("\"event\":\"arrived\"").count(), 1, "{log}");
+    assert!(log.contains(&arrived), "its first time stands: {log}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

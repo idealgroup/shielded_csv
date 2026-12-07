@@ -645,18 +645,32 @@ impl BitcoinNetwork {
         }
     }
 
-    /// Hash of the parent of the block with `hash`.
-    pub async fn prev_block_hash(&self, hash: &BlockHash) -> Result<BlockHash, DaError> {
+    /// Hash of the parent of the block with `hash` (all zero for the
+    /// genesis block), and the block's median time past in Unix seconds,
+    /// if the backend reports one (a bitcoind before 0.17 does not).
+    pub async fn block_parent(
+        &self,
+        hash: &BlockHash,
+    ) -> Result<(BlockHash, Option<u64>), DaError> {
         match self {
-            Self::MutinynetEsplora(esplora) => Ok(esplora
-                .client
-                .get_header_by_hash(hash)
-                .await?
-                .prev_blockhash),
+            Self::MutinynetEsplora(esplora) => {
+                let info = esplora.client.get_block_info(hash).await?;
+                Ok((
+                    info.previousblockhash.unwrap_or(BlockHash::all_zeros()),
+                    Some(info.mediantime),
+                ))
+            }
             Self::MutinynetRpc(rpc) | Self::Regtest(rpc) => {
                 let node = rpc.node().await?;
                 let hash = *hash;
-                blocking(move || Ok(node.get_block_header(&hash)?.prev_blockhash)).await
+                blocking(move || {
+                    let header = node.get_block_header_info(&hash)?;
+                    Ok((
+                        header.previous_block_hash.unwrap_or(BlockHash::all_zeros()),
+                        header.median_time.map(|time| time as u64),
+                    ))
+                })
+                .await
             }
         }
     }

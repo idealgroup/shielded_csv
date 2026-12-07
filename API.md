@@ -200,7 +200,7 @@ has scanned back, as under L1 sequencing.
 |---|---|
 | `GET /health` | `OK` |
 | `GET /status` | `{ marker, scanned_height, shielded_blocks, publisher, sequencing }`: the DA txid marker publications carry, the last DA height scanned (`null` only until the node has scanned or seeded a block, as on a memory DA that has none yet), how many blocks `/blocks` lists in all, whether `/pending` has a publisher behind it, and the sequencing mode (`"l1"` or `"validator"`). |
-| `GET /blocks?before={number}&limit={n}` | The blocks, newest first, numbered below `before` when given, at most `limit` (default 20, at most 100). Under L1 sequencing the shape is `[{ number, height, block_hash, root, complete, txs: [{ txid, nullifiers }] }]`: DA blocks that carried accepted publications, with `complete` true only when the listed carriers include the complete canonical block, `number` the block's place among all the blocks listed, 1 the oldest. A bundle a later block carried again (a reorganisation re-landing it, or a copy) is listed only there. A DA block is listed once per ledger root its bundles were accepted under (a block that re-landed bundles after a reorganisation has more than one), so pages go by `number`, not `height`. Under validator sequencing `complete` is absent: these are the ledger's blocks, `number` the block's ordinal, each with `nullifiers` (its sigils', there before any transaction carries them) and `state`: `"sequenced"` (signed, in no batch yet: `height` and `block_hash` are `null`, `txs` empty), `"posted"` (its batch was sent and no scanned block holds it: `txs` names the transactions sent, `height` is `null`) or `"l1_confirmed"` (its batch landed in the DA block `height`, with `confirmations`, how many DA blocks the node has scanned since, 1 for the block itself). Until the batch lands the validator is the only source of a block, so `sequenced` and `posted` rest on its word alone. |
+| `GET /blocks?before={number}&limit={n}` | The blocks, newest first, numbered below `before` when given, at most `limit` (default 20, at most 100). Under L1 sequencing the shape is `[{ number, height, block_hash, root, complete, median_time?, txs: [{ txid, nullifiers }] }]`: DA blocks that carried accepted publications, with `complete` true only when the listed carriers include the complete canonical block, `median_time` the DA block's median time past in Unix seconds on a backend that dates its blocks (Bitcoin; what a bridge's [closing point](#bridge) is placed by), `number` the block's place among all the blocks listed, 1 the oldest. A bundle a later block carried again (a reorganisation re-landing it, or a copy) is listed only there. A DA block is listed once per ledger root its bundles were accepted under (a block that re-landed bundles after a reorganisation has more than one), so pages go by `number`, not `height`. Under validator sequencing `complete` is absent: these are the ledger's blocks, `number` the block's ordinal, each with `nullifiers` (its sigils', there before any transaction carries them) and `state`: `"sequenced"` (signed, in no batch yet: `height` and `block_hash` are `null`, `txs` empty), `"posted"` (its batch was sent and no scanned block holds it: `txs` names the transactions sent, `height` is `null`) or `"l1_confirmed"` (its batch landed in the DA block `height`, with `confirmations`, how many DA blocks the node has scanned since, 1 for the block itself). Until the batch lands the validator is the only source of a block, so `sequenced` and `posted` rest on its word alone. |
 | `GET /block/{ordinal}` | Under validator sequencing, one ledger block as the validator signed it, whether or not a batch carries it yet: `{ kind: "block", state, ordinal, count, sigils: [{ nullifier, commitment, anchor, signature }], root, signature, txids, bytes }`, hex throughout, `signature` the validator's (the validator is the block's publisher, so the block has no publisher field), `bytes` the block's encoded length inside a batch (without the batch's 40-byte header: its 8-byte first ordinal and 32-byte aggregate response), `txids` the transactions carrying its batch, if any. `404` for an ordinal the validator has not sequenced, or under L1 sequencing. |
 | `GET /pending` | `{ queued, queued_count, landed, in_flight, additional_in_flight, in_flight_count }`: the first 100 nullifiers the publisher accepted, each with a receipt, and has not bundled yet, and how many it holds in all (`queued_count`, at most `[publisher] max_queue`); a queued sigil whose anchor expires is dropped with the block that expires it, so the queue lists only what can still land; `landed`, a map from a nullifier a bundle lists as `expired` to where its replacement landed, in the shape of a `/publication/{nullifier}` answer: the carrier, where it lands now, of the first sigil under the nullifier that a ledger block at or after the newest expired anchor listed for it accepted, by ledger ordinal, not DA height (an earlier use of the key, which consensus allows again after `B` blocks, is left out, even carried again later; found from the publication index, so a replacement that has left the uniqueness window is still found while the index holds its carrier. If a reorganisation removes that carrier, the key is omitted from `landed` until a carrier of the same acceptance is available again); and the oldest signed L1 bundle awaiting ingestion, `{ id, txids, nullifiers, expired }` (`id` the digest of the bundle's signed bytes, hex, which tells listed bundles apart: two can hold the same nullifier; `txids` empty until broadcast; `expired` those of `nullifiers` whose sigils' anchors have expired, which the bundle still carries but consensus will refuse, so they are not pending and a replacement under the same nullifier may be queued, in flight or landed), or `null`. `additional_in_flight` lists the next bundles in publication order with the same fields, so that at most 8 bundles are listed in all; `in_flight_count` is how many await ingestion, listed or not. The explorer page’s pending total is `queued_count` plus the sigils in the listed bundles that are not `expired`: exact unless bundles are left out, and then shown as a lower bound. It shows a wallet key as preconfirmed or in the mempool only while a sigil under it can still land, and as expired when the lists name it only as expired and are complete; while they are cut short its replacement may be among what is left out, and it is shown as not located yet. While either count exceeds what is listed, and before `/pending` has first answered, the page asks `/publication/{nullifier}` for none of the wallet’s keys, since a key missing from the lists may still be pending. It never asks for a key the lists name, expired or not, broadcast or not: the publisher holding it is public, and the request would only tell the server whose key it is. An expired key's replacement is found from `landed` instead, and the page reads that publication's `/bundle/{txid}` only when the reader opens the row, not for the row a wallet link opens by itself: a bundle of one sigil would name the key by its transaction. Under validator sequencing the list is empty, the count 0 and `in_flight` always `null`: a batch in flight carries blocks `/blocks` lists as `posted`, and `queued` holds what is not sequenced yet. Validator mode reads at most 100 queue entries and the queue count, without loading historical batch bodies, including orphaned batches after a rebuild. |
 | `GET /bundle/{txid}` | The publication a DA transaction carried, decoded. A bundle: `{ kind: "bundle", carrier, framing, publisher, signature, response, groups: [{ anchor, count, sigils: [{ nullifier, commitment, anchor, nonce }] }], bytes }`; `response` its one BIP 458 aggregate; a batch: `{ kind: "batch", carrier, framing, count, response, blocks: [{ ordinal, groups, root, signature }], bytes }`, `response` the batch's one BIP 458 aggregate over every sigil of every block in order, each block's `groups` as a bundle's (a block's body is its groups alone, with no publisher key, signature or response of its own), `root` the ledger root after it, and `signature` the validator's over the block (its network identity, ordinal, body and root; see [batches](docs/protocol.md#batches)), the only signature over a block: under validator sequencing the validator is the publisher. The node reads a payload as a bundle under L1 sequencing and as a batch under validator sequencing. Hex throughout. `carrier` is `"annex"` or `"witness"` and `framing` the parts around the bundle in transaction order, each `{ kind, … }`: for an annex `annex_prefix` and `annex_tag` (`hex`); for a commit-reveal reveal `signature`, `key`, `op` (`name`: `OP_CHECKSIG`, `OP_FALSE`, `OP_IF`), `envelope_tag`, one `data` per push (`bytes`; the payload's bytes are not repeated), `op` `OP_ENDIF`, `control_block`. `bytes` is the annex's length, or the leaf script's. On the Mutinynet DA the node fetches the transaction and reads it as its scanner does, so carrier and bytes are what was mined, whoever published it and whatever `da_publish` is; `404` for a transaction without our txid marker or publication, `502` if the DA backend cannot be read. `429` once the node's backend lookup budget is spent (below). On the memory DA, which has no transactions, `{txid}` is the id the index gives a publication there, the height of the block that carried it, and the payload is read from the in-memory chain and shown as an annex (`404` for a block without exactly one payload). |
@@ -283,14 +283,128 @@ admitted its claims, and no record is dropped, so payout recovery and
 duplicate-payment protection are kept. No Lightning payment is sent for a claim
 the prover rejects.
 
+**Withdrawal window.** `[bridge] opens` and `closes`, each optional and a
+`YYYY-MM-DD` date in UTC, bound the days new withdrawals are taken: from 00:00
+UTC on `opens` to the end of `closes`, inclusive. A node with a bound that is
+not such a date, or with `closes` before `opens`, refuses to start. Outside the
+window the bridge issues no new batch of withdrawal tokens and answers
+`POST /tokens/check` with `422`; a batch its gate has on record is still
+signed again, so a restored wallet gets back the tokens for coins it made in
+time, whose claims (with a token, to `POST /gated-claims`) are judged as
+below, not by the window. Before the first day it refuses a claim for a coin it holds no
+claim for (`422`, "withdrawals open on 2026-12-25 (UTC)"); the wallet keeps
+such a claim and hands it over again until it is admitted.
+
+After the close a claim is judged by where its coin was published, not by
+when the claim arrives. Six hours after the end of the last day
+(`CLAIM_GRACE_SECS`) is the **deadline**. Until then a claim for a new coin is
+admitted as within the window, held to nothing. From then on a claim for a
+coin the bridge holds no claim for is judged against it, however late the
+claim comes, by the coin's publication: for a completed proof, the ledger
+block its time names (verified with the claim, and a root this ledger has
+had); for a pending coin, only the block this ledger accepted its own signed
+sigil in, within its anchor's admissible blocks.
+
+On a DA backend that dates its blocks (the Bitcoin one: each scanned block's
+median time past, esplora's `mediantime` or bitcoind's `getblockheader`), a
+coin counts if the DA block carrying its publication on the current chain has
+a median time past before the deadline: the earliest Bitcoin block, on the
+branch the node's scan follows now, that carries that ledger block complete
+(and, for a pending coin, its sigil). Median time past is the median of a
+block's own and its ten predecessors' header times, so it trails the wall
+clock, by about an hour on mainnet: a block mined up to roughly an hour after
+the deadline still counts, and the effective boundary is that much later than
+the deadline itself. Each claim is judged by its own carrier, read anew from
+the publication index each time: after a reorganisation by where the
+replacement branch carries it, whatever ordinal the ledger gives it there,
+and under validator sequencing each block by its own carrier, whatever order
+the validator's blocks reached the DA chain in (a block held back for a
+missing predecessor counts by the block it was replayed from; one the
+validator appended itself only once its batch is scanned). The index keeps
+each block's median time past, so the judgement survives a restart. An entry
+written without one (by an older node) is dated from that block's header by
+a task beside the scan, never on its path, so a slow historical lookup holds
+up neither ledger ingestion nor the close; each block on its own, with a
+timeout, so one the backend cannot serve now is tried again later without
+holding up the rest. The dates are kept in `publication-dates.jsonl` beside
+the index, which an older binary rolled back to ignores; a date or index line
+whose write fails partway is cut off before the next one is written. A coin is never admitted by an undated carrier. A
+claim held to a deadline keeps it if `closes` is later moved or removed: its
+replacements are judged by that deadline and the close resolved for it. On the in-memory backend, which dates no blocks (tests and
+local demos), a coin counts if its ledger block is at or before the ledger's
+newest block when the close is resolved (below): blocks accepted before a late
+resolution count too.
+
+The bridge judges claims after the deadline only once it has resolved the
+close: once the ledger is known to hold every block the DA chain carried by
+the deadline. The node's scan marks the time at which it last read the DA
+chain to its tip with nothing it read held back (under validator sequencing,
+no block waiting for a missing predecessor, the network's first validator
+block included, and no replay of such a block under way). Reaching the tip a
+DA backend reports only says the ledger has what that backend has, and a
+lagging replica reports a valid prefix of the chain, so on a backend that
+dates its blocks the scan must also have been caught up holding a block whose
+median time past is the deadline or later: a replica stuck before the
+deadline cannot show one. Both marks belong to the branch the scan follows: a
+DA reorganisation forgets them above its fork point, so the replacement branch
+must show its own, and the bridge reads them under the scan's rewind guard.
+After a restart the scan dates the block at its saved cursor again, by its
+header alone (waiting at most 20 seconds for it, and trying again at its next
+look), so a node already
+at the tip resolves without waiting for another block. So a scan that
+lags, a backend that lags, a reorganisation not yet rescanned, a held-back
+block, or a DA backend out of reach puts it off. The settler looks every few
+seconds, and a claim or `GET /status` looks too. The resolution (with the
+ledger point on the in-memory backend) is logged in the claim log the first
+time and never moved, restarts included.
+
+While the deadline has passed and the close is not yet resolved, a claim for a
+coin the bridge holds no claim for is neither admitted nor refused: `503`,
+"withdrawals closed on 2026-12-31 (UTC): this bridge cannot yet tell which
+coins were published by the close; claim again later". So is one whose
+publication's DA block is not indexed on the current branch, or is but not
+yet dated (`503`, "… this bridge cannot yet tell when this coin was published;
+claim again later"). The wallet keeps such a claim unclaimed and makes it
+again with each check of its withdrawals, as after any failed claim. A coin
+published after the deadline is refused (`422`, "withdrawals closed on
+2026-12-31 (UTC): this coin was not published by the close"); a pending coin
+whose sigil this ledger does not hold is refused too, but as not found yet
+("… this coin's publication is not on this ledger yet; claim it again once it
+is, or with its completed proof"), which the wallet's retries meet. A claim
+first admitted after the deadline keeps the deadline in the claim log, and
+every replacement of it (a later pending handoff, a completed proof) is judged
+against it again, by its own publication. So a coin made before the close,
+which the wallet and the web app spend into its withdrawal commitment before
+the claim is made, stays claimable after any outage of the wallet or the
+bridge, as long as its sigil landed within six hours of the close (by median
+time past, on Bitcoin). The bound runs the other way too: a coin made after the
+close by a wallet that ignores the window is admitted if its sigil lands within
+those six hours. The wallet
+and the web app make no coin after the close.
+
+A repeat of a claim the bridge acknowledged (the same bytes, still
+`acknowledged`), and any claim for a coin whose payout is recorded, is
+answered from the claim log without being judged again, so its retries are
+answered after its evidence has aged out of the ledger's retained blocks; only
+a replacement is judged again. A repeat of a claim that expired or was
+rejected is refused as before (`422`) and may be replaced.
+
+The window, like the policy and the gate, governs admission only: a claim
+admitted is still settled and paid after the close, its retries and
+replacements are taken, and its record is served. The [Lightning payout
+service](#lightning-payout-service) reads the same two keys from the shared
+config and keeps the same window, judged at the time it took each coin in. A
+wallet reads the window from `/status` and makes no coin outside it, by its
+own clock; the bridge decides by its own clock and its own ledger.
+
 | Route | Returns |
 |---|---|
 | `GET /health` | `200 OK`; `503` after a claim-log write failure, with restart required. |
-| `GET /status` | `{ bridge, lightning, receipt_key, depth, scripts, min_value, fees, max_value?, gate?, claims, payouts_recorded, payouts, address? }`: the bridge's x-only key (hex), the [Lightning payout service](#lightning-payout-service)'s URL (`[bridge] lightning`, else `http://<[lightning] addr>`; a bridge with neither, or with a URL that is not an `http` or `https` base URL with a host a browser's URL parser accepts (WHATWG URL rules, so not `http://[1:2]` or `http://256.0.0.1`), no query or fragment and at most 2048 bytes, refuses to start, and a wallet reads such a status as naming no payout service), the receipt key it checks pending coins against, the depth `D`, the script types it pays (`p2wpkh`, `p2wsh`, `p2tr`, `p2pkh`, `p2sh`), its minimum and, when there is one, its ceiling for one withdrawal in satoshis (the minimum is at least what a payout to any of those script types needs, the 1 sat/vB fee plus the script's dust limit: a node configured with less refuses to start), `fees`, an object from each of those script type names to the size fee in satoshis of a payout to that type with one input and no change, so a wallet can show the fee before the coin is made, its [post gate](#post-gate) `{ issuer, epoch, key, tokens, require }` when it has one, and counts of all claims (`claims`) and recorded on-chain payouts (`payouts_recorded`). `payouts` is `"recorded"`, or `"broadcast"` with the `address` payouts are made from. |
-| `POST /claims` | Octet-stream body: the claim. `201` acknowledged or `200` already held (including recorded payouts, returning the stored acknowledgement and outcome without another write or payout), JSON `{ key, acknowledgement, new, state, payout?, reason? }` (`state` one of `acknowledged`, `payout_recorded`, `expired`, `rejected`; hex throughout; `reason` on an `acknowledged` claim is what it waits for when that is not its sigil landing with depth, see below). `400` not a claim; `422` refused, with the reason as text: the handoff does not verify, the opening is not of the coin's recipient, the script or value fails the policy, or the value is below the payout's own fee plus the script's dust limit so that no transaction could pay it, and the bridge holds no claim for the coin (a key it already holds was admitted under an earlier policy and is not refused under a later one), the receipt is not the network's, a pending coin's sigil anchor is not one this node's ledger has had (a ledger behind the wallet's has it later), the completed coin's time is unknown here, or the attempt cannot replace the held claim. `500` the claim could not be durably logged. |
+| `GET /status` | `{ bridge, lightning, receipt_key, depth, scripts, min_value, fees, max_value?, gate?, opens?, closes?, closed_at?, claims, payouts_recorded, payouts, address? }`: the bridge's x-only key (hex), the [Lightning payout service](#lightning-payout-service)'s URL (`[bridge] lightning`, else `http://<[lightning] addr>`; a bridge with neither, or with a URL that is not an `http` or `https` base URL with a host a browser's URL parser accepts (WHATWG URL rules, so not `http://[1:2]` or `http://256.0.0.1`), no query or fragment and at most 2048 bytes, refuses to start, and a wallet reads such a status as naming no payout service), the receipt key it checks pending coins against, the depth `D`, the script types it pays (`p2wpkh`, `p2wsh`, `p2tr`, `p2pkh`, `p2sh`), its minimum and, when there is one, its ceiling for one withdrawal in satoshis (the minimum is at least what a payout to any of those script types needs, the 1 sat/vB fee plus the script's dust limit: a node configured with less refuses to start), `fees`, an object from each of those script type names to the size fee in satoshis of a payout to that type with one input and no change, so a wallet can show the fee before the coin is made, its [post gate](#post-gate) `{ issuer, epoch, key, tokens, require }` when it has one, the [withdrawal window](#bridge)'s first and last days (`YYYY-MM-DD`, UTC) when they are set and, on the in-memory backend, its closing ledger point (`closed_at`, a ledger block ordinal) once the close is resolved, and counts of all claims (`claims`) and recorded on-chain payouts (`payouts_recorded`). `payouts` is `"recorded"`, or `"broadcast"` with the `address` payouts are made from. |
+| `POST /claims` | Octet-stream body: the claim. `201` acknowledged or `200` already held (a repeat of an acknowledged claim, or any claim for a recorded payout, returning the stored acknowledgement and outcome without judging it again, another write or a payout; a repeat of an expired or rejected claim is refused with `422`), JSON `{ key, acknowledgement, new, state, payout?, reason? }` (`state` one of `acknowledged`, `payout_recorded`, `expired`, `rejected`; hex throughout; `reason` on an `acknowledged` claim is what it waits for when that is not its sigil landing with depth, see below). `400` not a claim; `422` refused, with the reason as text: the handoff does not verify, the opening is not of the coin's recipient, the script or value fails the policy, or the value is below the payout's own fee plus the script's dust limit so that no transaction could pay it, and the bridge holds no claim for the coin (a key it already holds was admitted under an earlier policy and is not refused under a later one), the receipt is not the network's, a pending coin's sigil anchor is not one this node's ledger has had (a ledger behind the wallet's has it later), the completed coin's time is unknown here, or the attempt cannot replace the held claim; and, for a coin the bridge holds no claim for, a claim before the withdrawal window opens, or after its deadline for a coin not published by it (or a pending coin whose publication is not found yet), and the same deadline for the replacements of a claim first admitted after it. `503` for a coin the bridge holds no claim for, after the deadline while the close is not resolved or the coin's publication is not yet dated here: whether it was published by the deadline cannot be told yet, so it is neither admitted nor refused, to be claimed again. `500` the claim could not be durably logged. |
 | `POST /gated-claims` | Octet-stream body: a withdrawal token (the RFC 9578 `Token`, 146 bytes) and then the claim. Answers as `POST /claims`. On a bridge with a [post gate](#post-gate), a coin it holds no claim for is admitted only here, and the token is spent in the claim's own log record; `403` when the token is not this epoch's or is spent, and on `POST /claims` when a new coin comes with none: a status of its own, so a wallet knows the claim may be made again with another token. A held coin's retry or replacement needs no token, and one sent with it is not spent. On an ungated bridge the token is ignored. |
-| `POST /tokens` | JSON `{ post, secret, requests }`: the address of a post on X, the post secret (hex, 32 bytes) and the token requests (hex, exactly the gate's `tokens` of them). `200` `{ responses }` (hex, one `TokenResponse` per request). `400` not a post address or malformed requests; `422` with the reason as text: no public post there, the post lacks the secret's code or a required text, or the account's tokens went to another wallet's requests; `503` the post could not be looked up or the issuance recorded; `429` the caller has had its share of new lookups for now (see [post gate](#post-gate)); `404` on a bridge with no gate. |
-| `POST /tokens/check` | Octet-stream body: a withdrawal token. `204` if it would admit a coin the bridge holds no claim for as things stand, and always on a bridge with no gate; `403` with the reason as text when it is not this epoch's or is spent. Nothing is reserved: of two wallets told yes for one token, the second to claim is refused. A wallet asks before it makes a coin, since a coin made with a token the bridge will not take is spent all the same. |
+| `POST /tokens` | JSON `{ post, secret, requests }`: the address of a post on X, the post secret (hex, 32 bytes) and the token requests (hex, exactly the gate's `tokens` of them). `200` `{ responses }` (hex, one `TokenResponse` per request). `400` not a post address or malformed requests; `422` with the reason as text: no public post there, the post lacks the secret's code or a required text, or the account's tokens went to another wallet's requests, or the day is outside the withdrawal window and the requests are not the account's batch on record (requests no account has on record are refused before the post is looked up; the account's own are signed again, as at any time, so a restored wallet recovers its tokens after the close); `503` the post could not be looked up or the issuance recorded; `429` the caller has had its share of new lookups for now (see [post gate](#post-gate)); `404` on a bridge with no gate. |
+| `POST /tokens/check` | Octet-stream body: a withdrawal token. `204` if it would admit a coin the bridge holds no claim for as things stand, and always on a bridge with no gate; `403` with the reason as text when it is not this epoch's or is spent; `422` outside the withdrawal window, when no token would admit a new coin, a recovered one included: the claim of a coin made in time is not checked here but sent with its token, and judged by its publication. Nothing is reserved: of two wallets told yes for one token, the second to claim is refused. A wallet asks before it makes a coin, since a coin made with a token the bridge will not take is spent all the same. |
 | `GET /claims/{key}` | `{ key, script, value, acknowledgement, received_at, state, payout?, reason?, txid?, fee?, transaction_fee?, paid? }` with the same states as `POST /claims`. `404` unknown. See payout evidence below. |
 | `GET /payouts` | Every on-chain payout recorded, oldest first: `{ key, script, value, recorded_at }` as in a claim's record, each with `txid`, `fee`, `transaction_fee` and `paid` once its transaction is signed. |
 
@@ -311,13 +425,16 @@ The withdrawal key appears in the public payout list and the transaction's
 `OP_RETURN`, so revealing the ledger location would link the payout to one
 ledger block.
 
-The bridge store is format 5 (the staging deployment keeps it in
-`bridge-v5`), whose claims carry coins of consensus version 23, each with its
-window-bound prepare proof, and on-chain openings only, and whose settlement
-of a pending coin keeps the coin it completed. On every open and before
+The bridge store is format 7 (the staging deployment keeps it in
+`bridge-v7`), whose claims carry coins of consensus version 24, each with its
+window-bound prepare proof, and on-chain openings only, whose settlement
+of a pending coin keeps the coin it completed, and which logs the resolution of the withdrawal
+window's close and the deadline each claim first admitted after it is judged
+by. A store of another format is refused, even an empty
+one: a new format starts in a fresh data directory. On every open and before
 paying, the bridge re-decides each stored claim with its prover under its
 consensus window, and for a settled pending coin the completed coin that
-authorised the payout too. A format-5 log with any claim its prover does not
+authorised the payout too. A log with any claim its prover does not
 decide, or whose claims or completed coins do not decode under its proof
 encoding, stops the
 node with exit status 78 (`EX_CONFIG`). That has two causes the node cannot
@@ -371,7 +488,8 @@ with one share. It checks the code and every `require`
 text against the post's first paragraph, without case, and files the
 requests under `HMAC-SHA256(gate key, handle)`: one account has one batch per
 epoch, and the same requests are signed again whenever they are presented,
-which is how a restored wallet gets its tokens back.
+which is how a restored wallet gets its tokens back, also outside the
+withdrawal window, where no new batch is issued.
 
 Tokens are Privacy Pass privately verifiable tokens (RFC 9578, type `0x0001`,
 P-384), one key per epoch, derived from `gate.key` and the epoch. The token
@@ -779,7 +897,7 @@ bridge.
 | Route | Returns |
 |---|---|
 | `GET /health` | `OK` while payouts and refunds may be made; `503` with the reason as text while they are held: a pause (below), the wallet not yet known to be current, LND's payments not yet looked through to their end by the last completed pass, or the payout log not writable (from a failed write until restart). `/status` names the same reason as `paused`. |
-| `GET /status` | `{ network, min_sats, max_sats, fee_limit_sats, retry_secs, courier, request }`, `Cache-Control: no-store`: the Bitcoin network Lightning is paid on (`signet` or `regtest`), the least and most one payout pays in sats, the largest routing fee cap the service accepts, how long a failing payment is retried before the coin goes back, the courier its standing request and refund requests name, and the standing request. |
+| `GET /status` | `{ network, min_sats, max_sats, fee_limit_sats, retry_secs, courier, request, opens?, closes?, paused? }`, `Cache-Control: no-store`: the Bitcoin network Lightning is paid on (`signet` or `regtest`), the least and most one payout pays in sats, the largest routing fee cap the service accepts, how long a failing payment is retried before the coin goes back, the courier its standing request and refund requests name, the standing request, the [withdrawal window](#bridge)'s first and last days (`[bridge] opens` and `closes`, `YYYY-MM-DD` in UTC) when they are set, and why payouts are paused when they are. A wallet makes no Lightning payment through the service outside the window or while it is paused. |
 | `GET /address/{address}` | `{ address, min_msat, max_msat, metadata }`: a Lightning address's terms from its LNURL-pay service (the address lower-cased; its metadata verbatim), for a wallet to check and show before it pays. `422` with the reason as text when it does not resolve; `503` while 8 lookups are already under way, so that public lookups hold up no payment. For wallets that cannot ask the service themselves: a browser reads one only when its CORS headers are valid, and lnurl.mutinynet.com sends `Access-Control-Allow-Origin` twice. |
 | `POST /fee-quote` | Send `{to, sats}` with the signed invoice amount or the total budget for an amountless destination. Returns `{fee_cap_sats}`, at most `fee_limit_sats`: the cheapest of LND's read-only graph estimates (no payment or probe is sent) to the payee and, for each of the invoice's first three route hints of at most three hops, to the hint's entry node plus the hint hops' own fees (BOLT 7 integer arithmetic), rounded up to sats once. A hint that starts at the service's own node costs only its later hops' fees, as the node pays itself none. A payee reached only by a private channel is not in the public graph, so its invoice's route hints are the only way to price it. `422` with the reason when no candidate has a route or the recipient amount would fall outside the payout limits. The wallet funds recipient amount plus the approved cap, and the payment is sent under a fee limit of that cap (at most `fee_limit_sats`). Unused reserve returns to the refund request after settlement. A coin whose instructions carry no cap is sent with no routing fee allowance: it is paid only over a route that charges none, and otherwise retried and returned. |
 | `GET /payouts/{withdrawal}` | `{ id, state, amount, destination?, invoice?, preimage?, fee_msat?, reason? }`, `Cache-Control: no-store` (on the `404` of a payout not known yet too, whose coin may arrive a moment later), by the coin that pays the withdrawal or else its first coin. `state` is `sending`, `paid` (with the invoice paid, its preimage and the routing fee in millisatoshis), `refunding` (once the coin can go back: credited, and due back, or its refund being made), `refunded` (its coin handed to the courier), `lost` (the payment to the service never landed) or `kept` (it cannot be returned: the operator's). A coin due back while still pending stays `sending`, its `reason` saying it goes back once the payment to the service lands: it may yet never land, and be `lost`, so its payer is not told it is coming back before it can. `reason` is why the coin is being returned or the last attempt failed, while it is not paid. `404` until a coin under the withdrawal arrives. |
@@ -865,7 +983,21 @@ instructions derive (above) and they are well formed and match it: its amount wi
 service's Lightning network; an invoice of that network, unexpired, naming
 that amount or none, and not being paid by another withdrawal; an address
 with its metadata's hash; it is the first coin under its withdrawal that
-stands; and it fits under the day's cap. Any other coin is returned at once,
+stands; it fits under the day's cap; and it arrives within the withdrawal
+window (`[bridge] opens` and `closes`, read from the same config file: the
+bridge's window, so both ways to withdraw open and close together). The
+window judges a coin at the time the service took it in: when its wallet
+verified the coin (a pending coin to be kept, a whole one to be credited),
+logged (`{"event":"arrived",…}`, written and synced) before the wallet first
+saves the coin; if that line cannot be written the coin is not taken, to be
+taken again. The coins of one pull keep their own times however long it takes,
+and a crash or restart at any point does not move them: no coin is saved
+without its time. A crash between the line and the save leaves the time of a
+coin never saved, which nothing acts on and which stands if the coin is taken
+again. A coin sent before the close but first verified after it is returned (a
+refund, which loses its payer nothing). A coin received within
+the window is paid, or returned, as ever after the window closes, and refunds
+are never held by it. Any other coin is returned at once,
 without a Lightning payment, with the reason as the status's `reason`. A coin
 whose refund request is missing or unusable, or names another courier than
 the service's (a refund is posted only to the service's own courier, never to

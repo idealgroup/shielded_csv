@@ -192,6 +192,7 @@ impl Book {
             unaccounted: BTreeSet::new(),
             payers: HashMap::new(),
             paused: None,
+            arrived: HashMap::new(),
         };
         let mut reached = expected.is_none_or(|expected| expected == book.at);
         let Some(path) = path else {
@@ -343,6 +344,12 @@ impl Book {
         Ok(book)
     }
 
+    /// When coin `coin` was first taken in, if the log records it
+    /// ([`Entry::Arrived`]).
+    pub(super) fn arrived(&self, coin: &Digest) -> Option<u64> {
+        self.arrived.get(coin).copied()
+    }
+
     pub(super) fn coin(&self, coin: &Digest) -> Option<&Coin> {
         self.by_coin.get(coin).map(|&i| &self.coins[i])
     }
@@ -432,6 +439,16 @@ impl Book {
         match entry {
             Entry::Format { .. } => {
                 anyhow::bail!("the log's format is named only on its first line")
+            }
+            Entry::Arrived { coin, at } => {
+                let coin = digest(&coin)?;
+                // Its first time stands: a second would move it.
+                anyhow::ensure!(
+                    !self.arrived.contains_key(&coin),
+                    "coin {} arrives twice",
+                    hex::encode(coin)
+                );
+                self.arrived.insert(coin, at);
             }
             Entry::Received {
                 fee_cap_sats,

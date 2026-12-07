@@ -250,6 +250,16 @@ pub struct BridgeSection {
     /// The output script types paid: any of `p2wpkh`, `p2wsh`, `p2tr`,
     /// `p2pkh`, `p2sh`; default the three native segwit types.
     pub scripts: Option<Vec<String>>,
+    /// The first day new withdrawals are taken, `YYYY-MM-DD` in UTC, from
+    /// 00:00 UTC; none before it when set. The Lightning payout service
+    /// (`glass lightning`, reading the same file) keeps the same window.
+    pub opens: Option<String>,
+    /// The last day new withdrawals are taken, `YYYY-MM-DD` in UTC,
+    /// inclusive: no tokens from 00:00 UTC the day after, and, six hours
+    /// later, claims only for coins published by then
+    /// (`bridge::Bridge::closing_point`). Claims admitted before are still
+    /// paid. Refused at startup when before `opens`.
+    pub closes: Option<String>,
     /// Where the claim log lives; in memory only without one.
     pub data_dir: Option<PathBuf>,
     /// The bridge's funded L1 key (hex, 32 bytes). Set, the bridge makes
@@ -265,6 +275,18 @@ pub struct BridgeSection {
     /// and tokens are issued for a public post on X. Needs `data_dir`.
     #[serde(default)]
     pub gate: GateSection,
+}
+
+impl BridgeSection {
+    /// The withdrawal window `opens` and `closes` give: refused when either
+    /// is not a `YYYY-MM-DD` date or `closes` is before `opens`.
+    pub fn window(&self) -> anyhow::Result<glass_core::claim::withdrawal::WithdrawalWindow> {
+        glass_core::claim::withdrawal::WithdrawalWindow::parse(
+            self.opens.as_deref(),
+            self.closes.as_deref(),
+        )
+        .map_err(|e| anyhow::anyhow!("[bridge] {e}"))
+    }
 }
 
 /// `[lightning.lnd]`: the dedicated LND node the Lightning payout service
@@ -850,6 +872,10 @@ mod tests {
         assert!(config.bridge.data_dir.is_some(), "payouts need a claim log");
         assert!(config.bridge.gate.issuer.is_some());
         assert!(config.bridge.gate.oembed.is_some());
+        // Withdrawals open on the campaign's first day and do not close.
+        let window = config.bridge.window().unwrap();
+        assert_eq!(window.opens(), config.faucet.campaign_start);
+        assert_eq!(window.closes(), None);
 
         // Tips to X handles: the registry and the escrowed tips outlive a
         // deploy, apart from the faucet's records under /run, and its
@@ -960,6 +986,9 @@ mod tests {
         let full: Config = toml::from_str(&uncommented).expect("example options all parse");
         assert!(full.da.is_some());
         assert!(full.bridge.max_value.is_some());
+        assert!(full.bridge.opens.is_some());
+        assert!(full.bridge.closes.is_some());
+        full.bridge.window().unwrap();
         assert!(full.bridge.gate.issuer.is_some());
         assert!(full.bridge.gate.epoch.is_some());
         assert!(full.bridge.gate.tokens.is_some());
@@ -1079,6 +1108,33 @@ mod tests {
             config.wallet_vrpc().as_deref(),
             Some("http://127.0.0.1:8090")
         );
+    }
+
+    /// `[bridge] opens` and `closes` are UTC dates, the second not before
+    /// the first; either may be left out.
+    #[test]
+    fn the_bridge_window_is_dates_in_order() {
+        let window = |text: &str| toml::from_str::<Config>(text).unwrap().bridge.window();
+        let both = window("[bridge]\nopens = \"2026-12-25\"\ncloses = \"2026-12-31\"").unwrap();
+        assert_eq!(both.opens().as_deref(), Some("2026-12-25"));
+        assert_eq!(both.closes().as_deref(), Some("2026-12-31"));
+        assert_eq!(window("[bridge]").unwrap(), Default::default());
+        for (text, error) in [
+            (
+                "[bridge]\nopens = \"2026-12-31\"\ncloses = \"2026-12-25\"",
+                "[bridge] closes is before opens",
+            ),
+            (
+                "[bridge]\nopens = \"25 Dec 2026\"",
+                "[bridge] opens \"25 Dec 2026\" is not a YYYY-MM-DD date",
+            ),
+            (
+                "[bridge]\ncloses = \"2026-02-30\"",
+                "[bridge] closes \"2026-02-30\" is not a YYYY-MM-DD date",
+            ),
+        ] {
+            assert_eq!(window(text).unwrap_err().to_string(), error);
+        }
     }
 
     #[test]

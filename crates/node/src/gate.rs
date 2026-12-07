@@ -18,6 +18,8 @@
 //!   the requests under a keyed hash of the author's handle. One account has
 //!   one batch per epoch; the same requests are signed again whenever they
 //!   are presented, which is how a restored wallet gets its tokens back.
+//!   Outside the bridge's withdrawal window only such a batch on record is
+//!   signed again; no account is issued a new one.
 //! - A claim for a new coin carries one token. Issuance is blind (Privacy
 //!   Pass privately verifiable tokens, RFC 9578 token type `0x0001`, through
 //!   the `privacypass` crate), so the token does not say which post earned
@@ -179,6 +181,9 @@ pub enum IssueError {
     Issued,
     /// The record of issuance could not be written.
     Storage,
+    /// No new batch is issued now (outside the bridge's withdrawal window),
+    /// and these requests are not one on record.
+    Shut,
 }
 
 impl std::fmt::Display for IssueError {
@@ -197,6 +202,7 @@ impl std::fmt::Display for IssueError {
                 f.write_str("this account's post already unlocked withdrawals for another wallet")
             }
             Self::Storage => f.write_str("cannot record the issuance"),
+            Self::Shut => f.write_str("no new withdrawal tokens are issued now"),
         }
     }
 }
@@ -622,12 +628,19 @@ impl Gate {
     /// `requests`, one `TokenResponse` after another. `secret` is the post
     /// secret whose code the post must carry, and `caller` is who a lookup
     /// of the post is counted against.
+    ///
+    /// With `fresh` false (the bridge's withdrawal window is shut) only a
+    /// batch on record is signed again: the account's own requests, as a
+    /// restored wallet presents them to get back tokens it was issued, for
+    /// coins it made in time. Any other is refused ([`IssueError::Shut`]),
+    /// and requests no account has on record before the post is looked up.
     pub async fn issue(
         &self,
         caller: Caller,
         address: &str,
         secret: &[u8; 32],
         requests: &[u8],
+        fresh: bool,
     ) -> Result<Vec<u8>, IssueError> {
         // Everything that can be said of the requests without the post is
         // checked before the post is looked up: a claim that could never
@@ -642,6 +655,18 @@ impl Gate {
             return Err(IssueError::Requests);
         }
         let (handle, id) = parse_post(address).ok_or(IssueError::NotAPost)?;
+        let hash = hex::encode(Sha256::digest(requests));
+        if !fresh
+            && !self
+                .issued
+                .lock()
+                .await
+                .accounts
+                .values()
+                .any(|held| *held == hash)
+        {
+            return Err(IssueError::Shut);
+        }
         let post = self.post(caller, handle, id).await?;
         let text = post.text.to_lowercase();
         if !text.contains(&post_code(secret)) {
@@ -675,11 +700,11 @@ impl Gate {
             "glass withdrawal gate account",
             post.author.as_bytes(),
         ));
-        let hash = hex::encode(Sha256::digest(requests));
         let mut issued = self.issued.lock().await;
         match issued.accounts.get(&nullifier) {
             Some(held) if *held == hash => {}
             Some(_) => return Err(IssueError::Issued),
+            None if !fresh => return Err(IssueError::Shut),
             None => {
                 issued.accounts.insert(nullifier.clone(), hash);
                 let saved = serde_json::to_vec(&*issued)
@@ -1013,14 +1038,14 @@ mod tests {
         no_point[second + 4..].fill(0xff);
         for bad in [&wrong_type, &wrong_key, &no_point, &good[..REQUEST_LEN]] {
             assert_eq!(
-                gate.issue(caller(1), post, &[7; 32], bad).await,
+                gate.issue(caller(1), post, &[7; 32], bad, true).await,
                 Err(IssueError::Requests)
             );
         }
         assert!(gate.lookups.lock().unwrap().recent.is_empty());
         // A wallet's own requests reach the lookup, which finds nobody home.
         assert_eq!(
-            gate.issue(caller(1), post, &[7; 32], &good).await,
+            gate.issue(caller(1), post, &[7; 32], &good, true).await,
             Err(IssueError::Unavailable)
         );
         assert_eq!(gate.lookups.lock().unwrap().recent.len(), 1);
@@ -1169,6 +1194,111 @@ mod tests {
         let _ = first.await;
         assert!(gate.lookups.lock().unwrap().asking.is_empty());
         drop(listener);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// After the withdrawal window closes, `POST /tokens` signs again the
+    /// batch an account was issued before it, so a restored wallet gets its
+    /// tokens back for the coins it made in time, while a new batch, from
+    /// another account or not on record, is refused with the window's
+    /// reason; requests no account has on record take no lookup.
+    #[tokio::test]
+    async fn after_the_close_a_batch_on_record_is_signed_again_and_no_new_one() {
+        use crate::bridge::{Bridge, BridgeConfig, router};
+        use glass_core::claim::sigil::PublisherKey;
+        use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy, WithdrawalWindow};
+        use secp256k1::SecretKey;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        // X, standing in: post 1 by alice and post 2 by bob, each carrying
+        // its own wallet's code.
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let oembed = axum::Router::new().route(
+            "/oembed",
+            axum::routing::get(
+                move |axum::extract::Query(query): axum::extract::Query<
+                    HashMap<String, String>,
+                >| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let id = query["url"].rsplit('/').next().unwrap().to_owned();
+                    let (author, secret) = if id == "1" { ("alice", 7) } else { ("bob", 8) };
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "author_url": format!("https://x.com/{author}"),
+                            "html": format!("<p>{}</p>", post_code(&[secret; 32])),
+                        }))
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let oembed_url = format!("http://{}/oembed", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, oembed).await });
+
+        let (gate, dir) = test_gate("window", 2, oembed_url);
+        let (alice, bob, other) = (requests(&gate), requests(&gate), requests(&gate));
+        let day = |date| u64::from(glass_core::date::parse_date(date).unwrap()) * 86_400;
+        let clock = Arc::new(AtomicU64::new(day("2026-12-31")));
+        let time = clock.clone();
+        let key = |byte| SecretKey::from_slice(&[byte; 32]).unwrap();
+        let bridge = Bridge::open(
+            BridgeConfig {
+                key: BridgeKey::new(key(3)),
+                receipt_key: PublisherKey::new(key(9)).public(),
+                depth: 1,
+                policy: WithdrawalPolicy::default(),
+                lightning: "http://127.0.0.1:8160".into(),
+            },
+            Arc::new(tokio::sync::Mutex::new(glass_core::testing::range_vrpc())),
+            Default::default(),
+            Some(&dir),
+        )
+        .await
+        .unwrap()
+        .with_gate(gate)
+        .unwrap()
+        .with_window(WithdrawalWindow::parse(None, Some("2026-12-31")).unwrap())
+        .with_clock(move || time.load(Ordering::SeqCst));
+        let url = crate::testing::spawn_router(router(Arc::new(bridge))).await;
+        let client = reqwest::Client::new();
+        let claim = |post: u32, secret: u8, requests: &[u8]| {
+            let request = client
+                .post(format!("{url}/tokens"))
+                .json(&serde_json::json!({
+                    "post": format!("https://x.com/someone/status/{post}"),
+                    "secret": hex::encode([secret; 32]),
+                    "requests": hex::encode(requests),
+                }));
+            async move {
+                let response = request.send().await.unwrap();
+                (response.status().as_u16(), response.text().await.unwrap())
+            }
+        };
+
+        // On the last day alice is issued her batch.
+        assert_eq!(claim(1, 7, &alice).await.0, 200);
+        // After the close her batch is signed again, a restored wallet's
+        // way back to its tokens.
+        clock.store(day("2027-01-01") + 3_600, Ordering::SeqCst);
+        let (status, body) = claim(1, 7, &alice).await;
+        assert_eq!(status, 200, "{body}");
+        let responses: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            hex::decode(responses["responses"].as_str().unwrap())
+                .unwrap()
+                .len(),
+            2 * RESPONSE_LEN
+        );
+        let shut = (422, "withdrawals closed on 2026-12-31 (UTC)".to_string());
+        // A new batch is not issued: requests nobody has on record are
+        // refused without asking X, alice's or bob's.
+        let looked_up = asked.load(Ordering::SeqCst);
+        assert_eq!(claim(1, 7, &other).await, shut);
+        assert_eq!(claim(2, 8, &bob).await, shut);
+        assert_eq!(asked.load(Ordering::SeqCst), looked_up);
+        // Nor alice's batch for bob's post: only the account's own.
+        assert_eq!(claim(2, 8, &alice).await, shut);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

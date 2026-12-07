@@ -1431,6 +1431,14 @@ impl<I: SigilStore> Ledger<I> {
         self.replay_start.is_some() || self.replay_until.is_some() || self.replay_ready
     }
 
+    /// Whether DA data already scanned is still held back: a future block
+    /// waits for a missing predecessor, or a replay of deferred data is due
+    /// or under way. Until this clears, the history may not yet hold every
+    /// block the scanned DA chain carries.
+    pub fn holds_deferred_blocks(&self) -> bool {
+        self.deferred_from.is_some() || self.has_replay()
+    }
+
     /// Restore bounded predecessor context fetched from DA, without
     /// changing the saved cursor or any consensus state. No disk layout changes.
     pub fn restore_scan_trail(&mut self, trail: &[Cursor]) -> io::Result<()> {

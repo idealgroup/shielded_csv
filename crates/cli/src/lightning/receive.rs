@@ -3,6 +3,18 @@
 
 use super::*;
 
+/// Log that coin `coin` was taken in at `at` ([`Entry::Arrived`]), durably,
+/// unless the log already holds it: its first time stands.
+pub(super) fn arrive(book: &mut Book, coin: Digest, at: u64) -> io::Result<()> {
+    if book.coin(&coin).is_some() || book.arrived(&coin).is_some() {
+        return Ok(());
+    }
+    book.record(Entry::Arrived {
+        coin: hex::encode(coin),
+        at,
+    })
+}
+
 impl Payouts {
     /// Pull the mailboxes, and record each new coin with what its
     /// instructions say, deciding there and then whether it pays its
@@ -13,6 +25,20 @@ impl Payouts {
     /// came with no note waits to be decided until it has one or is
     /// credited, so a refund request that reaches the wallet in a later
     /// handoff of it is the one it goes back to.
+    ///
+    /// The withdrawal window judges a coin at the time the service first
+    /// took it: when its wallet verified the coin (a pending coin to be
+    /// kept, a whole one to be credited), logged ([`Entry::Arrived`],
+    /// [`arrive`]) before the wallet first saves the coin
+    /// ([`WalletService::before_receipt_saved`]). So the coins of one pull
+    /// keep their own times however long the pull takes, and a coin decided
+    /// in a later pass, or after a restart or a crash at any point, keeps
+    /// its own: no coin is saved without one. A crash between the two
+    /// leaves the time of a coin never saved, which nothing reads, and
+    /// which stands if the coin is taken again. A coin sent before the
+    /// close but first verified after it goes back, which loses its payer
+    /// nothing. A coin the wallet holds with no time logged (saved by a
+    /// version that logged none) is timed at this pull.
     pub async fn receive(&self) {
         let mut wallet = self.wallet.lock().await;
         if let Err(e) = wallet.receive(Origin::Courier).await {
@@ -43,6 +69,13 @@ impl Payouts {
         let mut present = self.present.lock().unwrap();
         *present = held(&wallet);
         *self.credited.lock().unwrap() = credited(&wallet);
+        // Any coin held with no time logged is timed now.
+        for (coin, ..) in &coins {
+            if let Err(e) = arrive(&mut book, *coin, now) {
+                eprintln!("lightning: could not log a coin taken in: {e}");
+                return;
+            }
+        }
         for (coin, amount, paid, credited) in coins {
             if book.coin(&coin).is_some() {
                 continue;
@@ -57,7 +90,8 @@ impl Payouts {
                 continue;
             }
             let derived = note.is_some_and(|note| wallet.wallet().derived_from_note(paid, note));
-            let entry = self.decide(&book, &present, coin, amount, note, derived, now);
+            let arrived = book.arrived(&coin).unwrap_or(now);
+            let entry = self.decide(&book, &present, coin, amount, note, derived, arrived, now);
             if let Err(e) = book.record(entry) {
                 eprintln!("lightning: could not log a coin received: {e}");
                 return;
@@ -73,7 +107,9 @@ impl Payouts {
     /// can pay: it is bound to those exact instructions. Any other coin (paid
     /// to the standing request's own address, say) is no payout, whatever
     /// its note says: it is returned to the refund request its note names,
-    /// if the service can pay that one, and kept otherwise.
+    /// if the service can pay that one, and kept otherwise. The withdrawal
+    /// window is judged at `arrived`, when the service first took the coin;
+    /// all else at `now`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn decide(
         &self,
@@ -83,6 +119,7 @@ impl Payouts {
         amount: u64,
         note: Option<&[u8]>,
         derived: bool,
+        arrived: u64,
         now: u64,
     ) -> Entry {
         let decoded = note.and_then(Instructions::decode).filter(|_| derived);
@@ -193,7 +230,10 @@ impl Payouts {
                     expires_at: info.expires_at,
                 })
         };
-        let returned = if instructions.network.parse::<LightningNetwork>().ok() != Some(network) {
+        let returned = if let Err(shut) = self.policy.window.check(arrived) {
+            // Outside the withdrawal window: no new payout, whatever else.
+            Some(shut.to_string())
+        } else if instructions.network.parse::<LightningNetwork>().ok() != Some(network) {
             Some(format!(
                 "the service pays on Lightning {network}, not {}",
                 instructions.network

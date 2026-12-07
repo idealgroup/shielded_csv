@@ -55,7 +55,7 @@ class StagingUpgrade(unittest.TestCase):
         self.durable = {
             'node-v12/archive/state.bin': 'checkpoint',
             'node-v12/courier/messages': 'message',
-            'bridge-v6/claims': 'claims',
+            'bridge-v7/claims': 'claims',
             'faucet/wallet/wallet.bin': ADDRESS,
             'names/registry': 'names',
             'lightning/wallet/wallet.bin': 'payout wallet',
@@ -182,7 +182,7 @@ fi
         self.assert_installed_release()
 
     def test_changed_data_paths_and_genesis_amount_require_operator_action(self):
-        for old, new in [('bridge-v6', 'bridge-v7'), ('4000000', '5000000')]:
+        for old, new in [('bridge-v7', 'bridge-v8'), ('4000000', '5000000')]:
             with self.subTest(setting=old):
                 result = self.prepare(self.config.replace(old, new))
                 self.assertNotEqual(result.returncode, 0)

@@ -52,6 +52,7 @@ async fn fixture(name: &str) -> (Settings, MemoryDa, Services<MemoryDa>, Pending
         height: 1,
         block_hash: da.block_hash(1).await.unwrap().unwrap(),
         publications: vec![(format!("{:064x}", 901), payload)],
+        median_time: None,
     };
     (settings, da, services, pending)
 }
@@ -162,6 +163,7 @@ async fn index_ahead_of_checkpoint_is_rewound_before_replaying() {
         height: 2,
         block_hash: da.block_hash(2).await.unwrap().unwrap(),
         publications: vec![(format!("{:064x}", 902), first.publications[0].1.clone())],
+        median_time: None,
     };
     commit_scanned(&services, &replay).await.unwrap();
     assert_eq!(
@@ -208,6 +210,7 @@ async fn an_initialized_empty_scan_keeps_its_boundary_across_repeated_restarts()
         height: 0,
         block_hash: da.block_hash(0).await.unwrap().unwrap(),
         publications: vec![("0".into(), bundle(&[sigil(903)]))],
+        median_time: None,
     };
     services.journal.begin(&pending).unwrap();
     drop(services);
@@ -260,6 +263,7 @@ async fn a_leftover_journal_does_not_override_fresh_unset_tip_seeding() {
             height: 0,
             block_hash: da.block_hash(0).await.unwrap().unwrap(),
             publications: vec![("0".into(), payload)],
+            median_time: None,
         })
         .unwrap();
     drop(services);

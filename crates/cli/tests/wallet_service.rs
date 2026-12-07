@@ -217,6 +217,54 @@ impl Nodes {
         }
     }
 
+    /// Serve the vRPC and the archive again, counting the requests for a
+    /// ledger block's publications (`GET /publications/{root}`), where a
+    /// wallet looks up the transaction that carried a sigil.
+    async fn count_publication_lookups(&mut self) -> Arc<std::sync::atomic::AtomicUsize> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let count = Arc::new(AtomicUsize::new(0));
+        let counted = |router: axum::Router| {
+            let count = count.clone();
+            router.layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let count = count.clone();
+                    async move {
+                        if request.uri().path().starts_with("/publications/") {
+                            count.fetch_add(1, Ordering::SeqCst);
+                        }
+                        next.run(request).await
+                    }
+                },
+            ))
+        };
+        let validator = ValidatorKey::new(SecretKey::from_slice(&[5u8; 32]).unwrap());
+        let consensus = self.network.consensus;
+        let validator_url = self.network.validator_url.clone().unwrap();
+        self.network.vrpc = Some(
+            spawn_router(counted(glass_node::vrpc::router(
+                self.vrpc.clone(),
+                self.index.clone(),
+                Attestations::remote(
+                    &validator_url,
+                    validator.public(),
+                    consensus,
+                    "",
+                    glass_core::parameters::NetworkId::unbound(),
+                ),
+            )))
+            .await,
+        );
+        self.network.archive = Some(
+            spawn_router(counted(glass_node::archive::router(
+                self.archive.clone(),
+                self.index.clone(),
+                Attestations::local(validator, ValidatorLedger::Archive(self.archive.clone())),
+            )))
+            .await,
+        );
+        count
+    }
+
     async fn wallet(&self) -> (WalletService, Binding) {
         let (service, created) = WalletService::create(
             self.network.clone(),
@@ -227,6 +275,46 @@ impl Nodes {
         .unwrap();
         (service, created.binding)
     }
+}
+
+/// A receipt hook is told of a coin once its proof is verified, before
+/// the wallet asks a service for the transaction that carried the sender's
+/// sigil: a lookup that can take long, and whose wait the time the hook
+/// records must not include.
+#[tokio::test]
+async fn the_receipt_hook_runs_before_the_transaction_lookup() {
+    use std::sync::atomic::Ordering;
+    let mut nodes = Nodes::start().await;
+    let lookups = nodes.count_publication_lookups().await;
+    let (mut alice, _) = nodes.wallet().await;
+    let (mut bob, _) = nodes.wallet().await;
+    alice.mint(Value(10)).await.unwrap();
+    let to = bob.new_request(None, None).await.unwrap();
+    let sent = alice.create_outgoing_coin(&to, Value(3)).await.unwrap();
+    alice.publish().await.unwrap();
+    nodes.flush_and_scan().await;
+    assert!(matches!(
+        alice.ratchet().await.unwrap(),
+        RatchetOutcome::Landed(_)
+    ));
+    let proven = alice.coin_proof(sent.code).await.unwrap();
+
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let (seen, at) = (told.clone(), lookups.clone());
+    bob.before_receipt_saved(Box::new(move |coin| {
+        seen.try_lock()
+            .unwrap()
+            .push((*coin, at.load(Ordering::SeqCst)));
+        Ok(())
+    }));
+    let before = lookups.load(Ordering::SeqCst);
+    let handoff: Handoff = proven.proof.to_string().parse().unwrap();
+    bob.receive(Origin::Handoff(handoff)).await.unwrap();
+    assert_eq!(bob.history()[0].txid, Some(fake_txid(0)), "looked up");
+    assert!(lookups.load(Ordering::SeqCst) > before);
+    let told = told.lock().await;
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].1, before, "told before the lookup");
 }
 
 #[tokio::test]
@@ -16124,6 +16212,142 @@ async fn a_withdrawal_is_claimed_and_the_bridge_records_its_payout() {
             .await,
         Err(Error::MissingConfig(_))
     ));
+}
+
+/// Outside the bridge's withdrawal window the wallet makes no coin: the
+/// bridge would refuse its claim. Within it, from the first day to the last
+/// inclusive, a withdrawal is made and claimed as ever.
+#[tokio::test]
+async fn a_withdrawal_outside_the_bridges_window_makes_no_coin() {
+    use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy, WithdrawalWindow};
+    use glass_core::date::{DAY_SECS, parse_date};
+    use glass_node::bridge::{Bridge, BridgeConfig};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let day = |date| u64::from(parse_date(date).unwrap()) * DAY_SECS;
+    let clock = Arc::new(AtomicU64::new(day("2026-12-25") - 1));
+    let mut nodes = Nodes::start().await;
+    let time = clock.clone();
+    let bridge = Arc::new(
+        Bridge::open(
+            BridgeConfig {
+                lightning: LIGHTNING_URL.into(),
+                key: BridgeKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap()),
+                receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                depth: 1,
+                policy: WithdrawalPolicy::default(),
+            },
+            nodes.vrpc.clone(),
+            nodes.index.clone(),
+            None,
+        )
+        .await
+        .unwrap()
+        .with_window(WithdrawalWindow::parse(Some("2026-12-25"), Some("2026-12-31")).unwrap())
+        .with_clock(move || time.load(Ordering::SeqCst)),
+    );
+    nodes.network.withdraw = Some(spawn_router(glass_node::bridge::router(bridge.clone())).await);
+
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(10_000)).await.unwrap();
+    let time = clock.clone();
+    alice.set_clock(Box::new(move || time.load(Ordering::SeqCst)));
+
+    let refused = alice
+        .withdraw(p2wpkh(1), Value(2_000), Duration::ZERO, |_| async {})
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, Error::WithdrawalsShut(_)));
+    assert_eq!(
+        refused.to_string(),
+        "withdrawals open on 2026-12-25 (UTC); no coin was made"
+    );
+    assert!(alice.history().is_empty());
+    assert_eq!(alice.balance(), Value(10_000));
+
+    // The first second of the first day, and the last of the last.
+    for (script, at) in [(1, day("2026-12-25")), (2, day("2027-01-01") - 1)] {
+        clock.store(at, Ordering::SeqCst);
+        let withdrawn = alice
+            .withdraw(p2wpkh(script), Value(2_000), Duration::ZERO, |_| async {})
+            .await
+            .unwrap();
+        assert!(withdrawn.acknowledged.expect("claimed").new);
+        nodes.flush_and_scan().await;
+        alice.ratchet().await.unwrap();
+    }
+    assert_eq!(alice.balance(), Value(6_000));
+
+    clock.store(day("2027-01-01"), Ordering::SeqCst);
+    let refused = alice
+        .withdraw(p2wpkh(3), Value(2_000), Duration::ZERO, |_| async {})
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "withdrawals closed on 2026-12-31 (UTC); no coin was made"
+    );
+    assert_eq!(alice.history().len(), 2);
+    assert_eq!(alice.balance(), Value(6_000));
+}
+
+/// A claim the bridge cannot judge yet, its closing point due and not
+/// pinned (`503`), leaves the withdrawal unclaimed: the wallet keeps it to
+/// claim again, and the claim is admitted once the point is pinned.
+#[tokio::test]
+async fn a_claim_put_off_by_an_unpinned_closing_point_is_made_again() {
+    use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy, WithdrawalWindow};
+    use glass_core::date::{DAY_SECS, parse_date};
+    use glass_node::bridge::{Bridge, BridgeConfig, CLAIM_GRACE_SECS};
+
+    let due = u64::from(parse_date("2027-01-01").unwrap()) * DAY_SECS + CLAIM_GRACE_SECS;
+    let mut nodes = Nodes::start().await;
+    // A scan feeds the bridge's ledger and has not caught up: no point yet.
+    nodes.index.track_scan(false);
+    let bridge = Arc::new(
+        Bridge::open(
+            BridgeConfig {
+                lightning: LIGHTNING_URL.into(),
+                key: BridgeKey::new(SecretKey::from_slice(&[3u8; 32]).unwrap()),
+                receipt_key: PublisherKey::new(SecretKey::from_slice(&[9u8; 32]).unwrap()).public(),
+                depth: 1,
+                policy: WithdrawalPolicy::default(),
+            },
+            nodes.vrpc.clone(),
+            nodes.index.clone(),
+            None,
+        )
+        .await
+        .unwrap()
+        .with_window(WithdrawalWindow::parse(None, Some("2026-12-31")).unwrap())
+        .with_clock(move || due + 60),
+    );
+    nodes.network.withdraw = Some(spawn_router(glass_node::bridge::router(bridge.clone())).await);
+
+    // A wallet whose clock is still on the last day makes its coin; the
+    // bridge, past the due time, cannot judge the claim yet.
+    let (mut alice, _) = nodes.wallet().await;
+    alice.mint(Value(10_000)).await.unwrap();
+    alice.set_clock(Box::new(move || due - CLAIM_GRACE_SECS - 1));
+    let withdrawn = alice
+        .withdraw(p2wpkh(1), Value(2_000), Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    assert!(withdrawn.acknowledged.is_none());
+    let error = withdrawn.claim_error.expect("put off");
+    assert!(error.contains("503"), "{error}");
+    assert!(error.contains("cannot yet tell"), "{error}");
+    assert!(!alice.withdrawals()[0].claimed());
+    assert_eq!(alice.withdrawals_to_claim(&[]), vec![withdrawn.id]);
+
+    // Its sigil lands, the scan catches up and the point is pinned: the
+    // claim made again is admitted.
+    nodes.flush_and_scan().await;
+    nodes.index.mark_caught_up(due + 30);
+    assert!(bridge.closing_point().await.unwrap().is_some());
+    let acknowledged = alice.claim_withdrawal(withdrawn.id).await.unwrap();
+    assert!(acknowledged.new);
+    assert!(alice.withdrawals()[0].claimed());
 }
 
 /// `wallet withdrawals` with withdrawals at two bridges, the first out of

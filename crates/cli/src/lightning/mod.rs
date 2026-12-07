@@ -31,8 +31,12 @@
 //! unexpired, naming that amount or none, and not already being paid; a
 //! refund request through the service's courier, which is the only place a
 //! refund is sent), it is the
-//! first coin under its withdrawal id that stands, and it fits under the
-//! day's cap, of the coins that stand. Any other coin is returned, with the
+//! first coin under its withdrawal id that stands, it fits under the
+//! day's cap, of the coins that stand, and it was received within the
+//! withdrawal window (`[bridge] opens` and `closes`, the bridge's own,
+//! which `GET /status` reports), judged at the time the service's wallet
+//! first verified it, logged before the wallet saves the coin and kept
+//! across a restart. Any other coin is returned, with the
 //! reason; a coin with no usable refund request is kept, for the operator.
 //! A coin whose sigil the wallet drops as never to land is lost: it is not
 //! paid or returned, an attempt already under way is still followed, it
@@ -88,7 +92,7 @@
 //!
 //! ```text
 //! GET /health                200, or 503 with the reason while payouts and refunds are held
-//! GET /status                { network, min_sats, max_sats, fee_limit_sats, retry_secs, courier, request }
+//! GET /status                { network, min_sats, max_sats, fee_limit_sats, retry_secs, courier, request, opens?, closes?, paused? }
 //! GET /address/{address}     { address, min_msat, max_msat, metadata }: a Lightning address's terms
 //! POST /fee-quote            { to, sats } → { fee_cap_sats }: the routing fee cap to fund
 //! GET /payouts/{withdrawal}  { id, state, amount, destination, invoice?, preimage?, fee_msat?, reason? }
@@ -116,7 +120,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, Semaphore};
 
-use glass_core::claim::withdrawal::L1Network as LightningNetwork;
+use glass_core::claim::withdrawal::{L1Network as LightningNetwork, WithdrawalWindow};
 use glass_core::hash::{Digest, Untagged, hash};
 use glass_core::lightning::parse_lightning_invoice;
 use glass_core::parameters::NetworkId;
@@ -205,6 +209,11 @@ pub struct Policy {
     pub daily_sats: u64,
     /// How long a failing payment is retried before the coin goes back.
     pub retry_secs: u64,
+    /// The days a coin received is paid out on: the bridge's withdrawal
+    /// window (`[bridge] opens` and `closes`). A coin received outside it
+    /// goes back; one received within it is paid, or goes back, as ever,
+    /// however long that takes.
+    pub window: WithdrawalWindow,
 }
 
 impl Default for Policy {
@@ -214,6 +223,7 @@ impl Default for Policy {
             max_sats: 20_000,
             daily_sats: 500_000,
             retry_secs: 600,
+            window: WithdrawalWindow::default(),
         }
     }
 }
@@ -432,6 +442,12 @@ enum Entry {
         hash: String,
         invoice: String,
     },
+    /// A coin first taken in, at `at`: when the service's wallet verified
+    /// it, and the time the withdrawal window judges it at, however much
+    /// later it is decided ([`Payouts::receive`]). Logged once per coin,
+    /// before the wallet first saves it and so before its `received`; a
+    /// coin whose save then failed may have this line alone.
+    Arrived { coin: String, at: u64 },
     /// A coin received, held preconfirmed, with what its instructions say:
     /// its withdrawal, where it pays and where it goes back (none if they
     /// could not be read). With `returned`, it is paid back, for that
@@ -624,6 +640,8 @@ struct Book {
     payers: HashMap<Digest, Digest>,
     /// Why the service is paused, as the log first recorded it.
     paused: Option<String>,
+    /// When each coin was first taken in ([`Entry::Arrived`]).
+    arrived: HashMap<Digest, u64>,
 }
 
 /// A point in the payout log: how many lines it has, and the hash chained
@@ -698,6 +716,14 @@ pub struct ServiceStatus {
     pub courier: String,
     /// The standing payment request every Lightning payment pays.
     pub request: String,
+    /// The first day a coin received is paid out (`YYYY-MM-DD`, UTC), when
+    /// there is one: one received before goes back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opens: Option<String>,
+    /// The last day a coin received is paid out (`YYYY-MM-DD`, UTC,
+    /// inclusive), when there is one: one received after goes back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closes: Option<String>,
     /// Why payouts and refunds are paused, if they are
     /// ([`Payouts::paused`]): a wallet pays no new Lightning payment through
     /// a paused service.
@@ -719,7 +745,9 @@ type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 /// The Lightning payout service.
 pub struct Payouts {
     wallet: Mutex<WalletService>,
-    book: std::sync::Mutex<Book>,
+    /// Shared with the wallet's receipt hook, which logs each coin's
+    /// arrival before the wallet saves it ([`Entry::Arrived`]).
+    book: Arc<std::sync::Mutex<Book>>,
     payments: Arc<dyn Payments>,
     addresses: Arc<dyn Addresses>,
     policy: Policy,
@@ -728,7 +756,9 @@ pub struct Payouts {
     request: String,
     chain: Chain,
     network_id: NetworkId,
-    clock: Clock,
+    /// Shared with the wallet's receipt hook, which reads it as each coin
+    /// is verified ([`Self::with_clock`] sets it for both).
+    clock: Arc<std::sync::RwLock<Clock>>,
     /// The coins the wallet holds, pending or credited, as of the last pull:
     /// one it dropped (its sigil can no longer land) is lost.
     present: std::sync::Mutex<HashSet<Digest>>,
@@ -915,9 +945,21 @@ impl Payouts {
         check_standing_request(wallet.wallet(), &request, chain, network_id)?;
         let present = held(&wallet);
         let landed = credited(&wallet);
+        // Each coin timed once verified, and its time logged before the
+        // wallet first saves it: a pending coin kept, or one handed over
+        // whole credited. A coin whose time cannot be logged is not taken.
+        let clock: Arc<std::sync::RwLock<Clock>> = Arc::new(std::sync::RwLock::new(Arc::new(now)));
+        let book = Arc::new(std::sync::Mutex::new(book));
+        {
+            let (clock, book) = (clock.clone(), book.clone());
+            wallet.before_receipt_saved(Box::new(move |coin| {
+                let at = (clock.read().unwrap())();
+                receive::arrive(&mut book.lock().unwrap(), *coin, at).map_err(Into::into)
+            }));
+        }
         Ok(Self {
             wallet: Mutex::new(wallet),
-            book: std::sync::Mutex::new(book),
+            book,
             payments,
             addresses,
             policy,
@@ -925,7 +967,7 @@ impl Payouts {
             request,
             chain,
             network_id,
-            clock: Arc::new(now),
+            clock,
             present: std::sync::Mutex::new(present),
             credited: std::sync::Mutex::new(landed),
             lookups: Semaphore::new(ADDRESS_LOOKUPS),
@@ -938,8 +980,8 @@ impl Payouts {
     }
 
     /// Use `clock` for Unix seconds instead of the system's.
-    pub fn with_clock(mut self, clock: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
-        self.clock = Arc::new(clock);
+    pub fn with_clock(self, clock: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+        *self.clock.write().unwrap() = Arc::new(clock);
         self
     }
 
@@ -991,6 +1033,9 @@ impl Payouts {
             max_sats: section.max_sats.unwrap_or(defaults.max_sats),
             daily_sats: section.daily_sats.unwrap_or(defaults.daily_sats),
             retry_secs: section.retry_secs.unwrap_or(defaults.retry_secs),
+            // The bridge's window: the two ways to withdraw open and close
+            // together.
+            window: file.bridge.window()?,
         };
         Self::open_in(
             network,
@@ -1003,7 +1048,7 @@ impl Payouts {
     }
 
     fn now(&self) -> u64 {
-        (self.clock)()
+        (self.clock.read().unwrap())()
     }
 
     pub fn status(&self) -> ServiceStatus {
@@ -1015,6 +1060,8 @@ impl Payouts {
             retry_secs: self.policy.retry_secs,
             courier: self.courier.clone(),
             request: self.request.clone(),
+            opens: self.policy.window.opens(),
+            closes: self.policy.window.closes(),
             paused: self.hold(),
         }
     }

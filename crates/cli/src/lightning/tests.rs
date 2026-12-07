@@ -106,6 +106,30 @@ fn a_coin_is_received_once() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A coin's first taking in stands: a second record of it is refused.
+#[test]
+fn a_coin_arrives_once() {
+    let mut book = Book::open(
+        None,
+        Chain::Local,
+        NetworkId::unbound(),
+        None,
+        "node",
+        &WALLET,
+    )
+    .unwrap();
+    let coin = [3; 32];
+    let arrived = |at| Entry::Arrived {
+        coin: hex::encode(coin),
+        at,
+    };
+    assert_eq!(book.arrived(&coin), None);
+    book.apply(arrived(10)).unwrap();
+    let refused = book.apply(arrived(20)).unwrap_err().to_string();
+    assert!(refused.contains("arrives twice"), "{refused}");
+    assert_eq!(book.arrived(&coin), Some(10));
+}
+
 /// A payout LND holds is accounted for only by an attempt of the coin its
 /// tag names: the same hash under another coin's tag is no attempt of that
 /// coin, whichever order the attempt and the payment reach the log in.

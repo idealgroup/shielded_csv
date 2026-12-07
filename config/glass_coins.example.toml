@@ -250,6 +250,21 @@ min_value = 1000
 #max_value = 20000
 # Output script types paid; default the native segwit types
 scripts = ["p2wpkh", "p2wsh", "p2tr"]
+# When new withdrawals are taken, as YYYY-MM-DD dates in UTC: from 00:00 UTC
+# on `opens` to the end of `closes` (inclusive); no bound when unset. Outside
+# it the bridge issues no tokens and refuses claims for new coins; after the
+# close a new coin is still admitted, however late its claim comes, if it was
+# published by the deadline, six hours after the end of `closes`: on Bitcoin,
+# if the block carrying its publication on the current chain has a median time
+# past (about an hour behind the clock) before then; judged once the node's
+# scan has caught up with the DA chain past the deadline, logged under
+# data_dir. Claims it already holds are still paid.
+# GET /status reports both days, and the
+# Lightning payout service, reading this section, returns coins it takes in
+# outside them.
+# Refused at startup when not a date, or when closes is before opens.
+#opens = "2026-12-25"
+#closes = "2026-12-31"
 # Where the claim log lives; in memory only when unset
 # Required when payout_secret is set: preserves paid keys and signed payouts.
 data_dir = ".data/bridge"

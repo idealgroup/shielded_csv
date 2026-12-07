@@ -22,6 +22,11 @@ pub(crate) struct PendingScan {
     pub height: u32,
     pub block_hash: [u8; 32],
     pub publications: Vec<(String, Vec<u8>)>,
+    /// The block's median time past, on a backend that dates its blocks:
+    /// what its index entries are dated by. Absent from a journal an older
+    /// node wrote.
+    #[serde(default)]
+    pub median_time: Option<u64>,
 }
 
 impl ScanJournal {

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::rpc::HttpClient;
 use crate::transport::{Response, SharedTransport, TransportError};
-use glass_core::claim::withdrawal::L1Network;
+use glass_core::claim::withdrawal::{L1Network, WindowError, WithdrawalWindow};
 
 /// Most of a Lightning payout service's response the wallet reads.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
@@ -42,12 +42,24 @@ pub struct PayoutTerms {
     /// service's are ([`crate::rpc::service_text`]).
     #[serde(default, deserialize_with = "reason")]
     pub paused: Option<String>,
+    /// The first and last days (`YYYY-MM-DD`, UTC) a coin paid to the
+    /// service is paid out on, when it names them: the bridge's withdrawal
+    /// window ([`Self::window`]). A coin it receives outside them goes back.
+    #[serde(default)]
+    pub opens: Option<String>,
+    #[serde(default)]
+    pub closes: Option<String>,
 }
 
 impl PayoutTerms {
     /// The network Lightning is paid on, if this build knows it.
     pub fn network(&self) -> Option<L1Network> {
         self.network.parse().ok()
+    }
+
+    /// The days the service pays coins out on, from `opens` and `closes`.
+    pub fn window(&self) -> Result<WithdrawalWindow, WindowError> {
+        WithdrawalWindow::parse(self.opens.as_deref(), self.closes.as_deref())
     }
 }
 

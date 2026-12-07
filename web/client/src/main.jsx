@@ -51,7 +51,7 @@ import { isoTime, timeAgo, timeAgoAt } from "./time-ago.js";
 import { contactRequestRows, requestMeta, requestTitle } from "./contact-requests.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, Fade, IN, OUT, SPRING, Swap } from "./motion.jsx";
-import { claimWithdrawals, createWithdrawalTokens, isPostAddress, ADDRESS_USED_WARNING, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
+import { claimWithdrawals, createWithdrawalTokens, isPostAddress, ADDRESS_USED_WARNING, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal, withdrawalWindowNotice } from "./withdraw.js";
 import { LIGHTNING_CHECK_MS, isLightningInvoice, lightningAddress, lightningAddressRange, lightningLabel, lightningMemo, lightningRefusal, lightningTotalRefusal, openLightning } from "./lightning.js";
 import { routeReceived } from "./received-notice.js";
 import { ActivityLayout, Balance, BackupWordsButton, BoxFrame, CARD_AMOUNT_SIZE, CLOSE_ICON, EXPLORE_ICON, EmptyState, ExplorerLink, FlatClose, HISTORY_ICON, NoTransactions, PERSON_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WalletHome, formatBtc, pickFile, useBox, useEscapeToClose, useFit } from "./shell.jsx";
@@ -2792,6 +2792,9 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
       wallet.lightning.terms(sendView).then(
         async (terms) => {
           if (read !== reads.current) return;
+          // Outside the withdrawal window the coin would only come back.
+          const shut = withdrawalWindowNotice(terms);
+          if (shut) return fail(shut);
           // Until the terms arrive a test chain's invoice could be of any
           // test network: it is checked again against the service's.
           if (!named) {
@@ -2841,6 +2844,9 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
       wallet.withdrawals.status(sendView).then(
         async (status) => {
           if (read !== reads.current) return;
+          // Outside the withdrawal window the bridge takes no new coin.
+          const shut = withdrawalWindowNotice(status);
+          if (shut) return fail(shut);
           // What the wallet that answered knows of the kept tokens is
           // known here before the next one is chosen: those its withdrawals
           // used, and one an earlier withdrawal reserved and never used.

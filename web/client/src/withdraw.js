@@ -442,6 +442,20 @@ export function withdrawalRefusal(status, sats, format = String) {
   return "";
 }
 
+// Why no withdrawal can start at `now` (milliseconds since the epoch) under
+// the withdrawal window a status names (`opens` and `closes`, the first and
+// last days new withdrawals are taken, as YYYY-MM-DD in UTC; the bridge's and
+// the Lightning payout service's statuses both name it), or "" when it can.
+// The wallet refuses such a withdrawal before any coin is made, and the
+// bridge or the service decides by its own clock.
+export function withdrawalWindowNotice(status, now = Date.now()) {
+  const today = new Date(now).toISOString().slice(0, 10);
+  const day = (date) => new Date(`${date}T00:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+  if (status?.opens && today < status.opens) return `Withdrawals open ${day(status.opens)}`;
+  if (status?.closes && today > status.closes) return `Withdrawals closed on ${day(status.closes)}`;
+  return "";
+}
+
 // What a Bitcoin withdrawal of `sats` to an address of script type `type`
 // is shown of its network fee under the bridge's `status`, or "" when the
 // bridge names no fee for that type. The bridge's figure (`status.fees`) is

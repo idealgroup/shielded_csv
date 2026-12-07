@@ -170,6 +170,8 @@ pub struct BlockPublications {
     pub hash: BlockHash,
     /// Hash of its parent, for reorg detection by the caller.
     pub prev_hash: BlockHash,
+    /// Its median time past, in Unix seconds, as the backend reports it.
+    pub median_time: Option<u64>,
     /// Our publications in this block, in transaction order.
     pub publications: Vec<Publication>,
 }
@@ -192,6 +194,10 @@ impl ScannedBlock for BlockPublications {
             .iter()
             .map(|publication| (publication.handle.0.to_string(), publication.data.clone()))
             .collect()
+    }
+
+    fn median_time(&self) -> Option<u64> {
+        self.median_time
     }
 }
 
@@ -1287,7 +1293,7 @@ async fn scan_block(
     marker_prefix: &[u8],
 ) -> Result<BlockPublications, DaError> {
     let hash = backend.block_hash(height).await?;
-    let prev_hash = backend.prev_block_hash(&hash).await?;
+    let (prev_hash, median_time) = backend.block_parent(&hash).await?;
     let txids = backend.block_txids(&hash).await?;
 
     let mut publications = Vec::new();
@@ -1324,6 +1330,7 @@ async fn scan_block(
         height,
         hash,
         prev_hash,
+        median_time,
         publications,
     })
 }
@@ -1336,6 +1343,24 @@ impl NullifierDa for AnnexDa {
     /// A networked esplora or bitcoind can fail over to a replica that is
     /// behind, or reindex.
     const MAY_LAG: bool = true;
+
+    /// Every block is read with its median time past (esplora's
+    /// `mediantime`, bitcoind's `getblockheader`): a block bitcoind reports
+    /// none for (before 0.17) is indexed undated, and a bridge puts off the
+    /// claims it carries after its withdrawal window's deadline.
+    fn dates_blocks(&self) -> bool {
+        true
+    }
+
+    /// From the block's header info alone (esplora's `/block/{hash}`,
+    /// bitcoind's `getblockheader`), not its transactions.
+    async fn median_time_of(&self, hash: [u8; 32]) -> Result<Option<u64>, DaError> {
+        let (_, median_time) = self
+            .backend
+            .block_parent(&BlockHash::from_byte_array(hash))
+            .await?;
+        Ok(median_time)
+    }
 
     /// Returns the handle once the backend has accepted the transaction,
     /// whether or not it then showed it, and always that of a transaction of
@@ -2533,8 +2558,24 @@ mod tests {
                 get(move || async move { hash.to_string() }),
             )
             .route(
-                "/block/{hash}/header",
-                get(move || async move { ::bitcoin::consensus::encode::serialize_hex(&header) }),
+                "/block/{hash}",
+                get(move || async move {
+                    axum::Json(serde_json::json!({
+                        "id": hash,
+                        "height": 7,
+                        "version": header.version.to_consensus(),
+                        "timestamp": header.time,
+                        "tx_count": 2,
+                        "size": 0,
+                        "weight": 0,
+                        "merkle_root": header.merkle_root,
+                        "previousblockhash": header.prev_blockhash,
+                        "mediantime": header.time,
+                        "nonce": header.nonce,
+                        "bits": header.bits.to_consensus(),
+                        "difficulty": 1.0,
+                    }))
+                }),
             )
             .route(
                 "/block/{hash}/txids",

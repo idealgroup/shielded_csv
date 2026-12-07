@@ -11,7 +11,9 @@ use crate::rpc::HttpClient;
 use crate::transport::{Response, SharedTransport, TransportError};
 use crate::withdrawal_tokens::Gate;
 use glass_core::claim::sigil::Signature;
-use glass_core::claim::withdrawal::{ScriptType, WithdrawalClaim, WithdrawalPolicy};
+use glass_core::claim::withdrawal::{
+    ScriptType, WithdrawalClaim, WithdrawalPolicy, WithdrawalWindow,
+};
 use glass_core::hash::Digest;
 use glass_core::relations::AccountProver;
 use glass_core::resource::id::PublicKey;
@@ -54,6 +56,9 @@ pub struct BridgeStatus {
     /// The bridge's post gate, when a coin it holds no claim for needs a
     /// withdrawal token ([`crate::withdrawal_tokens`]).
     pub gate: Option<Gate>,
+    /// The days the bridge takes new withdrawals on (`opens` and `closes`);
+    /// outside them it refuses a new coin's claim, so a wallet makes none.
+    pub window: WithdrawalWindow,
 }
 
 /// A payout record with the destination, value and record time. The bridge
@@ -245,6 +250,10 @@ struct WireStatus {
     fees: HashMap<String, u64>,
     #[serde(default)]
     gate: Option<Gate>,
+    #[serde(default)]
+    opens: Option<String>,
+    #[serde(default)]
+    closes: Option<String>,
 }
 
 /// The part of a `/status` answer a withdrawal already made reads
@@ -270,7 +279,8 @@ struct WireTokens {
 /// Withdraw only for a status every withdrawal would accept; a body longer
 /// than [`MAX_RESPONSE_BYTES`], which no withdrawal reads, is refused too
 /// ([`ClientError::Malformed`]). A script type name the wallet does not
-/// know, in `scripts` or `fees`, makes the status malformed.
+/// know, in `scripts` or `fees`, makes the status malformed, and so does a
+/// withdrawal window that is not dates in order.
 pub fn parse_status(body: &[u8]) -> Result<BridgeStatus, ClientError> {
     if body.len() > MAX_RESPONSE_BYTES {
         return Err(ClientError::Malformed);
@@ -305,6 +315,8 @@ pub fn parse_status(body: &[u8]) -> Result<BridgeStatus, ClientError> {
             .collect::<Result<_, _>>()
             .map_err(|_| ClientError::Malformed)?,
         gate: status.gate,
+        window: WithdrawalWindow::parse(status.opens.as_deref(), status.closes.as_deref())
+            .map_err(|_| ClientError::Malformed)?,
     })
 }
 
@@ -565,6 +577,45 @@ mod tests {
             status(serde_json::json!({"fees": {"p2wpkh": 110, "p2xyz": 1}})),
             Err(ClientError::Malformed)
         ));
+    }
+
+    /// The withdrawal window is optional, each bound on its own; one that is
+    /// not dates in order is malformed, so Withdraw is not offered for it.
+    #[test]
+    fn a_status_reads_the_withdrawal_window_when_the_bridge_names_one() {
+        let status = |extra: serde_json::Value| {
+            let mut body = serde_json::json!({
+                "bridge": KEY,
+                "lightning": "https://example.com/lightning",
+                "depth": 1,
+                "scripts": ["p2tr"],
+                "min_value": 1000,
+            });
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            parse_status(&serde_json::to_vec(&body).unwrap())
+        };
+        assert_eq!(
+            status(serde_json::json!({})).unwrap().window,
+            WithdrawalWindow::default()
+        );
+        let window = status(serde_json::json!({"opens": "2026-12-25", "closes": "2026-12-31"}))
+            .unwrap()
+            .window;
+        assert_eq!(window.opens().as_deref(), Some("2026-12-25"));
+        assert_eq!(window.closes().as_deref(), Some("2026-12-31"));
+        let opens = status(serde_json::json!({"opens": "2026-12-09"}))
+            .unwrap()
+            .window;
+        assert_eq!(opens.closes(), None);
+        for malformed in [
+            serde_json::json!({"opens": "2026-12-31", "closes": "2026-12-25"}),
+            serde_json::json!({"opens": "soon"}),
+            serde_json::json!({"closes": 20_818}),
+        ] {
+            assert!(matches!(status(malformed), Err(ClientError::Malformed)));
+        }
     }
 
     /// Answers every request with one bridge status naming `lightning`.

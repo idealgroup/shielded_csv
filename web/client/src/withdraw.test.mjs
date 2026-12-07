@@ -4,7 +4,7 @@ import test from "node:test";
 
 import {
   MAX_BRIDGE_STATUS_BYTES, MAX_KEPT_GATES, RESERVED_MS, WITHDRAWAL_CHECK_MS, WITHDRAWAL_RETRY_MS, WITHDRAW_RECHECK_MS, claimWithdrawals, createWithdrawRails, createWithdrawalTokens, createWithdrawals, isPostAddress, l1Name, postIntent, postText,
-  retryableWithdrawal, settleTokens, tokenLocks, unsettledWithdrawal, withdrawWithTokens, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal,
+  retryableWithdrawal, settleTokens, tokenLocks, unsettledWithdrawal, withdrawWithTokens, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal, withdrawalWindowNotice,
 } from "./withdraw.js";
 
 function memory() {
@@ -841,6 +841,20 @@ test("an amount outside the bridge's limits is refused in words", () => {
   assert.match(withdrawalRefusal(status, 20001), /at most 20000/);
   assert.equal(withdrawalRefusal({ min_value: 800 }, 10 ** 9), "");
   assert.equal(withdrawalRefusal(null, 1), "");
+});
+
+test("no withdrawal starts outside the window the status names, its first and last days whole", () => {
+  const at = (iso) => Date.parse(iso);
+  const status = { opens: "2026-12-25", closes: "2026-12-31" };
+  assert.equal(withdrawalWindowNotice(status, at("2026-12-24T23:59:59.999Z")), "Withdrawals open 25 December 2026");
+  assert.equal(withdrawalWindowNotice(status, at("2026-12-25T00:00:00Z")), "");
+  assert.equal(withdrawalWindowNotice(status, at("2026-12-31T23:59:59.999Z")), "");
+  assert.equal(withdrawalWindowNotice(status, at("2027-01-01T00:00:00Z")), "Withdrawals closed on 31 December 2026");
+  // Either bound alone, or none: open on its side.
+  assert.equal(withdrawalWindowNotice({ opens: "2026-12-09" }, at("2030-01-01T00:00:00Z")), "");
+  assert.equal(withdrawalWindowNotice({ opens: "2026-12-09", closes: null }, at("2026-12-08T12:00:00Z")), "Withdrawals open 9 December 2026");
+  assert.equal(withdrawalWindowNotice({ min_value: 800 }, at("2026-12-08T12:00:00Z")), "");
+  assert.equal(withdrawalWindowNotice(null), "");
 });
 
 test("a withdrawal's network fee is shown where the bridge names one for the address's type", () => {
