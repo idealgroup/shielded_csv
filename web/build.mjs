@@ -175,13 +175,22 @@ if (process.env.WALLET_TEST_GUIDE === "1") {
 for (const file of ["manifest.json", "network.json"]) {
   fs.copyFileSync(path.join("client", file), path.join(DIST, file));
 }
-// The wallet for other sites' pages (the wallet SDK): the wasm-bindgen
-// package as built, and this network's description, under fixed names in
-// sdk/, which the server lets any origin read. The wasm follows below.
-fs.mkdirSync(path.join(DIST, "sdk"));
-for (const file of ["pkg/glass_wallet.js", "network.json"]) {
-  fs.copyFileSync(path.join("client", file), path.join(DIST, "sdk", path.basename(file)));
-}
+// The wallet for other sites' pages and for servers (the wallet SDK), which
+// the server lets any origin read: the wasm-bindgen pair as built, in a
+// directory of sdk/ named by its content, kept by its readers for good, and
+// sdk/manifest.json, which names that pair and carries this network's
+// description. The manifest is the one name that stays the same, so whoever
+// reads it loads a glue and a wasm of one build, whatever is deployed between
+// its requests. The wasm follows below.
+const sdkGlue = fs.readFileSync("client/pkg/glass_wallet.js");
+const sdkPair = crypto.createHash("sha256").update(sdkGlue).update(fs.readFileSync("client/pkg/glass_wallet_bg.wasm")).digest("hex").slice(0, 16);
+fs.mkdirSync(path.join(DIST, "sdk", sdkPair), { recursive: true });
+fs.writeFileSync(path.join(DIST, "sdk", sdkPair, "glass_wallet.js"), sdkGlue);
+fs.writeFileSync(path.join(DIST, "sdk", "manifest.json"), JSON.stringify({
+  glue: `${sdkPair}/glass_wallet.js`,
+  wasm: `${sdkPair}/glass_wallet_bg.wasm`,
+  network: JSON.parse(fs.readFileSync("client/network.json", "utf8")),
+}));
 fs.cpSync("client/images", path.join(DIST, "images"), { recursive: true });
 fs.cpSync("client/fonts", path.join(DIST, "fonts"), { recursive: true });
 
@@ -194,7 +203,7 @@ for (const file of fs.readdirSync(DIST, { recursive: true })) {
 }
 // sdk/'s wasm is the app's own, compressed once above under its hashed name.
 for (const suffix of ["", ".br", ".gz"]) {
-  fs.copyFileSync(path.join(DIST, wasm) + suffix, path.join(DIST, "sdk", "glass_wallet_bg.wasm") + suffix);
+  fs.copyFileSync(path.join(DIST, wasm) + suffix, path.join(DIST, "sdk", sdkPair, "glass_wallet_bg.wasm") + suffix);
 }
 
 for (const file of fs.readdirSync(ASSETS)) {

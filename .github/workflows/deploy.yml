@@ -298,7 +298,7 @@ jobs:
           scp -F "$RUNNER_TEMP/deploy-ssh/config" \
             target/release/glass deploy/glass_coins.toml deploy/glasscoins-node.service deploy/glasscoins-faucet.service node.env faucet.env app.env \
             deploy/glasscoins-prune deploy/glasscoins-prune.service deploy/glasscoins-prune.timer deploy/install-node.sh \
-            app.tar.gz deploy/glasscoins-app.service deploy/glasscoins-ip-intel.service deploy/glasscoins-ip-intel.timer deploy/caddy.service deploy/Caddyfile deploy/caddy-transaction.sh deploy/recover-l2-caddy.sh \
+            app.tar.gz deploy/keep-sdk-builds.sh deploy/glasscoins-app.service deploy/glasscoins-ip-intel.service deploy/glasscoins-ip-intel.timer deploy/caddy.service deploy/Caddyfile deploy/caddy-transaction.sh deploy/recover-l2-caddy.sh \
             "deploy:$stage/"
 
       # deploy/install-node.sh installs the binary, the config (with the
@@ -360,8 +360,13 @@ jobs:
               install -d -m 755 /etc/glasscoins
               install -m 600 "$stage/app.env" /etc/glasscoins/app.env
             fi
+            # The wallet module's earlier builds stay beside the new one
+            # (dist/sdk/<hash>/): whoever read the manifest before this
+            # deploy still finds the pair it named.
+            sh "$stage/keep-sdk-builds.sh" save /opt/glasscoins/app "$stage/sdk-builds"
             rm -rf /opt/glasscoins/app/*
             tar xzf "$stage/app.tar.gz" -C /opt/glasscoins/app
+            sh "$stage/keep-sdk-builds.sh" restore /opt/glasscoins/app "$stage/sdk-builds"
             chown -R glasscoins:glasscoins /opt/glasscoins/app
             install -m 644 "$stage/glasscoins-app.service" /etc/systemd/system/glasscoins-app.service
             install -m 644 "$stage/glasscoins-ip-intel.service" /etc/systemd/system/glasscoins-ip-intel.service

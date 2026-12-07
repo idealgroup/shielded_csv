@@ -383,8 +383,9 @@ const report = createReportHandler({
   dailyTotal: limit("REPORT_DAILY_TOTAL", 100, 0),
 });
 
-// Static file serving: hashed files under assets/ are cached for good,
-// everything else is revalidated. A file's .br or .gz sibling (written by the
+// Static file serving: hashed files under assets/, and the wallet module's
+// under a directory of sdk/ named by their content, are cached for good;
+// everything else, sdk/manifest.json included, is revalidated. A file's .br or .gz sibling (written by the
 // build) is sent instead when the browser accepts it.
 function serveStatic(req, res, filePath) {
   const ext = path.extname(filePath);
@@ -402,7 +403,9 @@ function serveStatic(req, res, filePath) {
   const stat = fs.statSync(filePath);
   const headers = {
     "Content-Type": types[ext] || "application/octet-stream",
-    "Cache-Control": filePath.startsWith(ASSETS_ROOT + path.sep) ? "public, max-age=31536000, immutable" : "no-cache",
+    "Cache-Control": filePath.startsWith(ASSETS_ROOT + path.sep) || (filePath.startsWith(SDK_ROOT + path.sep) && path.dirname(filePath) !== SDK_ROOT)
+      ? "public, max-age=31536000, immutable"
+      : "no-cache",
     Vary: "Accept-Encoding",
     // No site may frame the wallet, to trick taps into it; the pages carry
     // their script policy themselves (build.mjs).
@@ -414,8 +417,8 @@ function serveStatic(req, res, filePath) {
     // The page scans QR codes with the camera and uses nothing else of the device.
     "Permissions-Policy": "camera=(self), microphone=(), geolocation=(), payment=(), usb=()",
   };
-  // The wallet module and network description other sites' pages load
-  // (build.mjs): public files, for any origin to read.
+  // The wallet module and its manifest, which other sites' pages and servers
+  // load (build.mjs): public files, for any origin to read.
   if (filePath.startsWith(SDK_ROOT + path.sep)) headers["Access-Control-Allow-Origin"] = "*";
   let body = filePath;
   const accepted = req.headers["accept-encoding"] || "";
