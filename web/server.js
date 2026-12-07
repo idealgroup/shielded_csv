@@ -25,6 +25,7 @@ const PORT = process.env.PORT || 3000;
 // The built app (npm run build).
 const STATIC_ROOT = path.join(process.cwd(), "dist");
 const ASSETS_ROOT = path.join(STATIC_ROOT, "assets");
+const SDK_ROOT = path.join(STATIC_ROOT, "sdk");
 // HTTPS when key.pem/cert.pem exist, plain HTTP otherwise (local development
 // on localhost, which browsers treat as a secure context).
 const keyPath = path.join(process.cwd(), "key.pem");
@@ -413,6 +414,9 @@ function serveStatic(req, res, filePath) {
     // The page scans QR codes with the camera and uses nothing else of the device.
     "Permissions-Policy": "camera=(self), microphone=(), geolocation=(), payment=(), usb=()",
   };
+  // The wallet module and network description other sites' pages load
+  // (build.mjs): public files, for any origin to read.
+  if (filePath.startsWith(SDK_ROOT + path.sep)) headers["Access-Control-Allow-Origin"] = "*";
   let body = filePath;
   const accepted = req.headers["accept-encoding"] || "";
   for (const [encoding, suffix] of [["br", ".br"], ["gzip", ".gz"]]) {

@@ -648,6 +648,10 @@ npm run build
 
 Rebuild after changing the wallet crates, `client/` or `client/network.json`; the output (`dist/`) is not committed.
 
+## The wallet for other sites
+
+The build also copies the wasm-bindgen package and the network description to `dist/sdk/` under fixed names: `glass_wallet.js`, `glass_wallet_bg.wasm` and `network.json`. The server sends these three with `Access-Control-Allow-Origin: *` and revalidated on every load (`no-cache`), so a page on another origin can import the wallet from here and gets the build this network runs; the app's own copies under `assets/` stay hashed and same-origin. A wallet opened that way lives in that page's own origin's storage, never this one's. What is served is the module alone, without what `client/src/client-wallet.js` adds for this app: a page that loads it keeps one tab at a time on a keyfile itself (the app's Web Lock, `wallet-lock.js`), since two tabs each holding the wallet would save over each other, and runs its own background cycle (`wallet-driver.js`). A deploy replaces the glue and the wasm together, so a page that fetched one before it and the other after fails to load the wallet until it is reloaded. On main, the redirect from the site's former address carries the same header for `/sdk/`, since a cross-origin load follows a redirect only if it may read it.
+
 ## Run
 
 From the repository root, start a node, then the server in a second terminal:

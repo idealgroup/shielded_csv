@@ -175,6 +175,13 @@ if (process.env.WALLET_TEST_GUIDE === "1") {
 for (const file of ["manifest.json", "network.json"]) {
   fs.copyFileSync(path.join("client", file), path.join(DIST, file));
 }
+// The wallet for other sites' pages (the wallet SDK): the wasm-bindgen
+// package as built, and this network's description, under fixed names in
+// sdk/, which the server lets any origin read. The wasm follows below.
+fs.mkdirSync(path.join(DIST, "sdk"));
+for (const file of ["pkg/glass_wallet.js", "network.json"]) {
+  fs.copyFileSync(path.join("client", file), path.join(DIST, "sdk", path.basename(file)));
+}
 fs.cpSync("client/images", path.join(DIST, "images"), { recursive: true });
 fs.cpSync("client/fonts", path.join(DIST, "fonts"), { recursive: true });
 
@@ -184,6 +191,10 @@ for (const file of fs.readdirSync(DIST, { recursive: true })) {
   const content = fs.readFileSync(full);
   fs.writeFileSync(full + ".br", zlib.brotliCompressSync(content, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 } }));
   fs.writeFileSync(full + ".gz", zlib.gzipSync(content, { level: 9 }));
+}
+// sdk/'s wasm is the app's own, compressed once above under its hashed name.
+for (const suffix of ["", ".br", ".gz"]) {
+  fs.copyFileSync(path.join(DIST, wasm) + suffix, path.join(DIST, "sdk", "glass_wallet_bg.wasm") + suffix);
 }
 
 for (const file of fs.readdirSync(ASSETS)) {

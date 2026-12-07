@@ -191,8 +191,11 @@ jobs:
           # a link or a bookmark to it would otherwise find an empty page.
           # A wallet saved in the browser under that address does not come
           # along (storage is per origin); its words restore it at the new one.
+          # Another site's page that loads the wallet SDK's files (sdk/) by
+          # the former address follows the redirect only if it, too, may be
+          # read from any origin.
           if [ -n "$FORMER_HOST" ] && [ "$FORMER_HOST" != "$HOST" ]; then
-            printf '\n# The address this site had before %s: everything goes on to it.\nhttps://%s {\n\ttls {\n\t\tissuer acme {\n\t\t\tprofile shortlived\n\t\t}\n\t}\n\tredir https://%s{uri} permanent\n}\n' \
+            printf '\n# The address this site had before %s: everything goes on to it.\nhttps://%s {\n\ttls {\n\t\tissuer acme {\n\t\t\tprofile shortlived\n\t\t}\n\t}\n\theader /sdk/* Access-Control-Allow-Origin *\n\tredir https://%s{uri} permanent\n}\n' \
               "$HOST" "$FORMER_HOST" "$HOST" >> ../deploy/Caddyfile
           fi
           tail -n 12 ../deploy/Caddyfile
