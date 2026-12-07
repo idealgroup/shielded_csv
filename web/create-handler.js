@@ -268,8 +268,11 @@ export function createAdmissionHandler({ welcomeEnabled, solvedOnce, welcome, cr
     // initial request admitted meanwhile shares that result here, so the
     // listener is asked once for it.
     if (admitted()) return replay();
+    // The level asked of this client now, before this admission counts: the
+    // faucet pays the welcomes asked the lowest first.
+    const asked = required(keys, retry, now());
     add(keys, 1, now());
-    const result = welcome(body?.request);
+    const result = welcome(body?.request, asked);
     if (requestKey && requests.map.size < MAX_REQUESTS) requests.map.set(requestKey, result);
     const { queued, recovery, ...answer } = await result;
     // The backlog is read from a new welcome's answer only: a recovery

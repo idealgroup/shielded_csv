@@ -4792,7 +4792,13 @@ it lets be made: `POST /welcome` with the wallet's payment request, on a
 listener of its own that binds only a loopback address (the faucet refuses to
 start otherwise), apart from the public API a proxy serves. The faucet checks
 the request as a claim's (this network, its own courier, no other amount) and
-queues it. Welcomes are keyed by the request's mailbox `H_addr(Q, b)`. A retry
+queues it. The server sends the proof-of-work level its captcha asked for the
+wallet (`level`, 0 for a free one), and the queue is paid lowest level first,
+levels 1 to 3 counting as one, and in the order they came among those. The
+level is all the faucet is told of a client, and it is kept only with the
+queue entry, in memory. A farm spread over many addresses is asked the same
+levels as new users, so the order holds back a client making many wallets
+from few addresses and no other. Welcomes are keyed by the request's mailbox `H_addr(Q, b)`. A retry
 for a mailbox already queued is accepted without another entry; a retry for
 a mailbox in persisted sent history is accepted without
 another payment (a previous claim's payout also counts), and schedules re-delivery

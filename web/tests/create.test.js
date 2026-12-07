@@ -18,14 +18,15 @@ const SMALL = 8;
 
 // The app server over a stub faucet listener, which answers like the real
 // one: a new payout for a request it has not seen, a pending one after, and
-// its backlog as `queued` (`backlog`, else the welcomes it has taken).
+// its backlog as `queued` (`backlog`, else the welcomes it has taken). It
+// keeps the level each was sent with.
 async function app(t, listener = true, env = {}) {
   let failNext = false, posts = 0, backlog = null;
-  const seen = new Set();
+  const seen = new Set(), levels = [];
   const faucet = http.createServer(async (req, res) => {
     let body = ""; for await (const chunk of req) body += chunk;
-    const { request } = JSON.parse(body);
-    posts++;
+    const { request, level } = JSON.parse(body);
+    posts++; levels.push(level);
     if (failNext) { failNext = false; res.writeHead(503); return res.end(); }
     const status = seen.has(request) ? "pending" : "new";
     seen.add(request);
@@ -57,6 +58,7 @@ async function app(t, listener = true, env = {}) {
   };
   return {
     posts: () => posts,
+    levels: () => levels,
     fail: () => { failNext = true; },
     backlog: (queued) => { backlog = queued; },
     create: (request, extra, from) => post("/create", request, extra, from),
@@ -127,6 +129,7 @@ test("server: one client's welcomes cost doubling work and are never refused", a
     assert.equal((await server.create(`w${level}`, { challenge, solution })).welcome, true);
   }
   assert.equal(server.posts(), 8);
+  assert.deepEqual(server.levels(), [0, 1, 2, 3, 4, 5, 6, 7], "the faucet is sent each welcome's level");
 });
 
 test("server: a solution made for a level since passed gets a new challenge", async t => {
@@ -276,6 +279,32 @@ test("server: two verified solutions for one request ask the listener once", asy
   const answers = await Promise.all(calls);
   assert.ok(answers.every(answer => answer.welcome === true && answer.payment_status === "new"));
   assert.equal(submissions(), 1);
+});
+
+test("server: the faucet is told the level asked, not the level solved", async () => {
+  const told = [];
+  const create = createAdmissionHandler({
+    welcomeEnabled: true, solvedOnce: async () => true,
+    welcome: async (request, level) => { told.push(level); return { welcome: true, payment_status: "new" }; },
+    createChallenge: async level => ({ parameters: { data: { level } } }), now: () => 0,
+    intel: address => ({ flagged: address === "203.0.113.9", asn: 64500 }),
+  });
+  const ask = async (request, extra, address, retry = false) => {
+    const req = Readable.from([JSON.stringify({ request, ...extra })]);
+    req.headers = { "content-type": "application/json" };
+    req.socket = { remoteAddress: address };
+    const res = { writeHead() {}, end(body) { this.body = JSON.parse(body); } };
+    await create(req, res, retry);
+    return res.body;
+  };
+  // A first welcome is asked nothing, whatever solution comes with it.
+  assert.equal((await ask("a", atLevel(5), "192.0.2.1")).welcome, true);
+  assert.equal((await ask("b", atLevel(4), "192.0.2.1")).welcome, true);
+  assert.equal((await ask("c", atLevel(2), "192.0.2.1")).welcome, true);
+  // A retry is never free, and a flagged address never under its floor.
+  assert.equal((await ask("d", atLevel(1), "198.51.100.1", true)).welcome, true);
+  assert.equal((await ask("e", atLevel(FLAGGED_LEVEL), "203.0.113.9")).welcome, true);
+  assert.deepEqual(told, [0, 1, 2, 1, FLAGGED_LEVEL]);
 });
 
 test("server: a recovery's answer does not clear the faucet backlog", async () => {

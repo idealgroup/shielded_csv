@@ -59,17 +59,20 @@
 //! app's server on the same host (web/server.js) and nothing public:
 //!
 //! ```text
-//! POST /welcome { request }           202 once queued, to be paid welcome_amount
+//! POST /welcome { request, level }    202 once queued, to be paid welcome_amount
 //! POST /welcome-status { request }    exact existing payout identities; read-only
 //! ```
 //!
 //! The server asks only for a wallet its captcha let be made; the faucet
-//! cannot tell who made it. With `[faucet] welcome_budget`, welcomes are
+//! cannot tell who made it, and is told only the proof-of-work level the
+//! captcha asked for it. With `[faucet] welcome_budget`, welcomes are
 //! paid from that much and no more, released evenly over the campaign's
 //! days, so they cannot eat into what claims are owed. It pays at most one welcome per recipient
 //! address (a previous claim's payout to that address also counts), and bounds
 //! the queue's length. Welcomes are paid in batches, many payees on one sigil, each
-//! time no payout is landing and no claim is waiting.
+//! time no payout is landing and no claim is waiting, those asked the lowest
+//! level first, levels 1 to 3 counting as one, and in the order they came
+//! among those.
 
 pub mod tokens;
 
@@ -567,7 +570,9 @@ pub struct WelcomeTargets {
 /// at once and a retry crossing it sees one or the other.
 #[derive(Default)]
 struct Welcomes {
-    queue: VecDeque<PaymentRequest>,
+    /// Each with its [`welcome_rank`], the lowest first, and in the order
+    /// they came within one.
+    queue: VecDeque<(u8, PaymentRequest)>,
     queued: HashSet<MailboxDigest>,
     paid: HashSet<MailboxDigest>,
     /// All sent coin identities per paid address, rebuilt from saved history.
@@ -584,7 +589,26 @@ struct Welcomes {
     recovery_progress: HashMap<MailboxDigest, RecoveryProgress>,
 }
 
+/// What a welcome is paid by, the lowest first: the proof-of-work level the
+/// app's server asked for it (`web/create-handler.js`), with levels 1 to 3
+/// counted as one.
+fn welcome_rank(level: u8) -> u8 {
+    match level {
+        1..=3 => 1,
+        level => level,
+    }
+}
+
 impl Welcomes {
+    /// Queue `request`, asked `level`, behind every welcome of its rank or
+    /// a lower one.
+    fn enqueue(&mut self, request: PaymentRequest, level: u8) {
+        let rank = welcome_rank(level);
+        let at = self.queue.partition_point(|(queued, _)| *queued <= rank);
+        self.queued.insert(request.mailbox().0);
+        self.queue.insert(at, (rank, request));
+    }
+
     fn targets(&self, address: MailboxDigest) -> WelcomeTargets {
         let coins = self.payment_coins.get(&address);
         let payment_coins = if coins.is_some_and(|coins| coins.len() > MAX_PAYMENT_COINS) {
@@ -851,6 +875,10 @@ struct CallbackQuery {
 #[derive(Deserialize)]
 struct WelcomeBody {
     request: String,
+    /// The proof-of-work level the app's server asked for this welcome; 0
+    /// when it says none.
+    #[serde(default)]
+    level: u8,
 }
 
 #[derive(Serialize)]
@@ -2010,13 +2038,14 @@ impl Faucet {
     /// proofs, including delivered ones that may have expired at the courier.
     /// Sent history persists the payment decision across restarts.
     /// Never waits for the wallet: a payout under way does not delay it.
+    /// Queued at level 0; [`Self::queue_welcome_receipt`] takes the level.
     pub fn queue_welcome(&self, request: &str) -> Result<usize, Unwelcome> {
         self.queue_welcome_status(request).map(|(queued, _)| queued)
     }
 
     /// Admission status describes sender state, never recipient receipt.
     pub fn queue_welcome_status(&self, request: &str) -> Result<(usize, WelcomeStatus), Unwelcome> {
-        self.queue_welcome_receipt(request)
+        self.queue_welcome_receipt(request, 0)
             .map(|receipt| (receipt.queued, receipt.payment_status))
     }
 
@@ -2031,8 +2060,15 @@ impl Faucet {
     }
 
     /// Snapshot recovery targets under the admission lock, without waiting
-    /// for the wallet or disclosing any other recipient's payouts.
-    pub fn queue_welcome_receipt(&self, request: &str) -> Result<WelcomeReceipt, Unwelcome> {
+    /// for the wallet or disclosing any other recipient's payouts. `level`
+    /// is the proof-of-work level the app's server asked for the welcome: a
+    /// new one is paid after those asked a lower level, levels 1 to 3
+    /// counting as one. One already queued keeps its place.
+    pub fn queue_welcome_receipt(
+        &self,
+        request: &str,
+        level: u8,
+    ) -> Result<WelcomeReceipt, Unwelcome> {
         let request = self
             .payable(request, self.welcome_amount)
             .ok_or(Unwelcome::Request)?;
@@ -2077,8 +2113,7 @@ impl Faucet {
         if self.balance.load(Ordering::Relaxed) < reserved {
             return Err(Unwelcome::Empty);
         }
-        welcomes.queued.insert(request.mailbox().0);
-        welcomes.queue.push_back(request);
+        welcomes.enqueue(request, level);
         let queued = welcomes.queue.len();
         let receipt = WelcomeReceipt {
             queued,
@@ -2112,7 +2147,7 @@ impl Faucet {
                 ..
             } = &mut *guard;
             // A claim may have paid a payee since it was queued.
-            queue.retain(|to| !paid.contains(&to.mailbox().0));
+            queue.retain(|(_, to)| !paid.contains(&to.mailbox().0));
             queued.retain(|address| !paid.contains(address));
             if affordable == 0 && !queue.is_empty() {
                 eprintln!(
@@ -2125,7 +2160,7 @@ impl Faucet {
             queue
                 .iter()
                 .take(WELCOME_BATCH.min(affordable))
-                .map(|to| Recipient {
+                .map(|(_, to)| Recipient {
                     to: to.clone(),
                     amount: Some(self.welcome_amount),
                     destination: None,
@@ -2143,6 +2178,9 @@ impl Faucet {
             return;
         }
         let count = recipients.len();
+        // By mailbox: a welcome of a lower rank queued while these are paid
+        // goes ahead of them, so they are then no longer the queue's front.
+        let payees: HashSet<_> = recipients.iter().map(|r| r.to.mailbox().0).collect();
         // Counted against the budget, and written out, before anything is
         // paid: a payout made and not counted would let a restart pay the
         // budget twice, so a count that cannot be written pays nothing.
@@ -2158,10 +2196,10 @@ impl Faucet {
         let result = wallet.pay_deferred(recipients).await;
         {
             let mut welcomes = self.welcomes.lock().unwrap();
-            for _ in 0..count {
-                let to = welcomes.queue.pop_front().unwrap();
-                welcomes.queued.remove(&to.mailbox().0);
-            }
+            welcomes
+                .queue
+                .retain(|(_, to)| !payees.contains(&to.mailbox().0));
+            welcomes.queued.retain(|address| !payees.contains(address));
             welcomes.record_paid(&wallet, made);
             self.note_balance(&wallet);
         }
@@ -2619,7 +2657,7 @@ async fn names_login(
 
 /// Queue a welcome for the wallet app's server.
 async fn welcome(State(faucet): State<Arc<Faucet>>, Json(body): Json<WelcomeBody>) -> Response {
-    let (status, error) = match faucet.queue_welcome_receipt(&body.request) {
+    let (status, error) = match faucet.queue_welcome_receipt(&body.request, body.level) {
         Ok(receipt) => {
             return (StatusCode::ACCEPTED, Json(receipt)).into_response();
         }
@@ -3093,6 +3131,31 @@ mod tests {
     }
 
     #[test]
+    fn welcomes_queue_lowest_level_first_with_levels_1_to_3_as_one() {
+        use glass_core::resource::id::{MailboxOpening, PrivateKey};
+        use rand::SeedableRng;
+        let key = PrivateKey::random(&mut rand::rngs::StdRng::seed_from_u64(7)).derive_pubkey();
+        let mut welcomes = Welcomes::default();
+        // Each welcome's binding says when it came.
+        for (came, level) in [10, 3, 0, 5, 1, 4, 2, 0, 3].into_iter().enumerate() {
+            let opening = MailboxOpening {
+                key,
+                binding: [came as u8; 32],
+            };
+            let request = PaymentRequest::new(Chain::Local, NetworkId([0; 32]), opening, [0; 16]);
+            welcomes.enqueue(request, level);
+        }
+        let came: Vec<_> = welcomes
+            .queue
+            .iter()
+            .map(|(_, to)| to.opening.binding[0])
+            .collect();
+        // Level 0, then 1 to 3 in the order they came, then 4, 5 and 10.
+        assert_eq!(came, [2, 7, 1, 4, 6, 8, 5, 3, 0]);
+        assert_eq!(welcomes.queued.len(), 9);
+    }
+
+    #[test]
     fn oversized_recovery_target_sets_are_omitted_instead_of_truncated() {
         let address = [7u8; 32];
         let mut welcomes = Welcomes::default();
@@ -3250,9 +3313,9 @@ mod tests {
 
     /// A faucet in a fresh data directory (`dir`, removed by the caller)
     /// whose wallet has paid one welcome request, its coin not yet final.
-    async fn paid_welcome(dir: &std::path::Path) -> (Faucet, PaymentRequest) {
+    /// A faucet on a network no service answers, holding one welcome.
+    async fn offline_faucet(dir: &std::path::Path) -> (Faucet, Network) {
         use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
-        use glass_wallet::storage::MemoryStorage;
         let _ = std::fs::remove_dir_all(dir);
         let network = Network {
             publisher: "http://127.0.0.1:1".into(),
@@ -3283,6 +3346,12 @@ mod tests {
         // the faucet's, which a genesis deposit funds.
         faucet.wallet.lock().await.mint(Value(5)).await.unwrap();
         faucet.balance.store(5, Ordering::SeqCst);
+        (faucet, network)
+    }
+
+    async fn paid_welcome(dir: &std::path::Path) -> (Faucet, PaymentRequest) {
+        use glass_wallet::storage::MemoryStorage;
+        let (faucet, network) = offline_faucet(dir).await;
         let (mut recipient, _) = WalletService::create(
             network,
             ReqwestTransport::shared(),
@@ -3301,6 +3370,45 @@ mod tests {
             faucet.welcomes.lock().unwrap().record_paid(&wallet, 0);
         }
         (faucet, request)
+    }
+
+    #[tokio::test]
+    async fn the_welcome_asked_the_lowest_level_is_paid_first() {
+        use glass_wallet::storage::MemoryStorage;
+        let dir = std::env::temp_dir().join(format!("glass-welcome-level-{}", std::process::id()));
+        let (faucet, network) = offline_faucet(&dir).await;
+        // Its wallet holds one welcome, so a batch pays one; three may queue.
+        faucet.balance.store(15, Ordering::SeqCst);
+        let (mut recipient, _) = WalletService::create(
+            network,
+            ReqwestTransport::shared(),
+            Box::new(MemoryStorage::new()),
+        )
+        .await
+        .unwrap();
+        let mut mailboxes = Vec::new();
+        for level in [5, 2, 0] {
+            let request = recipient.new_request(None, None).await.unwrap();
+            mailboxes.push(request.mailbox().0);
+            faucet
+                .queue_welcome_receipt(&request.encode().unwrap(), level)
+                .unwrap();
+        }
+        // The payout is made, though no publisher takes its sigil.
+        faucet.pay_welcomes().await;
+        {
+            let welcomes = faucet.welcomes.lock().unwrap();
+            assert_eq!(welcomes.paid, HashSet::from([mailboxes[2]]));
+            let left: Vec<_> = welcomes
+                .queue
+                .iter()
+                .map(|(_, to)| to.mailbox().0)
+                .collect();
+            assert_eq!(left, [mailboxes[1], mailboxes[0]]);
+            assert_eq!(welcomes.queued, HashSet::from([mailboxes[0], mailboxes[1]]));
+        }
+        drop(faucet);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
