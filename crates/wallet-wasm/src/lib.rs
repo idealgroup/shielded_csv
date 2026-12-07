@@ -1,7 +1,8 @@
 //! The browser wallet: [`GlassWallet`] wraps a
 //! [`WalletService`](glass_wallet::WalletService) for JavaScript. Methods
 //! return plain objects (hex strings, numbers); the keyfile lives in the
-//! page's `localStorage`.
+//! page's `localStorage`, or in the storage a host without one gives
+//! (`GlassWallet.use_storage`, for Node.js or a worker).
 //!
 //! ```js
 //! const wallet = await GlassWallet.open(network);   // or .create
@@ -96,42 +97,144 @@ use glass_wallet::transport::{
 use glass_wallet::withdrawal_tokens;
 use glass_wallet::{Direction, Network, Status, Transfer, WalletService};
 
-/// The keyfile in the page's `localStorage`, hex under [`KEYFILE_KEY`].
-struct BrowserStorage;
-
-const KEYFILE_KEY: &str = "glass_wallet_keyfile";
-
-fn local_storage() -> Result<web_sys::Storage, StorageError> {
-    web_sys::window()
-        .and_then(|window| window.local_storage().ok().flatten())
-        .ok_or_else(|| "localStorage is not available".into())
+#[wasm_bindgen]
+extern "C" {
+    /// A storage as the wallet calls it: the page's `localStorage`, or what
+    /// its host gave in its place ([`GlassWallet::use_storage`]). What each
+    /// call returns is read here, since a host's may be anything.
+    #[derive(Clone)]
+    type KeyValueStorage;
+    #[wasm_bindgen(method, catch, js_name = getItem)]
+    fn get_item(this: &KeyValueStorage, key: &str) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, catch, js_name = setItem)]
+    fn set_item(this: &KeyValueStorage, key: &str, value: &str) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(method, catch, js_name = removeItem)]
+    fn remove_item(this: &KeyValueStorage, key: &str) -> Result<JsValue, JsValue>;
 }
 
-impl BrowserStorage {
-    fn load_sync() -> Result<Option<Vec<u8>>, StorageError> {
-        local_storage()?
-            .get_item(KEYFILE_KEY)
-            .map_err(js_error)?
+thread_local! {
+    /// The storage the host gave in place of the page's `localStorage`.
+    static HOST_STORAGE: RefCell<Option<KeyValueStorage>> = const { RefCell::new(None) };
+}
+
+/// Where keyfiles are kept. A wallet holds the one it was opened in for
+/// its life, so a host that names another storage later never has an open
+/// wallet saved into it, over the wallet kept there.
+#[derive(Clone)]
+struct Store {
+    storage: KeyValueStorage,
+    /// Whether the host gave it, for error messages.
+    host: bool,
+}
+
+impl Store {
+    /// The storage in use now: the host's if it gave one, else the page's
+    /// `localStorage`.
+    fn current() -> Result<Self, StorageError> {
+        if let Some(storage) = HOST_STORAGE.with(|storage| storage.borrow().clone()) {
+            return Ok(Self {
+                storage,
+                host: true,
+            });
+        }
+        web_sys::window()
+            .and_then(|window| window.local_storage().ok().flatten())
+            .map(|storage| Self {
+                storage: storage.unchecked_into(),
+                host: false,
+            })
+            .ok_or_else(|| "localStorage is not available".into())
+    }
+
+    fn get(&self, key: &str) -> Result<Option<String>, StorageError> {
+        let value = self.storage.get_item(key).map_err(js_error)?;
+        if value.is_null() || value.is_undefined() {
+            return Ok(None);
+        }
+        // A promise, say: a storage that answers later cannot be read here.
+        value
+            .as_string()
+            .map(Some)
+            .ok_or_else(|| "the storage's getItem must return a string or null".into())
+    }
+
+    fn set(&self, key: &str, value: &str) -> Result<(), StorageError> {
+        done(
+            self.storage.set_item(key, value).map_err(js_error)?,
+            "setItem",
+        )
+    }
+
+    fn remove(&self, key: &str) -> Result<(), StorageError> {
+        done(
+            self.storage.remove_item(key).map_err(js_error)?,
+            "removeItem",
+        )
+    }
+
+    /// The keyfile under `key`, hex in the storage.
+    fn keyfile(&self, key: &str) -> Result<Option<Vec<u8>>, StorageError> {
+        self.get(key)?
             .map(|hex| hex::decode(hex).map_err(|_| "the stored keyfile is not hex".into()))
             .transpose()
     }
 
-    fn save_sync(bytes: &[u8]) -> Result<(), StorageError> {
-        local_storage()?
-            .set_item(KEYFILE_KEY, &hex::encode(bytes))
-            .map_err(js_error)
+    /// What error messages call the entry under `key`.
+    fn describe(&self, key: &str) -> String {
+        if self.host {
+            format!("storage[{key}]")
+        } else {
+            format!("localStorage[{key}]")
+        }
+    }
+}
+
+/// A storage call has to be finished when it returns. One that returns a
+/// promise would save, or fail to, later and unseen, after the wallet had
+/// gone on as if its state were kept.
+fn done(returned: JsValue, call: &str) -> Result<(), StorageError> {
+    let later =
+        js_sys::Reflect::get(&returned, &"then".into()).is_ok_and(|then| then.is_function());
+    if later {
+        return Err(format!(
+            "the storage's {call} returned a promise: it must be done by the time it returns"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// The wallet's keyfile, hex under [`KEYFILE_KEY`] of the storage it was
+/// opened in.
+#[derive(Clone)]
+struct BrowserStorage(Store);
+
+const KEYFILE_KEY: &str = "glass_wallet_keyfile";
+
+impl BrowserStorage {
+    /// In the storage in use now ([`Store::current`]).
+    fn current() -> Result<Self, StorageError> {
+        Store::current().map(Self)
     }
 
-    fn clear() -> Result<(), StorageError> {
-        local_storage()?.remove_item(KEYFILE_KEY).map_err(js_error)
+    fn load_sync(&self) -> Result<Option<Vec<u8>>, StorageError> {
+        self.0.keyfile(KEYFILE_KEY)
+    }
+
+    fn save_sync(&self, bytes: &[u8]) -> Result<(), StorageError> {
+        self.0.set(KEYFILE_KEY, &hex::encode(bytes))
+    }
+
+    fn clear(&self) -> Result<(), StorageError> {
+        self.0.remove(KEYFILE_KEY)
     }
 
     /// Save `bytes` over the stored wallet, which must be one this version
     /// cannot read unless `replace` says it may go (the unused wallet the web
     /// app made ahead): any other may hold coins and pending state.
-    fn replace_sync(bytes: &[u8], replace: bool) -> Result<(), StorageError> {
-        Self::may_replace(replace)?;
-        Self::save_sync(bytes)
+    fn replace_sync(&self, bytes: &[u8], replace: bool) -> Result<(), StorageError> {
+        self.may_replace(replace)?;
+        self.save_sync(bytes)
     }
 
     /// Whether a wallet may be stored over the one here: only over one this
@@ -140,11 +243,11 @@ impl BrowserStorage {
     /// A stored entry that cannot be read is not taken for none: the read's
     /// error is returned, and nothing is replaced. Only an entry that was
     /// read and found absent, or not a keyfile this version reads, may go.
-    fn may_replace(replace: bool) -> Result<(), StorageError> {
+    fn may_replace(&self, replace: bool) -> Result<(), StorageError> {
         if replace {
             return Ok(());
         }
-        let Some(stored) = local_storage()?.get_item(KEYFILE_KEY).map_err(js_error)? else {
+        let Some(stored) = self.0.get(KEYFILE_KEY)? else {
             return Ok(());
         };
         let readable = hex::decode(stored)
@@ -158,59 +261,52 @@ impl BrowserStorage {
 
 impl Storage for BrowserStorage {
     fn load(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>, StorageError>> {
-        Box::pin(async { Self::load_sync() })
+        Box::pin(async { self.load_sync() })
     }
 
     fn save<'a>(&'a self, bytes: &'a [u8]) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move { Self::save_sync(bytes) })
+        Box::pin(async move { self.save_sync(bytes) })
     }
 
     fn describe(&self) -> String {
-        format!("localStorage[{KEYFILE_KEY}]")
+        self.0.describe(KEYFILE_KEY)
     }
 }
 
-/// A gift account's keyfile in the page's `localStorage`, hex under
-/// `glass_gift_<address>`, kept until the destination wallet credits the
-/// sweep coin so an interrupted sweep resumes from the same signed state.
-struct GiftStorage(String);
+/// A gift account's keyfile, hex under `glass_gift_<address>` of the storage
+/// in use when its sweep was begun, kept until the destination wallet
+/// credits the sweep coin so an interrupted sweep resumes from the same
+/// signed state.
+#[derive(Clone)]
+struct GiftStorage {
+    store: Store,
+    key: String,
+}
 
 impl GiftStorage {
-    fn new(gift: &Gift) -> Self {
-        Self(format!(
-            "glass_gift_{}",
-            hex::encode(gift.address.to_bytes())
-        ))
+    fn new(gift: &Gift) -> Result<Self, StorageError> {
+        Ok(Self {
+            store: Store::current()?,
+            key: format!("glass_gift_{}", hex::encode(gift.address.to_bytes())),
+        })
     }
 
     fn clear(&self) {
-        if let Ok(storage) = local_storage() {
-            let _ = storage.remove_item(&self.0);
-        }
+        let _ = self.store.remove(&self.key);
     }
 }
 
 impl Storage for GiftStorage {
     fn load(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>, StorageError>> {
-        Box::pin(async {
-            local_storage()?
-                .get_item(&self.0)
-                .map_err(js_error)?
-                .map(|hex| hex::decode(hex).map_err(|_| "the stored keyfile is not hex".into()))
-                .transpose()
-        })
+        Box::pin(async { self.store.keyfile(&self.key) })
     }
 
     fn save<'a>(&'a self, bytes: &'a [u8]) -> BoxFuture<'a, Result<(), StorageError>> {
-        Box::pin(async move {
-            local_storage()?
-                .set_item(&self.0, &hex::encode(bytes))
-                .map_err(js_error)
-        })
+        Box::pin(async move { self.store.set(&self.key, &hex::encode(bytes)) })
     }
 
     fn describe(&self) -> String {
-        format!("localStorage[{}]", self.0)
+        self.store.describe(&self.key)
     }
 }
 
@@ -1146,14 +1242,17 @@ pub struct GlassWallet {
     handle: Rc<()>,
     service: Rc<RefCell<WalletService>>,
     turn: Rc<Mutex<()>>,
+    /// The storage the wallet was opened in, which its service saves to.
+    storage: BrowserStorage,
 }
 
 impl GlassWallet {
-    fn new(service: WalletService) -> Self {
+    fn new(service: WalletService, storage: BrowserStorage) -> Self {
         GlassWallet {
             handle: Rc::new(()),
             service: Rc::new(RefCell::new(service)),
             turn: Rc::default(),
+            storage,
         }
     }
 
@@ -1171,6 +1270,7 @@ impl GlassWallet {
         Shared {
             service: self.service.clone(),
             turn: self.turn.clone(),
+            storage: self.storage.clone(),
         }
     }
 }
@@ -1187,6 +1287,7 @@ impl GlassWallet {
 struct Shared {
     service: Rc<RefCell<WalletService>>,
     turn: Rc<Mutex<()>>,
+    storage: BrowserStorage,
 }
 
 // As on `GlassWallet`: a call borrows the wallet across its awaits only
@@ -1288,7 +1389,7 @@ impl Shared {
         let _turn = self.turn.lock().await;
         let service = self.service.clone();
         let mut service = service.borrow_mut();
-        let payments = if may_apply_lightning(&service, &handle) {
+        let payments = if may_apply_lightning(&service, &self.storage, &handle) {
             service
                 .apply_lightning_statuses(statuses)
                 .await
@@ -1309,7 +1410,7 @@ impl Shared {
         let _turn = self.turn.lock().await;
         let mut service = self.service.borrow_mut();
         if let Some(statuses) = statuses
-            && may_apply_lightning(&service, &handle)
+            && may_apply_lightning(&service, &self.storage, &handle)
         {
             let _ = service.apply_lightning_statuses(statuses).await;
         }
@@ -1329,10 +1430,14 @@ impl Shared {
 /// and applying them could then write its older state over the stored
 /// wallet: even an empty batch can save the keyfile to confirm its
 /// durability after opening it.
-fn may_apply_lightning(service: &WalletService, handle: &Weak<()>) -> bool {
+fn may_apply_lightning(
+    service: &WalletService,
+    storage: &BrowserStorage,
+    handle: &Weak<()>,
+) -> bool {
     handle.upgrade().is_some()
         && matches!(
-            BrowserStorage::load_sync(),
+            storage.load_sync(),
             Ok(Some(stored)) if service.matches_committed_keyfile(&stored)
         )
 }
@@ -1362,14 +1467,15 @@ impl GlassWallet {
     /// `{ wallet, address, identity, mnemonic, binding }`.
     pub async fn create(network: JsValue) -> Result<JsValue, JsValue> {
         console_error_panic_hook::set_once();
+        let storage = BrowserStorage::current().map_err(error)?;
         let (service, created) = WalletService::create(
             parse_network(network)?,
             TimeoutTransport::shared(),
-            Box::new(BrowserStorage),
+            Box::new(storage.clone()),
         )
         .await
         .map_err(error)?;
-        let wallet = GlassWallet::new(service);
+        let wallet = GlassWallet::new(service, storage);
         let result = js_sys::Object::new();
         js_sys::Reflect::set(&result, &"wallet".into(), &wallet.into())?;
         js_sys::Reflect::set(
@@ -1405,14 +1511,15 @@ impl GlassWallet {
     /// Open the wallet in the page's storage.
     pub async fn open(network: JsValue) -> Result<GlassWallet, JsValue> {
         console_error_panic_hook::set_once();
+        let storage = BrowserStorage::current().map_err(error)?;
         let service = WalletService::open(
             parse_network(network)?,
             TimeoutTransport::shared(),
-            Box::new(BrowserStorage),
+            Box::new(storage.clone()),
         )
         .await
         .map_err(error)?;
-        Ok(GlassWallet::new(service))
+        Ok(GlassWallet::new(service, storage))
     }
 
     /// Reopen the shared keyfile during an automatic cross-tab reload,
@@ -1423,10 +1530,10 @@ impl GlassWallet {
         let service = self.service.clone();
         let reopened = service
             .borrow()
-            .reopen(Box::new(BrowserStorage))
+            .reopen(Box::new(self.storage.clone()))
             .await
             .map_err(error)?;
-        Ok(GlassWallet::new(reopened))
+        Ok(GlassWallet::new(reopened, self.storage.clone()))
     }
 
     /// Restore the wallet the 12 backup `words` derive from its encrypted
@@ -1435,6 +1542,7 @@ impl GlassWallet {
     /// there is replaced only when `replace` is set or it cannot be read.
     pub async fn restore(network: JsValue, words: String, replace: bool) -> Result<(), JsValue> {
         console_error_panic_hook::set_once();
+        let storage = BrowserStorage::current().map_err(error)?;
         let restored = WalletService::restore(
             parse_network(network)?,
             TimeoutTransport::shared(),
@@ -1443,7 +1551,9 @@ impl GlassWallet {
         )
         .await
         .map_err(error)?;
-        BrowserStorage::replace_sync(&restored.wallet().to_keyfile(), replace).map_err(error)
+        storage
+            .replace_sync(&restored.wallet().to_keyfile(), replace)
+            .map_err(error)
     }
 
     /// The wallet `words` backed up, as the text of a keyfile entry, without
@@ -1457,6 +1567,7 @@ impl GlassWallet {
         replace: bool,
     ) -> Result<String, JsValue> {
         console_error_panic_hook::set_once();
+        let storage = BrowserStorage::current().map_err(error)?;
         let restored = WalletService::restore(
             parse_network(network)?,
             TimeoutTransport::shared(),
@@ -1465,19 +1576,51 @@ impl GlassWallet {
         )
         .await
         .map_err(error)?;
-        BrowserStorage::may_replace(replace).map_err(error)?;
+        storage.may_replace(replace).map_err(error)?;
         Ok(hex::encode(restored.wallet().to_keyfile()))
     }
 
+    /// Keep keyfiles in `storage` instead of the page's `localStorage`, for
+    /// a host that has none (Node.js, a worker) or keeps the wallet
+    /// elsewhere: an object with the `getItem(key)`, `setItem(key, value)`
+    /// and `removeItem(key)` of the Web Storage API, values being strings.
+    /// Each call is finished when it returns: a `setItem` that returns has
+    /// stored the value for good, and one that cannot throws, since the
+    /// wallet saves a signed state there before it submits it. A call that
+    /// returns a promise is refused as a failed one. The wallet's keyfile
+    /// goes under `glass_wallet_keyfile` and a gift account's under
+    /// `glass_gift_<address>`.
+    ///
+    /// Static: it names the storage for the calls made from then on. A
+    /// wallet already open keeps the storage it was opened in, and a gift
+    /// sweep the one it was begun in, so naming another never has one saved
+    /// into it. `undefined` returns to `localStorage`.
+    pub fn use_storage(storage: JsValue) -> Result<(), JsValue> {
+        if storage.is_undefined() || storage.is_null() {
+            HOST_STORAGE.with(|host| *host.borrow_mut() = None);
+            return Ok(());
+        }
+        for call in ["getItem", "setItem", "removeItem"] {
+            let callable =
+                js_sys::Reflect::get(&storage, &call.into()).is_ok_and(|f| f.is_function());
+            if !callable {
+                return Err(error(format!("a storage has a {call} function")));
+            }
+        }
+        HOST_STORAGE.with(|host| *host.borrow_mut() = Some(storage.unchecked_into()));
+        Ok(())
+    }
     /// Whether the page's storage holds a wallet.
     pub fn exists() -> Result<bool, JsValue> {
-        Ok(BrowserStorage::load_sync().map_err(error)?.is_some())
+        let storage = BrowserStorage::current().map_err(error)?;
+        Ok(storage.load_sync().map_err(error)?.is_some())
     }
 
     /// The 12 backup words of the stored wallet, without opening it (no
     /// network needed); `null` when there is none.
     pub fn stored_mnemonic() -> Result<Option<String>, JsValue> {
-        let Some(bytes) = BrowserStorage::load_sync().map_err(error)? else {
+        let storage = BrowserStorage::current().map_err(error)?;
+        let Some(bytes) = storage.load_sync().map_err(error)? else {
             return Ok(None);
         };
         let wallet = glass_wallet::Wallet::from_keyfile(&bytes).map_err(error)?;
@@ -1509,7 +1652,8 @@ impl GlassWallet {
     /// (`previous_network_keyfile`) and to start over only on `true`.
     pub fn stored_on_other_network(network: JsValue) -> Result<bool, JsValue> {
         let network = parse_network(network)?;
-        let Some(bytes) = BrowserStorage::load_sync().map_err(error)? else {
+        let storage = BrowserStorage::current().map_err(error)?;
+        let Some(bytes) = storage.load_sync().map_err(error)? else {
             return Ok(false);
         };
         Ok(made_on_other_network(&network, &bytes))
@@ -1590,7 +1734,8 @@ impl GlassWallet {
     /// Drop the stored wallet, so `create` can make a new one. The seed is
     /// gone with it unless the keyfile or mnemonic was backed up.
     pub fn clear_keyfile() -> Result<(), JsValue> {
-        BrowserStorage::clear().map_err(error)
+        let storage = BrowserStorage::current().map_err(error)?;
+        storage.clear().map_err(error)
     }
 
     /// Restore a wallet's keyfile bytes into the page's storage (a backup
@@ -1607,7 +1752,8 @@ impl GlassWallet {
         replace: bool,
     ) -> Result<(), JsValue> {
         let bytes = imported_keyfile(&parse_network(network)?, &bytes.to_vec())?;
-        BrowserStorage::replace_sync(&bytes, replace).map_err(error)
+        let storage = BrowserStorage::current().map_err(error)?;
+        storage.replace_sync(&bytes, replace).map_err(error)
     }
 
     /// A wallet's keyfile `bytes` as the text of a keyfile entry, without
@@ -1621,7 +1767,8 @@ impl GlassWallet {
         replace: bool,
     ) -> Result<String, JsValue> {
         let bytes = imported_keyfile(&parse_network(network)?, &bytes.to_vec())?;
-        BrowserStorage::may_replace(replace).map_err(error)?;
+        let storage = BrowserStorage::current().map_err(error)?;
+        storage.may_replace(replace).map_err(error)?;
         Ok(hex::encode(bytes))
     }
 
@@ -2915,11 +3062,11 @@ impl GlassWallet {
     ) -> Result<JsValue, JsValue> {
         let network = parse_network(network)?;
         let gift = Gift::from_secret(&network, &secret).map_err(error)?;
-        let storage = GiftStorage::new(&gift);
+        let storage = GiftStorage::new(&gift).map_err(error)?;
         let mut account = WalletService::open_gift(
             network,
             TimeoutTransport::shared(),
-            Box::new(GiftStorage::new(&gift)),
+            Box::new(storage.clone()),
             &gift,
         )
         .await
@@ -2963,11 +3110,11 @@ impl GlassWallet {
         let chain = network.chain;
         let network_id = network.id();
         let gift = Gift::from_secret(&network, &secret).map_err(error)?;
-        let storage = GiftStorage::new(&gift);
+        let storage = GiftStorage::new(&gift).map_err(error)?;
         let account = WalletService::open_gift(
             network,
             TimeoutTransport::shared(),
-            Box::new(GiftStorage::new(&gift)),
+            Box::new(storage.clone()),
             &gift,
         )
         .await
@@ -2994,7 +3141,7 @@ impl GlassWallet {
     /// reload can resume delivery and receipt of that exact coin.
     pub fn clear_gift(network: JsValue, secret: String) -> Result<(), JsValue> {
         let gift = Gift::from_secret(&parse_network(network)?, &secret).map_err(error)?;
-        GiftStorage::new(&gift).clear();
+        GiftStorage::new(&gift).map_err(error)?.clear();
         Ok(())
     }
 
