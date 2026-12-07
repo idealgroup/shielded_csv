@@ -6296,7 +6296,10 @@ function GiftQr({ link, amount, claimed, onTakeBack, onClose }) {
         {claimed ? "This gift was already received." : status || "Anyone with this link can claim the gift."}
       </p>
       {!claimed && <div className="flex min-h-0 flex-1 flex-col justify-center">
-        <div className="gift-qr mx-4 my-2 flex aspect-square min-h-0 justify-center">
+        {/* Capped to the width inside its margins: an engine that sizes the
+            square from its height (older WebKit) would otherwise draw the
+            code past the right edge. */}
+        <div className="gift-qr mx-4 my-2 flex aspect-square min-h-0 min-w-0 max-w-[calc(100%-2rem)] justify-center">
           <QrTile text={link} label="Copy gift QR link" onClick={copyLink} />
         </div>
         <div className="flex shrink-0 flex-wrap items-center justify-evenly px-1 py-1 text-[12px]">
