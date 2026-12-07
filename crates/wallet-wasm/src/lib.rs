@@ -527,19 +527,40 @@ fn parse_hash32(s: &str) -> Result<[u8; 32], JsValue> {
         .map_err(|_| error("must be 32 bytes (64 hex chars)"))
 }
 
-/// Resolve after `ms` milliseconds, on the host's `setTimeout` (a window or
-/// a worker).
+/// A host timer, cleared when dropped: a wait given up (a request that
+/// answered before its deadline) leaves no timer behind, which would keep a
+/// Node.js process from exiting until it fired.
+struct Timer(JsValue);
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        let global = js_sys::global();
+        if let Ok(clear_timeout) = js_sys::Reflect::get(&global, &"clearTimeout".into())
+            .and_then(|f| f.dyn_into::<Function>())
+        {
+            let _ = clear_timeout.call1(&global, &self.0);
+        }
+    }
+}
+
+/// Resolve after `ms` milliseconds, on the host's `setTimeout` (a window, a
+/// worker or Node.js).
 async fn sleep(ms: u32) {
+    let mut timer = None;
     let promise = Promise::new(&mut |resolve, _reject| {
         let global = js_sys::global();
         if let Ok(set_timeout) = js_sys::Reflect::get(&global, &"setTimeout".into())
             .and_then(|f| f.dyn_into::<Function>())
         {
-            let _ = set_timeout.call2(&global, &resolve, &JsValue::from(ms));
+            timer = set_timeout
+                .call2(&global, &resolve, &JsValue::from(ms))
+                .ok()
+                .map(Timer);
         } else {
             let _ = resolve.call0(&JsValue::NULL);
         }
     });
+    let _timer = timer;
     let _ = JsFuture::from(promise).await;
 }
 
