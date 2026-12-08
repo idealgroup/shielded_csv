@@ -6,7 +6,7 @@ import { STALLED, faucetAdmissionPatch, faucetAskPayment, faucetPaymentIds, same
 
 export { STALLED };
 import { faucetAttemptReturn, faucetCoordinationAvailable, faucetSubmissionBusy, forgetFaucetAttempt, readFaucetAttempt, rememberFaucetAttempt, waitForFaucetSubmission, withFaucetSubmission } from "./faucet-attempts.js";
-import { createFaucetActions, createTokenStore, inspectFaucetPayment } from "./get-coins.js";
+import { createFaucetActions, createTokenStore, inspectFaucetPayment, windowOf } from "./get-coins.js";
 import { FAUCET_PROVIDERS } from "./faucet-providers.js";
 import { pendingFaucetLogin } from "./faucet-tab.js";
 
@@ -646,9 +646,15 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
 
   // What the kept tokens leave to ask for; and a wallet restored here
   // fetches the tokens its sign-ins got, once for each wallet a page load
-  // has open. Both wait for the wallet to open, and a fetch that did not get
+  // has open and each window of the faucet's (its first day and signing
+  // key): a wallet left open across a change of keys asks for the new
+  // window's. Both wait for the wallet to open, and a fetch that did not get
   // through is tried again the next time the faucet's status is read.
   const restored = useRef(null);
+  const restoredAs = (bound, status) => {
+    const window = windowOf(status);
+    return JSON.stringify([bound.token, window?.start ?? null, window?.key ?? null]);
+  };
   const restoring = useRef(false);
   // A sign-in that has just come back asked for a fetch that has not been
   // made yet: the faucet's status was not known, or another fetch was under
@@ -660,7 +666,7 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
     if (again) forced.current = true;
     const { status, providers } = live.current.offers;
     if (!status || !store || restoring.current) return;
-    if (!forced.current && restored.current === bound.token) return;
+    if (!forced.current && restored.current === restoredAs(bound, status)) return;
     const force = forced.current;
     forced.current = false;
     restoring.current = true;
@@ -669,7 +675,7 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
       onTokens: () => refreshClaims.current() })
       .restore(status, providers, { force })
       .then((done) => {
-        if (done === true && sameContext(bound)) restored.current = bound.token;
+        if (done === true && sameContext(bound)) restored.current = restoredAs(bound, status);
         else unfinished = force;
       }, () => { unfinished = force; })
       .finally(() => {
@@ -681,7 +687,9 @@ export function useFaucetAsks({ offers, requests, welcome: savedWelcome, transfe
         if (unfinished) forced.current = true;
         // The wallet opened, or was replaced, while this one waited: it
         // fetched nothing for the wallet now open, which gets its own turn.
-        if (queued || !sameContext(bound)) restoreTokens.current(live.current.context, { again: false });
+        // So does a window the faucet moved to meanwhile.
+        const moved = live.current.offers.status && restoredAs(bound, live.current.offers.status) !== restoredAs(bound, status);
+        if (queued || moved || !sameContext(bound)) restoreTokens.current(live.current.context, { again: false });
       });
   };
   useEffect(() => { setClaims(null); }, [context]);

@@ -28,9 +28,17 @@ def prepare(installed_path, candidate_path):
         lines[line - 1] = "" if current is None else lines[line - 1].replace(staged, current, 1)
 
     for section, key in sorted(old.keys() | new.keys()):
-        if key == "data_dir" or (section, key) in {("", "da"), ("genesis_deposit", "amount")}:
+        if key == "data_dir" or (section, key) == ("", "da"):
             if value(old, (section, key)) != value(new, (section, key)):
                 raise SystemExit(f"The upgrade changes staging's [{section}] {key}. {RESET}")
+    # Block 1 paid the running network's genesis deposit: an upgrade keeps
+    # it, and the template's amount waits for the next reset.
+    amount = ("genesis_deposit", "amount")
+    if value(old, amount) is None or value(new, amount) is None:
+        raise SystemExit(f"The installed config and the template must both set [genesis_deposit] amount. {RESET}")
+    if value(old, amount) != value(new, amount):
+        print(f"::notice::Staging keeps its genesis deposit of {value(old, amount)}; "
+              f"the template's {value(new, amount)} takes effect on the next reset.")
 
     recipient = node_config.setting(installed, "genesis_deposit", "recipient") or ""
     if not re.fullmatch(r"[0-9a-f]{64}", recipient):
@@ -42,7 +50,7 @@ def prepare(installed_path, candidate_path):
 
     lines = candidate.split("\n")
     for key in [("", "marker"), ("", "nonce"), ("", "scan_start_height"),
-                ("genesis_deposit", "recipient")]:
+                ("genesis_deposit", "recipient"), amount]:
         keep(key)
     lines.insert(0, f'ledger_start_permit = "{PERMIT}"')
     Path(candidate_path).write_text("\n".join(lines), encoding="utf-8")

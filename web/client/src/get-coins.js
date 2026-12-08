@@ -95,9 +95,16 @@ export const FIRST = 0;
 // after the sign-in, and a claim spends one. Kept per wallet (`owner`, its
 // identity) and issuer, so another wallet or another faucet starts with
 // none; a restored wallet fetches its own again (`restore` below).
-// `campaign` is the first day of the campaign a sign-in was for: while that
-// campaign runs, signing in with that provider again gets nothing new.
+// A sign-in is kept with the window it was for (`windowOf`): `campaign`, its
+// first day, and `key`, the key the faucet signs first tokens with in it.
+// While that window runs, signing in with that provider again gets nothing
+// new. The key tells apart two windows with the same first day, as when the
+// faucet's `campaign_days` changes: it makes new keys and enrolments then,
+// and a sign-in kept for the old ones is not this window's. Methods taking
+// a `window` also take a bare first day, for a window with no key named.
 export function createTokenStore({ storage, key = "glass_faucet_tokens" }) {
+  const windowed = window => (window !== null && typeof window === "object" ? window : { start: window, key: undefined });
+  const of = (entry, window) => entry?.campaign === windowed(window).start && entry?.key === windowed(window).key;
   const read = (owner, issuer) => {
     try {
       const kept = JSON.parse(storage.getItem(key));
@@ -106,28 +113,56 @@ export function createTokenStore({ storage, key = "glass_faucet_tokens" }) {
     return {};
   };
   const write = (owner, issuer, held) => storage.setItem(key, JSON.stringify({ owner, issuer, held }));
+  // What an answer of "none on record" is noted under: the wallet, faucet
+  // and provider, and the window's first-token key where there is one.
+  const askedId = (owner, issuer, provider, window) => {
+    const signing = windowed(window ?? null).key;
+    return `${owner} ${issuer} ${provider}${signing === undefined || signing === null ? "" : ` ${signing}`}`;
+  };
   return {
-    // Keep the tokens a sign-in with `provider` got for the campaign that
-    // began on `campaign`: the first, unless spent, and those from `today`.
-    save(owner, issuer, provider, tokens, today, campaign) {
+    // Keep the tokens a sign-in with `provider` got for `window`: the
+    // first, unless spent, and those from `today`, the faucet's day in the
+    // status they were asked under. `asked` is when they were asked for
+    // (milliseconds since the epoch). An answer that comes late, after
+    // another tab kept another window's tokens asked for later, leaves
+    // those alone. Windows are ordered by when they were asked for, not by
+    // their first days: the faucet answers with one key set until it moves
+    // to the next, so the answer asked for later is the window under way,
+    // even one whose first day is earlier (a longer `campaign_days` can
+    // move the window's start back) or the same. "Later" is the faucet's
+    // day first, then `asked` within a day, so two answers asked in the
+    // same millisecond either side of midnight are still ordered. Two asked
+    // on the same day in the same millisecond, across a change of keys,
+    // cannot be: the one kept stays, and the next restore, which finds it
+    // is not the window under way, fetches that window's again. Whether
+    // the answer was kept.
+    save(owner, issuer, provider, tokens, today, window, asked = Date.now()) {
+      const { start, key: signing } = windowed(window);
       const held = read(owner, issuer);
-      const earlier = held[provider]?.campaign === campaign ? held[provider] : null;
+      const kept = held[provider];
+      const later = today > (kept?.day ?? -Infinity) || (today === kept?.day && asked > (kept?.asked ?? 0));
+      if (kept && !of(kept, window) && !later) return false;
+      const earlier = of(kept, window) ? kept : null;
       held[provider] = {
-        campaign,
+        campaign: start,
+        ...(signing === undefined ? {} : { key: signing }),
+        day: Math.max(today, earlier?.day ?? today),
+        asked: Math.max(asked, earlier?.asked ?? 0),
         tokens: tokens.filter(t => (t.day === FIRST ? !earlier?.first : t.day >= today && !(earlier?.claimed >= t.day))),
         claimed: earlier?.claimed,
         first: earlier?.first,
       };
       write(owner, issuer, held);
+      return true;
     },
     // A token to claim with on `today`, with the provider it came from and
     // the day it is for: a first token before the day's own, of the
     // provider `only` if one is named. Only tokens
-    // of the campaign that began on `campaign`: an earlier campaign's are
-    // signed with keys the faucet no longer has.
-    today(owner, issuer, today, campaign, only = null) {
+    // of `window`: another window's are signed with keys the faucet no
+    // longer has.
+    today(owner, issuer, today, window, only = null) {
       const entries = Object.entries(read(owner, issuer))
-        .filter(([provider, entry]) => entry.campaign === campaign && (only === null || provider === only));
+        .filter(([provider, entry]) => of(entry, window) && (only === null || provider === only));
       for (const day of [FIRST, today]) {
         for (const [provider, entry] of entries) {
           const token = entry.tokens?.find(t => t.day === day)?.token;
@@ -136,47 +171,50 @@ export function createTokenStore({ storage, key = "glass_faucet_tokens" }) {
       }
       return null;
     },
-    // `provider`'s token for `day` is spent on `today`: drop it, and any
-    // day's token now past.
-    spend(owner, issuer, provider, day, today) {
+    // `provider`'s token of `window` for `day` is spent on `today`: drop
+    // it, and any day's token now past.
+    spend(owner, issuer, provider, day, today, window) {
       const held = read(owner, issuer);
       const entry = held[provider];
-      // Nothing of this wallet's is kept: perhaps another wallet's is, and
-      // an answer that comes late for this one must leave that alone.
-      if (!entry) return;
+      // Nothing of this wallet's is kept for that window: perhaps another
+      // wallet's is, or another tab kept the next window's, and an answer
+      // that comes late for this one must leave that alone.
+      if (!of(entry, window)) return;
       if (day === FIRST) entry.first = true;
       else entry.claimed = day;
       entry.tokens = entry.tokens.filter(t => (t.day === FIRST ? day !== FIRST : t.day >= today && t.day !== day));
       write(owner, issuer, held);
     },
-    // The faucet does not know `provider`'s tokens: forget them.
-    drop(owner, issuer, provider) {
+    // The faucet does not know `provider`'s tokens of `window`: forget
+    // them.
+    drop(owner, issuer, provider, window) {
       const held = read(owner, issuer);
-      // As for `spend`: only what is kept for this wallet is touched. Since
-      // one wallet's tokens are kept at a time, writing here for a wallet
-      // that has none would erase whichever wallet's are.
-      if (!(provider in held)) return;
+      // As for `spend`: only what is kept for this wallet and window is
+      // touched. Since one wallet's tokens are kept at a time, writing here
+      // for a wallet that has none would erase whichever wallet's are.
+      if (!of(held[provider], window)) return;
       delete held[provider];
       write(owner, issuer, held);
     },
-    // Whether a sign-in with `provider` was made for the campaign that
-    // began on `campaign`.
-    covers(owner, issuer, provider, campaign) {
-      return read(owner, issuer)[provider]?.campaign === campaign;
+    // Whether a sign-in with `provider` was made for `window`.
+    covers(owner, issuer, provider, window) {
+      return of(read(owner, issuer)[provider], window);
     },
     // Whether the faucet answered today that it has no tokens of
-    // `provider` on record for this wallet.
-    asked(owner, issuer, provider, today) {
+    // `provider` on record for this wallet under `window`'s keys. An answer
+    // under other keys (the faucet changed them today) does not count.
+    asked(owner, issuer, provider, today, window) {
       let kept = {};
       try { kept = JSON.parse(storage.getItem(`${key}_asked`)) ?? {}; } catch {}
-      return kept[`${owner} ${issuer} ${provider}`] === today;
+      return kept[askedId(owner, issuer, provider, window)] === today;
     },
-    // The faucet answered: it need not be asked again today. Not noted
-    // for a request that never got an answer, which may be tried again.
-    answered(owner, issuer, provider, today) {
+    // The faucet answered: it need not be asked again today under the same
+    // keys. Not noted for a request that never got an answer, which may be
+    // tried again.
+    answered(owner, issuer, provider, today, window) {
       let kept = {};
       try { kept = JSON.parse(storage.getItem(`${key}_asked`)) ?? {}; } catch {}
-      const id = `${owner} ${issuer} ${provider}`;
+      const id = askedId(owner, issuer, provider, window);
       storage.setItem(`${key}_asked`, JSON.stringify({ ...Object.fromEntries(Object.entries(kept).filter(([, day]) => day === today)), [id]: today }));
     },
   };
@@ -217,6 +255,17 @@ export const running = status => {
   return Number.isInteger(start) && status.today >= start && status.today < start + days ? start : null;
 };
 
+// The key the faucet signs first tokens with, as `status` lists it.
+const firstKey = status => status?.token_keys?.find(key => key.day === FIRST)?.key ?? null;
+
+// The window `status` is for, as the token store keeps sign-ins under it:
+// its first day and its first tokens' key. `null` outside a campaign, or,
+// with `runs` false, without one.
+export const windowOf = (status, runs = true) => {
+  const start = runs ? running(status) : status?.campaign?.start;
+  return Number.isInteger(start) ? { start, key: firstKey(status) } : null;
+};
+
 const post = (url, body, timeout = 150_000) => fetch(url, {
   method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
   // A claim may wait two minutes for the faucet's last payout to land.
@@ -255,6 +304,7 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onStatu
   // answers those of the sign-in it has on record, saying which day it was.
   const fetchTokens = async (owner, status, provider, timeout) => {
     const asked = await tokens.requests(status.issuer, provider, status.token_keys);
+    const at = Date.now();
     const res = await post(`${base()}/tokens`, { tokens: asked }, timeout);
     if (res.status === 404) return false;
     if (!res.ok) throw new Error("The faucet is unavailable. Try again after it reconnects.");
@@ -262,7 +312,11 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onStatu
     const days = signedIn(status, start);
     // Fails if the faucet signed with other keys than it published.
     const mine = await tokens.finish(status.issuer, provider, days, answered);
-    store.save(owner, status.issuer, provider, mine, status.today, status.campaign?.start);
+    // An answer not kept (another tab kept one it cannot be ordered
+    // after) is no answer: nothing is noted, and it is asked again.
+    if (!store.save(owner, status.issuer, provider, mine, status.today, windowOf(status, false) ?? {}, at)) {
+      throw new Error("The faucet's answer could not be kept. Try again.");
+    }
     return true;
   };
   // Spend a token of `provider`, if one for today is kept, on this wallet's
@@ -274,7 +328,8 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onStatu
   // day's token is never spent in its place, and a first token spent
   // already is no payment here.
   const redeem = async (owner, status, provider, { again = false, first = false } = {}) => {
-    const kept = store.today(owner, status.issuer, status.today, running(status), provider);
+    const window = windowOf(status);
+    const kept = store.today(owner, status.issuer, status.today, window, provider);
     // What is taken up again is the sign-in's own claim, its first token.
     // With that spent already the claim was made, and a later day's token
     // that happens to be kept is not spent in its place: that is another
@@ -286,10 +341,10 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onStatu
     const res = await post(`${base()}/redeem`, { token: held.token, request: await request() });
     const outcome = (await res.json().catch(() => null))?.outcome;
     if (typeof outcome === "string") await onAnswer(outcome);
-    if (outcome === "paid" || outcome === "spent") store.spend(owner, status.issuer, held.provider, held.day, status.today);
+    if (outcome === "paid" || outcome === "spent") store.spend(owner, status.issuer, held.provider, held.day, status.today, window);
     const made = outcome === "paid" || (again && (outcome === "spent" || outcome === "pending"));
     if (made) await onPaid();
-    if (outcome === "token") store.drop(owner, status.issuer, held.provider);
+    if (outcome === "token") store.drop(owner, status.issuer, held.provider, window);
     await onResult(made ? REDEEMED.paid : REDEEMED[first && outcome === "spent" ? "first" : outcome] ?? REDEEMED.failed);
   };
   // What the Faucet offers this wallet now: whether a claim is ready, and
@@ -297,7 +352,7 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onStatu
   const view = async (status, providers) => {
     if (!tokens || !store || typeof status?.issuer !== "string") return { claimable: false, first: false, provider: null, signable: providers, tokens: {}, covered: [] };
     const owner = await tokens.owner(status);
-    const campaign = running(status);
+    const campaign = windowOf(status);
     const held = campaign === null ? null : store.today(owner, status.issuer, status.today, campaign);
     return {
       claimable: Boolean(held),
@@ -404,12 +459,12 @@ export function createFaucetActions({ request, submit, onBusy, onResult, onStatu
       try {
         const owner = await tokens.owner(status);
         for (const provider of providers) {
-          if (running(status) === null || store.covers(owner, status.issuer, provider, running(status))) continue;
-          if (!force && store.asked(owner, status.issuer, provider, status.today)) continue;
+          if (windowOf(status) === null || store.covers(owner, status.issuer, provider, windowOf(status))) continue;
+          if (!force && store.asked(owner, status.issuer, provider, status.today, windowOf(status))) continue;
           // Throws when the faucet did not answer: then nothing is noted
           // and the next try asks again.
           await fetchTokens(owner, status, provider, timeout);
-          store.answered(owner, status.issuer, provider, status.today);
+          store.answered(owner, status.issuer, provider, status.today, windowOf(status));
         }
         return true;
       } catch { return false; } finally { onTokens(); }

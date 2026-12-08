@@ -389,6 +389,15 @@ data_dir = ".data/faucet"
 # faucet deletes its token secret and its records of who enrolled.
 #campaign_start = "2026-12-01"
 #campaign_days = 14
+# Run the campaign again and again, with no end: window k is the campaign_days
+# from campaign_start + k x campaign_days. At each window's end the faucet
+# deletes its token secret and records as above and makes new ones, so every
+# account signs in again for the next. Enrolment limits and welcome_budget
+# then apply to each window, and what welcomes leave of one window's budget is
+# not carried into the next. Changing campaign_days on a running faucet
+# starts its window afresh too, deleting its secret and records at the next
+# start. Default false: one campaign.
+#campaign_repeat = true
 # Paid for an enrolment's first token (default: amount)
 #first_amount = 800
 # An account must have been made before this date to sign in, by the creation
@@ -396,13 +405,14 @@ data_dir = ".data/faucet"
 #created_before = "2026-02-01"
 # How many accounts may enrol in all, and how many on the first day and each
 # day after (places not taken carry over); unset: no limit. With these the
-# most the campaign pays in claims is
+# most the campaign (with campaign_repeat, each window) pays in claims is
 # enrolment_cap x (first_amount + (campaign_days - 1) x amount).
 #enrolment_cap = 1000
 #enrolments_first_day = 300
 #enrolments_per_day = 100
-# What welcomes may pay in all, an even share released each campaign day;
-# unset: whatever the faucet holds. total should cover this and the claims.
+# What welcomes may pay in all, an even share released each campaign day
+# (with campaign_repeat, in each window); unset: whatever the faucet holds.
+# total should cover this and the claims.
 #welcome_budget = 210000
 
 # A login is offered once its client id and secret are set. The secret may

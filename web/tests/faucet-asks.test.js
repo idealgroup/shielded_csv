@@ -13,7 +13,7 @@ import { activityHistory } from "../client/src/activity.js";
 import * as helpers from "../client/src/faucet-asks.js";
 import * as attempts from "../client/src/faucet-attempts.js";
 import * as faucetTab from "../client/src/faucet-tab.js";
-import { createFaucetActions, createTokenStore } from "../client/src/get-coins.js";
+import { createFaucetActions, createTokenStore, windowOf } from "../client/src/get-coins.js";
 import { createWalletMetadata } from "../client/src/wallet-metadata.js";
 import { createFaucetHistory } from "../client/src/faucet-history.js";
 import { keepRequestHistory } from "../client/src/request-history.js";
@@ -299,7 +299,7 @@ async function harness({ rows = [], transfers = [], sdkTransfers, returned = nul
       if (name.includes("get-coins")) return { inspectFaucetPayment: async (request, _url, solve) => {
         assert.equal(typeof solve, "function", "the hook must supply its existing captcha worker solver");
         inspected.push(request); return inspect(request);
-      }, createTokenStore, createFaucetActions: (options) => createFaucetActions({
+      }, createTokenStore, windowOf, createFaucetActions: (options) => createFaucetActions({
         ...options,
         request: async () => {
           const result = await options.request();
@@ -2722,7 +2722,7 @@ test("a sign-in that returns to no ask of this tab's has its tokens fetched to c
   // Earlier today, before the sign-in, the faucet had answered that it had
   // none of this wallet's tokens on record.
   const tokenStorage = session();
-  createTokenStore({ storage: tokenStorage }).answered("wallet-a", STATUS.issuer, "github", STATUS.today);
+  createTokenStore({ storage: tokenStorage }).answered("wallet-a", STATUS.issuer, "github", STATUS.today, windowOf(STATUS));
   const { tabSession, newer } = replacedSignIn();
   const app = await harness({ rows: [newer], tabSession, offered: withTokens, tokenStorage, api: faucetApi({ recorded: ["ask:github:3"] }), returned: issuedSearch("github") });
   try {
@@ -2749,6 +2749,42 @@ test("a wallet opened after the page loads then fetches the tokens it has on rec
     assert.deepEqual(app.api.calls.filter((call) => call.url.endsWith("/tokens")).map((call) => call.body.tokens), ["ask:github:3", "ask:x:3"]);
     assert.deepEqual(app.state().claims, { claimable: true, first: true, provider: "github", enrolled: true, signable: ["x"], tokens: { github: "first" }, covered: ["github"] });
   } finally { await app.close(); }
+});
+
+// A wallet left open while the faucet moves to new keys (a new window, or
+// new keys from the same first day) asks for that window's tokens; a status
+// read again under the same window asks nothing.
+// The clock is held still and moved on before the keys change: two saves
+// of one sign-in's tokens in the same millisecond cannot be ordered, so the
+// second would be left to be asked again rather than kept at once.
+test("a wallet left open across a change of the faucet's keys fetches the new window's tokens", async () => {
+  dom.window.localStorage.clear();
+  const realNow = Date.now;
+  let clock = realNow();
+  Date.now = () => clock;
+  const app = await harness({ offered: withTokens, api: faucetApi({ recorded: ["ask:github:3"] }) });
+  const lookups = () => app.api.calls.filter((call) => call.url.endsWith("/tokens")).map((call) => call.body.tokens);
+  try {
+    await app.settle();
+    assert.deepEqual(lookups(), ["ask:github:3", "ask:x:3"]);
+    // The same window, read again.
+    await app.offers({ ...withTokens, status: { ...STATUS } });
+    await app.settle();
+    assert.deepEqual(lookups(), ["ask:github:3", "ask:x:3"]);
+    // New keys from the same first day, and the faucet holds the sign-in.
+    const rekeyed = { ...STATUS, campaign: { start: 20770, days: 5, repeat: true },
+      token_keys: [{ day: 0, key: "n0" }, { day: 20771, key: "n1" }, { day: 20772, key: "n2" }] };
+    clock += 1;
+    await app.offers({ ...withTokens, status: rekeyed });
+    await app.settle();
+    assert.deepEqual(lookups(), ["ask:github:3", "ask:x:3", "ask:github:3", "ask:x:3"]);
+    assert.deepEqual(app.state().claims.covered, ["github"]);
+    assert.equal(app.state().claims.tokens.github, "first");
+    // And once fetched, not again for that window.
+    await app.offers({ ...withTokens, status: { ...rekeyed } });
+    await app.settle();
+    assert.equal(lookups().length, 4);
+  } finally { await app.close(); Date.now = realNow; }
 });
 
 test("a returned sign-in is not claimed with another wallet's tokens once the wallet is replaced", async () => {
@@ -2786,7 +2822,7 @@ test("a returned sign-in is not claimed with another wallet's tokens once the wa
 test("a sign-in that returns before the faucet's status is known still has its tokens fetched", async () => {
   dom.window.localStorage.clear();
   const tokenStorage = session();
-  createTokenStore({ storage: tokenStorage }).answered("wallet-a", STATUS.issuer, "github", STATUS.today);
+  createTokenStore({ storage: tokenStorage }).answered("wallet-a", STATUS.issuer, "github", STATUS.today, windowOf(STATUS));
   const { tabSession, newer } = replacedSignIn();
   // The page has only just loaded: what the faucet offers is not read yet.
   const app = await harness({ rows: [newer], tabSession, offered: offers, tokenStorage, api: faucetApi({ recorded: ["ask:github:3"] }), returned: issuedSearch("github") });

@@ -279,7 +279,7 @@ test("direct sign-in preserves the destination and retries redemption after the 
   const fifth = open("?faucet=issued&provider=github", async (url, options) => {
     if (url === `${faucet}/status`) return Response.json({ ...status, today: 101 });
     return issue(url, options) ?? assert.fail(url);
-  }, { ...saved, tokens: { issuer: faucet, held: { github: { campaign: 100, tokens: [], first: true } } } });
+  }, { ...saved, tokens: { issuer: faucet, held: { github: { campaign: 100, key: "day-key", tokens: [], first: true } } } });
   try {
     const { window } = fifth;
     await waitFor(() => window.document.querySelector("strong")?.textContent === "Already claimed");
@@ -291,5 +291,41 @@ test("direct sign-in preserves the destination and retries redemption after the 
     assert.equal(window.sessionStorage.getItem(pendingKey), null);
   } finally {
     fifth.window.close();
+  }
+
+  // On a repeating campaign the next window's date shows once signed in for
+  // the window under way, and stays after the day's claim, while later
+  // days' tokens are still kept; not before any sign-in.
+  const repeating = { ...status, campaign: { start: 100, days: 14, repeat: true } };
+  const renewal = window => Array.from(window.document.querySelectorAll("p"))
+    .find(element => element.textContent.startsWith("Next reward on"))?.textContent;
+  const sixth = open("", async url => {
+    if (url === `${faucet}/status`) return Response.json(repeating);
+    return new Response(null, { status: 404 });
+  });
+  try {
+    const { window } = sixth;
+    await waitFor(() => Array.from(window.document.querySelectorAll("button"))
+      .some(element => element.textContent === "Sign in with GitHub"));
+    await delay(50);
+    assert.equal(renewal(window), undefined);
+  } finally {
+    sixth.window.close();
+  }
+  const seventh = open("?faucet=issued&provider=github", async (url, options) => {
+    if (url === `${faucet}/status`) return Response.json(repeating);
+    if (url === `${faucet}/tokens`) return Response.json({ start: 100, tokens: "signed" });
+    assert.equal(url, `${faucet}/redeem`);
+    assert.deepEqual(JSON.parse(options.body), { token: "claim-token", request: address });
+    return Response.json({ outcome: "paid" });
+  }, saved);
+  try {
+    const { window } = seventh;
+    await waitFor(() => window.document.querySelector("strong")?.textContent === "Coins on the way");
+    assert.equal(await waitFor(() => renewal(window)), "Next reward on 25 April.");
+    // Nothing is left to claim today.
+    assert.equal(button(window, "Claim with GitHub"), undefined);
+  } finally {
+    seventh.window.close();
   }
 });

@@ -17,7 +17,7 @@ import { makeView, requireView, sameView, walletChanged } from "../client/src/wa
 import { FAUCET_AFTER_LINK, restoreAsked, restoreQuestion, restoreSaved } from "../client/src/tips.js";
 import { createWalletDriver } from "../client/src/wallet-driver.js";
 import { createScreenHistory } from "../client/src/screen-history.js";
-import { createFaucetActions, createTokenStore } from "../client/src/get-coins.js";
+import { createFaucetActions, createTokenStore, windowOf } from "../client/src/get-coins.js";
 import { createFaucetHistory } from "../client/src/faucet-history.js";
 import * as faucetAttempts from "../client/src/faucet-attempts.js";
 import * as faucetTab from "../client/src/faucet-tab.js";
@@ -561,7 +561,7 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
       if (name === "./faucet-asks.js") return require("../client/src/faucet-asks.js");
       if (name === "./faucet-attempts.js") return faucetAttempts;
       if (name === "./faucet-tab.js") return faucetTab;
-      if (name === "./get-coins.js") return { createFaucetActions, createTokenStore, inspectFaucetPayment: async request => {
+      if (name === "./get-coins.js") return { createFaucetActions, createTokenStore, windowOf, inspectFaucetPayment: async request => {
         if (!faucet?.inspect) throw new Error("Faucet status unavailable");
         return faucet.inspect(request);
       } };
@@ -6855,7 +6855,7 @@ test("real App: no faucet prompt without a faucet, a campaign or its status, aft
     const names = heldTipNames(calls);
     if (fail) names.register = async () => { calls.push(["register"]); throw Object.assign(new Error("down"), { namesCode: "server" }); };
     const app = await signedInAs("max", { names, faucet: hasFaucet ? campaignFaucet(null) : null, seed({ stored }) {
-      if (enrolled) stored.set("glass_faucet_tokens", JSON.stringify({ owner: "wallet", issuer: CAMPAIGN.issuer, held: { x: { campaign: CAMPAIGN.campaign.start, tokens: [] } } }));
+      if (enrolled) stored.set("glass_faucet_tokens", JSON.stringify({ owner: "wallet", issuer: CAMPAIGN.issuer, held: { x: { campaign: CAMPAIGN.campaign.start, key: "k0", tokens: [] } } }));
     } });
     try {
       await app.activate("wallet-a"); await app.emit();

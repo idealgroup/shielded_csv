@@ -4569,6 +4569,19 @@ Outside the campaign no sign-in is taken and no claim paid, and a faucet
 with a login provider does not start without one.
 
 **Claim tokens.** An account signs in once. The sign-in pays nothing: it
+**Repeating windows.** With `campaign_repeat = true` the campaign never
+ends: it runs as one **window** of `campaign_days` after another, window
+`k` being the `campaign_days` from `campaign_start + k × campaign_days`.
+Each window is a campaign of its own in everything below: its own token
+secret, so its own keys, its own enrolments and enrolment limits (counted
+from the window's first day), and its own share of `welcome_budget`, with
+nothing carried over from the window before. An
+account enrolled in one window signs in again for the next; its unused
+tokens of the last window no longer verify. `/status` gives the window under
+way as the campaign, with `repeat: true`. `created_before` stays the one
+fixed date. Without `campaign_repeat` (the default) there is one campaign,
+as described.
+
 enrols the account for the rest of the campaign and entitles one wallet to
 its claim tokens, and a claim is a token redeemed with a payment request and
 no sign-in. There are two kinds. The **first token** is paid `first_amount`
@@ -4666,7 +4679,8 @@ the cap is reached, that the campaign is full (`?faucet=full`). Nothing is
 kept for this beyond the record of who enrolled, which already has each
 sign-in's day. With a cap, the most the campaign can pay in claims is
 `enrolment_cap × (first_amount + (campaign_days − 1) × amount)`, known before
-it starts. One person with an account at each provider enrols twice: the
+it starts; a repeating campaign can pay that much in each window, its places
+opening afresh from the window's first day. One person with an account at each provider enrols twice: the
 faucet cannot tell that two accounts are one person's.
 
 **What the faucet can pay.** The genesis deposit's `amount` is credited once
@@ -4674,7 +4688,24 @@ and is the whole pool.
 `welcome_budget` is the most welcomes may pay out of it, an even share
 released each day of the campaign (what a day leaves is there the next; all
 of it once the campaign is over), and the faucet keeps what they have paid
-in `<data_dir>/wallet/welcomed.json`. A batch is counted there, and the
+in `<data_dir>/wallet/welcomed.json`. A repeating campaign releases the
+whole budget again in each window, with no carry-over: when a window opens
+the faucet records in `window.json` (`welcomed`) what welcomes had paid in
+all by then, and by a day in the window they may have paid that much plus
+the window's share, set against the same running count in
+`welcomed.json`. What a window leaves unpaid is not there in the next, and
+a change of `campaign_days` affects only the window under way, never
+releasing the budgets of windows already past. The count a window opens
+with leaves out a batch counted and not yet settled, so a batch under way
+at the change counts against the new window, and one that then fails
+adds nothing to it. Welcomes are admitted and paid only against a window
+that is open, its record written: the welcome handler and the payout
+worker open today's first, and while it cannot be opened (`window.json`
+cannot be written, say) no welcome is admitted and the queue waits. The
+payout worker takes no more welcomes into a batch
+than the day's allowance has room for: a backlog queued on a window's
+last day waits in the queue, neither dropped nor refused, for the next
+window's days to release its budget. A batch is counted there, and the
 count written out, before it is paid, and taken off again if no coin was
 made: a count that cannot be written pays nothing, so a failed write or a
 restart can leave the count too high and never too low. A welcome that would pass the day's
@@ -4682,13 +4713,38 @@ share is refused as if the faucet were empty, though an address already
 paid can still have its proof recovered. So with
 a genesis deposit of at least
 `welcome_budget + enrolment_cap × (first_amount + (campaign_days − 1) × amount)`
-welcomes cannot eat into what claims are owed. Nothing checks that
-inequality: it is the operator's to set, before the network starts.
+welcomes cannot eat into what claims are owed. For a repeating campaign that
+is what one window can pay: a deposit of `n` times it lasts `n` windows, and
+after that claims and welcomes are paid only while what is left lasts.
+Nothing checks either inequality: it is the operator's to set, before the
+network starts.
 
 **The end.** When the campaign is over the faucet deletes the token secret,
 `issued.json` and `spent.json`, from memory and from disk, and never makes
 them again for that campaign: on the first request or five-second tick
-after the last day, or at its next start. The records are closed before
+after the last day, or at its next start. When a repeating campaign's
+window ends it does the same, then opens the next window: it writes the
+window's first day and length, and what welcomes have paid so far, to
+`<data_dir>/wallet/window.json` (`{"start": <day>, "days": <n>,
+"welcomed": <paid>}`) and only then makes the new secret (and
+the records as they are first written). A start reads `window.json` first,
+and deletes a secret and records that it does not name as the window under
+way (an earlier window's; one with the same first day but another length,
+after `campaign_days` changed, whose keys differ; or ones left by a
+campaign before it repeated, which wrote no `window.json`) before it makes
+the window's own, and logs that it did: every account then signs in again
+under the new keys. So a stop at any point of the change (the old files partly
+deleted, or deleted with the window not yet written) never lets the next
+start take one window's secret or records for another's. A sign-in or
+claim keeps the window it began in: one answered after midnight writes
+nothing into the next window's records, and a sign-in whose requests were
+made in the window before (just before midnight) is turned away
+(`?faucet=closed`), taking no place. Windows only move forward: a request
+that read the day before midnight and asks for its window once the next is
+open gets none (a sign-in is turned away as above, a claim's token is
+refused, `/status` and `/tokens` read the day again), and the next
+window's secret, keys and records stay as they are. A faucet that does not repeat
+writes no `window.json`, and deletes its token files if it finds one. The records are closed before
 their files are deleted, so a sign-in or claim that began before midnight
 writes nothing afterwards. The deletion counts as done only once it has
 run to its end, so one cut short (the request that began it went away
@@ -4712,7 +4768,7 @@ account of one provider, so a wallet claims once a day per provider, and
 two accounts of one provider signing in from one wallet show the faucet that
 they share a wallet. The token secret
 (`<data_dir>/wallet/tokens.key`, 32 random bytes made when the campaign is
-first configured, never logged) keys the nullifiers and derives the token
+first configured, or its window opens, never logged) keys the nullifiers and derives the token
 keys: whoever reads it can mint tokens and test account ids against
 `issued.json`. The `privacypass`, `voprf-ng` and `p384` crates the tokens
 rest on are unaudited pre-releases or carry no audit this project knows of.
