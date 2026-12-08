@@ -17,6 +17,7 @@ import { makeView, requireView, sameView, walletChanged } from "../client/src/wa
 import { FAUCET_AFTER_LINK, restoreAsked, restoreQuestion, restoreSaved } from "../client/src/tips.js";
 import { createWalletDriver } from "../client/src/wallet-driver.js";
 import { createScreenHistory } from "../client/src/screen-history.js";
+import { activityTabLabel } from "../client/src/activity-view.js";
 import { createFaucetActions, createTokenStore, windowOf } from "../client/src/get-coins.js";
 import { createFaucetHistory } from "../client/src/faucet-history.js";
 import * as faucetAttempts from "../client/src/faucet-attempts.js";
@@ -512,6 +513,11 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
         dismissible && onDismiss && React.createElement("button", { onClick: onDismiss }, dismissLabel ?? "Dismiss notice")) };
       // Radios named by their options, with no text of their own, so a
       // row's text is all a test reads from the list.
+      // Activity's tabs the same way, each named as the real tabs name it
+      // (`activityTabLabel`), Pending's dot as `data-dot`.
+      if (name === "./activity-tabs.jsx") return { ActivityTabs: ({ label, options, value, onChange, waiting = 0 }) =>
+        React.createElement("div", { role: "radiogroup", "aria-label": label }, options.map(option =>
+          React.createElement("input", { key: option.value, type: "radio", "aria-label": activityTabLabel(option, waiting), "data-dot": option.value === "pending" && waiting > 0 ? "" : undefined, checked: value === option.value, onChange: () => onChange(option.value) }))) };
       if (name.includes("segmented-control")) return { SegmentedControl: ({ label, options, value, onValueChange }) =>
         React.createElement("div", { role: "radiogroup", "aria-label": label }, options.map(option =>
           React.createElement("input", { key: option.value, type: "radio", "aria-label": option.label, checked: value === option.value, onChange: () => onValueChange(option.value) }))) };
@@ -4667,10 +4673,13 @@ test("real App: outgoing payments still being sent show each recipient and amoun
   } finally { await app.close(); }
 });
 
-// Activity's filter: the radio named `label` in its "Filter activity" group.
+// Activity's filter: the radio named `label` in its "Filter activity" group,
+// or, for Pending, named as it reads while something waits on you ("Pending,
+// 2 waiting on you").
 const activityFilter = (app) => app.host.querySelector('[role="radiogroup"][aria-label="Filter activity"]');
-const filterRadio = (app, label) => activityFilter(app)?.querySelector(`input[aria-label="${label}"]`);
-const chosenFilter = (app) => [...(activityFilter(app)?.querySelectorAll("input") ?? [])].find(input => input.checked)?.getAttribute("aria-label");
+const filterRadio = (app, label) => [...(activityFilter(app)?.querySelectorAll("input") ?? [])]
+  .find(input => input.getAttribute("aria-label").split(",")[0] === label);
+const chosenFilter = (app) => [...(activityFilter(app)?.querySelectorAll("input") ?? [])].find(input => input.checked)?.getAttribute("aria-label").split(",")[0];
 async function filterActivity(app, label) {
   const radio = filterRadio(app, label); assert.ok(radio, `filter ${label}`);
   await act(async () => { radio.click(); await tick(); });
@@ -5027,6 +5036,8 @@ test("real App: Pending lists what waits on you, then on others, and Activity's 
     await app.activate("wallet-a"); await app.emit();
     assert.equal(badge(), "2", "the queued payment and Alice's open request");
     await app.click("Activity");
+    assert.equal(filterRadio(app, "Pending").getAttribute("aria-label"), "Pending, 2 waiting on you", "Pending's tab says what waits on you");
+    assert.ok(filterRadio(app, "Pending").hasAttribute("data-dot"), "with a dot");
     assert.ok(order().includes("Alice deleted"), "a closed request stays under All");
     assert.equal(app.button("Send ₿ 5 again"), undefined, "no pill on a row in All");
     assert.equal(app.button("Decline this request"), undefined, "nor Decline on a closed row in All");
@@ -5070,12 +5081,15 @@ test("real App: Pending lists what waits on you, then on others, and Activity's 
     await app.expand("Alice requests");
     await app.click("Decline this request");
     assert.equal(badge(), "1", "the badge follows the list");
+    assert.equal(filterRadio(app, "Pending").getAttribute("aria-label"), "Pending, 1 waiting on you", "and so does Pending's tab");
     assert.deepEqual(order().filter(text => text.startsWith("Waiting")), ["Waiting on you", "Waiting on others"]);
     assert.ok(!alices(), "the declined request leaves Pending");
-    // The queued payment sent from its pill: nothing waits on you.
+    // The queued payment sent from its pill: nothing waits on you, and Pending's dot goes.
     await app.click("Send ₿ 5 again");
     await app.click("Slide to send"); await app.click("Activity");
     assert.equal(badge(), null, "no count at zero");
+    assert.equal(filterRadio(app, "Pending").getAttribute("aria-label"), "Pending", "Pending's tab reads as itself");
+    assert.equal(filterRadio(app, "Pending").hasAttribute("data-dot"), false, "with no dot");
   } finally { await app.close(); }
 });
 

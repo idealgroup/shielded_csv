@@ -138,6 +138,12 @@ export function waitingOnYou(rows, context) {
   return pendingRows(rows, context).you.length;
 }
 
+// An Activity tab's name for a screen reader: Pending's says what waits on
+// you while anything does ("Pending, 2 waiting on you"), as its dot shows.
+export function activityTabLabel(option, waiting) {
+  return option.value === "pending" && waiting > 0 ? `${option.label}, ${waiting} waiting on you` : option.label;
+}
+
 // The type chips under Sent, Received and Pending, in their order.
 export const ACTIVITY_CHIPS = [
   { value: "all", label: "All" },

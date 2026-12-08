@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ACTIVITY_CHIPS, activityRowTypes, activityChips, activityFilterValue, activityKind, activityMatches, activityTyped, faucetAskState, pendingGroup, pendingRows, sendingLabel, waitingOnYou } from "./activity-view.js";
+import { ACTIVITY_CHIPS, activityRowTypes, activityTabLabel, activityChips, activityFilterValue, activityKind, activityMatches, activityTyped, faucetAskState, pendingGroup, pendingRows, sendingLabel, waitingOnYou } from "./activity-view.js";
 
 const alice = { id: 1, name: "Alice", card: "alice-card" };
 // The contact a transfer is named for, as the App's `contactOfTransfer`.
@@ -271,4 +271,11 @@ test("a faucet ask waits on you exactly while its row offers Retry or Ask again 
     assert.equal(waitingOnYou([row], { faucet }), group === "you" ? 1 : 0, `${what}: the badge`);
   }
   assert.equal(pendingGroup({ asked: { faucet: true, state: "failed" } }), null, "with nothing known of this browser, nothing is offered");
+});
+
+test("Pending's tab names what waits on you while anything does; no other tab does", () => {
+  const pending = { value: "pending", label: "Pending" };
+  assert.equal(activityTabLabel(pending, 2), "Pending, 2 waiting on you");
+  assert.equal(activityTabLabel(pending, 0), "Pending");
+  assert.equal(activityTabLabel({ value: "sent", label: "Sent" }, 2), "Sent");
 });
