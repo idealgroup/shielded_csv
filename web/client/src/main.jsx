@@ -97,6 +97,10 @@ const PROFILES_KEY = "glass_x_profiles";
 // and only while the app's names service is that one still, so that its
 // one-time code goes to no other.
 const SIGN_IN_KEY = "glass_names_sign_in";
+// Set once the line offered after a tip is sent with no X handle linked
+// ("Link your X account to receive tips") is dismissed: it is not offered
+// again in this browser. Not the wallet's: kept in `localStorage`.
+const TIP_LINK_PROMPT_KEY = "glass_tip_link_prompt_dismissed";
 
 // The view token (wallet-view.js) of the wallet whose data the screen shows,
 // from the history read that the screen last took in: what an action taken
@@ -626,7 +630,7 @@ function historyLabel(tx, nameOf) {
 
 // Activity's filters, and what each says when it leaves nothing.
 const ACTIVITY_FILTERS = [
-  { value: "all", label: "All" },
+  { value: "all", label: "All", empty: "No transactions yet" },
   { value: "sent", label: "Sent", empty: "No sent payments yet", emptyTyped: "Nothing sent" },
   { value: "received", label: "Received", empty: "No received payments yet", emptyTyped: "Nothing received" },
   { value: "pending", label: "Pending", empty: "Nothing pending", emptyTyped: "Nothing pending" },
@@ -7773,7 +7777,7 @@ function historyRows({ transfers: paying, queued, gifts, giftFunding = {}, givin
 // type; `query`,
 // what Activity's search matches
 // (`activityMatches`). Home's preview (`compact`) lists every row.
-function History({ compact = false, filter = "all", types = [], query = "", history, pendingContext = {}, transfers: paying, gifts, requestStatus = {}, contacts = [], price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onAcceptIntroduction, onDismissIntroduction, onResend, onTakeBackGift, onShowRequest, onDismissRequested, onCancelRequested, onRetryFaucet, onUnlockWithdrawals, onName, onTakeBack, profiles = {} }) {
+function History({ compact = false, filter = "all", types = [], query = "", onLinkX = null, history, pendingContext = {}, transfers: paying, gifts, requestStatus = {}, contacts = [], price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onAcceptIntroduction, onDismissIntroduction, onResend, onTakeBackGift, onShowRequest, onDismissRequested, onCancelRequested, onRetryFaucet, onUnlockWithdrawals, onName, onTakeBack, profiles = {} }) {
   const [openId, setOpenId] = useState(null);
   const [naming, setNamingShown] = useState(null);
   // Each opening or closing of a name form, as the user made it, so an add
@@ -7860,7 +7864,12 @@ function History({ compact = false, filter = "all", types = [], query = "", hist
   // is on offer whether or not any row is of it (`activityChips`).
   const segmentEmpty = ACTIVITY_FILTERS.find((f) => f.value === filter);
   const typeNames = types.map((type) => ACTIVITY_CHIPS.find((chip) => chip.value === type)?.label).filter(Boolean);
+  // Received showing nothing, on all types or X tips alone, with no handle
+  // linked: the sign-in that links one (`onLinkX`).
+  const tipsOnly = types.length === 1 && types[0] === "tips";
+  const linkPrompt = !compact && !shown.length && !query.trim() && filter === "received" && (!types.length || tipsOnly) && onLinkX;
   const empty = !compact && !shown.length && (query.trim() ? `No activity matches “${query.trim()}”`
+    : linkPrompt && tipsOnly ? "No tips received yet"
     : typeNames.length && segmentEmpty?.emptyTyped ? `${segmentEmpty.emptyTyped} under ${typeNames.join(" or ")}` : segmentEmpty?.empty);
   return (
     <section>
@@ -7870,7 +7879,12 @@ function History({ compact = false, filter = "all", types = [], query = "", hist
       <AnimatePresence initial={false} mode="wait">
         {empty ? (
           <motion.div key={empty} {...FADE}>
-            <EmptyState icon={HISTORY_ICON}>{empty}</EmptyState>
+            <EmptyState icon={HISTORY_ICON} action={linkPrompt && (
+              <PressDepth onClick={onLinkX} className="h-10! gap-2!">
+                <XLogo className="size-[14px]" />
+                Link your X account
+              </PressDepth>
+            )}>{empty}</EmptyState>
           </motion.div>
         ) : (
           <motion.ul key="rows" {...FADE} className="relative">
@@ -8080,6 +8094,13 @@ export function App() {
   // `view` names; the profile lookup names no wallet.
   const [tipBatch, setTipBatch] = useState(null);
   const activeTipBatch = tipBatch?.generation === renderedGeneration ? tipBatch : null;
+  // The wallet generation a tip was last sent in while the page is open:
+  // a tip sent in the wallet shown offers linking an X handle
+  // (`tipLinkPrompt`) until that offer is dismissed for good; another
+  // wallet shown since is not offered it for a tip it did not send.
+  const [tipSentIn, setTipSentIn] = useState(null);
+  const tipSent = tipSentIn === renderedGeneration;
+  const [tipLinkDismissed, setTipLinkDismissed] = useState(() => readJson(TIP_LINK_PROMPT_KEY, false) === true);
   const openTipList = (view) => setTipBatch({ generation: renderedGeneration, names: { ...NAMES.as(view), profile: NAMES.profile } });
   // Local taps take effect while their durable mutations wait behind SDK
   // traffic. Keep these changes separate from saved state so rehydration
@@ -10115,6 +10136,7 @@ export function App() {
     const failed = (detail) => report({ key: Date.now(), title: "Tips not sent", detail: `${before}${detail}`, ...openList }, paying ? "made" : "not-made", {}, false);
     try {
       await names.sendTipBatch(draft);
+      if (current()) setTipSentIn(walletGeneration.current);
       tipsChecked.current.checked = 0;
       await names.clearTipBatch(draft.id, true).catch(() => {});
       refresh().then(() => current() && wallet.deliverPending());
@@ -10127,6 +10149,7 @@ export function App() {
         // Made, as the wallet's own record of the list says: done.
         const made = await names.loadTipBatch().then((saved) => saved.draft?.id === draft.id && saved.ids.length > 0, () => false);
         if (made) {
+          if (current()) setTipSentIn(walletGeneration.current);
           tipsChecked.current.checked = 0;
           await names.clearTipBatch(draft.id, true).catch(() => {});
           refresh();
@@ -10162,6 +10185,7 @@ export function App() {
       await NAMES.as(view).tip(handle, amount, { beforePay, route: registered ? "registered" : "escrow", address: registered ? address : null });
       made();
       if (!current()) return;
+      setTipSentIn(walletGeneration.current);
       tipsChecked.current.checked = 0;
       refresh().then(() => current() && wallet.deliverPending());
       return;
@@ -10171,6 +10195,7 @@ export function App() {
       const title = `Tipping @${handle} ${formatBtc(amount)}`;
       if (outcome === "made") {
         made();
+        setTipSentIn(walletGeneration.current);
         report(e?.publisherCode === "PersistenceRequired" ? null : { key: Date.now(), landing: true, resending: true, title }, "made");
         refresh();
         return;
@@ -10887,6 +10912,12 @@ export function App() {
   // wallet's word on its requests, and what this browser can do with a
   // faucet ask, as the ask's row reads it.
   const pendingContext = { requestStatus, faucet: { busy: faucetBusy, welcomeAvailable: offers.welcome, coordinationAvailable: canCoordinateFaucet } };
+  // With no X handle linked, where the network offers X tips: the sign-in
+  // that links one, which Received offers while it shows nothing.
+  const linkX = NAMES && !tipEntries.links.length ? () => openClaim(null) : null;
+  // Activity's filter and list, shown with no history too while Received's
+  // X tips offers the link; Home's preview and the search wait for rows.
+  const showHistory = haveHistory || !!linkX;
   // The type chips Sent or Received offers, and those chosen. A type that
   // stops being offered (its last row gone from the segment) is taken off
   // the choice at once, so the choice and its tags never disagree, and a
@@ -10896,15 +10927,29 @@ export function App() {
   useEffect(() => {
     if (shownTypes.length < activityTypes.length) setActivityTypes(shownTypes);
   });
+  // After a tip is sent, with no X handle linked: one line offering the
+  // sign-in that links one, in Activity and on a tip list's outcome, until
+  // it is dismissed, which lasts in this browser (`TIP_LINK_PROMPT_KEY`).
+  const tipLinkPrompt = linkX && tipSent && !tipLinkDismissed ? {
+    key: "tip-link", text: "Link your X account to receive tips",
+    action: { label: "Link", onClick: linkX },
+    onDismiss: () => {
+      setTipLinkDismissed(true);
+      writeJson(TIP_LINK_PROMPT_KEY, true);
+    },
+  } : null;
   // What waits on this wallet, counted on Activity's tab: Pending's first
   // group, from the same rows and the same rule (`pendingGroup`).
   const waitingCount = waitingOnYou(activityRows, pendingContext);
+  // A search open in another wallet waits, hidden, while this one has no
+  // rows to search: it narrows nothing, so X tips keeps its link.
   const renderHistory = (compact = false) => (
     <History
       compact={compact}
       filter={activityFilter}
       types={shownTypes}
-      query={activitySearch ?? ""}
+      query={haveHistory ? activitySearch ?? "" : ""}
+      onLinkX={linkX}
       history={activityRows}
       pendingContext={pendingContext}
       transfers={shownTransfers}
@@ -11119,12 +11164,12 @@ export function App() {
                       <ActivityLayout history={<BackupWords />} />
                     ) : (
                     <ActivityLayout
-                      filter={haveHistory && <ActivityFilter value={activityFilter} onChange={setActivityFilter} waiting={waitingCount} chips={chipOptions} chosen={shownTypes} onChips={setActivityTypes} />}
-                      message={<CardNotice />}
+                      filter={showHistory && <ActivityFilter value={activityFilter} onChange={setActivityFilter} waiting={waitingCount} chips={chipOptions} chosen={shownTypes} onChips={setActivityTypes} />}
+                      message={<><CardMessage message={tipLinkPrompt} /><CardNotice /></>}
                       history={
                         <AnimatePresence initial={false} mode="wait">
-                          <motion.div key={haveHistory ? "history" : "empty"} {...FADE}>
-                            {haveHistory ? (
+                          <motion.div key={showHistory ? "history" : "empty"} {...FADE}>
+                            {showHistory ? (
                               renderHistory()
                             ) : (
                               <NoTransactions />
@@ -11165,10 +11210,15 @@ export function App() {
             {activeTipBatch && (
               <Modal open onClose={() => setTipBatch(null)} title="Tip a list on X">
                 <TipBatch names={activeTipBatch.names}
+                  linkPrompt={tipLinkPrompt && <CardMessage message={{ ...tipLinkPrompt, action: { label: "Link", onClick: () => { setTipBatch(null); linkX(); } } }} />}
                   onPaid={() => {
                     if (renderedGeneration !== walletGeneration.current) return;
+                    setTipSentIn(renderedGeneration);
                     tipsChecked.current.checked = 0;
                     refresh().then(() => renderedGeneration === walletGeneration.current && wallet.deliverPending());
+                  }}
+                  onMade={() => {
+                    if (renderedGeneration === walletGeneration.current) setTipSentIn(renderedGeneration);
                   }}
                   onActivity={() => { setTipBatch(null); showActivity("sent"); }} />
               </Modal>

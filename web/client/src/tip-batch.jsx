@@ -18,7 +18,10 @@ function deliveryLabel(route, row) {
 
 // A list of X handles tipped at once, each with its own amount. It opens
 // on the list saved in this browser until the tips are sent or cleared.
-export function TipBatch({ names, onPaid, onActivity }) {
+// `linkPrompt`: what the outcome of a list sent offers below its first line
+// (the line that links an X handle where none is, main.jsx). `onMade`: told
+// when a saved list reopens on tips the wallet already created.
+export function TipBatch({ names, onPaid, onMade, onActivity, linkPrompt = null }) {
   const [text, setText] = useState("");
   const [amounts, setAmounts] = useState(() => new Map());
   const [loaded, setLoaded] = useState(false);
@@ -58,6 +61,7 @@ export function TipBatch({ names, onPaid, onActivity }) {
         setIds(ids);
         setDelivery(delivery);
         setPreviousInstall(resumable === false && !ids.length);
+        if (ids.length) onMade?.();
       }
       setLoaded(true);
     }, (e) => { if (current) setError(namesErrorMessage(e)); })
@@ -285,6 +289,7 @@ export function TipBatch({ names, onPaid, onActivity }) {
       {shown && (
         <>
           {ids.length > 0 && <p role="status">{count === 1 ? "The wallet created the tip." : `The wallet created all ${count} tips.`}</p>}
+          {ids.length > 0 && linkPrompt}
           <p className="font-semibold">{count} {count === 1 ? "recipient" : "recipients"} · {satsLabel(reviewTotal)} total</p>
           <p>{each !== null ? `${satsLabel(each)} per person · ` : ""}{count - claimable} direct · {claimable} claimable</p>
           {claimable > 0 && <p>Recipients can claim escrowed tips by signing in with X. You can take a tip back while it remains unclaimed.</p>}

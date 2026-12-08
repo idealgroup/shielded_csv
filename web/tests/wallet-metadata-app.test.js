@@ -560,7 +560,7 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
         ActivityLayout: ({ filter, message, history, foot }) => React.createElement("section", null, filter, message, history, foot),
         Balance: ({ balance, text }) => React.createElement("p", { "data-balance": "" }, text ?? `Balance ${balance}`),
         NoTransactions: () => React.createElement("p", null, "No transactions yet"),
-        EmptyState: ({ children }) => React.createElement("p", null, children),
+        EmptyState: ({ children, action }) => React.createElement("p", null, children, action),
         HISTORY_ICON: "", ExplorerLink: () => null, EXPLORE_ICON: "",
         BackupWordsButton: ({ onClick }) => React.createElement("button", { onClick }, "Hold for backup"),
       };
@@ -1890,6 +1890,207 @@ test("real App: an earlier tip to @dave keeps its label after paying @dave's new
     assert.match(app.host.textContent, /Tip to @dave/);
     assert.equal(app.button("Sent"), undefined, "the row does not read Sent");
     assert.doesNotMatch(app.host.textContent, /(^|[^@\w])Sent(?!\w)/);
+  } finally { await app.close(); }
+});
+
+// With X tips and no handle linked, the wallet offers the link where tips
+// come up (web/README.md, X handles): on Contacts, under Received's X tips,
+// and once a tip is sent, until that line is dismissed for good.
+test("real App: with no X handle linked, Contacts, Received's X tips and a tip sent offer Link your X account", async () => {
+  const names = {
+    resolve: async handle => ({ registered: true, handle, address: "b".repeat(64) }),
+    forget: async () => true,
+    tip: async () => {},
+    refresh: async () => [], list: async () => ({ tips: [] }),
+  };
+  const transfers = [{ id: "1", coin: "in", direction: "INCOMING", counterparty: "someone", amount: 4, status: "COMPLETED", memo: "INCOMING PAYMENT", created: "2026-11-20T00:00:00.000Z" }];
+  const prompt = /Link your X account to receive tips/;
+  const tip = async (app) => {
+    await app.click("Send");
+    await app.chooseSendOption("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@dave"); await app.click("Done");
+    await app.amountKey("2");
+    await app.click("Slide to fund tip");
+    await app.click("Activity"); await app.emit();
+  };
+  const app = await harness({ initiallyActive: "wallet-a", names });
+  app.wallet.getHistory = async () => ({ transfers, requested: [], contacts: [], introductions: [], publicationFailure: null });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Contacts");
+    const you = app.host.querySelector('section[aria-label="You"]');
+    assert.deepEqual([...you.querySelectorAll("button")].map(button => button.getAttribute("aria-label")), ["Share my contact", "Link your X account"]);
+    assert.match(you.textContent, /Others add you as a contact with it/, "no handle linked: the card's own subtitle");
+    assert.doesNotMatch(you.textContent, /Tips to your X handles come here/);
+    assert.match(you.textContent, /Link your X account/, "the link chip");
+    await app.click("Link your X account");
+    assert.ok(app.button("Sign in with X"), "the claim's sign-in, as Settings' Link X handle opened it");
+    await app.click("Close Claim tips");
+    // Received's X tips with none received offers the link, in place of
+    // the line any other type with nothing listed shows.
+    await app.click("Activity");
+    assert.doesNotMatch(app.host.textContent, prompt, "no tip sent yet");
+    await filterActivity(app, "Received");
+    await chooseType(app, "X tips");
+    assert.match(app.host.textContent, /No tips received yet/);
+    assert.doesNotMatch(app.host.textContent, /Nothing received under X tips/);
+    await app.click("Link your X account");
+    assert.ok(app.button("Sign in with X"));
+    await app.click("Close Claim tips");
+    // A tip sent offers it once more, in Activity, until dismissed.
+    await tip(app);
+    assert.match(app.host.textContent, prompt);
+    await app.click("Link");
+    assert.ok(app.button("Sign in with X"));
+    await app.click("Close Claim tips");
+    await app.click("Dismiss");
+    assert.doesNotMatch(app.host.textContent, prompt);
+    assert.equal(app.stored.get("glass_tip_link_prompt_dismissed"), "true", "kept in this browser");
+  } finally { await app.close(); }
+  // Dismissed, it is not offered again.
+  const again = await harness({ initiallyActive: "wallet-a", names, stored: app.stored });
+  again.wallet.getHistory = async () => ({ transfers, requested: [], contacts: [], introductions: [], publicationFailure: null });
+  try {
+    await again.activate("wallet-a"); await again.emit();
+    await tip(again);
+    assert.doesNotMatch(again.host.textContent, prompt);
+  } finally { await again.close(); }
+});
+
+// A wallet with no activity at all keeps Activity's filter where the link
+// is offered (web/README.md, X handles): All says there is nothing yet, and
+// Received's X tips offers Link your X account.
+test("real App: an empty wallet with no X handle linked reaches Received's X tips and its Link", async () => {
+  const names = { refresh: async () => [], list: async () => ({ tips: [] }) };
+  const app = await harness({ initiallyActive: "wallet-a", names });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Activity");
+    assert.match(app.host.textContent, /No transactions yet/);
+    await filterActivity(app, "Received");
+    assert.match(app.host.textContent, /No received payments yet/, "all types");
+    await app.click("Link your X account");
+    assert.ok(app.button("Sign in with X"), "all types offer the link too");
+    await app.click("Close Claim tips");
+    await chooseType(app, "X tips");
+    assert.match(app.host.textContent, /No tips received yet/);
+    assert.doesNotMatch(app.host.textContent, /Nothing received under X tips/);
+    await app.click("Link your X account");
+    assert.ok(app.button("Sign in with X"), "the claim's sign-in");
+  } finally { await app.close(); }
+});
+
+// A search typed in a wallet with history waits, hidden, in one with none:
+// it narrows nothing there, so Received's X tips keeps its Link.
+test("real App: a search left in another wallet does not hide an empty wallet's Link your X account", async () => {
+  const names = { refresh: async () => [], list: async () => ({ tips: [] }) };
+  let transfers = [{ id: "1", coin: "in", direction: "INCOMING", counterparty: "someone", amount: 4, status: "COMPLETED", memo: "INCOMING PAYMENT", created: "2026-11-20T00:00:00.000Z" }];
+  const app = await harness({ initiallyActive: "wallet-a", names });
+  app.wallet.getHistory = async () => ({ transfers, requested: [], contacts: [], introductions: [], publicationFailure: null });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Activity");
+    await app.click("Search activity");
+    await app.fill("Search activity", "zzz");
+    assert.match(app.host.textContent, /No activity matches “zzz”/);
+    transfers = [];
+    await app.activate("wallet-b"); await app.emit();
+    await app.click("Activity");
+    assert.equal(app.host.querySelector('input[aria-label="Search activity"]'), null, "nothing to search");
+    await filterActivity(app, "Received");
+    await chooseType(app, "X tips");
+    assert.doesNotMatch(app.host.textContent, /No activity matches/);
+    assert.match(app.host.textContent, /No tips received yet/);
+    await app.click("Link your X account");
+    assert.ok(app.button("Sign in with X"), "the claim's sign-in");
+  } finally { await app.close(); }
+});
+
+// A tip list sent from Send to multiple recipients offers the link as one
+// tip does (web/README.md, X handles).
+test("real App: a tip list sent offers Link your X account", async () => {
+  let saved = null;
+  const names = {
+    batchAvailable: true,
+    resolve: async (handle) => ({ handle, registered: false, address: null }),
+    batchLimits: async () => ({ balance: 100, escrows: 3 }),
+    loadTipBatch: async () => ({ draft: saved, ids: [], delivery: [] }),
+    saveTipBatch: async (draft) => { saved = draft; },
+    clearTipBatch: async () => { saved = null; },
+    sendTipBatch: async () => {},
+    refresh: async () => [], list: async () => ({ tips: [] }),
+  };
+  const app = await harness({ initiallyActive: "wallet-a", names });
+  app.wallet.getBalance = async () => ({ available: 100 });
+  try {
+    await app.activate("wallet-a");
+    await app.click("Send");
+    await app.click("Send to multiple recipients");
+    for (const handle of ["alice", "bob"]) {
+      await app.fill("Contact or X @handle", `@${handle}`);
+      await app.click(`Choose @${handle}`);
+    }
+    await app.click("Continue with 2");
+    for (const [index, amount] of [2, 3].entries()) await app.amountFor(index, String(amount));
+    await app.click("Slide to send 2 payments");
+    await app.settle(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 460));
+    await app.settle(() => {});
+    assert.equal(saved, null, "the list was sent and cleared");
+    assert.match(app.host.textContent, /Link your X account to receive tips/);
+  } finally { await app.close(); }
+});
+
+// A tip list reopened on tips the wallet created (its saved payment IDs,
+// as after a send whose outcome was unknown) offers the link as a list
+// sent does (web/README.md, X handles).
+test("real App: a tip list reopened on tips the wallet created offers Link your X account", async () => {
+  const saved = { id: "f".repeat(32), recipients: [{ handle: "alice", route: "escrow", address: null, name: "", amount: 2 }] };
+  const names = {
+    batchAvailable: true,
+    loadTipBatch: async () => ({ draft: saved, ids: ["payment-1"], delivery: [{ escrow: { status: "waiting", handle: "alice" } }] }),
+    refresh: async () => [], list: async () => ({ tips: [] }),
+  };
+  const prompt = /Link your X account to receive tips/;
+  const app = await harness({ initiallyActive: "wallet-a", names });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Activity");
+    assert.doesNotMatch(app.host.textContent, prompt, "no tip known sent yet");
+    await app.click("Send");
+    await app.click("Send to multiple recipients");
+    await app.click("Open tip list");
+    assert.match(app.host.textContent, /The wallet created the tip/);
+    assert.match(app.host.textContent, prompt);
+    await app.click("Close Tip a list on X");
+    await app.click("Activity");
+    assert.match(app.host.textContent, prompt, "and in Activity");
+  } finally { await app.close(); }
+});
+
+// The line a tip sent offers belongs to the wallet that sent it: another
+// wallet shown since is not offered it (web/README.md, X handles).
+test("real App: a tip sent in one wallet offers no Link your X account in the next", async () => {
+  const names = {
+    resolve: async handle => ({ registered: true, handle, address: "b".repeat(64) }),
+    tip: async () => {},
+    refresh: async () => [], list: async () => ({ tips: [] }),
+  };
+  const prompt = /Link your X account to receive tips/;
+  const app = await harness({ initiallyActive: "wallet-a", names });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Send");
+    await app.chooseSendOption("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", "@dave"); await app.click("Done");
+    await app.amountKey("2");
+    await app.click("Slide to fund tip");
+    await app.click("Activity"); await app.emit();
+    assert.match(app.host.textContent, prompt, "wallet A sent the tip");
+    await app.activate("wallet-b"); await app.emit();
+    await app.click("Activity");
+    assert.doesNotMatch(app.host.textContent, prompt, "wallet B sent none");
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Activity");
+    assert.doesNotMatch(app.host.textContent, prompt, "the tip was sent in a wallet frame retired since");
   } finally { await app.close(); }
 });
 
@@ -7467,6 +7668,23 @@ test("real App: received tips are labelled after a reload, a direct one unclaime
     const unknown = rowOf(app, /Tip via X/);
     assert.ok(unknown, app.host.textContent);
     assert.match(unknown.textContent, /Claimed/);
+  } finally { await app.close(); }
+});
+
+// With a handle linked, Received showing nothing offers no link.
+test("real App: Received with nothing received and a handle linked offers no Link your X account", async () => {
+  const app = await harness({ initiallyActive: "wallet-a", names: heldTipNames([]), seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_x_handle", entries("max"));
+  } });
+  const transfers = [{ id: "1", coin: "out", direction: "OUTGOING", counterparty: "someone", amount: 4, status: "COMPLETED", memo: "OUTGOING PAYMENT", created: "2026-11-20T00:00:00.000Z" }];
+  app.wallet.getHistory = async () => ({ transfers, requested: [], contacts: [], introductions: [], publicationFailure: null });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Activity");
+    await filterActivity(app, "Received");
+    assert.match(app.host.textContent, /No received payments yet/);
+    assert.equal(app.button("Link your X account"), undefined, "a handle is linked");
   } finally { await app.close(); }
 });
 
