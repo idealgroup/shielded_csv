@@ -48,9 +48,8 @@ import { faucetAskStalled } from "./faucet-asks.js";
 import { useFaucetAsks } from "./use-faucet-asks.js";
 import { useFaucetTab } from "./use-faucet-tab.js";
 import { isoTime, timeAgo, timeAgoAt } from "./time-ago.js";
-import { contactRequestRows, requestMeta, requestTitle } from "./contact-requests.js";
-import { activityChip, activityChips, activityKind, activityMatches } from "./activity-view.js";
-import { faucetAskIsUncertain } from "./faucet-attempts.js";
+import { contactRequestRows, paidIntroducedRows, requestMeta, requestTitle } from "./contact-requests.js";
+import { ACTIVITY_CHIPS, activityChips, activityFilterValue, activityKind, activityMatches, activityTyped, faucetAskState, pendingGroup, pendingRows, sendingLabel, waitingOnYou } from "./activity-view.js";
 import { Collapse, FADE, Fade, IN, OUT, SPRING, Swap } from "./motion.jsx";
 import { claimWithdrawals, createWithdrawalTokens, isPostAddress, ADDRESS_USED_WARNING, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal, withdrawalWindowNotice } from "./withdraw.js";
 import { LIGHTNING_CHECK_MS, isLightningInvoice, lightningAddress, lightningAddressRange, lightningLabel, lightningMemo, lightningRefusal, lightningTotalRefusal, openLightning } from "./lightning.js";
@@ -610,7 +609,7 @@ function historyLabel(tx, nameOf) {
   if (tx.status === "PENDING" && tx.direction === "OUTGOING") {
     const address = tx.counterparty || tx.recipientMailbox;
     const destination = recipient || (address?.length > 21 ? shortAddress(address) : address);
-    return destination ? `Pending to ${destination}` : "Pending";
+    return sendingLabel(destination);
   }
   if (tx.paidRequest) return tx.paidRequest.kind === "sent" ? `${tx.paidRequest.name} paid your request` : tx.paidRequest.name ? `Paid ${tx.paidRequest.name}'s request` : "Paid a request";
   if (tx.status === "PRECONFIRMED") return recipient ? `Preconfirmed from ${recipient}` : "Preconfirmed";
@@ -627,13 +626,32 @@ function historyLabel(tx, nameOf) {
 // Activity's filters, and what each says when it leaves nothing.
 const ACTIVITY_FILTERS = [
   { value: "all", label: "All" },
-  { value: "sent", label: "Sent", empty: "No sent payments yet" },
-  { value: "received", label: "Received", empty: "No received payments yet" },
-  { value: "requests", label: "Requests", empty: "No requests yet" },
+  { value: "sent", label: "Sent", empty: "No sent payments yet", emptyTyped: "Nothing sent" },
+  { value: "received", label: "Received", empty: "No received payments yet", emptyTyped: "Nothing received" },
+  { value: "pending", label: "Pending", empty: "Nothing pending", emptyTyped: "Nothing pending" },
 ];
+// Pending's two groups, and their headings.
+const PENDING_HEADINGS = { you: "Waiting on you", others: "Waiting on others" };
 
-// The filter row above Activity's list and, under Sent and Received, one
-// short line under it with the type filter at its end (`TypeFilter`, over
+// A heading in Activity's list: Pending's groups, in the app's heading
+// style at 15px. Waiting on others is a section of its own after Waiting on
+// you: a clock before its name, and, below rows (not `first`), more space
+// and a hairline above it, in place of the line under the row before
+// (`data-section`, which `HistoryRow` reads).
+function ListHeading({ group, first }) {
+  const others = group === "others";
+  return (
+    <motion.li {...FADE} data-section={group} className={`px-3.5 pb-1.5 text-[15px] font-semibold leading-5 ${others && !first ? "mt-2 border-t border-black/15 pt-3.5 dark:border-white/20" : "pt-3"}`}>
+      <h2 className="flex items-center gap-1.5">
+        {others && <Icon path={CLOCK_ICON} className="size-4 shrink-0" />}
+        {PENDING_HEADINGS[group]}
+      </h2>
+    </motion.li>
+  );
+}
+
+// The filter row above Activity's list and, under Sent, Received and
+// Pending, one short line under it with the type filter at its end (`TypeFilter`, over
 // the types `activityChips` offers), left out where only All is offered.
 // `chosen`: the types chosen, none for every type.
 function ActivityFilter({ value, onChange, chips = [], chosen = [], onChips }) {
@@ -1209,6 +1227,7 @@ const SCAN_ICON = "M80-680v-200h200v80H160v120H80Zm0 600v-200h80v120h120v80H80Zm
 const COPY_ICON = "M360-240q-33 0-56.5-23.5T280-320v-480q0-33 23.5-56.5T360-880h360q33 0 56.5 23.5T800-800v480q0 33-23.5 56.5T720-240H360Zm0-80h360v-480H360v480ZM200-80q-33 0-56.5-23.5T120-160v-560h80v560h440v80H200Zm160-240v-480 480Z";
 const RESEND_ICON = "M480-160q-134 0-227-93t-93-227q0-134 93-227t227-93q69 0 132 28.5T720-690v-110h80v280H520v-80h168q-32-56-87.5-88T480-720q-100 0-170 70t-70 170q0 100 70 170t170 70q77 0 139-44t87-116h84q-28 106-114 173t-196 67Z";
 const DELETE_ICON = "M280-120q-33 0-56.5-23.5T200-200v-520h-40v-80h200v-40h240v40h200v80h-40v520q0 33-23.5 56.5T680-120H280Zm400-600H280v520h400v-520ZM360-280h80v-360h-80v360Zm160 0h80v-360h-80v360ZM280-720v520-520Z";
+const CLOCK_ICON = "m612-292 56-56-148-148v-184h-80v216l172 172ZM480-80q-83 0-156-31.5T197-197q-54-54-85.5-127T80-480q0-83 31.5-156T197-763q54-54 127-85.5T480-880q83 0 156 31.5T763-763q54 54 85.5 127T880-480q0 83-31.5 156T763-197q-54 54-127 85.5T480-80Zm0-400Zm0 320q133 0 226.5-93.5T800-480q0-133-93.5-226.5T480-800q-133 0-226.5 93.5T160-480q0 133 93.5 226.5T480-160Z";
 const HOURGLASS_ICON = "M320-160h320v-120q0-66-47-113t-113-47q-66 0-113 47t-47 113v120Zm160-360q66 0 113-47t47-113v-120H320v120q0 66 47 113t113 47ZM160-80v-80h80v-120q0-61 28.5-114.5T348-480q-51-32-79.5-85.5T240-680v-120h-80v-80h640v80h-80v120q0 61-28.5 114.5T612-480q51 32 79.5 85.5T720-280v120h80v80H160Z";
 const PASTE_ICON = "M200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h167q11-35 43-57.5t70-22.5q40 0 71.5 22.5T594-840h166q33 0 56.5 23.5T840-760v560q0 33-23.5 56.5T760-120H200Zm0-80h560v-560h-80v120H280v-120h-80v560Zm280-560q17 0 28.5-11.5T520-800q0-17-11.5-28.5T480-840q-17 0-28.5 11.5T440-800q0 17 11.5 28.5T480-760Z";
 const UPLOAD_ICON = "M440-320v-326L336-542l-56-58 200-200 200 200-56 58-104-104v326h-80ZM240-160q-33 0-56.5-23.5T160-240v-120h80v120h480v-120h80v120q0 33-23.5 56.5T720-160H240Z";
@@ -3231,10 +3250,18 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // spelling of it). While the faucet's request is not known yet (its status
   // loading), no payment is offered a card: any could be the faucet's. Only
   // one whose proof goes to a courier: a handoff file the payer hands over
-  // carries no card.
+  // carries no card. Nor a Payment request from someone who is no contact
+  // (`listed.introduced`): it is paid as they are, telling them nothing,
+  // whatever the setting.
+  // Whom payment `p` can tell it was the payer (`attribution`, the contact
+  // the wallet names): nobody for a Payment request from someone who is no
+  // contact (`listed.introduced`), even where a contact also asked at its
+  // mailbox. That payment is anonymous: every switch and every intent
+  // reads its Tell from here, so none offers or carries one.
+  const attributionOf = (p) => (p.listed?.introduced ? null : p.recipient?.attribution ?? null);
   const faucetUnknown = !!faucet && !faucet.mailbox;
   const isFaucet = (p) => p.address === faucet?.request || (!!faucet?.mailbox && p.recipient?.mailbox === faucet.mailbox);
-  const attachable = (p) => !!p.recipient && !p.recipient.withdraw && p.recipient.attachable === true && !p.recipient.attribution && !!p.recipient.courier && !faucetUnknown && !isFaucet(p);
+  const attachable = (p) => !!p.recipient && !p.recipient.withdraw && p.recipient.attachable === true && !attributionOf(p) && !!p.recipient.courier && !faucetUnknown && !isFaucet(p) && !p.listed?.introduced;
   // What the payment tells the wallet: what its switch showed, the user's
   // own choice where it was turned, else the setting as this tab read it
   // (off until read), sent explicitly so that a setting changed in another
@@ -3259,10 +3286,10 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // payee's decision. A change resets the slide before it can confirm
   // terms the user has not reviewed.
   const padShown = mode === "pad" && !!recipient && !reading && !deciding;
-  const termsShown = (p) => ({ attribution: p.recipient?.attribution?.contact ?? null, attachable: attachable(p) });
+  const termsShown = (p) => ({ attribution: attributionOf(p)?.contact ?? null, attachable: attachable(p) });
   const seen = (p) => (mode === "list" ? !!p.recipient && !undecided(p.recipient)
     : !!p.shown && p.shown.attribution === termsShown(p).attribution && p.shown.attachable === termsShown(p).attachable);
-  const told = (p) => seen(p) && !!p.recipient?.attribution && (mode === "list" ? manyTell : (p.tell ?? false));
+  const told = (p) => seen(p) && !!attributionOf(p) && (mode === "list" ? manyTell : (p.tell ?? false));
   const carries = (p) => seen(p) && (mode === "list" ? attachable(p) && (manyAttach ?? shareCard === true) : attachChoice(p));
   // The terms a slide confirms for payment `p`, as the pad showed them: its
   // request and amount, whom it tells (the contact the Tell switch names,
@@ -3272,7 +3299,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // for one decided under any other).
   const termsOf = (p) => ({
     id: p.queued, to: p.address, amount: p.amount,
-    disclosure: { tell: told(p) ? p.recipient.attribution.contact : null, attach: carries(p) },
+    disclosure: { tell: told(p) ? attributionOf(p).contact : null, attach: carries(p) },
     view: sendView, requireUnpaid: p.requireUnpaid === true, listed: p.listed ?? null,
   });
   // Each payment's intent as this slide confirms it, kept on its entry
@@ -3301,9 +3328,9 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // The payments with the pad's own taken in; on the review of a list,
   // where the pad holds none of them, the payments as they are.
   const withPad = (kept = false) => mode === "list" ? payments : payments.map((p, i) => i === at ? {
-    ...p, address, amount: sats, recipient, kept, shown: padShown ? termsShown({ address, recipient }) : p.shown ?? null,
-    tell: tell ?? (recipient?.attribution ? false : null),
-    attach: kept ? attachChoice({ address, recipient, attach }) : attach,
+    ...p, address, amount: sats, recipient, kept, shown: padShown ? termsShown({ address, recipient, listed: p.listed }) : p.shown ?? null,
+    tell: tell ?? (attributionOf({ recipient, listed: p.listed }) ? false : null),
+    attach: kept ? attachChoice({ address, recipient, attach, listed: p.listed }) : attach,
   } : p);
 
   // The payments as they stand, for a send's failure to give back (its
@@ -4226,7 +4253,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // Include the handle routes and amounts for tips, whether alone or listed.
   const tipTerms = mode === "amount" && giftKind === "tip" ? [tipTo ? reads.current : null, sats, present, replaced, reading] : null;
   const slideTerms = JSON.stringify([confirmation, mode, feeCap, tipTerms, ...standing.map(p => [
-    p.address, p.amount, p.recipient?.attribution?.contact, told(p), carries(p),
+    p.address, p.amount, attributionOf(p)?.contact, told(p), carries(p),
   ]), ...(mode === "list" ? tips.map((t) => [t.handle, t.route, t.address, t.amount]) : [])]);
   const slide = useMemo(() => ({}), [slideTerms]);
   control.current = slide;
@@ -4250,10 +4277,10 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
       return { payment: withdrawal() };
     }
     // The pad slid for is the one shown: ready() found it decided.
-    const entry = { ...payments[at], address, amount: sats, recipient, tell, attach, shown: termsShown({ address, recipient }) };
+    const entry = { ...payments[at], address, amount: sats, recipient, tell, attach, shown: termsShown({ address, recipient, listed: payments[at].listed }) };
     const [reviewed] = slideIntents([entry]) ?? [];
     if (!reviewed) return null;
-    return { list: [entry], intents: [reviewed], payment: { address, amount: sats, queued: entry.queued, intent: entry.intent, tell: !!recipient.attribution && (tell ?? false), attach: attachChoice(entry), choices: { tell, attach }, reviewed } };
+    return { list: [entry], intents: [reviewed], payment: { address, amount: sats, queued: entry.queued, intent: entry.intent, tell: !!attributionOf(entry) && (tell ?? false), attach: attachChoice(entry), choices: { tell, attach }, reviewed } };
   };
   // The slide hands over the reviewed payment. A withdrawal may first
   // need a token from the post check.
@@ -4376,20 +4403,21 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   );
 
   const fixedScan = !!(recipient?.scanned && requested);
+  const padAttribution = attributionOf({ recipient, listed: payments[at]?.listed });
   const sharingControls = (
     <>
-      {!deciding && recipient?.attribution && (
+      {!deciding && padAttribution && (
         // A long name is cut short, so the Attach switch and the row's
         // other controls stay in view.
-        <Switch fit on={tell ?? false} onClick={() => setTell(!(tell ?? false))} label={`Tell ${recipient.attribution.name} it was me`}>
+        <Switch fit on={tell ?? false} onClick={() => setTell(!(tell ?? false))} label={`Tell ${padAttribution.name} it was me`}>
           <span className="flex min-w-0 gap-1 whitespace-nowrap">
             <span className="shrink-0">Tell</span>
-            <span className="truncate">{recipient.attribution.name}</span>
+            <span className="truncate">{padAttribution.name}</span>
             <span className="shrink-0">it was me</span>
           </span>
         </Switch>
       )}
-      {!deciding && attachable({ address, recipient }) && (
+      {!deciding && attachable({ address, recipient, listed: payments[at]?.listed }) && (
         <Switch fit on={attach ?? shareCard === true} onClick={() => setAttach(!(attach ?? shareCard === true))} label="Attach my contact card">
           <span className="truncate">Attach my contact card</span>
         </Switch>
@@ -4834,7 +4862,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                   every payee that can take a card; handles and addresses
                   are never told. */}
               <div data-wallet-keyboard-secondary className="flex flex-wrap items-center gap-2">
-                {!deciding && payments.some((p) => p.recipient?.attribution) && (
+                {!deciding && payments.some(attributionOf) && (
                   <Switch fit on={manyTell} onClick={() => setManyTell(!manyTell)} label="Tell recipients it was me">
                     <span className="truncate">Tell recipients it was me</span>
                   </Switch>
@@ -4917,7 +4945,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                       <summary className="cursor-pointer break-words font-semibold">{label(standing[at])}</summary>
                       <div className="flex flex-wrap items-center gap-2 py-1">{sharingControls}</div>
                     </details>
-                    {told(standing[at]) && <p className="text-xs">Tell {recipient.attribution.name} it was me</p>}
+                    {told(standing[at]) && <p className="text-xs">Tell {attributionOf(standing[at]).name} it was me</p>}
                     {carries(standing[at]) && <p className="text-xs">My contact card is attached</p>}
                     <p className="break-words text-xs">{details(standing[at])}</p>
                   </div>
@@ -7056,16 +7084,28 @@ function NameForm({ current, field, onSave, onDone }) {
   );
 }
 
+// The look of a history row's pill (`HistoryRow`): as tall as the meta
+// line, a thin outline, no fill.
+const PILL = "block h-[18px] whitespace-nowrap rounded-full border border-black/40 px-2.5 text-[12px] font-medium leading-[16px] dark:border-white/40";
+// What a row of Pending's Waiting on others reads in, for its title and
+// meta line (its amount keeps its colour).
+const QUIET_TEXT = "text-black/55 dark:text-white/55";
+
 // A history row: its title and one meta line on the left, what it is worth
 // (or its state) on the right, the same height whatever the kind. A tap opens
 // its `actions` in place (`open`, one row at a time) below any `notes`
-// and `form`. A `slide` to pay sits below the actions where a row can be
-// paid at once. A row with nothing to do is not tappable. The
+// and `form`. A row with nothing to do is not tappable. The
 // expansion's height animates, and the row comes into view if it opened
 // below the history's edge. `compact` (Home's recent activity) is the same
-// row with less padding.
-function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, open, onToggle, onPress, notes, actions, sideActions, form, slide, compact = false, inlineActions = false }) {
+// row with less padding. `pill` (`{ label, name, onClick, disabled }`):
+// the next step of a row of Pending's Waiting on you, a small outlined pill
+// on the right in the place of the state under the amount, pressed without
+// opening the row. Opened, the row shows its own actions instead, never
+// both. `quiet`: a row of Pending's Waiting on others, its title and meta
+// line in grey.
+function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, open, onToggle, onPress, notes, actions, sideActions, form, pill = null, quiet = false, compact = false, inlineActions = false }) {
   const li = useRef(null);
+  const pillShown = Boolean(pill) && !open;
   const setRef = (el) => {
     li.current = el;
     if (typeof ref === "function") ref(el);
@@ -7077,10 +7117,21 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
     <>
       {avatar}
       <div className="min-w-0 flex-1">
-        <div className={`truncate text-[14px] font-medium transition-opacity ${muted ? "opacity-60" : ""}`}>{title}</div>
-        <div className={`truncate text-[12px] transition-opacity ${muted ? "opacity-80" : ""}`}>{meta || " "}</div>
+        <div className={`truncate text-[14px] font-medium transition-opacity ${muted ? "opacity-60" : ""} ${quiet ? QUIET_TEXT : ""}`}>{title}</div>
+        <div className={`truncate text-[12px] transition-opacity ${muted ? "opacity-80" : ""} ${quiet ? QUIET_TEXT : ""}`}>{meta || " "}</div>
       </div>
-      {!sideActions && <div className={`shrink-0 text-right tabular-nums transition-opacity ${muted ? "opacity-60" : ""}`}>{right}</div>}
+      {!sideActions && (pill ? (
+        <div className="shrink-0 text-right tabular-nums">
+          {/* With the pill on show, the line under the amount keeps its
+              height, hidden, and a copy of the pill as wide as it, with no
+              height, keeps its width: the row neither grows nor lets the
+              pill (outside this tap target, below) cover its meta line. */}
+          <div className={`transition-opacity ${muted ? "opacity-60" : ""} ${pillShown ? "[&>:last-child]:invisible" : ""}`}>{right}</div>
+          {pillShown && <span aria-hidden="true" className={`${PILL} invisible h-0! overflow-hidden border-y-0`}>{pill.label}</span>}
+        </div>
+      ) : (
+        <div className={`shrink-0 text-right tabular-nums transition-opacity ${muted ? "opacity-60" : ""}`}>{right}</div>
+      ))}
     </>
   );
   // Within every box that scrolls up to the wallet's frame, so an opened
@@ -7096,6 +7147,24 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
     heights.current[part] = height || 0;
   };
   const pad = compact ? "py-2" : "py-3";
+  const tap = expandable || onPress ? (
+    <button
+      type="button"
+      onClick={() => {
+        onPress?.();
+        if (expandable) onToggle();
+      }}
+      aria-expanded={expandable ? open : undefined}
+      aria-label={label}
+      aria-current={current ? "true" : undefined}
+      className={`flex min-w-0 w-full select-none items-start justify-between gap-3 px-3.5 ${pad} text-left outline-none focus-visible:bg-black/5 active:bg-black/5 dark:focus-visible:bg-white/10 dark:active:bg-white/10`}
+      style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}
+    >
+      {content}
+    </button>
+  ) : (
+    <div className={`flex items-start justify-between gap-3 px-3.5 ${pad}`}>{content}</div>
+  );
   return (
     <motion.li
       ref={setRef}
@@ -7108,25 +7177,25 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
       {/* The line under a row is inside its clip: on the row itself it
           would keep a closed row 1px tall, for the rows below to jump by
           when it is removed. */}
-      <div className={`border-b border-black/15 dark:border-white/20 [li:last-child>&]:border-b-0 ${sideActions ? "flex items-center" : ""}`}>
-      {expandable || onPress ? (
-        <button
-          type="button"
-          onClick={() => {
-            onPress?.();
-            if (expandable) onToggle();
-          }}
-          aria-expanded={expandable ? open : undefined}
-          aria-label={label}
-          aria-current={current ? "true" : undefined}
-          className={`flex min-w-0 w-full select-none items-start justify-between gap-3 px-3.5 ${pad} text-left outline-none focus-visible:bg-black/5 active:bg-black/5 dark:focus-visible:bg-white/10 dark:active:bg-white/10`}
-          style={{ touchAction: "manipulation", WebkitTapHighlightColor: "transparent" }}
-        >
-          {content}
-        </button>
-      ) : (
-        <div className={`flex items-start justify-between gap-3 px-3.5 ${pad}`}>{content}</div>
-      )}
+      {/* The row just above Waiting on others' heading has none: the
+          heading draws its own (`ListHeading`). */}
+      <div className={`border-b border-black/15 dark:border-white/20 [li:last-child>&]:border-b-0 [li:has(+li[data-section])>&]:border-b-0 ${sideActions ? "flex items-center" : ""}`}>
+      {pill ? (
+        // The pill sits over the tap target's right, beside it rather than
+        // in it: a button within a button is no button.
+        <div className="relative">
+          {tap}
+          <AnimatePresence initial={false}>
+            {pillShown && (
+              <motion.div key="pill" {...FADE} className={`absolute right-3.5 ${compact ? "bottom-2" : "bottom-3"} flex`}>
+                <button type="button" aria-label={pill.name} onClick={pill.onClick} disabled={pill.disabled} className={`${PILL} relative before:absolute before:-inset-x-1.5 before:-inset-y-3 before:content-[''] disabled:opacity-40`}>
+                  {pill.label}
+                </button>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+      ) : tap}
       {!open && sideActions && right}
       {open && sideActions && <div className="flex w-24 shrink-0 gap-1 pr-1">{sideActions}</div>}
       <AnimatePresence initial={false}>
@@ -7163,7 +7232,6 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
               {actions && (inlineActions ? (
                 <div role="group" aria-label="Activity actions" className="flex flex-wrap items-center gap-x-1">{actions}</div>
               ) : <div className="flex gap-2">{actions}</div>)}
-              {slide}
             </div>
           </motion.div>
         )}
@@ -7205,18 +7273,18 @@ function requestRow(entry, { status, onShow }) {
 // What the state means is in the expansion, above Retry. A row with nothing
 // to retry opens only where it has something to say that its state on the
 // right does not: why it failed, or why this browser cannot submit.
-function useFaucetRow(entry, { busy, welcomeAvailable, coordinationAvailable, onRetry }) {
+// Whether it can be retried, and how, is `faucetAskState`'s, as Pending's
+// is. `pill`: listed under Waiting on you, where Retry or Ask again is the
+// row's pill.
+function useFaucetRow(entry, { busy, welcomeAvailable, coordinationAvailable, pill = false, onRetry }) {
   const failed = entry.state === "failed";
   const recovering = entry.state === "recovering";
   const queued = entry.state === "queued";
   useFaucetStalled([entry]);
   const stalled = faucetAskStalled(entry);
-  const uncertain = coordinationAvailable && faucetAskIsUncertain(entry, busy);
-  const interrupted = entry.state === "interrupted" || (uncertain && !entry.provider);
-  const restart = uncertain && entry.provider;
+  const { interrupted, restart, retryable } = faucetAskState(entry, { busy, welcomeAvailable, coordinationAvailable });
   const state = !coordinationAvailable && entry.state === "asked" ? "Submission unavailable" : restart ? (entry.claim ? "Claim not finished" : "Sign-in not finished") : interrupted ? "Check request" : failed ? "Not queued" : recovering ? "Recovery requested" : stalled ? "No payment yet" : entry.state === "queued" ? "Queued" : "Asking…";
   const note = "text-[12px] leading-snug";
-  const retryable = coordinationAvailable && (failed || recovering || queued || interrupted || restart) && (!entry.unavailable || welcomeAvailable);
   return {
     title: "Asked Faucet",
     meta: timeAgo(entry.created),
@@ -7236,6 +7304,7 @@ function useFaucetRow(entry, { busy, welcomeAvailable, coordinationAvailable, on
       </>
     ),
     actions: retryable ? <ActivityAction icon={RESEND_ICON} label={restart ? "Ask again" : "Retry"} onClick={onRetry} disabled={busy} /> : null,
+    pill: pill && retryable ? { label: restart ? "Ask again" : "Retry", name: restart ? "Ask the faucet again" : "Retry the faucet request", onClick: onRetry, disabled: busy } : null,
   };
 }
 
@@ -7244,20 +7313,18 @@ function useFaucetRow(entry, { busy, welcomeAvailable, coordinationAvailable, on
 // contact has accepted: no `onCancel` while it is pending) and a
 // request received "<Name> requests" (Pay, or Decline, which tells them, while
 // open). One that ended unpaid is greyed and says so, with nothing to do: it
-// stays in the history as the record of how it ended. A sent request that
-// was paid has no row of its own: the payment's row says so.
-function contactRequestRow(row, { payment, onPay, onDecline, onCancel }) {
+// stays in the history as the record of how it ended. One that was paid
+// keeps its row too, marked Paid, with nothing to do, beside the payment
+// that paid it, which its opened row names where it is plainly the
+// request's (`payment`, a row of the history).
+function contactRequestRow(row, { onPay, onDecline, onCancel, payment = null }) {
   const amount = row.amount ? formatBtc(row.amount) : "Any amount";
-  // Being paid from its row (`payment`, see `payFromRow`): nothing to pay
-  // again until that payment is known not to have been made.
-  const sending = payment === "sending";
-  const label = sending ? "Sending" : row.state === "open" && payment?.refused ? "Not sent" : row.label;
   const actions = row.muted || row.state !== "open" ? null : row.kind === "sent" ? (
     onCancel && <ActivityAction icon={CLOSE_ICON} label="Cancel request" name={`Cancel the request for ${amount}`} onClick={onCancel} />
   ) : (
     <>
       <ActivityAction icon={CLOSE_ICON} label="Decline" name="Decline this request" onClick={onDecline} />
-      {row.request && <ActivityAction icon={SEND_ICON} label={sending ? "Sending…" : "Pay"} name="Pay this request" onClick={onPay} disabled={sending} primary />}
+      {row.request && <ActivityAction icon={SEND_ICON} label="Pay" name="Pay this request" onClick={onPay} primary />}
     </>
   );
   return {
@@ -7267,23 +7334,35 @@ function contactRequestRow(row, { payment, onPay, onDecline, onCancel }) {
     right: (
       <>
         {amountOf(amount, row.muted ? "line-through" : "")}
-        {subOf(<Swap id={label}>{label}</Swap>)}
+        {subOf(<Swap id={row.label}>{row.label}</Swap>)}
       </>
     ),
-    notes: row.state === "open" && payment?.refused ? <NotSent reason={payment.refused} /> : null,
+    notes: paidByNote(payment),
     actions,
   };
+}
+
+// What a paid request's opened row says of the payment that paid it, where
+// that is known: one this wallet sent, or one that came in.
+function paidByNote(payment) {
+  if (!payment) return null;
+  const when = payment.created ? timeAgo(payment.created) : null;
+  return (
+    <span className="text-[12px] leading-snug">
+      Paid by {payment.direction === "INCOMING" ? "their" : "your"} payment of {formatBtc(payment.amount)}{when ? `, ${when}` : ""}.
+    </span>
+  );
 }
 
 // A tap on the row opens it, as any row's does; its link is copied only by
 // Copy link there, beside Cancel request, so opening the row to cancel
 // copies nothing.
-function SentRequestHistoryRow({ row, onCancel, ...common }) {
+function SentRequestHistoryRow({ row, onCancel, payment = null, ...common }) {
   const present = useIsPresent();
   const request = present && row.state === "open" ? row.request : null;
   const offered = useOffered(request);
   const { copy, status } = useCopyToClipboard();
-  const details = contactRequestRow(row, { onCancel });
+  const details = contactRequestRow(row, { onCancel, payment });
   const copyLink = request && (
     <ActivityAction
       icon={status === "copied" ? CHECK_ICON : COPY_ICON}
@@ -7298,75 +7377,69 @@ function SentRequestHistoryRow({ row, onCancel, ...common }) {
   );
 }
 
-// The slide that pays a request of a fixed amount from its row: sending money
-// is always confirmed by a slide. `onPay` returns false when nothing was sent.
-// `resetAfter` is for a form that reports its own failure.
-function PaySlide({ amount, label, resetAfter, onPay }) {
-  return <SlideToConfirm onConfirm={onPay} label={label ?? `Slide to pay ${formatBtc(amount)}`} confirmedLabel="Sending" resetAfter={resetAfter} />;
-}
-
-// Why a payment made from a row was not made, among the row's notes.
-function NotSent({ reason }) {
-  return <span role="alert" className="text-[12px] leading-snug text-red-600 dark:text-red-400">Not sent: {reason}</span>;
-}
-
 // A request from someone who is no contact yet, carried by an introduction to
-// this wallet's public card: "Someone requests", until it is paid (the
-// payment's row then stands for it) or dismissed. Its slide pays it without
-// making them a contact; Add contact names them, and the form it opens adds
-// them, or adds them and pays by its own slide. Dismiss deletes the
-// introduction, with every request it carried, and tells them nothing: it
-// names the requests the row was shown with, and the wallet refuses, deleting
-// nothing, if another has arrived since, so the row is read again (every
-// contact action refreshes) for the user to decide again.
-// `payment`: how a payment made from the row stands (`payFromRow`): while it
-// is being made the slide gives way to Sending…, so it is not slid for twice.
-// `short`: the balance does not cover it, said in the slide's place.
-function introducedRow({ introduction, request }, { adding, payment, short, onAdding, onPay, onPayNow, onDismiss }) {
+// this wallet's public card: "Payment request", open until it is paid (a
+// row of its own then says so, `paidIntroducedRow`) or dismissed. Pay opens Send with the
+// request, which pays it without making them a contact, as a contact's
+// request is paid; Add contact names them, and the form it opens adds them,
+// or adds them and opens Send with the request (Add and pay). Dismiss
+// deletes the introduction, with every request it carried, and tells them
+// nothing: it names the requests the row was shown with, and the wallet
+// refuses, deleting nothing, if another has arrived since, so the row is
+// read again (every contact action refreshes) for the user to decide again.
+function introducedRow({ introduction, request }, { onAdding, onPay, onDismiss }) {
   const amount = request.amount ? formatBtc(request.amount) : "Any amount";
   const more = introduction.requests.length - 1;
-  const sending = payment === "sending";
   return {
-    title: "Someone requests",
+    title: "Payment request",
     meta: [timeAgoAt(request.timestamp), request.memo, shortAddress(introduction.mailbox)].filter(Boolean).join(" · "),
     right: (
       <>
         {amountOf(amount)}
-        {subOf(sending ? "Sending" : payment?.refused ? "Not sent" : "Open")}
+        {subOf("Open")}
       </>
     ),
     notes: (
-      <>
-        <span className="text-[12px] leading-snug">
-          Someone with the card <span className="tabular-nums">{shortAddress(introduction.mailbox)}</span> is not a contact. Pay them as they are, or add them as a contact, which trusts that card.
-          {more > 0 ? ` Dismiss also removes their ${more} other request${more === 1 ? "" : "s"}.` : ""}
-        </span>
-        {payment?.refused && <NotSent reason={payment.refused} />}
-      </>
+      <span className="text-[12px] leading-snug">
+        Someone with the card <span className="tabular-nums">{shortAddress(introduction.mailbox)}</span> is not a contact. Pay them as they are, or add them as a contact, which trusts that card.
+        {more > 0 ? ` Dismiss also removes their ${more} other request${more === 1 ? "" : "s"}.` : ""}
+      </span>
     ),
     actions: (
       <>
         <ActivityAction icon={CLOSE_ICON} label="Dismiss" name="Dismiss this request" onClick={onDismiss} />
         <ActivityAction icon={ADD_ICON} label="Add contact" name="Add them as a contact" onClick={onAdding} />
-        {!request.amount && <ActivityAction icon={SEND_ICON} label="Pay" name="Pay this request" onClick={onPay} primary />}
+        <ActivityAction icon={SEND_ICON} label="Pay" name="Pay this request" onClick={onPay} primary />
       </>
-    ),
-    slide: !request.amount ? null : sending ? (
-      <PressDepth disabled wrapperClassName="w-full" className="h-10! w-full">Sending…</PressDepth>
-    ) : adding ? null : short ? (
-      <p className="text-center text-[12px]">Not enough balance</p>
-    ) : (
-      <PaySlide amount={request.amount} onPay={onPayNow} />
     ),
   };
 }
 
+// A request an introduction carried that this wallet paid: "Payment
+// request", its amount and Paid, with nothing to do, beside the payment
+// that paid it. It stays once its introduction is dismissed as settled,
+// from the wallet's record of it, and is not removed. Opened, it names the
+// payment that paid it (`payment`, a row of the history), where one did.
+function paidIntroducedRow(item, payment) {
+  const amount = item.amount ? formatBtc(item.amount) : "Any amount";
+  return {
+    title: "Payment request",
+    meta: [timeAgo(item.created), item.memo, shortAddress(item.card)].filter(Boolean).join(" · "),
+    right: (
+      <>
+        {amountOf(amount)}
+        {subOf("Paid")}
+      </>
+    ),
+    notes: paidByNote(payment),
+  };
+}
+
 // Add the sender of an introduced request as a contact under a name: Add
-// contact only, or, for a request naming its amount, the slide that adds them
-// and pays it (one for any amount: Add and pay, then Send's pad), unless the
-// balance does not cover it (`short`). `field`: its name field, which the tap
-// that opens the form focuses.
-function IntroducedForm({ contacts, request, short, field, onAdd, onDone }) {
+// contact only, or Add and pay, which adds them and opens Send with the
+// request. `field`: its name field, which the tap that opens the form
+// focuses.
+function IntroducedForm({ contacts, field, onAdd, onDone }) {
   const [name, setName] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -7385,7 +7458,10 @@ function IntroducedForm({ contacts, request, short, field, onAdd, onDone }) {
     if (!value) return false;
     adding.current = true;
     setBusy(true);
-    onAdd(value, pay).then(onDone, (e) => {
+    // Saved, the form is closed by `onAdd` (History), and only while it is
+    // still the form the user has open. Refused, the error is this form's:
+    // closed meanwhile, it is unmounted and shows it nowhere.
+    onAdd(value, pay).catch((e) => {
       adding.current = false;
       setError(uiError(e, "Could not add the contact"));
       setBusy(false);
@@ -7417,20 +7493,13 @@ function IntroducedForm({ contacts, request, short, field, onAdd, onDone }) {
         <PressDepth depth={2} onClick={onDone} className="h-8! text-[12px]!">
           Cancel
         </PressDepth>
-        {!request.amount && (
-          <PressDepth depth={2} onClick={() => add(true)} disabled={busy} className="h-8! text-[12px]!">
-            Add and pay
-          </PressDepth>
-        )}
+        <PressDepth depth={2} onClick={() => add(true)} disabled={busy} className="h-8! text-[12px]!">
+          Add and pay
+        </PressDepth>
         <PressDepth depth={2} type="submit" disabled={busy} className="h-8! text-[12px]!">
           Add contact
         </PressDepth>
       </div>
-      {request.amount > 0 && (short ? (
-        <p className="text-center text-[12px]">Not enough balance</p>
-      ) : (
-        <PaySlide amount={request.amount} label={`Slide to add and pay ${formatBtc(request.amount)}`} resetAfter={1500} onPay={() => add(true)} />
-      ))}
     </form>
   );
 }
@@ -7560,7 +7629,7 @@ function ClaimTips({ state, faucet = false, onSignIn, onLink, onReplace, onDecli
 // (the transfers kept in their order). One payment, one row: a request of
 // this wallet's own that was paid is the payment's row, and the transfer
 // that funds a gift is the gift's.
-function historyRows({ transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), unsentGifts = new Set(), takingBackGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], contacts = [], paidRequests }) {
+function historyRows({ transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), unsentGifts = new Set(), takingBackGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], paidIntroduced = [], contacts = [], paidRequests }) {
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -7618,6 +7687,7 @@ function historyRows({ transfers: paying, queued, gifts, giftFunding = {}, givin
       giftFunded: funded,
       giftRefused: refused,
       giftTakingBack: takingBack,
+      giftGiving: giving,
       giftTakenBack: g.status === "claimed" && !!givenGiftStore.takenBack(g.id),
       canTakeBack: here === true && funded && !giving && g.status !== "claimed" && !!walletIdentity &&
         (g.owner ? g.owner === walletIdentity : said === true || !!funding),
@@ -7627,9 +7697,12 @@ function historyRows({ transfers: paying, queued, gifts, giftFunding = {}, givin
   // The coins gifts taken back here returned, each read Gift returned:
   // from the markers, so a coin's row keeps it once its gift's row is gone.
   const returned = givenGiftStore.returnedCoins();
+  // The payments that paid requests introductions carried.
+  const introducedPayments = new Set(paidIntroduced.flatMap((item) => item.payments));
   const transfers = paying
     .filter((t) => !(t.direction === "OUTGOING" && gifts.some((g) => g.address === t.counterparty)))
     .map((t) => (paidRequests[t.id] ? { ...t, paidRequest: paidRequests[t.id] } : t.direction === "INCOMING" && asked.has(t.counterparty) ? { ...t, ownRequest: asked.get(t.counterparty) } : t))
+    .map((t) => (t.direction === "OUTGOING" && introducedPayments.has(t.id) ? { ...t, paidIntroduced: true } : t))
     .map((t) => (t.direction === "INCOMING" && t.coin && returned.has(t.coin) ? { ...t, giftReturned: true } : t));
   const rows = [...transfers];
   const merged = new Set(transfers.filter((t) => t.ownRequest).map((t) => t.ownRequest.request));
@@ -7642,6 +7715,7 @@ function historyRows({ transfers: paying, queued, gifts, giftFunding = {}, givin
     // Keyed by who sent it and what: two introductions may carry the same
     // signed request. A time the courier gave that is none sorts it last.
     ...introduced.map((item) => ({ id: `introduced:${item.introduction.mailbox}:${item.request.hash}`, created: isoTime(item.request.timestamp) ?? new Date(0).toISOString(), introduced: item })),
+    ...paidIntroduced.map((item) => ({ id: item.id, created: item.created, introducedPaid: item })),
     ...given,
   ]) {
     const at = rows.findIndex((t) => t.created && t.created < row.created);
@@ -7653,13 +7727,25 @@ function historyRows({ transfers: paying, queued, gifts, giftFunding = {}, givin
 // Activity's rows (`historyRows`), as `filter`, `types` and `query` leave
 // them. A tap opens a row's actions; one row at a time. `filter`: which of
 // Activity's segments lists rows (`activityKind`), "all" for every row;
-// `types`, under Sent and Received, the types of row it lists
-// (`activityChip`), a row of any of them, none for every type; `query`,
+// `types`, under Sent, Received and Pending, the types of row it lists
+// (`activityRowTypes`), a row of any type of any of them, none for every
+// type; `query`,
 // what Activity's search matches
 // (`activityMatches`). Home's preview (`compact`) lists every row.
-function History({ compact = false, filter = "all", types = [], query = "", history, transfers: paying, gifts, requestStatus = {}, rowPayments = {}, balance = null, contacts = [], price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onPayNow, onAcceptIntroduction, onDismissIntroduction, onResend, onTakeBackGift, onShowRequest, onDismissRequested, onCancelRequested, onRetryFaucet, onUnlockWithdrawals, onName, onTakeBack, profiles = {} }) {
+function History({ compact = false, filter = "all", types = [], query = "", history, pendingContext = {}, transfers: paying, gifts, requestStatus = {}, contacts = [], price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onAcceptIntroduction, onDismissIntroduction, onResend, onTakeBackGift, onShowRequest, onDismissRequested, onCancelRequested, onRetryFaucet, onUnlockWithdrawals, onName, onTakeBack, profiles = {} }) {
   const [openId, setOpenId] = useState(null);
-  const [naming, setNaming] = useState(null);
+  const [naming, setNamingShown] = useState(null);
+  // Each opening or closing of a name form, as the user made it, so an add
+  // still saving can ask whether its form is still the one asked for:
+  // Cancel, closing or opening a row and another segment each make a new
+  // one, a refresh that drops the row (the introduction accepted) none.
+  // Leaving Activity makes none either: an Add and pay saved meanwhile
+  // still opens Send.
+  const namingNow = useRef({ id: null });
+  const setNaming = (id) => {
+    namingNow.current = { id };
+    setNamingShown(id);
+  };
   // A name form's field, focused in the tap that opens it, keyboard and all
   // (iOS raises the keyboard only for a focus within the tap).
   const nameField = useRef(null);
@@ -7694,11 +7780,15 @@ function History({ compact = false, filter = "all", types = [], query = "", hist
     };
     if (tx.contactRequest) {
       const entry = tx.contactRequest;
-      return { texts: [requestTitle(entry), entry.name, requestMeta(entry)], amount: entry.amount, addresses: [entry.address, entry.mailbox] };
+      return { texts: [requestTitle(entry), entry.name, requestMeta(entry), entry.label], amount: entry.amount, addresses: [entry.address, entry.mailbox] };
     }
     if (tx.introduced) {
       const { introduction, request } = tx.introduced;
-      return { texts: ["Someone requests", request.memo], amount: request.amount ?? null, addresses: [introduction.mailbox, request.mailbox] };
+      return { texts: ["Payment request", request.memo], amount: request.amount ?? null, addresses: [introduction.mailbox, request.mailbox] };
+    }
+    if (tx.introducedPaid) {
+      const item = tx.introducedPaid;
+      return { texts: ["Payment request", "Paid", item.memo], amount: item.amount, addresses: [item.card, item.mailbox] };
     }
     const handles = [tx.tip?.handle, tx.receivedTip?.handle].filter(Boolean).map((handle) => `@${handle}`);
     return {
@@ -7707,11 +7797,30 @@ function History({ compact = false, filter = "all", types = [], query = "", hist
       addresses: [tx.counterparty, tx.recipientMailbox, tx.queued?.address, tx.gift?.address, tx.withdrawal?.address],
     };
   };
-  const inSegment = filter === "all" ? history : history.filter((tx) => activityKind(tx) === filter);
-  const typed = types.length ? inSegment.filter((tx) => types.includes(activityChip(tx, contactOf))) : inSegment;
+  // The payment of the history that paid a request, of those named by
+  // `ids` (every payment to it, listed here or not): only where `ids` names
+  // one alone, and that one is listed; with several, none is named, since
+  // the one listed may be a later payment to the same mailbox.
+  const paymentOf = (ids) => (ids.length === 1 ? history.find((t) => t.direction && t.id === ids[0]) ?? null : null);
+  // Pending: the rows waiting on you, then those waiting on others
+  // (`pendingRows`), each group under its heading (`headed`).
+  const pending = filter === "pending" ? pendingRows(history, pendingContext) : null;
+  const inSegment = pending ? [...pending.you, ...pending.others] : filter === "all" ? history : history.filter((tx) => activityKind(tx) === filter);
+  const typed = inSegment.filter((tx) => activityTyped(tx, types, contactOf));
   const searched = query.trim() ? typed.filter((tx) => activityMatches(searchFields(tx), query)) : typed;
   const shown = compact ? history.slice(0, 3) : searched;
-  const empty = !compact && !shown.length && (query.trim() ? `No activity matches “${query.trim()}”` : ACTIVITY_FILTERS.find((f) => f.value === filter)?.empty);
+  const groupOf = (tx) => (pending && !compact ? pendingGroup(tx, pendingContext) : null);
+  const headed = (rendered) => rendered.flatMap((element, i) => {
+    const group = groupOf(shown[i]);
+    return group && (i === 0 || groupOf(shown[i - 1]) !== group)
+      ? [<ListHeading key={`heading-${group}`} group={group} first={i === 0} />, element] : [element];
+  });
+  // A type chosen that lists nothing here says so, of that type: every type
+  // is on offer whether or not any row is of it (`activityChips`).
+  const segmentEmpty = ACTIVITY_FILTERS.find((f) => f.value === filter);
+  const typeNames = types.map((type) => ACTIVITY_CHIPS.find((chip) => chip.value === type)?.label).filter(Boolean);
+  const empty = !compact && !shown.length && (query.trim() ? `No activity matches “${query.trim()}”`
+    : typeNames.length && segmentEmpty?.emptyTyped ? `${segmentEmpty.emptyTyped} under ${typeNames.join(" or ")}` : segmentEmpty?.empty);
   return (
     <section>
       {/* A filter that leaves nothing: the rows fade out before its line
@@ -7725,37 +7834,46 @@ function History({ compact = false, filter = "all", types = [], query = "", hist
         ) : (
           <motion.ul key="rows" {...FADE} className="relative">
             <AnimatePresence initial={false}>
-              {shown.map((tx) => {
-                const common = { compact, inlineActions: true, open: openId === tx.id, onToggle: toggle(tx.id) };
+              {headed(shown.map((tx) => {
+                // Under Pending's Waiting on others, a row's title and meta
+                // line are quieter (`quiet`).
+                const common = { compact, inlineActions: true, open: openId === tx.id, onToggle: toggle(tx.id), quiet: groupOf(tx) === "others" };
+                // Under Pending's Waiting on you, a row's next step is a pill
+                // on its right, pressed without opening it (`pill`); a
+                // request's are in its opened row alone.
+                const pill = groupOf(tx) === "you";
                 if (tx.asked?.faucet) {
-                  const context = { busy: faucetBusy, welcomeAvailable, coordinationAvailable, onRetry: () => onRetryFaucet(tx.asked) };
+                  const context = { busy: faucetBusy, welcomeAvailable, coordinationAvailable, pill, onRetry: () => onRetryFaucet(tx.asked) };
                   return <FaucetHistoryRow key={tx.id} {...common} entry={tx.asked} context={context} />;
                 }
                 if (tx.asked) return <HistoryRow key={tx.id} {...common} {...requestRow(tx.asked, { status: requestStatus[tx.asked.request], onShow: () => onShowRequest(tx.asked) })} />;
                 if (tx.contactRequest) {
                   const entry = tx.contactRequest;
-                  if (entry.kind === "sent") return <SentRequestHistoryRow key={tx.id} {...common} row={entry}
+                  const payment = paymentOf(entry.payment ? [entry.payment] : []);
+                  if (entry.kind === "sent") return <SentRequestHistoryRow key={tx.id} {...common} row={entry} payment={payment}
                     onCancel={pendingContacts.has(entry.contact) ? null : () => onCancelRequested(entry)} />;
-                  return <HistoryRow key={tx.id} {...common} {...contactRequestRow(entry, { payment: rowPayments[entry.request], onPay: () => onPay(entry.request, { requireUnpaid: true, listed: { received: { contact: entry.contact, hash: entry.hash } } }), onDecline: () => onDismissRequested(entry) })} />;
+                  return <HistoryRow key={tx.id} {...common} {...contactRequestRow(entry, { payment, onPay: () => onPay(entry.request, { requireUnpaid: true, listed: { received: { contact: entry.contact, hash: entry.hash } } }), onDecline: () => onDismissRequested(entry) })} />;
                 }
+                if (tx.introducedPaid) return <HistoryRow key={tx.id} {...common} {...paidIntroducedRow(tx.introducedPaid, paymentOf(tx.introducedPaid.payments))} />;
                 if (tx.introduced) {
                   const { introduction, request } = tx.introduced;
                   const adding = naming === tx.id;
-                  const short = balance !== null && request.amount > balance;
                   return (
                     <HistoryRow
                       key={tx.id}
                       {...common}
                       {...introducedRow(tx.introduced, {
-                        adding,
-                        payment: rowPayments[request.request],
-                        short,
                         onAdding: () => openName(adding ? null : tx.id),
                         onPay: () => onPay(request.request, { requireUnpaid: true, listed: { introduced: { card: introduction.mailbox, hash: request.hash } } }),
-                        onPayNow: () => onPayNow(request.request, request.amount, { listed: { introduced: { card: introduction.mailbox, hash: request.hash } } }),
                         onDismiss: () => onDismissIntroduction(introduction),
                       })}
-                      form={adding ? <IntroducedForm contacts={contacts} request={request} short={short} field={nameField} onAdd={(name, pay) => onAcceptIntroduction(introduction, request, name, pay)} onDone={() => setNaming(null)} /> : null}
+                      form={adding ? <IntroducedForm contacts={contacts} field={nameField} onAdd={(name, pay) => {
+                        const asked = namingNow.current;
+                        const still = () => namingNow.current === asked;
+                        return onAcceptIntroduction(introduction, request, name, pay, still).then(() => {
+                          if (still()) setNaming(null);
+                        });
+                      }} onDone={() => setNaming(null)} /> : null}
                     />
                   );
                 }
@@ -7767,8 +7885,10 @@ function History({ compact = false, filter = "all", types = [], query = "", hist
                 const nameable = !incoming && tx.recipientMailbox && !tx.withdrawal && !contact && !gifts.some((g) => g.address === tx.counterparty) && (nameOf(tx) === undefined || labelOf(tx) !== undefined);
                 const confirmingGift = confirming?.id === tx.id ? confirming.action : null;
                 let actions = null;
+                let rowPill = null;
                 if (tx.queued) {
                   actions = <ActivityAction icon={RESEND_ICON} label="Send again" onClick={() => onResend(tx.queued)} disabled={landing} />;
+                  if (pill) rowPill = { label: "Send again", name: `Send ${formatBtc(tx.amount)}${tx.queuedTo ? ` to ${tx.queuedTo}` : ""} again`, onClick: () => onResend(tx.queued), disabled: landing };
                 } else if (tx.gift) {
                   // One the wallet never funded has no link to share. One with
                   // neither its link nor Take back to offer has nothing to open.
@@ -7821,6 +7941,8 @@ function History({ compact = false, filter = "all", types = [], query = "", hist
                       tipRevocable(tx.tip) && <ActivityAction key="take-back" icon={RESEND_ICON} label="Take back" name={`Take back the tip to @${tx.tip.handle}`} onClick={() => { setOpenId(null); onTakeBack(tx.tip.handle, tx.tip.escrow); }} disabled={tx.status === "PENDING"} />,
                     ].filter(Boolean);
                     actions = list.length ? list : null;
+                    // A withdrawal waits on you only for its post.
+                    if (pill && tx.withdrawal?.needsToken) rowPill = { label: "Unlock", name: "Unlock this withdrawal", onClick: () => onUnlockWithdrawals(tx) };
                   }
                 }
                 const right = (
@@ -7864,10 +7986,11 @@ function History({ compact = false, filter = "all", types = [], query = "", hist
                         : null
                     }
                     actions={actions}
+                    pill={rowPill}
                     form={naming === tx.id && <NameForm current={labelOf(tx)} field={nameField} onSave={(text) => onName(tx, text)} onDone={() => setNaming(null)} />}
                   />
                 );
-              })}
+              }))}
             </AnimatePresence>
           </motion.ul>
         )}
@@ -8109,8 +8232,8 @@ export function App() {
   // refresh read them. They are the wallet's, not this browser's.
   // `view` is the view they were read under, which every contact call
   // takes: a book read under another view than the screen's is not shown.
-  const [listedBook, setBook] = useState({ contacts: [], introductions: [], requested: [], sent: [], received: [], addresses: {}, view: null });
-  const book = sameShown(listedBook.view, walletView) ? listedBook : { contacts: [], introductions: [], requested: [], sent: [], received: [], addresses: {}, view: walletView };
+  const [listedBook, setBook] = useState({ contacts: [], introductions: [], paidIntroduced: [], requested: [], sent: [], received: [], addresses: {}, view: null });
+  const book = sameShown(listedBook.view, walletView) ? listedBook : { contacts: [], introductions: [], paidIntroduced: [], requested: [], sent: [], received: [], addresses: {}, view: walletView };
   const payeeOf = (address) => book.addresses[address] ?? payees[address];
   // What this browser keeps for `mailbox` (`payees`): a name given to it,
   // or the Faucet's marker. Anything else there is a contact id an earlier
@@ -8303,7 +8426,14 @@ export function App() {
           await refreshRef.current?.();
         }
       },
-      acceptIntroduction: act(contactBook.acceptIntroduction),
+      // With whether the refresh after it read the wallet open then
+      // (`read`): Add and pay opens Send only from a fresh view.
+      acceptIntroduction: async (address, name) => {
+        await opened;
+        const contact = await contactBook.acceptIntroduction(view, address, name);
+        const read = (await refreshRef.current?.()) === true;
+        return { contact, read };
+      },
       dismissIntroduction: act(contactBook.dismissIntroduction),
       sendRequest: act(contactBook.sendRequest),
       cancelRequest: act(contactBook.cancelRequest),
@@ -8502,21 +8632,24 @@ export function App() {
     }
   };
 
+  // True once it read the wallet open now and showed it (`shownView` is
+  // that wallet's view), false where it showed nothing.
   const refresh = useCallback(async () => {
     // A hidden tab reads the wallet once it is shown again: its calls would
     // wait for that all the same (client-wallet.js), and refreshes asked
     // for meanwhile would pile up behind them.
     if (document.visibilityState === "hidden") {
       refreshWhenShown.current = true;
-      return;
+      return false;
     }
     refreshedAt.current = Date.now();
+    let read = false;
     try {
       await opened;
       const owner = metadata.identity;
       const generation = walletGeneration.current;
       const { available, view: balanceView } = await wallet.getBalance();
-      const { transfers: history, mailboxPayments, requested: asking, contacts: listed, introductions, sentRequests: sent = [], receivedRequests: received = [], publicationFailure: publication, view } = await wallet.getHistory(20);
+      const { transfers: history, mailboxPayments, requested: asking, contacts: listed, introductions, paidIntroduced = [], sentRequests: sent = [], receivedRequests: received = [], publicationFailure: publication, view } = await wallet.getHistory(20);
       const known = await contactAddresses(listed, wallet.parseRequest);
       if (!metadata.isCurrent(owner) || generation !== walletGeneration.current) return;
       // A read that straddled another wallet's arrival is not shown: the
@@ -8524,7 +8657,7 @@ export function App() {
       if (!sameView(balanceView, view)) return;
       setPublicationFailure(publication);
       // The wallet lists a contact's request once, newest last; Activity shows the newest first.
-      const next = { contacts: listed, introductions, requested: [...asking].reverse(), sent, received, addresses: known, mailboxPayments, view };
+      const next = { contacts: listed, introductions, paidIntroduced, requested: [...asking].reverse(), sent, received, addresses: known, mailboxPayments, view };
       // A request, a contact's or one an introduction carried, or an
       // introduction with none, not seen before: a notice, which leaves the
       // tab as it is. A request's opens Activity's history, where it is. A
@@ -8542,7 +8675,7 @@ export function App() {
         const text = requests.length === 1
           ? `${requests[0].fromName ?? "A contact"} requests ${requests[0].amount ? formatBtc(requests[0].amount) : "a payment"}`
           : requests.length ? `${requests.length} new payment requests` : fresh.length ? "New contact request" : null;
-        if (text && live.current.tab !== "activity") setNotice({ text, key: Date.now(), plain: !requests.length, kind: "requests" });
+        if (text && live.current.tab !== "activity") setNotice({ text, key: Date.now(), plain: !requests.length, kind: "pending" });
       }
       seenMail.current = { owner, ids: mail };
       setBook((previous) => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
@@ -8553,6 +8686,7 @@ export function App() {
       const before = shownView.current;
       if (before && !sameView(before, view) && before.identity === view.identity && before.generation === view.generation) retireShown();
       shownView.current = view;
+      read = true;
       setWalletView(view);
       setBalance(available);
       setBalanceRead(true);
@@ -8586,6 +8720,7 @@ export function App() {
       // fails once it is gone: Request is checked again either way.
       if (live.current.tab === "request") verifyShownRef.current?.();
     }
+    return read;
   }, []);
   refreshRef.current = refresh;
 
@@ -8623,13 +8758,19 @@ export function App() {
     () => contactRequestRows({ sent: book.sent, received: book.received, requested: shownRequested, transfers: shownTransfers, mailboxPayments: book.mailboxPayments, hidden: hiddenRequests }),
     [book.sent, book.received, shownRequested, shownTransfers, book.mailboxPayments, hiddenRequests],
   );
-  // The requests introductions carried, Activity's until paid: the wallet
-  // says which it has paid (a payment to one's address, landed or not, which
-  // stands for it in the history) and which are settled, every payment to
-  // them confirmed (`settled`, the check its dismissal makes).
+  // The requests introductions carried, open until paid: the wallet says
+  // which it has paid (a payment to one's address, landed or not) and which
+  // are settled, every payment to them confirmed (`settled`, the check its
+  // dismissal makes). One paid is listed as paid (`paidIntroduced`), from
+  // its introduction and, once that is dismissed as settled, from the
+  // wallet's record of it.
   const introduced = useMemo(
     () => book.introductions.flatMap((introduction) => introduction.requests.filter((request) => !request.paid).map((request) => ({ introduction, request }))),
     [book.introductions],
+  );
+  const paidIntroduced = useMemo(
+    () => paidIntroducedRows({ introductions: book.introductions, records: book.paidIntroduced ?? [] }),
+    [book.introductions, book.paidIntroduced],
   );
   // The question a wallet restored here is asked about its X handle, as
   // saved for the wallet open (tips.js, `RESTORE_KEY`): `RestoreHandle`
@@ -9528,7 +9669,7 @@ export function App() {
   // by that book's wallet (`contact.view`): never another's contact of
   // that id.
   const askContact = async (contact, amount, memo) => {
-    if (!contact) return showActivity("requests");
+    if (!contact) return showActivity("pending");
     await opened;
     await wallet.contactBook.sendRequest(contact.view, contact.id, amount || null, memo);
     await refreshRef.current?.();
@@ -9650,52 +9791,6 @@ export function App() {
     // An unexpected error cannot establish that no payment was made.
     operation.catch((e) => report({ key: Date.now(), title: "Could not send payment", detail: uiError(e, "Could not send payment") }, "unknown"));
     return { accepted: true };
-  };
-
-  // A request paid from its Activity row, by the request: "sending" from its
-  // slide on, so the row offers no second slide for a payment still being
-  // made, whatever row shows the request by then; `{ refused }`, the reason,
-  // once `send` reports that no payment was made, which the row says and
-  // which leaves the request payable. A payment that may have been made
-  // stays "sending" until its transfer is listed and the row gives way to it.
-  //
-  // Both are the view's (`view`, the book's that listed the row) that made
-  // the payment, which it is made in: kept for that view, and shown only
-  // while the screen shows it, so another wallet's rows, another copy of
-  // the same seed's included, start with none held.
-  const [rowPaymentsShown, setRowPayments] = useState({ view: null, rows: {} });
-  const rowPayments = sameShown(rowPaymentsShown.view, walletView) ? rowPaymentsShown.rows : {};
-  const payingRows = useRef({ view: null, rows: new Set() });
-  // `listed`, where the row was (payment-intent.js): that listing must
-  // still hold the request open when the wallet pays it.
-  const payFromRow = (view, request, amount, { listed = null, ...to } = {}) => {
-    if (!sameShown(payingRows.current.view, view)) payingRows.current = { view, rows: new Set() };
-    const paying = payingRows.current.rows;
-    if (paying.has(request)) return false;
-    const mark = (state) => setRowPayments((now) => (sameShown(now.view, view) ? { view, rows: { ...now.rows, [request]: state } } : { view, rows: { [request]: state } }));
-    const refuse = (refusal) => {
-      paying.delete(request);
-      mark({ refused: refusal?.reason || "Payment was not started" });
-    };
-    // A row shows no switch: its payment carries no card, whatever the
-    // sharing setting says, and tells nobody; its request must still be
-    // open when the wallet pays it, so a row another tab paid is not paid
-    // again.
-    let reviewed;
-    try {
-      reviewed = makeIntent({ to: request, amount, disclosure: { tell: null, attach: false }, view, requireUnpaid: true, listed });
-    } catch (e) {
-      refuse({ reason: uiError(e, "Payment was not started") });
-      return false;
-    }
-    const result = send({ address: request, amount, tell: false, attach: false, reviewed, ...to }, refuse);
-    if (result.accepted !== true) {
-      refuse(result);
-      return false;
-    }
-    paying.add(request);
-    mark("sending");
-    return true;
   };
 
   const latestDraftPayment = (item, holder) => {
@@ -10435,22 +10530,24 @@ export function App() {
   const setActivityView = (panel, payment = null) => setActivityShown({ panel, wallet: walletView, payment });
   // Activity's filter (`ActivityFilter`), kept while the page is open, so it
   // survives a change of tab; a reload starts at All. Under Sent and
-  // Received, the type chips chosen (`activityChip`), none for every type,
+  // Received, the type chips chosen (`activityRowTypes`), none for every type,
   // and none again whenever the segment changes.
   const [activityFilter, setActivityFilterShown] = useState("all");
   const [activityTypes, setActivityTypes] = useState([]);
+  // A value of an earlier build's, Requests, reads as Pending, which
+  // replaced it (`activityFilterValue`).
   const setActivityFilter = (value) => {
-    setActivityFilterShown(value);
+    setActivityFilterShown(activityFilterValue(value));
     setActivityTypes([]);
   };
   // Activity's search: null while closed, else what is typed in it, kept
   // as the filter is.
   const [activitySearch, setActivitySearch] = useState(null);
-  // Activity opened to show an entry of `kind` (`activityKind`; null where
-  // it may be any): a filter that hides it gives way to All, and neither a
-  // type chip nor a search hides it.
+  // Activity opened to show an entry the segment `kind` lists ("sent",
+  // "received" or "pending"; null where it may be any): a filter that hides
+  // it gives way to All, and neither a type chip nor a search hides it.
   const showActivity = (kind = null) => {
-    setActivityFilterShown((now) => (now === kind ? now : "all"));
+    setActivityFilterShown((now) => (kind !== null && now === activityFilterValue(kind) ? now : "all"));
     setActivityTypes([]);
     setActivitySearch(null);
     showTab("activity");
@@ -10738,22 +10835,29 @@ export function App() {
       )}
     </div>
   );
-  const haveHistory = Boolean(transfers.length || shownQueued.length || gifts.length || requests.length || contactRequests.rows.length || introduced.length);
+  const haveHistory = Boolean(transfers.length || shownQueued.length || gifts.length || requests.length || contactRequests.rows.length || introduced.length || paidIntroduced.length);
   // Activity's rows, for its list, Home's preview and the chips offered.
   const activityRows = historyRows({
     transfers: shownTransfers, queued: shownQueued, gifts, giftFunding, givingGifts, unsentGifts, takingBackGifts,
     walletIdentity: walletView?.identity ?? null, walletInstance: walletView?.instance ?? null,
-    requests, requestStatus, contactRows: contactRequests.rows, introduced, contacts: book.contacts, paidRequests: contactRequests.paid,
+    requests, requestStatus, contactRows: contactRequests.rows, introduced, paidIntroduced, contacts: book.contacts, paidRequests: contactRequests.paid,
   });
+  // What Pending's rule reads besides the rows (`pendingGroup`): the
+  // wallet's word on its requests, and what this browser can do with a
+  // faucet ask, as the ask's row reads it.
+  const pendingContext = { requestStatus, faucet: { busy: faucetBusy, welcomeAvailable: offers.welcome, coordinationAvailable: canCoordinateFaucet } };
   // The type chips Sent or Received offers, and those chosen. A type that
   // stops being offered (its last row gone from the segment) is taken off
   // the choice at once, so the choice and its tags never disagree, and a
   // later row of that type brings no filter back.
-  const chipOptions = activityChips(activityRows, activityFilter, contactOfTransfer);
+  const chipOptions = activityChips(activityRows, activityFilter, contactOfTransfer, [], pendingContext);
   const shownTypes = activityTypes.filter((type) => chipOptions.some((c) => c.value === type));
   useEffect(() => {
     if (shownTypes.length < activityTypes.length) setActivityTypes(shownTypes);
   });
+  // What waits on this wallet, counted on Activity's tab: Pending's first
+  // group, from the same rows and the same rule (`pendingGroup`).
+  const waitingCount = waitingOnYou(activityRows, pendingContext);
   const renderHistory = (compact = false) => (
     <History
       compact={compact}
@@ -10761,13 +10865,12 @@ export function App() {
       types={shownTypes}
       query={activitySearch ?? ""}
       history={activityRows}
+      pendingContext={pendingContext}
       transfers={shownTransfers}
       onUnlockWithdrawals={(tx) => setActivityView("unlock", tx.id)}
       gifts={gifts}
       requestStatus={requestStatus}
       contacts={book.contacts}
-      rowPayments={rowPayments}
-      balance={balanceRead ? balance : null}
       price={price}
       nameOf={nameOfTransfer}
       labelOf={labelOfTransfer}
@@ -10785,22 +10888,32 @@ export function App() {
       // A request paid from its row must still be open when the wallet pays it.
       // Where it was listed goes with it (`listed`): that listing must still hold it.
       onPay={(request, { requireUnpaid = false, listed = null } = {}) => openSend(request, 0, null, { requireUnpaid, listed })}
-      // Paid from its row, by its slide: false when nothing was sent.
-      onPayNow={(request, amount, to) => payFromRow(book.view, request, amount, to)}
-      // Added and paid: anonymously, as the wallet pays a contact
-      // whose acceptance it has not heard confirmed (`attribution`
-      // names nobody until then), so nothing claims to tell them.
-      // Both in the wallet the book that listed it was read under.
-      onAcceptIntroduction={async (introduction, request, name, pay) => {
+      // Added and paid: in Send, anonymously, as the wallet pays a
+      // contact whose acceptance it has not heard confirmed
+      // (`attribution` names nobody until then, and an accepted
+      // contact gets no card), so nothing claims to tell them.
+      // Send opens in the wallet the book that listed it was read under
+      // (`view`), and only while that wallet is still the one shown: a
+      // wallet put in place while the acceptance was saved (another copy
+      // of the same words included) is not paid from it. The generation is
+      // checked too, as the view shown lags a switch until a refresh reads
+      // the new wallet (one that fails leaves it the old one), and the
+      // refresh after the acceptance must have read the wallet (`read`):
+      // another copy of the same words, put in place as it was saved, is
+      // seen only by a read, which retires the copy before. Nor does
+      // Send open once the user closed the form that asked for it
+      // (`wanted`: Cancel, the row closed, another segment), though the
+      // contact is still added.
+      onAcceptIntroduction={async (introduction, request, name, pay, wanted) => {
         const { view } = book;
-        const contact = await contactActions.acceptIntroduction(introduction.mailbox, name);
-        if (!pay) return;
+        const generation = walletGeneration.current;
+        const { contact, read } = await contactActions.acceptIntroduction(introduction.mailbox, name);
+        if (!pay || !wanted() || !read || generation !== walletGeneration.current || !sameShown(shownView.current, view)) return;
         // Accepted, the request is the contact's (its record, by the
         // contact's id and its hash): that record must still be open
         // when the wallet pays it, so a cancellation since is not paid.
         const listed = Number.isSafeInteger(contact) ? { received: { contact, hash: request.hash } } : null;
-        if (request.amount) payFromRow(view, request.request, request.amount, { listed });
-        else openSend(request.request, 0, null, { requireUnpaid: true, listed });
+        openSend(request.request, 0, null, { requireUnpaid: true, listed });
       }}
       onDismissIntroduction={(introduction) => contactActions.dismissIntroduction(introduction.mailbox, introduction.requests.map((r) => r.hash)).catch(() => refreshRef.current?.())}
       onResend={(q) => openSend(q.address, q.amount, q.id, choicesOf(q))}
@@ -10901,6 +11014,7 @@ export function App() {
               tab={tab}
               viewKey={tab === "send" ? `send-${sendStart.key}` : tab}
               onSelect={selectTab}
+              badges={{ activity: waitingCount }}
               title={tab === "send" ? "Send" : tab === "request" ? "Request" : undefined}
               close={close}
               notice={<WalletBusyNotice className="mb-1" />}

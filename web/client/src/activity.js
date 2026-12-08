@@ -2,7 +2,7 @@ import { transferProgress } from "./transfer-progress.js";
 import { isoTime } from "./time-ago.js";
 
 // Map a wallet snapshot to Activity without changing verification candidates.
-export function activityHistory({ history, receipt, incoming, requests, contacts = [], introductions = [], sentRequests = [], receivedRequests = [] }, limit = 20) {
+export function activityHistory({ history, receipt, incoming, requests, contacts = [], introductions = [], paidIntroduced = [], sentRequests = [], receivedRequests = [] }, limit = 20) {
   // Handed over by their payers once preconfirmed, verified; not in the
   // balance until their sigils land and the wallet completes their proofs.
   // A payment may have several prepared candidates. Show its latest retained
@@ -100,6 +100,8 @@ export function activityHistory({ history, receipt, incoming, requests, contacts
     }
   }
   // A request an introduction carried comes with `paid` and `settled` as
-  // the wallet decides them (`introductions`), not read from the history.
-  return { transfers: [...announced, ...transfers].slice(0, limit), mailboxPayments, requested, contacts, introductions, sentRequests, receivedRequests };
+  // the wallet decides them (`introductions`), not read from the history;
+  // one paid is kept by the wallet once its introduction is dismissed as
+  // settled (`paidIntroduced`, `paid_introduced_requests`).
+  return { transfers: [...announced, ...transfers].slice(0, limit), mailboxPayments, requested, contacts, introductions, paidIntroduced, sentRequests, receivedRequests };
 }

@@ -150,8 +150,9 @@ function useWalletKeyboardViewport(frameRef) {
 // back to All, and from there, as from Contacts and Settings, Home opens.
 // `notice`: a status the whole wallet shows (the wallet busy in another
 // tab), in the flow just above the tab bar, where it takes room from the
-// pane rather than covering a control.
-export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, home, foot, full = false, notice = null, children }) {
+// pane rather than covering a control. `badges`: a count on a tab's icon,
+// by tab (Activity's, what waits on this wallet), none at zero.
+export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, home, foot, full = false, notice = null, badges = {}, children }) {
   useEscapeToClose(home);
   const onTab = TABS.some((t) => t.icon && t.value === tab);
   const walletFrame = useRef(null);
@@ -210,18 +211,29 @@ export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, h
           className="shrink-0 overflow-hidden"
         >
           <nav aria-label="Wallet" className="grid grid-cols-4 border-t border-black/15 pt-1 dark:border-white/20">
-            {TABS.filter((item) => item.icon).map(({ value, label, icon }) => (
-              <button
-                key={value}
-                type="button"
-                aria-current={tab === value ? "page" : undefined}
-                onClick={() => onSelect(value)}
-                className="flex min-h-12 flex-col items-center justify-center gap-1 rounded-md text-xs font-medium opacity-65 hover:opacity-100 focus-visible:outline-2 focus-visible:-outline-offset-2 aria-[current=page]:font-bold aria-[current=page]:opacity-100"
-              >
-                <WalletIcon path={icon} className="size-5" />
-                {label}
-              </button>
-            ))}
+            {TABS.filter((item) => item.icon).map(({ value, label, icon }) => {
+              const count = badges[value] > 0 ? badges[value] : 0;
+              return (
+                <button
+                  key={value}
+                  type="button"
+                  aria-current={tab === value ? "page" : undefined}
+                  aria-label={count ? `${label}, ${count} waiting on you` : undefined}
+                  onClick={() => onSelect(value)}
+                  className="flex min-h-12 flex-col items-center justify-center gap-1 rounded-md text-xs font-medium opacity-65 hover:opacity-100 focus-visible:outline-2 focus-visible:-outline-offset-2 aria-[current=page]:font-bold aria-[current=page]:opacity-100"
+                >
+                  <span className="relative">
+                    <WalletIcon path={icon} className="size-5" />
+                    {count > 0 && (
+                      <span data-badge="" aria-hidden="true" className="absolute -right-2.5 -top-1.5 grid h-4 min-w-4 place-items-center rounded-full border border-white bg-black px-1 text-[10px] font-bold leading-none text-white tabular-nums dark:border-black dark:bg-white dark:text-black">
+                        {count > 99 ? "99+" : count}
+                      </span>
+                    )}
+                  </span>
+                  {label}
+                </button>
+              );
+            })}
           </nav>
         </motion.div>
       </div>
