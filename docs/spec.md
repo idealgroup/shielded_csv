@@ -172,7 +172,7 @@ Once the sender has ratcheted, it can deliver any coin it sent again, however lo
 
 > **Note — Publisher fees.** Publisher fees will use this property. A fee is an outgoing coin to the publisher in the committed state. The publisher checks its coin using $\pi_{\mathsf{prep}}$ and the sigil’s publication proof. Fees are not otherwise specified in this version.
 
-If $\xi$ is never published, its coins are never finalised. The sender replaces it (see [Signing and retries](#signing-and-retries)) and hands each recipient the new $\pi_{\mathsf{prep}}$.
+If $\xi$ expires unpublished, the sender can prove its expiry and non-inclusion, then replace it with a sigil that includes the same coins (see [Signing and retries](#signing-and-retries)). The sender hands each recipient the new $\pi_{\mathsf{prep}}$.
 
 ### Confirmations
 
@@ -189,7 +189,7 @@ Light clients treat L2 confirmation as final under the [validator trust assumpti
 A sigil is **preconfirmed** when the **admitting party** returns a signed [receipt](#receipt) promising that consensus will accept it. This party is the publisher under L1 sequencing and the validator under validator sequencing. Wallets pin its **receipt key**.
 
 1. The sender signs its sigil, records it as its account’s single live sigil, and submits it to the publisher. Under validator sequencing, the publisher forwards it to the validator.
-2. The admitting party checks that consensus would accept the sigil in the next L2 block, admitting at most one live sigil per nullifier. An unpublished sigil stops being live once its anchor is inadmissible for the next block, and the sender may then replace it under the same key (see [Signing and retries](#signing-and-retries)). It durably records the sigil and signs a receipt, which the publisher returns to the sender.
+2. The admitting party checks that consensus would accept the sigil in the next L2 block, admitting at most one live sigil per nullifier. The admitting party durably records the sigil and signs a receipt, which the publisher returns to the sender. The sender may replace a sigil under the same key after proving both anchor expiry and non-inclusion (see [Signing and retries](#signing-and-retries)).
 3. The sender verifies the receipt against its live sigil and pinned receipt key, then stores it. The payment is now preconfirmed. Recipients receive the same assurance through the [payment handoff](#payment-flow).
 4. The sigil is posted to the DA layer in a bundle or L2 block. If publication is lost, the responsible [publisher](#publisher) or [validator](#validator) resubmits the same bytes.
 
@@ -217,7 +217,7 @@ A withdrawal is an ordinary payment whose recipient is a **withdrawal commitment
 4. Once the sigil has $D$ L1 confirmations, the bridge checks the coin with its own publication proof, as a recipient would before $\mathsf{Receive}$ ([Payment flow](#payment-flow), step 7): it decides $\pi_{\mathsf{prep}}$ and checks the paths and the publication. It proves nothing.
 5. The bridge records the withdrawal key as paid. It then pays $v$, less its fee, to $s$ from $\mathsf{BRIDGE\_SCRIPT}$, with an $\mathsf{OP\_RETURN}$ output carrying the key. The sender recognises the payout by the key.
 
-If the sigil is never published, the sender may replace it and give the bridge the new $\pi_{\mathsf{prep}}$ (see [Signing and retries](#signing-and-retries)). If it drops the coin instead, nothing is paid. The payout is public on L1; the bridge learns the coin, the statement of $\pi_{\mathsf{prep}}$ and the withdrawal opening. A finalised withdrawal cannot be refunded, so the sender trusts the [bridge](#bridge) to pay it. Fees are not otherwise specified in this version.
+If the wallet proves that a signed sigil has expired without publication, it can retry with the same withdrawal coin under a replacement sigil and give the bridge an updated claim with the new $\pi_{\mathsf{prep}}$ and the same withdrawal key. The wallet rolls back a withdrawal only when recovering an interrupted unsigned attempt (see [Signing and retries](#signing-and-retries)). A payout requires finalisation of the coin. The payout is public on L1, and the bridge learns the coin, the statement of $\pi_{\mathsf{prep}}$ and the withdrawal opening. A finalised withdrawal cannot be refunded, so the sender trusts the [bridge](#bridge) to pay it. Fees are not otherwise specified in this version.
 
 #### Lightning payments
 
@@ -1397,14 +1397,16 @@ Once it has the receipt, the wallet sends the claim to the bridge and verifies t
 
 The client catches its account up with $\mathsf{Exclude}$ and anchors each sigil at the account anchor $\ell_t$ that leaves. Consensus accepts it only in a block $n$ with $1\le n-t\le A\le B$, so a published sigil always satisfies the bound $\mathsf{verifySigil}$ checks, and $\pi_{\mathsf{prep}}$ never needs fresher evidence.
 
-A publication key has at most one live sigil. The client may retransmit identical signed bytes, but must not change the commitment or anchor while the earlier sigil remains admissible. Before replacing a candidate, it establishes that:
+**Unsigned recovery.** The current wallet can roll back an interrupted payment or withdrawal if the attempt record remains and the only changes to the account apart from ledger catch-up are the attempt’s unsigned sends. It restores the saved account state and proof, removing those transfers and their coins, including the withdrawal record if present. An attempt that returned with its coin still in the wallet can be continued by publishing it.
 
-* the old anchor is inadmissible for the next publication block; and
-* the key has not appeared from the account anchor through the current authenticated tip, by running $\mathsf{Exclude}$ to that tip from the account proof the old sigil was prepared over.
+**Signed sigils.** A publication key has at most one live sigil. While it is live, a retry uses the identical signed bytes. The wallet records those bytes durably before submitting them. To discard a signed candidate for replacement, the wallet needs both of the following at an authenticated ledger tip:
 
-It then proves $\mathsf{Prepare}$ over the new state, signs the replacement at its anchor, and gives the new $\pi_{\mathsf{prep}}$ to every recipient whose coin the old sigil would have finalised. The coins are already in the account.
+* The old anchor is at least $A$ blocks behind the tip, so the next publication block is past the sigil’s admissible interval.
+* A verified range proves the nullifier absent in every block after the sigil’s anchor through that tip. Before re-signing, the wallet also establishes lifetime exclusion from the account anchor through the same tip and catches up with $\mathsf{Exclude}$.
 
-An unsuccessful publication executes no account transition; a published candidate is applied to its exact committed state (see [$\mathsf{Ratchet}$](#4-ratchet)). Historical exclusion, not this policy, prevents a later publication under the same key from being accepted as another valid finalisation.
+A submission timeout, a publisher’s stale-anchor response or a bridge’s expired-claim report alone is insufficient. If the exact sigil has already landed, the wallet applies [$\mathsf{Ratchet}$](#4-ratchet) to the state it committed.
+
+**Replacement and retry.** Publication retry and wallet maintenance can replace a proven-dead sigil. The wallet discards the old sigil and its receipt. Every original coin stays pending with its existing debit. The wallet runs $\mathsf{Prepare}$ at the new anchor, signs under the same key and saves the replacement before submitting it. The sender gives each recipient an updated handoff when retrying delivery. For a withdrawal this means retrying the claim for the same coin. Historical exclusion prevents a later publication under the same key from being accepted as another valid finalisation.
 
 #### Confirmations
 
