@@ -138,7 +138,7 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
   let issued = 0, faucetIssued = 0;
   const providerRequests = new Map();
   // The wallet's contacts, as its calls keep them.
-  const book = { contacts: [], introductions: [], requested: [], sent: [], received: [] };
+  const book = { contacts: [], introductions: [], paidIntroduced: [], requested: [], sent: [], received: [] };
   const contactCalls = [];
   // Everything Copy has copied, in order.
   const copied = [];
@@ -216,7 +216,7 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
     // sign-in's code must have been issued by.
     ...(names ? { names: { available: true, origin: NAMES_ORIGIN, ...names, as: view => boundNames(names, view, () => currentView()) } } : {}),
     getBalance: async () => { metadata.activate(metadata.identity); return { available: 5 }; },
-    getHistory: async () => ({ transfers: [], requested: book.requested, sentRequests: book.sent, receivedRequests: book.received, contacts: book.contacts, introductions: book.introductions, publicationFailure: null }),
+    getHistory: async () => ({ transfers: [], requested: book.requested, sentRequests: book.sent, receivedRequests: book.received, contacts: book.contacts, introductions: book.introductions, paidIntroduced: book.paidIntroduced, publicationFailure: null }),
     backupError: () => null,
     storedMnemonic: async () => "alpha beta gamma",
     backupWords: async () => "alpha beta gamma",
@@ -306,13 +306,15 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
         book.introductions = book.introductions.filter(i => i !== intro);
         return true;
       },
-      // As the wallet checks it: exactly the requests named, each settled.
+      // As the wallet checks it: exactly the requests named, each settled;
+      // each is kept as paid (`paid_introduced_requests`).
       dismissSettledIntroduction: async (address, hashes) => {
         contactCalls.push({ name: "dismissSettledIntroduction", args: [address, hashes] });
         const intro = book.introductions.find(i => i.mailbox === address);
         const carried = intro?.requests.map(r => r.hash) ?? [];
         if (!intro || carried.length !== hashes.length || !carried.every(h => hashes.includes(h)) || !intro.requests.every(r => r.settled)) return false;
         book.introductions = book.introductions.filter(i => i !== intro);
+        book.paidIntroduced = [...book.paidIntroduced, ...intro.requests.map(r => ({ card: address, hash: r.hash, mailbox: r.mailbox, amount: r.amount, memo: r.memo, timestamp: r.timestamp, paid_at: r.timestamp, payments: r.payments ?? [] }))];
         return true;
       },
       sendRequest: async (id, amount, memo) => {
@@ -526,10 +528,11 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
       if (name === "./motion.jsx") return { FADE: { exit: {} }, Fade: element("div"), Swap: element("span"), Collapse: wrapper };
       if (name === "./shell.jsx") return {
         ...shellActions(React), TABS: tabs, formatBtc: amount => `₿ ${amount}`, useFit: () => () => {},
-        WalletFrame: ({ title, top, close, foot, notice, children, onSelect }) => React.createElement("main", null,
+        WalletFrame: ({ title, top, close, foot, notice, children, onSelect, badges = {} }) => React.createElement("main", null,
           title && React.createElement("h1", null, title), top,
           close && React.createElement("button", { "aria-label": close.label, onClick: close.onClick, "data-esc-close": "" }), children, foot, notice,
-          React.createElement("nav", null, tabs.map(tab => React.createElement("button", { key: tab.value, onClick: () => onSelect(tab.value) }, tab.label)))),
+          // A tab's badge as its count, read by `badge`; the button's text stays its label.
+          React.createElement("nav", null, tabs.map(tab => React.createElement("button", { key: tab.value, onClick: () => onSelect(tab.value), "data-badge": badges[tab.value] > 0 ? String(badges[tab.value]) : undefined }, tab.label)))),
         WalletHome: ({ balance, activity, banner, children, onSend, onReceive, onGetCoins, onActivity }) => React.createElement("section", null,
           React.createElement("p", { "data-balance": "" }, `Balance ${balance}`),
           React.createElement("button", { onClick: onSend }, "Send"),
@@ -3399,99 +3402,67 @@ test("real App: an introduction is accepted under a name or dismissed", async ()
   }
 });
 
-test("real App: a request an introduction carried is Activity's: paid as is, added and paid by a slide, or only added", async () => {
+test("real App: a request an introduction carried is Activity's: paid as is or added and paid, through Send, or only added", async () => {
   const introduction = () => [{ card: "tscsv1introducer", mailbox: "7ae2344dc7acd77044bf683ca830988770965d61a8dadbb9b40dc5fa5c6bcf3e", timestamp: 1_800_000_000, requests: [{ request: "tscsv1asking", hash: "693e80aa50c719ea0ca78f2e7f1e2614b611072e5ea6e1cb167727e1482c535c", mailbox: "asking-mailbox", amount: 5, memo: "lunch", timestamp: 1_800_000_000 }] }];
   for (const way of ["pay", "add and pay", "add"]) {
     const app = await harness({ initiallyActive: "wallet-a" });
     app.book.introductions = introduction();
+    askingParsed(app);
+    // As the wallet decides: a card that is no contact's names nobody to
+    // tell; a contact whose acceptance it has not heard confirmed neither,
+    // and takes no card.
+    if (way === "add and pay") app.wallet.contactBook.recipient = async () => ({ payee: { contact: 1, name: "Dana" }, attribution: null, attachable: false });
     const paid = [];
-    app.wallet.pay = async (to, amount, options = {}) => { paid.push({ to, amount, tell: !!options.tellSender }); };
+    app.wallet.pay = async (to, amount, options = {}) => { paid.push({ to, amount, tell: !!options.tellSender, attach: options.attachCard, open: options.requireUnpaid === true, listed: options.reviewed.listed }); };
     try {
       await contactsMode(app);
       assert.doesNotMatch(app.host.textContent, /Someone/, "not among the contacts");
       await app.click("Activity");
-      assert.match(app.host.textContent, /Someone requests/);
+      assert.match(app.host.textContent, /Payment request/);
       assert.match(app.host.textContent, /lunch/);
-      await app.expand("Someone requests");
+      await app.expand("Payment request");
+      assert.equal(app.host.querySelector('[role="slider"], [aria-label^="Slide to"]'), null, "no slide on the row");
       if (way === "pay") {
-        await app.click("Slide to pay ₿ 5");
+        await app.click("Pay this request");
         assert.equal(app.contactCalls.some(c => c.name === "acceptIntroduction"), false, "paid without becoming a contact");
       } else {
         await app.click("Add them as a contact");
         await app.fill("Name", "Dana");
-        await app.click(way === "add" ? [...app.host.querySelectorAll("form button")].find(b => b.textContent === "Add contact") : "Slide to add and pay ₿ 5");
+        assert.equal(app.host.querySelector('form [aria-label^="Slide to"]'), null, "no slide in the form");
+        await app.click([...app.host.querySelectorAll("form button")].find(b => b.textContent === (way === "add" ? "Add contact" : "Add and pay")));
         assert.equal(JSON.stringify(app.contactCalls.filter(c => c.name === "acceptIntroduction").map(c => c.args)), '[["7ae2344dc7acd77044bf683ca830988770965d61a8dadbb9b40dc5fa5c6bcf3e","Dana"]]', "accepted once");
       }
       await app.settle(() => {});
+      if (way !== "add") {
+        assert.equal(app.host.querySelector("h1")?.textContent, "Send", "Pay opens Send");
+        assert.match(app.host.textContent, /Total₿ 5/, "with the request's amount");
+        assert.equal(app.host.querySelector('button[aria-label^="Tell "]'), null, "with nobody to tell");
+        if (way === "add and pay") assert.equal(app.button("Attach my contact card"), undefined, "and no card for a contact");
+        assert.equal(paid.length, 0, "nothing paid before Send's slide");
+        await app.click("Slide to send");
+        await app.settle(() => {});
+      } else assert.notEqual(app.host.querySelector("h1")?.textContent, "Send");
       // Anonymous, also when added: the wallet tells a new contact nothing
       // until it confirms the acceptance.
-      assert.equal(JSON.stringify(paid), way === "add" ? "[]" : '[{"to":"tscsv1asking","amount":5,"tell":false}]');
+      const listed = way === "pay" ? { introduced: { card: "7ae2344dc7acd77044bf683ca830988770965d61a8dadbb9b40dc5fa5c6bcf3e", hash: "693e80aa50c719ea0ca78f2e7f1e2614b611072e5ea6e1cb167727e1482c535c" } }
+        : { received: { contact: 1, hash: "693e80aa50c719ea0ca78f2e7f1e2614b611072e5ea6e1cb167727e1482c535c" } };
+      assert.deepEqual(paid, way === "add" ? [] : [{ to: "tscsv1asking", amount: 5, tell: false, attach: false, open: true, listed }]);
     } finally { await app.close(); }
   }
 });
 
+// Whether the amount column of the history row that shows `text` is hidden
+// (a request's keeps it, its buttons on a line of their own).
+const amountHidden = (app, text) => [...app.host.querySelectorAll("button[aria-expanded]")].find(b => b.textContent.includes(text))
+  .querySelector(".shrink-0.text-right > div").className.split(" ").includes("invisible");
 const introducedBy = (requests) => [{ card: "tscsv1introducer", mailbox: "7ae2344dc7acd77044bf683ca830988770965d61a8dadbb9b40dc5fa5c6bcf3e", timestamp: 1_800_000_000, requests }];
 const asking = (extra = {}) => ({ request: "tscsv1asking", hash: "693e80aa50c719ea0ca78f2e7f1e2614b611072e5ea6e1cb167727e1482c535c", mailbox: "asking-mailbox", amount: 5, memo: "lunch", timestamp: 1_800_000_000, paid: false, settled: false, ...extra });
-
-test("real App: an introduced request being paid from its row offers no second slide, until the payment is refused unmade", async () => {
-  for (const outcome of ["unknown", "not-made"]) {
-    const app = await harness({ initiallyActive: "wallet-a" });
-    app.book.introductions = introducedBy([asking()]);
-    let attempts = 0, fail;
-    app.wallet.pay = () => { attempts++; return new Promise((_, reject) => { fail = reject; }); };
-    try {
-      await app.activate("wallet-a");
-      await app.expand("Someone requests");
-      await app.click("Slide to pay ₿ 5");
-      assert.equal(attempts, 1);
-      assert.equal(app.button("Slide to pay ₿ 5"), undefined, "no slide while the payment is being made");
-      assert.equal(app.button("Sending…").disabled, true);
-      // The history is mounted again: the payment is the App's, not the row's.
-      await app.click("Request"); await app.click("Activity");
-      await app.expand("Someone requests");
-      assert.equal(app.button("Slide to pay ₿ 5"), undefined, "nor after leaving Activity and coming back");
-      assert.equal(app.button("Sending…").disabled, true);
-      await app.settle(() => fail(paymentFailure("The publisher could not be reached", outcome)));
-      if (outcome === "unknown") {
-        assert.equal(app.button("Slide to pay ₿ 5"), undefined, "a payment that may have been made cannot be slid for again");
-        assert.ok(app.button("Sending…"));
-      } else {
-        assert.ok(app.button("Slide to pay ₿ 5"), "a payment not made can be");
-        assert.match(app.host.textContent, /Not sent: The publisher could not be reached/, "the row says why");
-        await app.click("Slide to pay ₿ 5");
-        assert.equal(attempts, 2);
-      }
-    } finally { await app.close(); }
-  }
-});
-
-test("real App: Slide to add and pay pays the new contact anonymously, and a refusal leaves their request payable with its reason", async () => {
-  const app = await harness({ initiallyActive: "wallet-a" });
-  app.book.introductions = introducedBy([asking()]);
-  const paid = [];
-  let fail;
-  app.wallet.pay = (to, amount, options) => { paid.push({ to, amount, tellSender: options.tellSender }); return new Promise((_, reject) => { fail = reject; }); };
-  try {
-    await app.activate("wallet-a");
-    await app.expand("Someone requests");
-    await app.click("Add them as a contact");
-    await app.fill("Name", "Dana");
-    await app.click("Slide to add and pay ₿ 5");
-    await app.settle(() => {});
-    assert.equal(JSON.stringify(paid), '[{"to":"tscsv1asking","amount":5,"tellSender":false}]', "anonymous: the wallet tells no contact before it confirms the acceptance");
-    assert.doesNotMatch(app.host.textContent, /Someone requests/);
-    // As the wallet does: the request is the new contact's once accepted.
-    app.book.requested = [{ request: "tscsv1asking", hash: "693e80aa50c719ea0ca78f2e7f1e2614b611072e5ea6e1cb167727e1482c535c", mailbox: "asking-mailbox", from: app.book.contacts.length, fromName: "Dana", amount: 5, memo: "lunch", created: "2026-11-16T00:00:00.000Z", paid: false }];
-    await app.emit();
-    await app.expand("Dana");
-    assert.equal(app.button("Pay this request").disabled, true, "the contact's request is being paid: nothing to pay again");
-    assert.equal(app.button("Pay this request").textContent, "Sending…");
-    await app.settle(() => fail(paymentFailure("The publisher could not be reached")));
-    assert.match(app.host.textContent, /Not sent: The publisher could not be reached/, "the reason is in the row");
-    assert.equal(app.button("Pay this request").disabled, false, "and the request can be paid");
-    assert.equal(app.button("Pay this request").textContent, "Pay");
-  } finally { await app.close(); }
-});
+// The request `asking` carries, as the wallet parses it: its amount for
+// Send to fill (`amount`), and no contact card.
+const askingParsed = (app, amount = 5) => {
+  const parse = app.wallet.parseRequest;
+  app.wallet.parseRequest = async request => request === "tscsv1asking" ? { address: request, mailbox: "asking-mailbox", courier: "https://courier.test", card: false, amount } : parse(request);
+};
 
 test("real App: introduced requests are keyed by who sent them, and a time out of range does not stop Activity", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
@@ -3502,7 +3473,7 @@ test("real App: introduced requests are keyed by who sent them, and a time out o
   ];
   try {
     await app.activate("wallet-a");
-    const rows = [...app.host.querySelectorAll("button[aria-expanded]")].filter(b => b.textContent.includes("Someone requests"));
+    const rows = [...app.host.querySelectorAll("button[aria-expanded]")].filter(b => b.textContent.includes("Payment request"));
     assert.equal(rows.length, 2, "the same request from two senders is a row for each");
     await contactsMode(app);
   } finally { await app.close(); }
@@ -3514,7 +3485,7 @@ test("real App: Dismiss this request names the requests its row showed, and one 
   const second = asking({ request: "tscsv1second", hash: "cacdd71825627f014342b616a8f578b3c79f7c5ea17056346a6fd0554aef89ae", mailbox: "second-mailbox", amount: 3, memo: "dinner" });
   try {
     await app.activate("wallet-a");
-    await app.expand("Someone requests");
+    await app.expand("Payment request");
     // The wallet takes a second request from the same sender; the row has not been read again.
     app.book.introductions = introducedBy([asking(), second]);
     await app.click("Dismiss this request");
@@ -3526,7 +3497,7 @@ test("real App: Dismiss this request names the requests its row showed, and one 
     await app.click("Dismiss this request");
     assert.equal(JSON.stringify(app.contactCalls.filter(c => c.name === "dismissIntroduction").at(-1).args), '["7ae2344dc7acd77044bf683ca830988770965d61a8dadbb9b40dc5fa5c6bcf3e",["693e80aa50c719ea0ca78f2e7f1e2614b611072e5ea6e1cb167727e1482c535c","cacdd71825627f014342b616a8f578b3c79f7c5ea17056346a6fd0554aef89ae"]]');
     assert.equal(app.book.introductions.length, 0, "with every request shown, it is dismissed");
-    assert.doesNotMatch(app.host.textContent, /Someone requests/);
+    assert.doesNotMatch(app.host.textContent, /Payment request/);
   } finally { await app.close(); }
 });
 
@@ -3559,18 +3530,24 @@ test("real App: an introduced request the wallet says was paid raises no notice"
   } finally { await app.close(); }
 });
 
-test("real App: an introduced request the balance does not cover offers no slide", async () => {
+test("real App: an introduced request the balance does not cover is still paid through Send, which says so", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   app.book.introductions = introducedBy([asking({ amount: 9 })]);
+  askingParsed(app, 9);
   try {
     await app.activate("wallet-a");
-    await app.expand("Someone requests");
-    assert.equal(app.button("Slide to pay ₿ 9"), undefined);
-    assert.match(app.host.textContent, /Not enough balance/);
+    await app.expand("Payment request");
+    assert.doesNotMatch(app.host.textContent, /Not enough balance/, "the row leaves the balance to Send");
     await app.click("Add them as a contact");
-    assert.equal(app.button("Slide to add and pay ₿ 9"), undefined, "nor the form's");
-    assert.match(app.host.textContent, /Not enough balance/);
-    assert.ok([...app.host.querySelectorAll("form button")].find(b => b.textContent === "Add contact"), "they can still be added");
+    assert.ok([...app.host.querySelectorAll("form button")].find(b => b.textContent === "Add and pay"), "Add and pay is offered");
+    await app.click("Cancel");
+    await app.click("Pay this request");
+    await app.settle(() => {});
+    assert.equal(app.host.querySelector("h1")?.textContent, "Send");
+    await app.click("Slide to send");
+    await app.settle(() => {});
+    assert.match(app.host.textContent, /Not enough balance/, "Send says the balance does not cover it");
+    assert.equal(app.contactCalls.some(c => c.name === "pay"), false, "and pays nothing");
   } finally { await app.close(); }
 });
 
@@ -3581,11 +3558,11 @@ test("real App: a name form in the history is focused in the tap that opens it",
     requested: [], contacts: [], introductions: app.book.introductions, publicationFailure: null });
   try {
     await app.activate("wallet-a");
-    await app.expand("Someone requests");
+    await app.expand("Payment request");
     await app.click("Add them as a contact");
     assert.equal(document.activeElement, app.host.querySelector('input[aria-label="Name"]'), "the introduction's name field");
     await app.click("Cancel");
-    await app.click([...app.host.querySelectorAll("button[aria-expanded]")].find(b => !b.textContent.includes("Someone requests")));
+    await app.click([...app.host.querySelectorAll("button[aria-expanded]")].find(b => !b.textContent.includes("Payment request")));
     await app.click("Name");
     assert.equal(document.activeElement, app.host.querySelector('input[aria-label="Name"]'), "a payee's name field");
   } finally { await app.close(); }
@@ -3696,9 +3673,12 @@ test("real App: an introduction is not dismissed while a request it carried is u
     assert.equal(app.host.querySelectorAll("button[aria-expanded]").length, 1, "only the open one is listed");
     await show([asking({ paid: true, settled: true }), asking({ ...other, paid: true })]);
     assert.equal(dismissed(), 0, "its payment has not landed");
-    assert.doesNotMatch(app.host.textContent, /Someone requests/, "a request paid is not listed, landed or not");
+    assert.equal(app.host.textContent.match(/Payment request/g)?.length, 2, "a request paid is listed as paid, landed or not");
+    assert.equal(app.host.querySelector('button[aria-label="Pay this request"]'), null, "with nothing to do");
     await show([asking({ paid: true, settled: true }), asking({ ...other, paid: true, settled: true })]);
     assert.equal(dismissed(), 1, "nothing is left to decide");
+    await app.emit();
+    assert.equal(app.host.textContent.match(/Payment request.{0,80}Paid/g)?.length, 2, "dismissed, each is listed from the wallet's record of it");
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "dismissSettledIntroduction").args), '["7ae2344dc7acd77044bf683ca830988770965d61a8dadbb9b40dc5fa5c6bcf3e",["693e80aa50c719ea0ca78f2e7f1e2614b611072e5ea6e1cb167727e1482c535c","cacdd71825627f014342b616a8f578b3c79f7c5ea17056346a6fd0554aef89ae"]]', "the wallet is told exactly the requests seen");
   } finally { await app.close(); }
 });
@@ -3735,12 +3715,13 @@ test("real App: an introduced request's notice opens Activity's history, and one
     await app.emit();
     assert.match(app.host.textContent, /Someone requests ₿ 5/);
     await app.click([...app.host.querySelectorAll("button")].find(b => b.textContent.includes("Someone requests ₿ 5")));
-    assert.match(app.host.textContent, /Someone requests/);
+    assert.match(app.host.textContent, /Payment request/);
     assert.equal(app.host.querySelector("h1").textContent, "Activity");
     app.wallet.getHistory = async () => ({ transfers: [{ id: "9", coin: "e", direction: "OUTGOING", counterparty: "asking-address", recipientMailbox: "asking-mailbox", status: "COMPLETED", amount: 5, created: "2026-11-16T00:00:00.000Z" }],
       requested: [], contacts: [], introductions: [{ card: "tscsv1introducer", mailbox: "7ae2344dc7acd77044bf683ca830988770965d61a8dadbb9b40dc5fa5c6bcf3e", timestamp: 1_800_000_000, requests: [{ ...asking, paid: true, settled: true }] }], publicationFailure: null });
     await app.emit();
-    assert.doesNotMatch(app.host.textContent, /Someone requests/, "the payment's row stands for it");
+    assert.match(app.host.textContent, /Payment request.{0,80}Paid/, "its row stays, Paid, beside its payment's");
+    assert.match(app.host.textContent, /Sent to asking-address/);
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "dismissSettledIntroduction")?.args), '["7ae2344dc7acd77044bf683ca830988770965d61a8dadbb9b40dc5fa5c6bcf3e",["693e80aa50c719ea0ca78f2e7f1e2614b611072e5ea6e1cb167727e1482c535c"]]', "nothing is left to decide");
   } finally { await app.close(); }
 });
@@ -3875,9 +3856,12 @@ test("real App: Retry pays the reviewed intent again, with the disclosure review
   } finally { await app.close(); }
 });
 
-test("real App: a row's payment asks the wallet to find its request open, tells nobody and attaches no card", async () => {
+test("real App: an introduction's payment asks the wallet to find its request open, tells nobody and attaches no card", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   app.book.introductions = introducedBy([asking()]);
+  askingParsed(app);
+  // Sharing the card is on, and the payee could take one: still none.
+  app.wallet.contactBook.shareCard = async () => true;
   const paid = [];
   // Another tab paid this request since this row was listed.
   app.wallet.pay = async (to, amount, options) => {
@@ -3886,34 +3870,225 @@ test("real App: a row's payment asks the wallet to find its request open, tells 
   };
   try {
     await app.activate("wallet-a");
-    await app.expand("Someone requests");
-    await app.click("Slide to pay ₿ 5");
+    await app.expand("Payment request");
+    await app.click("Pay this request");
+    await app.settle(() => {});
+    assert.doesNotMatch(app.host.textContent, /Attach my contact card/, "no card offered to someone who is no contact");
+    await app.click("Slide to send");
     await app.settle(() => {});
     assert.deepEqual(paid, [{ to: "tscsv1asking", tell: false, attach: false, open: true }]);
-    assert.match(app.host.textContent, /Not sent/, "the row says nothing was sent");
-    assert.match(app.host.textContent, /already paid or dismissed/);
+    assert.match(app.host.textContent, /already paid or dismissed/, "Send says nothing was sent");
   } finally { await app.close(); }
 });
 
-test("real App: a row's payment refused over an interrupted one is released, with the warning kept", async () => {
+test("real App: an introduction's payment stays anonymous where a contact also asked at its mailbox", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   app.book.introductions = introducedBy([asking()]);
-  let attempts = 0;
-  // An earlier payment was cut short after it was signed: the wallet
-  // refuses this one and says it made nothing.
-  app.wallet.pay = async () => {
-    attempts++;
-    throw Object.assign(paymentFailure("an earlier payment was interrupted after it was signed", "not-made"), { paymentInterrupted: true, interruptedIds: [0] });
+  // Alice, a contact, sent a request to the same mailbox: the wallet names
+  // her as the payee it could tell.
+  app.book.contacts = [alice];
+  app.book.requested = [{ ...fromAlice, memo: "rent" }];
+  askingParsed(app);
+  const parse = app.wallet.parseRequest;
+  app.wallet.parseRequest = async request => request === "alice-asks" ? { address: request, mailbox: "asking-mailbox", courier: "https://courier.test", card: false, amount: 5 } : parse(request);
+  app.wallet.contactBook.shareCard = async () => true;
+  const paid = [];
+  app.wallet.pay = async (to, amount, options) => { paid.push({ to, tell: options.tellSender === true, attach: options.attachCard, introduced: !!options.reviewed.listed?.introduced }); };
+  try {
+    assert.equal((await app.wallet.contactBook.recipient("tscsv1asking")).attribution?.name, "Alice", "the wallet would tell Alice");
+    await app.activate("wallet-a");
+    await app.expand("Payment request");
+    await app.click("Pay this request");
+    await app.settle(() => {});
+    assert.equal(app.host.querySelector("h1")?.textContent, "Send");
+    // Any switch offered is turned on, as a payer could: the payment must
+    // still tell nobody and carry no card.
+    const offered = [...app.host.querySelectorAll('button[aria-label^="Tell "], button[aria-label="Attach my contact card"]')].map(b => b.getAttribute("aria-label"));
+    for (const label of offered) if (app.button(label).getAttribute("aria-pressed") !== "true") await app.click(label);
+    await app.click("Slide to send");
+    await app.settle(() => {});
+    assert.deepEqual(paid, [{ to: "tscsv1asking", tell: false, attach: false, introduced: true }], "the intent tells nobody and carries no card");
+    assert.deepEqual(offered, [], "no Tell for a request from someone who is no contact, and no card");
+  } finally { await app.close(); }
+});
+
+test("real App: Add and pay opens no Send once another copy of the wallet replaced the one that accepted the contact", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.introductions = introducedBy([asking()]);
+  askingParsed(app);
+  const paid = [];
+  app.wallet.pay = async (to) => { paid.push(to); };
+  // The acceptance is saved slowly: the wallet's call is made, and answers
+  // only once another copy has taken this one's place.
+  let saved;
+  const accept = app.wallet.contactBook.acceptIntroduction;
+  app.wallet.contactBook.acceptIntroduction = async (...args) => { await new Promise(resolve => { saved = resolve; }); return accept(...args); };
+  try {
+    await app.activate("wallet-a");
+    await app.expand("Payment request");
+    await app.click("Add them as a contact");
+    await app.fill("Name", "Dana");
+    await app.click([...app.host.querySelectorAll("form button")].find(b => b.textContent === "Add and pay"));
+    assert.equal(typeof saved, "function", "the acceptance is being saved");
+    app.replaceCopy();
+    await app.emit();
+    await app.click("Settings");
+    await app.settle(() => saved());
+    await app.settle(() => {});
+    assert.notEqual(app.host.querySelector("h1")?.textContent, "Send", "the replacement wallet opens no Send");
+    assert.deepEqual(paid, []);
+  } finally { await app.close(); }
+});
+
+test("real App: Add and pay opens no Send once the wallet was switched while the acceptance was saved, though no refresh since was read", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.introductions = introducedBy([asking()]);
+  askingParsed(app);
+  const paid = [];
+  app.wallet.pay = async (to) => { paid.push(to); };
+  let saved;
+  const accept = app.wallet.contactBook.acceptIntroduction;
+  app.wallet.contactBook.acceptIntroduction = async (...args) => { await new Promise(resolve => { saved = resolve; }); return accept(...args); };
+  try {
+    await app.activate("wallet-a");
+    await app.expand("Payment request");
+    await app.click("Add them as a contact");
+    await app.fill("Name", "Dana");
+    await app.click([...app.host.querySelectorAll("form button")].find(b => b.textContent === "Add and pay"));
+    assert.equal(typeof saved, "function", "the acceptance is being saved");
+    // Another wallet is put in place as the acceptance is saved, and the
+    // refresh that follows it reads nothing: the screen has not caught up
+    // with the switch when the acceptance answers.
+    app.wallet.getBalance = async () => { throw new Error("The wallet could not be read"); };
+    await app.settle(() => { app.metadata.activate("wallet-b"); saved(); });
+    await app.settle(() => {});
+    assert.notEqual(app.host.querySelector("h1")?.textContent, "Send", "the other wallet opens no Send");
+    assert.deepEqual(paid, []);
+  } finally { await app.close(); }
+});
+
+test("real App: Add and pay opens no Send once its form was cancelled, though the contact is still added", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.introductions = introducedBy([asking()]);
+  askingParsed(app);
+  const paid = [];
+  app.wallet.pay = async (to) => { paid.push(to); };
+  let saved;
+  let accepted = false;
+  const accept = app.wallet.contactBook.acceptIntroduction;
+  app.wallet.contactBook.acceptIntroduction = async (...args) => { await new Promise(resolve => { saved = resolve; }); const contact = await accept(...args); accepted = true; return contact; };
+  try {
+    await app.activate("wallet-a");
+    await app.expand("Payment request");
+    await app.click("Add them as a contact");
+    await app.fill("Name", "Dana");
+    await app.click([...app.host.querySelectorAll("form button")].find(b => b.textContent === "Add and pay"));
+    assert.equal(typeof saved, "function", "the acceptance is being saved");
+    await app.click([...app.host.querySelectorAll("form button")].find(b => b.textContent === "Cancel"));
+    assert.equal(app.host.querySelector('input[aria-label="Name"]'), null, "Cancel closes the form");
+    await app.settle(() => saved());
+    await app.settle(() => {});
+    assert.equal(accepted, true, "the acceptance under way is saved all the same");
+    assert.notEqual(app.host.querySelector("h1")?.textContent, "Send", "a cancelled Add and pay opens no Send");
+    assert.deepEqual(paid, []);
+  } finally { await app.close(); }
+});
+
+test("real App: Add and pay opens Send though the introduction left the book and its row closed before the acceptance answered", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.introductions = introducedBy([asking()]);
+  askingParsed(app);
+  // Accepted, the introduction leaves the book, and a refresh shows that
+  // (its row, the form in it, gone) before the acceptance answers.
+  let saved;
+  let answered;
+  const done = new Promise(resolve => { answered = resolve; });
+  const accept = app.wallet.contactBook.acceptIntroduction;
+  app.wallet.contactBook.acceptIntroduction = async (...args) => {
+    await new Promise(resolve => { saved = resolve; });
+    const contact = await accept(...args);
+    app.book.introductions = [];
+    await app.emit();
+    assert.equal(app.host.querySelector('input[aria-label="Name"]'), null, "the form is gone before the acceptance answers");
+    answered();
+    return contact;
   };
   try {
     await app.activate("wallet-a");
-    await app.expand("Someone requests");
-    await app.click("Slide to pay ₿ 5");
+    await app.expand("Payment request");
+    await app.click("Add them as a contact");
+    await app.fill("Name", "Dana");
+    await app.click([...app.host.querySelectorAll("form button")].find(b => b.textContent === "Add and pay"));
+    assert.equal(typeof saved, "function", "the acceptance is being saved");
+    saved();
+    await done;
     await app.settle(() => {});
-    assert.equal(attempts, 1);
-    assert.match(app.host.textContent, /Check Activity before sending again/, "the earlier transfer is warned of");
-    assert.equal(Boolean(app.button("Sending…")), false, "the row is not held as sending");
-    assert.ok(app.button("Slide to pay ₿ 5"), "its request is payable again, as the wallet made nothing");
+    await app.settle(() => {});
+    assert.equal(app.host.querySelector("h1")?.textContent, "Send", "Add and pay opens Send");
+  } finally { await app.close(); }
+});
+
+test("real App: Add and pay opens no Send once another copy of the wallet replaced it while the acceptance was saved, though no refresh since was read", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.introductions = introducedBy([asking()]);
+  askingParsed(app);
+  const paid = [];
+  app.wallet.pay = async (to) => { paid.push(to); };
+  let saved;
+  const accept = app.wallet.contactBook.acceptIntroduction;
+  app.wallet.contactBook.acceptIntroduction = async (...args) => { await new Promise(resolve => { saved = resolve; }); return accept(...args); };
+  try {
+    await app.activate("wallet-a");
+    await app.expand("Payment request");
+    await app.click("Add them as a contact");
+    await app.fill("Name", "Dana");
+    await app.click([...app.host.querySelectorAll("form button")].find(b => b.textContent === "Add and pay"));
+    assert.equal(typeof saved, "function", "the acceptance is being saved");
+    // Another copy of the same words takes this one's place, and the
+    // refresh after the acceptance reads nothing: the screen still shows
+    // the copy before, at the same generation.
+    app.replaceCopy();
+    app.wallet.getBalance = async () => { throw new Error("The wallet could not be read"); };
+    await app.settle(() => saved());
+    await app.settle(() => {});
+    assert.notEqual(app.host.querySelector("h1")?.textContent, "Send", "the replacement opens no Send");
+    assert.deepEqual(paid, []);
+  } finally { await app.close(); }
+});
+
+for (const outcome of ["saved", "refused"]) test(`real App: an add the user cancelled, ${outcome} later, leaves a name form opened since on another request as it is`, async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  // Two introductions, each carrying a request: lunch, and rent.
+  app.book.introductions = [
+    ...introducedBy([asking()]),
+    { card: "tscsv1second", mailbox: "cd".repeat(32), timestamp: 1_800_000_000, requests: [asking({ request: "tscsv1rent", hash: "ab".repeat(32), mailbox: "rent-mailbox", memo: "rent" })] },
+  ];
+  askingParsed(app);
+  let saved;
+  let refuse;
+  const accept = app.wallet.contactBook.acceptIntroduction;
+  app.wallet.contactBook.acceptIntroduction = async (...args) => {
+    await new Promise((resolve, reject) => { saved = resolve; refuse = reject; });
+    return accept(...args);
+  };
+  try {
+    await app.activate("wallet-a");
+    await app.expand("lunch");
+    await app.click("Add them as a contact");
+    await app.fill("Name", "Dana");
+    await app.click([...app.host.querySelectorAll("form button")].find(b => b.textContent === "Add and pay"));
+    assert.equal(typeof saved, "function", "the acceptance is being saved");
+    await app.click([...app.host.querySelectorAll("form button")].find(b => b.textContent === "Cancel"));
+    assert.equal(app.host.querySelector('input[aria-label="Name"]'), null, "Cancel closes the form");
+    // Another request's form opened, a name typed, before the first add answers.
+    await app.expand("rent");
+    await app.click("Add them as a contact");
+    await app.fill("Name", "Eve");
+    await app.settle(() => (outcome === "saved" ? saved() : refuse(new Error("The contact book could not be saved"))));
+    await app.settle(() => {});
+    assert.equal(app.host.querySelector('input[aria-label="Name"]')?.value, "Eve", "the newer form stays open with its name");
+    assert.doesNotMatch(app.host.textContent, /could not be saved|Could not add the contact/, "the earlier add's error is not the newer form's");
+    assert.notEqual(app.host.querySelector("h1")?.textContent, "Send");
   } finally { await app.close(); }
 });
 
@@ -4168,51 +4343,6 @@ test("real App: the backup words and wallet file are the hold's wallet's, and th
     await app.settle(() => {});
     await app.click("Save wallet file");
     assert.deepEqual(saved, [true]);
-  } finally { await app.close(); }
-});
-
-test("real App: a row's payment still being made in one copy of the wallet does not hold the rows of the copy read after it", async () => {
-  const app = await harness({ initiallyActive: "wallet-a" });
-  app.book.introductions = introducedBy([asking()]);
-  app.wallet.pay = () => new Promise(() => {});
-  try {
-    await app.activate("wallet-a");
-    await app.expand("Someone requests");
-    await app.click("Slide to pay ₿ 5");
-    assert.equal(Boolean(app.button("Slide to pay ₿ 5")), false, "no second slide in the copy paying it");
-    app.replaceCopy();
-    await app.emit();
-    // The row stays open: the copy's own history lists it too.
-    if (!app.button("Slide to pay ₿ 5")) await app.expand("Someone requests");
-    assert.equal(Boolean(app.button("Slide to pay ₿ 5")), true, "the copy read since has paid nothing");
-    assert.equal(Boolean(app.button("Sending…")), false);
-  } finally { await app.close(); }
-});
-
-test("real App: Add and pay whose acceptance outlasts its copy of the wallet pays nothing from the copy put in place meanwhile", async () => {
-  const app = await harness({ initiallyActive: "wallet-a" });
-  app.book.introductions = introducedBy([asking()]);
-  let attempts = 0;
-  app.wallet.pay = () => { attempts++; return new Promise(() => {}); };
-  let finish;
-  app.wallet.contactBook.acceptIntroduction = () => new Promise(resolve => { finish = () => resolve(1); });
-  try {
-    await app.activate("wallet-a");
-    await app.expand("Someone requests");
-    await app.click("Add them as a contact");
-    await app.fill("Name", "Dana");
-    await app.click("Slide to add and pay ₿ 5");
-    app.replaceCopy();
-    await app.settle(() => finish());
-    await app.emit();
-    // Whether its payment was refused by the wallet or never asked (the
-    // screen retired as the copy was read), the copy put in place paid
-    // nothing.
-    assert.equal(attempts, 0, "the copy put in place paid nothing");
-    assert.equal(app.contactCalls.filter(c => c.name === "pay").length, 0);
-    if (!app.button("Slide to pay ₿ 5")) await app.expand("Someone requests");
-    assert.equal(Boolean(app.button("Slide to pay ₿ 5")), true, "its row is payable");
-    assert.equal(Boolean(app.button("Sending…")), false, "and its rows hold no payment");
   } finally { await app.close(); }
 });
 
@@ -4519,7 +4649,7 @@ test("real App: a stranger's invoice one contact passed on is named for that con
   assert.deepEqual(paid.map(({ to }) => to), ["strangers-invoice"]);
 });
 
-test("real App: pending outgoing rows show each recipient and amount", async () => {
+test("real App: outgoing payments still being sent show each recipient and amount", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   app.book.contacts = [alice];
   const payment = { direction: "OUTGOING", status: "PENDING", created: "2026-11-15T00:00:00.000Z" };
@@ -4532,8 +4662,8 @@ test("real App: pending outgoing rows show each recipient and amount", async () 
     await app.activate("wallet-a");
     await app.click("Activity");
     const rows = [...app.host.querySelectorAll("li")].map(row => row.textContent);
-    assert.ok(rows.some(text => text.includes("Pending to Alice") && text.includes("-₿ 2")));
-    assert.ok(rows.some(text => text.includes("Pending to 1234567890…0987654321") && text.includes("-₿ 3")));
+    assert.ok(rows.some(text => text.includes("Sending to Alice") && text.includes("-₿ 2")));
+    assert.ok(rows.some(text => text.includes("Sending to 1234567890…0987654321") && text.includes("-₿ 3")));
   } finally { await app.close(); }
 });
 
@@ -4566,7 +4696,7 @@ async function filterHarness() {
 }
 const listed = (app) => ["INCOMING PAYMENT", "OUTGOING PAYMENT", "Gift", "OWN PAYMENT LINK"].filter(text => app.host.textContent.includes(text));
 
-test("real App: Activity's filter lists all, sent, received or requests, with a line where one leaves nothing", async () => {
+test("real App: Activity's filter lists all, sent, received or pending, with a line where one leaves nothing", async () => {
   const app = await filterHarness();
   try {
     await app.click("Activity");
@@ -4577,13 +4707,14 @@ test("real App: Activity's filter lists all, sent, received or requests, with a 
     assert.deepEqual(listed(app), ["OUTGOING PAYMENT", "Gift"], "payments and gifts sent");
     await filterActivity(app, "Received");
     assert.deepEqual(listed(app), ["INCOMING PAYMENT"]);
-    await filterActivity(app, "Requests");
-    assert.deepEqual(listed(app), ["OWN PAYMENT LINK"], "the wallet's own payment link");
-    assert.doesNotMatch(app.host.textContent, /No requests yet/);
+    await filterActivity(app, "Pending");
+    assert.deepEqual(listed(app), ["OWN PAYMENT LINK"], "the wallet's own payment link, open");
+    assert.match(app.host.textContent, /Waiting on others/);
+    assert.doesNotMatch(app.host.textContent, /Waiting on you|Nothing pending/);
     // The choice lasts across tabs.
     await app.click("Contacts");
     await app.click("Activity");
-    assert.equal(chosenFilter(app), "Requests");
+    assert.equal(chosenFilter(app), "Pending");
     assert.deepEqual(listed(app), ["OWN PAYMENT LINK"]);
     await filterActivity(app, "All");
     assert.deepEqual(listed(app), ["INCOMING PAYMENT", "OUTGOING PAYMENT", "Gift", "OWN PAYMENT LINK"]);
@@ -4597,15 +4728,22 @@ test("real App: a filter that leaves nothing says so", async () => {
   try {
     await app.activate("wallet-a"); await app.emit();
     await app.click("Activity");
-    for (const [label, line] of [["Sent", "No sent payments yet"], ["Requests", "No requests yet"]]) {
+    for (const [label, line] of [["Sent", "No sent payments yet"], ["Pending", "Nothing pending"]]) {
       await filterActivity(app, label);
       assert.match(app.host.textContent, new RegExp(line));
       assert.doesNotMatch(app.host.textContent, /INCOMING PAYMENT/);
-      assert.ok(!typeFilter(app), `no type filter under ${label}, where only All is offered`);
+      assert.ok(typeFilter(app), `a type filter under ${label}, though nothing is listed there`);
     }
+    // A type ticked that lists nothing says so, by its name.
+    await filterActivity(app, "Received");
+    await chooseType(app, "X tips");
+    await closeTypes(app);
+    assert.match(app.host.textContent, /Nothing received under X tips/);
+    assert.doesNotMatch(app.host.textContent, /INCOMING PAYMENT/);
+    await clearType(app, "X tips");
     await filterActivity(app, "Received");
     assert.match(app.host.textContent, /INCOMING PAYMENT/);
-    assert.doesNotMatch(app.host.textContent, /No (sent|received) payments yet|No requests yet/);
+    assert.doesNotMatch(app.host.textContent, /No (sent|received) payments yet|Nothing pending/);
   } finally { await app.close(); }
 });
 
@@ -4681,7 +4819,7 @@ test("real App: Sent and Received offer a type filter with rows, and the search 
     assert.deepEqual(typeTags(app), [], "no tag while every type shows");
     await openTypes(app);
     assert.equal(typeFilter(app).getAttribute("aria-expanded"), "true");
-    assert.deepEqual(typeItems(app).map(item => item.textContent), ["All types", "Contacts", "Other"], "only the types with rows");
+    assert.deepEqual(typeItems(app).map(item => item.textContent), ["All types", "Contacts", "Requests", "Gifts", "X tips", "Other"], "every type, with rows or none");
     assert.deepEqual(tickedTypes(app), ["All types"], "All types ticked");
     await chooseType(app, "Contacts");
     assert.ok(typeMenu(app), "a tick leaves the menu open");
@@ -4738,7 +4876,7 @@ test("real App: Sent and Received offer a type filter with rows, and the search 
     await closeTypes(app);
     await filterActivity(app, "Received");
     assert.deepEqual(typeTags(app), [], "a new segment starts with every type");
-    assert.deepEqual(await typeNames(app), ["All types", "Other"]);
+    assert.deepEqual(await typeNames(app), ["All types", "Contacts", "Requests", "Gifts", "X tips", "Other"]);
     await filterActivity(app, "Sent");
     assert.deepEqual(typeTags(app), [], "and so does a return to Sent");
     // The search narrows the segment on show.
@@ -4756,6 +4894,64 @@ test("real App: Sent and Received offer a type filter with rows, and the search 
     await app.click("Close search");
     assert.equal(app.host.querySelector('input[aria-label="Search activity"]'), null);
     assert.equal(rows().length, 2, "closing clears the search");
+  } finally { await app.close(); }
+});
+
+test("real App: a paid request stays listed beside its payment, under Sent or Received, and Requests lists both", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice];
+  const at = (day) => `2026-11-${day}T00:00:00.000Z`;
+  const seconds = (day) => Date.parse(at(day)) / 1000;
+  // Alice's request, which this wallet paid; a request an introduction
+  // carried, paid and kept once its introduction was dismissed; this
+  // wallet's request to Alice, which she paid; and a plain payment.
+  app.book.received = [{ id: fromAlice.id, contact: 1, contact_name: "Alice", hash: fromAlice.hash, mailbox: "alice-mailbox", amount: 5, memo: "LUNCH", received: seconds(10), state: "paid", changed_at: seconds(11) }];
+  app.book.sent = [{ contact: 1, contact_name: "Alice", ...sentToAlice, address: "asked-of-alice", memo: "DINNER", created: seconds(12), state: "paid", changed_at: seconds(13) }];
+  app.book.paidIntroduced = [{ card: "7ae2344dc7acd77044bf683ca830988770965d61a8dadbb9b40dc5fa5c6bcf3e", hash: "c0ffee", mailbox: "coffee-mailbox", amount: 3, memo: "COFFEE", timestamp: seconds(14), paid_at: seconds(15), payments: [2] }];
+  const transfers = [
+    { id: "4", coin: "d", direction: "OUTGOING", status: "COMPLETED", amount: 9, counterparty: "zz-plain-address", memo: "PLAIN", created: at(20) },
+    { id: "3", coin: "c", direction: "INCOMING", status: "COMPLETED", amount: 6, counterparty: "asked-of-alice", created: at(19) },
+    { id: "2", coin: "b", direction: "OUTGOING", status: "COMPLETED", amount: 3, counterparty: "pays-coffee", recipientMailbox: "coffee-mailbox", created: at(18) },
+    { id: "1", coin: "a", direction: "OUTGOING", status: "COMPLETED", amount: 5, payee: alice.id, counterparty: "pays-alice", recipientMailbox: "alice-mailbox", created: at(17) },
+  ];
+  app.wallet.getHistory = async () => ({ transfers, requested: [], contacts: app.book.contacts, introductions: [], paidIntroduced: app.book.paidIntroduced, sentRequests: app.book.sent, receivedRequests: app.book.received, publicationFailure: null });
+  const rows = () => [...app.host.querySelectorAll("li")].map(row => row.textContent);
+  const titled = (text) => rows().filter(row => row.includes(text));
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Activity");
+    await filterActivity(app, "Sent");
+    // Four rows: the plain payment, the two payments that paid requests, and
+    // each paid request's own row, Paid, with nothing to do.
+    assert.equal(rows().length, 5);
+    assert.match(titled("Alice requests")[0], /LUNCH.*Paid/);
+    assert.match(titled("COFFEE").find(row => row.includes("Payment request")), /Paid/);
+    assert.equal(titled("DINNER").length, 0, "the request Alice paid is Received's");
+    assert.deepEqual(await typeNames(app), ["All types", "Contacts", "Requests", "Gifts", "X tips", "Other"]);
+    await chooseType(app, "Requests");
+    assert.equal(rows().length, 4, "both paid requests and both payments that paid them");
+    assert.equal(titled("PLAIN").length, 0);
+    await chooseType(app, "Requests");
+    await chooseType(app, "Contacts");
+    // Alice's request and its payment are under Contacts too.
+    assert.equal(rows().length, 2);
+    assert.ok(titled("Alice requests").length && titled("Paid Alice's request").length, rows().join(" | "));
+    await closeTypes(app);
+    await clearType(app, "Contacts");
+    // Opened, a paid request has no Pay or Decline, and names its payment.
+    await app.expand("COFFEE");
+    assert.match(app.host.textContent, /Paid by your payment of/);
+    assert.equal(app.host.querySelector('button[aria-label="Pay this request"]'), null);
+    await filterActivity(app, "Received");
+    assert.equal(titled("You asked Alice").length, 1, "this wallet's request, which Alice paid");
+    assert.match(titled("You asked Alice")[0], /DINNER.*Paid/);
+    assert.deepEqual(await typeNames(app), ["All types", "Contacts", "Requests", "Gifts", "X tips", "Other"]);
+    await chooseType(app, "Requests");
+    assert.equal(rows().length, 2, "the request and the payment in that paid it");
+    await filterActivity(app, "Pending");
+    assert.match(app.host.textContent, /Nothing pending/, "a paid request waits on no one");
+    await filterActivity(app, "All");
+    assert.ok(titled("COFFEE").length && titled("Alice requests").length && titled("You asked Alice").length);
   } finally { await app.close(); }
 });
 
@@ -4807,16 +5003,152 @@ test("real App: the search finds an introduced request by the start of the mailb
   } finally { await app.close(); }
 });
 
+test("real App: Pending lists what waits on you, then on others, and Activity's tab counts what waits on you", async () => {
+  const payment = { id: "q-one", address: "payee-address", amount: 5, created: "2026-11-14T00:00:00.000Z" };
+  const app = await harness({ initiallyActive: "wallet-a", seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_queued", JSON.stringify([payment]));
+  } });
+  app.book.contacts = [alice]; app.book.requested = [fromAlice];
+  app.book.sent = [{ contact: 1, contact_name: "Alice", ...sentToAlice, address: "sent-to-alice", created: 1_800_000_000, state: "open", changed_at: 1_800_000_000 }];
+  app.book.received = [
+    { id: fromAlice.id, contact: 1, contact_name: "Alice", hash: fromAlice.hash, mailbox: "mailbox-of-alice-asks", amount: 5, memo: "lunch", received: 1_800_000_000, state: "open", changed_at: 1_800_000_000 },
+    { id: "taken-back-1", contact: 1, contact_name: "Alice", hash: "taken-back", mailbox: "mailbox-of-alice-taxi", amount: 3, memo: "taxi", received: 1_800_000_000, state: "cancelled", changed_at: 1_800_000_000 },
+  ];
+  const transfers = [
+    { id: "incoming-c", coin: "c", direction: "INCOMING", status: "PRECONFIRMED", amount: 4, counterparty: "mine", memo: "Not yet in balance", created: "2026-11-21T00:00:00.000Z" },
+    { id: "9", coin: "d", direction: "INCOMING", status: "COMPLETED", amount: 6, counterparty: "mine", memo: "SETTLED", created: "2026-11-20T00:00:00.000Z" },
+  ];
+  app.wallet.getHistory = async () => ({ transfers, requested: app.book.requested, sentRequests: app.book.sent, receivedRequests: app.book.received, contacts: app.book.contacts, introductions: [], publicationFailure: null });
+  const badge = () => [...app.host.querySelectorAll("nav button")].find(button => button.textContent === "Activity")?.getAttribute("data-badge") ?? null;
+  const order = () => [...app.host.querySelectorAll("li")].map(row => row.textContent)
+    .map(text => /Waiting on you|Waiting on others|Queued payment|Alice requests|You asked Alice|Alice deleted|Preconfirmed|SETTLED/.exec(text)?.[0] ?? text);
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.equal(badge(), "2", "the queued payment and Alice's open request");
+    await app.click("Activity");
+    assert.ok(order().includes("Alice deleted"), "a closed request stays under All");
+    assert.equal(app.button("Send ₿ 5 again"), undefined, "no pill on a row in All");
+    assert.equal(app.button("Decline this request"), undefined, "nor Decline on a closed row in All");
+    assert.equal(amountHidden(app, "Alice requests"), false, "a request's amount shows in All");
+    await filterActivity(app, "Pending");
+    assert.deepEqual(order(), ["Waiting on you", "Queued payment", "Alice requests", "Waiting on others", "You asked Alice", "Preconfirmed"], "each group in Activity's order");
+    // The queued payment shows its pill, unopened, outside the row's tap
+    // target, under its amount; Alice's request reads as any row, its
+    // Pay and Decline in the opened row alone.
+    const pill = app.button("Send ₿ 5 again"); assert.ok(pill, "Send again on its row");
+    assert.equal(pill.closest("button[aria-expanded]"), null, "no button within the row's button");
+    assert.equal(pill.textContent, "Send again");
+    assert.equal(amountHidden(app, "Queued payment"), false, "the queued payment's amount stays");
+    assert.equal(app.button("Pay this request"), undefined, "no Pay on the closed request");
+    assert.equal(app.button("Decline this request"), undefined, "nor Decline");
+    assert.equal(amountHidden(app, "Alice requests"), false, "the closed request shows its amount");
+    assert.equal(app.host.querySelectorAll("li button:not([aria-expanded])").length, 1, "the queued payment's pill is the one button outside the rows");
+    // Waiting on others: its heading a section of its own, its rows' title and meta line grey.
+    const others = [...app.host.querySelectorAll("li")].find(li => li.textContent === "Waiting on others");
+    assert.ok(others.querySelector("h2 svg"), "a clock before Waiting on others");
+    assert.match(others.className, /border-t/, "with a hairline above it");
+    const you = [...app.host.querySelectorAll("li")].find(li => li.textContent === "Waiting on you");
+    assert.equal(you.querySelector("svg"), null, "no clock before Waiting on you");
+    assert.doesNotMatch(you.className, /border-t/);
+    const lines = (text) => [...[...app.host.querySelectorAll("button[aria-expanded]")].find(b => b.textContent.includes(text)).querySelector(".min-w-0.flex-1").children];
+    for (const line of lines("You asked Alice")) assert.match(line.className, /text-black\/55/, "a row waiting on others reads grey");
+    for (const line of lines("Alice requests")) assert.doesNotMatch(line.className, /text-black\/55/, "a row waiting on you does not");
+    // Opened, the request shows its own actions.
+    await app.expand("Alice requests");
+    assert.ok(app.button("Decline this request"), "Decline in the opened row");
+    assert.ok(app.button("Pay this request"), "and Pay");
+    assert.equal(amountHidden(app, "Alice requests"), false, "and the amount is still there");
+    await app.expand("Alice requests");
+    assert.equal(app.button("Decline this request"), undefined, "closed, it has none again");
+    const alices = () => [...app.host.querySelectorAll("button[aria-expanded]")].find(b => b.textContent.includes("Alice requests"));
+    await filterActivity(app, "Received");
+    assert.ok(order().includes("Preconfirmed"), "a pending payment is in its segment too");
+    assert.ok(!order().includes("Alice requests") && !order().includes("Alice deleted"), "requests are in no payment segment");
+    // Alice's request declined from the opened row: nothing of it waits on you any more.
+    await filterActivity(app, "Pending");
+    await app.expand("Alice requests");
+    await app.click("Decline this request");
+    assert.equal(badge(), "1", "the badge follows the list");
+    assert.deepEqual(order().filter(text => text.startsWith("Waiting")), ["Waiting on you", "Waiting on others"]);
+    assert.ok(!alices(), "the declined request leaves Pending");
+    // The queued payment sent from its pill: nothing waits on you.
+    await app.click("Send ₿ 5 again");
+    await app.click("Slide to send"); await app.click("Activity");
+    assert.equal(badge(), null, "no count at zero");
+  } finally { await app.close(); }
+});
+
+test("real App: a type ticked under Pending stays once its last row settles, saying so, and lists a new row of it", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice]; app.book.requested = [fromAlice];
+  const record = (id, hash, memo) => ({ id, contact: 1, contact_name: "Alice", hash, mailbox: `mailbox-${id}`, amount: 5, memo, received: 1_800_000_000, state: "open", changed_at: 1_800_000_000 });
+  app.book.received = [record(fromAlice.id, fromAlice.hash, "lunch")];
+  const transfers = [{ id: "incoming-c", coin: "c", direction: "INCOMING", status: "PRECONFIRMED", amount: 4, counterparty: "mine", memo: "NOT YET IN BALANCE", created: "2026-11-21T00:00:00.000Z" }];
+  app.wallet.getHistory = async () => ({ transfers, requested: app.book.requested, sentRequests: [], receivedRequests: app.book.received, contacts: app.book.contacts, introductions: [], publicationFailure: null });
+  const rows = () => [...app.host.querySelectorAll("li")].map(row => row.textContent).filter(text => !text.startsWith("Waiting"));
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Activity");
+    await filterActivity(app, "Pending");
+    await chooseType(app, "Contacts");
+    await closeTypes(app);
+    assert.deepEqual(typeTags(app), ["Contacts"]);
+    assert.equal(rows().length, 1);
+    assert.match(rows()[0], /Alice requests/);
+    // Alice's request declined: the last contact row leaves Pending.
+    await app.expand("Alice requests");
+    await app.click("Decline this request");
+    assert.deepEqual(typeTags(app), ["Contacts"], "its tag stays");
+    assert.equal(rows().length, 0);
+    assert.match(app.host.textContent, /Nothing pending under Contacts/);
+    // A new request from Alice: no filter comes back.
+    const again = { ...fromAlice, id: "asked-hash-2", hash: "f".repeat(64), request: "alice-asks-again", memo: "taxi" };
+    app.book.requested = [again];
+    app.book.received = [...app.book.received, record(again.id, again.hash, "taxi")];
+    await app.emit();
+    assert.deepEqual(typeTags(app), ["Contacts"]);
+    assert.equal(rows().length, 1, "the new request shows under the type still ticked");
+    assert.match(rows()[0], /taxi|TAXI|Alice requests/);
+  } finally { await app.close(); }
+});
+
+test("real App: a request's closed row under Pending carries no buttons: Pay and Decline or Dismiss are its opened row's", async () => {
+  for (const kind of ["contact", "introduction"]) {
+    const app = await harness({ initiallyActive: "wallet-a" });
+    if (kind === "contact") {
+      app.book.contacts = [alice]; app.book.requested = [fromAlice];
+      app.book.received = [{ id: fromAlice.id, contact: 1, contact_name: "Alice", hash: fromAlice.hash, mailbox: "mailbox-of-alice-asks", amount: 5, memo: "lunch", received: 1_800_000_000, state: "open", changed_at: 1_800_000_000 }];
+      app.wallet.getHistory = async () => ({ transfers: [], requested: app.book.requested, sentRequests: [], receivedRequests: app.book.received, contacts: app.book.contacts, introductions: [], publicationFailure: null });
+    } else app.book.introductions = introducedBy([asking()]);
+    const title = kind === "contact" ? "Alice requests" : "Payment request";
+    const turnDown = kind === "contact" ? "Decline this request" : "Dismiss this request";
+    const row = () => [...app.host.querySelectorAll("button[aria-expanded]")].find(b => b.textContent.includes(title));
+    try {
+      await app.activate("wallet-a"); await app.emit();
+      await app.click("Activity");
+      await filterActivity(app, "Pending");
+      assert.equal(row().getAttribute("aria-expanded"), "false");
+      assert.equal(row().closest("li").querySelectorAll("button:not([aria-expanded])").length, 0, `${kind}: no button beside the closed row`);
+      assert.equal(amountHidden(app, title), false, "its amount where every row shows it");
+      await app.expand(title);
+      assert.ok(app.button(turnDown), `${turnDown} in the opened row`);
+      await app.click("Pay this request");
+      assert.equal(app.host.querySelector("h1")?.textContent, "Send", "Pay opens Send");
+    } finally { await app.close(); }
+  }
+});
+
 test("real App: Home's recent activity is never filtered and has no filter row", async () => {
   const app = await filterHarness();
   try {
     await app.click("Activity");
-    await filterActivity(app, "Requests");
+    await filterActivity(app, "Pending");
     await app.click("Home");
     assert.equal(activityFilter(app), null, "no filter row on Home");
     assert.deepEqual(listed(app), ["INCOMING PAYMENT", "OUTGOING PAYMENT", "OWN PAYMENT LINK"], "the three latest rows, whatever Activity's filter");
     await app.click("View activity");
-    assert.equal(chosenFilter(app), "Requests", "opened from Home, Activity keeps its filter");
+    assert.equal(chosenFilter(app), "Pending", "opened from Home, Activity keeps its filter");
   } finally { await app.close(); }
 });
 
@@ -4873,9 +5205,9 @@ test("real App: Activity opened to show a payment just sent sets a filter that l
   };
   try {
     await app.click("Activity");
-    await filterActivity(app, "Requests");
+    await filterActivity(app, "Pending");
     await send();
-    assert.equal(chosenFilter(app), "All", "Requests would hide it");
+    assert.equal(chosenFilter(app), "All", "Pending would hide it once sent");
     assert.match(app.host.textContent, /OUTGOING PAYMENT/);
     await filterActivity(app, "Sent");
     await send();
@@ -5330,22 +5662,20 @@ test("real App: Add and pay pays the request as the new contact's, which must st
   for (const amount of [5, null]) {
     const app = await harness({ initiallyActive: "wallet-a" });
     app.book.introductions = introducedBy([asking({ amount })]);
+    if (amount) askingParsed(app, amount);
     const listed = [];
     app.wallet.pay = async (to, sats, options = {}) => { listed.push(options.reviewed?.listed ?? null); };
     try {
       await app.activate("wallet-a");
-      await app.expand("Someone requests");
+      await app.expand("Payment request");
       await app.click("Add them as a contact");
       await app.fill("Name", "Dana");
-      if (amount) {
-        await app.click("Slide to add and pay ₿ 5");
-      } else {
-        await app.click([...app.host.querySelectorAll("form button")].find((b) => /pay/i.test(b.textContent)) ?? "Add and pay");
-        await app.settle(() => {});
-        await app.amountKey("3"); await app.click("Slide to send");
-      }
+      await app.click([...app.host.querySelectorAll("form button")].find((b) => b.textContent === "Add and pay"));
       await app.settle(() => {});
-      assert.equal(JSON.stringify(listed), JSON.stringify([{ received: { contact: 1, hash: asking().hash } }]), `the contact's request record, ${amount ? "slid for" : "on the pad"}`);
+      if (!amount) await app.amountKey("3");
+      await app.click("Slide to send");
+      await app.settle(() => {});
+      assert.equal(JSON.stringify(listed), JSON.stringify([{ received: { contact: 1, hash: asking().hash } }]), `the contact's request record, ${amount ? "its amount filled" : "on the pad"}`);
     } finally { await app.close(); }
   }
 });

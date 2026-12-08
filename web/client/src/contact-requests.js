@@ -29,13 +29,15 @@ function outcome(row) {
 // request (a received one that can be paid), address (where its payment
 // goes, as the wallet gives it: a sent one's, and a received one's from its
 // listing), mailbox (a received one's, where its payment goes), marker,
-// label, phrase, muted }`. A
+// label, phrase, muted, payment }`. A
 // received request is keyed by the wallet's `id` for it, the request hash and
 // the contact that sent it: one request two contacts sent is a row each, each
-// with its own name and its own listing. `paid` maps the id of a payment among `transfers` that
-// answered a request to `{ name, memo, kind }`, which labels that payment's
-// own row instead of a second row for the request (an incoming payment for
-// one sent, an outgoing payment for one received). A received request's
+// with its own name and its own listing. A paid request keeps its row,
+// marked Paid, beside the payment that paid it: `payment` names that
+// payment's id among `transfers` where it is plainly the request's (below),
+// else null. `paid` maps the id of such a payment to `{ name, memo, kind }`,
+// which labels that payment's own row with the request (an incoming payment
+// for one sent, an outgoing payment for one received). A received request's
 // records label a payment only when it is plainly theirs: the one payment to
 // their mailbox among `transfers`, and the only one there in the wallet's
 // whole history (`mailboxPayments`, counted before Activity's limit, so a
@@ -92,12 +94,9 @@ export function contactRequestRows({ sent = [], received = [], requested = [], t
       amount: r.amount ?? null, memo: r.memo ?? "", created: isoTime(r.created) ?? isoTime(r.changed_at) ?? new Date(0).toISOString(),
     };
     const payment = r.state === "paid" ? byAddress.get(r.address) : undefined;
-    if (payment) {
-      paid[payment.id] = { name, memo: row.memo, kind: "sent" };
-      continue;
-    }
+    if (payment) paid[payment.id] = { name, memo: row.memo, kind: "sent" };
     if (SETTLED.has(r.state) && hide.has(r.hash)) continue;
-    rows.push(row);
+    rows.push({ ...row, payment: payment?.id ?? null });
   }
   const listed = new Map(requested.map((q) => [q.id, q]));
   // The records each outgoing payment paid, by payment id.
@@ -117,12 +116,12 @@ export function contactRequestRows({ sent = [], received = [], requested = [], t
       const records = answered.get(payment.id) ?? [];
       records.push({ contact: r.contact, name, memo: r.memo ?? "" });
       answered.set(payment.id, records);
-      continue;
     }
     rows.push({
       id: `from-${r.id}`, kind: "received", hash: r.hash, marker: r.id, contact: r.contact, state,
       name, request: q?.request ?? null, address: q?.address ?? null, mailbox: r.mailbox ?? null,
       amount: r.amount ?? null, memo: r.memo ?? "", created: isoTime(r.received) ?? isoTime(r.changed_at) ?? new Date(0).toISOString(),
+      payment: payment?.id ?? null,
     });
   }
   // A payment is labelled with the one contact whose requests it paid, when
@@ -140,6 +139,7 @@ export function contactRequestRows({ sent = [], received = [], requested = [], t
     rows.push({
       id: `from-${q.id}`, kind: "received", hash: q.hash, marker: q.id, contact: q.from, state: "open",
       name: q.fromName ?? "A contact", request: q.request, address: q.address ?? null, mailbox: null, amount: q.amount ?? null, memo: q.memo ?? "", created: q.created,
+      payment: null,
     });
   }
   const shown = rows.map((row) => ({ ...row, ...outcome(row) }));
@@ -147,15 +147,43 @@ export function contactRequestRows({ sent = [], received = [], requested = [], t
   return { rows: shown, paid };
 }
 
-// The row's title: who asked whom, who paid, or that the contact deleted it
-// (declined one sent to it, or took back one it sent).
+// The row's title: who asked whom, or that the contact deleted it (declined
+// one sent to it, or took back one it sent). A paid one reads as it did
+// open, its label saying Paid: the payment's own row says who paid.
 export function requestTitle(row) {
   if (row.kind === "received") return row.state === "cancelled" ? `${row.name} deleted their request` : `${row.name} requests`;
   if (row.state === "declined") return `${row.name} deleted your request`;
-  return row.state === "paid" ? `${row.name} paid` : `You asked ${row.name}`;
+  return `You asked ${row.name}`;
 }
 
 // The meta line without its time: how it ended if unpaid, and its message.
 export function requestMeta(row) {
   return [row.phrase, row.memo].filter(Boolean).join(" · ");
+}
+
+// The requests introductions carried that this wallet paid, as Activity
+// rows, each once (by its introducer's card and its hash): those the wallet
+// kept once their introduction was dismissed as settled (`records`,
+// `paid_introduced_requests`), and those it lists paid in an introduction
+// not dismissed yet (`introductions`, each request's `paid`). Each `{ id,
+// card, hash, mailbox, amount, memo, created, paidAt, payments }`: `card`
+// the introducer's card mailbox, `created` when it was posted and `paidAt`
+// when it was paid (ISO times; `paidAt` null until it is recorded),
+// `payments` the ids of the payments that paid it, as the history's rows
+// name them.
+export function paidIntroducedRows({ introductions = [], records = [] }) {
+  const rows = new Map();
+  const add = (card, r, paidAt) => {
+    const id = `introduced-paid:${card}:${r.hash}`;
+    if (rows.has(id)) return;
+    rows.set(id, {
+      id, card, hash: r.hash, mailbox: r.mailbox ?? null, amount: r.amount ? Number(r.amount) : null, memo: r.memo ?? "",
+      created: isoTime(r.timestamp) ?? new Date(0).toISOString(), paidAt, payments: (r.payments ?? []).map(String),
+    });
+  };
+  for (const r of records) add(r.card, r, isoTime(r.paid_at));
+  for (const introduction of introductions) {
+    for (const r of introduction.requests ?? []) if (r.paid) add(introduction.mailbox, r, null);
+  }
+  return [...rows.values()];
 }

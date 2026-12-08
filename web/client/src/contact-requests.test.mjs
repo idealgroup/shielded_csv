@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { contactRequestRows, requestMeta, requestTitle } from "./contact-requests.js";
+import { contactRequestRows, paidIntroducedRows, requestMeta, requestTitle } from "./contact-requests.js";
 
 const sent = (hash, state, extra = {}) => ({
   contact: 1, contact_name: "Alice", request: `request-${hash}`, hash, address: `address-${hash}`,
@@ -15,7 +15,7 @@ test("a sent request reads You asked <Name> and shows how it ended", () => {
   const [open, paid, declined, cancelled] = ["open", "paid", "declined", "cancelled"].map((state) => rows({ sent: [sent(state, state)] })[0]);
   assert.equal(requestTitle(open), "You asked Alice");
   assert.deepEqual([open.label, open.muted], ["Open", false]);
-  assert.equal(requestTitle(paid), "Alice paid");
+  assert.equal(requestTitle(paid), "You asked Alice", "its payment's row says who paid");
   assert.deepEqual([paid.label, paid.muted], ["Paid", false]);
   assert.equal(requestTitle(declined), "Alice deleted your request");
   assert.deepEqual([declined.label, declined.muted], ["Deleted", true]);
@@ -89,16 +89,16 @@ test("one request two contacts sent is a row each, keyed by the wallet's id for 
   ]);
 });
 
-test("a paid sent request labels the payment to its address instead of a second row", () => {
+test("a paid sent request keeps its row beside the payment to its address, which it labels and names", () => {
   const payment = { id: "7", direction: "INCOMING", status: "COMPLETED", counterparty: "address-p" };
   const result = contactRequestRows({ sent: [sent("p", "paid")], transfers: [payment] });
-  assert.deepEqual(result.rows, []);
+  assert.deepEqual(result.rows.map((r) => [r.id, r.label, r.payment]), [["to-p", "Paid", "7"]]);
   assert.deepEqual(result.paid, { 7: { name: "Alice", memo: "Rent", kind: "sent" } });
-  // Without the payment on hand the request still reads Paid.
-  assert.equal(rows({ sent: [sent("p", "paid")], transfers: [] })[0].label, "Paid");
+  // Without the payment on hand the request still reads Paid, naming none.
+  assert.deepEqual(rows({ sent: [sent("p", "paid")], transfers: [] }).map((r) => [r.label, r.payment]), [["Paid", null]]);
   // Another address, an outgoing payment, or a preconfirmed one answers nothing.
   for (const other of [{ ...payment, counterparty: "other" }, { ...payment, direction: "OUTGOING" }, { ...payment, status: "PRECONFIRMED" }]) {
-    assert.equal(rows({ sent: [sent("p", "paid")], transfers: [other] }).length, 1);
+    assert.deepEqual(rows({ sent: [sent("p", "paid")], transfers: [other] }).map((r) => r.payment), [null]);
   }
 });
 
@@ -134,7 +134,7 @@ test("a payment that paid two contacts' requests names neither", () => {
   // In either order: the last record does not name the payment.
   for (const records of [[paidBy({}), paidBy(carol)], [paidBy(carol), paidBy({})]]) {
     const result = contactRequestRows({ received: records, transfers: [payment] });
-    assert.deepEqual(result.rows, []);
+    assert.deepEqual(result.rows.map((r) => [r.contact, r.label, r.payment]).sort(), [[1, "Paid", "9"], [2, "Paid", "9"]]);
     assert.deepEqual(result.paid, { 9: { name: null, memo: "Pizza", kind: "received" } });
   }
 });
@@ -147,7 +147,7 @@ test("records of two requests paid to one mailbox keep their rows and messages, 
   // paid which, so each keeps its own row and message.
   const two = contactRequestRows({ received: [rent, tip], transfers: [payment("9")] });
   assert.deepEqual(two.paid, {});
-  assert.deepEqual(two.rows.map((r) => [r.hash, r.label, r.memo]).sort(), [["g", "Paid", "Tip"], ["h", "Paid", "Rent"]]);
+  assert.deepEqual(two.rows.map((r) => [r.hash, r.label, r.memo, r.payment]).sort(), [["g", "Paid", "Tip", null], ["h", "Paid", "Rent", null]]);
   // One request and two payments to its mailbox: either could be its.
   const twice = contactRequestRows({ received: [rent], transfers: [payment("9"), payment("8")] });
   assert.deepEqual(twice.paid, {});
@@ -200,14 +200,33 @@ test("a removed contact's request is kept from Someone, with nothing to pay", ()
   assert.deepEqual(contactRequestRows({ received: [removed("p", "paid", { mailbox: "mailbox-p" })], transfers: [payment] }).paid, { 9: { name: "Someone", memo: "Pizza", kind: "received" } });
 });
 
-test("a paid received request labels the outgoing payment to its mailbox instead of a second row", () => {
+test("a paid received request keeps its row beside the outgoing payment to its mailbox, which it labels and names", () => {
   const payment = { id: "9", direction: "OUTGOING", status: "COMPLETED", counterparty: "pays-b", recipientMailbox: "mailbox-b", payee: 1 };
   const input = { received: [received("b", "paid", { mailbox: "mailbox-b" })], transfers: [payment] };
   const result = contactRequestRows(input);
-  assert.deepEqual(result.rows, []);
+  assert.deepEqual(result.rows.map((r) => [requestTitle(r), r.label, r.payment, r.request]), [["Alice requests", "Paid", "9", null]]);
   assert.deepEqual(result.paid, { 9: { name: "Alice", memo: "Pizza", kind: "received" } });
   // Without the payment among the transfers the request still reads Paid.
   assert.equal(rows({ ...input, transfers: [] })[0].label, "Paid");
   // An incoming payment to that address answers nothing.
-  assert.equal(rows({ ...input, transfers: [{ ...payment, direction: "INCOMING" }] }).length, 1);
+  assert.deepEqual(rows({ ...input, transfers: [{ ...payment, direction: "INCOMING" }] }).map((r) => r.payment), [null]);
+});
+
+test("a paid introduced request is a row once, from the wallet's record or from its introduction not yet dismissed", () => {
+  const card = "card-1";
+  const record = { card, hash: "h", mailbox: "mailbox-h", amount: 500, memo: "Coffee", timestamp: 1000, paid_at: 2000, payments: [4] };
+  const listed = { request: "pay-h", hash: "h", mailbox: "mailbox-h", amount: 500, memo: "Coffee", timestamp: 1000, paid: true, settled: true, payments: [4] };
+  const open = { ...listed, hash: "o", paid: false, settled: false, payments: [] };
+  const fromRecord = paidIntroducedRows({ records: [record] });
+  assert.deepEqual(fromRecord, [{
+    id: "introduced-paid:card-1:h", card, hash: "h", mailbox: "mailbox-h", amount: 500, memo: "Coffee",
+    created: "1970-01-01T00:16:40.000Z", paidAt: "1970-01-01T00:33:20.000Z", payments: ["4"],
+  }]);
+  // Listed paid before its introduction is dismissed: the same row, its time paid not yet recorded.
+  const fromIntroduction = paidIntroducedRows({ introductions: [{ mailbox: card, requests: [listed, open] }] });
+  assert.deepEqual(fromIntroduction.map((r) => [r.id, r.paidAt, r.payments]), [["introduced-paid:card-1:h", null, ["4"]]], "an open request is no paid row");
+  // Both: one row, the record's.
+  assert.deepEqual(paidIntroducedRows({ introductions: [{ mailbox: card, requests: [listed] }], records: [record] }), fromRecord);
+  // The same request from another introducer is that one's own row.
+  assert.equal(paidIntroducedRows({ introductions: [{ mailbox: "card-2", requests: [listed] }], records: [record] }).length, 2);
 });
