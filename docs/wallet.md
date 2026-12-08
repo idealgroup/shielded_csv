@@ -3796,6 +3796,31 @@ bridge, claims later with the proof once ratcheted (`wallet withdrawals` does
 so for every unclaimed withdrawal). The wallet's own `ratchet` is independent
 of the claim, as for any payment.
 
+If an interrupted `withdraw` still has its attempt record and the wallet can
+verify that the recorded sends are unsigned, `Wallet::unmake_payment` restores
+the previous account state, proof and balance, removes the withdrawal and its
+opening, and releases any token that the wallet had reserved for that claim.
+`WalletService` does this on reopening or when recovering the interrupted
+operation in the same session. A `withdraw` that returns an error identifying
+a retained withdrawal can leave an unsigned coin ready for `publish`.
+Rollback is limited to interrupted unsigned attempts. A saved sigil, including
+one whose submission was interrupted, carries the withdrawal forward. If an
+interrupted signed attempt still has its record, the next `pay` or `withdraw`
+reports `PaymentInterrupted` with the existing payment IDs before making
+another payment.
+
+`publish` resends the stored signed transaction byte for byte. A stale-anchor
+response prompts the wallet to prove expiry and non-inclusion independently
+before replacing the sigil. A maintenance `ratchet` can also replace a sigil
+after its expiry countdown reaches zero and the same checks pass. The check
+requires a validator-attested, consistent ledger tip at least `A` blocks past
+the sigil's anchor, a verified range excluding its nullifier since that anchor,
+and lifetime exclusion from the account anchor through that tip. A successful
+replacement retains every pending coin and its debit and saves the newly signed
+sigil before submission. The browser maintenance cycle can run these retries
+in the background. In the CLI, `wallet publish` and `wallet ratchet` run the
+same recovery paths. See [Signing and retries](spec.md#signing-and-retries).
+
 `WalletService::refresh_withdrawals` asks the bridge where each claimed
 withdrawal stands (`GET /claims/{key}`). Before recording an outcome it checks
 that the returned key is the requested withdrawal's and verifies the returned
@@ -3917,12 +3942,14 @@ handoff yet (`NoReceipt` or `NotFinalised`: published without a receipt
 held, and not ratcheted on) is reported as waiting and does not fail the
 command: `withdraw` leaves a claim so, for a later `withdrawals` once the
 payment is published or ratcheted, and nothing has gone wrong.
-`WalletService::claim_withdrawal` re-publishes an expired or rejected pending
-finalisation through the usual authenticated death check;
-only a verified bridge acknowledgement clears an old unpaid outcome. Failed
-publication or claim requests keep the replacement signed state and the
-expired outcome retryable across reload. A successful replacement resumes
-outcome polling and does not debit the coin again.
+For an expired or rejected claim with a signed finalisation still pending,
+`WalletService::claim_withdrawal` calls `publish` before retrying the claim.
+The wallet needs its own authenticated ledger evidence before it can replace
+that sigil. Claim retry uses the original coin and withdrawal key, with the
+replacement handoff or completed coin when available. Only a verified bridge
+acknowledgement can clear the old unpaid outcome. If submission of a saved
+replacement or delivery of its claim fails, the wallet can continue from the
+saved state after reload, with the original debit and withdrawal record.
 Until then a claimed withdrawal awaits the sigil's depth.
 Claims with completed coins wait for complete publication evidence; if that
 evidence is absent or rewound, the claim stays unpaid and may be replaced by
