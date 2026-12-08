@@ -49,6 +49,7 @@ import { useFaucetAsks } from "./use-faucet-asks.js";
 import { useFaucetTab } from "./use-faucet-tab.js";
 import { isoTime, timeAgo, timeAgoAt } from "./time-ago.js";
 import { contactRequestRows, requestMeta, requestTitle } from "./contact-requests.js";
+import { activityChip, activityChips, activityKind, activityMatches } from "./activity-view.js";
 import { faucetAskIsUncertain } from "./faucet-attempts.js";
 import { Collapse, FADE, Fade, IN, OUT, SPRING, Swap } from "./motion.jsx";
 import { claimWithdrawals, createWithdrawalTokens, isPostAddress, ADDRESS_USED_WARNING, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal, withdrawalWindowNotice } from "./withdraw.js";
@@ -623,16 +624,6 @@ function historyLabel(tx, nameOf) {
   return tx.counterparty ? `Sent to ${tx.counterparty.length > 21 ? shortAddress(tx.counterparty) : tx.counterparty}` : "Sent";
 }
 
-// Which of Activity's filters lists a row (`History`'s rows): "requests" for
-// a request this wallet made (a payment link or QR, an ask to a contact, a
-// faucet ask) or one a contact or an introduction sent it; otherwise its
-// payment's direction, "received" for one that came in, "sent" for every
-// other (payments, queued payments, withdrawals, gifts, tips).
-export function activityKind(tx) {
-  if (tx.asked || tx.contactRequest || tx.introduced) return "requests";
-  return tx.direction === "INCOMING" ? "received" : "sent";
-}
-
 // Activity's filters, and what each says when it leaves nothing.
 const ACTIVITY_FILTERS = [
   { value: "all", label: "All" },
@@ -641,12 +632,168 @@ const ACTIVITY_FILTERS = [
   { value: "requests", label: "Requests", empty: "No requests yet" },
 ];
 
-// The filter row above Activity's list.
-function ActivityFilter({ value, onChange }) {
+// The filter row above Activity's list and, under Sent and Received, one
+// short line under it with the type filter at its end (`TypeFilter`, over
+// the types `activityChips` offers), left out where only All is offered.
+// `chosen`: the types chosen, none for every type.
+function ActivityFilter({ value, onChange, chips = [], chosen = [], onChips }) {
   return (
     <div className="shrink-0 pb-2">
       <SegmentedControl label="Filter activity" options={ACTIVITY_FILTERS} value={value} onValueChange={onChange} className="w-full" />
+      <AnimatePresence initial={false}>
+        {chips.length > 1 && (
+          <Collapse key="types">
+            <div className="flex min-h-8 items-end justify-end pt-3">
+              <TypeFilter types={chips} value={chosen} onChange={onChips} />
+            </div>
+          </Collapse>
+        )}
+      </AnimatePresence>
     </div>
+  );
+}
+
+const FILTER_ICON = "M440-160q-17 0-28.5-11.5T400-200v-240L168-736q-15-20-4.5-42t36.5-22h560q26 0 36.5 22t-4.5 42L560-440v240q0 17-11.5 28.5T520-160h-80Zm40-308 198-252H282l198 252Zm0 0Z";
+
+// Activity's type filter: a quiet Filter, which reads "Filter · 2" while
+// two types are chosen (`value`), so the line never grows past one, and
+// opens a menu of checkboxes: All types, which clears every choice, and
+// `types` (All aside), each ticked on or off with the menu left open, so
+// several can be chosen; while any is chosen the menu ends in an underlined
+// Clear all, which clears them and closes it. Its accessible name names the
+// types chosen. Escape and a tap outside close it.
+function TypeFilter({ types, value, onChange }) {
+  const [open, setOpen] = useState(false);
+  const trigger = useRef(null);
+  const first = useRef(null);
+  const chosen = types.filter((type) => type.value !== "all" && value.includes(type.value));
+  const options = [{ value: "all", label: "All types" }, ...types.filter((type) => type.value !== "all")];
+  const checked = (option) => (option.value === "all" ? chosen.length === 0 : value.includes(option.value));
+  const tick = (option) => {
+    if (option.value === "all") onChange([]);
+    else onChange(value.includes(option.value) ? value.filter((type) => type !== option.value) : [...value, option.value]);
+  };
+  // Clear all closes the menu: the focus goes back to Filter.
+  const clearAll = () => {
+    onChange([]);
+    setOpen(false);
+    trigger.current?.focus({ preventScroll: true });
+  };
+  // Arrows, Home and End move between the menu's items.
+  const move = (event) => {
+    const items = [...event.currentTarget.querySelectorAll('[role="menuitemcheckbox"], [role="menuitem"]')];
+    const at = items.indexOf(document.activeElement);
+    const next = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: items.length - 1 }[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    items[(next + items.length) % items.length]?.focus();
+  };
+  return (
+    <div className="flex items-center justify-end">
+      <Popover
+        label="Filter by type"
+        open={open}
+        onOpenChange={setOpen}
+        side="bottom"
+        align="end"
+        offset={8}
+        initialFocus={first}
+        className="w-[160px] p-1!"
+        trigger={
+          <button
+            ref={trigger}
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded={open}
+            aria-label={chosen.length ? `Filter by type: ${chosen.map((type) => type.label).join(", ")}` : "Filter by type"}
+            className={`flex h-6 items-center gap-1 text-[13px] font-medium ${chosen.length ? "text-black dark:text-white" : "text-black/50 dark:text-white/50"}`}
+          >
+            <Icon path={FILTER_ICON} className="size-[16px]" />Filter{chosen.length > 0 && <span className="tabular-nums">{` · ${chosen.length}`}</span>}
+          </button>
+        }
+      >
+        <div role="menu" aria-label="Filter by type" onKeyDown={move} className="flex flex-col">
+          {options.map((option, i) => (
+            <button
+              key={option.value}
+              ref={i === 0 ? first : undefined}
+              type="button"
+              role="menuitemcheckbox"
+              aria-checked={checked(option)}
+              onClick={() => tick(option)}
+              className="flex h-8 items-center justify-between gap-3 rounded-[7px] px-2.5 text-left text-[14px] font-medium outline-none hover:bg-black/5 focus-visible:bg-black/5 dark:hover:bg-white/10 dark:focus-visible:bg-white/10"
+            >
+              {option.label}
+              {checked(option) && <Icon path={CHECK_ICON} className="size-[16px]" />}
+            </button>
+          ))}
+          {chosen.length > 0 && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={clearAll}
+              className="mt-1 flex h-8 items-center rounded-[7px] border-t border-black/10 px-2.5 text-left text-[14px] font-medium underline underline-offset-2 outline-none hover:bg-black/5 focus-visible:bg-black/5 dark:border-white/15 dark:hover:bg-white/10 dark:focus-visible:bg-white/10"
+            >
+              Clear all
+            </button>
+          )}
+        </div>
+      </Popover>
+    </div>
+  );
+}
+
+// Activity's heading: its title, Search and Explorer; while `search` is
+// open (a string, what is typed), a search field and its Close in their
+// place. Close clears the search and puts the title back. `onSearch`: null
+// where there is nothing to search.
+function ActivityHeader({ search, onSearch }) {
+  const field = useRef(null);
+  // Focused in the tap that opens it, keyboard and all (iOS raises the
+  // keyboard only for a focus within the tap).
+  const open = () => {
+    flushSync(() => onSearch(""));
+    field.current?.focus({ preventScroll: true });
+  };
+  if (search === null || !onSearch) return (
+    <header className="flex shrink-0 items-center justify-between pb-2">
+      <h1 className="text-xl font-bold">Activity</h1>
+      <div className="flex items-center gap-1">
+        {onSearch && (
+          <PressDepth depth={0} aria-label="Search activity" onClick={open} className="h-7! w-7! border-0! px-0!">
+            <Icon path={SEARCH_ICON} className="size-[20px]" />
+          </PressDepth>
+        )}
+        <ExplorerLink />
+      </div>
+    </header>
+  );
+  return (
+    <header className="flex h-9 shrink-0 items-center gap-1 pb-2">
+      {/* A bordered box, its outline doubled while typed in. */}
+      <div className="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-lg border border-black pl-2.5 pr-1 focus-within:shadow-[inset_0_0_0_1px_currentColor] dark:border-white">
+        <Icon path={SEARCH_ICON} className="size-[18px] shrink-0" />
+        <input
+          ref={field}
+          type="text"
+          aria-label="Search activity"
+          placeholder="Name, @handle, memo, amount or address"
+          autoCapitalize="none" autoComplete="off" spellCheck={false} enterKeyHint="search"
+          value={search}
+          onChange={(event) => onSearch(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+            event.preventDefault();
+            event.currentTarget.blur();
+          }}
+          className="h-full min-w-0 flex-1 bg-transparent text-[14px] outline-none"
+        />
+      </div>
+      {/* As tall as the field: the title row keeps its height. */}
+      <div className="flex h-7 items-center">
+        <FlatClose label="Close search" onClick={() => onSearch(null)} />
+      </div>
+    </header>
   );
 }
 
@@ -1066,6 +1213,7 @@ const HOURGLASS_ICON = "M320-160h320v-120q0-66-47-113t-113-47q-66 0-113 47t-47 1
 const PASTE_ICON = "M200-120q-33 0-56.5-23.5T120-200v-560q0-33 23.5-56.5T200-840h167q11-35 43-57.5t70-22.5q40 0 71.5 22.5T594-840h166q33 0 56.5 23.5T840-760v560q0 33-23.5 56.5T760-120H200Zm0-80h560v-560h-80v120H280v-120h-80v560Zm280-560q17 0 28.5-11.5T520-800q0-17-11.5-28.5T480-840q-17 0-28.5 11.5T440-800q0 17 11.5 28.5T480-760Z";
 const UPLOAD_ICON = "M440-320v-326L336-542l-56-58 200-200 200 200-56 58-104-104v326h-80ZM240-160q-33 0-56.5-23.5T160-240v-120h80v120h480v-120h80v120q0 33-23.5 56.5T720-160H240Z";
 const CHECK_ICON = "M382-240 154-468l57-57 171 171 367-367 57 57-424 424Z";
+const SEARCH_ICON = "M784-120 532-372q-30 24-69 38t-83 14q-109 0-184.5-75.5T120-580q0-109 75.5-184.5T380-840q109 0 184.5 75.5T640-580q0 44-14 83t-38 69l252 252-56 56ZM380-400q75 0 127.5-52.5T560-580q0-75-52.5-127.5T380-760q-75 0-127.5 52.5T200-580q0 75 52.5 127.5T380-400Z";
 const LIST_ICON = "M120-240v-80h720v80H120Zm0-200v-80h720v80H120Zm0-200v-80h720v80H120Z";
 const ADD_ICON = "M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z";
 const MESSAGE_ICON = "M80-80v-720q0-33 23.5-56.5T160-880h640q33 0 56.5 23.5T880-800v480q0 33-23.5 56.5T800-240H240L80-80Zm126-240h594v-480H160v525l46-45Zm-46 0v-480 480Z";
@@ -7407,23 +7555,12 @@ function ClaimTips({ state, faucet = false, onSignIn, onLink, onReplace, onDecli
   );
 }
 
-// Queued payments first, newest first, then the wallet's history with the
-// requests asked and sent to this wallet among it by time (the transfers
-// kept in their order). A tap opens a row's actions; one row at a time.
-// `filter`: which of Activity's filters lists rows (`activityKind`), "all"
-// for every row. Home's preview (`compact`) lists every row.
-function History({ compact = false, filter = "all", transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), unsentGifts = new Set(), takingBackGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], contacts = [], rowPayments = {}, balance = null, paidRequests, price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onPayNow, onAcceptIntroduction, onDismissIntroduction, onResend, onTakeBackGift, onShowRequest, onDismissRequested, onCancelRequested, onRetryFaucet, onUnlockWithdrawals, onName, onTakeBack, profiles = {} }) {
-  const [openId, setOpenId] = useState(null);
-  const [naming, setNaming] = useState(null);
-  // A name form's field, focused in the tap that opens it, keyboard and all
-  // (iOS raises the keyboard only for a focus within the tap).
-  const nameField = useRef(null);
-  const openName = (id) => {
-    flushSync(() => setNaming(id));
-    if (id) nameField.current?.focus({ preventScroll: true });
-  };
-  // A gift row asks before moving its coins.
-  const [confirming, setConfirming] = useState(null);
+// Activity's rows: queued payments first, newest first, then the wallet's
+// history with the requests asked and sent to this wallet among it by time
+// (the transfers kept in their order). One payment, one row: a request of
+// this wallet's own that was paid is the payment's row, and the transfer
+// that funds a gift is the gift's.
+function historyRows({ transfers: paying, queued, gifts, giftFunding = {}, givingGifts = new Set(), unsentGifts = new Set(), takingBackGifts = new Set(), walletIdentity = null, walletInstance = null, requests, requestStatus = {}, contactRows, introduced = [], contacts = [], paidRequests }) {
   const waiting = [...queued].reverse().map((q) => ({
     id: q.id,
     direction: "OUTGOING",
@@ -7486,8 +7623,6 @@ function History({ compact = false, filter = "all", transfers: paying, queued, g
         (g.owner ? g.owner === walletIdentity : said === true || !!funding),
     };
   });
-  // One payment, one row: a request of this wallet's own that was paid is
-  // the payment's row, and the transfer that funds a gift is the gift's.
   const asked = new Map(requests.filter((entry) => !entry.faucet && requestStatus[entry.request]?.status === "paid").map((entry) => [entry.address, entry]));
   // The coins gifts taken back here returned, each read Gift returned:
   // from the markers, so a coin's row keeps it once its gift's row is gone.
@@ -7512,15 +7647,71 @@ function History({ compact = false, filter = "all", transfers: paying, queued, g
     const at = rows.findIndex((t) => t.created && t.created < row.created);
     rows.splice(at < 0 ? rows.length : at, 0, row);
   }
+  return [...waiting, ...rows];
+}
+
+// Activity's rows (`historyRows`), as `filter`, `types` and `query` leave
+// them. A tap opens a row's actions; one row at a time. `filter`: which of
+// Activity's segments lists rows (`activityKind`), "all" for every row;
+// `types`, under Sent and Received, the types of row it lists
+// (`activityChip`), a row of any of them, none for every type; `query`,
+// what Activity's search matches
+// (`activityMatches`). Home's preview (`compact`) lists every row.
+function History({ compact = false, filter = "all", types = [], query = "", history, transfers: paying, gifts, requestStatus = {}, rowPayments = {}, balance = null, contacts = [], price, nameOf, labelOf, contactOf, payAgainOf, contactCards, acceptCards = true, pendingContacts = new Set(), onAddContact, faucetBusy, welcomeAvailable, coordinationAvailable, onPay, onPayNow, onAcceptIntroduction, onDismissIntroduction, onResend, onTakeBackGift, onShowRequest, onDismissRequested, onCancelRequested, onRetryFaucet, onUnlockWithdrawals, onName, onTakeBack, profiles = {} }) {
+  const [openId, setOpenId] = useState(null);
+  const [naming, setNaming] = useState(null);
+  // A name form's field, focused in the tap that opens it, keyboard and all
+  // (iOS raises the keyboard only for a focus within the tap).
+  const nameField = useRef(null);
+  const openName = (id) => {
+    flushSync(() => setNaming(id));
+    if (id) nameField.current?.focus({ preventScroll: true });
+  };
+  // A gift row asks before moving its coins.
+  const [confirming, setConfirming] = useState(null);
+  // A row opened under one segment is closed under the next, as are its
+  // name form and confirmation: set again during the render that changes
+  // `filter`, so the next segment never shows it open.
+  const [segment, setSegment] = useState(filter);
+  if (segment !== filter) {
+    setSegment(filter);
+    setOpenId(null);
+    setNaming(null);
+    setConfirming(null);
+  }
   const landing = paying.some((t) => t.direction === "OUTGOING" && t.status === "PENDING");
   const toggle = (id) => () => {
     setNaming(null);
     setConfirming(null);
     setOpenId((now) => (now === id ? null : id));
   };
-  const history = [...waiting, ...rows];
-  const shown = compact ? history.slice(0, 3) : filter === "all" ? history : history.filter((tx) => activityKind(tx) === filter);
-  const empty = !compact && !shown.length && ACTIVITY_FILTERS.find((f) => f.value === filter)?.empty;
+  // What a row shows, for the search to match: its label, whom it names,
+  // its X handles, its memo, its amount and its address.
+  const searchFields = (tx) => {
+    if (tx.asked) return {
+      texts: [tx.asked.faucet ? "Asked Faucet" : requestStatus[tx.asked.request]?.status === "paid" ? "Request paid" : "You requested", tx.asked.memo],
+      amount: tx.asked.amount ?? null, addresses: [tx.asked.address],
+    };
+    if (tx.contactRequest) {
+      const entry = tx.contactRequest;
+      return { texts: [requestTitle(entry), entry.name, requestMeta(entry)], amount: entry.amount, addresses: [entry.address, entry.mailbox] };
+    }
+    if (tx.introduced) {
+      const { introduction, request } = tx.introduced;
+      return { texts: ["Someone requests", request.memo], amount: request.amount ?? null, addresses: [introduction.mailbox, request.mailbox] };
+    }
+    const handles = [tx.tip?.handle, tx.receivedTip?.handle].filter(Boolean).map((handle) => `@${handle}`);
+    return {
+      texts: [historyLabel(tx, nameOf), tx.queuedTo, tx.gift || tx.queued ? undefined : nameOf(tx), ...handles, historyDescription(tx), tx.memo, tx.paidRequest?.name],
+      amount: tx.amount,
+      addresses: [tx.counterparty, tx.recipientMailbox, tx.queued?.address, tx.gift?.address, tx.withdrawal?.address],
+    };
+  };
+  const inSegment = filter === "all" ? history : history.filter((tx) => activityKind(tx) === filter);
+  const typed = types.length ? inSegment.filter((tx) => types.includes(activityChip(tx, contactOf))) : inSegment;
+  const searched = query.trim() ? typed.filter((tx) => activityMatches(searchFields(tx), query)) : typed;
+  const shown = compact ? history.slice(0, 3) : searched;
+  const empty = !compact && !shown.length && (query.trim() ? `No activity matches “${query.trim()}”` : ACTIVITY_FILTERS.find((f) => f.value === filter)?.empty);
   return (
     <section>
       {/* A filter that leaves nothing: the rows fade out before its line
@@ -10243,12 +10434,25 @@ export function App() {
   // whose bridge's gate the post's tokens are claimed under.
   const setActivityView = (panel, payment = null) => setActivityShown({ panel, wallet: walletView, payment });
   // Activity's filter (`ActivityFilter`), kept while the page is open, so it
-  // survives a change of tab; a reload starts at All.
-  const [activityFilter, setActivityFilter] = useState("all");
+  // survives a change of tab; a reload starts at All. Under Sent and
+  // Received, the type chips chosen (`activityChip`), none for every type,
+  // and none again whenever the segment changes.
+  const [activityFilter, setActivityFilterShown] = useState("all");
+  const [activityTypes, setActivityTypes] = useState([]);
+  const setActivityFilter = (value) => {
+    setActivityFilterShown(value);
+    setActivityTypes([]);
+  };
+  // Activity's search: null while closed, else what is typed in it, kept
+  // as the filter is.
+  const [activitySearch, setActivitySearch] = useState(null);
   // Activity opened to show an entry of `kind` (`activityKind`; null where
-  // it may be any): a filter that hides it gives way to All.
+  // it may be any): a filter that hides it gives way to All, and neither a
+  // type chip nor a search hides it.
   const showActivity = (kind = null) => {
-    setActivityFilter((now) => (now === kind ? now : "all"));
+    setActivityFilterShown((now) => (now === kind ? now : "all"));
+    setActivityTypes([]);
+    setActivitySearch(null);
     showTab("activity");
   };
   // The backup words, in Activity's card, as Hold for backup shows them:
@@ -10535,28 +10739,35 @@ export function App() {
     </div>
   );
   const haveHistory = Boolean(transfers.length || shownQueued.length || gifts.length || requests.length || contactRequests.rows.length || introduced.length);
+  // Activity's rows, for its list, Home's preview and the chips offered.
+  const activityRows = historyRows({
+    transfers: shownTransfers, queued: shownQueued, gifts, giftFunding, givingGifts, unsentGifts, takingBackGifts,
+    walletIdentity: walletView?.identity ?? null, walletInstance: walletView?.instance ?? null,
+    requests, requestStatus, contactRows: contactRequests.rows, introduced, contacts: book.contacts, paidRequests: contactRequests.paid,
+  });
+  // The type chips Sent or Received offers, and those chosen. A type that
+  // stops being offered (its last row gone from the segment) is taken off
+  // the choice at once, so the choice and its tags never disagree, and a
+  // later row of that type brings no filter back.
+  const chipOptions = activityChips(activityRows, activityFilter, contactOfTransfer);
+  const shownTypes = activityTypes.filter((type) => chipOptions.some((c) => c.value === type));
+  useEffect(() => {
+    if (shownTypes.length < activityTypes.length) setActivityTypes(shownTypes);
+  });
   const renderHistory = (compact = false) => (
     <History
       compact={compact}
       filter={activityFilter}
+      types={shownTypes}
+      query={activitySearch ?? ""}
+      history={activityRows}
       transfers={shownTransfers}
       onUnlockWithdrawals={(tx) => setActivityView("unlock", tx.id)}
-      queued={shownQueued}
       gifts={gifts}
-      giftFunding={giftFunding}
-      givingGifts={givingGifts}
-      unsentGifts={unsentGifts}
-      takingBackGifts={takingBackGifts}
-      walletIdentity={walletView?.identity ?? null}
-      walletInstance={walletView?.instance ?? null}
-      requests={requests}
       requestStatus={requestStatus}
-      contactRows={contactRequests.rows}
-      introduced={introduced}
       contacts={book.contacts}
       rowPayments={rowPayments}
       balance={balanceRead ? balance : null}
-      paidRequests={contactRequests.paid}
       price={price}
       nameOf={nameOfTransfer}
       labelOf={labelOfTransfer}
@@ -10746,10 +10957,9 @@ export function App() {
                   )}
                   {tab === "activity" && (
                     <div className="relative flex min-h-0 flex-1 flex-col overflow-x-hidden">
-                    {activityView === "history" && <header className="flex shrink-0 items-center justify-between pb-2">
-                      <h1 className="text-xl font-bold">Activity</h1>
-                      <ExplorerLink />
-                    </header>}
+                    {activityView === "history" && (
+                      <ActivityHeader search={haveHistory ? activitySearch : null} onSearch={haveHistory ? setActivitySearch : null} />
+                    )}
                     {activityView === "history" && renderBanner()}
                     <BoxFrame flat view={activityView}>
                     {activityView === "unlock" ? renderSend(true) : activityView === "contacts" ? (
@@ -10758,7 +10968,7 @@ export function App() {
                       <ActivityLayout history={<BackupWords />} />
                     ) : (
                     <ActivityLayout
-                      filter={haveHistory && <ActivityFilter value={activityFilter} onChange={setActivityFilter} />}
+                      filter={haveHistory && <ActivityFilter value={activityFilter} onChange={setActivityFilter} chips={chipOptions} chosen={shownTypes} onChips={setActivityTypes} />}
                       message={<CardNotice />}
                       history={
                         <AnimatePresence initial={false} mode="wait">
