@@ -3138,8 +3138,15 @@ test("real App: the bottom bar opens Contacts and Settings directly", async () =
     assert.ok(nav.contains(app.button("Settings")));
     await app.click("Contacts");
     const actions = [...app.host.querySelectorAll("header button")];
-    assert.deepEqual(actions.map(button => button.textContent), ["Share my contact", "Add contact"]);
-    assert.equal(app.host.querySelector('button[aria-label="Add contact"]'), null);
+    assert.deepEqual(actions.map(button => button.getAttribute("aria-label")), ["Add contact"], "Add contact is the header's icon action");
+    assert.equal(actions[0].textContent, "", "an icon, named by its label");
+    assert.equal(app.host.querySelectorAll('button[aria-label="Add contact"]').length, 1, "and the only one");
+    const labels = () => [...app.host.querySelectorAll("h2")].map(h => h.textContent);
+    assert.deepEqual(labels(), [], "no contacts: no Your contacts label, and the card has none");
+    const you = app.host.querySelector('section[aria-label="You"]');
+    assert.deepEqual([...you.querySelectorAll("button")].map(button => button.getAttribute("aria-label")), ["Share my contact"], "a network without X tips: the card alone");
+    assert.match(you.textContent, /Your contact card/);
+    assert.match(you.textContent, /Others add you as a contact with it/, "no X tips: the card's own subtitle");
     assert.equal(app.host.querySelector(".wallet-x-recipient-mark"), null, "a network without X has no starter handles");
     await app.click("Settings");
     assert.ok(app.button("Hold for backup"));
@@ -3170,10 +3177,12 @@ test("real App: starter X contacts are selectable from Contacts and both Send re
     await app.activate("wallet-a");
     await app.click("Contacts");
     assert.ok(app.button("Alice"));
+    assert.deepEqual([...app.host.querySelectorAll("h2")].map(h => h.textContent), ["Your contacts"], "the card, then the labelled contacts");
+    assert.ok(app.button("Alice").querySelector('[aria-hidden="true"].rounded-full'), "a contact's row starts with its face");
     assert.deepEqual(starterRows().map((button) => button.getAttribute("aria-label")), handles.map((handle) => `Tip @${handle} on X`));
     for (const [index, button] of starterRows().entries()) {
-      assert.ok(button.textContent.includes(`@${handles[index]}`));
-      assert.ok(button.querySelector(".wallet-x-recipient-mark"));
+      assert.equal(button.textContent, `@${handles[index]}`, "the handle alone, no Tip on X line");
+      assert.equal(button.firstElementChild, button.querySelector(".wallet-x-recipient-mark"), "the X mark leads the row");
     }
     assert.deepEqual(calls, [], "displaying starter handles does not resolve them");
     await app.click("Tip @LiamEagen on X");
@@ -6878,8 +6887,8 @@ test("real App: a handle entered after a restore recovers until it succeeds, acr
     assert.equal(reloaded.metadata.getItem("glass_x_handle"), entries("max"), "linked: the key holds it");
     assert.ok(calls.some(([call, handle]) => call === "collect" && handle === "max"), "collected for");
     assert.ok(calls.some(([call, handle]) => call === "topUp" && handle === "max"), "and topped up");
-    await reloaded.click("Settings");
-    assert.match(reloaded.host.textContent, /@max/, "shown as linked");
+    await reloaded.click("Contacts");
+    assert.ok(reloaded.button("@max"), "shown as linked");
     const before = recovers(calls);
     await reloaded.emit({ type: "balance_update" }, 310);
     await reloaded.close();
@@ -7461,9 +7470,9 @@ test("real App: received tips are labelled after a reload, a direct one unclaime
   } finally { await app.close(); }
 });
 
-// Settings lists every linked handle, each opening its own claim, and
-// offers another link only until the cap.
-test("real App: Settings lists each linked handle and offers another until the cap", async () => {
+// Contacts' own card lists every linked handle, each opening its own
+// claim, and offers another link only until the cap; Settings lists none.
+test("real App: Contacts lists each linked handle and offers another until the cap", async () => {
   const calls = [];
   const names = heldTipNames(calls);
   const five = ["max", "bob", "bea", "newer", "new"];
@@ -7475,14 +7484,18 @@ test("real App: Settings lists each linked handle and offers another until the c
     try {
       await app.activate("wallet-a"); await app.emit();
       await app.click("Settings");
-      assert.match(app.host.textContent, /X handles/);
-      for (const handle of five.slice(0, count)) assert.match(app.host.textContent, new RegExp(`Tips to @${handle} arrive here`));
-      assert.equal(!!app.button("Link another handle"), offered, `${count} linked`);
+      assert.doesNotMatch(app.host.textContent, /X handles|@max|Link another/, "Settings has no X handles");
+      await app.click("Contacts");
+      const you = app.host.querySelector('section[aria-label="You"]');
+      assert.deepEqual([...you.querySelectorAll("button")].map(button => button.getAttribute("aria-label")),
+        ["Share my contact", ...five.slice(0, count).map(handle => `@${handle}`), ...(offered ? ["Link another X handle"] : [])], `${count} linked`);
+      assert.match(you.textContent, /Tips to your X handles come here/);
+      assert.equal(!!app.button("Link your X account"), false, "a handle is linked");
       if (count === 2) {
         calls.length = 0;
         await app.click("@bob");
         await app.emit();
-        assert.ok(calls.some(c => c[0] === "waitingTips" && c[1] === "bob"), "the row opens that handle's claim");
+        assert.ok(calls.some(c => c[0] === "waitingTips" && c[1] === "bob"), "the chip opens that handle's claim");
       }
     } finally { await app.close(); }
   }
@@ -7550,7 +7563,7 @@ test("real App: no faucet prompt without a faucet, a campaign or its status, aft
 });
 
 // A Settings row's claim checks a handle linked before: no link was made.
-test("real App: a linked handle's Settings check does not offer the faucet", async () => {
+test("real App: a linked handle's check from Contacts does not offer the faucet", async () => {
   const calls = [];
   const app = await harness({ initiallyActive: "wallet-a", names: heldTipNames(calls), faucet: campaignFaucet(null), seed({ metadata }) {
     metadata.activate("wallet-a");
@@ -7560,7 +7573,7 @@ test("real App: a linked handle's Settings check does not offer the faucet", asy
     await app.activate("wallet-a"); await app.emit();
     await app.faucetStatus(CAMPAIGN); await app.emit();
     assert.equal(app.faucetState().claims?.enrolled, false, "a wallet with no claim");
-    await app.click("Settings");
+    await app.click("Contacts");
     await app.click("@max");
     await app.emit();
     assert.match(app.host.textContent, /No tips are waiting for @max\./);
@@ -7568,7 +7581,7 @@ test("real App: a linked handle's Settings check does not offer the faucet", asy
   } finally { await app.close(); }
 });
 
-test("real App: the linked handle's settings row and the settled claim point to Activity", async () => {
+test("real App: the linked handle's chip on Contacts and the settled claim point to Activity", async () => {
   const calls = [];
   const names = heldTipNames(calls);
   const app = await signedInAs("max", { names });
@@ -7576,8 +7589,8 @@ test("real App: the linked handle's settings row and the settled claim point to 
     await app.activate("wallet-a"); await app.emit();
     assert.match(app.host.textContent, /No tips are waiting for @max\..*Received tips show in Activity\./);
     await app.click("Close Claim tips");
-    await app.click("Settings");
-    assert.match(app.host.textContent, /Tips to @max arrive here/);
+    await app.click("Contacts");
+    assert.ok(app.host.querySelector('section[aria-label="You"]').contains(app.button("@max")), "the linked handle's chip on the card");
     assert.doesNotMatch(app.host.textContent, /check for waiting ones/);
   } finally { await app.close(); window.history.replaceState(null, "", "/"); }
 });

@@ -312,7 +312,7 @@ export function topUpLow(maxBundles) {
   return Math.max(1, Math.ceil(Number(maxBundles || 0) / 2));
 }
 
-// The most X handles one wallet links (Settings, X handles): a sixth is
+// The most X handles one wallet links (Contacts, You): a sixth is
 // refused.
 export const MAX_LINKED_HANDLES = 5;
 // The words for a link refused at the cap, and for one already made.
