@@ -1714,8 +1714,10 @@ function Scanner({ entryPoint, close, onResult, onCancel, instruction, active = 
   return (
     <section aria-label="QR scanner" className={instruction ? "relative flex min-h-0 flex-1 flex-col gap-3 p-3" : "flex min-h-0 flex-1 flex-col items-center"}>
       {close && <div className="absolute right-1 top-1">{close}</div>}
-      {instruction && <div className="min-h-5 shrink-0 px-8 text-center text-[14px]">{!error && instruction}</div>}
-      <div className="flex min-h-0 w-full flex-1 items-center justify-center">
+      {/* The instruction sits right over the camera (or Click to scan),
+          not at the top of the space the camera is centred in. */}
+      <div className="flex min-h-0 w-full flex-1 flex-col items-center justify-center gap-3">
+        {instruction && !error && <div className="shrink-0 px-8 text-center text-[14px]">{instruction}</div>}
         {error ? (
           <div className="flex max-w-72 flex-col items-center gap-2 text-center">
             <CardError message={error} />
@@ -1730,7 +1732,7 @@ function Scanner({ entryPoint, close, onResult, onCancel, instruction, active = 
             autoPlay
             playsInline
             muted
-            className="aspect-square max-h-full w-auto max-w-full rounded-[14px] bg-black object-contain" style={{ width: "min(100%, 280px)" }}
+            className="aspect-square min-h-0 max-h-full w-auto max-w-full rounded-[14px] bg-black object-contain" style={{ width: "min(100%, 280px)" }}
           />
         ) : <ScanButton onClick={start} />}
       </div>
@@ -1753,17 +1755,31 @@ function nameTaken(contacts, name, except) {
 // Add a contact from its public card, scanned or pasted, under a name; or,
 // with `introduction` (one that carries no request: those are Activity's),
 // accept the one who introduced themselves under a name, or dismiss them.
-function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd, onAccept, onDismiss, onMessage }) {
+// `startScanning`: open on Scan rather than Paste (Contacts' header icon).
+// The name field is focused on Paste only: on Scan a phone's keyboard would
+// cover the camera, so it is focused when the form turns to Paste, by a tap
+// or by a scan that fills the card, and when it opens on Paste.
+function AddContact({ contacts, introduction, initialCard = "", startScanning = false, nameField, onAdd, onAccept, onDismiss, onMessage }) {
+  const fieldId = useId();
   const [name, setName] = useState("");
   const [card, setCard] = useState(initialCard);
   const [nameError, setNameError] = useState("");
   const [cardError, setCardError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [scanning, setScanning] = useState(false);
+  const [scanning, setScanning] = useState(startScanning && !introduction && !initialCard);
   const take = (value) => {
     setCard(normalizeScannedPayment(value));
     setCardError("");
   };
+  const chooseScanning = (next) => {
+    flushSync(() => setScanning(next));
+    if (!next) nameField?.current?.focus({ preventScroll: true });
+  };
+  // Opened on Paste outside a tap (a card's link, once the wallet is read),
+  // `usePeople` cannot focus a field not yet drawn: the form does.
+  useEffect(() => {
+    if (!introduction && !scanning) nameField?.current?.focus({ preventScroll: true });
+  }, []);
   // In the contacts card the refusals are the card's first row, not hints.
   const refusal = nameError || cardError;
   useEffect(() => onMessage?.(refusal ? { key: refusal, text: refusal, error: true, onDismiss: () => { setNameError(""); setCardError(""); } } : null), [refusal]);
@@ -1805,38 +1821,54 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
       }}
       className={`flex flex-col gap-1 ${introduction ? "" : "wallet-add-contact min-h-0 flex-1"}`}
     >
+      {/* Scan and Paste as Activity's quiet tabs, at the top of the form a
+          little way under the frame's title and ×; they stay put while the
+          fields under them scroll. */}
+      {!introduction && (
+        <div className="shrink-0 pb-4 pt-3">
+          <ActivityTabs
+            label="Contact card input"
+            options={[{ value: "scan", label: "Scan", disabled: busy }, { value: "paste", label: "Paste", disabled: busy }]}
+            value={scanning ? "scan" : "paste"}
+            onChange={(mode) => { setCardError(""); chooseScanning(mode === "scan"); }}
+          />
+        </div>
+      )}
       <div data-wallet-keyboard-list={introduction ? undefined : ""}
         className={`no-scrollbar flex min-h-0 flex-col gap-1 ${scanning ? "flex-1" : "overflow-y-auto overscroll-y-contain [&>*]:shrink-0"}`}>
         {introduction && <p className="pb-1 text-[12px] leading-snug"><span className="tabular-nums">{shortAddress(introduction.mailbox)}</span> · Name them to accept.</p>}
-        <FloatingLabelInput
-          label="Name"
-          value={name}
-          inputRef={nameField}
-          hintRow={!scanning}
-          onChange={(value) => {
-            setName(value);
-            setNameError("");
-          }}
-          maxLength={40}
-          autoComplete="off"
-          hint={onMessage ? undefined : nameError}
-          invalid={!!nameError}
-        />
+        {/* Each field under a small caption of its own, so the name and
+            the card do not read as one; Name keeps its caption over the
+            camera on Scan. */}
+        <>
+          <label htmlFor={`${fieldId}-name`} className={FIELD_CAPTION}>Name</label>
+          <input
+            ref={nameField}
+            id={`${fieldId}-name`}
+            aria-label="Name"
+            value={name}
+            onChange={(event) => {
+              setName(event.target.value);
+              setNameError("");
+            }}
+            maxLength={40}
+            autoComplete="off"
+            aria-invalid={!!nameError || undefined}
+            className={`h-10 w-full rounded-[9px] border bg-transparent px-3 text-[14px] outline-none placeholder:text-black/40 focus-visible:ring-2 focus-visible:ring-black dark:placeholder:text-white/40 dark:focus-visible:ring-white ${nameError ? "border-red-500 dark:border-red-400" : "border-black dark:border-white"}`}
+          />
+          {!onMessage && nameError && <p className="text-[11.5px] leading-[16px] text-red-600 dark:text-red-400">{nameError}</p>}
+        </>
         {!introduction && (
           <>
-            <SegmentedControl
-              label="Contact card input"
-              options={[{ value: "paste", label: "Paste", disabled: busy }, { value: "scan", label: "Scan", disabled: busy }]}
-              value={scanning ? "scan" : "paste"}
-              onValueChange={(mode) => { setScanning(mode === "scan"); setCardError(""); }}
-              className="w-full"
-            />
             {scanning ? (
-              <Scanner entryPoint="contact" onResult={(value) => { take(value); setScanning(false); }} />
+              <Scanner entryPoint="contact" instruction="Point the camera at a contact's QR" onResult={(value) => { take(value); chooseScanning(false); }} />
             ) : (
+              <>
+              <label htmlFor={`${fieldId}-card`} className={`${FIELD_CAPTION} pt-2`}>Contact card</label>
               <textarea
+                id={`${fieldId}-card`}
                 aria-label="Their contact card"
-                placeholder="Paste contact card here"
+                placeholder="Paste here"
                 value={card}
                 onChange={(event) => take(event.target.value)}
                 aria-invalid={!!cardError}
@@ -1846,6 +1878,7 @@ function AddContact({ contacts, introduction, initialCard = "", nameField, onAdd
                 rows={3}
                 className="w-full resize-none rounded-[9px] border border-black bg-transparent p-3 text-[14px] dark:border-white"
               />
+              </>
             )}
           </>
         )}
@@ -5068,9 +5101,12 @@ function ManyRecipients({ kinds, kind, handles, onKind, close, fieldRef, chips, 
   const handleCount = chips.filter((chip) => chip.handle).length;
   return (
     <div data-wallet-keyboard-pane className="flex min-h-0 flex-1 flex-col">
-      {/* As far under the title as Send to's field (`wallet-many-kinds`). */}
-      <div className="wallet-many-kinds flex shrink-0 items-center gap-1 px-2 pb-2">
-        <SegmentedControl label="Recipient kind" options={kinds} value={kind} onValueChange={onKind} className="min-w-0 flex-1" />
+      {/* Contacts and Addresses as Activity's quiet tabs, spaced as Add
+          contact's: a little way under the title (`wallet-many-kinds`). */}
+      <div className="wallet-many-kinds flex shrink-0 items-center gap-1 px-3 pb-2">
+        <div className="min-w-0 flex-1">
+          <ActivityTabs label="Recipient kind" options={kinds} value={kind} onChange={onKind} />
+        </div>
         {close}
       </div>
       <div
@@ -5877,12 +5913,13 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
 function usePeople(view) {
   const nameField = useRef(null);
   // What the contacts card shows (`ContactRows`); the form's name field is
-  // focused in the tap that opens it.
+  // focused in the tap that opens it, unless the form opens on Scan, where
+  // `AddContact` focuses it on turning to Paste.
   const [shown, setPanelState] = useState({ panel: { view: "list" }, wallet: view });
   const panel = sameShown(shown.wallet, view) ? shown.panel : { view: "list" };
   const setPanel = (next) => {
     flushSync(() => setPanelState({ panel: next, wallet: view }));
-    if (NAMED_VIEWS.includes(next.view)) nameField.current?.focus({ preventScroll: true });
+    if (NAMED_VIEWS.includes(next.view) && !(next.view === "add" && next.scan)) nameField.current?.focus({ preventScroll: true });
   };
   return { panel, setPanel, nameField };
 }
@@ -5986,6 +6023,9 @@ function CardMessage({ message }) {
   );
 }
 
+// A form field's small caption, above it.
+const FIELD_CAPTION = "text-[12px] leading-[16px] text-black/60 dark:text-white/60";
+
 // The contacts card's views with a name field: adding a contact, an
 // introduction, a contact's page (rename, courier, requests sent).
 const NAMED_VIEWS = ["add", "intro", "contact"];
@@ -6030,7 +6070,8 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
   const away = !!cover || NAMED_VIEWS.includes(view);
   const noMatches = !contacts.length && !introductions.length && !handles.length;
   // Inline pickers keep Add contact below the scrolling rows.
-  const showFooter = away;
+  // Add contact has no Contact list: the × at the top closes it.
+  const showFooter = away && view !== "add";
   const addContact = (
     <button type="button" aria-label="Add contact" onClick={() => onPanel({ view: "add" })}
       className={`flex shrink-0 select-none items-center justify-center border-black outline-none focus-visible:bg-black/5 active:bg-black/5 dark:border-white dark:focus-visible:bg-white/10 dark:active:bg-white/10 ${inline ? `py-1.5 ${noMatches ? "w-12 self-stretch border-l" : "w-full"}` : `w-full border-b py-3 ${!noMatches && !bottomDivider ? "border-t" : ""}`}`}
@@ -6157,6 +6198,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
                 <AddContact
                   contacts={allContacts}
                   initialCard={panel.card}
+                  startScanning={!!panel.scan}
                   nameField={nameField}
                   onMessage={setOwn}
                   onAdd={async (name, card) => {
@@ -6269,7 +6311,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
           </Fade>
         </AnimatePresence>
       </div>
-      {showFooter && <div data-wallet-keyboard-secondary={view === "add" ? "" : undefined}
+      {showFooter && <div
         className="flex shrink-0 items-center justify-between border-t border-black px-1.5 py-1 dark:border-white">
         <div className="ml-auto">
           <TextAction icon={LIST_ICON} onClick={() => onPanel({ view: "list" })}>Contact list</TextAction>
@@ -11104,7 +11146,7 @@ export function App() {
               viewKey={tab === "send" ? `send-${sendStart.key}` : tab}
               onSelect={selectTab}
               badges={{ activity: waitingCount }}
-              title={tab === "send" ? "Send" : tab === "request" ? "Request" : undefined}
+              title={tab === "send" ? "Send" : tab === "request" ? "Request" : people.panel.view === "add" && (tab === "contacts" || (tab === "activity" && activityView === "contacts")) ? "Add contact" : undefined}
               close={close}
               notice={<WalletBusyNotice className="mb-1" />}
               home={onTab ? () => (filtered ? setActivityFilter("all") : selectTab("home")) : undefined}
@@ -11136,10 +11178,11 @@ export function App() {
                   )}
                   {tab === "contacts" && (
                     <BoxFrame flat view="contacts">
-                      {/* Add contact is the header's icon action, as Activity's Search is. */}
+                      {/* Add contact is the header's icon action, as Activity's Search is;
+                          it opens on Scan, the usual way a card arrives in person. */}
                       {!nestedContact && <header className="flex shrink-0 items-center justify-between pb-4">
                         <h1 className="text-xl font-bold">Contacts</h1>
-                        <PressDepth depth={0} aria-label="Add contact" onClick={() => people.setPanel({ view: "add" })} className="h-7! w-7! border-0! px-0!">
+                        <PressDepth depth={0} aria-label="Add contact" onClick={() => people.setPanel({ view: "add", scan: true })} className="h-7! w-7! border-0! px-0!">
                           <Icon path={PERSON_ADD_ICON} className="size-[20px]" />
                         </PressDepth>
                       </header>}
