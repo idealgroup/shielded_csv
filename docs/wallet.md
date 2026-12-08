@@ -4794,11 +4794,22 @@ start otherwise), apart from the public API a proxy serves. The faucet checks
 the request as a claim's (this network, its own courier, no other amount) and
 queues it. The server sends the proof-of-work level its captcha asked for the
 wallet (`level`, 0 for a free one), and the queue is paid lowest level first,
-levels 1 to 3 counting as one, and in the order they came among those. The
-level is all the faucet is told of a client, and it is kept only with the
+levels 1 to 3 counting as one, and in the order they came among those. A
+welcome a batch passes over moves up one level, down to 0, so it reaches
+level 0 after at most as many batches as its level (10 at most), and from
+then on waits only behind welcomes that came before it: with at most 1,000
+queued and 100 a batch, about 10 more batches. The level does not decide
+which welcomes are queued: queueing one reserves its share of
+`welcome_budget` and of the faucet's balance, first come first served. Once
+queued, if a claim leaves less than the queue needs, the queue's order
+decides which are paid first; the rest wait, and are dropped once the
+faucet can pay none.
+The level is all the faucet is told of a client, and it is kept only with the
 queue entry, in memory. A farm spread over many addresses is asked the same
 levels as new users, so the order holds back a client making many wallets
-from few addresses and no other. Welcomes are keyed by the request's mailbox `H_addr(Q, b)`. A retry
+from few addresses, and an address of a hosting provider, a VPN or a Tor
+exit: the server asks it at least level 6 from its first welcome, so even
+that welcome waits behind later ones from unflagged addresses. Welcomes are keyed by the request's mailbox `H_addr(Q, b)`. A retry
 for a mailbox already queued is accepted without another entry; a retry for
 a mailbox in persisted sent history is accepted without
 another payment (a previous claim's payout also counts), and schedules re-delivery

@@ -72,7 +72,15 @@
 //! the queue's length. Welcomes are paid in batches, many payees on one sigil, each
 //! time no payout is landing and no claim is waiting, those asked the lowest
 //! level first, levels 1 to 3 counting as one, and in the order they came
-//! among those.
+//! among those. A welcome a batch passes over moves up one level, down to 0,
+//! so it reaches level 0 after at most as many batches as its level (10 at
+//! most), and from then on waits only behind welcomes that came before it:
+//! with at most 1,000 queued and 100 a batch, about 10 more batches. The
+//! level does not decide which welcomes are queued: queueing one reserves
+//! its share of the budget and balance, first come first served. Once
+//! queued, if a claim leaves less than the queue needs, the queue's order
+//! decides which are paid first; the rest wait, and are dropped once the
+//! faucet can pay none.
 
 pub mod tokens;
 
@@ -570,9 +578,13 @@ pub struct WelcomeTargets {
 /// at once and a retry crossing it sees one or the other.
 #[derive(Default)]
 struct Welcomes {
-    /// Each with its [`welcome_rank`], the lowest first, and in the order
-    /// they came within one.
-    queue: VecDeque<(u8, PaymentRequest)>,
+    /// Each with its [`welcome_rank`] and when it came, the lowest rank
+    /// first, and in the order they came within one. A batch that passes an
+    /// entry over moves it up one rank ([`Self::age_passed_over`]). Memory
+    /// only.
+    queue: VecDeque<(u8, u64, PaymentRequest)>,
+    /// Counts the welcomes queued, to say when each came.
+    arrivals: u64,
     queued: HashSet<MailboxDigest>,
     paid: HashSet<MailboxDigest>,
     /// All sent coin identities per paid address, rebuilt from saved history.
@@ -589,9 +601,13 @@ struct Welcomes {
     recovery_progress: HashMap<MailboxDigest, RecoveryProgress>,
 }
 
-/// What a welcome is paid by, the lowest first: the proof-of-work level the
-/// app's server asked for it (`web/create-handler.js`), with levels 1 to 3
-/// counted as one.
+/// What a welcome is first paid by, the lowest first: the proof-of-work
+/// level the app's server asked for it (`web/create-handler.js`), with
+/// levels 1 to 3 counted as one. Each batch that passes it over moves it up
+/// one rank, down to 0, so it reaches rank 0 after at most as many batches
+/// as its rank, and from then on waits only behind welcomes that came
+/// before it: at most [`MAX_WELCOMES`] less one, so with full batches of
+/// [`WELCOME_BATCH`] about 10 more batches.
 fn welcome_rank(level: u8) -> u8 {
     match level {
         1..=3 => 1,
@@ -604,9 +620,43 @@ impl Welcomes {
     /// a lower one.
     fn enqueue(&mut self, request: PaymentRequest, level: u8) {
         let rank = welcome_rank(level);
-        let at = self.queue.partition_point(|(queued, _)| *queued <= rank);
+        let came = self.arrivals;
+        self.arrivals += 1;
+        let at = self.queue.partition_point(|(queued, _, _)| *queued <= rank);
         self.queued.insert(request.mailbox().0);
-        self.queue.insert(at, (rank, request));
+        self.queue.insert(at, (rank, came, request));
+    }
+
+    /// The first `count` welcomes queued, for a batch, and how many had
+    /// come by then (for [`Self::age_passed_over`]). Changes nothing: those
+    /// taken stay queued until their payment is done.
+    fn take_batch(&self, count: usize) -> (Vec<PaymentRequest>, u64) {
+        let batch = self
+            .queue
+            .iter()
+            .take(count)
+            .map(|(_, _, to)| to.clone())
+            .collect();
+        (batch, self.arrivals)
+    }
+
+    /// Once a batch of `payees` is counted against the budget, move every
+    /// welcome it passed over (queued when it was taken, `came` before
+    /// `before`, and not in it) up one rank, down to 0, keeping the queue
+    /// ordered by rank and then by when each came. So a welcome asked a
+    /// high level is not passed over for ever by lower ones that keep
+    /// coming: it reaches rank 0 after at most as many batches as its rank,
+    /// and then waits only behind welcomes that came before it, none of
+    /// which a later welcome can pass.
+    fn age_passed_over(&mut self, payees: &HashSet<MailboxDigest>, before: u64) {
+        for (rank, came, to) in self.queue.iter_mut() {
+            if *came < before && !payees.contains(&to.mailbox().0) {
+                *rank = rank.saturating_sub(1);
+            }
+        }
+        self.queue
+            .make_contiguous()
+            .sort_by_key(|(rank, came, _)| (*rank, *came));
     }
 
     fn targets(&self, address: MailboxDigest) -> WelcomeTargets {
@@ -2063,7 +2113,11 @@ impl Faucet {
     /// for the wallet or disclosing any other recipient's payouts. `level`
     /// is the proof-of-work level the app's server asked for the welcome: a
     /// new one is paid after those asked a lower level, levels 1 to 3
-    /// counting as one. One already queued keeps its place.
+    /// counting as one, and moves up one level each time a batch passes it
+    /// over. One already queued keeps its place. The level does not decide
+    /// admission: the budget and balance checks below reserve funds in the
+    /// order welcomes come. If a claim later leaves less than the queue
+    /// needs, the queue's order decides which are paid first.
     pub fn queue_welcome_receipt(
         &self,
         request: &str,
@@ -2138,7 +2192,7 @@ impl Faucet {
         }
         let affordable =
             usize::try_from(wallet.balance().0 / self.welcome_amount.0).unwrap_or(usize::MAX);
-        let recipients: Vec<_> = {
+        let (recipients, before): (Vec<_>, _) = {
             let mut guard = self.welcomes.lock().unwrap();
             let Welcomes {
                 queue,
@@ -2147,7 +2201,7 @@ impl Faucet {
                 ..
             } = &mut *guard;
             // A claim may have paid a payee since it was queued.
-            queue.retain(|(_, to)| !paid.contains(&to.mailbox().0));
+            queue.retain(|(_, _, to)| !paid.contains(&to.mailbox().0));
             queued.retain(|address| !paid.contains(address));
             if affordable == 0 && !queue.is_empty() {
                 eprintln!(
@@ -2157,11 +2211,11 @@ impl Faucet {
                 queue.clear();
                 queued.clear();
             }
-            queue
-                .iter()
-                .take(WELCOME_BATCH.min(affordable))
-                .map(|(_, to)| Recipient {
-                    to: to.clone(),
+            let (batch, before) = guard.take_batch(WELCOME_BATCH.min(affordable));
+            let recipients = batch
+                .into_iter()
+                .map(|to| Recipient {
+                    to,
                     amount: Some(self.welcome_amount),
                     destination: None,
                     tell_sender: false,
@@ -2172,7 +2226,8 @@ impl Faucet {
                     listed: None,
                     note: None,
                 })
-                .collect()
+                .collect();
+            (recipients, before)
         };
         if recipients.is_empty() {
             return;
@@ -2192,13 +2247,19 @@ impl Faucet {
         }
         self.welcome_spent
             .store(counted.saturating_add(batch), Ordering::Relaxed);
+        // Only a batch counted passes the others over: one that could not
+        // be written leaves the queue as it was.
+        self.welcomes
+            .lock()
+            .unwrap()
+            .age_passed_over(&payees, before);
         let made = wallet.history().len();
         let result = wallet.pay_deferred(recipients).await;
         {
             let mut welcomes = self.welcomes.lock().unwrap();
             welcomes
                 .queue
-                .retain(|(_, to)| !payees.contains(&to.mailbox().0));
+                .retain(|(_, _, to)| !payees.contains(&to.mailbox().0));
             welcomes.queued.retain(|address| !payees.contains(address));
             welcomes.record_paid(&wallet, made);
             self.note_balance(&wallet);
@@ -3148,11 +3209,112 @@ mod tests {
         let came: Vec<_> = welcomes
             .queue
             .iter()
-            .map(|(_, to)| to.opening.binding[0])
+            .map(|(_, _, to)| to.opening.binding[0])
             .collect();
         // Level 0, then 1 to 3 in the order they came, then 4, 5 and 10.
         assert_eq!(came, [2, 7, 1, 4, 6, 8, 5, 3, 0]);
         assert_eq!(welcomes.queued.len(), 9);
+    }
+
+    #[test]
+    fn a_welcome_passed_over_moves_up_until_a_batch_takes_it() {
+        use glass_core::resource::id::{MailboxOpening, PrivateKey};
+        use rand::SeedableRng;
+        let key = PrivateKey::random(&mut rand::rngs::StdRng::seed_from_u64(7)).derive_pubkey();
+        let mut came: u16 = 0;
+        let mut request = || {
+            let mut binding = [0; 32];
+            binding[..2].copy_from_slice(&came.to_le_bytes());
+            came += 1;
+            let opening = MailboxOpening { key, binding };
+            PaymentRequest::new(Chain::Local, NetworkId([0; 32]), opening, [0; 16])
+        };
+        let mut welcomes = Welcomes::default();
+        let high = request();
+        welcomes.enqueue(high.clone(), 6);
+        // More welcomes at level 1 come each time than a batch takes, so
+        // without moving up the level-6 welcome would never be taken.
+        let mut taken_in = None;
+        for batch in 1..=20 {
+            for _ in 0..WELCOME_BATCH + WELCOME_BATCH / 2 {
+                welcomes.enqueue(request(), 1);
+            }
+            let order = |welcomes: &Welcomes| -> Vec<_> {
+                welcomes.queue.iter().map(|(r, c, _)| (*r, *c)).collect()
+            };
+            let ranks = order(&welcomes);
+            let (taken, before) = welcomes.take_batch(WELCOME_BATCH);
+            // Taking a batch alone moves no one up.
+            assert_eq!(order(&welcomes), ranks);
+            assert_eq!(taken.len(), WELCOME_BATCH);
+            let payees: HashSet<_> = taken.iter().map(|to| to.mailbox().0).collect();
+            welcomes.age_passed_over(&payees, before);
+            welcomes
+                .queue
+                .retain(|(_, _, to)| !payees.contains(&to.mailbox().0));
+            welcomes.queued.retain(|address| !payees.contains(address));
+            if payees.contains(&high.mailbox().0) {
+                taken_in = Some(batch);
+                break;
+            }
+        }
+        // Passed over five times it reaches rank 1, the sixth rank 0, ahead
+        // of every welcome that came after it.
+        assert_eq!(taken_in, Some(7));
+        // The queue stays ordered by rank, then by when each came.
+        let order: Vec<_> = welcomes.queue.iter().map(|(r, c, _)| (*r, *c)).collect();
+        assert!(order.is_sorted());
+    }
+
+    #[test]
+    fn a_welcome_behind_a_full_queue_is_taken_within_twenty_batches() {
+        use glass_core::resource::id::{MailboxOpening, PrivateKey};
+        use rand::SeedableRng;
+        let key = PrivateKey::random(&mut rand::rngs::StdRng::seed_from_u64(7)).derive_pubkey();
+        let mut came: u16 = 0;
+        let mut request = || {
+            let mut binding = [0; 32];
+            binding[..2].copy_from_slice(&came.to_le_bytes());
+            came += 1;
+            let opening = MailboxOpening { key, binding };
+            PaymentRequest::new(Chain::Local, NetworkId([0; 32]), opening, [0; 16])
+        };
+        let mut welcomes = Welcomes::default();
+        for _ in 0..MAX_WELCOMES - 1 {
+            welcomes.enqueue(request(), 0);
+        }
+        let high = request();
+        welcomes.enqueue(high.clone(), 10);
+        let mut taken_in = None;
+        for batch in 1..=20 {
+            let (taken, before) = welcomes.take_batch(WELCOME_BATCH);
+            // Level 0 keeps coming as fast as batches are taken; one that
+            // comes after the batch was taken was not passed over.
+            let late = request();
+            welcomes.enqueue(late.clone(), 1);
+            let payees: HashSet<_> = taken.iter().map(|to| to.mailbox().0).collect();
+            welcomes.age_passed_over(&payees, before);
+            let late_rank = welcomes
+                .queue
+                .iter()
+                .find(|(_, _, to)| to.mailbox() == late.mailbox())
+                .map(|(rank, _, _)| *rank);
+            assert_eq!(late_rank, Some(1));
+            welcomes
+                .queue
+                .retain(|(_, _, to)| !payees.contains(&to.mailbox().0));
+            welcomes.queued.retain(|address| !payees.contains(address));
+            for _ in 0..WELCOME_BATCH - 1 {
+                welcomes.enqueue(request(), 0);
+            }
+            if payees.contains(&high.mailbox().0) {
+                taken_in = Some(batch);
+                break;
+            }
+        }
+        // Ten batches take the 999 that came before it while it reaches
+        // rank 0; the next takes it, ahead of every welcome that came after.
+        assert_eq!(taken_in, Some(11));
     }
 
     #[test]
@@ -3402,7 +3564,7 @@ mod tests {
             let left: Vec<_> = welcomes
                 .queue
                 .iter()
-                .map(|(_, to)| to.mailbox().0)
+                .map(|(_, _, to)| to.mailbox().0)
                 .collect();
             assert_eq!(left, [mailboxes[1], mailboxes[0]]);
             assert_eq!(welcomes.queued, HashSet::from([mailboxes[0], mailboxes[1]]));
