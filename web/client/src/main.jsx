@@ -36,6 +36,7 @@ import { MAX_TIP_RECIPIENTS, tipBatchTotal } from "./tip-batch.js";
 import { Popover } from "./components/interior/popover";
 import { PRESS, PressDepth, usePressDepth } from "./components/interior/press-depth";
 import { SegmentedControl } from "./components/interior/segmented-control";
+import { ActivityTabs } from "./activity-tabs.jsx";
 import { readTheme, saveTheme, watchSystemTheme } from "./theme.js";
 import { SlideToConfirm } from "./components/interior/slide-to-confirm";
 import { MnemonicInput } from "./mnemonic-input.jsx";
@@ -650,14 +651,14 @@ function ListHeading({ group, first }) {
   );
 }
 
-// The filter row above Activity's list and, under Sent, Received and
-// Pending, one short line under it with the type filter at its end (`TypeFilter`, over
-// the types `activityChips` offers), left out where only All is offered.
-// `chosen`: the types chosen, none for every type.
-function ActivityFilter({ value, onChange, chips = [], chosen = [], onChips }) {
+// The filter row above Activity's list (`ActivityTabs`) and, under Sent,
+// Received and Pending, one short line under it with the type filter at its
+// end (`TypeFilter`, over the types `activityChips` offers), left out where
+// only All is offered. `chosen`: the types chosen, none for every type.
+function ActivityFilter({ value, onChange, waiting = 0, chips = [], chosen = [], onChips }) {
   return (
     <div className="shrink-0 pb-2">
-      <SegmentedControl label="Filter activity" options={ACTIVITY_FILTERS} value={value} onValueChange={onChange} className="w-full" />
+      <ActivityTabs label="Filter activity" options={ACTIVITY_FILTERS} value={value} onChange={onChange} waiting={waiting} />
       <AnimatePresence initial={false}>
         {chips.length > 1 && (
           <Collapse key="types">
@@ -11082,7 +11083,7 @@ export function App() {
                       <ActivityLayout history={<BackupWords />} />
                     ) : (
                     <ActivityLayout
-                      filter={haveHistory && <ActivityFilter value={activityFilter} onChange={setActivityFilter} chips={chipOptions} chosen={shownTypes} onChips={setActivityTypes} />}
+                      filter={haveHistory && <ActivityFilter value={activityFilter} onChange={setActivityFilter} waiting={waitingCount} chips={chipOptions} chosen={shownTypes} onChips={setActivityTypes} />}
                       message={<CardNotice />}
                       history={
                         <AnimatePresence initial={false} mode="wait">
