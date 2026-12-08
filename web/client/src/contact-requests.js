@@ -26,7 +26,10 @@ function outcome(row) {
 
 // `{ rows, paid }`: `rows` the requests to show, newest first, each `{ id,
 // kind: "sent" | "received", state, name, amount, memo, hash, created,
-// request (a received one that can be paid), marker, label, phrase, muted }`. A
+// request (a received one that can be paid), address (where its payment
+// goes, as the wallet gives it: a sent one's, and a received one's from its
+// listing), mailbox (a received one's, where its payment goes), marker,
+// label, phrase, muted }`. A
 // received request is keyed by the wallet's `id` for it, the request hash and
 // the contact that sent it: one request two contacts sent is a row each, each
 // with its own name and its own listing. `paid` maps the id of a payment among `transfers` that
@@ -85,7 +88,7 @@ export function contactRequestRows({ sent = [], received = [], requested = [], t
   for (const r of sent) {
     const name = r.contact_name ?? "a contact";
     const row = {
-      id: `to-${r.hash}`, kind: "sent", request: r.request, hash: r.hash, marker: r.hash, contact: r.contact, name, state: r.state,
+      id: `to-${r.hash}`, kind: "sent", request: r.request, address: r.address ?? null, hash: r.hash, marker: r.hash, contact: r.contact, name, state: r.state,
       amount: r.amount ?? null, memo: r.memo ?? "", created: isoTime(r.created) ?? isoTime(r.changed_at) ?? new Date(0).toISOString(),
     };
     const payment = r.state === "paid" ? byAddress.get(r.address) : undefined;
@@ -118,7 +121,7 @@ export function contactRequestRows({ sent = [], received = [], requested = [], t
     }
     rows.push({
       id: `from-${r.id}`, kind: "received", hash: r.hash, marker: r.id, contact: r.contact, state,
-      name, request: q?.request ?? null,
+      name, request: q?.request ?? null, address: q?.address ?? null, mailbox: r.mailbox ?? null,
       amount: r.amount ?? null, memo: r.memo ?? "", created: isoTime(r.received) ?? isoTime(r.changed_at) ?? new Date(0).toISOString(),
     });
   }
@@ -136,7 +139,7 @@ export function contactRequestRows({ sent = [], received = [], requested = [], t
   for (const q of listed.values()) {
     rows.push({
       id: `from-${q.id}`, kind: "received", hash: q.hash, marker: q.id, contact: q.from, state: "open",
-      name: q.fromName ?? "A contact", request: q.request, amount: q.amount ?? null, memo: q.memo ?? "", created: q.created,
+      name: q.fromName ?? "A contact", request: q.request, address: q.address ?? null, mailbox: null, amount: q.amount ?? null, memo: q.memo ?? "", created: q.created,
     });
   }
   const shown = rows.map((row) => ({ ...row, ...outcome(row) }));

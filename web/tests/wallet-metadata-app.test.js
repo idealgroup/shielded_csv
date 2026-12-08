@@ -443,6 +443,7 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
       if (name === "./wallet-view.js") return require("../client/src/wallet-view.js");
       if (name === "./payment-intent.js") return require("../client/src/payment-intent.js");
       if (name === "./contact-requests.js") return require("../client/src/contact-requests.js");
+      if (name === "./activity-view.js") return require("../client/src/activity-view.js");
       if (name === "motion/react") return { AnimatePresence: wrapper, MotionConfig: wrapper, motion,
         useReducedMotion: () => true, useIsPresent: () => true, useAnimate: () => [React.useRef(null), () => {}] };
       if (name.includes("client-wallet")) return boundWallet;
@@ -4600,10 +4601,209 @@ test("real App: a filter that leaves nothing says so", async () => {
       await filterActivity(app, label);
       assert.match(app.host.textContent, new RegExp(line));
       assert.doesNotMatch(app.host.textContent, /INCOMING PAYMENT/);
+      assert.ok(!typeFilter(app), `no type filter under ${label}, where only All is offered`);
     }
     await filterActivity(app, "Received");
     assert.match(app.host.textContent, /INCOMING PAYMENT/);
     assert.doesNotMatch(app.host.textContent, /No (sent|received) payments yet|No requests yet/);
+  } finally { await app.close(); }
+});
+
+// Activity's type filter: its Filter button, the menu it opens (inline,
+// under the harness's Popover, which a second tap on its trigger closes),
+// and the types chosen, as Filter names them.
+const typeFilter = (app) => app.host.querySelector('button[aria-haspopup="menu"][aria-label^="Filter by type"]');
+const typeMenu = (app) => app.host.querySelector('[role="menu"][aria-label="Filter by type"]');
+const typeItems = (app) => [...(typeMenu(app)?.querySelectorAll('[role="menuitemcheckbox"]') ?? [])];
+// The types chosen, as Filter's accessible name lists them.
+const typeTags = (app) => { const label = typeFilter(app)?.getAttribute("aria-label") ?? ""; return label.startsWith("Filter by type: ") ? label.slice("Filter by type: ".length).split(", ") : []; };
+// Untick one type from the menu, and close it.
+async function clearType(app, label) { await chooseType(app, label); await closeTypes(app); }
+const tickedTypes = (app) => typeItems(app).filter(item => item.getAttribute("aria-checked") === "true").map(item => item.textContent);
+async function toggleTypes(app) {
+  const button = typeFilter(app); assert.ok(button, "type filter");
+  await act(async () => { button.click(); await tick(); });
+}
+async function openTypes(app) {
+  if (!typeMenu(app)) await toggleTypes(app);
+  assert.ok(typeMenu(app), "the type menu opens");
+}
+async function closeTypes(app) {
+  if (typeMenu(app)) await toggleTypes(app);
+  assert.equal(typeMenu(app), null, "the type menu closes");
+}
+// The types the menu offers, All types first.
+async function typeNames(app) {
+  await openTypes(app);
+  const names = typeItems(app).map(item => item.textContent);
+  await closeTypes(app);
+  return names;
+}
+// Tick a type on or off; the menu stays open.
+async function chooseType(app, label) {
+  await openTypes(app);
+  const item = typeItems(app).find(entry => entry.textContent === label); assert.ok(item, `type ${label}`);
+  await act(async () => { item.click(); await tick(); });
+}
+
+test("real App: a row opened under one segment is closed under the next, and when coming back", async () => {
+  const app = await filterHarness();
+  const row = () => [...app.host.querySelectorAll("button[aria-expanded]")].find(b => b.textContent.includes("OUTGOING PAYMENT"));
+  try {
+    await app.click("Activity");
+    await app.expand("OUTGOING PAYMENT");
+    assert.equal(row().getAttribute("aria-expanded"), "true", "opened under All");
+    await filterActivity(app, "Sent");
+    assert.equal(row().getAttribute("aria-expanded"), "false", "closed under Sent, which lists it too");
+    await filterActivity(app, "All");
+    assert.equal(row().getAttribute("aria-expanded"), "false", "and still closed back under All");
+  } finally { await app.close(); }
+});
+
+test("real App: Sent and Received offer a type filter with rows, and the search narrows the segment shown", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice];
+  const at = (day) => `2026-11-${day}T00:00:00.000Z`;
+  const transfers = [
+    { id: "1", coin: "a", direction: "OUTGOING", status: "COMPLETED", amount: 2500, payee: alice.id, payAgainTo: alice.id, counterparty: alice.card, memo: "LUNCH", created: at(20) },
+    { id: "2", coin: "b", direction: "OUTGOING", status: "COMPLETED", amount: 7, counterparty: "zz-plain-address", memo: "PLAIN", created: at(19) },
+    { id: "3", coin: "c", direction: "INCOMING", status: "COMPLETED", amount: 4, counterparty: "mine", memo: "INCOMING", created: at(18) },
+  ];
+  app.wallet.getHistory = async () => ({ transfers, requested: [], contacts: app.book.contacts, introductions: [], publicationFailure: null });
+  const rows = () => [...app.host.querySelectorAll("li")].map(row => row.textContent);
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Activity");
+    assert.ok(!typeFilter(app), "no type filter under All");
+    await filterActivity(app, "Sent");
+    assert.match(typeFilter(app).textContent, /^Filter$/);
+    assert.equal(typeFilter(app).getAttribute("aria-expanded"), "false");
+    assert.deepEqual(typeTags(app), [], "no tag while every type shows");
+    await openTypes(app);
+    assert.equal(typeFilter(app).getAttribute("aria-expanded"), "true");
+    assert.deepEqual(typeItems(app).map(item => item.textContent), ["All types", "Contacts", "Other"], "only the types with rows");
+    assert.deepEqual(tickedTypes(app), ["All types"], "All types ticked");
+    await chooseType(app, "Contacts");
+    assert.ok(typeMenu(app), "a tick leaves the menu open");
+    assert.deepEqual(tickedTypes(app), ["Contacts"]);
+    assert.deepEqual(typeTags(app), ["Contacts"], "a tag for the type chosen");
+    assert.ok(typeFilter(app), "Filter stays, to add more");
+    assert.equal(rows().length, 1);
+    assert.match(rows()[0], /LUNCH/);
+    // A second type: the rows of either.
+    await chooseType(app, "Other");
+    assert.deepEqual(tickedTypes(app), ["Contacts", "Other"]);
+    assert.deepEqual(typeTags(app), ["Contacts", "Other"], "a tag each");
+    assert.equal(rows().length, 2);
+    // Ticked again, a type is taken off.
+    await chooseType(app, "Contacts");
+    assert.deepEqual(typeTags(app), ["Other"]);
+    assert.equal(rows().length, 1);
+    assert.match(rows()[0], /PLAIN/);
+    // All types clears every choice.
+    await chooseType(app, "Contacts");
+    await chooseType(app, "All types");
+    assert.deepEqual(tickedTypes(app), ["All types"]);
+    assert.deepEqual(typeTags(app), []);
+    assert.equal(rows().length, 2);
+    await closeTypes(app);
+    // Unticking a type clears it alone.
+    await chooseType(app, "Contacts");
+    await chooseType(app, "Other");
+    await closeTypes(app);
+    // Filter counts the types chosen, and its menu's Clear all clears them and closes it.
+    assert.match(typeFilter(app).textContent, /Filter · 2/);
+    await openTypes(app);
+    assert.ok([...app.host.querySelectorAll("button")].find(b => b.textContent === "Clear all"), "Clear all while types are chosen");
+    await app.click("Clear all");
+    assert.equal(typeMenu(app), null, "Clear all closes the menu");
+    assert.deepEqual(typeTags(app), []);
+    assert.equal(typeFilter(app).textContent.trim(), "Filter", "no count with none chosen");
+    await openTypes(app);
+    assert.ok(![...app.host.querySelectorAll("button")].find(b => b.textContent === "Clear all"), "no Clear all with none chosen");
+    await closeTypes(app);
+    assert.equal(rows().length, 2);
+    await chooseType(app, "Contacts");
+    await chooseType(app, "Other");
+    await closeTypes(app);
+    await clearType(app, "Contacts");
+    assert.deepEqual(typeTags(app), ["Other"]);
+    assert.match(typeFilter(app).textContent, /Filter · 1/);
+    assert.equal(rows().length, 1);
+    assert.match(rows()[0], /PLAIN/);
+    await clearType(app, "Other");
+    assert.deepEqual(typeTags(app), [], "the last × shows every type again");
+    assert.equal(rows().length, 2);
+    await chooseType(app, "Other");
+    await closeTypes(app);
+    await filterActivity(app, "Received");
+    assert.deepEqual(typeTags(app), [], "a new segment starts with every type");
+    assert.deepEqual(await typeNames(app), ["All types", "Other"]);
+    await filterActivity(app, "Sent");
+    assert.deepEqual(typeTags(app), [], "and so does a return to Sent");
+    // The search narrows the segment on show.
+    await filterActivity(app, "Sent");
+    await app.click("Search activity");
+    await app.fill("Search activity", "alice");
+    assert.equal(rows().length, 1);
+    assert.match(rows()[0], /LUNCH/);
+    await app.fill("Search activity", "2,5");
+    assert.match(rows().join(), /LUNCH/, "an amount by its leading digits");
+    await app.fill("Search activity", "zz-pl");
+    assert.match(rows().join(), /PLAIN/, "an address by its start");
+    await app.fill("Search activity", "incoming");
+    assert.match(app.host.textContent, /No activity matches “incoming”/, "Received's row is not searched under Sent");
+    await app.click("Close search");
+    assert.equal(app.host.querySelector('input[aria-label="Search activity"]'), null);
+    assert.equal(rows().length, 2, "closing clears the search");
+  } finally { await app.close(); }
+});
+
+test("real App: the search finds a request sent to a contact by the start of its address", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice];
+  app.book.sent = [{ contact: 1, contact_name: "Alice", ...sentToAlice, address: "zz-asked-of-alice", created: 1_800_000_000, state: "open", changed_at: 1_800_000_000 }];
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Activity");
+    await app.click("Search activity");
+    await app.fill("Search activity", "zz-asked");
+    assert.match(app.host.textContent, /You asked Alice/, "its address, from its start");
+    await app.fill("Search activity", "asked-of");
+    assert.match(app.host.textContent, /No activity matches “asked-of”/, "not from the middle");
+  } finally { await app.close(); }
+});
+
+test("real App: the search finds a request a contact sent by the start of its address or of its mailbox", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice]; app.book.requested = [{ ...fromAlice, address: "zz-alice-pays-here" }];
+  app.book.received = [{ id: fromAlice.id, contact: 1, contact_name: "Alice", hash: fromAlice.hash, mailbox: "yy-alice-mailbox", amount: 5, memo: "lunch", received: 1_800_000_000, state: "open", changed_at: 1_800_000_000 }];
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Activity");
+    await app.click("Search activity");
+    for (const typed of ["zz-alice", "yy-alice"]) {
+      await app.fill("Search activity", typed);
+      assert.match(app.host.textContent, /Alice requests/, `found by ${typed}`);
+    }
+    await app.fill("Search activity", "alice-pays");
+    assert.match(app.host.textContent, /No activity matches “alice-pays”/, "not from the middle");
+  } finally { await app.close(); }
+});
+
+test("real App: the search finds an introduced request by the start of the mailbox it pays, as by its card's", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.introductions = introducedBy([asking({ mailbox: "zz-request-mailbox" })]);
+  try {
+    await app.activate("wallet-a");
+    await app.click("Activity");
+    await app.click("Search activity");
+    for (const typed of ["zz-request", "7ae2344d"]) {
+      await app.fill("Search activity", typed);
+      assert.match(app.host.textContent, /lunch/, `found by ${typed}`);
+    }
+    await app.fill("Search activity", "request-mailbox");
+    assert.match(app.host.textContent, /No activity matches “request-mailbox”/, "not from the middle");
   } finally { await app.close(); }
 });
 
