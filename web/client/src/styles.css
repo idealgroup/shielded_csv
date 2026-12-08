@@ -139,6 +139,13 @@ body {
     padding-bottom: 0;
 }
 
+/* Send's review: the amount to send, its fiat value and the balance's line
+   (44 + 20 + 12px and gaps) are centred in the header's own box (92px), so
+   the third line does not reach the review under it. */
+.wallet-sending-balance .wallet-balance {
+    padding-bottom: 0;
+}
+
 .wallet-keypad-slot {
     container-type: size;
     display: flex;
@@ -322,7 +329,30 @@ main[data-wallet-keyboard] .send-review-confirmation > :first-child {
     main:has(.send-review-keypad) .wallet-balance { flex-direction: row; gap: 8px; }
     /* `useFit` reads this as the figure's largest size. */
     main:has(.send-review-keypad) .wallet-balance > :first-child { --fit-max: 32; }
+    /* The amount to send takes the same row, a list's review (no pad)
+       too, with the balance's line wrapped under it: 28 + 2 + 11px in the
+       42px header. `useFit` fits the figure to the row less its fiat value
+       (`Balance`), so a large amount shrinks rather than pushing the fiat
+       value onto a row of its own. */
+    main:has(.wallet-sending-balance) .wallet-frame-top { max-height: 42px; }
+    main .wallet-sending-balance .wallet-balance { flex-flow: row wrap; align-content: center; gap: 2px 8px; }
+    main .wallet-sending-balance .wallet-balance > :first-child { --fit-max: 28; }
+    .wallet-sending-balance .wallet-balance-sub { flex-basis: 100%; font-size: 11px; }
 }
+
+/* A withdrawal's review has the header give way as far as its notes and
+   slide need (`useYieldingTop`, which picks the size): the amount and its
+   fiat value over the balance's line in 42px, then the amount and its fiat
+   value on one 24px line, then no header (the payee's row and the total
+   still say the amount). */
+main[data-top-yield] .wallet-sending-balance .wallet-balance { flex-flow: row wrap; align-content: center; gap: 2px 8px; }
+main[data-top-yield] .wallet-sending-balance .wallet-balance > :first-child { --fit-max: 28; }
+main[data-top-yield] .wallet-sending-balance .wallet-balance-sub { flex-basis: 100%; font-size: 11px; }
+main[data-top-yield="short"] .wallet-frame-top { max-height: 42px; }
+main[data-top-yield="line"] .wallet-frame-top { max-height: 24px; }
+main[data-top-yield="line"] .wallet-sending-balance .wallet-balance > :first-child { --fit-max: 22; }
+main[data-top-yield="line"] .wallet-sending-balance .wallet-balance-sub { display: none; }
+main[data-top-yield="none"] .wallet-frame-top { max-height: 0; margin-bottom: 0 !important; overflow: hidden; }
 
 /* The shortest screens: the frame gives up half its outer padding and the
    gaps around the top section and under the tab bar. */

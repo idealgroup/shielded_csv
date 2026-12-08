@@ -232,7 +232,10 @@ export function WalletFrame({ tab, viewKey = tab, onSelect, title, top, close, h
 // A ref for an inline box on one line that keeps it at `max` pixels or
 // smaller, as wide as `bound(el)` (its parent by default) allows, less
 // `inset` pixels: a large amount shrinks rather than wrapping or being cut
-// off. It fits again when its content or the space for it changes size.
+// off. `inset` may be a function of the box, read at each fit, for room
+// that what sits beside it takes (`Balance`'s fiat value on its row); the
+// box's siblings are then watched too. It fits again when its content or
+// the space for it changes size.
 export function useFit(max, bound = (el) => el.parentElement, inset = 0) {
   const stop = useRef(null);
   return useCallback((el) => {
@@ -245,7 +248,7 @@ export function useFit(max, bound = (el) => el.parentElement, inset = 0) {
     // width now; the size is written only when it changes.
     const fit = () => {
       const { paddingLeft, paddingRight } = getComputedStyle(box);
-      const room = box.clientWidth - parseFloat(paddingLeft) - parseFloat(paddingRight) - inset;
+      const room = box.clientWidth - parseFloat(paddingLeft) - parseFloat(paddingRight) - (typeof inset === "function" ? inset(el) : inset);
       const style = getComputedStyle(el);
       const size = parseFloat(style.fontSize);
       // A stylesheet can lower the largest size (`--fit-max`, in px) where
@@ -263,6 +266,7 @@ export function useFit(max, bound = (el) => el.parentElement, inset = 0) {
     });
     watch.observe(el);
     watch.observe(box);
+    if (typeof inset === "function") for (const other of box.children) if (other !== el) watch.observe(other);
     stop.current = () => {
       cancelAnimationFrame(frame);
       watch.disconnect();
@@ -270,12 +274,92 @@ export function useFit(max, bound = (el) => el.parentElement, inset = 0) {
   }, [max]);
 }
 
-// `text` takes the figure's place (Request's "Any amount"); `label` names the
-// digits.
-export function Balance({ balance, usd, text, label = "Balance in ₿" }) {
-  const figure = useFit(44);
+// How far the frame's header gives way to a pane under it, largest first:
+// not at all (92px, or 42px at 600px tall and under), two lines in 42px,
+// one 24px line, and no header. styles.css sizes each (`data-top-yield`).
+const TOP_YIELDS = [null, "short", "line", "none"];
+
+// While `active`, the header above `pane` (a ref to a review, which may
+// scroll itself) takes the largest of those sizes that leaves nothing in
+// the pane cut off: its notes (`.send-review-notes`, which scroll on their
+// own once the pad is at its floor) and its foot (the pane scrolls once its
+// rows outgrow it). Measured, not set by the screen's height, since what
+// the notes hold (a fee line wrapping, a privacy note, a long description)
+// varies; tried again after every render and when the frame or the pane
+// changes size. The pane is watched itself since something else in the
+// frame can take its room while the frame keeps its size (the wallet-busy
+// notice opening over the tab bar). Where nothing fits, there is no header,
+// as without one.
+export function useYieldingTop(pane, active) {
+  const fit = useCallback(() => {
+    const el = pane.current;
+    const frame = el?.closest("main");
+    if (!frame?.querySelector(".wallet-frame-top")) return;
+    const notes = el.querySelector(".send-review-notes");
+    const cut = (box) => !!box && box.scrollHeight > box.clientHeight;
+    for (const level of TOP_YIELDS) {
+      if (level) frame.dataset.topYield = level;
+      else delete frame.dataset.topYield;
+      if (!cut(el) && !cut(notes)) return;
+    }
+  }, [pane]);
+  // The observer and the pane it watches, which a review's key can replace.
+  const watching = useRef(null);
+  useLayoutEffect(() => {
+    const frame = active && pane.current?.closest("main");
+    if (!frame) return;
+    // On the next frame: the size picked resizes the pane being watched,
+    // which settles once a fit finds the same size again.
+    let next = 0;
+    const watch = new ResizeObserver(() => {
+      cancelAnimationFrame(next);
+      next = requestAnimationFrame(fit);
+    });
+    watch.observe(frame);
+    watching.current = { watch, el: null };
+    return () => {
+      cancelAnimationFrame(next);
+      watch.disconnect();
+      watching.current = null;
+      delete frame.dataset.topYield;
+    };
+  }, [active, fit, pane]);
+  useLayoutEffect(() => {
+    if (!active) return;
+    fit();
+    const now = watching.current;
+    if (now && now.el !== pane.current) {
+      if (now.el) now.watch.unobserve(now.el);
+      now.el = pane.current;
+      if (now.el) now.watch.observe(now.el);
+    }
+  });
+}
+
+// Where a short screen lays the balance out in a row (styles.css), the
+// fiat value after the figure shares its line, so the figure fits to the
+// width less the fiat value and the gap; a third line (`sub`) wraps under
+// both. Stacked, the figure has the width to itself. A pixel spare keeps a
+// fractional width from wrapping the fiat value.
+function besideFigure(el) {
+  const row = getComputedStyle(el.parentElement);
+  const beside = el.nextElementSibling;
+  if (!row.flexDirection.startsWith("row") || !beside) return 0;
+  return beside.getBoundingClientRect().width + (parseFloat(row.columnGap) || 0) + 1;
+}
+
+// `text` takes the figure's place (Send's review typed in dollars); `label`
+// names the figure. ValueFlash says the ₿ digits to screen readers as they
+// settle; `text` is said as an `<output>` named by `label`, a live status
+// too, so a dollar amount being typed is heard as the ₿ one is. `sub` is a
+// muted third line under the fiat value (Send's review: the balance under
+// the amount to send). `arrow` false keeps ValueFlash's arrow off, for a
+// figure being typed. `ref` takes the whole balance, for a pad to shake it
+// when a key is refused (Send's gift link, whose amount is this header).
+export function Balance({ ref, balance, usd, text, label = "Balance in ₿", sub = null, arrow = true }) {
+  const figure = useFit(44, undefined, besideFigure);
   return (
-    <section className="wallet-balance flex h-full w-full flex-col items-center justify-center gap-1">
+    <section ref={ref} className="wallet-balance flex h-full w-full flex-col items-center justify-center gap-1">
       {/* Hidden only until a wallet without a cached balance first opens. */}
       {/* The ₿ and the digits are one unit, centred over the fiat value:
           ValueFlash's arrow slot on the right is taken out of the unit's
@@ -289,17 +373,18 @@ export function Balance({ balance, usd, text, label = "Balance in ₿" }) {
         className="inline-flex items-center whitespace-nowrap text-[44px] leading-none"
       >
         {text ? (
-          <span className="font-semibold tracking-tight">{text}</span>
+          <output aria-label={label} className="font-semibold tracking-tight">{text}</output>
         ) : (
           <>
             <span aria-hidden className="pr-[0.2em] font-semibold tracking-tight">
               ₿
             </span>
-            <ValueFlash value={balance ?? 0} format={formatDigits} label={label} className="-mr-[calc(1em+0.375rem)] px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
+            <ValueFlash value={balance ?? 0} format={formatDigits} label={label} trailing={arrow ? undefined : false} className="-mr-[calc(1em+0.375rem)] px-0! py-0! text-[1em]! leading-none! font-semibold! tracking-tight" />
           </>
         )}
       </motion.div>
       <div className="h-5 text-[14px] text-black dark:text-white">{usd}</div>
+      {sub && <div className="wallet-balance-sub text-center text-[12px] leading-none text-black opacity-60 dark:text-white">{sub}</div>}
     </section>
   );
 }

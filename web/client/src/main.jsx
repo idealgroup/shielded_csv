@@ -54,7 +54,7 @@ import { Collapse, FADE, Fade, IN, OUT, SPRING, Swap } from "./motion.jsx";
 import { claimWithdrawals, createWithdrawalTokens, isPostAddress, ADDRESS_USED_WARNING, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal } from "./withdraw.js";
 import { LIGHTNING_CHECK_MS, isLightningInvoice, lightningAddress, lightningAddressRange, lightningLabel, lightningMemo, lightningRefusal, lightningTotalRefusal, openLightning } from "./lightning.js";
 import { routeReceived } from "./received-notice.js";
-import { ActivityLayout, Balance, BackupWordsButton, BoxFrame, CARD_AMOUNT_SIZE, CLOSE_ICON, EXPLORE_ICON, EmptyState, ExplorerLink, FlatClose, HISTORY_ICON, NoTransactions, PERSON_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WalletHome, formatBtc, pickFile, useBox, useEscapeToClose, useFit } from "./shell.jsx";
+import { ActivityLayout, Balance, BackupWordsButton, BoxFrame, CARD_AMOUNT_SIZE, CLOSE_ICON, EXPLORE_ICON, EmptyState, ExplorerLink, FlatClose, HISTORY_ICON, NoTransactions, PERSON_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WalletHome, formatBtc, pickFile, useBox, useEscapeToClose, useFit, useYieldingTop } from "./shell.jsx";
 import { useBackSteps } from "./screen-history.js";
 
 const CardActionHost = createContext(null);
@@ -4379,17 +4379,43 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
 
   // The rail of the withdrawal on the pad, if it is one.
   const leavingRail = recipient?.withdraw ? (recipient.lightning ? "lightning" : "bitcoin") : null;
-  // Give recipient selection, the gift QR and withdrawal reviews the balance header's room.
-  const full = mode === "to" || mode === "many" || mode === "link" || mode === "leaving" || (mode === "pad" && !!recipient?.withdraw);
+  // Give recipient selection and the gift QR the balance header's room.
+  const full = mode === "to" || mode === "many" || mode === "link" || mode === "leaving";
   const needsAmount = mode === "amount" && giftKind === "link" && sendError === SEND_AMOUNT_REQUIRED;
   useLayoutEffect(() => { onFull?.(full); }, [onFull, full]);
+  // A withdrawal's review, whose notes and slide are the most, has the
+  // header give up as much of its room as they need to show in full (a
+  // scanned invoice's card, its details scrolling, too).
+  const reviewPane = useRef(null);
+  useYieldingTop(reviewPane, mode === "pad" && !!recipient?.withdraw);
+  // A review's header shows what it sends, with the balance under it: the
+  // amount typed for one payment, a withdrawal, a tip or a gift link, the
+  // total of a list.
+  const reviewing = !full && (mode === "pad" || mode === "list" || mode === "amount");
+  const toSend = mode === "list" ? listTotal : sats;
+  // Typed in dollars (Gift link's switch), the figure is what is typed,
+  // with its ₿ under it.
+  const typedUsd = mode !== "list" && amount.inUsd;
   const top =
     mode !== "unlock" ? (
-      // Placed as Request's is, so the balance sits as far under "Send" as it
-      // does under "Request".
-      <Fade instantExit key="balance" className="wallet-titled-balance absolute inset-x-0 top-0">
-        <Balance balance={balance} usd={formatUsd(balance, price)} />
-      </Fade>
+      reviewing ? (
+        // Its three lines kept within the header's own box, above the review.
+        // Gift link's amount is this header alone, so it is what shakes
+        // when a key is refused (`amount.scope`); the other reviews shake
+        // their own amount line.
+        <Fade instantExit key="amount" className="wallet-sending-balance absolute inset-0">
+          <Balance ref={mode === "amount" && giftKind === "link" ? amount.scope : undefined} balance={toSend} label={typedUsd ? "Amount to send in $" : "Amount to send in ₿"} arrow={false}
+            text={typedUsd ? formatDollarInput(amount.amountStr) : undefined}
+            usd={typedUsd ? formatBtc(toSend) : formatUsd(toSend, price)}
+            sub={balance === null ? null : `of ${formatBtc(balance)} available`} />
+        </Fade>
+      ) : (
+        // Placed as Request's is, so the balance sits as far under "Send" as
+        // it does under "Request".
+        <Fade instantExit key="balance" className="wallet-titled-balance absolute inset-x-0 top-0">
+          <Balance balance={balance} usd={formatUsd(balance, price)} />
+        </Fade>
+      )
     ) : (
       // Above the body: on a short screen the steps reach past the
       // header's box.
@@ -4466,11 +4492,23 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                 <SlideToConfirm key={giftReview.amount} onConfirm={makeGift} disabled={replaced || giftFunding || !giftReview.amount} label="Slide to fund gift" confirmedLabel="Funding" className="wallet-card-action w-full" />
               )}
               heading={<>
-              <div className="wallet-send-amount relative shrink-0">
-                {needsAmount && <p role="alert" className="absolute inset-x-0 bottom-full mb-1 text-center text-xs leading-none text-red-600 dark:text-red-400">{sendError}</p>}
-                {/* What the slide makes, said as the funded gift's card says it. */}
-                <h2 className="mb-1 text-center text-[12px] leading-tight">Fund a gift link. Anyone with it can claim the gift.</h2>
-                <AmountField amount={amount} price={price} pad sub={amount.inUsd ? formatBtc(amount.sats) : formatUsd(amount.sats, price)} />
+              {/* The amount is the header's; the card keeps its title, the
+                  currency switch for typing it and the keypad. */}
+              <div className="wallet-send-amount flex min-h-10 shrink-0 items-center gap-2">
+                <div className="relative min-w-0 flex-1">
+                  {/* What the slide makes, said as the funded gift's card
+                      says it; an amount asked for, or a key the balance
+                      does not cover, is said in its place, so nothing
+                      under it moves. */}
+                  <h2 className={`text-[12px] leading-tight ${needsAmount || amount.hit ? "invisible" : ""}`}>Fund a gift link. Anyone with it can claim the gift.</h2>
+                  {(needsAmount || amount.hit) && (
+                    <p className="absolute inset-0 flex items-center text-[12px] leading-tight">
+                      {needsAmount ? <span role="alert" className="text-red-600 dark:text-red-400">{sendError}</span> : <Notice>{amount.refusal}</Notice>}
+                    </p>
+                  )}
+                </div>
+                {/* ₿ or $; its room kept, hidden, until there is a price. */}
+                <CurrencyToggle amount={amount} className={`shrink-0 ${price ? "" : "invisible"}`} />
               </div>
               <div className="wallet-keypad-slot">
                 <NumberPad amount={amount} onChange={text => {
@@ -4713,9 +4751,9 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
           </Fade>
         )}
         {mode === "pad" && fixedScan && (
-          <Fade instantExit key="fixed-review" className="flex min-h-0 flex-1 flex-col">
+          <Fade instantExit key="fixed-review" ref={reviewPane} className="flex min-h-0 flex-1 flex-col">
             <BoxFrame flat view="fixed-review">
-              <div className="min-h-0 flex-1 overflow-y-auto p-3" inert={submitting || undefined}>
+              <div className="send-review-notes min-h-0 flex-1 overflow-y-auto p-3" inert={submitting || undefined}>
                 {paymentError}
                 {recipient?.withdraw && !warned && <WithdrawalPrivacy rail={recipient.lightning ? "lightning" : "bitcoin"} />}
                 <div className="flex items-start justify-between gap-2">
@@ -4743,7 +4781,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
           </Fade>
         )}
         {mode === "pad" && !fixedScan && (
-          <Fade instantExit key="pad" className="send-review no-scrollbar flex min-h-0 flex-1 flex-col gap-1 overflow-x-hidden overflow-y-auto">
+          <Fade instantExit key="pad" ref={reviewPane} className="send-review no-scrollbar flex min-h-0 flex-1 flex-col gap-1 overflow-x-hidden overflow-y-auto">
             <div className="send-review-receivers min-h-[100px] flex-1">{paymentList}</div>
             {recipient?.withdraw && !warned && <WithdrawalPrivacy rail={recipient.lightning ? "lightning" : "bitcoin"} />}
             {reading && <p role="status"><ReadingRequest /></p>}
@@ -4763,7 +4801,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                   {!closeRef && <FlatClose label="Cancel the payment" onClick={abort} />}
                 </div>
               </div>
-              <div className="no-scrollbar min-h-0 overflow-y-auto">
+              <div className="send-review-notes no-scrollbar min-h-0 overflow-y-auto">
               {/* What a Lightning address's service says the payment is
                   for, in full: the slide confirms it, and the Lightning payout service
                   checks each invoice it fetches against these details. */}

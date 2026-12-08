@@ -96,6 +96,10 @@ async function harness({ browser = false, passWarnings = true, props = {}, book 
   const storage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: key => stored.delete(key) };
   const sent = [], gifts = [], shares = [], navigationTimers = new Map(), quoteTimers = new Map();
   let shortcutWidth = 330;
+  // Whether the review asks the header to give way to it (`useYieldingTop`).
+  let yielding = false;
+  // What a refused key shook (`useAmount`'s `shake`), in order.
+  const shaken = [];
   const shortcutObservers = new Map();
   let scanner, done = 0;
   // Each render's onUnlocked, so a check can answer after Back.
@@ -166,7 +170,7 @@ async function harness({ browser = false, passWarnings = true, props = {}, book 
       if (name === "react-dom") return require("react-dom");
       if (name === "react-dom/client") return { createRoot: () => ({ render() {} }) };
       if (name === "motion/react") return { AnimatePresence: wrapper, MotionConfig: wrapper, motion,
-        useReducedMotion: () => true, useIsPresent: () => true, useAnimate: () => [React.useRef(null), () => {}] };
+        useReducedMotion: () => true, useIsPresent: () => true, useAnimate: () => [React.useRef(null), (element) => { shaken.push(element); }] };
       if (name.includes("client-wallet")) return wallet;
       if (name === "./contact-book.js") return require("../client/src/contact-book.js");
       if (name === "./wallet-view.js") return require("../client/src/wallet-view.js");
@@ -188,7 +192,10 @@ async function harness({ browser = false, passWarnings = true, props = {}, book 
         return React.createElement("button", { ref: node => { if (node) node.release = () => latest.current(); }, onClick: onConfirm, disabled, "data-confirmed-label": confirmedLabel }, label);
       } };
       if (name === "./motion.jsx") return { FADE: { exit: {} }, Fade: element("div"), Swap: element("span"), Collapse: wrapper };
-      if (name === "./shell.jsx") return { ...shellActions(React), EmptyState: wrapper, formatBtc: amount => `₿ ${amount}`, useFit: () => () => {}, Balance: ({ balance }) => React.createElement("p", null, `Balance ${balance}`) };
+      if (name === "./shell.jsx") return { ...shellActions(React), EmptyState: wrapper, formatBtc: amount => `₿ ${amount}`, useFit: () => () => {}, useYieldingTop: (_pane, active) => { yielding = active; },
+        // The header's figure, as its label names it (or the text in its
+        // place, over its value in ₿), and the line under it.
+        Balance: ({ ref, balance, label = "Balance in ₿", text, usd, sub }) => React.createElement("p", { ref }, `${text ? `${label}: ${text} (${usd})` : `${label}: ${balance}`}${sub ? ` · ${sub}` : ""}`) };
       if (name === "./withdraw.js") return require("../client/src/withdraw.js");
       if (name === "./lightning.js") return require("../client/src/lightning.js");
       if (name === "./tips.js") return require("../client/src/tips.js");
@@ -224,7 +231,7 @@ async function harness({ browser = false, passWarnings = true, props = {}, book 
     await tick();
   });
   const app = {
-    host, sent, gifts, shares, wallet, draft, done: () => done, isFull: () => full,
+    host, sent, gifts, shares, shaken, wallet, draft, done: () => done, isFull: () => full, yielding: () => yielding,
     recentPayees: context.module.exports.recentPayees,
     async setProps(changed) { await act(async () => { render(changed); await tick(); }); },
     async setWalletView(view) {
@@ -285,6 +292,8 @@ async function harness({ browser = false, passWarnings = true, props = {}, book 
     // The one recipient Send to reads in what was typed.
     typedRow() { return [...host.querySelectorAll("button")].find(button => /Lightning|Bitcoin|Payment request|Tip on X|Claim it into this wallet/.test(button.textContent) && !button.getAttribute("aria-label")); },
     amountKey(key) { return typeAmount(host, key); },
+    // What the header Send is portaled into shows.
+    headerText() { return host.querySelector(":scope > header").textContent; },
     // The review of a list: a payee's amount box, and a value typed into it.
     amountBox(name) { return host.querySelector(`input[aria-label="Amount for ${name}"]`); },
     async typeAmountFor(name, value) {
@@ -430,6 +439,7 @@ test("Send: receiver fields edit a batch independently and the slider confirms t
     assert.equal(app.amountBox("bob…bob").value, "", "what is no amount is not taken");
     await app.typeAmountFor("bob…bob", "16");
     assert.match(app.host.textContent, /Total₿ 44/, "the total follows the boxes as typed");
+    assert.equal(app.headerText(), "Amount to send in ₿: 44 · of ₿ 100 available", "the header shows the list's total");
     await app.typeAmountFor("bob…bob", "169");
     assert.match(app.host.textContent, /Total₿ 197/);
     assert.match(app.host.textContent, /Not enough balance/);
@@ -626,6 +636,10 @@ test("Send: a Bitcoin address already withdrawn to is warned of, and used only w
     assert.ok(!app.button("Use anyway"));
     // The field it was pasted into stays open for the new one.
     await app.fill("bc1-fresh"); await app.click("Done"); await app.passWarning(); await app.amountKey("5");
+    assert.equal(app.isFull(), false, "a withdrawal's review keeps the header");
+    assert.equal(app.headerText(), "Amount to send in ₿: 5 · of ₿ 100 available", "showing the amount to withdraw");
+    assert.equal(app.yielding(), true, "the header gives way as far as the review needs");
+    assert.doesNotMatch(app.host.textContent, /You’re leaving the private pool/, "its note is not repeated after the leaving page");
     await app.click("Slide to withdraw");
     assert.equal(app.sent[0]?.withdraw?.to, "bc1-fresh");
     assert.equal(app.sent[0].withdraw.reuse, undefined);
@@ -861,6 +875,7 @@ test("Send: Send opens on Send to, and the amount is entered on the review", asy
     }
     assert.equal(closeRef.current, null, "Back closes Send from Send to");
     assert.equal(app.isFull(), true);
+    assert.equal(app.headerText(), "Balance in ₿: 100", "picking a recipient keeps the balance");
     // The scanner's foot keeps Enter payment request, for a request or a list.
     await app.click("Scan");
     assert.ok(app.button("Enter payment request"), "the scanner's foot");
@@ -872,10 +887,17 @@ test("Send: Send opens on Send to, and the amount is entered on the review", asy
     assert.equal(reads, 0);
     await app.fill("alice"); await app.click("Done");
     assert.ok(app.host.querySelector('[aria-label="Number pad"]'), "the review has the keypad");
+    assert.equal(app.headerText(), "Amount to send in ₿: 0 · of ₿ 100 available", "the review's header is the amount to send, at zero");
     await app.amountKey("5");
+    assert.equal(app.headerText(), "Amount to send in ₿: 5 · of ₿ 100 available", "over the balance");
+    assert.equal(app.yielding(), false, "a payee's review keeps the header's size");
+    // A key the balance does not cover shakes the payee's own amount box.
+    await app.amountKey("5"); await app.amountKey("5");
+    assert.equal(app.shaken.length, 1);
+    assert.ok(app.shaken[0] && !app.shaken[0].closest("main > header"), "the payee's amount, not the header");
     assert.deepEqual(app.sent, []);
     await app.click("Slide to send");
-    assert.equal(app.sent[0].amount, 5);
+    assert.equal(app.sent[0].amount, 55);
   } finally { await app.close(); }
 });
 
@@ -950,7 +972,8 @@ test("Send: Onboard someone new opens Gift's page at zero, and funds only once a
   const app = await harness({ props: { closeRef } });
   try {
     await app.click("Onboard someone new");
-    assert.equal(app.host.querySelector('output[aria-label="Amount"]').value, "0");
+    assert.equal(app.headerText(), "Amount to send in ₿: 0 · of ₿ 100 available", "a gift link's header is the amount to fund");
+    assert.equal(app.host.querySelector('output[aria-label="Amount"]'), null, "the card does not show the amount again");
     assert.equal(app.host.querySelector("h2")?.textContent, "Fund a gift link. Anyone with it can claim the gift.", "the page says what it makes");
     assert.equal(app.button("Slide to fund gift").disabled, true, "no amount, no funding");
     assert.doesNotMatch(app.host.textContent, /Choose an amount/);
@@ -966,11 +989,37 @@ test("Send: Onboard someone new opens Gift's page at zero, and funds only once a
     await app.settle(() => closeRef.current());
     assert.ok(app.button("Onboard someone new"), "Back returns to Send to");
     await app.click("Onboard someone new");
-    assert.equal(app.host.querySelector('output[aria-label="Amount"]').value, "0", "it opens at zero again");
+    assert.equal(app.headerText(), "Amount to send in ₿: 0 · of ₿ 100 available", "it opens at zero again");
     await app.amountKey("7");
     await app.click("Slide to fund gift");
     assert.deepEqual(app.gifts, [7]);
     assert.ok(!app.button("7"), "the gift page has no keypad");
+  } finally { await app.close(); }
+});
+
+test("Send: Gift link's card keeps the currency switch and says a refused key in its title's place", async () => {
+  const app = await harness({ props: { price: 100_000 } });
+  try {
+    await app.click("Onboard someone new");
+    const title = () => app.host.querySelector("h2");
+    const refusal = () => [...app.host.querySelectorAll('[role="alert"]')].find(el => el.textContent === "Only ₿ 100 available");
+    await app.amountKey("9"); await app.amountKey("9"); await app.amountKey("9");
+    assert.equal(app.headerText(), "Amount to send in ₿: 99 · of ₿ 100 available", "the refused key is not shown");
+    assert.ok(refusal(), "the refusal names the most the pad takes");
+    assert.match(title().className, /invisible/, "in the title's place, so the keypad does not move");
+    assert.equal(app.shaken.length, 1, "the refused key shakes the amount");
+    assert.equal(app.shaken[0]?.closest("main > header"), app.host.querySelector(":scope > header"), "the header's, the gift's only amount");
+    await app.amountKey("Delete"); await app.amountKey("Delete");
+    // Typed in dollars, the header's figure is what is typed, over its ₿.
+    const usd = app.host.querySelector('[role="radiogroup"][aria-label="Currency"] input[aria-label="$"]');
+    assert.ok(usd, "the card keeps the ₿/$ switch");
+    await act(async () => { usd.click(); await tick(); });
+    await app.amountKey("Delete");
+    await app.amountKey("0"); await app.amountKey("Decimal point"); await app.amountKey("05");
+    // At $100,000 a bitcoin, a cent is 10 sats.
+    assert.equal(app.headerText(), "Amount to send in $: $0.05 (₿ 50) · of ₿ 100 available", "named in dollars as it is typed in them");
+    await app.click("Slide to fund gift");
+    assert.deepEqual(app.gifts, [50]);
   } finally { await app.close(); }
 });
 
@@ -987,6 +1036,7 @@ test("Send: an X handle typed on Send to reaches Tip on X", async () => {
     assert.ok(!app.button("Slide to fund gift"));
     assert.match(app.host.textContent, /Their wallet/);
     await app.amountKey("3");
+    assert.equal(app.headerText(), "Amount to send in ₿: 3 · of ₿ 100 available", "Tip on X's header shows the tip");
     await app.click(tipSlide);
     assert.equal(app.sent[0].tip.handle, "carol");
     assert.equal(app.sent[0].tip.amount, 3);
@@ -1288,6 +1338,7 @@ test("Send: a withdrawal tried again, or kept from before, skips the page before
     assert.doesNotMatch(app.host.textContent, /Continue/);
     assert.ok(app.button("Slide to withdraw"), "straight to the review");
     assert.match(app.host.textContent, /You’re leaving the private pool\. Bitcoin withdrawals make the payout amount/, "the review says it in a line, the page skipped");
+    assert.equal(app.yielding(), true, "the header gives way as far as the review and its note need");
   } finally { await app.close(); }
   // Opened with a new destination (a link), it shows the page.
   app = await harness({ passWarnings: false, withdrawals, start: { address: "bc1-target" } });
@@ -2080,7 +2131,7 @@ test("Send: Gift swaps the action row and only opens the QR when funding succeed
   const app = await harness({ onGift: () => funding.promise });
   try {
     await app.choose("Gift");
-    assert.equal(app.isFull(), false, "the balance stays above the gift keypad");
+    assert.equal(app.isFull(), false, "the header stays above the gift keypad");
     assert.equal(app.button("Slide to fund gift").disabled, true, "nothing to fund at zero");
     assert.ok(!app.host.querySelector('[role="alert"]'), "no refusal before an amount is asked for");
     await app.amountKey("5");
@@ -2088,7 +2139,7 @@ test("Send: Gift swaps the action row and only opens the QR when funding succeed
     const canceled = app.button("Slide to fund gift");
     assert.ok(!app.button("Close gift").closest("footer"));
     assert.ok(!app.button("Send settings"));
-    assert.equal(app.host.querySelector('output[aria-label="Amount"]').value, "5");
+    assert.equal(app.headerText(), "Amount to send in ₿: 5 · of ₿ 100 available");
     for (const label of ["Onboard someone new", "Scan", "Back"]) assert.ok(!app.button(label), label);
     await app.click("Close gift");
     assert.ok(app.button("Onboard someone new"), "back to Send to");
@@ -2102,7 +2153,7 @@ test("Send: Gift swaps the action row and only opens the QR when funding succeed
       slide.click();
     });
     assert.deepEqual(app.gifts, [5]);
-    assert.ok(app.host.querySelector('output[aria-label="Amount"]'));
+    assert.ok(app.host.querySelector('[aria-label="Number pad"]'), "the page stays while it funds");
     assert.equal(app.button("Close gift").disabled, true);
     assert.doesNotMatch(app.host.textContent, /Gift QR/);
     await app.settle(() => funding.resolve("https://wallet.test/#gift=test"));
@@ -2132,7 +2183,7 @@ test("Send: editing the amount renews the gift slide and funding errors stay on 
     await app.settle(() => funding.reject(new Error("Publisher unavailable")));
     assert.match(app.host.textContent, /Check Activity before trying again/);
     assert.doesNotMatch(app.host.textContent, /Gift QR/);
-    assert.equal(app.host.querySelector('output[aria-label="Amount"]').value, "0");
+    assert.equal(app.headerText(), "Amount to send in ₿: 0 · of ₿ 100 available");
     assert.equal(app.button("Slide to fund gift").disabled, true, "a failed attempt does not keep a possibly committed amount ready to send again");
     assert.deepEqual(app.gifts, [52]);
   } finally { await app.close(); }
@@ -2993,6 +3044,8 @@ test("Send: a Lightning invoice naming its amount fixes the pad to it", async ()
   });
   try {
     assert.equal(Boolean(app.button("5")), false, "the fixed invoice hides the keypad");
+    assert.equal(app.headerText(), "Amount to send in ₿: 21 · of ₿ 100 available", "the header shows the invoice's amount");
+    assert.equal(app.yielding(), true, "the header gives way as far as the review needs");
     assert.deepEqual([...app.host.querySelectorAll("dd")].map(el => el.textContent.match(/[0-9]+/g)?.join("")), ["21", "3", "24"]);
     await app.click("Slide to withdraw");
     assert.equal(app.sent.length, 1);
@@ -3700,7 +3753,7 @@ test("Send: closing a tip returns to Send to and Onboard starts at zero", async 
     await app.settle(() => slide.release());
     await app.click("Onboard someone new");
     assert.equal(handleField(app), null);
-    assert.equal(app.host.querySelector('output[aria-label="Amount"]').value, "0");
+    assert.equal(app.headerText(), "Amount to send in ₿: 0 · of ₿ 100 available");
     assert.equal(app.button("Slide to fund gift").disabled, true);
     assert.equal(app.sent.length, 0);
   } finally { await app.close(); }
