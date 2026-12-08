@@ -529,6 +529,8 @@ Consider an L1 block with at least one deposit output, whose deposits enter the 
 
 Its commitment $\mathsf{cm}(\Sigma_{\mathsf{dep}})$ uses a zero blinding, so every party computes the same value. The account hides nothing, and anyone can check its coins. It has no account proof and needs none, since it is never the input of a transition. A receiver establishes it through the deposit sigil instead (see [Deposit coins](#deposit-coin-proof)).
 
+The rule for L1 blocks with more than 4,096 qualifying deposit outputs is [future work](#future-work).
+
 #### Deposit sigil
 
 Consensus finalises the deposit account by inserting the **deposit sigil**
@@ -1441,6 +1443,7 @@ A [courier](#courier) cannot read courier messages, but sees every mailbox’s a
 * Penalising broken preconfirmations, e.g. via Bitcoin staking.
 * Penalising validator equivocation and withholding of signed L2 blocks.
 * Further reducing the wire size of sigil anchors.
+* **L1 deposit overflow.** Before enabling L1 deposits, support building a full 4,096-coin [deposit tree](#deposit-account) and verifying its inclusion proofs. Define a deterministic rule for every qualifying [deposit output](#deposit-coin) beyond that capacity, including how its value is credited or how the BTC can be recovered. The demo credits only the configured [genesis deposit](#genesis-deposit).
 * Deposits and forced inclusion under validator sequencing. Both need each L2 block to name the L1 height it was built against: an *L1 origin*, never decreasing and below the block’s L1 confirmation height. Advancing it is an obligation. The block that advances it past an L1 block must take in that block’s deposits and any sigils posted directly to it, in L1 order. Consensus also bounds how far the origin may trail L1. This also needs a rule that stops the validator from letting a forced sigil’s anchor go stale by producing L2 blocks faster than it advances the origin.
 
 * Multisig via FROST.
