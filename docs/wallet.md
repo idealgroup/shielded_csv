@@ -460,26 +460,19 @@ published key as a later account's genesis key. The tags matter: salt,
 address blinds and key-schedule master all hash the seed, and nothing else
 keeps them apart.
 
-**The identity hashes the genesis key in**, and the genesis relation checks
-`identity = H_ID(anchor.root ‖ nf_cur ‖ salt ‖ anchor.n)` against the state
-with hashing alone. That is what an identity needs: it fixes one first
-nullifier, so two genesis states of one identity — which could both be
-credited the same coin — share a key, and only one of them is ever finalised,
-since the second spend of that key fails its exclusion range from the bound
-root. No relation ties the key to a scalar derived from the id, so no
-signing nonce is committed and every sigil is an ordinary BIP340 signature.
+The wallet hashes the first two x-only public keys to fill `nf_cur` and
+`nf_next`. The Genesis relation checks
+`identity = H_ID(anchor.root ‖ nf_cur ‖ salt ‖ anchor.n)` over those state
+fields and the salt, and commits to the whole state. This binds the first
+digest and exclusion start for every state with the same identity. At
+publication the wallet signs under the corresponding key. Consensus checks
+the signature and recomputes the digest, and the account checks inclusion
+of its prepared sigil. See the [Genesis soundness argument](spec.md#genesis).
 
-With the key hashed into the id, `P` could be a key already published before
-the bound root — nothing forces the genesis key fresh. That is sound: every
-sigil committing to a state of this identity postdates the bound root (the
-commitment hashes the identity, which hashes the root), so the exclusion
-range from that root still catches any second spend of the account, and a
-publication under another identity can neither be ratcheted on here (its
-commitment differs) nor credit this identity's coins. It is the same argument
-the spec already relies on for every key after genesis, which the prover
-draws freely. Only the holder of a key's secret can make it recur, and the only
-account it can hurt is one spendable by that key; the wallet derives the
-genesis key from the bound root so its own accounts never reuse one.
+Freshness of the key itself is a wallet responsibility. An occurrence of
+its digest at or before the bound root lies outside the exclusion interval.
+The wallet binds the key schedule to that root to avoid reusing a key
+across accounts of the same seed.
 
 `Wallet::finalise` stores the sigil it signed, every transition is refused
 until that sigil is ratcheted on, and a retry resends the stored sigil

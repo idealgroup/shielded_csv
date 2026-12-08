@@ -1,8 +1,7 @@
 //! Genesis (`docs/morps.md` §5): check that a
 //! claimed [`AccountRecord`] is a well-formed genesis account. A genesis
 //! state is never published on-chain, so there is no sub-proof to verify
-//! here — only the hash binding its identity to the ledger it starts at and
-//! the key its first spend exposes.
+//! here. The identity binds the genesis ledger and first nullifier digest.
 //!
 //! [`AccountProver::genesis`](crate::relations::AccountProver::genesis)
 //! checks that `state` is a genesis account, with `salt` opening its
@@ -15,15 +14,15 @@
 //!   ([`identity`](crate::resource::id::identity)): the identity binds the
 //!   ledger the account's exclusions start from and its first nullifier.
 //!   Every later transition carries `identity` forward unchanged, so an
-//!   identity fixes one first nullifier and one start: a coin credited to two
-//!   genesis states of it is spent at most once, since the first publication
-//!   of that key after the start excludes the other.
+//!   identity fixes one first digest and one start. The first occurrence of
+//!   that digest after the start excludes later occurrences.
 //! - a blank account: zero balance, an empty received set, pending tree and
 //!   finalisations.
 //!
-//! `state.nf_next` is the digest of a random ephemeral key, so nothing
-//! constrains it. The public input is the prover's consensus window `B`,
-//! which must be positive.
+//! The wallet derives both digests from its keys. The relation uses the
+//! supplied digest bytes, binds them in the output commitment, and checks
+//! no key preimage. Consensus derives the digest of a signed sigil from its
+//! verified public key. The prover's consensus window `B` must be positive.
 
 use crate::{
     account::AccountRecord,
@@ -86,6 +85,25 @@ mod tests {
         assert!(account.verify(&MOCK));
     }
 
+    #[test]
+    fn genesis_binds_the_digest_without_a_publication_key() {
+        let seed = IDSeed([3; 32]);
+        let (_, mut state) = genesis_account_state_at(seed, LedgerRef::genesis());
+        let salt = seed.salt();
+
+        // A deposit digest is a valid witness value. It belongs to a different
+        // hash domain from the digest consensus computes for a signed sigil.
+        state.nf_cur = crate::claim::deposit::nullifier(&state.anchor).0;
+        assert_eq!(
+            MOCK.genesis(salt, state.clone(), 12, SEED).unwrap_err(),
+            RelationError::Violated("σ.identity does not bind σ.anchor and σ.nf_cur")
+        );
+        state.identity = super::identity(&state.anchor, &state.nf_cur, &salt);
+        let account = MOCK.genesis(salt, state.clone(), 12, SEED).unwrap();
+        assert_eq!(account.proof.commitment, state.commit(12));
+        assert!(account.verify(&MOCK));
+    }
+
     /// Each constraint refuses the witness that breaks it alone.
     #[test]
     fn refuses_each_malformed_genesis_witness() {
@@ -118,7 +136,7 @@ mod tests {
             refused(&MOCK, &empty, seed.salt()),
             violated("σ.anchor holds no block")
         );
-        // Another salt, another first key, or another start: the identity
+        // Another salt, another first digest, or another start: the identity
         // binds all three.
         assert_eq!(
             refused(&MOCK, &state, [9; 32]),

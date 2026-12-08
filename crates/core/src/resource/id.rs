@@ -217,11 +217,10 @@ pub(crate) mod tag {
 ///
 /// (`docs/morps.md` §4). Every address of the account
 /// opens to it; the blind that makes an address unlinkable enters at
-/// [`Address::open`]. Hashing the first nullifier in is what fixes it: two
-/// genesis states of one identity carry the same key, so at most one of them
-/// is ever finalised, and a coin credited to both is spent at most once. The
-/// salt keeps the identity unguessable from the published key and the public
-/// roots.
+/// [`Address::open`]. Two genesis states of one identity bind the same first
+/// digest and exclusion start. The first publication with that digest after
+/// that start excludes later ones. The salt keeps the identity unguessable
+/// from the published key and the public roots.
 ///
 /// **Layout is protocol format** — the genesis relation recomputes it, and
 /// the receive relation opens addresses against it.
@@ -904,9 +903,8 @@ mod tests {
         );
     }
 
-    /// The account-side derivations are protocol format — a circuit and
-    /// every wallet recompute them — so their outputs are pinned for one
-    /// seed and accumulator.
+    /// The account-side derivations are protocol format, so their outputs
+    /// are pinned for one wallet seed and accumulator.
     #[test]
     fn the_account_derivations_are_pinned() {
         let seed = IDSeed([7u8; 32]);

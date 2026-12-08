@@ -180,10 +180,16 @@ the two, and Send and Receive leave `anchor` alone and only extend
 `ledger_state`. So Exclude needs no prefix proof from the anchor to `ℓ`, and
 its first tile may sit up to `B` after the anchor ([Exclude](spec.md#2-exclude)).
 
-`genesis` checks an account's identity against its anchor and genesis
-nullifier digest (with the salt as witness), and every later transition carries
-`identity` forward unchanged, so every later state is bound by that one check.
-An account's first publication is an ordinary `ratchet`.
+`genesis` checks `identity = H_ID(anchor.root ‖ nf_cur ‖ salt ‖ anchor.n)`
+and commits to the output state, including `nf_cur` and `nf_next`. The wallet
+fills them via `AccountRecord::genesis` and `ID::nullifier_digest` at indices
+0 and 1. Every later transition preserves `identity`. `Prepare` puts `nf_cur`
+in `ξd = H_XI(nf_cur ‖ cm ‖ anchor)`. `Ratchet` checks the state opening and
+the inclusion of that `ξd` in the ledger. For a signed sigil,
+`Publisher::submit` checks the signature and derives the nullifier from the
+public key. Ledger ingest authenticates the bundle or sequenced block and
+its account signatures, then uses the derived digest for the window and the
+sigil record.
 
 The wallet runs these checkers on its own transitions (`Wallet::advance` in
 `crates/wallet/src/wallet.rs`) and persists the account proof each returns.
@@ -192,9 +198,12 @@ The wallet runs these checkers on its own transitions (`Wallet::advance` in
 
 `TxProof`, `Mock`'s `RelationProof` and its `PrepareProof` have stub
 verification. Hash derivations, sigil commitment openings, Merkle openings,
-prefix proofs and transition constraints execute in Rust. The recursive verifier
-must authenticate the proof statements, and its circuits must enforce the
-complete predecessor-state openings in the
+prefix proofs and transition constraints execute in Rust. `Account::verify`
+checks the state commitment opening and calls the prover. The mock account
+decider checks the declared window, so it cannot certify that Genesis or
+another transition produced the statement. The recursive verifier must
+authenticate the proof statements. Its circuits must enforce the transition
+constraints and complete predecessor-state openings in the
 [spec](spec.md#account-proof-binding). Callers verify validator signatures
 outside the relations.
 
