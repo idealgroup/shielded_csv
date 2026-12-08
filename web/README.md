@@ -548,6 +548,72 @@ explorer. Lightning payments show on no explorer, so the Lightning step pays
 [received payments page](https://lnurl.2-29-129-43.sslip.io/received) lists
 recent payments by settle time, amount and payment-hash prefix.
 
+## Opening staging to testers
+
+Done once, in order, before external testers get the staging wallet. From
+the last step on, changes must keep testers' wallets
+([keeping testers' wallets](../CONTRIBUTING.md#keeping-testers-wallets)).
+
+- [ ] Land the remaining breaking changes on `main` first: keyfile, backup,
+  store and network-identity changes, and any planned reset of version
+  numbers (`KEYFILE_FORMAT`, `CONSENSUS_VERSION`, the store formats). After
+  the next step each needs a migration or another reset.
+- [ ] Dispatch `Deploy staging` from `main` with
+  `reset_staging_network=true`: the last reset before testers. From then
+  on staging upgrades in place.
+- [ ] Confirm the campaign in `[faucet]` of
+  [`deploy/staging/glass_coins.toml`](../deploy/staging/glass_coins.toml)
+  before testers sign in. The campaign repeats (`campaign_repeat = true`)
+  in windows of `campaign_days = 28` from `campaign_start`, with no end:
+  at each window's end the faucet deletes its token secret and
+  enrolments and opens the next, so testers sign in again every 28 days.
+  Check that `campaign_start` puts the window boundaries where wanted
+  (`/status` gives the window under way), and the per-window caps:
+  `enrolment_cap`, `enrolments_first_day`, `enrolments_per_day`, the
+  amounts (`amount`, `first_amount`, `welcome_amount`, `welcome_budget`),
+  and `created_before`, a fixed date that refuses accounts made after it.
+  Check that `[genesis_deposit] amount` covers about a year, 13 windows of
+  `enrolment_cap × (first_amount + 27 × amount) + welcome_budget` (the
+  config's comment shows the sum). Check that
+  `https://<faucet host>/faucet/status` lists both `github` and `x`. Their
+  client ids are `[faucet.github]` and `[faucet.x]`, their secrets
+  `GLASS_FAUCET_GITHUB_SECRET` and `GLASS_FAUCET_X_SECRET` in
+  `/etc/glass-faucet-test/faucet.env`. These settings change in a normal
+  upgrade; `[genesis_deposit] amount`, what the faucet can pay in all,
+  takes effect only with a reset (an upgrade keeps the running network's,
+  `deploy/staging/preserve-network.py`), so the reset step above must come
+  after it is set.
+- [ ] Confirm the withdrawal window in `[bridge]`: `opens` and `closes`
+  bound the days new Bitcoin and Lightning withdrawals are taken
+  ([withdrawals](../docs/wallet.md#withdrawals)); unset `closes` means no
+  end. `https://<host>/bridge/status` and `/lightning/status` report both.
+  They change in a normal upgrade.
+- [ ] Know what testers see of X. Sign-ins, for the campaign and for tips
+  to X handles, go to X itself (`[faucet.x]` sets only a client id, so the
+  faucet uses X's own OAuth endpoints). The
+  [stand-in for X](../deploy/staging/x-standin.mjs) answers only the
+  bridge's post gate: to unlock withdrawals a tester can post the wallet's
+  text on `/x-standin/`, which posts nowhere, or post on X. Stand-in posts
+  live in memory, so one not yet used is lost when a deploy restarts it.
+- [ ] Confirm `/etc/glass-faucet-test/app.env` is in place
+  ([Report an issue](#report-an-issue)): `curl https://<host>/report`
+  answers `enabled: true`.
+- [ ] Confirm the [test guide](#staging-wallet-test-guide) is served: the
+  staging workflow builds with `WALLET_TEST_GUIDE=1`, and
+  `https://<host>/test` loads.
+- [ ] Tell testers: the software is unaudited and for test funds only; the
+  wallet keeps its seed unencrypted in this browser's storage, where
+  anything with access to the browser profile can read it; never reuse the
+  12 words for anything else; a reset, announced beforehand, would end the
+  network and its coins.
+- [ ] Decide whether staging deploys stay automatic. `deploy.yml` calls the
+  staging workflow on every push to `main`, so every merge reaches testers.
+  Making staging dispatch-only would let changes be batched and checked
+  first.
+- [ ] Put the rule in force: replace the status line of
+  [keeping testers' wallets](../CONTRIBUTING.md#keeping-testers-wallets)
+  with "In force since <date>, when staging opened to testers."
+
 ## Loading without waiting
 
 Nothing on screen waits for the wasm (about 320 KB compressed: `scripts/build-wasm.sh` builds it for size, with libsecp256k1's small tables and URL parsing for ASCII hostnames only), which loads underneath:

@@ -922,8 +922,9 @@ its sigil dead still replaces it through `publish`, as before. No other path
 re-signs a state, at any rotation index.
 
 The keyfile (format-versioned; `Wallet::from_keyfile` refuses another
-version) stores the seed, the BIP39 entropy it derives from, and the account
-record: the committed `AccountRecord` whole, plus the wallet-only material
+version; [keeping testers' wallets](../CONTRIBUTING.md#keeping-testers-wallets)
+says when a format change must read the one before) stores the seed, the
+BIP39 entropy it derives from, and the account record: the committed `AccountRecord` whole, plus the wallet-only material
 around it (rotation index, state blind, ID ledger, issued-address
 counter, the pending sigil as prepared, the pending incoming coins, the
 account proof, the transfer history, the plaintext received coins, sent coins
@@ -4568,7 +4569,6 @@ paid, and it is kept without the faucet learning which login a claim is.
 Outside the campaign no sign-in is taken and no claim paid, and a faucet
 with a login provider does not start without one.
 
-**Claim tokens.** An account signs in once. The sign-in pays nothing: it
 **Repeating windows.** With `campaign_repeat = true` the campaign never
 ends: it runs as one **window** of `campaign_days` after another, window
 `k` being the `campaign_days` from `campaign_start + k × campaign_days`.
@@ -4582,6 +4582,7 @@ way as the campaign, with `repeat: true`. `created_before` stays the one
 fixed date. Without `campaign_repeat` (the default) there is one campaign,
 as described.
 
+**Claim tokens.** An account signs in once. The sign-in pays nothing: it
 enrols the account for the rest of the campaign and entitles one wallet to
 its claim tokens, and a claim is a token redeemed with a payment request and
 no sign-in. There are two kinds. The **first token** is paid `first_amount`

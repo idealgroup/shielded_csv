@@ -11,11 +11,14 @@ needs. Edit this file directly; `CLAUDE.md` and `GEMINI.md` are symlinks to it.
 - Preserve protocol commitments and verification boundaries. Changes to hash
   preimages, wire/persistence formats, consensus, or signing need explicit
   compatibility reasoning and regression evidence. Use the existing primitives.
-  The protocol has no users yet, so the wallet keyfile and the node's on-disk
-  formats may change freely: bump `KEYFILE_FORMAT` or the store's format
-  constant; old keyfiles need no migration, and old data directories are
-  refused (exit 65) and re-synced. On the main demo such a change also draws
-  a new `nonce` in `deploy/glass_coins.toml`, which starts a new network: its
+  A wallet keyfile or node store format change bumps `KEYFILE_FORMAT` or the
+  store's format constant. Until
+  [keeping testers' wallets](CONTRIBUTING.md#keeping-testers-wallets) is in
+  force, old keyfiles need no migration and old data directories are refused
+  (exit 65) and re-synced; once it is, keyfile, backup, browser-storage and
+  unrebuildable store changes need a migration from the previous format.
+  On the main demo a change its faucet or node cannot resume also draws a
+  new `nonce` in `deploy/glass_coins.toml`, which starts a new network: its
   deploy never resets one that has started
   ([the nonce rule](CONTRIBUTING.md#the-nonce-rule)).
 - Protect wallet secrets and pending signed state. Never log seeds, keys, nonces,

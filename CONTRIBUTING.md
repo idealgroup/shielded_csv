@@ -231,8 +231,11 @@ which the deploy compares with the network the host runs. Any other such
 change needs a new `nonce` in
 [`deploy/glass_coins.toml`](deploy/glass_coins.toml) in the same pull request
 (`openssl rand -hex 32`): a new ledger sidecar or publisher log format without
-a consensus bump, a new `KEYFILE_FORMAT` (the faucet's wallet is a keyfile),
-and any change to `[genesis_deposit]`. None of these is in the identity.
+a consensus bump, a new `KEYFILE_FORMAT` that does not read the format before
+it (the faucet's wallet is a keyfile; one that does, as
+[keeping testers' wallets](#keeping-testers-wallets) requires, needs no new
+nonce), and any change to `[genesis_deposit]`. None of these is in the
+identity.
 
 A new identity is a new network: wallets of the network before are refused as
 another network's and offered to save themselves or start anew, and their
@@ -273,3 +276,154 @@ in the config). One ignored test starts its own `bitcoind` (it must be on the
 ```sh
 cargo test -p glass-cli --test regtest_withdrawal -- --ignored --nocapture
 ```
+
+### Keeping testers' wallets
+
+**Status: not in force.** This rule comes into force at the last step of
+[Opening staging to testers](web/README.md#opening-staging-to-testers),
+which replaces this line. Until then the rest of this section describes
+what will apply.
+
+Once external testers use the staging wallet, a change reaches them in
+place: staging upgrades on its own network with every deploy, and only an
+explicit reset starts a new one ([web app: Deploy](web/README.md#deploy)).
+What a change can still cost a tester is data the new build refuses to
+read. A change must not do that.
+
+**Keyfiles and backups.** `Wallet::from_keyfile` and `Wallet::from_backup`
+(`crates/wallet/src/wallet.rs`) refuse every format but `KEYFILE_FORMAT`.
+After a bump the browser says the wallet was saved by an older version and
+cannot be opened, and the 12 words do not help: they restore through the
+courier backup, which is refused as older too (`WalletError::OlderBackup`).
+So a change to the keyfile or backup format keeps reading every format
+staging has run since its last reset, and upgrades it on open; the wallet
+writes the current format at its next save. The reader goes into the shared
+decoding (`Wallet::decode_keyfile`, and the `Backup` decoding behind
+`Wallet::from_backup` and `Wallet::escrow_account`), not into one service's
+open, since every wallet on staging is a keyfile: the testers' browser
+wallets and their backups, the faucet's and the Lightning payout service's
+wallets, and the names service's escrow accounts. The staging upgrade opens
+the faucet's and the payout service's wallets with the candidate binary
+before installing it (`deploy/staging/upgrade.sh`), so a missing reader
+fails the deploy there; nothing checks the browser wallets. A keyfile the
+new build has saved cannot be read by the build before it, so after such a
+change a rollback does not bring back the wallets opened since: fix
+forward.
+
+The faucet's format 47 reader (`Wallet::from_faucet_keyfile`) shows the
+pattern. Format 48 added fields to the wallet's contacts. The reader keeps
+a frozen copy of the old part, `Contacts47` (`crates/wallet/src/contacts.rs`),
+with exactly the fields format 47 wrote, in their order, since bincode
+encodes fields by position. The saved structs are generic over that part
+(`Persisted<P, C>`, `SavedAccount<P, C>`), so the rest decodes unchanged,
+and `From<Contacts47> for Contacts` fills the new fields with empty values.
+The leading format number chooses the decoder. The converted state then
+passes the same `Wallet::build` checks as a current keyfile, so the old file
+is validated, not trusted. Opening writes nothing; the next save writes
+format 48. Its test,
+`format_47_faucet_keyfile_retains_the_signed_pending_transaction`, opens a
+keyfile the format 47 build wrote and checks that it equals the format 48
+fixture of the same wallet, re-encodes to it byte for byte, keeps the signed
+pending transaction, and refuses the file truncated or extended. That
+reader serves the faucet alone; under this rule the same reader goes into
+every open and restore.
+
+A keyfile or backup format change therefore ships with:
+
+- a reader of the previous format, chained before the readers already
+  there, so a keyfile of any format since the last reset steps forward to
+  the current one;
+- a regression test that opens a keyfile and restores a backup written in
+  the previous format, from fixtures the build before the change wrote
+  (`scripts/regenerate-pending-fixture.py` makes the keyfile fixtures
+  `crates/wallet/tests/fixtures/pending-format<N>-no-sent.bin` this way),
+  never bytes the new code encodes, which would test it against itself. It
+  checks that the identity, balance, history and pending signed state come
+  through and that the next save writes the current format.
+
+Because the faucet's wallet opens after such a change, the change needs no
+new `nonce` on the main demo ([the nonce rule](#the-nonce-rule)); the other
+changes that rule lists still do.
+
+**Network identity stays fixed.** Staging's
+[network identity](docs/consensus.md#network-identity) covers
+`CONSENSUS_VERSION` (bumped by any change to a hash preimage, wire format,
+ingest rule or relation), `uniqueness_window`, `max_anchor_age`, the
+sequencing mode, the DA `marker`, the validator key and the `nonce`. The
+staging upgrade refuses a build that changes it. Feedback that needs such a
+change waits, batched with others, until a reset is worth its cost, or gets
+one: a `Deploy staging` dispatch with `reset_staging_network=true`,
+announced to testers beforehand. A reset ends the old network. Testers lose
+their coins on it, their browser wallet (refused as another network's; it
+offers to save itself as a file or start anew), the courier's backups and
+mailboxes, tips to X handles still in escrow, withdrawal claims and
+post-gate tokens, and their faucet enrolment (their accounts may sign in
+again on the new network).
+
+**Node stores.** Each node-side store refuses data it cannot read. The
+staging upgrade cannot carry such data forward: it has no step that moves
+data aside or re-syncs, it refuses a change to any `data_dir`
+(`deploy/staging/preserve-network.py`), so a new directory per store format
+fails it too, and a failed upgrade restores the previous release. So:
+
+- State that nothing can rebuild needs a migration in the same change,
+  reading the previous format: the bridge store (`STORE_FORMAT` in
+  `crates/node/src/bridge.rs`: the withdrawal claim log, and the post
+  gate's key and issuance record); the courier's mailboxes and backups
+  (`crates/node/src/courier.rs`, which has no format number yet, so a
+  layout change adds one); the publisher's signed-block log and queue
+  (`bundles.jsonl`, `queue.bin`); the faucet's token secret and its
+  enrolment, spent-token and welcome records (`tokens.key`, `issued.json`,
+  `spent.json`, `welcomed.json`, and the window they are for, `window.json`,
+  beside its wallet in `[faucet] data_dir`, JSON with no format number); the names registry (`BOOK_FORMAT` in
+  `crates/cli/src/names.rs`) with its `used.bin` and escrow accounts; and
+  the Lightning payout log (`LOG_FORMAT` in
+  `crates/cli/src/lightning/mod.rs`).
+- State rebuilt from other state may keep the refuse-and-rebuild behaviour.
+  The publisher index (`publisher-index.sqlite`, `INDEX_FORMAT`) is emptied
+  and rebuilt from the signed log by the node itself. The ledger
+  (`SIDECAR_FORMAT` in `crates/core/src/ledger/mod.rs`) is rebuilt by a
+  re-sync from the DA chain and the publisher's signed-block log, provided
+  the publisher's directory is kept
+  ([sequencer recovery](docs/consensus.md#sequencer-recovery-indexing-and-service-limits)).
+  The staging upgrade does not re-sync, though: it runs the node under
+  `ledger_start_permit` with no permit, so a refused ledger stops it
+  (status 65) and the release is rolled back. A ledger format change
+  therefore adds that re-sync to the staging upgrade, keeping the publisher
+  directory as `deploy/rebuild-l2-ledger.sh` does, or ships a migration.
+  The publication index (`publications.jsonl`, `INDEX_FILE` in
+  `crates/node/src/publications.rs`) and its block dates
+  (`publication-dates.jsonl`, `DATES_FILE`: the median time past by which
+  the bridge judges withdrawal claims after a close) sit in the ledger's
+  directory, have no format number, and fail startup on a line they cannot
+  parse. The same re-sync rebuilds both, the index from the DA scan and the
+  dates from the scanned blocks' headers; a node that keeps the index but
+  loses the dates reads them again from the headers once a bridge asks
+  for them (`date_carriers`).
+  So a change to either takes the ledger's path above. Both must also stay
+  readable by the previous binary, which a failed upgrade restarts on the
+  same directory and which opens both at startup: a new field in either is
+  one that binary skips, and anything else goes into a file of its own, as
+  the dates did.
+
+**Browser storage.** Beside the keyfile, the browser keeps data a tester
+would miss: the wallet-scoped metadata in `localStorage`
+(`web/client/src/wallet-metadata.js`: queued payments, Lightning payouts in
+flight, tip payouts still owed, asked requests, payee labels), the app-data
+blob the keyfile and backup carry (`web/client/src/app-data.js`: labels,
+request history and gift secrets), and other keys such as earned withdrawal
+tokens ([web app: Storage](web/README.md#storage)). Earlier builds dropped
+such data on a storage change: flat keys of older builds are never read,
+retired keys are deleted, and a blob of another `APP_DATA_VERSION` decodes
+as empty. Under this rule a change to a key, its namespace or scope, or the
+blob's version carries the existing values over on first open, as the move
+from former network scopes in `wallet-metadata.js` and the legacy gift
+records in `web/client/src/given-gifts.js` do, with a test that starts from
+storage as the previous build left it.
+
+**Faucet sign-ins.** An account enrols once per campaign (on staging, once
+per 28-day window of its repeating campaign), and the faucet keeps its
+enrolments across restarts and upgrades within it. Once testers use it, no
+deploy, and no step after one, frees sign-ins so that a maintainer's own
+GitHub or X account can enrol again: those records are testers' funding
+too. Test sign-ins with accounts kept for testing.
