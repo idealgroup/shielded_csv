@@ -1222,6 +1222,20 @@ function TipAvatar({ src, size = 36, badge = false }) {
   );
 }
 
+// The round face at the start of a row of Contacts, as large as Activity's
+// tip pictures: an icon (`path`) or the X mark (`x`). `className` names it
+// for what it marks (`wallet-x-recipient-mark` on an X handle to tip).
+function RowFace({ path = null, x = false, className = "" }) {
+  return (
+    <span aria-hidden="true" className={`grid size-[34px] shrink-0 place-items-center rounded-full border border-black dark:border-white ${className}`}>
+      {x ? <XLogo className="size-[14px]" /> : <Icon path={path} className="size-[18px]" />}
+    </span>
+  );
+}
+
+// The label of Contacts' list (Your contacts), over its rows.
+const CONTACTS_LABEL = "px-3.5 pb-1 pt-3 text-[12px] font-semibold";
+
 const QR_ICON = "M200-400v-80h80v80h-80Zm-80-80v-80h80v80h-80Zm360-280v-80h80v80h-80ZM180-660h120v-120H180v120Zm-60 60v-240h240v240H120Zm60 420h120v-120H180v120Zm-60 60v-240h240v240H120Zm540-540h120v-120H660v120Zm-60 60v-240h240v240H600ZM360-400v-80h-80v-80h160v160h-80Zm40-200v-160h80v80h80v80H400Zm-190-90v-60h60v60h-60Zm0 480v-60h60v60h-60Zm480-480v-60h60v60h-60Zm-50 570v-120H520v-80h120v-120h80v120h120v80H720v120h-80Z";
 const SHARE_ICON = "M240-80q-33 0-56.5-23.5T160-160v-400q0-33 23.5-56.5T240-640h120v80H240v400h480v-400H600v-80h120q33 0 56.5 23.5T800-560v400q0 33-23.5 56.5T720-80H240Zm200-240v-447l-64 64-56-57 160-160 160 160-56 57-64-64v447h-80Z";
 const SCAN_ICON = "M80-680v-200h200v80H160v120H80Zm0 600v-200h80v120h120v80H80Zm600 0v-80h120v-120h80v200H680Zm120-600v-120H680v-80h200v200h-80ZM700-260h60v60h-60v-60Zm0-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm120-120h60v60h-60v-60Zm-60 60h60v60h-60v-60Zm-60-60h60v60h-60v-60Zm240-320v240H520v-240h240ZM440-440v240H200v-240h240Zm0-320v240H200v-240h240Zm-60 500v-120H260v120h120Zm0-320v-120H260v120h120Zm320 0v-120H580v120h120Z";
@@ -1236,6 +1250,7 @@ const CHECK_ICON = "M382-240 154-468l57-57 171 171 367-367 57 57-424 424Z";
 const SEARCH_ICON = "M784-120 532-372q-30 24-69 38t-83 14q-109 0-184.5-75.5T120-580q0-109 75.5-184.5T380-840q109 0 184.5 75.5T640-580q0 44-14 83t-38 69l252 252-56 56ZM380-400q75 0 127.5-52.5T560-580q0-75-52.5-127.5T380-760q-75 0-127.5 52.5T200-580q0 75 52.5 127.5T380-400Z";
 const LIST_ICON = "M120-240v-80h720v80H120Zm0-200v-80h720v80H120Zm0-200v-80h720v80H120Z";
 const ADD_ICON = "M440-440H200v-80h240v-240h80v240h240v80H520v240h-80v-240Z";
+const PERSON_ADD_ICON = "M720-400v-120H600v-80h120v-120h80v120h120v80H800v120h-80Zm-360-80q-66 0-113-47t-47-113q0-66 47-113t113-47q66 0 113 47t47 113q0 66-47 113t-113 47ZM40-160v-112q0-34 17.5-62.5T104-378q62-31 126-46.5T360-440q66 0 130 15.5T616-378q29 15 46.5 43.5T680-272v112H40Zm80-80h480v-32q0-11-5.5-20T580-306q-54-27-109-40.5T360-360q-56 0-111 13.5T140-306q-9 5-14.5 14t-5.5 20v32Zm240-320q33 0 56.5-23.5T440-640q0-33-23.5-56.5T360-720q-33 0-56.5 23.5T280-640q0 33 23.5 56.5T360-560Zm0-80Zm0 400Z";
 const MESSAGE_ICON = "M80-80v-720q0-33 23.5-56.5T160-880h640q33 0 56.5 23.5T880-800v480q0 33-23.5 56.5T800-240H240L80-80Zm126-240h594v-480H160v525l46-45Zm-46 0v-480 480Z";
 const COURIER_ICON = "M240-160q-50 0-85-35t-35-85H40v-440q0-33 23.5-56.5T120-800h560v160h120l120 160v200h-80q0 50-35 85t-85 35q-50 0-85-35t-35-85H360q0 50-35 85t-85 35Zm0-80q17 0 28.5-11.5T280-280q0-17-11.5-28.5T240-320q-17 0-28.5 11.5T200-280q0 17 11.5 28.5T240-240ZM120-360h32q17-18 39-29t49-11q27 0 49 11t39 29h272v-360H120v360Zm600 120q17 0 28.5-11.5T760-280q0-17-11.5-28.5T720-320q-17 0-28.5 11.5T680-280q0 17 11.5 28.5T720-240Zm-40-200h170l-90-120h-80v120ZM360-540Z";
 
@@ -5886,8 +5901,7 @@ function Switch({ on, onClick, label, fit, children }) {
   );
 }
 
-// `handles` supplies the linked X handles shown in Settings.
-function WalletSettings({ actions, acceptCards, onCourierChanged, handles = null }) {
+function WalletSettings({ actions, acceptCards, onCourierChanged }) {
   const view = useWalletView();
   const [page, setPage] = useState({ name: "settings", view });
   const open = (name) => setPage({ name, view });
@@ -5930,7 +5944,7 @@ function WalletSettings({ actions, acceptCards, onCourierChanged, handles = null
     };
     return <CourierList courier={courier} onPick={take} onAdd={async url => { await wallet.checkCourier(url); await take(url); }} onBack={() => open("settings")} />;
   }
-  return <SettingsList courier={courier} onCourier={() => open("courier")} acceptCards={acceptCards} onBackup={() => open("backup")} shareCard={shareCard} onShareCard={toggleShareCard} name={handles} onReport={reportsOn ? () => open("report") : null} />;
+  return <SettingsList courier={courier} onCourier={() => open("courier")} acceptCards={acceptCards} onBackup={() => open("backup")} shareCard={shareCard} onShareCard={toggleShareCard} onReport={reportsOn ? () => open("report") : null} />;
 }
 
 // A short message as the first row of a list card, above its rows: it opens
@@ -5988,7 +6002,12 @@ const NAMED_VIEWS = ["add", "intro", "contact"];
 // the card's first row; a view's own takes its place while it shows.
 // `allContacts`: every contact, which the form checks a new name against.
 // `cover` (Send's typed request) takes the place of the card's content.
-function ContactRows({ contacts, allContacts, inline = false, bottomDivider = false, showListAdd = true, introductions: all = [], sent = [], empty, message, panel = { view: "list" }, onPanel, nameField, actions, onSend, onRequest, onPick, onRequestPick, handles = [], onTip, pickingDisabled = false, cover }) {
+// `top`: what the list starts with, above the contact requests (the
+// Contacts tab's card of your own).
+// `heading`: the label over the contacts' rows (the Contacts tab's "Your
+// contacts"), shown while there are any; each row then starts with its
+// round face, a person or the X mark.
+function ContactRows({ contacts, allContacts, inline = false, bottomDivider = false, showListAdd = true, introductions: all = [], sent = [], empty, message, panel = { view: "list" }, onPanel, nameField, actions, onSend, onRequest, onPick, onRequestPick, handles = [], onTip, pickingDisabled = false, cover, top = null, heading = null }) {
   // An introduction that carries a request is Activity's, among the history.
   // Request's address book (`onRequestPick`) lists only who can be asked: a
   // contact request, which is nobody's contact yet, is not among them.
@@ -6146,6 +6165,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
               <>
               <div data-wallet-keyboard-list={onRequestPick ? "" : undefined}
                 className={`no-scrollbar min-h-0 flex-1 overflow-y-auto ${onRequestPick ? "overscroll-y-contain" : ""}`}>
+      {top}
       {introductions.map((intro) => (
         // Not a contact yet: a dashed card set in from the list's edges, with
         // an icon and its two answers in it, so it cannot be read as one of
@@ -6180,6 +6200,9 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
           </div>
         </div>
       ))}
+      {heading && !onPick && !onRequestPick && (contacts.length > 0 || tipRecipients.length > 0) && (
+        <h2 className={CONTACTS_LABEL}>{heading}</h2>
+      )}
       <ul aria-label={onPick ? "Recipients" : undefined} className={`relative ${bottomDivider ? "border-current not-empty:border-b" : ""}`}>
         {/* A picker's rows have no exit: outside AnimatePresence, which
             would keep one filtered out for a frame, beside the empty line. */}
@@ -6192,23 +6215,32 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
           {contacts.map((c) => (
             <HistoryRow
               key={c.id}
+              avatar={heading && <RowFace path={PERSON_ICON} />}
               title={c.name}
               meta={!c.card_courier ? "No courier: send the coin proof yourself" : openTo(c) ? `${openTo(c)} open request${openTo(c) === 1 ? "" : "s"}` : c.pending ? "Added" : hostOf(c.card_courier)}
               label={c.name}
               open={openId === c.id}
               onToggle={toggle(c.id)}
               notes={openRequestNotes(c)}
+              // Flat and inline, as Activity's row actions are: no rule above.
+              inlineActions
+              actionsLabel="Contact actions"
               actions={
                 <>
-                  <BarAction icon={SEND_ICON} label="Send" name={`Send to ${c.name}`} onClick={() => onSend(c)} />
-                  <BarAction icon={QR_ICON} label="Request" name={`Request from ${c.name}`} onClick={() => onRequest(c)} disabled={!c.card_courier} />
-                  <BarAction icon={EDIT_ICON} label="Edit" name={`Edit ${c.name}`} onClick={() => onPanel({ view: "contact", contact: c })} />
+                  <ActivityAction icon={SEND_ICON} label="Send" name={`Send to ${c.name}`} onClick={() => onSend(c)} />
+                  <ActivityAction icon={QR_ICON} label="Request" name={`Request from ${c.name}`} onClick={() => onRequest(c)} disabled={!c.card_courier} />
+                  <ActivityAction icon={EDIT_ICON} label="Edit" name={`Edit ${c.name}`} onClick={() => onPanel({ view: "contact", contact: c })} />
                 </>
               }
             />
           ))}
           {tipRecipients.map(({ key, title, label, onClick }) => (
-            <HistoryRow key={key} title={title} meta="Tip on X" right={xMark} label={label} onPress={onClick} />
+            heading ? (
+              // The X mark first says what Tip on X did: no line under the handle.
+              <HistoryRow key={key} avatar={<RowFace x className="wallet-x-recipient-mark" />} title={title} meta={null} label={label} onPress={onClick} />
+            ) : (
+              <HistoryRow key={key} title={title} meta="Tip on X" right={xMark} label={label} onPress={onClick} />
+            )
           ))}
         </AnimatePresence>
         )}
@@ -6243,48 +6275,55 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
   );
 }
 
+// The top of Contacts, a card in an outlined box: this wallet's own contact
+// card, whose Share opens it over the whole screen, and, on networks with X
+// tips (`handles`, `{ links, full, onOpen }`), a row of chips under it: the
+// X handles whose tips arrive here, each opening its claim, then, until
+// MAX_LINKED_HANDLES are linked, the chip that links one more, which starts
+// Sign in with X (`onOpen(null)`).
+function YouSection({ onShare, handles = null }) {
+  const linked = handles?.links ?? [];
+  const chip = "inline-flex h-7 max-w-full items-center gap-1.5 rounded-full border border-black/40 bg-white px-2.5 text-[12px] font-medium outline-none focus-visible:ring-2 focus-visible:ring-black active:bg-black/5 pointer-coarse:h-9 dark:border-white/40 dark:bg-black dark:focus-visible:ring-white dark:active:bg-white/10";
+  const linkLabel = linked.length ? "Link another X handle" : "Link your X account";
+  return (
+    <section aria-label="You" className="mx-3.5 mt-3 flex shrink-0 flex-col gap-2.5 rounded-2xl border border-black p-3 dark:border-white">
+      <PressDepth depth={0} aria-label="Share my contact" aria-haspopup="dialog" onClick={onShare} wrapperClassName="w-full rounded-xl!" className="h-auto! w-full justify-start! gap-3! rounded-xl! border-0! bg-transparent! p-0! text-left font-normal!">
+        <RowFace path={PERSON_ICON} />
+        <span className="flex min-w-0 flex-1 flex-col">
+          <span className="truncate text-[14px] font-medium">Your contact card</span>
+          <span className="truncate text-[12px]">{linked.length ? "Tips to your X handles come here" : "Others add you as a contact with it"}</span>
+        </span>
+        <Icon path={SHARE_ICON} className="size-[20px] shrink-0" />
+      </PressDepth>
+      {handles && (
+        <div className="flex flex-wrap gap-1.5">
+          {linked.map((entry) => (
+            <button key={entry.id} type="button" aria-label={`@${entry.handle}`} onClick={() => handles.onOpen(entry)} className={chip}>
+              <XLogo className="size-[10px] shrink-0" />
+              <span className="truncate">@{entry.handle}</span>
+            </button>
+          ))}
+          {!handles.full && (
+            <button type="button" aria-label={linkLabel} onClick={() => handles.onOpen(null)} className={chip}>
+              <Icon path={ADD_ICON} className="size-[14px] shrink-0" />
+              <span className="truncate">{linkLabel}</span>
+            </button>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
 // Settings, a page of Request: the courier the requests name (a page
 // deeper), and Import, for the proof file a payer with no courier hands over.
 // `onReport`: Report an issue, where the wallet server takes reports.
-function SettingsList({ courier, onCourier, acceptCards, onBackup, shareCard, onShareCard, name = null, onReport = null }) {
+function SettingsList({ courier, onCourier, acceptCards, onBackup, shareCard, onShareCard, onReport = null }) {
   const box = useBox();
   return (
     <div className={`no-scrollbar min-h-0 flex-1 overflow-y-auto ${box}`}>
       <CardNotice />
       <div className="pb-2"><BackupWordsButton onClick={onBackup} /></div>
-      {name && (
-        // A column, so the rows' inline-flex faces sit on no line box and
-        // stay clear of the divider under them.
-        <div className="flex flex-col border-b border-black pb-1 dark:border-white">
-          {name.links.length > 0 && (
-            <p className="flex items-center gap-2 px-3.5 pt-3 text-[14px] font-semibold">
-              <Icon path={PERSON_ICON} className="size-[20px]" />
-              X handles
-            </p>
-          )}
-          {name.links.map((entry) => (
-            <PressDepth key={entry.id} depth={0} aria-label={`@${entry.handle}`} onClick={() => name.onOpen(entry)} wrapperClassName="w-full" className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-3.5! py-3! text-left font-normal!">
-              <span className="flex w-full items-center justify-between gap-2 text-[14px] font-medium">
-                {`@${entry.handle}`}
-                <Icon path={CHEVRON_RIGHT_ICON} className="size-[20px]" />
-              </span>
-              <span className="w-full truncate text-[12px]">{`Tips to @${entry.handle} arrive here`}</span>
-            </PressDepth>
-          ))}
-          {!name.full && (
-            <PressDepth depth={0} aria-label={name.links.length ? "Link another handle" : "Link X handle"} onClick={() => name.onOpen(null)} wrapperClassName="w-full" className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-3.5! py-3! text-left font-normal!">
-              <span className="flex w-full items-center justify-between gap-2 text-[14px] font-medium">
-                <span className="flex items-center gap-2">
-                  {name.links.length === 0 && <Icon path={PERSON_ICON} className="size-[20px]" />}
-                  {name.links.length ? "Link another handle" : "Link X handle"}
-                </span>
-                <Icon path={CHEVRON_RIGHT_ICON} className="size-[20px]" />
-              </span>
-              <span className="w-full truncate text-[12px]">Sign in with X so tips to your handle come here</span>
-            </PressDepth>
-          )}
-        </div>
-      )}
       <div className="border-b border-black dark:border-white">
         <PressDepth depth={0} onClick={onCourier} wrapperClassName="w-full" className="h-auto! w-full flex-col! items-start! gap-0! border-0! px-3.5! py-3! text-left font-normal!">
           <span className="flex w-full items-center justify-between gap-2 text-[14px] font-medium">
@@ -7093,7 +7132,8 @@ const PILL = "block h-[18px] whitespace-nowrap rounded-full border border-black/
 const QUIET_TEXT = "text-black/55 dark:text-white/55";
 
 // A history row: its title and one meta line on the left, what it is worth
-// (or its state) on the right, the same height whatever the kind. A tap opens
+// (or its state) on the right, the same height whatever the kind (`meta`
+// null: the title alone, centred beside its `avatar`). A tap opens
 // its `actions` in place (`open`, one row at a time) below any `notes`
 // and `form`. A row with nothing to do is not tappable. The
 // expansion's height animates, and the row comes into view if it opened
@@ -7104,7 +7144,7 @@ const QUIET_TEXT = "text-black/55 dark:text-white/55";
 // opening the row. Opened, the row shows its own actions instead, never
 // both. `quiet`: a row of Pending's Waiting on others, its title and meta
 // line in grey.
-function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, open, onToggle, onPress, notes, actions, sideActions, form, pill = null, quiet = false, compact = false, inlineActions = false }) {
+function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, open, onToggle, onPress, notes, actions, sideActions, form, pill = null, quiet = false, compact = false, inlineActions = false, actionsLabel = "Activity actions" }) {
   const li = useRef(null);
   const pillShown = Boolean(pill) && !open;
   const setRef = (el) => {
@@ -7117,9 +7157,9 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
   const content = (
     <>
       {avatar}
-      <div className="min-w-0 flex-1">
+      <div className={`min-w-0 flex-1 ${meta === null ? "self-center" : ""}`}>
         <div className={`truncate text-[14px] font-medium transition-opacity ${muted ? "opacity-60" : ""} ${quiet ? QUIET_TEXT : ""}`}>{title}</div>
-        <div className={`truncate text-[12px] transition-opacity ${muted ? "opacity-80" : ""} ${quiet ? QUIET_TEXT : ""}`}>{meta || " "}</div>
+        {meta !== null && <div className={`truncate text-[12px] transition-opacity ${muted ? "opacity-80" : ""} ${quiet ? QUIET_TEXT : ""}`}>{meta || " "}</div>}
       </div>
       {!sideActions && (pill ? (
         <div className="shrink-0 text-right tabular-nums">
@@ -7231,7 +7271,7 @@ function HistoryRow({ ref, avatar, title, meta, right, label, current, muted, op
                 )}
               </AnimatePresence>
               {actions && (inlineActions ? (
-                <div role="group" aria-label="Activity actions" className="flex flex-wrap items-center gap-x-1">{actions}</div>
+                <div role="group" aria-label={actionsLabel} className="flex flex-wrap items-center gap-x-1">{actions}</div>
               ) : <div className="flex gap-2">{actions}</div>)}
             </div>
           </motion.div>
@@ -7511,8 +7551,8 @@ function FaucetHistoryRow({ ref, entry, context, ...row }) {
   return <HistoryRow ref={ref} {...useFaucetRow(entry, context)} {...row} />;
 }
 
-// The claim of tips sent to an X handle (`/#claim`, or Link X handle in
-// Request's settings): one Sign in with X, then the tips the service held
+// The claim of tips sent to an X handle (`/#claim`, or Link your X account
+// on Contacts): one Sign in with X, then the tips the service held
 // for the handle, each as it arrives, and the backup once they are in.
 // `state` is the claim's (`linkAndClaim` in tips.js) with `start`,
 // `opening` (on the way to X), `confirm` (a sign-in this tab did not start,
@@ -9257,8 +9297,8 @@ export function App() {
     if (!bound) return;
     await oneClaim(() => claimTips(namesSide(bound), handle, claimState(bound, registered), { linked: true, link, id }));
   };
-  // The claim of a linked entry (`{ handle, id }`, a Settings row), or,
-  // with none, the sign-in that links another handle.
+  // The claim of a linked entry (`{ handle, id }`, a chip of Contacts' own
+  // card), or, with none, the sign-in that links another handle.
   const openClaim = (entry = null) => {
     setClaimOpen(true);
     // The entry as saved now: another tab may have changed it.
@@ -10571,8 +10611,8 @@ export function App() {
     setRequest((now) => (now === shown ? renamed : now));
   };
   const acceptCards = useAcceptCards();
-  // The X handles linked, listed in the settings (`SettingsList`).
-  const settingsName = NAMES ? { links: tipEntries.links, onOpen: openClaim, full: tipEntries.links.length >= MAX_LINKED_HANDLES } : null;
+  // The X handles linked to this wallet, on Contacts' own card.
+  const youHandles = NAMES ? { links: tipEntries.links, onOpen: openClaim, full: tipEntries.links.length >= MAX_LINKED_HANDLES } : null;
   const people = usePeople(walletView);
   const activityBackup = activityView === "backup";
   const courierChanged = async () => { await changeCourier(); showRequest(null); };
@@ -10944,8 +10984,10 @@ export function App() {
       profiles={xProfiles}
     />
   );
-  const renderContacts = ({ showListAdd = true, showStarterHandles = false } = {}) => (
+  const renderContacts = ({ showListAdd = true, showStarterHandles = false, heading = null, top = null } = {}) => (
     <ContactRows
+      top={top}
+      heading={heading}
       showListAdd={showListAdd}
       contacts={book.contacts}
       introductions={book.introductions}
@@ -11049,26 +11091,20 @@ export function App() {
                   )}
                   {tab === "contacts" && (
                     <BoxFrame flat view="contacts">
-                      {!nestedContact && <header className="mb-4 shrink-0">
-                        <h1 className="pb-4 text-xl font-bold">Contacts</h1>
-                        <div className="grid grid-cols-2 gap-2.5 px-0.5">
-                          <PressDepth depth={0} aria-haspopup="dialog" onClick={() => setCardOwner({ view: walletView })} className="min-h-12 h-auto! w-full gap-1.5! rounded-xl! bg-black! px-2! py-1! font-bold! text-white! dark:bg-white! dark:text-black!">
-                            <Icon path={QR_ICON} className="size-4 shrink-0" />
-                            <span>Share my contact</span>
-                          </PressDepth>
-                          <PressDepth depth={0} onClick={() => people.setPanel({ view: "add" })} className="min-h-12 h-auto! w-full gap-1.5! rounded-xl! px-2! py-1! font-bold!">
-                            <Icon path={ADD_ICON} className="size-4 shrink-0" />
-                            <span>Add contact</span>
-                          </PressDepth>
-                        </div>
+                      {/* Add contact is the header's icon action, as Activity's Search is. */}
+                      {!nestedContact && <header className="flex shrink-0 items-center justify-between pb-4">
+                        <h1 className="text-xl font-bold">Contacts</h1>
+                        <PressDepth depth={0} aria-label="Add contact" onClick={() => people.setPanel({ view: "add" })} className="h-7! w-7! border-0! px-0!">
+                          <Icon path={PERSON_ADD_ICON} className="size-[20px]" />
+                        </PressDepth>
                       </header>}
-                      {renderContacts({ showListAdd: false, showStarterHandles: true })}
+                      {renderContacts({ showListAdd: false, showStarterHandles: true, heading: "Your contacts", top: <YouSection onShare={() => setCardOwner({ view: walletView })} handles={youHandles} /> })}
                     </BoxFrame>
                   )}
                   {tab === "settings" && (
                     <BoxFrame flat view="settings">
                       <h1 className="shrink-0 pb-4 text-xl font-bold">Settings</h1>
-                      <WalletSettings actions={contactActions} acceptCards={acceptCards} onCourierChanged={courierChanged} handles={settingsName} />
+                      <WalletSettings actions={contactActions} acceptCards={acceptCards} onCourierChanged={courierChanged} />
                     </BoxFrame>
                   )}
                   {tab === "activity" && (
