@@ -3449,6 +3449,8 @@ test("real App: a contact card's link opens Contacts with its card in Add contac
     assert.equal(window.location.hash, "", "the link is taken out of the address bar as the page loads");
     await app.activate("wallet-a");
     assert.equal(app.host.querySelector('textarea[aria-label="Their contact card"]')?.value, "tscsv1bobscard");
+    assert.ok(app.host.querySelector('[aria-label="Contact card input"] input[aria-label="Paste"]').checked, "a card's link opens on Paste, not Scan");
+    assert.equal(document.activeElement, app.host.querySelector('input[aria-label="Name"]'), "on Paste, the name field is focused");
     await app.fill("Name", "Bob");
     await app.click("Add");
     assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "add").args), '["Bob","tscsv1bobscard"]');
@@ -3487,6 +3489,50 @@ test("real App: a contact card's link opens Add contact as a step the browser's 
   } finally { await app.close(); window.history.replaceState(null, "", "/"); }
 });
 
+// Contacts' header opens Add contact on Scan: a test that pastes a card
+// switches the form to Paste first, as a user would.
+async function addContactByPaste(app) {
+  await app.click("Add contact");
+  await app.click(app.host.querySelector('[aria-label="Contact card input"] input[aria-label="Paste"]'));
+}
+
+// On Scan a phone's keyboard would cover the camera: Contacts' header opens
+// Add contact without focusing the name, and turning to Paste focuses it.
+test("real App: Add contact focuses its name on Paste, not on Scan", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  const name = () => app.host.querySelector('input[aria-label="Name"]');
+  try {
+    await contactsMode(app);
+    await app.click("Add contact");
+    assert.ok(app.host.querySelector('[aria-label="Contact card input"] input[aria-label="Scan"]').checked);
+    assert.notEqual(document.activeElement, name(), "on Scan the name is not focused");
+    await app.click(app.host.querySelector('[aria-label="Contact card input"] input[aria-label="Paste"]'));
+    assert.equal(document.activeElement, name(), "turning to Paste focuses it");
+  } finally { await app.close(); }
+});
+
+// Add contact titles itself in the frame's header, and captions each field:
+// Name on both tabs (over the camera on Scan), Contact card on Paste only.
+test("real App: Add contact shows its title and a caption over each field", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  const caption = (field) => field && app.host.querySelector(`label[for="${field.id}"]`)?.textContent;
+  const name = () => app.host.querySelector('input[aria-label="Name"]');
+  const card = () => app.host.querySelector('textarea[aria-label="Their contact card"]');
+  try {
+    await contactsMode(app);
+    await app.click("Add contact");
+    assert.deepEqual([...app.host.querySelectorAll("h1")].map((h) => h.textContent), ["Add contact"], "the frame's title");
+    assert.equal(caption(name()), "Name", "Name is captioned on Scan");
+    assert.equal(name().placeholder, "", "the caption names the field, not a placeholder");
+    assert.equal(card(), null, "Scan has no card field");
+    await app.click(app.host.querySelector('[aria-label="Contact card input"] input[aria-label="Paste"]'));
+    assert.deepEqual([...app.host.querySelectorAll("h1")].map((h) => h.textContent), ["Add contact"]);
+    assert.equal(caption(name()), "Name", "and on Paste");
+    assert.equal(caption(card()), "Contact card");
+    assert.equal(card().placeholder, "Paste here");
+  } finally { await app.close(); }
+});
+
 test("real App: Add contact and Send each request the camera on first entry and wait for a tap afterward", async () => {
   const requests = [];
   const app = await harness({
@@ -3501,11 +3547,10 @@ test("real App: Add contact and Send each request the camera on first entry and 
   try {
     await contactsMode(app);
     await app.click("Add contact");
-    await app.fill("Name", "Bob");
-    assert.deepEqual(requests, []);
     const scan = app.host.querySelector('[aria-label="Contact card input"] input[aria-label="Scan"]');
-    await app.click(scan);
-    assert.deepEqual(requests, ["environment", true], "a missing preferred camera retries once without constraints");
+    assert.ok(scan.checked, "Contacts' header opens Add contact on Scan");
+    assert.deepEqual(requests, ["environment", true], "the first entry asks at once; a missing preferred camera retries once without constraints");
+    await app.fill("Name", "Bob");
     assert.ok(scan.checked, "the form stays on its Scan tab");
     assert.equal(app.host.querySelector('input[aria-label="Name"]').value, "Bob");
     assert.match(app.host.querySelector('[aria-label="QR scanner"] [role="alert"]').textContent, /site's browser settings/i);
@@ -3515,6 +3560,11 @@ test("real App: Add contact and Send each request the camera on first entry and 
     await app.click(scan);
     assert.ok(app.button("Click to scan"));
     assert.deepEqual(requests, ["environment", true], "returning to Add contact's scanner does not ask again");
+    await app.click("Close contact details");
+    await app.click("Add contact");
+    assert.ok(app.host.querySelector('[aria-label="Contact card input"] input[aria-label="Scan"]').checked, "a later opening is on Scan too");
+    assert.ok(app.button("Click to scan"));
+    assert.deepEqual(requests, ["environment", true], "and waits for a tap");
     await app.click("Close contact details");
     await app.click("Home");
     await app.click("Send");
@@ -3535,7 +3585,7 @@ test("real App: a contact is added from a card and a name, and sends nothing", a
   const app = await harness({ initiallyActive: "wallet-a" });
   try {
     await contactsMode(app);
-    await app.click("Add contact");
+    await addContactByPaste(app);
     await app.fill("Their contact card", "https://other.test/#contact=tscsv1carolscard");
     assert.equal(app.host.querySelector('textarea[aria-label="Their contact card"]').value, "tscsv1carolscard", "a card's link reads as its card");
     await app.fill("Their contact card", "web+scsv:tscsv1bobscard");
@@ -3562,7 +3612,7 @@ test("real App: a contact's name is not taken twice and a bad card is refused", 
   };
   try {
     await contactsMode(app);
-    await app.click("Add contact");
+    await addContactByPaste(app);
     await app.fill("Name", "alice"); await app.fill("Their contact card", "tscsv1other");
     await app.click("Add");
     assert.match(app.host.textContent, /Another contact is called alice/);
@@ -3577,7 +3627,7 @@ test("real App: Add contact from Request refuses an any-amount payment request a
   const app = await harness({ initiallyActive: "wallet-a" });
   try {
     await contactsMode(app);
-    await app.click("Add contact");
+    await addContactByPaste(app);
     await app.fill("Their contact card", "tscsv1alicesanyamountrequestnomessage00000000");
     await app.fill("Name", "Alice");
     await app.click("Add");
@@ -4628,7 +4678,7 @@ test("real App: an action on an empty book is bound to the view it was shown und
   const app = await harness({ initiallyActive: "wallet-a" });
   try {
     await contactsMode(app);
-    await app.click("Add contact");
+    await addContactByPaste(app);
     await app.fill("Name", "Carol");
     await app.fill("Their contact card", "tscsv1carolcard");
     // Not read yet here: the book on screen is the one copy's, with nothing in it.

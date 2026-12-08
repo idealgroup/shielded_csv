@@ -179,7 +179,11 @@ async function harness({ browser = false, passWarnings = true, props = {}, book 
       if (name === "./captcha.js") return { GATED: true };
       if (name.includes("press-depth")) return { PressDepth: ({ children, onClick, disabled, type, ...props }) => React.createElement("button", { type: type ?? "button", onClick, disabled, "aria-label": props["aria-label"], "aria-current": props["aria-current"], "aria-pressed": props["aria-pressed"] }, children) };
       if (name.includes("floating-label")) return { FloatingLabelInput: ({ label, value, onChange, inputRef }) => React.createElement("input", { "aria-label": label, value, ref: inputRef, onChange: event => onChange(event.target.value) }) };
-      // Radios named by their options, so no button shares their names.
+      // Radios named by their options, so no button shares their names;
+      // Activity's tabs (Send to multiple recipients' kinds) the same way.
+      if (name === "./activity-tabs.jsx") return { ActivityTabs: ({ label, options, value, onChange }) =>
+        React.createElement("div", { role: "radiogroup", "aria-label": label }, options.map(option =>
+          React.createElement("input", { key: option.value, type: "radio", "aria-label": option.label, checked: value === option.value, onChange: () => onChange(option.value) }))) };
       if (name.includes("segmented-control")) return { SegmentedControl: ({ label, options, value, onValueChange }) =>
         React.createElement("div", { role: "radiogroup", "aria-label": label }, options.map(option =>
           React.createElement("input", { key: option.value, type: "radio", "aria-label": option.label, checked: value === option.value, onChange: () => onValueChange(option.value) }))) };
