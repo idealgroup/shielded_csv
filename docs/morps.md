@@ -168,11 +168,11 @@ design doc §3.4), a ledger's over itself included, with its full path;
 `(R, N)` through `P`; Genesis's `ℓ.N ≥ 1`; `P` with `f = true` at any past
 finalisation; no Mint; `ξd = H_XI(nf ‖ cm ‖ anchor.root ‖ anchor.n)`; the
 received set keyed by the coin ID; three tiles a step with a gap of 0 admitted;
-the `H_FIN` leaf; the nullifier digest `H(0x29 ‖ key)`, so MORPS never sees a
-key or a signature; randomness from each call's 256-bit seed; the deposit
-construction (`nf_dep`, `H_DEP`, zero constants, absent sigil fields as zero
-bytes, the coins' order and the anchor `ℓ`), whose seed the circuit reads as
-given.
+the `H_FIN` leaf; publication-key digests as witness values, with the wallet
+and consensus computing `H(0x29 ‖ key)` outside the relations; randomness from
+each call's 256-bit seed; the deposit construction (`nf_dep`, `H_DEP`, zero
+constants, absent sigil fields as zero bytes, the coins' order and the
+anchor `ℓ`), whose seed the circuit reads as given.
 
 ## 8. The prover
 
@@ -205,6 +205,8 @@ it, and uses only public API. It:
   decides no child), and maps MORPS's errors to `RelationError`;
 - checks `B` against the key (`Family::check` at `Params::new(B)`);
 - draws output blinds from the seed;
+- supplies Genesis with the claimed state's digests and the salt for
+  `H_ID`, as specified in [Genesis](spec.md#genesis);
 - converts witnesses: a path's three siblings and own child into four
   children a level; `Chain` into a bit and a prefix path; `Publication` into a
   sighting; and an empty publication for a coin with `f = true`, which MORPS's

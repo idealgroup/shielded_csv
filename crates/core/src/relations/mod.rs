@@ -71,7 +71,8 @@ pub trait AccountProver: Sized + Clone + fmt::Debug + PartialEq + Eq {
     /// The proof a [`Prepared`] carries: a `P`.
     type PrepareProof: Clone + fmt::Debug + Eq + Serialize + DeserializeOwned;
 
-    /// Genesis ([`state_transition::genesis`]).
+    /// Genesis ([`state_transition::genesis`]). The claimed state supplies
+    /// both nullifier digests. `salt` opens the identity bound to `nf_cur`.
     fn genesis(
         &self,
         salt: Digest,

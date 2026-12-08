@@ -124,6 +124,10 @@ The list below is an implementation guide, not an exhaustive conformance or secu
   the statement's commitment with the state and blind. A real verifier must
   authenticate the account and prepare proof statements. Its circuits must bind
   the complete predecessor state and enforce the transition constraints.
+  For Genesis this includes the ID opening to the genesis ledger, first
+  digest and salt, and the output commitment. Publication-key derivation and
+  signed-sigil admission are outside that proof, as specified in
+  [Genesis](spec.md#genesis).
   `Mock`'s decide methods check the account and prepare proof
   statements' declared window against its own, built from the verifier's
   configuration. A serialized stub proof can
@@ -287,9 +291,10 @@ The list below is an implementation guide, not an exhaustive conformance or secu
 The specification already specifies the 4-ary trees and their depths, the
 indexed received set of coin IDs, the pending and finalisations trees with no
 finalised watermark in the state, the moving anchor, coin time established by
-the coin's check, the hash-bound genesis key, ephemeral keys derived from the
-seed (BIP32 children of a master bound to `(seed, genesis root)`, by rotation
-index), the history's genesis leaf, and archive publication serving. These are not open divergences.
+the coin's check, the ID-bound genesis nullifier digest, ephemeral keys
+derived from the seed (BIP32 children of a master bound to `(seed, genesis
+root)`, by rotation index), the history's genesis leaf, and archive
+publication serving. These are not open divergences.
 
 Archive storage still involves a deliberate tradeoff: it keeps 168-byte sigil
 records (nullifier, commitment, anchor root and count, public nonce, publisher)

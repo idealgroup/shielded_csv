@@ -335,7 +335,7 @@ The account fields are grouped below.
 | $\mathsf{nf}_{\mathsf{cur}}$ | Digest of the ephemeral publication key used for the account’s next finalisation. |
 | $\mathsf{nf}_{\mathsf{next}}$ | Digest of the ephemeral public key that becomes the publication key after the next successful finalisation. |
 
-The state holds no key. A key’s **nullifier digest** is $\mathsf{nf}=\mathsf{H}_{\mathsf{nf}}(P)=\mathsf{H}(0x29\,\|\,P)$ of its x-only bytes, and the client keeps the keys themselves. The client generates each nullifier key. Every key must be unpredictable to anyone without the client’s secrets, and must be unique to one rotation index of one account. The client may sample it at random or derive it deterministically from its seed, as described under [Genesis key generation](#genesis-key-generation). These are key-generation requirements. No circuit establishes them. Exclusion prevents competing finalisations under a key from the same account anchor. A publication before a later anchor falls outside that exclusion interval. A client whose keys others can predict lets them link its sigils on the DA layer.
+The state represents each publication key by its **nullifier digest** $\mathsf{nf}=\mathsf{H}_{\mathsf{nf}}(P)=\mathsf{H}(0x29\,\|\,P)$, an unproven hash of its x-only bytes. The client keeps the keys and supplies their digests to the account relations. The relations use the digest bytes directly. They neither open $\mathsf{H}_{\mathsf{nf}}$ nor establish that a digest has a key preimage. For a signed sigil, [consensus](#consensus-rules) computes the digest from its verified publication key. Every client-generated key must be unpredictable to anyone without the client’s secrets and unique to one rotation index of one account. The client may sample it at random or derive it deterministically from its seed, as described under [Genesis key generation](#genesis-key-generation). These are client requirements. Exclusion prevents competing finalisations under a digest from the same account anchor. A publication before a later anchor falls outside that exclusion interval. A client whose keys others can predict lets them link its sigils on the DA layer.
 
 **Ledgers**
 
@@ -382,9 +382,9 @@ $$
 \mathsf{id}=\mathsf{H}_{\mathsf{ID}}(\ell.\mathsf{root}\,\|\,\mathsf{nf}_0\,\|\,\mathsf{salt}\,\|\,\ell.N),
 $$
 
-a proven record. Here, $\ell$ is the ledger at which the account is created, $\mathsf{nf}_0=\mathsf{H}_{\mathsf{nf}}(P)$ is the digest of its genesis publication key $P$, and $\mathsf{salt}$ is a secret.
+a proven record. Here, $\ell$ is the ledger at which the account is created, $\mathsf{nf}_0$ is its first nullifier digest, and $\mathsf{salt}$ is a secret. The client computes $\mathsf{nf}_0=\mathsf{H}_{\mathsf{nf}}(P)$ from its genesis publication key $P$.
 
-The ledger binds the account to a point in ledger history. The genesis key fixes the account’s first nullifier. The salt prevents recovering the ID from the published key and the public ledger roots.
+The ID binds the account’s first nullifier digest to a point in ledger history. The salt prevents recovering the ID from the published key and the public ledger roots.
 
 #### Address
 
@@ -447,7 +447,7 @@ A sigil $\xi$ commits to an account state $\Sigma$ and contains:
 * **$\mathsf{anchor}$**: A recent ledger root satisfying the anchor-age rule ($A$, see [Parameters](#parameters)): the signed root of $\Sigma.\mathsf{anchor}$.
 * **$\mathsf{sig}$**: A Schnorr signature by the $\mathsf{nullifier}$ key over the account commitment and sigil anchor.
 
-The publication key’s digest was stored as $\mathsf{nf}_{\mathsf{next}}$ in the previous finalised state. The first publication instead uses the genesis key bound by the account ID. A deposit sigil uses the deposit key bound by the deposit account’s ID and carries no signature.
+The publication key’s digest was stored as $\mathsf{nf}_{\mathsf{next}}$ in the previous finalised state. For the first signed publication it is the digest bound by the account ID at Genesis. A deposit sigil carries the deposit account’s nullifier digest and has no publication key or signature.
 
 A proof names a sigil by its **digest**, without the signature:
 
@@ -520,7 +520,7 @@ $\mathsf{txid}$ is the transaction’s 32-byte hash in Bitcoin’s internal byte
 
 Consider an L1 block with at least one deposit output, whose deposits enter the ledger in the L2 block at height $h$. Let $\ell$ be the ledger root at height $h-1$. That L2 block is the one derived from the L1 block; deposits are defined under L1 sequencing only (see [Future work](#future-work)), apart from the [genesis deposit](#genesis-deposit), which both modes carry. The block’s **deposit account state** $\Sigma_{\mathsf{dep}}$ is a function of $\ell$ and the block’s deposit outputs alone:
 
-* $\mathsf{nf}_{\mathsf{cur}}:=\mathsf{nf}_{\mathsf{dep}}(\ell)=\mathsf{H}_{\mathsf{DEP\_NF}}(\ell.\mathsf{root}\,\|\,\ell.N)$, a proven record. An account’s nullifier digest is an unproven hash of a key, so no account has a deposit nullifier and nobody can sign for one. Consensus and the receiver both compute it from $\ell$; it is never a free witness.
+* $\mathsf{nf}_{\mathsf{cur}}:=\mathsf{nf}_{\mathsf{dep}}(\ell)=\mathsf{H}_{\mathsf{DEP\_NF}}(\ell.\mathsf{root}\,\|\,\ell.N)$, a proven record. Consensus and $\mathsf{ReceiveDeposit}$ both compute it from $\ell$. Its separation from signed publications is enforced at [sigil admission](#deposit-sigil).
 * $\mathsf{nf}_{\mathsf{next}}:=0^{32}$. The account is never ratcheted, so it is unused.
 * $\mathsf{id}:=\mathsf{H}_{\mathsf{ID}}(\ell.\mathsf{root}\,\|\,\mathsf{nf}_{\mathsf{cur}}\,\|\,0^{32}\,\|\,\ell.N)$: the salt is zero.
 * $\mathsf{anchor}:=\mathsf{ledgerState}:=\ell$.
@@ -539,7 +539,7 @@ $$
 \xi_{\mathsf{dep}}=\mathsf{H}_{\mathsf{XI}}(\mathsf{nf}_{\mathsf{dep}}(\ell)\,\|\,\mathsf{cm}(\Sigma_{\mathsf{dep}})\,\|\,\ell.\mathsf{root}\,\|\,\ell.N)
 $$
 
-as the first accepted sigil of block $h$, with leaf $\mathsf{H}_{\mathsf{SIGIL}}(\xi_{\mathsf{dep}}\,\|\,0^{32}\,\|\,0^{32})$: it has no signature and no publisher, and each absent field is 32 zero bytes. Consensus produces it from the L1 block, and every full node recomputes it. Its anchor is the root at height $h-1$, so it satisfies the anchor-age rule. Its nullifier is specific to $\ell$, so it never collides within the uniqueness window. No other sigil carries a deposit nullifier: consensus computes a published sigil's nullifier itself, as the unproven digest of the key it was signed with, so by construction it is never a proven $\mathsf{H}_{\mathsf{DEP\_NF}}$ digest, and no account has one to sign with.
+as the first accepted sigil of block $h$, with leaf $\mathsf{H}_{\mathsf{SIGIL}}(\xi_{\mathsf{dep}}\,\|\,0^{32}\,\|\,0^{32})$: it has no signature and no publisher, and each absent field is 32 zero bytes. Consensus produces it from the L1 block, and every full node recomputes it. Its anchor is the root at height $h-1$, so it satisfies the anchor-age rule. Its nullifier is specific to $\ell$. Matching it with another deposit anchor or with a signed sigil requires a hash collision. For a signed sigil, consensus verifies the signature under the supplied key and computes $\mathsf{H}_{\mathsf{nf}}$ from that key in the unproven family. An account witness may contain the same digest bytes as a deposit nullifier. That equality alone supplies neither an admissible signed sigil nor an opening of the deposit sigil’s commitment.
 
 #### Genesis deposit
 
@@ -813,24 +813,23 @@ $\mathsf{Genesis}$ requires no on-chain publication. The account may receive coi
 
 | Field | Meaning |
 | --- | --- |
-| $\ell$, $P$, $\mathsf{salt}$ | Genesis ledger, publication key and secret salt. |
-| Next nullifier key | Digest of an ephemeral public key not used before, generated by the client. |
+| $\ell$, $\mathsf{salt}$ | Genesis ledger and secret salt. |
+| $\mathsf{nf}_0$, $\mathsf{nf}_1$ | First and next nullifier digests, supplied by the client. |
 | $\sigma$ | Complete output state and its commitment opening. |
 
 **Constraints**
 
 1. Check $B\ge1$.
 2. Set $\sigma.\mathsf{ledgerState}:=\ell$ and $\sigma.\mathsf{anchor}:=\ell$, and check $\ell.N\ge1$, so that $h(\ell)$ is a block.
-3. Set $\sigma.\mathsf{nf}_{\mathsf{cur}}:=\mathsf{H}_{\mathsf{nf}}(P)$.
+3. Set $\sigma.\mathsf{nf}_{\mathsf{cur}}:=\mathsf{nf}_0$.
 4. Check $\sigma.\mathsf{id}=\mathsf{H}_{\mathsf{ID}}(\ell.\mathsf{root}\,\|\,\sigma.\mathsf{nf}_{\mathsf{cur}}\,\|\,\mathsf{salt}\,\|\,\ell.N)$.
 5. Set $\sigma.\mathsf{balance}:=0$.
-6. Set $\sigma.\mathsf{nf}_{\mathsf{next}}$ to the supplied next key’s digest.
+6. Set $\sigma.\mathsf{nf}_{\mathsf{next}}:=\mathsf{nf}_1$.
 7. Set $\mathsf{receivedCoins}$, $\mathsf{pending}$ and $\mathsf{finalisations}$ empty.
 
-No transition changes $\mathsf{id}$. Only $\mathsf{Ratchet}$ changes $\mathsf{nf}_{\mathsf{cur}}$. Hence the ID fixes both the account’s first publication key and the ledger its first exclusion starts from.
+The client computes both digests from its keys outside the relation. Genesis binds the supplied $\mathsf{nf}_0$ to the ID and binds both digests through the output commitment. $\mathsf{Prepare}$ commits to the state’s current digest in $\xi_d$. To use a signed publication in $\mathsf{Ratchet}$ or to complete a prepared coin, the publication proof must open that same $\xi_d$ in the ledger. The ledger has computed its nullifier digest from the signature’s public key.
 
-> **Soundness note.** Two genesis states with the same ID carry the same publication key $P$ and genesis ledger $\ell$. The first publication of $P$ after $\ell$ excludes every later one, via the anchor invariant each state proves through $\mathsf{Exclude}$ and $\mathsf{verifySigil}$’s bound. At most one of them is therefore finalised. A coin credited to both is therefore spent at most once.
-$P$ may have been published at or before $\ell$. Every sigil committing to this account binds $\mathsf{id}$ through $\mathsf{cm}(\Sigma)$ and hence $\ell$, so it is published after $\ell$. A publication under another ID commits to a different state and cannot be applied here.
+> **Soundness note.** Under collision resistance, two genesis states with the same ID bind the same first digest $\mathsf{nf}_0$ and genesis ledger $\ell$. A first finalisation must use a publication after $\ell$ with this digest. The first occurrence of the digest after $\ell$ excludes every later one by the anchor invariant and $\mathsf{verifySigil}$’s bound. That occurrence binds a single state commitment, so competing states cannot both finalise under the first digest. A publication under another ID commits to a different state and cannot be used here. Earlier occurrences at or before $\ell$ lie outside the exclusion interval. This argument assumes the account and prepare proof constraints are enforced.
 
 <a id="exclude"></a>
 
@@ -910,7 +909,7 @@ An unused slot holds a filler (see [Coin](#coin)). $\mathsf{Send}$ does not chec
 
 #### 4. Ratchet
 
-$\mathsf{Ratchet}$ applies a successful publication. Its predecessor proof is the account’s own prepare proof with $f=\mathsf{false}$, not an account proof. The input state $\Sigma$ must open the commitment and key that proof’s $\xi_d$ names.
+$\mathsf{Ratchet}$ applies a successful publication. Its predecessor proof is the account’s own prepare proof with $f=\mathsf{false}$, not an account proof. The input state $\Sigma$ must open the commitment and match the nullifier digest that proof’s $\xi_d$ names.
 
 **Public statement**
 
@@ -926,7 +925,7 @@ $\mathsf{Ratchet}$ applies a successful publication. Its predecessor proof is th
 | $\pi_{\mathsf{prep}}$ | Prepare proof with $f=\mathsf{false}$, stating $\xi_d=\mathsf{H}_{\mathsf{XI}}(\mathsf{nf}\,\|\,\mathsf{cm}\,\|\,\ell_t)$, $R$ and $N$. |
 | $\Pi_{\mathsf{pub}}$, $\ell_{\mathsf{pub}}$ | Publication proof and ledger. |
 | $\pi_t$ | History proof from $\ell_t$ to the publication ledger. |
-| Next nullifier key | Digest of an ephemeral public key the client has not used before. |
+| Next nullifier digest | Digest supplied by the client under the same rules as Genesis. |
 | $\sigma\prime$ | Complete output state and its commitment opening. |
 
 **Constraints**
@@ -1144,7 +1143,7 @@ $R$, $N$ and the time are the same for every coin one sigil finalises. One $\pi_
 4. Constrain $0\le\mathsf{value}\le\mathsf{MAX\_MONEY}$. A Bitcoin output cannot exceed $\mathsf{MAX\_MONEY}$, which is no lower than Bitcoin’s own limit on an output’s value, so this always holds for a real deposit and no deposit is made unreceivable by it.
 5. The coin’s time is $\ell_{\mathsf{pub}}$.
 
-No prepare proof and no exclusion evidence are involved. No account has a deposit nullifier, and consensus computes every published sigil's nullifier from its key, so the sigil enters a $\mathsf{sigilRoot}$ only by consensus inserting it from the L1 block or, for the genesis deposit, from its configuration. Consensus inserts one per block, under a nullifier specific to that block’s $\ell$, so no earlier publication of it can exist. The relation does not tie $\ell$ to the deposit block or check the coins’ order: a wrong $\ell$ or $(R,N)$ gives a $\xi_{\mathsf{dep}}$ consensus never inserted.
+No prepare proof and no exclusion evidence are involved. Under collision resistance, the deposit leaf enters a $\mathsf{sigilRoot}$ only by consensus inserting it from the L1 block or, for the genesis deposit, from its configuration. Consensus inserts one per deposit block, under a nullifier specific to that block’s $\ell$. The relation relies on the committed deposit leaf to bind $\ell$ and the coins’ order. A wrong $\ell$ or $(R,N)$ yields a different $\xi_{\mathsf{dep}}$.
 
 > **Soundness note.** The commitment is binding and the blinding is fixed. A deposit tree other than the one consensus extracted from L1 therefore yields a different $\mathsf{cm}(\Sigma_{\mathsf{dep}})$, hence a sigil in no $\mathsf{sigilRoot}$. The check shows that the coin is one of the deposits consensus recorded for that block, and nothing more. Whether consensus extracted L1 faithfully is the audit described under the [deposit flow](#deposit-flow).
 
