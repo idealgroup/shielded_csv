@@ -1008,7 +1008,7 @@ $\mathsf{ReceiveDeposit}$ credits a [deposit coin](#deposit-coin). It is $\maths
 **Constraints**
 
 1. Check the deposit coin (see [Coins](#deposit-coin-proof)). Its time is $\ell_c:=\ell_{\mathsf{pub}}$.
-2. Steps 2 and 4–7 of [Receive](#5-receive-incoming-coin), with step 3’s $\mathsf{coinID}=\mathsf{H}_{\mathsf{DEP}}(c.\mathsf{seed})$.
+2. Apply the constraints in steps 2–7 of [Receive](#5-receive-incoming-coin), using $\mathsf{coinID}=\mathsf{H}_{\mathsf{DEP}}(c.\mathsf{seed})$ in step 3.
 
 ### Prepare proofs and coins
 
