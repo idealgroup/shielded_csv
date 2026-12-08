@@ -242,14 +242,16 @@ const captchaChallenge = (secret = CAPTCHA_KEY, data, level = 1) => {
 
 // Keep listener refusal classes, never arbitrary response text. The app can
 // distinguish invalid/configuration errors from capacity that must change.
-async function welcome(request) {
+// `level` is the proof-of-work level this admission was asked: the faucet
+// pays the welcomes asked the lowest first.
+async function welcome(request, level) {
   if (!WELCOME_URL) return { welcome: false, error: "disabled" };
   if (typeof request !== "string") return { welcome: false, error: "request" };
   try {
     const res = await fetch(WELCOME_URL, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ request }),
+      body: JSON.stringify({ request, level }),
       signal: AbortSignal.timeout(5000),
     });
     const answer = await res.json().catch(() => null);

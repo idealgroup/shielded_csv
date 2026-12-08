@@ -1965,7 +1965,7 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
         Ok((0, WelcomeStatus::Pending))
     );
     let pending_coins = faucet
-        .queue_welcome_receipt(&to)
+        .queue_welcome_receipt(&to, 0)
         .unwrap()
         .payment_coins
         .unwrap();
@@ -1985,7 +1985,7 @@ async fn welcome_retry_after_restart(failed_submit: bool) {
         Ok((0, WelcomeStatus::Pending))
     );
     assert_eq!(
-        faucet.queue_welcome_receipt(&to).unwrap().payment_coins,
+        faucet.queue_welcome_receipt(&to, 0).unwrap().payment_coins,
         Some(pending_coins.clone()),
         "exact targets are reconstructed from the saved sender history"
     );
@@ -2499,7 +2499,7 @@ async fn an_active_recovery_does_not_delay_a_later_payment_to_the_same_address()
     expected.sort_unstable();
     assert_eq!(expected.len(), 2);
     assert_eq!(
-        faucet.queue_welcome_receipt(&to).unwrap().payment_coins,
+        faucet.queue_welcome_receipt(&to, 0).unwrap().payment_coins,
         Some(expected),
         "a completed daily claim does not replace the welcome in the recovery target set"
     );
