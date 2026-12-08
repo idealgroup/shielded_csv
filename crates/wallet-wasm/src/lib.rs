@@ -3125,7 +3125,9 @@ impl GlassWallet {
     }
 
     /// What the network's bridge pays: `{ min_value, max_value?, scripts,
-    /// fees, depth, gate?, post_code? }`. `fees` maps a script type name in
+    /// fees, depth, opens?, closes?, gate?, post_code? }`. `opens` and
+    /// `closes` are the first and last days (`YYYY-MM-DD`, UTC) it takes new
+    /// withdrawals on, when it names them; `withdraw` refuses outside them. `fees` maps a script type name in
     /// `scripts` to the sats a payout to that type pays when one input
     /// covers it and it has no change (a payout needing more inputs pays
     /// more): an empty object when the bridge does not say.
@@ -3150,6 +3152,10 @@ impl GlassWallet {
             scripts: Vec<&'static str>,
             fees: std::collections::BTreeMap<&'static str, u64>,
             depth: u32,
+            /// The withdrawal window's first and last days (`YYYY-MM-DD`,
+            /// UTC), when the bridge names them.
+            opens: Option<String>,
+            closes: Option<String>,
         }
         #[derive(Serialize)]
         struct View {
@@ -3187,6 +3193,8 @@ impl GlassWallet {
                         .map(|(kind, fee)| (kind.name(), *fee))
                         .collect(),
                     depth: status.depth,
+                    opens: status.window.opens(),
+                    closes: status.window.closes(),
                 };
                 (Some(policy), status.gate)
             }
@@ -3381,7 +3389,9 @@ impl GlassWallet {
     }
 
     /// What the network's Lightning payout service pays: `{ network,
-    /// min_sats, max_sats, fee_limit_sats, retry_secs, courier }`. The
+    /// min_sats, max_sats, fee_limit_sats, retry_secs, courier, opens,
+    /// closes }`, `opens` and `closes` the first and last days (`YYYY-MM-DD`,
+    /// UTC) it pays coins out on, or null. The
     /// wallet is held only to read the service's URL: the request is made
     /// with nothing of the wallet held, so a slow service keeps no other
     /// wallet call waiting, and the promise owns what it needs, so the

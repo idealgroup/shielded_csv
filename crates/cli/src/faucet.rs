@@ -111,6 +111,7 @@ use tokio::time::Instant as RecoveryInstant;
 
 use glass_core::account::BalanceError;
 use glass_core::claim::deposit::GenesisDeposit;
+use glass_core::date::day_of_date;
 use glass_core::hash::Digest as MailboxDigest;
 use glass_core::parameters::NetworkId;
 use glass_core::resource::id::Address;
@@ -292,31 +293,6 @@ struct Account {
     handle: Option<String>,
     /// Its display name, if the provider said.
     name: Option<String>,
-}
-
-/// The day, since the Unix epoch, of an RFC 3339 timestamp: its date, read
-/// as UTC, which is at most a day from the instant it names.
-fn day_of_date(at: &str) -> Option<u32> {
-    let date = at.get(..10)?.as_bytes();
-    if date[4] != b'-' || date[7] != b'-' {
-        return None;
-    }
-    let number = |digits: &[u8]| std::str::from_utf8(digits).ok()?.parse::<i64>().ok();
-    let (year, month, day) = (
-        number(&date[..4])?,
-        number(&date[5..7])?,
-        number(&date[8..])?,
-    );
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    // Days from the civil date, the year counted from March.
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let of_era = year.rem_euclid(400);
-    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let days = era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468;
-    u32::try_from(days).ok()
 }
 
 /// A login under way, by its `state`.
@@ -2846,18 +2822,8 @@ async fn redeem(State(faucet): State<Arc<Faucet>>, Json(body): Json<RedeemBody>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glass_core::date::date_of_day as date;
     use glass_wallet::transport::ReqwestTransport;
-
-    /// `day` as `YYYY-MM-DD`.
-    fn date(day: u32) -> String {
-        let z = i64::from(day) + 719_468;
-        let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
-        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let (d, m) = (doy - (153 * mp + 2) / 5 + 1, (mp + 2) % 12 + 1);
-        format!("{:04}-{m:02}-{d:02}", yoe + era * 400 + i64::from(m <= 2))
-    }
 
     #[test]
     fn only_github_is_asked_for_its_account_picker() {
@@ -3143,24 +3109,6 @@ mod tests {
         let _ = (serving.await, welcoming.await);
         drop(faucet);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_date_is_read_as_its_utc_day() {
-        assert_eq!(day_of_date("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(day_of_date("2000-02-29T23:59:59Z"), Some(11_016));
-        assert_eq!(day_of_date("2026-11-15T08:30:00.000Z"), Some(20_772));
-        assert_eq!(day_of_date("2025-01-01"), Some(20_089));
-        for malformed in [
-            "",
-            "2026-11",
-            "2026/11/15",
-            "2026-13-01",
-            "2026-11-00",
-            "yesterday!",
-        ] {
-            assert_eq!(day_of_date(malformed), None, "{malformed}");
-        }
     }
 
     #[test]

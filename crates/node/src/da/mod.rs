@@ -31,6 +31,28 @@ pub trait NullifierDa {
     /// ending below the blocks a node scanned is a different chain.
     const MAY_LAG: bool;
 
+    /// Whether every block this backend's scanner returns carries its
+    /// median time past ([`ScannedBlock::median_time`]): the evidence a
+    /// bridge needs that the chain it scanned is not a replica stuck in the
+    /// past ([`crate::publications::PublicationIndex::caught_up_by`]).
+    /// `false` by default: an undated backend (the in-memory one) is taken
+    /// as current once its scan has reached its tip.
+    fn dates_blocks(&self) -> bool {
+        false
+    }
+
+    /// The median time past of the block with `hash` (as
+    /// [`ScannedBlock::hash`] gives it), read from its header alone: what a
+    /// block indexed undated is dated by. `None` when the backend does not
+    /// date its blocks or does not know that one. `None` by default.
+    fn median_time_of(
+        &self,
+        hash: [u8; 32],
+    ) -> impl Future<Output = Result<Option<u64>, Self::Error>> + Send {
+        let _ = hash;
+        async { Ok(None) }
+    }
+
     /// Publish `data` and return a handle locating it.
     ///
     /// `generation` names the requested landing: the caller keeps it
@@ -141,6 +163,17 @@ impl<D: NullifierDa + Sync> NullifierDa for &D {
 
     const MAY_LAG: bool = D::MAY_LAG;
 
+    fn dates_blocks(&self) -> bool {
+        (**self).dates_blocks()
+    }
+
+    fn median_time_of(
+        &self,
+        hash: [u8; 32],
+    ) -> impl Future<Output = Result<Option<u64>, Self::Error>> + Send {
+        (**self).median_time_of(hash)
+    }
+
     fn publish(
         &self,
         data: &[u8],
@@ -228,4 +261,15 @@ pub trait ScannedBlock {
     fn prev_hash(&self) -> [u8; 32];
     /// The publications, in block order, as (handle, payload).
     fn publications(&self) -> Vec<(String, Vec<u8>)>;
+    /// The block's median time past (the median of its own and its ten
+    /// predecessors' header times), in Unix seconds, as the backend reports
+    /// it; `None` on a backend that does not date blocks
+    /// ([`NullifierDa::dates_blocks`]). Unlike a header time it never
+    /// decreases along a chain, and while miners' clocks are honest it is
+    /// before the time a block was mined: so a chain whose block has a
+    /// median time past at or after some time holds, up to that block,
+    /// every block mined before that time.
+    fn median_time(&self) -> Option<u64> {
+        None
+    }
 }

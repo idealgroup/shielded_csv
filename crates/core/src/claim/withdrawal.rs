@@ -41,6 +41,7 @@ use crate::{
         coin::{Coin, CoinHandoff},
         sigil::Signature,
     },
+    date,
     hash::{Digest, hash},
     relations::{AccountProver, Mock},
     resource::{
@@ -342,6 +343,124 @@ impl WithdrawalPolicy {
     }
 }
 
+/// The run of UTC days on which an operator takes new withdrawals: from
+/// 00:00 UTC on `opens` to the end of `closes`, either bound absent for
+/// none. Like the policy it is an admission rule: a bridge refuses a claim
+/// of a coin it holds no claim for before it opens, and after it closes
+/// one whose coin was not on the ledger by then; the Lightning payout
+/// service returns a coin received outside it. What was admitted is still
+/// paid and followed after the close.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WithdrawalWindow {
+    /// The first day withdrawals are taken (days since the Unix epoch).
+    opens: Option<u32>,
+    /// The last day withdrawals are taken.
+    closes: Option<u32>,
+}
+
+/// Why a withdrawal window cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowError {
+    /// `opens` or `closes` (named) is not a `YYYY-MM-DD` date.
+    NotADate { bound: &'static str, value: String },
+    /// `closes` is before `opens`.
+    ClosesBeforeOpens,
+}
+
+impl std::fmt::Display for WindowError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotADate { bound, value } => {
+                write!(f, "{bound} {value:?} is not a YYYY-MM-DD date")
+            }
+            Self::ClosesBeforeOpens => f.write_str("closes is before opens"),
+        }
+    }
+}
+
+impl std::error::Error for WindowError {}
+
+/// Why a withdrawal is not taken now: outside the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowShut {
+    /// Before the first day; the day it opens.
+    NotYetOpen { opens: u32 },
+    /// After the last day; that day.
+    Closed { closes: u32 },
+}
+
+impl std::fmt::Display for WindowShut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotYetOpen { opens } => {
+                write!(f, "withdrawals open on {} (UTC)", date::date_of_day(*opens))
+            }
+            Self::Closed { closes } => write!(
+                f,
+                "withdrawals closed on {} (UTC)",
+                date::date_of_day(*closes)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for WindowShut {}
+
+impl WithdrawalWindow {
+    /// The window from `opens` to `closes`, each a `YYYY-MM-DD` date in UTC
+    /// or absent ([`date::parse_date`]).
+    pub fn parse(opens: Option<&str>, closes: Option<&str>) -> Result<Self, WindowError> {
+        let day = |bound, value: Option<&str>| {
+            value
+                .map(|value| {
+                    date::parse_date(value).ok_or_else(|| WindowError::NotADate {
+                        bound,
+                        value: value.to_owned(),
+                    })
+                })
+                .transpose()
+        };
+        let window = Self {
+            opens: day("opens", opens)?,
+            closes: day("closes", closes)?,
+        };
+        if let (Some(opens), Some(closes)) = (window.opens, window.closes)
+            && closes < opens
+        {
+            return Err(WindowError::ClosesBeforeOpens);
+        }
+        Ok(window)
+    }
+
+    /// The first day, as `YYYY-MM-DD`, if there is one.
+    pub fn opens(&self) -> Option<String> {
+        self.opens.map(date::date_of_day)
+    }
+
+    /// The last day, as `YYYY-MM-DD`, if there is one.
+    pub fn closes(&self) -> Option<String> {
+        self.closes.map(date::date_of_day)
+    }
+
+    /// Whether withdrawals are taken at `now` (Unix seconds).
+    pub fn check(&self, now: u64) -> Result<(), WindowShut> {
+        let today = date::day_of(now);
+        match (self.opens, self.closes) {
+            (Some(opens), _) if today < opens => Err(WindowShut::NotYetOpen { opens }),
+            (_, Some(closes)) if today > closes => Err(WindowShut::Closed { closes }),
+            _ => Ok(()),
+        }
+    }
+
+    /// When the window shuts for good, in Unix seconds: the first second
+    /// after its last day, if it has one. A bridge judges late claims from
+    /// there by where their coins are on the ledger, not by the clock.
+    pub fn closed_from(&self) -> Option<u64> {
+        self.closes
+            .map(|closes| (u64::from(closes) + 1) * date::DAY_SECS)
+    }
+}
+
 /// What a sender hands the bridge: the coin's handoff, as it would hand a
 /// payee, and the opening of its recipient field to the destination to pay.
 ///
@@ -515,6 +634,57 @@ mod tests {
     use crate::{claim::coin::PendingCoin, ledger::StateRoot};
 
     const B: u32 = crate::parameters::UNIQUENESS_WINDOW;
+
+    #[test]
+    fn a_withdrawal_window_takes_its_first_and_last_days_whole() {
+        let day = |date| date::parse_date(date).unwrap() as u64 * date::DAY_SECS;
+        let window = WithdrawalWindow::parse(Some("2026-12-25"), Some("2026-12-31")).unwrap();
+        assert_eq!(window.opens().as_deref(), Some("2026-12-25"));
+        assert_eq!(window.closes().as_deref(), Some("2026-12-31"));
+        let shut = window.check(day("2026-12-25") - 1).unwrap_err();
+        assert_eq!(shut.to_string(), "withdrawals open on 2026-12-25 (UTC)");
+        assert_eq!(window.check(day("2026-12-25")), Ok(()));
+        assert_eq!(window.check(day("2027-01-01") - 1), Ok(()));
+        let shut = window.check(day("2027-01-01")).unwrap_err();
+        assert_eq!(shut.to_string(), "withdrawals closed on 2026-12-31 (UTC)");
+
+        // No bounds: always open. One bound: open on its side.
+        assert_eq!(
+            WithdrawalWindow::parse(None, None).unwrap().check(0),
+            Ok(())
+        );
+        let opens = WithdrawalWindow::parse(Some("2026-12-09"), None).unwrap();
+        assert!(opens.check(day("2026-12-09") - 1).is_err());
+        assert_eq!(opens.check(u64::from(u32::MAX) * date::DAY_SECS), Ok(()));
+        let closes = WithdrawalWindow::parse(None, Some("2026-12-31")).unwrap();
+        assert_eq!(closes.check(0), Ok(()));
+        // It shuts for good from the first second after its last day.
+        let end = day("2027-01-01");
+        assert_eq!(window.closed_from(), Some(end));
+        assert!(window.check(end - 1).is_ok() && window.check(end).is_err());
+        assert_eq!(opens.closed_from(), None);
+        // One day: opens and closes the same day.
+        let one = WithdrawalWindow::parse(Some("2026-12-31"), Some("2026-12-31")).unwrap();
+        assert_eq!(one.check(day("2026-12-31") + 3_600), Ok(()));
+    }
+
+    #[test]
+    fn a_withdrawal_window_must_be_dates_in_order() {
+        assert_eq!(
+            WithdrawalWindow::parse(Some("2026-12-31"), Some("2026-12-25")),
+            Err(WindowError::ClosesBeforeOpens)
+        );
+        for (opens, closes) in [
+            (Some("2026-12-32"), None),
+            (None, Some("31 Dec 2026")),
+            (Some("2026-12-25T00:00:00Z"), None),
+        ] {
+            assert!(matches!(
+                WithdrawalWindow::parse(opens, closes),
+                Err(WindowError::NotADate { .. })
+            ));
+        }
+    }
 
     /// A P2WPKH script: `OP_0 <20 bytes>`.
     fn p2wpkh(byte: u8) -> Vec<u8> {

@@ -331,8 +331,8 @@ class StagingSite(unittest.TestCase):
         'node-v12/archive/.hidden': 'old ledger',
         'node-v12/courier/mailbox/1': 'old proof',
         'node-v12/courier/backup/2': 'old backup',
-        'bridge-v6/withdrawals.jsonl': 'old claims',
-        'bridge-v6/gate.key': 'old gate',
+        'bridge-v7/withdrawals.jsonl': 'old claims',
+        'bridge-v7/gate.key': 'old gate',
         f'names/{"ab" * 32}/names.json': 'old names',
         f'names/{"ab" * 32}/escrow/0f.bin': 'old tip',
         'faucet/wallet/wallet.bin': 'old faucet wallet',
@@ -341,7 +341,7 @@ class StagingSite(unittest.TestCase):
     # What the reset leaves where it is.
     KEPT = {
         'lightning/lightning.lock': '',
-        'bridge-v5/withdrawals.jsonl': 'an earlier store',
+        'bridge-v6/withdrawals.jsonl': 'an earlier store',
     }
     # The payout service's wallet and log, and one it set aside before.
     PAYOUT = {
@@ -405,7 +405,7 @@ class StagingSite(unittest.TestCase):
             # Nothing of the old network is where a service would read it,
             # and each directory is still there for its service.
             self.assertEqual(self.files(data / 'previous-network'), self.PREVIOUS)
-            for directory in ['node-v12/archive', 'node-v12/courier', 'bridge-v6', 'names', 'faucet']:
+            for directory in ['node-v12/archive', 'node-v12/courier', 'bridge-v7', 'names', 'faucet']:
                 self.assertEqual(list((data / directory).iterdir()), [], directory)
             # The new network's genesis deposit pays the faucet's new wallet.
             config = (Path(temporary) / 'first/glass_coins.toml').read_text()
@@ -602,7 +602,7 @@ class StagingSite(unittest.TestCase):
     def test_only_the_last_network_is_kept(self):
         with tempfile.TemporaryDirectory() as temporary:
             self.restart(Path(temporary) / 'first')
-            later = {'node-v12/archive/state.bin': 'later ledger', 'bridge-v6/gate.key': 'later gate'}
+            later = {'node-v12/archive/state.bin': 'later ledger', 'bridge-v7/gate.key': 'later gate'}
             host, data, result = self.restart(Path(temporary) / 'second', files=later)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(self.files(data / 'previous-network'), later)
@@ -636,8 +636,8 @@ class StagingSite(unittest.TestCase):
 
     def test_a_data_directory_outside_the_staging_one_stops_the_reset_before_it_starts(self):
         outside = [
-            lambda config, data: config.replace(f'{data}/bridge-v6', '/var/lib/another-site/bridge'),
-            lambda config, data: config.replace(f'{data}/bridge-v6', f'{data}/../another-site'),
+            lambda config, data: config.replace(f'{data}/bridge-v7', '/var/lib/another-site/bridge'),
+            lambda config, data: config.replace(f'{data}/bridge-v7', f'{data}/../another-site'),
             lambda config, data: config.replace(f'data_dir = "{data}/names"', f'data_dir = "{data}"'),
             lambda config, data: config.replace(f'data_dir = "{data}/names"\n', ''),
             lambda config, data: config.replace(f'{data}/lightning"', '/var/lib/another-site/lightning"'),

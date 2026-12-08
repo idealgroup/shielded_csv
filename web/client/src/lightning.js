@@ -60,7 +60,8 @@ export function createLightning({ serialized, bound, attempt, requireWallet, vie
       return cap;
     },
     // What the Lightning payout service pays (`{ network, min_sats, max_sats,
-    // fee_limit_sats, retry_secs, courier }`), with `view`, the view a
+    // fee_limit_sats, retry_secs, courier, opens, closes }`, the last two its
+    // withdrawal window's first and last days, or null), with `view`, the view a
     // payment is to be asked under. The terms are the network's, the same
     // for every wallet, and are asked outside the wallet's turn (as `list`
     // asks for statuses), within `timeout`, so a slow service holds up no

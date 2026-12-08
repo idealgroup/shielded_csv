@@ -33,10 +33,16 @@ struct Chain {
     /// Blocks ever mined, so a block mined again after a reorg gets a new
     /// hash even with the same payloads.
     mined: u64,
+    /// Whether this chain dates its blocks ([`MemoryDa::dated`]).
+    dated: bool,
 }
 
 impl Chain {
     fn mine(&mut self, payloads: Vec<Vec<u8>>) -> u32 {
+        self.mine_at(payloads, None)
+    }
+
+    fn mine_at(&mut self, payloads: Vec<Vec<u8>>, median_time: Option<u64>) -> u32 {
         let height = self.blocks.len() as u32;
         let prev_hash = self.blocks.last().map_or([0u8; 32], |block| block.hash);
         self.mined += 1;
@@ -48,6 +54,7 @@ impl Chain {
             hash,
             prev_hash,
             payloads,
+            median_time,
         });
         height
     }
@@ -71,6 +78,9 @@ pub struct MemoryBlock {
     pub prev_hash: [u8; 32],
     /// The publication payloads carried by this block.
     pub payloads: Vec<Vec<u8>>,
+    /// The median time past it was mined with ([`MemoryDa::mine_at`]), if
+    /// any.
+    pub median_time: Option<u64>,
 }
 
 impl ScannedBlock for MemoryBlock {
@@ -92,9 +102,32 @@ impl ScannedBlock for MemoryBlock {
             .map(|payload| (self.height.to_string(), payload.clone()))
             .collect()
     }
+
+    fn median_time(&self) -> Option<u64> {
+        self.median_time
+    }
 }
 
 impl MemoryDa {
+    /// A chain that dates its blocks ([`NullifierDa::dates_blocks`]), as a
+    /// Bitcoin backend does: each block carries the median time past it is
+    /// mined with ([`Self::mine_at`]), and a block mined or published
+    /// without one carries none.
+    pub fn dated() -> Self {
+        let da = Self::default();
+        da.chain.lock().unwrap().dated = true;
+        da
+    }
+
+    /// Mine a block carrying `payloads` with the median time past
+    /// `median_time`, returning its height.
+    pub fn mine_at(&self, payloads: Vec<Vec<u8>>, median_time: u64) -> u32 {
+        self.chain
+            .lock()
+            .unwrap()
+            .mine_at(payloads, Some(median_time))
+    }
+
     /// Mine a block carrying `payloads` (possibly none) onto the best chain,
     /// returning its height.
     pub fn mine(&self, payloads: Vec<Vec<u8>>) -> u32 {
@@ -157,6 +190,18 @@ impl NullifierDa for MemoryDa {
     /// different chain, such as a restarted DA behind a persisted data
     /// directory, which grows only when the node itself publishes.
     const MAY_LAG: bool = false;
+
+    fn dates_blocks(&self) -> bool {
+        self.chain.lock().unwrap().dated
+    }
+
+    /// Known for a block on the best chain only.
+    async fn median_time_of(&self, hash: [u8; 32]) -> Result<Option<u64>, Infallible> {
+        let chain = self.chain.lock().unwrap();
+        Ok((chain.blocks.iter())
+            .find(|block| block.hash == hash)
+            .and_then(|block| block.median_time))
+    }
 
     /// Mined at once, so a retry never finds the publication on its way:
     /// every call mines a block, whatever its `generation`.

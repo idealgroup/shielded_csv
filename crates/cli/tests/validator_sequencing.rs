@@ -586,6 +586,7 @@ async fn unresolved_links_cannot_starve_another_transfer() {
                     txid: txid.clone(),
                     nullifiers: vec![transfer.nullifier.unwrap().to_string()],
                 }],
+                median_time: None,
             })
             .unwrap();
     }
@@ -1107,6 +1108,7 @@ async fn unresolvable_links_retry_slowly_across_reopen_and_recover_after_long_ou
                     nullifiers: vec!["22".repeat(32)],
                 },
             ],
+            median_time: None,
         })
         .unwrap();
     assert!(node.index.publication(&sent_key.0).is_none());
@@ -1185,6 +1187,7 @@ async fn unresolvable_links_retry_slowly_across_reopen_and_recover_after_long_ou
                 txid: txid.clone(),
                 nullifiers: vec![newer_key.to_string()],
             }],
+            median_time: None,
         })
         .unwrap();
     let before = node.link_queries.load(Ordering::SeqCst);
@@ -1218,6 +1221,7 @@ async fn unresolvable_links_retry_slowly_across_reopen_and_recover_after_long_ou
                 txid: old_txid.clone(),
                 nullifiers: vec![sent_key.to_string()],
             }],
+            median_time: None,
         })
         .unwrap();
     // The saturated retry is due six hours after the last failed lookup.

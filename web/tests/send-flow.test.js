@@ -1825,6 +1825,25 @@ test("Send: a restored withdrawal keeps its address and amount when the bridge c
   } finally { await app.close(); }
 });
 
+test("Send: no withdrawal starts outside the window the bridge or the Lightning payout service names", async () => {
+  let app = await harness({ start: { address: "bc1-target" }, withdrawals: { available: true, isAddress: async value => value === "bc1-target", status: async () => ({ ...bridge, opens: "2999-01-01" }) } });
+  try {
+    assert.match(app.host.textContent, /Withdrawals open 1 January 2999/);
+    assert.ok(!app.button("Slide to withdraw"), "nothing to confirm");
+  } finally { await app.close(); }
+  app = await harness({ start: { address: "lntbs1amountless" }, lightning: { available: true, terms: async () => ({ ...payoutTerms, opens: "1999-12-01", closes: "2000-01-01" }) } });
+  try {
+    assert.match(app.host.textContent, /Withdrawals closed on 1 January 2000/);
+    assert.ok(!app.button("Slide to withdraw"), "nothing to confirm");
+  } finally { await app.close(); }
+  // Within the window, as without one: the review as ever.
+  app = await harness({ start: { address: "bc1-target" }, withdrawals: { available: true, isAddress: async value => value === "bc1-target", status: async () => ({ ...bridge, opens: "2000-01-01", closes: "2999-12-31" }) } });
+  try {
+    assert.doesNotMatch(app.host.textContent, /Withdrawals (open|closed)/);
+    assert.ok(app.button("Slide to withdraw"));
+  } finally { await app.close(); }
+});
+
 test("Send: a background refusal before navigation keeps the payment on the pad without reporting Sent", async () => {
   const completion = deferred();
   let retryAccepted = false;

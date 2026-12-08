@@ -55,6 +55,17 @@ async fn caught_up<D: NullifierDa + Clone>(services: &Services<D>, da: &D) {
         .unwrap();
 }
 
+/// Wait up to five seconds for `done`, failing with `what`.
+async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("timed out waiting: {what}");
+}
+
 #[derive(Clone)]
 struct HighTipDa {
     height: u32,
@@ -1180,6 +1191,7 @@ async fn deferred_replay_reconciles_a_reorg_above_its_rewound_cursor() {
                     height: block.height,
                     block_hash: block.hash,
                     publications: block.publications(),
+                    median_time: None,
                 },
             )
             .await
@@ -1212,6 +1224,7 @@ async fn deferred_replay_reconciles_a_reorg_above_its_rewound_cursor() {
                         height: block.height,
                         block_hash: block.hash,
                         publications: block.publications(),
+                        median_time: None,
                     },
                 )
                 .await
@@ -1492,6 +1505,7 @@ async fn replay_reorg_before_explicit_origin(restart: bool) {
                 height: block.height,
                 block_hash: block.hash,
                 publications: block.publications(),
+                median_time: None,
             },
         )
         .await
@@ -1603,5 +1617,855 @@ fn version_six_replay_state_is_refused_without_changing_files() {
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(error.to_string().contains("consensus"), "{error}");
     assert_eq!(files(&dir), before);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A validator block held back for a missing predecessor holds the bridge's
+/// close unresolved, though the scan has reached the DA tip. Once the
+/// predecessor arrives and the held block is replayed, it is resolved, on
+/// this undated backend at a tip that includes it, and a completed proof of
+/// the coin it published is admitted.
+#[tokio::test]
+async fn a_deferred_validator_block_holds_the_closing_point_back() {
+    use crate::bridge::{Bridge, BridgeConfig};
+    use glass_core::claim::coin::{Coin, CoinHandoff};
+    use glass_core::claim::sigil::PublisherKey;
+    use glass_core::claim::withdrawal::{
+        BridgeKey, WithdrawalClaim, WithdrawalOpening, WithdrawalPolicy, WithdrawalWindow,
+    };
+    use glass_core::ledger::LedgerRef;
+    use glass_core::ledger::batch::Batch;
+    use glass_core::relations::Mock;
+    use glass_core::resource::id::IDSeed;
+    use glass_core::resource::value::Value;
+    use glass_core::testing::Ranges;
+    let da = MemoryDa::default();
+    let mut cfg = settings(0, None);
+    cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
+    cfg.validator_pubkey = Some(validator_key(5).public());
+    cfg.publisher_key = PublicKey(validator_key(5).public());
+    let window = cfg.consensus.uniqueness_window;
+    let mut source = Ledger::<Pruned>::new(LedgerConfig {
+        consensus: cfg.consensus,
+        validator: cfg.validator_pubkey,
+        ..LedgerConfig::new(8)
+    });
+    let receipts = PublisherKey::new(secp256k1::SecretKey::from_slice(&[9; 32]).unwrap());
+    let mut script = vec![0x00, 0x14];
+    script.extend_from_slice(&[1; 20]);
+    let opening = WithdrawalOpening::Onchain {
+        script,
+        salt: [1; 32],
+    };
+    let coin = Coin {
+        seed: [1; 32],
+        recipient: opening.commitment(),
+        amount: Value(5_000),
+        anchor: StateRoot::empty(),
+    };
+    let pending = glass_core::testing::pending_coins(
+        IDSeed([5; 32]),
+        &[coin],
+        window,
+        LedgerRef::genesis(),
+        &receipts,
+    )
+    .swap_remove(0);
+    let first = source
+        .sequence_block(&[sigil(2001)], &validator_key(5))
+        .unwrap();
+    let second = source
+        .sequence_block(&[sigil(2002)], &validator_key(5))
+        .unwrap();
+    let third = source
+        .sequence_block(&[pending.sigil], &validator_key(5))
+        .unwrap();
+    // The third block reaches DA before its predecessor.
+    da.mine(vec![Batch::encode_blocks(&[first])]);
+    da.mine(vec![Batch::encode_blocks(std::slice::from_ref(&third))]);
+    let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    caught_up(&services, &da).await;
+    {
+        let ledger = ledger(&services);
+        let ledger = ledger.lock().unwrap();
+        assert!(!ledger.missing_bootstrap_block());
+        assert!(ledger.holds_deferred_blocks(), "the third block waits");
+    }
+    let Some(WindowHandle::Pruned(vrpc)) = services.vrpc.clone() else {
+        panic!("the fixture serves a pruned vRPC");
+    };
+    // Withdrawals closed at the start of 2026, long due by the clock.
+    let bridge = Bridge::open(
+        BridgeConfig {
+            key: BridgeKey::new(secp256k1::SecretKey::from_slice(&[3; 32]).unwrap()),
+            receipt_key: receipts.public(),
+            depth: 1,
+            policy: WithdrawalPolicy::default(),
+            lightning: "http://127.0.0.1:8160".into(),
+        },
+        vrpc.clone(),
+        services.index.clone(),
+        None,
+    )
+    .await
+    .unwrap()
+    .with_window(WithdrawalWindow::parse(None, Some("2025-12-31")).unwrap());
+    assert_eq!(
+        bridge.closing_point().await,
+        Ok(None),
+        "a block is held back"
+    );
+
+    da.mine(vec![Batch::encode_blocks(&[second])]);
+    caught_up(&services, &da).await;
+    assert_eq!(root(&services), source.root());
+    assert!(!ledger(&services).lock().unwrap().holds_deferred_blocks());
+    assert_eq!(
+        bridge.closing_point().await,
+        Ok(Some(crate::bridge::ClosingPoint::Ordinal(third.ordinal))),
+        "the point includes the replayed block"
+    );
+    let proved = {
+        let vrpc = vrpc.lock().await;
+        let publication = vrpc.inclusion(pending.nullifier()).unwrap();
+        let chain = vrpc.chain(&StateRoot(pending.sigil.anchor), &publication.root);
+        pending
+            .clone()
+            .complete(
+                publication,
+                chain,
+                &Mock {
+                    uniqueness_window: window,
+                },
+            )
+            .unwrap()
+    };
+    let claim = WithdrawalClaim {
+        handoff: CoinHandoff::Coin(Box::new(proved)),
+        opening,
+    };
+    assert!(bridge.submit(claim).await.unwrap().new, "admitted");
+}
+
+/// The withdrawals bridge the closing-point tests below run over
+/// `services`' ledger and index, its window closed at the end of 2025 and
+/// its clock the system's, so the point is long due. Its receipt key is
+/// the one [`withdrawal_coin`] signs with.
+async fn closing_bridge<D: NullifierDa>(services: &Services<D>) -> crate::bridge::Bridge<Pruned> {
+    use crate::bridge::{Bridge, BridgeConfig};
+    use glass_core::claim::sigil::PublisherKey;
+    use glass_core::claim::withdrawal::{BridgeKey, WithdrawalPolicy, WithdrawalWindow};
+    let Some(WindowHandle::Pruned(vrpc)) = services.vrpc.clone() else {
+        panic!("the fixture serves a pruned vRPC");
+    };
+    let receipts = PublisherKey::new(secp256k1::SecretKey::from_slice(&[9; 32]).unwrap());
+    Bridge::open(
+        BridgeConfig {
+            key: BridgeKey::new(secp256k1::SecretKey::from_slice(&[3; 32]).unwrap()),
+            receipt_key: receipts.public(),
+            depth: 1,
+            policy: WithdrawalPolicy::default(),
+            lightning: "http://127.0.0.1:8160".into(),
+        },
+        vrpc,
+        services.index.clone(),
+        None,
+    )
+    .await
+    .unwrap()
+    .with_window(WithdrawalWindow::parse(None, Some("2025-12-31")).unwrap())
+}
+
+/// When [`closing_bridge`]'s point falls due: six hours into 2026 (UTC).
+fn closing_due() -> u64 {
+    u64::from(glass_core::date::parse_date("2026-01-01").unwrap()) * 86_400
+        + crate::bridge::CLAIM_GRACE_SECS
+}
+
+/// A claim of a withdrawal of 5,000 sats to a script of its own (`tag`),
+/// pending its sigil, anchored at genesis and receipted for
+/// [`closing_bridge`], with that sigil.
+fn withdrawal_coin(
+    tag: u8,
+) -> (
+    glass_core::claim::withdrawal::WithdrawalClaim,
+    glass_core::claim::sigil::Sigil,
+) {
+    use glass_core::claim::coin::{Coin, CoinHandoff};
+    use glass_core::claim::sigil::PublisherKey;
+    use glass_core::claim::withdrawal::{WithdrawalClaim, WithdrawalOpening};
+    use glass_core::ledger::LedgerRef;
+    use glass_core::resource::id::IDSeed;
+    use glass_core::resource::value::Value;
+    let receipts = PublisherKey::new(secp256k1::SecretKey::from_slice(&[9; 32]).unwrap());
+    let mut script = vec![0x00, 0x14];
+    script.extend_from_slice(&[tag; 20]);
+    let opening = WithdrawalOpening::Onchain {
+        script,
+        salt: [tag; 32],
+    };
+    let coin = Coin {
+        seed: [tag; 32],
+        recipient: opening.commitment(),
+        amount: Value(5_000),
+        anchor: StateRoot::empty(),
+    };
+    let pending = glass_core::testing::pending_coins(
+        IDSeed([tag; 32]),
+        &[coin],
+        Consensus::new(8, 8).uniqueness_window,
+        LedgerRef::genesis(),
+        &receipts,
+    )
+    .swap_remove(0);
+    let sigil = pending.sigil;
+    (
+        WithdrawalClaim {
+            handoff: CoinHandoff::Pending(Box::new(pending)),
+            opening,
+        },
+        sigil,
+    )
+}
+
+/// The ordinal of the ledger block that accepted `sigil`.
+async fn accepted_at<D: NullifierDa>(
+    services: &Services<D>,
+    sigil: &glass_core::claim::sigil::Sigil,
+) -> u64 {
+    let Some(WindowHandle::Pruned(vrpc)) = services.vrpc.clone() else {
+        panic!("the fixture serves a pruned vRPC");
+    };
+    let vrpc = vrpc.lock().await;
+    let root = vrpc.inclusion(sigil.nullifier()).unwrap().root;
+    let count = vrpc
+        .ledger()
+        .lock()
+        .unwrap()
+        .history_leaf_count_of(&root.digest());
+    count.unwrap() - 1
+}
+
+/// A DA backend that dates its blocks and is stuck in the past (a lagging
+/// replica) does not let the bridge resolve its close, though the scan has
+/// reached the tip that backend reports and the clock is long past the
+/// deadline: the tip's median time past is before it. Once a block dated
+/// at the deadline or later is scanned, the close is resolved, by carrier.
+#[tokio::test]
+async fn a_backend_dated_before_the_close_holds_the_closing_point_back() {
+    use crate::bridge::ClosingPoint;
+    let due = closing_due();
+    let da = MemoryDa::dated();
+    assert!(da.dates_blocks());
+    da.mine_at(vec![bundle(&[sigil(3001)])], due - 3_600);
+    let cfg = settings(0, None);
+    let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    caught_up(&services, &da).await;
+    let bridge = closing_bridge(&services).await;
+    assert_eq!(
+        bridge.closing_point().await,
+        Ok(None),
+        "the backend's tip is dated before the deadline"
+    );
+
+    // The backend catches up: a block dated at the deadline is scanned.
+    da.mine_at(vec![bundle(&[sigil(3002)])], due - 1);
+    da.mine_at(vec![bundle(&[sigil(3003)])], due);
+    caught_up(&services, &da).await;
+    assert_eq!(
+        bridge.closing_point().await,
+        Ok(Some(ClosingPoint::ByCarrier))
+    );
+}
+
+/// The judgement does not move with when the bridge resolves the close: a
+/// node down over the deadline scans, days later, a coin in a block dated
+/// before the deadline and one in a block dated at it, and more after. The
+/// first is admitted and the second refused, as if resolved on time.
+#[tokio::test]
+async fn a_late_pin_keeps_the_closing_point_at_the_deadline() {
+    use crate::bridge::SubmitError;
+    let due = closing_due();
+    let (early, early_sigil) = withdrawal_coin(1);
+    let (late, late_sigil) = withdrawal_coin(2);
+    let da = MemoryDa::dated();
+    da.mine_at(vec![bundle(&[early_sigil])], due - 600);
+    da.mine_at(vec![bundle(&[late_sigil])], due);
+    da.mine_at(vec![bundle(&[sigil(3101)])], due + 3 * 86_400);
+    let cfg = settings(0, None);
+    let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    caught_up(&services, &da).await;
+    let bridge = closing_bridge(&services).await;
+    assert!(accepted_at(&services, &late_sigil).await > accepted_at(&services, &early_sigil).await);
+    assert!(bridge.submit(early).await.unwrap().new, "admitted");
+    assert_eq!(
+        bridge.submit(late).await,
+        Err(SubmitError::PublishedAfterClose {
+            closes: "2025-12-31".into()
+        })
+    );
+}
+
+/// A DA reorganisation forgets what the scan learnt of the abandoned
+/// blocks: the old branch reached a block dated after the deadline, the
+/// new one, once rescanned, not yet, so the close is not resolved until it
+/// does; then a coin the new branch carries before the deadline is
+/// admitted, and one it carries after is refused.
+#[tokio::test]
+async fn a_reorganisation_around_the_deadline_puts_the_closing_point_off() {
+    use crate::bridge::SubmitError;
+    let due = closing_due();
+    let (first, first_sigil) = withdrawal_coin(1);
+    let (second, second_sigil) = withdrawal_coin(2);
+    let (late, late_sigil) = withdrawal_coin(3);
+    let da = MemoryDa::dated();
+    da.mine_at(vec![bundle(&[sigil(3201)])], due - 3_600);
+    da.mine_at(vec![], due + 60);
+    let cfg = settings(0, None);
+    let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    caught_up(&services, &da).await;
+    assert!(
+        services.index.caught_up_by(due),
+        "the old branch is late enough"
+    );
+
+    // The late block is replaced by one dated before the deadline.
+    da.reorg(0);
+    da.mine_at(vec![bundle(&[first_sigil])], due - 1_800);
+    caught_up(&services, &da).await;
+    let bridge = closing_bridge(&services).await;
+    assert_eq!(
+        bridge.closing_point().await,
+        Ok(None),
+        "the new branch is not yet dated late enough"
+    );
+    assert_eq!(
+        bridge.submit(first.clone()).await,
+        Err(SubmitError::ClosingPointPending {
+            closes: "2025-12-31".into()
+        })
+    );
+
+    // The new branch carries another coin before the deadline, then
+    // reaches it.
+    da.mine_at(vec![bundle(&[second_sigil])], due - 600);
+    da.mine_at(vec![bundle(&[late_sigil])], due + 30);
+    caught_up(&services, &da).await;
+    assert!(bridge.closing_point().await.unwrap().is_some());
+    assert!(bridge.submit(first).await.unwrap().new);
+    assert!(bridge.submit(second).await.unwrap().new);
+    assert_eq!(
+        bridge.submit(late).await,
+        Err(SubmitError::PublishedAfterClose {
+            closes: "2025-12-31".into()
+        })
+    );
+}
+
+/// Resolved before a reorganisation, the close is no single ledger point:
+/// a coin the replacement branch carries in a block dated before the
+/// deadline is admitted, though the ledger gives it a later ordinal than
+/// any block of the abandoned branch dated before it.
+#[tokio::test]
+async fn a_coin_moved_later_by_a_reorganisation_still_counts_by_its_carrier() {
+    let due = closing_due();
+    let (moved, moved_sigil) = withdrawal_coin(1);
+    let da = MemoryDa::dated();
+    da.mine_at(vec![bundle(&[sigil(3401)])], due - 3_600);
+    da.mine_at(vec![], due + 60);
+    let cfg = settings(0, None);
+    let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    caught_up(&services, &da).await;
+    let bridge = closing_bridge(&services).await;
+    assert!(
+        bridge.closing_point().await.unwrap().is_some(),
+        "resolved on the old branch"
+    );
+    let before = accepted_at(&services, &sigil(3401)).await;
+
+    // The empty late block is replaced by a branch carrying another block
+    // and then the coin before the deadline.
+    da.reorg(0);
+    da.mine_at(vec![bundle(&[sigil(3402)])], due - 1_800);
+    da.mine_at(vec![bundle(&[moved_sigil])], due - 1_200);
+    da.mine_at(vec![], due + 120);
+    caught_up(&services, &da).await;
+    assert!(accepted_at(&services, &moved_sigil).await > before + 1);
+    assert!(bridge.submit(moved).await.unwrap().new, "admitted");
+}
+
+/// Validator blocks can reach the DA chain out of order: here the
+/// validator's third block is carried before the deadline and its second,
+/// which it waits for, after. Each is judged by its own carrier: a coin in
+/// the third is admitted, one in the second refused, though its ordinal is
+/// lower.
+#[tokio::test]
+async fn out_of_order_validator_blocks_are_judged_by_their_own_carriers() {
+    use crate::bridge::SubmitError;
+    use glass_core::ledger::batch::Batch;
+    let due = closing_due();
+    let (late, late_sigil) = withdrawal_coin(1);
+    let (early, early_sigil) = withdrawal_coin(2);
+    let da = MemoryDa::dated();
+    let mut cfg = settings(0, None);
+    cfg.consensus = cfg.consensus.with_sequencing(Sequencing::Validator);
+    cfg.validator_pubkey = Some(validator_key(5).public());
+    cfg.publisher_key = PublicKey(validator_key(5).public());
+    let mut source = Ledger::<Pruned>::new(LedgerConfig {
+        consensus: cfg.consensus,
+        validator: cfg.validator_pubkey,
+        ..LedgerConfig::new(8)
+    });
+    let first = source
+        .sequence_block(&[sigil(3501)], &validator_key(5))
+        .unwrap();
+    let second = source
+        .sequence_block(&[late_sigil], &validator_key(5))
+        .unwrap();
+    let third = source
+        .sequence_block(&[early_sigil], &validator_key(5))
+        .unwrap();
+    assert!(second.ordinal < third.ordinal);
+    da.mine_at(vec![Batch::encode_blocks(&[first])], due - 3_600);
+    da.mine_at(vec![Batch::encode_blocks(&[third])], due - 600);
+    da.mine_at(vec![Batch::encode_blocks(&[second])], due + 60);
+    let services = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
+    start_scan(&services, &da).await.unwrap();
+    caught_up(&services, &da).await;
+    assert_eq!(root(&services), source.root());
+    assert!(!ledger(&services).lock().unwrap().holds_deferred_blocks());
+    let bridge = closing_bridge(&services).await;
+    assert!(bridge.submit(early).await.unwrap().new, "carried in time");
+    assert_eq!(
+        bridge.submit(late).await,
+        Err(SubmitError::PublishedAfterClose {
+            closes: "2025-12-31".into()
+        }),
+        "carried after the deadline"
+    );
+}
+
+/// A node restarted with its saved cursor already at the DA tip scans
+/// nothing, but dates that block again: the bridge resolves its close at
+/// once, and judges claims by the dates its index kept, rather than wait
+/// for a block.
+#[tokio::test]
+async fn a_restart_at_the_tip_recovers_the_closing_point_evidence() {
+    let dir = std::env::temp_dir().join(format!("glass-closing-restart-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let due = closing_due();
+    let (early, early_sigil) = withdrawal_coin(1);
+    let da = MemoryDa::dated();
+    da.mine_at(vec![bundle(&[early_sigil])], due - 600);
+    da.mine_at(vec![bundle(&[sigil(3301)])], due + 600);
+    let cfg = settings(0, Some(dir.clone()));
+    let initial = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
+    start_scan(&initial, &da).await.unwrap();
+    caught_up(&initial, &da).await;
+    ledger(&initial).lock().unwrap().checkpoint().unwrap();
+    drop(initial);
+
+    let resumed = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
+    start_scan(&resumed, &da).await.unwrap();
+    caught_up(&resumed, &da).await;
+    assert_eq!(resumed.committer.cursor().await.unwrap().height, 1);
+    let bridge = closing_bridge(&resumed).await;
+    assert!(bridge.closing_point().await.unwrap().is_some());
+    assert!(bridge.submit(early).await.unwrap().new);
+    drop(bridge);
+    drop(resumed);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A [`MemoryDa`] that dates its blocks, whose scanner cannot read the
+/// blocks at the heights in `bodiless` though their headers are served, as
+/// a backend that has a block's header but not yet its transactions.
+#[derive(Clone)]
+struct BodilessDa {
+    inner: MemoryDa,
+    bodiless: Arc<std::sync::Mutex<std::collections::HashSet<u32>>>,
+}
+struct BodilessScanner {
+    inner: MemoryScanner,
+    next: u32,
+    bodiless: Arc<std::sync::Mutex<std::collections::HashSet<u32>>>,
+}
+impl NullifierScanner for BodilessScanner {
+    type Error = &'static str;
+    type Block = MemoryBlock;
+    async fn next_block(&mut self) -> Result<MemoryBlock, Self::Error> {
+        loop {
+            if let Some(block) = self.try_next_block().await? {
+                return Ok(block);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    async fn try_next_block(&mut self) -> Result<Option<MemoryBlock>, Self::Error> {
+        if self.bodiless.lock().unwrap().contains(&self.next) {
+            return Err("simulated missing block body");
+        }
+        let block = self.inner.try_next_block().await.unwrap();
+        if block.is_some() {
+            self.next += 1;
+        }
+        Ok(block)
+    }
+}
+impl NullifierDa for BodilessDa {
+    type Error = &'static str;
+    type Handle = MemoryHandle;
+    type Scanner = BodilessScanner;
+    const MAY_LAG: bool = false;
+    fn dates_blocks(&self) -> bool {
+        self.inner.dates_blocks()
+    }
+    async fn median_time_of(&self, hash: [u8; 32]) -> Result<Option<u64>, Self::Error> {
+        Ok(self.inner.median_time_of(hash).await.unwrap())
+    }
+    async fn publish(&self, bytes: &[u8], generation: u64) -> Result<MemoryHandle, Self::Error> {
+        Ok(self.inner.publish(bytes, generation).await.unwrap())
+    }
+    async fn known(&self, handle: &MemoryHandle, data: &[u8]) -> Result<bool, Self::Error> {
+        Ok(self.inner.known(handle, data).await.unwrap())
+    }
+    async fn tip_height(&self) -> Result<Option<u32>, Self::Error> {
+        Ok(self.inner.tip_height().await.unwrap())
+    }
+    async fn block_hash(&self, height: u32) -> Result<Option<[u8; 32]>, Self::Error> {
+        Ok(self.inner.block_hash(height).await.unwrap())
+    }
+    fn scanner(&self, from: u32) -> Self::Scanner {
+        BodilessScanner {
+            inner: self.inner.scanner(from),
+            next: from,
+            bodiless: self.bodiless.clone(),
+        }
+    }
+}
+
+/// The saved cursor's block is dated after a restart by its header alone:
+/// a backend that serves that block's header but not its transactions
+/// still lets the bridge resolve its close at once.
+#[tokio::test]
+async fn a_restart_at_the_tip_dates_the_cursor_by_its_header() {
+    let dir = std::env::temp_dir().join(format!("glass-closing-header-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let due = closing_due();
+    let (early, early_sigil) = withdrawal_coin(1);
+    let da = BodilessDa {
+        inner: MemoryDa::dated(),
+        bodiless: Default::default(),
+    };
+    da.inner.mine_at(vec![bundle(&[early_sigil])], due - 600);
+    da.inner.mine_at(vec![bundle(&[sigil(3302)])], due + 600);
+    let cfg = settings(0, Some(dir.clone()));
+    let initial = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
+    start_scan(&initial, &da).await.unwrap();
+    caught_up(&initial, &da).await;
+    ledger(&initial).lock().unwrap().checkpoint().unwrap();
+    drop(initial);
+
+    // The cursor's block, dated after the deadline, has no body to read.
+    da.bodiless.lock().unwrap().insert(1);
+    let resumed = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
+    start_scan(&resumed, &da).await.unwrap();
+    caught_up(&resumed, &da).await;
+    assert_eq!(resumed.committer.cursor().await.unwrap().height, 1);
+    let bridge = closing_bridge(&resumed).await;
+    assert!(
+        bridge.closing_point().await.unwrap().is_some(),
+        "resolved by the cursor's header"
+    );
+    assert!(bridge.submit(early).await.unwrap().new);
+    drop(bridge);
+    drop(resumed);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An index an older node wrote holds no dates. A claim is never admitted
+/// by an undated carrier: after a restart the scan reads those blocks
+/// again and dates them, so a coin carried before the deadline is admitted
+/// and one carried after it refused, though the scan knows no block dated
+/// at the deadline below the late coin's.
+#[tokio::test]
+async fn an_undated_legacy_index_is_dated_before_claims_are_judged() {
+    use crate::bridge::SubmitError;
+    let dir = std::env::temp_dir().join(format!("glass-closing-legacy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let due = closing_due();
+    let (early, early_sigil) = withdrawal_coin(1);
+    let (late, late_sigil) = withdrawal_coin(2);
+    let da = MemoryDa::dated();
+    da.mine_at(vec![bundle(&[early_sigil])], due - 600);
+    da.mine_at(vec![bundle(&[late_sigil])], due + 10);
+    da.mine_at(vec![bundle(&[sigil(3601)])], due + 20);
+    let cfg = settings(0, Some(dir.clone()));
+    let initial = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
+    start_scan(&initial, &da).await.unwrap();
+    caught_up(&initial, &da).await;
+    ledger(&initial).lock().unwrap().checkpoint().unwrap();
+    drop(initial);
+    // As an older node wrote it: no dates.
+    let path = dir.join(crate::publications::INDEX_FILE);
+    let written = std::fs::read_to_string(&path).unwrap();
+    let legacy: String = written
+        .lines()
+        .map(|line| {
+            let mut entry: serde_json::Value = serde_json::from_str(line).unwrap();
+            entry.as_object_mut().unwrap().remove("median_time");
+            format!("{entry}\n")
+        })
+        .collect();
+    assert_ne!(legacy, written);
+    std::fs::write(&path, &legacy).unwrap();
+
+    let resumed = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
+    // The bridge asks for dated carriers ([`PublicationIndex::want_dates`]).
+    let bridge = closing_bridge(&resumed).await;
+    assert!(resumed.index.wants_dates());
+    start_scan(&resumed, &da).await.unwrap();
+    caught_up(&resumed, &da).await;
+    // Dated beside the scan ([`spawn_carrier_dating`]).
+    let dating = spawn_carrier_dating(resumed.index.clone(), da.clone());
+    eventually("the legacy carriers are dated", || {
+        resumed.index.undated_carriers().is_empty()
+    })
+    .await;
+    dating.await.unwrap();
+    assert!(dir.join(crate::publications::DATES_FILE).exists());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        legacy,
+        "the dates are kept beside the index, not in it"
+    );
+    assert!(bridge.submit(early).await.unwrap().new);
+    assert_eq!(
+        bridge.submit(late).await,
+        Err(SubmitError::PublishedAfterClose {
+            closes: "2025-12-31".into()
+        })
+    );
+    drop(bridge);
+    drop(resumed);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A [`MemoryDa`] that dates its blocks, whose header lookup fails for the
+/// block hashes in `failing` ([`NullifierDa::median_time_of`]), as a
+/// backend missing one historical block would.
+#[derive(Clone)]
+struct HeaderFailsDa {
+    inner: MemoryDa,
+    failing: Arc<std::sync::Mutex<std::collections::HashSet<[u8; 32]>>>,
+    /// Header lookups that never answer, counted as they are asked.
+    held: Arc<std::sync::Mutex<std::collections::HashSet<[u8; 32]>>>,
+    held_asked: Arc<AtomicUsize>,
+}
+impl NullifierDa for HeaderFailsDa {
+    type Error = &'static str;
+    type Handle = MemoryHandle;
+    type Scanner = FallibleScanner;
+    const MAY_LAG: bool = false;
+    fn dates_blocks(&self) -> bool {
+        self.inner.dates_blocks()
+    }
+    async fn median_time_of(&self, hash: [u8; 32]) -> Result<Option<u64>, Self::Error> {
+        if self.failing.lock().unwrap().contains(&hash) {
+            return Err("simulated missing block");
+        }
+        if self.held.lock().unwrap().contains(&hash) {
+            self.held_asked.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        }
+        Ok(self.inner.median_time_of(hash).await.unwrap())
+    }
+    async fn publish(&self, bytes: &[u8], generation: u64) -> Result<MemoryHandle, Self::Error> {
+        Ok(self.inner.publish(bytes, generation).await.unwrap())
+    }
+    async fn known(&self, handle: &MemoryHandle, data: &[u8]) -> Result<bool, Self::Error> {
+        Ok(self.inner.known(handle, data).await.unwrap())
+    }
+    async fn tip_height(&self) -> Result<Option<u32>, Self::Error> {
+        Ok(self.inner.tip_height().await.unwrap())
+    }
+    async fn block_hash(&self, height: u32) -> Result<Option<[u8; 32]>, Self::Error> {
+        Ok(self.inner.block_hash(height).await.unwrap())
+    }
+    fn scanner(&self, from: u32) -> Self::Scanner {
+        FallibleScanner(self.inner.scanner(from))
+    }
+}
+
+/// One legacy carrier the backend cannot date now does not hold up the
+/// others: they are dated by their headers and their coins admitted, while
+/// that one's claim is put off; once the backend serves it again it is
+/// dated too.
+#[tokio::test]
+async fn an_undatable_legacy_carrier_does_not_hold_up_the_others() {
+    use crate::bridge::SubmitError;
+    let dir = std::env::temp_dir().join(format!("glass-undatable-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let due = closing_due();
+    let coins: Vec<_> = (1..=3).map(withdrawal_coin).collect();
+    let da = HeaderFailsDa {
+        inner: MemoryDa::dated(),
+        failing: Default::default(),
+        held: Default::default(),
+        held_asked: Default::default(),
+    };
+    for (at, (_, sigil)) in coins.iter().enumerate() {
+        da.inner
+            .mine_at(vec![bundle(&[*sigil])], due - 600 + at as u64);
+    }
+    da.inner.mine_at(vec![], due + 20);
+    let cfg = settings(0, Some(dir.clone()));
+    let initial = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
+    start_scan(&initial, &da).await.unwrap();
+    caught_up(&initial, &da).await;
+    ledger(&initial).lock().unwrap().checkpoint().unwrap();
+    drop(initial);
+    let path = dir.join(crate::publications::INDEX_FILE);
+    let legacy: String = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut entry: serde_json::Value = serde_json::from_str(line).unwrap();
+            entry.as_object_mut().unwrap().remove("median_time");
+            format!("{entry}\n")
+        })
+        .collect();
+    std::fs::write(&path, legacy).unwrap();
+
+    let resumed = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
+    let bridge = closing_bridge(&resumed).await;
+    let undated = resumed.index.undated_carriers();
+    assert_eq!(undated.len(), 3);
+    // The block tried first, the newest coin's, cannot be read.
+    let (stuck_height, stuck_hash) = undated[2].clone();
+    da.failing
+        .lock()
+        .unwrap()
+        .insert(<[u8; 32] as hex::FromHex>::from_hex(&stuck_hash).unwrap());
+    start_scan(&resumed, &da).await.unwrap();
+    caught_up(&resumed, &da).await;
+    let dating = spawn_carrier_dating(resumed.index.clone(), da.clone());
+    let stuck = vec![(stuck_height, stuck_hash)];
+    eventually("the others are dated", || {
+        resumed.index.undated_carriers() == stuck
+    })
+    .await;
+    let [first, second, third] = <[_; 3]>::try_from(coins).ok().unwrap();
+    assert!(bridge.submit(first.0).await.unwrap().new);
+    assert!(bridge.submit(second.0).await.unwrap().new);
+    assert_eq!(
+        bridge.submit(third.0.clone()).await,
+        Err(SubmitError::PublicationUndated {
+            closes: "2025-12-31".into()
+        })
+    );
+
+    // The backend serves it again: dated at a later look.
+    da.failing.lock().unwrap().clear();
+    eventually("the last is dated", || {
+        resumed.index.undated_carriers().is_empty()
+    })
+    .await;
+    dating.await.unwrap();
+    assert!(bridge.submit(third.0).await.unwrap().new);
+    drop(bridge);
+    drop(resumed);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A historical header lookup the backend never answers holds up neither
+/// catch-up nor the live scan: dating undated carriers runs in a task of its
+/// own, so the scan still ingests new blocks and marks itself caught up,
+/// and the other carriers are dated meanwhile.
+#[tokio::test]
+async fn a_held_header_lookup_does_not_hold_up_the_scan() {
+    let dir = std::env::temp_dir().join(format!("glass-held-header-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let due = closing_due();
+    let da = HeaderFailsDa {
+        inner: MemoryDa::dated(),
+        failing: Default::default(),
+        held: Default::default(),
+        held_asked: Default::default(),
+    };
+    for n in 0..3u128 {
+        da.inner
+            .mine_at(vec![bundle(&[sigil(3700 + n)])], due - 600 + n as u64);
+    }
+    let cfg = settings(0, Some(dir.clone()));
+    let initial = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
+    start_scan(&initial, &da).await.unwrap();
+    caught_up(&initial, &da).await;
+    ledger(&initial).lock().unwrap().checkpoint().unwrap();
+    drop(initial);
+    let path = dir.join(crate::publications::INDEX_FILE);
+    let legacy: String = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut entry: serde_json::Value = serde_json::from_str(line).unwrap();
+            entry.as_object_mut().unwrap().remove("median_time");
+            format!("{entry}\n")
+        })
+        .collect();
+    std::fs::write(&path, legacy).unwrap();
+
+    let resumed = build_services(&cfg, da.clone(), &LedgerStart::Unguarded).unwrap();
+    let bridge = closing_bridge(&resumed).await;
+    let undated = resumed.index.undated_carriers();
+    assert_eq!(undated.len(), 3);
+    // The block tried first never answers.
+    let (held_height, held_hash) = undated[2].clone();
+    da.held
+        .lock()
+        .unwrap()
+        .insert(<[u8; 32] as hex::FromHex>::from_hex(&held_hash).unwrap());
+    start_scan(&resumed, &da).await.unwrap();
+    caught_up(&resumed, &da).await;
+    // As the node runs them ([`spawn_scan`]): the live scan, with the
+    // dating beside it.
+    let dating = spawn_carrier_dating(resumed.index.clone(), da.clone());
+    let scanning = tokio::spawn(scan(resumed.clone(), da.clone()));
+    eventually("the held lookup is asked", || {
+        da.held_asked.load(Ordering::SeqCst) > 0
+    })
+    .await;
+
+    // New blocks are ingested and the scan marks itself caught up while
+    // that lookup is still open.
+    let tip = da.inner.mine_at(vec![bundle(&[sigil(3710)])], due + 60);
+    let asked = due + 60;
+    for _ in 0..200 {
+        if resumed.committer.cursor().await.unwrap().height == tip {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(resumed.committer.cursor().await.unwrap().height, tip);
+    eventually("the scan marks itself caught up", || {
+        resumed.index.caught_up_by(asked)
+    })
+    .await;
+    // The others are dated meanwhile; the held one waits its turn.
+    eventually("the others are dated", || {
+        resumed.index.undated_carriers() == vec![(held_height, held_hash.clone())]
+    })
+    .await;
+    assert!(!dating.is_finished(), "still waiting on the held block");
+    scanning.abort();
+    dating.abort();
+    let _ = (scanning.await, dating.await);
+    drop(bridge);
+    drop(resumed);
     std::fs::remove_dir_all(dir).unwrap();
 }

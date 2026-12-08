@@ -187,6 +187,8 @@ struct BridgeSettings {
     gate: Option<crate::gate::GateConfig>,
     /// The Lightning payout service's URL, which the status names.
     lightning: String,
+    /// The days new withdrawals are taken on.
+    window: glass_core::claim::withdrawal::WithdrawalWindow,
 }
 
 struct PublisherSettings {
@@ -653,6 +655,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                 glass_core::service_url::MAX_SERVICE_URL_BYTES
             );
         }
+        let window = file.bridge.window()?;
         let gate = match &file.bridge.gate.issuer {
             Some(issuer) => {
                 let gate = &file.bridge.gate;
@@ -699,6 +702,7 @@ pub async fn run(opts: NodeArgs) -> anyhow::Result<()> {
                 .transpose()?,
             gate,
             lightning,
+            window,
         })
     } else {
         None
@@ -928,6 +932,7 @@ impl<D: NullifierDa> Clone for Committer<D> {
 /// trail, and where it accepted a sigil.
 trait ScanTrail: PublicationLedger {
     fn missing_bootstrap_block(&self) -> bool;
+    fn holds_deferred_blocks(&self) -> bool;
     fn first_signed_ordinal(&self) -> u64;
     fn trail(&self) -> Vec<Cursor>;
     fn has_checkpoint(&self) -> bool;
@@ -952,6 +957,9 @@ impl<I: SigilStore> ScanTrail for Ledger<I> {
 
     fn missing_bootstrap_block(&self) -> bool {
         self.missing_bootstrap_block()
+    }
+    fn holds_deferred_blocks(&self) -> bool {
+        Ledger::holds_deferred_blocks(self)
     }
     fn first_signed_ordinal(&self) -> u64 {
         Ledger::first_signed_ordinal(self)
@@ -1714,15 +1722,19 @@ async fn start_ledger<D: NullifierDa>(
 /// Finish historical replay through a fixed DA tip before enabling publishing
 /// or serving validator roots. The background scan starts from this checkpoint.
 async fn catch_up<D: NullifierDa + Clone>(services: &Services<D>, da: &D) -> anyhow::Result<()> {
-    let height = loop {
+    // Read before the tip: every block the DA chain carried then is at or
+    // below it.
+    let (height, asked) = loop {
+        let asked = unix_now();
         let tip = da
             .tip_height()
             .await
             .map_err(|e| anyhow::anyhow!("reading the DA tip: {e:?}"))?;
         if let Some(height) = tip {
-            break height;
+            break (height, asked);
         }
         if services.committer.cursor().await.is_none() {
+            services.index.mark_caught_up(asked);
             return Ok(());
         }
         if !D::MAY_LAG {
@@ -1746,7 +1758,227 @@ async fn catch_up<D: NullifierDa + Clone>(services: &Services<D>, da: &D) -> any
         da.clone(),
         Some(Cursor { height, block_hash }),
     )
-    .await
+    .await?;
+    mark_caught_up(services, asked).await;
+    Ok(())
+}
+
+/// Record that the history holds every block the DA chain carried at
+/// `asked`, unless scanned DA data is still held back (a future validator
+/// block waiting for its predecessor, or a replay of deferred data): the
+/// bridge resolves its withdrawal window's close only on this mark, and on
+/// a backend that dates its blocks only once a block scanned is dated late
+/// enough ([`PublicationIndex::caught_up_by`]).
+async fn mark_caught_up<D: NullifierDa>(services: &Services<D>, asked: u64) {
+    let held_back = services
+        .committer
+        .with_trail(|ledger| ledger.holds_deferred_blocks())
+        .await;
+    if !held_back {
+        services.index.mark_caught_up(asked);
+    }
+}
+
+/// Longest [`date_cursor`] waits for each of its two DA reads, the saved
+/// cursor's header and then the best chain's block at the cursor's height:
+/// it runs on the scan's own path, before the scan marks itself caught up
+/// or looks for the next block, so a backend slow to serve either must not
+/// hold up ledger ingestion. A date not learnt is tried again at the next
+/// look, and once the scan puts a block on the ledger that block's own
+/// date stands in for it.
+const CURSOR_DATING_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    Duration::from_secs(20)
+};
+
+/// Learn the median time past of `cursor`'s block, the last one on the
+/// ledger, if the backend dates its blocks and no scan this run has dated
+/// it: after a restart the scan may find the saved cursor already at the DA
+/// tip and scan nothing, and a bridge waiting for evidence that the ledger
+/// holds every block dated before its deadline
+/// ([`PublicationIndex::caught_up_by`]) would wait for the next block. Read
+/// from the block's header alone ([`NullifierDa::median_time_of`]), so a
+/// backend that serves headers but not yet that block's transactions still
+/// dates it.
+///
+/// The caller checked, just before, that the best chain's block at the
+/// cursor's height is the cursor's ([`NullifierDa::block_hash`]); the
+/// lookup is time in which the chain may move. So whenever a lookup was
+/// made, whatever it answered (a date, none, an error or no answer within
+/// [`CURSOR_DATING_TIMEOUT`]), that block is asked again after it, and
+/// the outcome says what was seen: a block of another hash there means the
+/// chain moved under the cursor ([`CursorDate::Moved`]), and a recheck
+/// that fails or times out leaves the caller's check unconfirmed
+/// ([`CursorDate::Unconfirmed`]). Either way the caller takes the path it
+/// would have taken had its own check not passed. The date is written only
+/// if the lookup gave one and the recheck found the cursor's block still
+/// there: a header lookup by hash also answers for a block off the best
+/// chain. A lookup that gave no date is reported and tried again at the
+/// next look. With no lookup made (a backend that does not date its
+/// blocks, or a block dated already) nothing is asked and the caller's
+/// check stands.
+///
+/// It stays on the scan's path, bounded, rather than in a task of its own:
+/// the date it gives is evidence about the branch the scan follows (the
+/// cursor's block is on the ledger), which only holds while no rewind has
+/// moved the cursor, and the scan is what orders the two.
+async fn date_cursor<D: NullifierDa>(services: &Services<D>, da: &D, cursor: Cursor) -> CursorDate {
+    if !da.dates_blocks() || services.index.dated_at(cursor.height) {
+        return CursorDate::Undated;
+    }
+    let lookup = tokio::time::timeout(CURSOR_DATING_TIMEOUT, da.median_time_of(cursor.block_hash));
+    let time = match lookup.await {
+        Ok(Ok(time)) => time,
+        Ok(Err(e)) => {
+            eprintln!("scan error (retrying): dating the last scanned DA block: {e:?}");
+            None
+        }
+        Err(_) => {
+            eprintln!("scan error (retrying): dating the last scanned DA block timed out");
+            None
+        }
+    };
+    let recheck = tokio::time::timeout(CURSOR_DATING_TIMEOUT, da.block_hash(cursor.height));
+    match recheck.await {
+        Ok(Ok(hash)) if hash == Some(cursor.block_hash) => match time {
+            Some(time) => {
+                services.index.scanned_median_time(cursor.height, time);
+                CursorDate::Dated
+            }
+            None => CursorDate::Undated,
+        },
+        Ok(Ok(_)) => CursorDate::Moved,
+        Ok(Err(e)) => {
+            eprintln!("scan error (retrying): rechecking the last scanned DA block: {e:?}");
+            CursorDate::Unconfirmed
+        }
+        Err(_) => {
+            eprintln!("scan error (retrying): rechecking the last scanned DA block timed out");
+            CursorDate::Unconfirmed
+        }
+    }
+}
+
+/// What [`date_cursor`] learnt about the saved cursor's block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CursorDate {
+    /// Dated, and still on the best chain once dated.
+    Dated,
+    /// Not dated this time: the backend does not date its blocks, the
+    /// block is dated already, or the lookup gave no date, failed or timed
+    /// out (tried again at the next look). The cursor's block, if a lookup
+    /// was made, was still on the best chain after it.
+    Undated,
+    /// The best chain's block at the cursor's height is no longer the
+    /// cursor's: the DA chain reorganised under it during the lookup.
+    Moved,
+    /// A lookup was made, and the recheck after it failed or timed out:
+    /// whether the cursor's block is still on the best chain is not known.
+    Unconfirmed,
+}
+
+/// Most undated index entries [`date_carriers`] tries to date in one look.
+const CARRIERS_DATED_PER_LOOK: usize = 16;
+
+/// How often [`spawn_carrier_dating`] looks for entries to date.
+const CARRIER_DATING_POLL: Duration = SCAN_POLL;
+
+/// Longest one header lookup of [`date_carriers`] is waited for before it
+/// goes to the back of the queue.
+const HEADER_LOOKUP_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(20)
+};
+
+/// Date, in a task of its own, the index entries left without a median
+/// time past ([`date_carriers`]), looking every [`CARRIER_DATING_POLL`]
+/// until none is left. Kept off the scan's path: a historical header
+/// lookup the backend is slow to answer holds up only this task, never
+/// ledger ingestion or the scan's catch-up mark. It shares nothing with the
+/// scan but the index, whose lock it never holds across an await, and it
+/// takes no rewind guard: a date is fixed by its block's hash, and the
+/// index dates an entry only if one of that height and hash is still
+/// indexed undated when the date is written ([`PublicationIndex::date_block`]),
+/// under the same lock a rewind takes.
+fn spawn_carrier_dating<D>(index: PublicationIndex, da: D) -> tokio::task::JoinHandle<()>
+where
+    D: NullifierDa + Send + Sync + 'static,
+{
+    tokio::spawn(async move {
+        let mut undated = None;
+        loop {
+            date_carriers(&index, &da, &mut undated).await;
+            if undated.as_ref().is_some_and(|left| left.is_empty()) {
+                return;
+            }
+            tokio::time::sleep(CARRIER_DATING_POLL).await;
+        }
+    })
+}
+
+/// Date the index entries left without a median time past (written by an
+/// older node, or recovered from a scan journal it wrote), on a backend
+/// that dates its blocks, once a bridge asks for dated carriers
+/// ([`PublicationIndex::want_dates`]): a bridge judging a claim after its
+/// withdrawal window's deadline never admits a coin by an undated carrier
+/// ([`PublicationIndex::carrier_time`]). `undated` holds those left, as
+/// [`PublicationIndex::undated_carriers`] listed them at the first look
+/// after the bridge asked. Each look up to [`CARRIERS_DATED_PER_LOOK`] are
+/// tried, each by its header's median time past
+/// ([`NullifierDa::median_time_of`]), and dated in the index, which keeps
+/// the date. Each is tried on its own: one the backend cannot date now (a
+/// failure, a block it does not know, or no answer within
+/// [`HEADER_LOOKUP_TIMEOUT`]) goes to the back of the queue, to be tried
+/// again at a later look, and the others go on being dated. One no longer
+/// undated in the index (rewound meanwhile) is dropped.
+async fn date_carriers<D: NullifierDa>(
+    index: &PublicationIndex,
+    da: &D,
+    undated: &mut Option<std::collections::VecDeque<(u32, String)>>,
+) {
+    if !da.dates_blocks() || !index.wants_dates() {
+        return;
+    }
+    let undated = undated.get_or_insert_with(|| index.undated_carriers().into());
+    for _ in 0..CARRIERS_DATED_PER_LOOK.min(undated.len()) {
+        let Some((height, hash)) = undated.pop_back() else {
+            return;
+        };
+        if !index.is_undated(height, &hash) {
+            continue;
+        }
+        let Ok(bytes) = <[u8; 32] as hex::FromHex>::from_hex(&hash) else {
+            continue;
+        };
+        match tokio::time::timeout(HEADER_LOOKUP_TIMEOUT, da.median_time_of(bytes)).await {
+            Ok(Ok(Some(time))) => {
+                if let Err(e) = index.date_block(height, &hash, time) {
+                    eprintln!("scan error (retrying): dating an indexed DA block: {e}");
+                    undated.push_front((height, hash));
+                }
+            }
+            Ok(Ok(None)) => undated.push_front((height, hash)),
+            Ok(Err(e)) => {
+                eprintln!("scan error (retrying): dating the indexed DA block at {height}: {e:?}");
+                undated.push_front((height, hash));
+            }
+            Err(_) => {
+                eprintln!(
+                    "scan error (retrying): dating the indexed DA block at {height} timed out"
+                );
+                undated.push_front((height, hash));
+            }
+        }
+    }
+}
+
+/// Unix seconds now, by the system's clock.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Scan the DA chain into the node's ledger, block by block, from after the
@@ -1778,6 +2010,12 @@ async fn scan_loop<D: NullifierDa>(
     if replay.is_some() {
         restore_replay_trail(&services, &da).await?;
     }
+    // The bridge waits for this scan before it resolves a window's close
+    // ([`PublicationIndex::caught_up_by`]), and on a backend that dates its
+    // blocks for one dated late enough; there entries left undated are
+    // dated by a task of their own, if a bridge asks
+    // ([`spawn_carrier_dating`]).
+    services.index.track_scan(da.dates_blocks());
     let mut scanner = da.scanner(match (replay, services.committer.cursor().await) {
         (Some(from), _) => from,
         (None, Some(last)) => last
@@ -1818,6 +2056,24 @@ async fn scan_loop<D: NullifierDa>(
                     .map_err(|e| anyhow::anyhow!("checking the saved DA cursor: {e:?}"))?
             };
             if current == Some(cursor.block_hash) {
+                // Nothing was scanned: the cursor's block, on the chain as
+                // just checked, is the evidence of how far it reaches. If
+                // the chain moved under it during the lookup, look again
+                // from the top, as if the check above had seen the move:
+                // the startup tip's check refuses a changed tip, and a
+                // cursor past that tip is handled as a reorganisation by
+                // the scan below. If the recheck after the lookup could
+                // not tell, look again too, after a pause: the checks
+                // above ask again, and a DA error there refuses the start.
+                // Dated first, so a move leaves no checkpoint behind.
+                match date_cursor(&services, &da, cursor).await {
+                    CursorDate::Moved => continue,
+                    CursorDate::Unconfirmed => {
+                        tokio::time::sleep(SCAN_POLL).await;
+                        continue;
+                    }
+                    CursorDate::Dated | CursorDate::Undated => {}
+                }
                 services
                     .committer
                     .with_trail(|ledger| ledger.checkpoint())
@@ -1827,6 +2083,8 @@ async fn scan_loop<D: NullifierDa>(
                 return Ok(());
             }
         }
+        // Read before asking: a block the DA chain carried then is returned.
+        let asked = unix_now();
         let block = match scanner.try_next_block().await {
             Ok(block) => block,
             Err(e) => {
@@ -1923,6 +2181,26 @@ async fn scan_loop<D: NullifierDa>(
             continue;
         }
         let Some(block) = block else {
+            // At the tip as it stood when asked, unless scanned data is
+            // still held back (this includes a missing first validator block).
+            // The last block scanned, on the chain as just checked, is dated
+            // first if no scan this run has dated it (one saved before a
+            // restart). If the chain moved under it meanwhile, this look
+            // is not caught up: the next one finds the move and runs the
+            // reorganisation handling above. If the recheck after the
+            // lookup could not tell, this look is not caught up either:
+            // the next one, after a pause, asks again.
+            if let Some(last) = last {
+                match date_cursor(&services, &da, last).await {
+                    CursorDate::Moved => continue,
+                    CursorDate::Unconfirmed => {
+                        tokio::time::sleep(SCAN_POLL).await;
+                        continue;
+                    }
+                    CursorDate::Dated | CursorDate::Undated => {}
+                }
+            }
+            mark_caught_up(&services, asked).await;
             check_bootstrap_gap(&services).await?;
             tokio::time::sleep(SCAN_POLL).await;
             continue;
@@ -1931,9 +2209,13 @@ async fn scan_loop<D: NullifierDa>(
             height: block.height(),
             block_hash: block.hash(),
             publications: block.publications(),
+            median_time: block.median_time(),
         };
         if let Err(e) = commit_scanned(&services, &pending).await {
             die(e);
+        }
+        if let Some(time) = pending.median_time {
+            services.index.scanned_median_time(pending.height, time);
         }
         if let Some(from) = reconcile_replay_chain(&services, &da).await? {
             scanner = da.scanner(from);
@@ -2106,7 +2388,7 @@ async fn index_scanned<D: NullifierDa>(
     services: &Services<D>,
     pending: &PendingScan,
 ) -> std::io::Result<()> {
-    let indexed = services
+    let mut indexed = services
         .committer
         .with_trail(|ledger| {
             PublishedBlock::scanned(
@@ -2120,6 +2402,9 @@ async fn index_scanned<D: NullifierDa>(
             )
         })
         .await;
+    for block in &mut indexed {
+        block.median_time = pending.median_time;
+    }
     // Each record is appended and synced under the index's lock.
     in_place(|| {
         for indexed in indexed {
@@ -2151,14 +2436,17 @@ async fn commit_scanned<D: NullifierDa>(
 
 /// Run [`scan`] in the background; the node stops if it gives up, with the
 /// status of a data directory that cannot be resumed ([`EXIT_STALE_DATA`]).
+/// Index entries left undated are dated beside it
+/// ([`spawn_carrier_dating`]).
 fn spawn_scan<D>(services: Services<D>, da: D)
 where
-    D: NullifierDa + Send + Sync + 'static,
+    D: NullifierDa + Clone + Send + Sync + 'static,
     D::Handle: Send + Sync,
     D::Error: Send,
     D::Scanner: Send,
     <D::Scanner as NullifierScanner>::Block: Send,
 {
+    spawn_carrier_dating(services.index.clone(), da.clone());
     tokio::spawn(async move {
         let e = scan(services, da).await;
         eprintln!("fatal: {e}");
@@ -2557,11 +2845,20 @@ where
             }
             _ => None,
         };
+        if let Some(opens) = cfg.window.opens() {
+            println!("bridge: new withdrawals are taken from {opens} (UTC)");
+        }
+        if let Some(closes) = cfg.window.closes() {
+            println!("bridge: new withdrawals are taken until the end of {closes} (UTC)");
+        }
+        let window = cfg.window;
         fn paying<S: glass_core::ledger::SigilStore>(
             bridge: Bridge<S>,
             payer: Option<Payer>,
             gate: Option<crate::gate::Gate>,
+            window: glass_core::claim::withdrawal::WithdrawalWindow,
         ) -> std::io::Result<Arc<Bridge<S>>> {
+            let bridge = bridge.with_window(window);
             let bridge = match payer {
                 Some(payer) => bridge.with_payer(payer)?,
                 None => bridge,
@@ -2587,6 +2884,7 @@ where
                     )?,
                     payer,
                     gate,
+                    window,
                 )?;
                 bridge::spawn_settler(bridge.clone());
                 set.spawn(async move { bridge::serve(bridge, &addr).await });
@@ -2606,6 +2904,7 @@ where
                     )?,
                     payer,
                     gate,
+                    window,
                 )?;
                 bridge::spawn_settler(bridge.clone());
                 set.spawn(async move { bridge::serve(bridge, &addr).await });
@@ -3805,7 +4104,21 @@ payout_secret = "{}"
         consensus: Consensus,
         validator: Option<secp256k1::XOnlyPublicKey>,
     ) -> Services<MemoryDa> {
-        let settings = Settings {
+        let settings = vrpc_only_settings(consensus, validator);
+        let services = build_services(&settings, da.clone(), &LedgerStart::Unguarded).unwrap();
+        start_scan(&services, da).await.unwrap();
+        catch_up(&services, da).await.unwrap();
+        tokio::spawn(scan(services.clone(), da.clone()));
+        services
+    }
+
+    /// The settings of a vRPC-only node, kept in memory, under `consensus`,
+    /// pinning `validator`.
+    fn vrpc_only_settings(
+        consensus: Consensus,
+        validator: Option<secp256k1::XOnlyPublicKey>,
+    ) -> Settings {
+        Settings {
             da: "memory".into(),
             consensus,
             publisher_key: test_publisher().public(),
@@ -3830,12 +4143,176 @@ payout_secret = "{}"
             explorer: None,
             bridge: None,
             bitcoind: crate::da::network::RpcConfig::new("http://127.0.0.1:18443"),
-        };
+        }
+    }
+
+    /// How [`ReorgingHeaderDa`]'s next header lookup behaves.
+    const DISARMED: u8 = 0;
+    /// Reorganise the chain, then answer with the old block's date.
+    const REORG_DATED: u8 = 1;
+    /// Reorganise the chain, then answer that the old block has no date.
+    const REORG_UNDATED: u8 = 2;
+    /// Reorganise the chain, then fail.
+    const REORG_FAILS: u8 = 3;
+    /// Leave the chain alone and answer with a date, but fail the next
+    /// best-chain lookup (the recheck after it).
+    const RECHECK_FAILS: u8 = 4;
+
+    /// A dated DA backend whose header lookup, once armed, may reorganise
+    /// the chain under the block it was asked about (that block's height
+    /// then carries another block) and answers as its mode says. Unarmed,
+    /// it answers that the block has no date.
+    #[derive(Clone)]
+    struct ReorgingHeaderDa {
+        inner: MemoryDa,
+        mode: Arc<std::sync::atomic::AtomicU8>,
+        fail_block_hash: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl ReorgingHeaderDa {
+        fn new() -> Self {
+            Self {
+                inner: MemoryDa::default(),
+                mode: Arc::new(DISARMED.into()),
+                fail_block_hash: Arc::new(false.into()),
+            }
+        }
+    }
+    /// [`ReorgingHeaderDa`]'s scanner: a [`MemoryDa`] scanner under its
+    /// error type.
+    struct ReorgingHeaderScanner(crate::da::memory::MemoryScanner);
+    impl NullifierScanner for ReorgingHeaderScanner {
+        type Error = &'static str;
+        type Block = crate::da::memory::MemoryBlock;
+        async fn next_block(&mut self) -> Result<Self::Block, Self::Error> {
+            Ok(self.0.next_block().await.unwrap())
+        }
+        async fn try_next_block(&mut self) -> Result<Option<Self::Block>, Self::Error> {
+            Ok(self.0.try_next_block().await.unwrap())
+        }
+    }
+    impl NullifierDa for ReorgingHeaderDa {
+        type Error = &'static str;
+        type Handle = crate::da::memory::MemoryHandle;
+        type Scanner = ReorgingHeaderScanner;
+        const MAY_LAG: bool = false;
+        fn dates_blocks(&self) -> bool {
+            true
+        }
+        async fn median_time_of(&self, hash: [u8; 32]) -> Result<Option<u64>, Self::Error> {
+            let mode = self
+                .mode
+                .swap(DISARMED, std::sync::atomic::Ordering::SeqCst);
+            if mode == DISARMED {
+                return Ok(None);
+            }
+            if mode == RECHECK_FAILS {
+                self.fail_block_hash
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return Ok(Some(1_000));
+            }
+            let tip = self.tip_height().await?.expect("a scanned chain");
+            assert_eq!(self.block_hash(tip).await?, Some(hash));
+            self.inner.reorg(tip - 1);
+            self.inner.mine(vec![]);
+            match mode {
+                REORG_DATED => Ok(Some(1_000)),
+                REORG_UNDATED => Ok(None),
+                _ => Err("header lookup failed"),
+            }
+        }
+        async fn publish(&self, data: &[u8], generation: u64) -> Result<Self::Handle, Self::Error> {
+            Ok(self.inner.publish(data, generation).await.unwrap())
+        }
+        async fn known(&self, handle: &Self::Handle, data: &[u8]) -> Result<bool, Self::Error> {
+            Ok(self.inner.known(handle, data).await.unwrap())
+        }
+        async fn tip_height(&self) -> Result<Option<u32>, Self::Error> {
+            Ok(self.inner.tip_height().await.unwrap())
+        }
+        async fn block_hash(&self, height: u32) -> Result<Option<[u8; 32]>, Self::Error> {
+            if self
+                .fail_block_hash
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("best-chain lookup failed");
+            }
+            Ok(self.inner.block_hash(height).await.unwrap())
+        }
+        fn scanner(&self, from: u32) -> Self::Scanner {
+            ReorgingHeaderScanner(self.inner.scanner(from))
+        }
+    }
+
+    /// A node over [`ReorgingHeaderDa`] whose first start scanned a chain
+    /// of three undated blocks, so a restart finds its cursor at the tip.
+    async fn restarted_at_the_tip() -> (ReorgingHeaderDa, Services<ReorgingHeaderDa>) {
+        let da = ReorgingHeaderDa::new();
+        for _ in 0..3 {
+            da.inner.mine(vec![]);
+        }
+        let settings = vrpc_only_settings(Consensus::new(100, 200), None);
         let services = build_services(&settings, da.clone(), &LedgerStart::Unguarded).unwrap();
-        start_scan(&services, da).await.unwrap();
-        catch_up(&services, da).await.unwrap();
-        tokio::spawn(scan(services.clone(), da.clone()));
-        services
+        start_scan(&services, &da).await.unwrap();
+        // The first start scans the chain; its blocks carry no dates.
+        catch_up(&services, &da).await.unwrap();
+        let cursor = services.committer.cursor().await.unwrap();
+        assert_eq!(cursor.height, 2);
+        assert!(!services.index.dated_at(2));
+        (da, services)
+    }
+
+    /// The next start of [`restarted_at_the_tip`]'s node finds the cursor
+    /// at the tip and looks up its date, during which the chain moves and
+    /// the lookup answers as `mode` says: whatever the answer, catch-up
+    /// takes the path a change seen a moment earlier takes, and refuses to
+    /// start on the changed tip.
+    async fn refuses_a_reorg_during_the_startup_cursor_lookup(mode: u8) {
+        let (da, services) = restarted_at_the_tip().await;
+        da.mode.store(mode, std::sync::atomic::Ordering::SeqCst);
+        let error = catch_up(&services, &da).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the DA chain changed during initial catch-up"),
+            "{error:#}"
+        );
+        assert_eq!(da.mode.load(std::sync::atomic::Ordering::SeqCst), DISARMED);
+        assert!(!services.index.dated_at(2));
+    }
+
+    /// A restart whose saved cursor is the DA tip dates it by its header
+    /// alone; a reorganisation under the cursor during that lookup is not
+    /// caught up.
+    #[tokio::test]
+    async fn a_reorg_during_the_startup_cursor_lookup_refuses_catch_up() {
+        refuses_a_reorg_during_the_startup_cursor_lookup(REORG_DATED).await;
+    }
+
+    /// A lookup that answers no date for the old block still leaves time
+    /// for the chain to move: the start is refused all the same.
+    #[tokio::test]
+    async fn a_reorg_during_an_undated_startup_cursor_lookup_refuses_catch_up() {
+        refuses_a_reorg_during_the_startup_cursor_lookup(REORG_UNDATED).await;
+    }
+
+    /// So does a lookup that fails.
+    #[tokio::test]
+    async fn a_reorg_during_a_failed_startup_cursor_lookup_refuses_catch_up() {
+        refuses_a_reorg_during_the_startup_cursor_lookup(REORG_FAILS).await;
+    }
+
+    /// A recheck after the lookup that fails leaves the start unconfirmed,
+    /// not refused: catch-up asks again and, the chain unchanged, starts,
+    /// without the date the unconfirmed lookup gave.
+    #[tokio::test]
+    async fn a_failed_recheck_after_the_startup_cursor_lookup_asks_again() {
+        let (da, services) = restarted_at_the_tip().await;
+        da.mode
+            .store(RECHECK_FAILS, std::sync::atomic::Ordering::SeqCst);
+        catch_up(&services, &da).await.unwrap();
+        assert_eq!(da.mode.load(std::sync::atomic::Ordering::SeqCst), DISARMED);
+        assert!(!da.fail_block_hash.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!services.index.dated_at(2));
     }
 
     fn root(services: &Services<MemoryDa>) -> StateRoot {

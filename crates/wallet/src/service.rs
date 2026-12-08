@@ -815,6 +815,14 @@ pub type Listener = Box<dyn Fn(&Event) + Send + Sync>;
 #[cfg(target_arch = "wasm32")]
 pub type Listener = Box<dyn Fn(&Event)>;
 
+/// Told of each coin received, by its seed ([`Transfer::coin`]), once it
+/// is verified and before the wallet first saves it
+/// ([`WalletService::before_receipt_saved`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub type ReceiptHook = Box<dyn Fn(&[u8; 32]) -> Result<(), StorageError> + Send + Sync>;
+#[cfg(target_arch = "wasm32")]
+pub type ReceiptHook = Box<dyn Fn(&[u8; 32]) -> Result<(), StorageError>>;
+
 /// Unix seconds now, from the platform.
 #[cfg(not(target_arch = "wasm32"))]
 pub type Clock = Box<dyn Fn() -> u64 + Send + Sync>;
@@ -888,6 +896,10 @@ pub enum Error {
     /// The bridge said it would not admit a coin with the withdrawal token
     /// given, with its reason. Raised before any coin is made.
     TokenRefused(String),
+    /// New withdrawals are not taken today: the bridge's or the Lightning
+    /// payout service's withdrawal window has not opened or has closed.
+    /// Raised before any coin is made.
+    WithdrawalsShut(glass_core::claim::withdrawal::WindowShut),
     /// The bridge answered with another claim's key.
     WrongClaim,
     /// The reported payout does not match the withdrawal's key, script or value.
@@ -1209,6 +1221,7 @@ impl std::fmt::Display for Error {
                 f,
                 "the bridge will not take this withdrawal token ({reason}); no coin was made"
             ),
+            Error::WithdrawalsShut(shut) => write!(f, "{shut}; no coin was made"),
             Error::BadAcknowledgement => write!(
                 f,
                 "the bridge's acknowledgement does not verify under the bridge key this withdrawal was made for"
@@ -1588,6 +1601,8 @@ pub struct WalletService<P: AccountProver = Mock> {
     /// What receiving remembers of the proofs it has checked.
     proofs_seen: ProofsSeen<P>,
     listeners: Vec<Listener>,
+    /// [`Self::before_receipt_saved`].
+    receipt_hook: Option<ReceiptHook>,
     /// The courier entries dealt with or listed this session, skipped by
     /// later pulls: by courier, mailbox index and entry. An entry is named
     /// by its envelope's digest, so the same envelope held at two couriers
@@ -2319,6 +2334,7 @@ impl<P: AccountProver> WalletService<P> {
             courier_skew: Arc::default(),
             proofs_seen: ProofsSeen::default(),
             listeners: Vec::new(),
+            receipt_hook: None,
             seen: HashSet::new(),
             unconfirmed_contact_saves: HashSet::new(),
             unconfirmed_loaded_rotations: HashSet::new(),
@@ -2372,6 +2388,26 @@ impl<P: AccountProver> WalletService<P> {
     /// moves. Listeners run synchronously, after the wallet is persisted.
     pub fn subscribe(&mut self, listener: Listener) {
         self.listeners.push(listener);
+    }
+
+    /// Have `hook` told of each coin received, by its seed, as soon as it
+    /// is verified, before the wallet waits on any service for it (such as
+    /// the lookup of the transaction that carried the sender's sigil) and
+    /// before it saves it: a pending coin newly kept (or given its note),
+    /// or a coin credited whole. Unlike a listener it
+    /// runs before the save, so what it records durably is never later
+    /// than the coin; a coin whose save then fails it has been told of all
+    /// the same. If it fails the coin is not taken, and the receipt fails
+    /// with its error, to be made again.
+    pub fn before_receipt_saved(&mut self, hook: ReceiptHook) {
+        self.receipt_hook = Some(hook);
+    }
+
+    fn receipt_noted(&self, coin: &[u8; 32]) -> Result<(), Error> {
+        match &self.receipt_hook {
+            Some(hook) => hook(coin).map_err(Error::Storage),
+            None => Ok(()),
+        }
     }
 
     fn emit(&self, event: Event) {
@@ -4628,6 +4664,15 @@ impl<P: AccountProver> WalletService<P> {
                 "the Lightning payout service is paused: {paused}"
             )));
         }
+        // A coin it receives outside its withdrawal window only comes back.
+        let window = terms.window().map_err(|e| {
+            Error::Lightning(format!(
+                "the Lightning payout service names no readable withdrawal window: {e}"
+            ))
+        })?;
+        if let Some(now) = self.now() {
+            window.check(now).map_err(Error::WithdrawalsShut)?;
+        }
         let network = terms.network().ok_or_else(|| {
             Error::Lightning("the Lightning payout service pays on an unknown network".into())
         })?;
@@ -5240,6 +5285,11 @@ impl<P: AccountProver> WalletService<P> {
             .policy
             .check(opening.onchain_script(), amount)
             .map_err(Error::Policy)?;
+        // A coin made outside the bridge's window is spent and its claim
+        // refused. Judged by this wallet's clock: the bridge's decides.
+        if let Some(now) = self.now() {
+            status.window.check(now).map_err(Error::WithdrawalsShut)?;
+        }
         if status.gate.is_some() {
             // A coin made with a token the bridge will not take is spent
             // and cannot be claimed, so the bridge is asked first. Its yes
@@ -8300,7 +8350,11 @@ impl<P: AccountProver> WalletService<P> {
             note.clone(),
             noted_at,
         ) {
-            Ok(_) => {
+            Ok(kept) => {
+                if kept && let Err(e) = self.receipt_noted(&pending.coin.coin.seed) {
+                    self.wallet = before;
+                    return Err(e);
+                }
                 // An earlier save may have failed after changing in-memory
                 // state. Confirm durability even when the coin was already kept.
                 self.persist_or_restore(before).await?;
@@ -8978,6 +9032,11 @@ impl<P: AccountProver> WalletService<P> {
                     self.proofs_seen.verify_failed(hash);
                 }
             })?;
+        // Told as soon as the coin is verified, before anything here waits
+        // on a service (the transaction link below), so the time the hook
+        // records is when the coin was verified, not after the lookup. The
+        // caller puts the wallet back on an error.
+        self.receipt_noted(&proof.coin.seed)?;
         let now = self.now();
         let id = self.wallet.last_transfer().expect("just received").id;
         self.wallet.stamp_transfer(id, now);

@@ -122,6 +122,15 @@ pub struct PublishedBlock {
     /// some accepted sigils. Old index entries do not establish completeness.
     #[serde(default)]
     pub complete: bool,
+    /// The DA block's median time past, in Unix seconds, on a backend that
+    /// dates its blocks ([`crate::da::ScannedBlock::median_time`]): what a
+    /// bridge judges a claim after its withdrawal window closed by
+    /// ([`PublicationIndex::carrier_time`]). Absent on an undated backend,
+    /// and from entries an older node wrote until the scan dates them
+    /// ([`PublicationIndex::date_block`]). An older binary, which has no
+    /// such field and does not deny unknown ones, skips it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_time: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +234,7 @@ impl PublishedBlock {
                             root,
                             txs: Vec::new(),
                             complete: false,
+                            median_time: None,
                         });
                         blocks.len() - 1
                     }
@@ -300,6 +310,27 @@ enum IndexRecord {
     },
 }
 
+/// Basename of the JSON-lines file, beside [`INDEX_FILE`], that keeps the
+/// dates the scan learnt after their index entries were written undated
+/// ([`PublicationIndex::date_block`]). Kept apart from the index so the
+/// index stays readable by an older binary (one a failed upgrade rolls
+/// back to), which ignores this file; an index entry's own optional
+/// `median_time` is a field such a binary skips. Created by the first
+/// date, so a node with nothing to date has none.
+pub const DATES_FILE: &str = "publication-dates.jsonl";
+
+/// A line of [`DATES_FILE`]: the median time past of the DA block at
+/// `height` with hash `block_hash` (as index entries name it). A block's
+/// median time past is fixed by its hash, so a date holds whatever the
+/// index has rewound and scanned again since: the file only grows, and an
+/// entry of that block, indexed again undated, takes it.
+#[derive(Serialize, Deserialize)]
+struct BlockDate {
+    height: u32,
+    block_hash: String,
+    median_time: u64,
+}
+
 fn rewind_height<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<u32>, D::Error> {
     Option::<u32>::deserialize(value)
 }
@@ -333,15 +364,167 @@ struct Inner {
     /// `landed[i]` is number `i + 1`. Kept as blocks are inserted, so a
     /// listing reads only its page.
     landed: Vec<usize>,
-    file: Option<File>,
+    file: Option<LineLog>,
+    /// Block hash → median time past, from [`DATES_FILE`]: what an entry
+    /// indexed undated is dated by ([`Inner::insert`]).
+    dates: HashMap<String, u64>,
+    /// Where [`DATES_FILE`] lives, for a persisted index.
+    dir: Option<PathBuf>,
+    /// [`DATES_FILE`], once opened for appending.
+    dates_file: Option<LineLog>,
+}
+
+/// An append-only JSON-lines file of which only whole, synced lines count.
+///
+/// A write can fail after putting part of its line in the file (a full
+/// disk, an I/O error), and a sync after the whole of it. The caller then
+/// takes the line as not written, and may append it again: written after
+/// the fragment, it would join it on one line that no load parses, and a
+/// line that is not the file's last is corruption, not a torn write
+/// ([`PublicationIndex::open`], [`read_dates`]). So the file is cut back
+/// to the end of its last committed line before the next line goes in,
+/// right after the failure and, if that cut fails too, before the next
+/// append; until the cut is made nothing more is appended. The file is
+/// opened to append, so each write lands at its end, wherever that is.
+struct LineLog {
+    file: File,
+    /// The length of the file through its last line written and synced.
+    committed: u64,
+    /// A failed append may have left bytes past [`Self::committed`].
+    dirty: bool,
+    /// Bytes of the next line after which its write fails, for tests.
+    #[cfg(test)]
+    fail_after: Option<usize>,
+}
+
+impl LineLog {
+    /// `file`, opened to append, holding only whole lines.
+    fn new(file: File) -> io::Result<Self> {
+        Ok(Self {
+            committed: file.metadata()?.len(),
+            file,
+            dirty: false,
+            #[cfg(test)]
+            fail_after: None,
+        })
+    }
+
+    /// Append `line` (ending in a newline) and sync it; on failure cut the
+    /// file back to its last committed line.
+    fn append(&mut self, line: &[u8]) -> io::Result<()> {
+        if self.dirty {
+            self.file.set_len(self.committed)?;
+            self.file.sync_data()?;
+            self.dirty = false;
+        }
+        match self.write(line).and_then(|()| self.file.sync_data()) {
+            Ok(()) => {
+                self.committed += line.len() as u64;
+                Ok(())
+            }
+            Err(error) => {
+                self.dirty = true;
+                if self
+                    .file
+                    .set_len(self.committed)
+                    .and_then(|()| self.file.sync_data())
+                    .is_ok()
+                {
+                    self.dirty = false;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn write(&mut self, line: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(after) = self.fail_after.take() {
+            self.file.write_all(&line[..after.min(line.len())])?;
+            return Err(io::Error::other("simulated failure mid-line"));
+        }
+        self.file.write_all(line)
+    }
 }
 
 /// A shared, cloneable index handle.
 ///
-/// It also carries the scan's rewind guard ([`PublicationIndex::hold_rewinds`]),
+/// It also carries the scan's rewind guard ([`PublicationIndex::hold_rewinds`])
+/// and how far the scan has caught up ([`PublicationIndex::caught_up_by`]),
 /// since the index is what the scan and its readers already share.
 #[derive(Clone, Default)]
-pub struct PublicationIndex(Arc<Mutex<Inner>>, Arc<tokio::sync::Mutex<()>>);
+pub struct PublicationIndex(
+    Arc<Mutex<Inner>>,
+    Arc<tokio::sync::Mutex<()>>,
+    Arc<ScanFront>,
+);
+
+/// How far the scan feeding the ledger has read the DA chain, on the branch
+/// it follows now: not logged, learnt anew by each run's scan, and
+/// forgotten above a fork when the scan rewinds
+/// ([`PublicationIndex::rewind_to`]).
+#[derive(Default)]
+struct ScanFront {
+    /// A scan feeds the ledger: until it has caught up, the ledger may lack
+    /// blocks the DA chain carries.
+    tracked: std::sync::atomic::AtomicBool,
+    /// The scan's backend dates its blocks
+    /// ([`crate::da::NullifierDa::dates_blocks`]): being at its tip is
+    /// then not enough, the tip must be dated late enough too.
+    dated: std::sync::atomic::AtomicBool,
+    /// A bridge judges claims by their carriers' dates
+    /// ([`PublicationIndex::want_dates`]).
+    wanted: std::sync::atomic::AtomicBool,
+    marks: Mutex<FrontMarks>,
+}
+
+#[derive(Default)]
+struct FrontMarks {
+    /// The latest Unix second at which the DA chain's tip, as it then
+    /// stood, was on the ledger with nothing held back; 0 for none yet.
+    caught_up_at: u64,
+    /// The median time past of the newest dated blocks on this branch that
+    /// this run's scan put on the ledger, or found already there (the
+    /// saved cursor's block), by DA height: at most [`DATES_KEPT`], as many
+    /// as a rewind can reach back over. Each entry of the index keeps its
+    /// own block's time; these are only what freshness and rewinds need.
+    dated: BTreeMap<u32, u64>,
+    /// The newest median time past among [`Self::dated`], kept as blocks
+    /// are dated and recomputed only on a rewind: median time past never
+    /// decreases along a chain, so it is the branch's newest too.
+    newest: u64,
+    /// [`Self::newest`] when the scan was last caught up
+    /// ([`Self::caught_up_at`]): every block of this branch up to one so
+    /// dated was then on the ledger, nothing held back.
+    dated_through: u64,
+}
+
+/// How many of the newest dated DA blocks the scan's marks keep
+/// ([`FrontMarks::dated`]): one more than the deepest reorganisation the
+/// node repairs ([`glass_core::ledger::SCAN_TRAIL_LEN`]), so a rewind still
+/// finds the newest date below its fork. A rewind below all of them forgets
+/// the dates, and the replacement branch shows its own.
+const DATES_KEPT: usize = glass_core::ledger::SCAN_TRAIL_LEN + 1;
+
+impl FrontMarks {
+    fn date(&mut self, height: u32, time: u64) {
+        self.dated.insert(height, time);
+        while self.dated.len() > DATES_KEPT {
+            self.dated.pop_first();
+        }
+        self.newest = self.newest.max(time);
+    }
+
+    fn rewind_to(&mut self, height: Option<u32>) {
+        match height {
+            Some(height) => drop(self.dated.split_off(&(height.saturating_add(1)))),
+            None => self.dated.clear(),
+        }
+        self.newest = self.dated.values().copied().max().unwrap_or(0);
+        self.caught_up_at = 0;
+        self.dated_through = 0;
+    }
+}
 
 impl std::fmt::Debug for PublicationIndex {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -355,7 +538,11 @@ impl PublicationIndex {
     pub fn open(dir: &Path) -> io::Result<Self> {
         let path: PathBuf = dir.join(INDEX_FILE);
         std::fs::create_dir_all(dir)?;
-        let mut inner = Inner::default();
+        let mut inner = Inner {
+            dates: read_dates(dir)?,
+            dir: Some(dir.to_path_buf()),
+            ..Inner::default()
+        };
         let existed = path.exists();
         let mut truncate_to = None;
         let existing = match File::open(&path) {
@@ -397,8 +584,175 @@ impl PublicationIndex {
             file.sync_data()?;
             sync_dir(dir)?;
         }
-        inner.file = Some(file);
-        Ok(Self(Arc::new(Mutex::new(inner)), Default::default()))
+        inner.file = Some(LineLog::new(file)?);
+        Ok(Self(
+            Arc::new(Mutex::new(inner)),
+            Default::default(),
+            Default::default(),
+        ))
+    }
+
+    /// Say that a scan of the DA chain feeds the ledger: from now on
+    /// [`Self::caught_up_by`] waits for it to catch up, and, if its backend
+    /// dates its blocks (`dated`), for a block dated late enough too
+    /// ([`Self::scanned_median_time`]).
+    pub fn track_scan(&self, dated: bool) {
+        use std::sync::atomic::Ordering;
+        self.2.dated.store(dated, Ordering::SeqCst);
+        self.2.tracked.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a scan feeds the ledger from a backend that dates its
+    /// blocks ([`Self::track_scan`]): a claim after a withdrawal window's
+    /// close is then judged by the median time past of its own carrier
+    /// ([`Self::carrier_time`]).
+    pub fn dates_blocks(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.2.tracked.load(Ordering::SeqCst) && self.2.dated.load(Ordering::SeqCst)
+    }
+
+    /// Say that a bridge judges claims by when their carriers were
+    /// published ([`Self::carrier_time`]): only then does the node read
+    /// again the headers of the blocks of entries left undated
+    /// ([`Self::undated_carriers`]).
+    pub fn want_dates(&self) {
+        self.2
+            .wanted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a bridge asked for dated carriers ([`Self::want_dates`]).
+    pub fn wants_dates(&self) -> bool {
+        self.2.wanted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Say that the DA block at `height` on the branch the scan follows,
+    /// whose median time past is `time` (Unix seconds), is on the ledger,
+    /// and so every block of that branch before it.
+    pub fn scanned_median_time(&self, height: u32, time: u64) {
+        self.2.marks.lock().unwrap().date(height, time);
+    }
+
+    /// Whether the scan knows the median time past of the block at
+    /// `height` on its branch ([`Self::scanned_median_time`]).
+    pub fn dated_at(&self, height: u32) -> bool {
+        self.2.marks.lock().unwrap().dated.contains_key(&height)
+    }
+
+    /// Say that every block the DA chain carried at Unix second `at` is on
+    /// the ledger: the scan read the chain to its tip as it stood then, with
+    /// nothing deferred. Every dated block of the branch it read is then on
+    /// the ledger too.
+    pub fn mark_caught_up(&self, at: u64) {
+        let mut marks = self.2.marks.lock().unwrap();
+        marks.caught_up_at = marks.caught_up_at.max(at);
+        marks.dated_through = marks.dated_through.max(marks.newest);
+    }
+
+    /// Whether the ledger holds every block the DA chain carried at Unix
+    /// second `at`, or later: the scan caught up with the tip as it stood
+    /// then, on the branch it follows now. Always so for a ledger no scan
+    /// feeds (one fed blocks directly).
+    ///
+    /// Reaching the tip a backend reports says only that the ledger has
+    /// what that backend has: a lagging replica reports a valid prefix of
+    /// the chain as its tip. So on a backend that dates its blocks the
+    /// scan must also have been caught up holding a block of this branch
+    /// whose median time past is at `at` or later, which a replica stuck
+    /// before `at` cannot show. Median time past never decreases along a
+    /// chain, so every block of the branch dated before `at` is then on the
+    /// ledger ([`crate::da::ScannedBlock::median_time`]). After a restart
+    /// that evidence comes with the saved cursor's block, dated again as
+    /// the scan starts, or with the first block scanned. A rewind forgets
+    /// it ([`Self::rewind_to`]): the replacement branch must show its own.
+    /// A backend that does not date its blocks (the in-memory one, which
+    /// cannot lag) is taken at its word.
+    pub fn caught_up_by(&self, at: u64) -> bool {
+        use std::sync::atomic::Ordering;
+        let front = &self.2;
+        if !front.tracked.load(Ordering::SeqCst) {
+            return true;
+        }
+        let marks = front.marks.lock().unwrap();
+        marks.caught_up_at >= at
+            && (!front.dated.load(Ordering::SeqCst) || marks.dated_through >= at)
+    }
+
+    /// The median time past of the earliest DA block still indexed (so on
+    /// the branch the scan follows now: a rewind drops the abandoned
+    /// branch's entries) that carries the complete canonical ledger block
+    /// at `root` ([`Self::publications_at`]), and, given `nullifier`, that
+    /// sigil within it. `None` when no such carrier is indexed;
+    /// `Some(None)` when it is, but undated (an undated backend's, or an
+    /// entry an older node wrote that the scan has not dated yet:
+    /// [`Self::date_block`]).
+    ///
+    /// Median time past never decreases along a chain, so the earliest
+    /// carrier has the earliest time. A ledger block is placed by the DA
+    /// block its scan found it complete in: a validator block held back for
+    /// its predecessor by the DA block it was replayed from, one a
+    /// validator appended itself only once its batch is scanned.
+    pub fn carrier_time(
+        &self,
+        root: &StateRoot,
+        nullifier: Option<&[u8; 32]>,
+    ) -> Option<Option<u64>> {
+        let inner = self.0.lock().unwrap();
+        let &at = inner.by_root.get(&hex::encode(root.digest()))?;
+        let block = &inner.blocks[at];
+        if let Some(nullifier) = nullifier {
+            let nullifier = hex::encode(nullifier);
+            block
+                .txs
+                .iter()
+                .find(|tx| tx.nullifiers.contains(&nullifier))?;
+        }
+        Some(block.median_time)
+    }
+
+    /// The DA blocks, as (height, hash), holding a complete entry with no
+    /// median time past: written by an older node, or recovered from a scan
+    /// journal it wrote. On a backend that dates its blocks the scan reads
+    /// them again to date them ([`Self::date_block`]); until then a claim
+    /// they carry is not judged ([`Self::carrier_time`]).
+    pub fn undated_carriers(&self) -> Vec<(u32, String)> {
+        let inner = self.0.lock().unwrap();
+        let mut undated: Vec<_> = inner
+            .blocks
+            .iter()
+            .filter(|block| block.complete && block.median_time.is_none())
+            .map(|block| (block.height, block.block_hash.clone()))
+            .collect();
+        undated.sort();
+        undated.dedup();
+        undated
+    }
+
+    /// Whether an entry of the DA block at `height` with hash `block_hash`
+    /// still holds no median time past ([`Self::undated_carriers`]): not
+    /// once it is dated, or rewound.
+    pub fn is_undated(&self, height: u32, block_hash: &str) -> bool {
+        self.0.lock().unwrap().is_undated(height, block_hash)
+    }
+
+    /// Give every entry of the DA block at `height` with hash `block_hash`
+    /// that holds no median time past `time`, and keep the date in
+    /// [`DATES_FILE`], not in the index, which an older binary must still
+    /// read. Nothing is kept when no entry is so dated (the block was
+    /// rewound meanwhile, or already dated).
+    pub fn date_block(&self, height: u32, block_hash: &str, time: u64) -> io::Result<()> {
+        let mut inner = self.0.lock().unwrap();
+        if !inner.is_undated(height, block_hash) {
+            return Ok(());
+        }
+        inner.append_date(&BlockDate {
+            height,
+            block_hash: block_hash.to_string(),
+            median_time: time,
+        })?;
+        inner.dates.insert(block_hash.to_string(), time);
+        inner.date_block(height, block_hash, time);
+        Ok(())
     }
 
     /// Hold off reorganisation rewinds while held. The scan holds it across
@@ -435,8 +789,14 @@ impl PublicationIndex {
     /// Discard index writes beyond the durable scan cursor on recovery.
     /// `None` means no scan was checkpointed, including possible height-zero
     /// index writes, so every location must be replayed.
+    ///
+    /// It also forgets what the scan learnt of the blocks above `height`
+    /// ([`Self::caught_up_by`]): what it next says comes from the branch
+    /// it reads from here. A reader that must see the two agree holds the
+    /// rewind guard ([`Self::hold_rewinds`]).
     pub fn rewind_to(&self, height: Option<u32>) -> io::Result<()> {
         let mut inner = self.0.lock().unwrap();
+        self.2.marks.lock().unwrap().rewind_to(height);
         if !inner
             .blocks
             .iter()
@@ -647,10 +1007,37 @@ impl Inner {
         if let Some(file) = &mut self.file {
             let mut line = serde_json::to_string(record)?;
             line.push('\n');
-            file.write_all(line.as_bytes())?;
-            file.sync_data()?;
+            file.append(line.as_bytes())?;
         }
         Ok(())
+    }
+
+    /// Append `date` to [`DATES_FILE`], creating it the first time, and
+    /// sync it. Nothing for an index kept in memory.
+    fn append_date(&mut self, date: &BlockDate) -> io::Result<()> {
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        if self.dates_file.is_none() {
+            let path = dir.join(DATES_FILE);
+            let existed = path.exists();
+            let file = OpenOptions::new().append(true).create(true).open(&path)?;
+            if !existed {
+                file.sync_data()?;
+                sync_dir(dir)?;
+            }
+            self.dates_file = Some(LineLog::new(file)?);
+        }
+        let file = self.dates_file.as_mut().expect("opened above");
+        let mut line = serde_json::to_string(date)?;
+        line.push('\n');
+        file.append(line.as_bytes())
+    }
+
+    fn is_undated(&self, height: u32, block_hash: &str) -> bool {
+        self.blocks.iter().any(|block| {
+            block.height == height && block.block_hash == block_hash && block.median_time.is_none()
+        })
     }
 
     fn rewind_to(&mut self, height: Option<u32>) {
@@ -670,6 +1057,24 @@ impl Inner {
         }
     }
 
+    /// Date the entries of the DA block at `height` with hash `block_hash`
+    /// that hold no median time past ([`PublicationIndex::date_block`]).
+    /// Each dated entry is also marked seen as written dated, so a record of
+    /// it scanned again with its time is not a second entry.
+    fn date_block(&mut self, height: u32, block_hash: &str, time: u64) {
+        for b in 0..self.blocks.len() {
+            let block = &mut self.blocks[b];
+            if block.height == height
+                && block.block_hash == block_hash
+                && block.median_time.is_none()
+            {
+                block.median_time = Some(time);
+                let id = publication_id(&self.blocks[b]);
+                self.seen.insert(id);
+            }
+        }
+    }
+
     /// Whether transaction `t` of block `b` is where its bundle lands now.
     fn lands_at(&self, b: usize, t: usize) -> bool {
         self.blocks[b].txs[t]
@@ -683,9 +1088,20 @@ impl Inner {
         (0..self.blocks[b].txs.len()).any(|t| self.lands_at(b, t))
     }
 
-    fn insert(&mut self, block: PublishedBlock) {
+    fn insert(&mut self, mut block: PublishedBlock) {
         if !self.seen.insert(publication_id(&block)) {
             return;
+        }
+        // Indexed undated (by an older node, or from its journal) after
+        // the scan dated its block: dated as it is, and not a second entry
+        // of one indexed with that date.
+        if block.median_time.is_none()
+            && let Some(&time) = self.dates.get(&block.block_hash)
+        {
+            block.median_time = Some(time);
+            if !self.seen.insert(publication_id(&block)) {
+                return;
+            }
         }
         let b = self.blocks.len();
         self.blocks.push(block);
@@ -741,6 +1157,38 @@ impl Inner {
         if self.lands(b) {
             self.landed.push(b);
         }
+    }
+}
+
+/// The dates [`DATES_FILE`] in `dir` holds, by block hash; none if there is
+/// no such file. As with the index, a crash can leave only the last line
+/// incomplete: it is cut off, and earlier corruption is an error.
+fn read_dates(dir: &Path) -> io::Result<HashMap<String, u64>> {
+    let path = dir.join(DATES_FILE);
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => return Err(error),
+    };
+    let mut reader = BufReader::new(file);
+    let mut dates = HashMap::new();
+    let mut complete = 0u64;
+    loop {
+        let mut line = Vec::new();
+        let read = reader.read_until(b'\n', &mut line)?;
+        if read == 0 {
+            return Ok(dates);
+        }
+        if line.last() != Some(&b'\n') {
+            let file = OpenOptions::new().write(true).open(&path)?;
+            file.set_len(complete)?;
+            file.sync_data()?;
+            return Ok(dates);
+        }
+        let date: BlockDate = serde_json::from_slice(&line)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        dates.insert(date.block_hash, date.median_time);
+        complete += read as u64;
     }
 }
 
@@ -884,6 +1332,311 @@ mod tests {
             &TestLedger::new(&[(height as u128, root)]),
         );
         indexed.pop().unwrap()
+    }
+
+    /// What the scan learnt of a branch goes with it: a rewind forgets the
+    /// catch-up and the dates above the fork, so the replacement branch
+    /// must show its own. A claim's carrier is dated by its own entry, and
+    /// a rewound carrier is no carrier: only the current branch counts.
+    #[test]
+    fn a_rewind_forgets_the_scan_evidence_and_the_abandoned_carriers() {
+        let index = PublicationIndex::default();
+        index.track_scan(true);
+        assert!(index.dates_blocks());
+        let dated = |height, root, median_time| PublishedBlock {
+            median_time,
+            ..block(height, root)
+        };
+        index.record(dated(1, 1, None)).unwrap();
+        index.record(dated(2, 2, Some(90))).unwrap();
+        index.record(dated(3, 3, Some(100))).unwrap();
+        assert!(index.0.lock().unwrap().blocks.iter().all(|b| b.complete));
+        index.scanned_median_time(3, 100);
+        assert!(!index.caught_up_by(100), "not caught up yet");
+        index.mark_caught_up(200);
+        assert!(index.caught_up_by(100));
+        assert!(!index.caught_up_by(101), "nothing dated that late");
+        let root = |r: u8| StateRoot([r; 32]);
+        assert_eq!(index.carrier_time(&root(2), None), Some(Some(90)));
+        assert_eq!(index.carrier_time(&root(3), None), Some(Some(100)));
+        assert_eq!(index.carrier_time(&root(1), None), Some(None), "undated");
+        assert_eq!(index.carrier_time(&root(9), None), None, "not carried");
+        let mine = sigil(2).nullifier().0;
+        assert_eq!(index.carrier_time(&root(2), Some(&mine)), Some(Some(90)));
+        assert_eq!(
+            index.carrier_time(&root(3), Some(&mine)),
+            None,
+            "not its sigil"
+        );
+
+        index.rewind_after(2).unwrap();
+        assert_eq!(index.carrier_time(&root(3), None), None, "abandoned");
+        assert!(!index.caught_up_by(100), "the late block was abandoned");
+        assert!(!index.dated_at(3));
+        index.mark_caught_up(300);
+        assert!(!index.caught_up_by(100), "the new branch is not late yet");
+        index.scanned_median_time(3, 120);
+        index.mark_caught_up(300);
+        assert!(index.caught_up_by(100));
+    }
+
+    /// The scan's dates are bounded: only the newest [`DATES_KEPT`] are
+    /// kept, however many blocks it dates, and the newest time is kept as
+    /// they come and recomputed on a rewind: from what is left below the
+    /// fork, or none when the rewind reaches below all of them.
+    #[test]
+    fn the_scan_dates_stay_bounded_and_rewind() {
+        let index = PublicationIndex::default();
+        index.track_scan(true);
+        for height in 0..10_000u32 {
+            index.scanned_median_time(height, 1_000 + u64::from(height));
+        }
+        let marks = |index: &PublicationIndex| {
+            let marks = index.2.marks.lock().unwrap();
+            (
+                marks.dated.len(),
+                marks.dated.keys().next().copied(),
+                marks.newest,
+            )
+        };
+        assert_eq!(
+            marks(&index),
+            (DATES_KEPT, Some(10_000 - DATES_KEPT as u32), 10_999)
+        );
+        index.mark_caught_up(20_000);
+        assert!(index.caught_up_by(10_999));
+        assert!(!index.caught_up_by(11_000));
+
+        // A rewind within the kept dates: the newest left below the fork.
+        index.rewind_after(9_990).unwrap();
+        assert_eq!(marks(&index).2, 10_990);
+        assert!(!index.caught_up_by(1), "the catch-up is forgotten");
+        index.mark_caught_up(20_000);
+        assert!(index.caught_up_by(10_990) && !index.caught_up_by(10_991));
+        // One below all of them: none is known until the branch shows one.
+        index.rewind_after(9_000).unwrap();
+        assert_eq!(marks(&index), (0, None, 0));
+        index.mark_caught_up(20_000);
+        assert!(!index.caught_up_by(1_000));
+        index.scanned_median_time(9_001, 10_001);
+        index.mark_caught_up(20_000);
+        assert!(index.caught_up_by(10_001));
+    }
+
+    /// A write that fails partway through its line leaves no fragment for
+    /// the retry to be appended after: the file is cut back to its last
+    /// whole line, so the retry's line is whole and the reopen reads every
+    /// line, dates and index alike.
+    #[test]
+    fn a_line_cut_off_by_a_failed_write_is_removed_before_the_retry() {
+        let dir = std::env::temp_dir().join(format!("torn-append-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hash = |h: u8| hex::encode([h; 32]);
+        let index = PublicationIndex::open(&dir).unwrap();
+        index.record(block(1, 1)).unwrap();
+        index.record(block(2, 2)).unwrap();
+        index.date_block(1, &hash(1), 40).unwrap();
+        let size = |file| std::fs::metadata(dir.join(file)).unwrap().len();
+        let (index_size, dates_size) = (size(INDEX_FILE), size(DATES_FILE));
+
+        // A date's write fails ten bytes in: not kept, and nothing left.
+        let fail = |index: &PublicationIndex, dates: bool| {
+            let mut inner = index.0.lock().unwrap();
+            let log = if dates {
+                inner.dates_file.as_mut()
+            } else {
+                inner.file.as_mut()
+            };
+            log.unwrap().fail_after = Some(10);
+        };
+        fail(&index, true);
+        assert!(index.date_block(2, &hash(2), 45).is_err());
+        assert_eq!(size(DATES_FILE), dates_size, "the fragment is cut off");
+        assert!(index.is_undated(2, &hash(2)));
+        // The retry, as the dating task makes it.
+        index.date_block(2, &hash(2), 45).unwrap();
+
+        // So does an index record's, and its retry goes in whole.
+        fail(&index, false);
+        assert!(index.record(block(3, 3)).is_err());
+        assert_eq!(size(INDEX_FILE), index_size, "the fragment is cut off");
+        index.record(block(3, 3)).unwrap();
+        drop(index);
+
+        let reopened = PublicationIndex::open(&dir).unwrap();
+        assert_eq!(reopened.0.lock().unwrap().blocks.len(), 3);
+        assert!(reopened.undated_carriers().iter().all(|(h, _)| *h == 3));
+        assert_eq!(
+            reopened.carrier_time(&StateRoot([2; 32]), None),
+            Some(Some(45))
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An entry written undated (by an older node) is listed for the scan
+    /// to date, and dated in place: kept in [`DATES_FILE`], so the date
+    /// survives a reopen, and not a second entry. The index itself is not
+    /// written to. A block rewound meanwhile is not dated; one rewound and
+    /// indexed undated again takes its date.
+    #[test]
+    fn an_undated_entry_is_dated_in_place_and_kept() {
+        let dir = std::env::temp_dir().join(format!("dated-carrier-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let index = PublicationIndex::open(&dir).unwrap();
+        index.record(block(1, 1)).unwrap();
+        index.record(block(2, 2)).unwrap();
+        index
+            .record(PublishedBlock {
+                median_time: Some(50),
+                ..block(3, 3)
+            })
+            .unwrap();
+        assert!(!dir.join(DATES_FILE).exists(), "made by the first date");
+        let index_size = || std::fs::metadata(dir.join(INDEX_FILE)).unwrap().len();
+        let dates_size = || std::fs::metadata(dir.join(DATES_FILE)).unwrap().len();
+        let written = index_size();
+        let hash = |h: u8| hex::encode([h; 32]);
+        assert_eq!(index.undated_carriers(), vec![(1, hash(1)), (2, hash(2))]);
+        index.date_block(1, &hash(1), 40).unwrap();
+        // Another block's hash at that height dates nothing.
+        index.date_block(2, &hash(9), 45).unwrap();
+        assert_eq!(index.undated_carriers(), vec![(2, hash(2))]);
+        assert!(!index.is_undated(1, &hash(1)) && index.is_undated(2, &hash(2)));
+        assert_eq!(index_size(), written, "the index is not written to");
+        assert_eq!(
+            index.carrier_time(&StateRoot([1; 32]), None),
+            Some(Some(40))
+        );
+        // Scanned again with its time: the same entry.
+        index
+            .record(PublishedBlock {
+                median_time: Some(40),
+                ..block(1, 1)
+            })
+            .unwrap();
+        assert_eq!(index.0.lock().unwrap().blocks.len(), 3);
+        drop(index);
+
+        let reopened = PublicationIndex::open(&dir).unwrap();
+        assert_eq!(reopened.0.lock().unwrap().blocks.len(), 3);
+        assert_eq!(
+            reopened.carrier_time(&StateRoot([1; 32]), None),
+            Some(Some(40))
+        );
+        assert_eq!(reopened.undated_carriers(), vec![(2, hash(2))]);
+        // Rewound and indexed undated again, as an older node would: the
+        // block's date still holds.
+        reopened.rewind_after(0).unwrap();
+        reopened.record(block(1, 1)).unwrap();
+        assert_eq!(
+            reopened.carrier_time(&StateRoot([1; 32]), None),
+            Some(Some(40))
+        );
+        let size = dates_size();
+        reopened.date_block(2, &hash(2), 45).unwrap();
+        assert_eq!(dates_size(), size, "nothing to date, nothing kept");
+        drop(reopened);
+        // A torn last date is cut off, as an index line would be.
+        let mut torn = std::fs::read(dir.join(DATES_FILE)).unwrap();
+        torn.extend_from_slice(b"{\"height\":2,");
+        std::fs::write(dir.join(DATES_FILE), &torn).unwrap();
+        let reopened = PublicationIndex::open(&dir).unwrap();
+        assert_eq!(dates_size(), size);
+        assert_eq!(
+            reopened.carrier_time(&StateRoot([1; 32]), None),
+            Some(Some(40))
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The index stays readable by the binary before dated entries (main
+    /// at 9e54fd80c), which a failed upgrade rolls back to on the same data
+    /// directory: every line this build writes, a dated entry, an entry
+    /// dated afterwards and a rewind included, parses as that binary's
+    /// record types, copied here verbatim (`old`). Its `PublishedBlock` has
+    /// no `deny_unknown_fields`, so it skips `median_time`; dates learnt
+    /// afterwards go to [`DATES_FILE`], which it never opens. A record
+    /// kind it does not know would not parse: the check that one fails
+    /// shows the copy is strict enough to tell.
+    #[test]
+    fn the_index_stays_readable_by_the_previous_binary() {
+        mod old {
+            use serde::{Deserialize, Serialize};
+
+            #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+            pub struct PublishedBlock {
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                pub ordinal: Option<u64>,
+                pub height: u32,
+                pub block_hash: String,
+                pub root: String,
+                pub txs: Vec<PublishedTx>,
+                #[serde(default)]
+                pub complete: bool,
+            }
+
+            #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+            pub struct PublishedTx {
+                pub txid: String,
+                pub nullifiers: Vec<String>,
+            }
+
+            #[derive(Serialize, Deserialize)]
+            #[serde(untagged)]
+            pub enum IndexRecord {
+                Publication(PublishedBlock),
+                Rewind {
+                    #[serde(deserialize_with = "rewind_height")]
+                    rewind_after: Option<u32>,
+                },
+            }
+
+            fn rewind_height<'de, D: serde::Deserializer<'de>>(
+                value: D,
+            ) -> Result<Option<u32>, D::Error> {
+                Option::<u32>::deserialize(value)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("old-readable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let index = PublicationIndex::open(&dir).unwrap();
+        index.record(block(1, 1)).unwrap();
+        index
+            .record(PublishedBlock {
+                median_time: Some(50),
+                ..block(2, 2)
+            })
+            .unwrap();
+        index.date_block(1, &hex::encode([1u8; 32]), 40).unwrap();
+        index.rewind_after(1).unwrap();
+        drop(index);
+        let written = std::fs::read_to_string(dir.join(INDEX_FILE)).unwrap();
+        assert!(written.contains("\"median_time\":50"));
+        assert_eq!(written.lines().count(), 3);
+        let mut kinds = Vec::new();
+        for line in written.lines() {
+            match serde_json::from_str::<old::IndexRecord>(line).unwrap() {
+                old::IndexRecord::Publication(block) => kinds.push(block.height),
+                old::IndexRecord::Rewind { rewind_after } => {
+                    assert_eq!(rewind_after, Some(1));
+                    kinds.push(u32::MAX);
+                }
+            }
+        }
+        assert_eq!(kinds, vec![1, 2, u32::MAX]);
+        assert!(dir.join(DATES_FILE).exists());
+        // The form the dates once took in the index, which that binary
+        // refused.
+        assert!(
+            serde_json::from_str::<old::IndexRecord>(
+                r#"{"dated":1,"block_hash":"00","median_time":40}"#
+            )
+            .is_err()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The explorer's listing: newest first, paged by number, and a

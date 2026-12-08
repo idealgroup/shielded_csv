@@ -111,10 +111,13 @@ depth = 1
 min_value = 800
 max_value = 20000
 scripts = ["p2wpkh", "p2wsh", "p2tr"]
+# New withdrawals, Bitcoin and Lightning, are taken from the campaign's first
+# day (00:00 UTC) on, with no closing day.
+opens = "2026-12-07"
 # One directory per bridge store format: the bridge refuses a store of
-# another format, even an empty one. Format 6 starts in bridge-v6; the
-# stores of formats 1 to 5 stay in bridge-v1 to bridge-v5, untouched.
-data_dir = "/var/lib/glass-faucet-test/bridge-v6"
+# another format, even an empty one. Format 7 starts in bridge-v7; the
+# stores of formats 1 to 6 stay in bridge-v1 to bridge-v6, untouched.
+data_dir = "/var/lib/glass-faucet-test/bridge-v7"
 
 # A withdrawal takes a token, and a public post earns a batch of them. Posts
 # are looked up at the stand-in for X the host runs
@@ -181,7 +184,7 @@ welcome_addr = "127.0.0.1:9541"
 welcome_amount = 2
 amount = 230
 first_amount = 800
-campaign_start = "2026-11-28"
+campaign_start = "2026-12-07"
 campaign_days = 14
 created_before = "2026-02-01"
 enrolment_cap = 1000

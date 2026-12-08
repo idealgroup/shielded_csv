@@ -3763,6 +3763,74 @@ pays more, and the real fee is known from the claim record. A bridge that
 does not send `fees` gives none, and a type name the wallet does not know
 makes the status malformed, as in `scripts`.
 
+The operator can bound the days new withdrawals are taken, with `[bridge]
+opens` and `closes` (each optional, `YYYY-MM-DD` in UTC: from 00:00 UTC on the
+first day to the end of the last). The status names them (`opens`, `closes`;
+`BridgeStatus::window`, wasm `bridge_status().opens` and `.closes`), and a
+status whose window is not dates in order is malformed. Outside the window
+`withdraw` makes no coin (`Error::WithdrawalsShut`, "withdrawals open on …" or
+"withdrawals closed on …"), judged by the wallet's clock, and the bridge,
+judging by its own, issues no new withdrawal tokens (a restored wallet still
+gets back those it was issued, for claims of coins made in time:
+`withdrawal_tokens` and `withdrawal_tokens_for` are not held to the window,
+only making a coin is). Before the first day the
+bridge also refuses the claim of a coin it does not hold; such a claim (a
+wallet clock ahead of the bridge's) stays unclaimed, and the wallet hands it
+over again with every check of its withdrawals (`withdrawals_to_claim`), so it
+is admitted once the window opens. After the close the bridge judges a claim
+by where the coin was published, not by when the claim comes: six hours after
+the end of the last day (`bridge::CLAIM_GRACE_SECS`) falls the deadline, and
+from then on the bridge admits a coin published by it however late the claim
+arrives. On Bitcoin a coin counts if the DA block carrying its publication on
+the current chain has a median time past before the deadline: the earliest
+block, on the branch the bridge's scan follows now, carrying the ledger block
+that published its sigil (judged for each claim by its own carrier, so a
+reorganisation or validator blocks reaching the chain out of order move no
+shared cut-off); median time past trails the wall clock by about an hour on
+mainnet, so the effective boundary is about that much later. A carrier the
+bridge's index holds undated (written by an older node, until its scan dates
+it) never admits a coin. The bridge judges these claims only once it has
+resolved the close: once its scan has read the DA chain to its tip with no
+block it read held back and holds a block of the branch it follows whose
+median time past is the deadline or later, so a DA replica stuck in the past
+cannot pass for the tip (put off while the scan lags, the backend lags, a
+reorganisation is not yet rescanned, a validator block waits for its
+predecessor, or the node is down); it is logged and never moved. On the
+in-memory DA (tests and local demos) a coin counts if its ledger block is at
+or before the ledger's tip when the close is resolved. Until the six hours
+are up any coin is admitted; after them, while the close is not resolved or
+the coin's carrier is not yet dated, a claim for a coin the bridge does not
+hold is neither admitted nor refused (`503`, "this bridge cannot yet tell
+which coins were published by the close", or "… when this coin was
+published"), and stays unclaimed for the wallet to hand over again; a coin
+published later is refused ("withdrawals closed on …: this coin was not
+published by the close"), and a pending coin is admitted only once its own
+sigil is found on the bridge's ledger, refused until then as not found yet,
+which the wallet's next claim, or its completed proof once it has ratcheted,
+meets. A claim first admitted after the deadline has every replacement of it
+judged against the same deadline by its own publication; a repeat of a claim
+the bridge acknowledged, or any claim for a recorded payout, is answered from
+the bridge's log, not judged again. A coin
+made before the close is spent
+into its withdrawal commitment before its claim is made, so a wallet that goes
+offline then, or a bridge that is down, loses nothing as long as its sigil
+landed within six hours of the close (by median time past, on Bitcoin); the wallet retries its claim on every
+check as ever. The same six hours bound what a wallet ignoring the window can
+withdraw after the close: a coin whose sigil lands in them. On the in-memory
+DA the status names the ledger point once resolved (`closed_at`, a ledger
+block ordinal), which the wallet
+does not read. A claim the bridge acknowledged is paid and followed as ever. The
+[Lightning payout service](#lightning-payments) keeps the same window: its
+status names it, `pay_lightning` makes no payment outside it, and a coin it
+takes in outside it, judged at the time its wallet verified the coin, is
+returned. That time is logged before the wallet first saves the coin
+(`WalletService::before_receipt_saved`, which runs as soon as the coin is
+verified, before the wallet asks a service for the transaction that carried
+the sender's sigil, and fails the receipt if it fails), so a crash at any point leaves no coin saved without
+its time; at worst the time of a coin never saved, which stands if the coin
+is taken again. A coin sent before the close but first verified after it is
+returned: a refund, which loses its payer nothing.
+
 A payout is public on L1, so the wallet does not reuse a withdrawal script
 ([spec](spec.md#withdrawals)): `WalletService::withdraw` and `withdraw_with`
 refuse a script that any earlier withdrawal in the wallet's record paid to
@@ -4139,7 +4207,9 @@ and optionally an intent, the caller's name for the payment:
    is waited on, and the completed proofs of the payments it lands are handed
    over. It reads the service's terms (`GET /status`), and pays nothing
    through a service that says it is paused (`paused`: its files are behind
-   what LND or the ledger shows, which its operator settles): the Lightning network,
+   what LND or the ledger shows, which its operator settles), or outside the
+   withdrawal window its terms name (`opens`, `closes`; [withdrawals](#withdrawals)),
+   by the wallet's clock (`Error::WithdrawalsShut`): the Lightning network,
    the bounds of one payout, its courier, which must be the wallet's own,
    since that is where the refund is delivered, and its standing request,
    naming no amount and that courier, and carrying the service's account
