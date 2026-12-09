@@ -2,7 +2,7 @@
 
 This is an experimental demo: unaudited, incomplete, and unsuitable for real
 money. Compare implementation behavior with the [protocol specification](spec.md).
-The checks below describe consensus version 24. The [draft revision](spec.md#sigils-and-finalisation) specifies MAC keys that advance with Ratchet, ordered occurrences for repeated nullifiers, and coin proofs that establish which publication carries the first valid MAC. The revised account rules, sigil encoding and proof formats await implementation.
+The checks below describe consensus version 24. The [draft revision](spec.md#sigils-and-finalisation) specifies MAC keys that advance with Ratchet, ordered occurrences for repeated nullifiers, and coin proofs that establish which publication carries the first valid MAC. For validator roots and blocks, L1 publisher bundles, inclusion receipts and bridge acknowledgements, the draft specifies a [height-32 SHA3-256 XMSS profile](spec.md#leanxmss-signatures) with a 49-byte public key, a 1,637-byte signature and up to $2^{32}$ one-time leaves per service key. Version 24 uses BIP340 for these duties. The revised account rules, service public keys, wire formats and durable one-time signing state await implementation.
 
 ## Implemented checks
 
