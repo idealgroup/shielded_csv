@@ -2,7 +2,7 @@
 
 This is an experimental demo: unaudited, incomplete, and unsuitable for real
 money. Compare implementation behavior with the [protocol specification](spec.md).
-The list below is an implementation guide, not an exhaustive conformance or security audit.
+The checks below describe consensus version 24. The [draft revision](spec.md#sigils-and-finalisation) specifies MAC keys that advance with Ratchet, ordered occurrences for repeated nullifiers, and coin proofs that establish which publication carries the first valid MAC. The revised account rules, sigil encoding and proof formats await implementation.
 
 ## Implemented checks
 

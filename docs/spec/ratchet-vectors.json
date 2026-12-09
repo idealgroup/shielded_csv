@@ -1,0 +1,158 @@
+{
+  "description": "Public deterministic test data. Seeds, keys, blinds and auxiliary randomness are public fixtures. The Glass Coins application hashes use the specified proven or unproven fresh-sponge encoding. Hex strings are byte strings.",
+  "inputs": {
+    "A": 2,
+    "B": 2,
+    "account_genesis_ordinal": 0,
+    "anchor_ordinal": 0,
+    "block_heights": [
+      0,
+      1,
+      2
+    ],
+    "network_id": "a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7",
+    "wallet_seed": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "schnorr_secret_scalars_be32": [
+      "0000000000000000000000000000000000000000000000000000000000000003",
+      "0000000000000000000000000000000000000000000000000000000000000007"
+    ],
+    "receipt_and_publisher_secret_scalar_be32": "000000000000000000000000000000000000000000000000000000000000000b",
+    "bip340_aux": "0000000000000000000000000000000000000000000000000000000000000000",
+    "genesis_deposit": {
+      "recipient": "7171717171717171717171717171717171717171717171717171717171717171",
+      "amount": 42,
+      "vout": 0
+    },
+    "account_state": "Empty genesis state, balance zero. Candidate blind varies. Sort by the specified canonical order.",
+    "replay_aux": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+    "network_id_note": "The network ID is supplied at the ledger accumulator boundary for this example."
+  },
+  "anchor": {
+    "empty_window_root": "de28e05e9d4739bb2620beb361e6a610bf9e0cceaecfe4470d1e7ac63c2d0102",
+    "history_leaf": "1287fc13d5f3f44773737d95c2ec2f4ae0c6496aecc30843ba821dd49ae29c2c",
+    "raw_root": "679bf04c559be5ce6125b86c23c21b24c38c0847410cf7345d66c89876391fcb",
+    "leaf_count": 1,
+    "bound_root": "0e1964fa5b0e7d5e85477c3d3ec038b9881a79840b9194c08f315e0b317aff1f"
+  },
+  "ratchet_keys": [
+    {
+      "i": 0,
+      "P": "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9",
+      "nf": "864b295b05116a02823e8842ccd6ade1671d1418d69cc4e66da0d30da5fef709",
+      "K": "d85aea6693b8443b7bf23aad17da814c7ad5abb06dab3735b661c66387375b5b",
+      "C": "e74b690adf2ab34342a3817940a88e2714b0b83ec92e33b5de551b849b8cb20c",
+      "key_commitment": "36eb1380647eb045c8ce032c0977c25b8e62fd746035ba9b8af9024ac049ea12"
+    },
+    {
+      "i": 1,
+      "P": "5cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc",
+      "nf": "1ec192566596ef6ae1c2e7958ebdc50b631ea605c764b4ecbe366606a59bee7b",
+      "K": "b7340c08e245b14ba6d380e14558f68931a5d7aa379fd2ecefd706db34f4d99b",
+      "C": "d992246bcfdf1836cfc4a128143527902c08a5b08be1b15bab44a29d9b46a819",
+      "key_commitment": "3006f080e818ce8a8bed6f38d5e7d6efe3e65d4553676bcd96d19a96c78c315b"
+    }
+  ],
+  "id": "15583d8788013fd0a291b386975d6db9296c18339fad12065aeb7d9dbcb22685",
+  "account_keys_digest": "d01e1b37814976a75f56112c5e36b6c03df1dea1a63f26c270acb879692482e2",
+  "issuer_pubkey": "774ae7f858a9411e5ef4246b70c65aac5649980be5c17891bbec17895da008cb",
+  "pending_root": "62d2f4cd7007a5708862c65fa15f4a0b7dd2b4c84f5f0185f100cc8b6ee27a1b",
+  "pending_count": 0,
+  "block_1_deposit": {
+    "nf": "6b2bab85027097e1119f755ef2c32d5754b94dbed67fd8e2be2c1b91bbf3f02a",
+    "cm": "9c5940180b6d258e249fb45d4fe000387bf8571acae01ee98e306ebc8c7d9b7f",
+    "d": "bc3fb23f974d0b51efd437c0399e4e25a4af047d0007593a3b7a194aa5c8f83a",
+    "sigil_leaf": "3a6ec598eb04af32fad1e1dc3eb2cb71361f4dbe4ec1d24f94b19a4e3963435d",
+    "window_head": "0000000000000000000000000000000000000000000000000000000000000000",
+    "window_root": "a75fb0740010e35a3262fd35b8fffe6b642e9b456fd213ebaa183d90f505681d",
+    "history_leaf": "9514819138ec83e68cacce65c998885b0a39ba3ec6086b2d97d81a1098914448"
+  },
+  "block_2_candidates": [
+    {
+      "blind_le128": "01000000000000000000000000000000",
+      "cm": "42ef07a0adb3e01b520afdc2edc1ff66bd5eba3938554258377e5480ae5979d0",
+      "d": "126cad333fbb99a63ddc865149cc304bc8ceab12efdc73f69ad6896b5f7f47e7",
+      "mac": "be690296019bd95e20f0bb4a778ded19b8e5c3c56cdada26f1fad6ed212b1493",
+      "expected_mac": "bf690296019bd95e20f0bb4a778ded19b8e5c3c56cdada26f1fad6ed212b1493",
+      "sign_digest": "b63c0c6bd5552beb6dff5127585b289f6f7c587e53fe34e99af7825b6f30c068",
+      "schnorr_sig": "453313c60cf06c7c51d723356de53a539b3202f9e2de68c8b2d8a624a4f4b0fc7183ef4756c6d2d86efa39f06749a6ea7889c3c6a98095c0305074536e806ea0",
+      "auth": "e8052ee2e480fffee756085c926489bca2ccfcff16c508c7ef2185d1974e30a1",
+      "sigil_leaf": "dd78ae87efe942e584072262b5813e0811e3370b9f72d40a7aae4c4a63e11834",
+      "occurrence_head": "fa05429c3383bc8510905916bd710f1b81a5208b80e7e808329a2034801a938c"
+    },
+    {
+      "blind_le128": "02000000000000000000000000000000",
+      "cm": "6e87dbf1be7399748fab67f41457975ed76139d562ce758818504fc3b210aba2",
+      "d": "794c272fe113ed1ccf0873cace28a2a86a9441b58e1e1e99f51c7f1819b7c89a",
+      "mac": "4aa03a663266fd371f4eb7db7e002556548f351386b423ea0007d6601b1f88e7",
+      "expected_mac": "4aa03a663266fd371f4eb7db7e002556548f351386b423ea0007d6601b1f88e7",
+      "sign_digest": "d54fd42c56fee4fbd6f1242d661bfba5d6c6435cb91ec7d89839b7d79f342430",
+      "schnorr_sig": "bc28784e7056f7e8504e2a91df4a9edafe2f9be341c2651442e503c69d270b0869424d8021f689c2ad7e734c20cf7ce9a0dd94afb390f4c3f4bbeddf769e95fb",
+      "auth": "4c76b4a429d60002353c7b9ef4dcb23f3a0ba76c062600d21f983908faabbdb1",
+      "sigil_leaf": "ba6a37d2afcf3a613c56d0b284b78cd516a7d96387e6f05dd2f9ded8e5d9dbd5",
+      "occurrence_head": "85ab24e6d4ab8a08ccf1e7ae78d60990988960aca594667cd5afc4c75850c1aa"
+    },
+    {
+      "blind_le128": "03000000000000000000000000000000",
+      "cm": "0d4d6d86806537d1bfba612531e872f46d8b36feba2e356ab5af48b891d0277d",
+      "d": "d66c6d0c322e28e56db8eb92d84d4c50198d9cac20576db579138e01006a3267",
+      "mac": "df9a5711213ac3e649fa3b8ecd5743c5ed2ad4c97c164a4b38ea07c0557e3f62",
+      "expected_mac": "df9a5711213ac3e649fa3b8ecd5743c5ed2ad4c97c164a4b38ea07c0557e3f62",
+      "sign_digest": "1ec7d7aaabaf311376995293b64da42c0d12610060489e9c83d237183eda41a7",
+      "schnorr_sig": "2e77b7b89e2d81b7d44dd9909f391b359355f6d5d82eda61f5e46b702a7aaeda3aaddd7b09d0ee17c71d93193804cadd5de5297bdc4f49c168d3c8adefc632c0",
+      "auth": "1fd4ddd947d9fdd0e8e07776153c6f0fbfaf8de35ffe7c92b16a2ef78cf89862",
+      "sigil_leaf": "3ead46a804460ab5aea1cd8a57bf49ffcac15fd7f57e0a7440a2bbb161d81676",
+      "occurrence_head": "9d0bd1e4c517229d9564557f3ffaf8d0c62769abdf96f42a0e608accf708d6f0"
+    }
+  ],
+  "winner": {
+    "accepted_list_index_zero_based": 1,
+    "publication_block_ordinal": 2,
+    "standalone_sigil_200": "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f96e87dbf1be7399748fab67f41457975ed76139d562ce758818504fc3b210aba2679bf04c559be5ce6125b86c23c21b24c38c0847410cf7345d66c89876391fcb0100000000000000bc28784e7056f7e8504e2a91df4a9edafe2f9be341c2651442e503c69d270b0869424d8021f689c2ad7e734c20cf7ce9a0dd94afb390f4c3f4bbeddf769e95fb4aa03a663266fd371f4eb7db7e002556548f351386b423ea0007d6601b1f88e7",
+    "prepare_digest": "0f06c5acfce39b63eca5061f0484143f6addb34146cbf3aa0ca22b18a5ce1a6f",
+    "receipt_digest": "8db08576e802c381f8c7d80d70a8cd14a30215b385d7e8ee82b48d6caff74aeb",
+    "receipt_sig": "83274801fca1e22cbeda8a4973988844ee1c49fa0ff1041c3e57e181a9477f521f5a32b508974c454137de5b2a7f71342339db252f3655e7be4d79ed1ef72d37"
+  },
+  "block_2": {
+    "da_anchor_group": "679bf04c559be5ce6125b86c23c21b24c38c0847410cf7345d66c89876391fcb010000000000000003f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f942ef07a0adb3e01b520afdc2edc1ff66bd5eba3938554258377e5480ae5979d0453313c60cf06c7c51d723356de53a539b3202f9e2de68c8b2d8a624a4f4b0fcbe690296019bd95e20f0bb4a778ded19b8e5c3c56cdada26f1fad6ed212b1493f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f96e87dbf1be7399748fab67f41457975ed76139d562ce758818504fc3b210aba2bc28784e7056f7e8504e2a91df4a9edafe2f9be341c2651442e503c69d270b084aa03a663266fd371f4eb7db7e002556548f351386b423ea0007d6601b1f88e7f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f90d4d6d86806537d1bfba612531e872f46d8b36feba2e356ab5af48b891d0277d2e77b7b89e2d81b7d44dd9909f391b359355f6d5d82eda61f5e46b702a7aaedadf9a5711213ac3e649fa3b8ecd5743c5ed2ad4c97c164a4b38ea07c0557e3f62",
+    "accepted_ordinary_count": 3,
+    "window_nf_successor": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "window_leaf": "d705b1ab96bf484e8040ae5615fb2b186666138ff565604827bf9dc5c9cd2738",
+    "window_root": "6db8f1ac77d0e4edce6e28df4d4ea753308ad192c8baccadf7a30bd9a4a2d2e2",
+    "sigil_root": "b252155d3817eea530e9315606b2f7d9bf9204ba6d90116d9c7c4894f41c8aa5",
+    "history_leaf": "ddfd22d575625008b8a890a071663e2b91877f2df9bcbc0aef892bce8b25be97",
+    "publication_raw_root": "8dcfd937563f96b968fbcb7f933012b845d2e65ec3e56bf6c0b6bff100068d3f",
+    "publication_leaf_count": 3,
+    "publication_bound_root": "f17c896f86e5222b0151233dbb72a15a52f6b00f987a515e9698858f7b905b10",
+    "bundle": {
+      "aggregate_response": "40a7b86f33c02b8f16611fa74a2edc2522be0d0545d32a5c38c291e2dc4c8883",
+      "message_digest": "8eeacac3da19d07c3b48f73762b3a5c3d8c67da89214f0baa00371e3684856cc",
+      "publisher_signature": "6e7d20351bbd3c97504f859321769b9395a73a6ee55fed0e26ed109ebac4bf77bee2b04e815b4ffd02badfd318ecc5cd8ab43fb920b6cfce3c49bcc59f3d5e14",
+      "wire_bytes": 553,
+      "wire_sha256": "f227f4eb072dbc4867ec6352ec925ae18330e8f8a953aec55a983e144d6961f8"
+    }
+  },
+  "negative_cases": {
+    "alternate_signature_replay": {
+      "signature": "cca040f4eea11086a5ad5c73a66dd7672f06241e533fccb65813e0f4ac80da876ea762f194d2b10e15dad9821f3a345795791deb7538f1610a9c48ed6d021d48",
+      "reference_candidate_index_zero_based": 1,
+      "position": "Same L1 block, separate later canonical bundle. The same (d,mac) adds no occurrence.",
+      "accepted": false
+    },
+    "omitted_earlier_invalid": {
+      "omitted_list_index_zero_based": 0,
+      "recomputed_head": "a14ed7cbf3b7492a3631748c79acad236a883a34c2cbb323911075c29f10cf01",
+      "expected_head": "9d0bd1e4c517229d9564557f3ffaf8d0c62769abdf96f42a0e608accf708d6f0",
+      "complete_opening_verifies": false
+    },
+    "changed_mac_with_original_signature": {
+      "reference_candidate_index_zero_based": 1,
+      "replacement_mac": "be690296019bd95e20f0bb4a778ded19b8e5c3c56cdada26f1fad6ed212b1493",
+      "expected_bip340_verify": false
+    },
+    "later_valid_competitor": {
+      "reference_candidate_index_zero_based": 2,
+      "accepted_into_ledger": true,
+      "can_finalise": false
+    }
+  }
+}
