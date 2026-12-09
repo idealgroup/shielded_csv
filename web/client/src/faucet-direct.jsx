@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { FaucetClaimForm } from "./faucet-claim-form.jsx";
-import { FaucetAmount, readFaucetOutcome } from "./faucet.jsx";
+import { FaucetAmount, readFaucetOutcome, renewsOn } from "./faucet.jsx";
 import { FAUCET_PROVIDERS, isFaucetProvider } from "./faucet-providers.js";
 import { createFaucetActions, createTokenStore, discoverFaucetActions, running } from "./get-coins.js";
 import { FaucetTipOffer } from "./faucet-tip-offer.jsx";
@@ -140,18 +140,23 @@ export function DirectFaucet({ network, address = "", extra = [], walletAmount, 
       });
       // What the page offers: the faucet's sign-ins, and for each the claim key of a kept token to claim with
       // today. A sign-in is offered whatever was claimed before: another
-      // account brings claims of its own.
+      // account brings claims of its own. The next window's date shows
+      // while a kept key is signed in for the window under way, also once
+      // today's claim is made and only later days' tokens are left.
       const look = async () => {
         const tokens = {};
+        let enrolled = false;
         for (const entry of readKeys()) {
+          const view = await claimer(entry.key).view(status, [entry.provider]);
+          enrolled ||= view.enrolled;
           if (tokens[entry.provider]) continue;
-          const kind = (await claimer(entry.key).view(status, [entry.provider])).tokens[entry.provider];
+          const kind = view.tokens[entry.provider];
           if (kind) tokens[entry.provider] = { key: entry.key, kind };
         }
         const kinds = providers.map(provider => tokens[provider]?.kind).filter(Boolean);
         const first = amounts?.first ?? amounts?.claim;
         const amount = kinds.length && !kinds.includes("first") ? amounts?.claim : first;
-        return { offered: providers, tokens, first, amount: providers.length ? amount : null };
+        return { offered: providers, tokens, first, amount: providers.length ? amount : null, renews: enrolled ? renewsOn(status) : null };
       };
       // One at a time, in the order asked: an answer from before the day
       // turned must not land on top of one from after.
@@ -335,6 +340,7 @@ export function DirectFaucet({ network, address = "", extra = [], walletAmount, 
         {pending && <button type="button" className="rounded-lg border border-current px-3 py-2 disabled:opacity-45"
           disabled={busy} onClick={() => controller.current.cancelRetry()}>Back to claims</button>}
         {claims && !notice && !actions.length && <p role="status" className="text-sm">No claims are available right now.</p>}
+        {claims?.renews && !pending && <p className="text-[13px]">Next reward on {claims.renews}.</p>}
       </FaucetClaimForm>
     </>
   );

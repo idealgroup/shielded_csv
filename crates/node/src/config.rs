@@ -428,6 +428,12 @@ pub struct FaucetSection {
     pub campaign_start: Option<String>,
     /// How many days the campaign runs (default 14).
     pub campaign_days: Option<u32>,
+    /// Run the campaign again and again: window `k` is the `campaign_days`
+    /// from `campaign_start + k × campaign_days`, with no end. Each window
+    /// has a token secret, enrolments and limits of its own, and
+    /// `welcome_budget` is released anew in each. Default false: one
+    /// campaign.
+    pub campaign_repeat: Option<bool>,
     /// What an enrolment's first token pays, on any day of the campaign
     /// (default: `amount`).
     pub first_amount: Option<u64>,
@@ -442,7 +448,8 @@ pub struct FaucetSection {
     pub enrolments_first_day: Option<u32>,
     pub enrolments_per_day: Option<u32>,
     /// What welcomes may pay in all, released evenly over the campaign's
-    /// days. Unset: whatever the faucet holds.
+    /// days; with `campaign_repeat`, what they may pay in each window.
+    /// Unset: whatever the faucet holds.
     pub welcome_budget: Option<u64>,
     #[serde(default)]
     pub github: ProviderSection,
@@ -852,6 +859,8 @@ mod tests {
 
         assert!(config.faucet.campaign_start.is_some());
         assert!(config.faucet.campaign_days.is_some());
+        // Testers are paid with no end date: the campaign repeats.
+        assert_eq!(config.faucet.campaign_repeat, Some(true));
         for provider in [&config.faucet.github, &config.faucet.x] {
             assert!(provider.client_id.is_some());
             assert!(provider.client_secret.is_none(), "from faucet.env");
@@ -1050,6 +1059,7 @@ mod tests {
         assert!(full.faucet.courier.is_some());
         assert!(full.faucet.campaign_start.is_some());
         assert!(full.faucet.campaign_days.is_some());
+        assert!(full.faucet.campaign_repeat.is_some());
         assert!(full.faucet.first_amount.is_some());
         assert!(full.faucet.created_before.is_some());
         assert!(full.faucet.enrolment_cap.is_some());

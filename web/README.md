@@ -438,7 +438,7 @@ welcome's refusal is under "Welcome".
 
 If `client/network.json` names a `faucet` (the `glass faucet` service, see [the faucet](../docs/wallet.md#faucet)), a new wallet starts at ₿ 0 and is paid the faucet's `welcome_amount` (₿ 2 on the demo) as it is made where there is also a [captcha](#captcha) (the welcome). The faucet is a contact, and asking it is an ask like any other (`client/src/faucet.jsx`, with the ask lifecycle in `client/src/use-faucet-asks.js` and reconciliation in `client/src/faucet-asks.js`). In Request's contacts mode it is a row of its own, first while it has something to pay ("Pays ₿ 2 to each new wallet", from the amounts its `/status` states) and last once it has not ("Welcomed yesterday"). Its Request opens the separate page in a new tab, with no amount pad or message since what it pays is fixed: the amount, one line saying where the ask stands, and, while there is something to ask, Ask Faucet for the welcome and one "Ask with GitHub" button per configured sign-in. Once a welcome has been observed the pane has no button for it: there is nothing more to ask, and no separate button to recover a proof. Ask Faucet already recovers one, since the faucet answers a wallet it has paid by delivering that payment's proof again, which is what a wallet restored elsewhere needs. And a welcome ask the faucet took whose payment has not shown in Activity after three minutes (`STALLED` in `use-faucet-asks.js`) is asked again once by the wallet itself, through the same retry route, keeping its amount (a sign-in's ask is left to its own Retry, since its receiver is its own); the ask that replaces it is marked `auto` and is not asked again by itself. A recovery under way, however it began, offers Retry recovery. What it offers is discovered in the background and rechecked on reconnect or return to the page: sign-ins work without a captcha endpoint, a failed welcome capability check does not hide them, and a transient status failure keeps the sign-ins already known. Welcome availability does not depend on faucet balance or queue capacity, since an already-paid address may need proof recovery even when the faucet is empty.
 
-The faucet pays sign-ins during a campaign of a fixed run of days ([claim tokens](../docs/wallet.md#faucet)), and its `/status` says when (`campaign`). A sign-in pays nothing itself. It is needed once, and the claims that follow need none. Asking with a provider records the ask and sends the faucet the wallet's token requests (`faucet_token_requests`, derived from the seed in the wallet; no address or payment request): one for a first token, good on any day of the campaign, and one for each day left after today. The separate sign-in tab then goes to the provider. Back at the faucet page (`?faucet=issued&provider=`), its public outcome is relayed to the wallet and the ask goes on (`use-faucet-asks.js`): the app fetches the token responses (`POST <faucet>/tokens`), has the wallet complete them into tokens, checking each against the key the faucet published (`faucet_tokens`), keeps them, and redeems the first with the wallet's faucet request (`POST <faucet>/redeem`). The ask then stands as queued, like a welcome the faucet took, until its payment shows in Activity; to the user, signing in gets coins. The pane shows what the claim on offer pays, which is more for a sign-in's first (`first_amount`) than for a later day's (`amount`). On a later day the Faucet's pane names the provider in its claim button (for example, Claim today's GitHub coins). Each enrolled account has a separate daily claim; after one is claimed the button offers the next provider with a token for that day. It redeems that day's token with no sign-in: an ask like the others, made by a button and never by opening the page. A first token the faucet could not pay stays to be claimed the same way, before any day's token. A provider used for this campaign is not offered again (signing in again would get the same tokens), other sign-ins are offered for a further claim, and when nothing is left the pane says to come back tomorrow and the Faucet leaves Request's contacts for the day. Outside the campaign, or when the faucet says today's places are taken (`places: 0`), no sign-in is offered and the pane says the faucet is not taking sign-ins now. A claim the faucet could not pay (empty, busy), or is still paying from an earlier try whose answer was lost (`pending`), fails the ask and keeps its token; one the faucet no longer knows (it started afresh) drops that sign-in's tokens so it is offered again. An account turned away is told why: it is claiming in another wallet (`claimed`), it was made after the faucet's cutoff date (`young&before=`), today's places are taken (`later`), every place is taken (`full`), or no campaign is running (`closed`). A reload while a returned sign-in is collecting its coins is carried on by the app itself on the next load: it fetches the tokens again and takes a claim its first try already made, or is still making, as made. Signing in again from the same wallet gets the same tokens.
+The faucet pays sign-ins during a campaign of a fixed run of days ([claim tokens](../docs/wallet.md#faucet)), or, where it repeats (`campaign_repeat`), during one window of days after another, and its `/status` says when (`campaign`: the window under way, with `repeat: true` where it repeats). A sign-in pays nothing itself. It is needed once, and the claims that follow need none. Asking with a provider records the ask and sends the faucet the wallet's token requests (`faucet_token_requests`, derived from the seed in the wallet; no address or payment request): one for a first token, good on any day of the campaign, and one for each day left after today. The separate sign-in tab then goes to the provider. Back at the faucet page (`?faucet=issued&provider=`), its public outcome is relayed to the wallet and the ask goes on (`use-faucet-asks.js`): the app fetches the token responses (`POST <faucet>/tokens`), has the wallet complete them into tokens, checking each against the key the faucet published (`faucet_tokens`), keeps them, and redeems the first with the wallet's faucet request (`POST <faucet>/redeem`). The ask then stands as queued, like a welcome the faucet took, until its payment shows in Activity; to the user, signing in gets coins. The pane shows what the claim on offer pays, which is more for a sign-in's first (`first_amount`) than for a later day's (`amount`). On a later day the Faucet's pane names the provider in its claim button (for example, Claim today's GitHub coins). Each enrolled account has a separate daily claim; after one is claimed the button offers the next provider with a token for that day. It redeems that day's token with no sign-in: an ask like the others, made by a button and never by opening the page. A first token the faucet could not pay stays to be claimed the same way, before any day's token. A provider used for this campaign is not offered again (signing in again would get the same tokens) until the next window of a repeating campaign, whose new keys make the last window's tokens worthless: the app keeps tokens under the window they were for, its first day (`start`) with the key the faucet signs first tokens with (the `token_keys` entry for day 0), so a new window's day finds none kept for it and offers every sign-in again, as does a window with the same first day under new keys (after the faucet's `campaign_days` changed), and a restored wallet asks the faucet again; a token answer that comes after another tab kept another window's tokens asked for later leaves those alone (windows are ordered by when their tokens were asked for, the faucet's day and then the time, not by first day, which a longer `campaign_days` can move back), as does a late claim answer, which touches only the window it was claimed in; while a repeating window runs, a wallet signed in for it is told when the next starts (Next reward on 26 December.), as is a visitor to the faucet page's direct claim form who holds tokens; before any sign-in the pane says only Sign in to claim coins. The page has the faucet's day and campaign from the wallet with its other offers, and nothing else of its status. other sign-ins are offered for a further claim, and when nothing is left the pane says to come back tomorrow and the Faucet leaves Request's contacts for the day. Outside the campaign, or when the faucet says today's places are taken (`places: 0`), no sign-in is offered and the pane says the faucet is not taking sign-ins now. A claim the faucet could not pay (empty, busy), or is still paying from an earlier try whose answer was lost (`pending`), fails the ask and keeps its token; one the faucet no longer knows (it started afresh) drops that sign-in's tokens so it is offered again. An account turned away is told why: it is claiming in another wallet (`claimed`), it was made after the faucet's cutoff date (`young&before=`), today's places are taken (`later`), every place is taken (`full`), or no campaign is running (`closed`). A reload while a returned sign-in is collecting its coins is carried on by the app itself on the next load: it fetches the tokens again and takes a claim its first try already made, or is still making, as made. Signing in again from the same wallet gets the same tokens.
 
 The tokens are kept in this browser (`glass_faucet_tokens` in `localStorage`: the wallet's identity, the faucet's issuer name, and for each provider the campaign it signed in for, its unspent tokens, whether the first is spent and the last day claimed; and `glass_faucet_tokens_asked`, the day the faucet was last asked for a provider's tokens), not in the keyfile or its backup. They are bearer tokens for one claim each. A wallet restored in another browser gets them back without signing in, once it is open: once a day at most during the campaign after the faucet has answered (a request that got no answer is made again), for each provider it holds no tokens of, the app sends the faucet the wallet's token requests for every published key, which the faucet answers if they are a sign-in on record. That request, like the sign-in's, lets the faucet tie the browser's network address to the account's record; redemptions cannot be tied to either except by timing, and the first one follows its sign-in at once.
 
@@ -547,6 +547,72 @@ explorer. Lightning payments show on no explorer, so the Lightning step pays
 `test@lnurl.2-29-129-43.sslip.io`, a Mutinynet receiving node whose
 [received payments page](https://lnurl.2-29-129-43.sslip.io/received) lists
 recent payments by settle time, amount and payment-hash prefix.
+
+## Opening staging to testers
+
+Done once, in order, before external testers get the staging wallet. From
+the last step on, changes must keep testers' wallets
+([keeping testers' wallets](../CONTRIBUTING.md#keeping-testers-wallets)).
+
+- [ ] Land the remaining breaking changes on `main` first: keyfile, backup,
+  store and network-identity changes, and any planned reset of version
+  numbers (`KEYFILE_FORMAT`, `CONSENSUS_VERSION`, the store formats). After
+  the next step each needs a migration or another reset.
+- [ ] Dispatch `Deploy staging` from `main` with
+  `reset_staging_network=true`: the last reset before testers. From then
+  on staging upgrades in place.
+- [ ] Confirm the campaign in `[faucet]` of
+  [`deploy/staging/glass_coins.toml`](../deploy/staging/glass_coins.toml)
+  before testers sign in. The campaign repeats (`campaign_repeat = true`)
+  in windows of `campaign_days = 28` from `campaign_start`, with no end:
+  at each window's end the faucet deletes its token secret and
+  enrolments and opens the next, so testers sign in again every 28 days.
+  Check that `campaign_start` puts the window boundaries where wanted
+  (`/status` gives the window under way), and the per-window caps:
+  `enrolment_cap`, `enrolments_first_day`, `enrolments_per_day`, the
+  amounts (`amount`, `first_amount`, `welcome_amount`, `welcome_budget`),
+  and `created_before`, a fixed date that refuses accounts made after it.
+  Check that `[genesis_deposit] amount` covers about a year, 13 windows of
+  `enrolment_cap × (first_amount + 27 × amount) + welcome_budget` (the
+  config's comment shows the sum). Check that
+  `https://<faucet host>/faucet/status` lists both `github` and `x`. Their
+  client ids are `[faucet.github]` and `[faucet.x]`, their secrets
+  `GLASS_FAUCET_GITHUB_SECRET` and `GLASS_FAUCET_X_SECRET` in
+  `/etc/glass-faucet-test/faucet.env`. These settings change in a normal
+  upgrade; `[genesis_deposit] amount`, what the faucet can pay in all,
+  takes effect only with a reset (an upgrade keeps the running network's,
+  `deploy/staging/preserve-network.py`), so the reset step above must come
+  after it is set.
+- [ ] Confirm the withdrawal window in `[bridge]`: `opens` and `closes`
+  bound the days new Bitcoin and Lightning withdrawals are taken
+  ([withdrawals](../docs/wallet.md#withdrawals)); unset `closes` means no
+  end. `https://<host>/bridge/status` and `/lightning/status` report both.
+  They change in a normal upgrade.
+- [ ] Know what testers see of X. Sign-ins, for the campaign and for tips
+  to X handles, go to X itself (`[faucet.x]` sets only a client id, so the
+  faucet uses X's own OAuth endpoints). The
+  [stand-in for X](../deploy/staging/x-standin.mjs) answers only the
+  bridge's post gate: to unlock withdrawals a tester can post the wallet's
+  text on `/x-standin/`, which posts nowhere, or post on X. Stand-in posts
+  live in memory, so one not yet used is lost when a deploy restarts it.
+- [ ] Confirm `/etc/glass-faucet-test/app.env` is in place
+  ([Report an issue](#report-an-issue)): `curl https://<host>/report`
+  answers `enabled: true`.
+- [ ] Confirm the [test guide](#staging-wallet-test-guide) is served: the
+  staging workflow builds with `WALLET_TEST_GUIDE=1`, and
+  `https://<host>/test` loads.
+- [ ] Tell testers: the software is unaudited and for test funds only; the
+  wallet keeps its seed unencrypted in this browser's storage, where
+  anything with access to the browser profile can read it; never reuse the
+  12 words for anything else; a reset, announced beforehand, would end the
+  network and its coins.
+- [ ] Decide whether staging deploys stay automatic. `deploy.yml` calls the
+  staging workflow on every push to `main`, so every merge reaches testers.
+  Making staging dispatch-only would let changes be batched and checked
+  first.
+- [ ] Put the rule in force: replace the status line of
+  [keeping testers' wallets](../CONTRIBUTING.md#keeping-testers-wallets)
+  with "In force since <date>, when staging opened to testers."
 
 ## Loading without waiting
 

@@ -2,7 +2,7 @@
 # .github/workflows/deploy-staging.yml: a wallet on a network of its own
 # that differs from the demo network (deploy/glass_coins.toml) in five ways.
 # The validator sequences it (`sequencing`, [validator] block_time_ms); the
-# faucet runs a campaign with GitHub and X sign-ins ([faucet]); a bridge
+# faucet runs a repeating campaign with GitHub and X sign-ins ([faucet]); a bridge
 # pays withdrawals behind a post gate ([bridge]); a Lightning payout service pays
 # Lightning for coins ([lightning]); and the faucet serves the names service,
 # for tips to X handles ([names]). The services bind on
@@ -44,10 +44,18 @@ sequencing = "validator"
 # faucet's address (docs/wallet.md, Faucet). On each reset the host makes
 # the new network's faucet wallet in [faucet] data_dir and puts its address
 # in place of FAUCET_ADDRESS before the node first starts
-# (deploy/staging/restart-node.sh).
+# (deploy/staging/restart-node.sh). The amount takes effect only on a reset:
+# an upgrade keeps the one the running network started with
+# (deploy/staging/preserve-network.py).
+#
+# It covers about a year of the faucet's repeating campaign, 13 windows of
+# 28 days, at [faucet]'s caps. The most one window pays is
+#   enrolment_cap x (first_amount + (campaign_days - 1) x amount) + welcome_budget
+#   = 1000 x (800 + 27 x 230) + 210000 = 7010000 + 210000 = 7220000,
+# so 13 windows are 13 x 7220000 = 93860000.
 [genesis_deposit]
 recipient = "FAUCET_ADDRESS"
-amount = 4000000
+amount = 93860000
 
 [publisher]
 enable = true
@@ -162,8 +170,11 @@ fee_limit_sats = 10
 keyfile = "/run/glass-faucet-test-faucet/cli-wallet.bin"
 courier = "https://DEPLOY_HOST/courier"
 
-# The faucet campaign (docs/wallet.md, Faucet). The OAuth apps behind the
-# client ids below allow the callback
+# The faucet campaign (docs/wallet.md, Faucet), repeating with no end date:
+# window k runs the 28 days from campaign_start + 28k. Each window has its own
+# token secret and enrolments, so testers sign in again in each, and the
+# enrolment limits and welcome_budget apply to each window. The OAuth apps
+# behind the client ids below allow the callback
 # https://FAUCET_HOST/faucet/callback/<provider>.
 [faucet]
 addr = "127.0.0.1:9540"
@@ -185,7 +196,8 @@ welcome_amount = 2
 amount = 230
 first_amount = 800
 campaign_start = "2026-12-07"
-campaign_days = 14
+campaign_days = 28
+campaign_repeat = true
 created_before = "2026-02-01"
 enrolment_cap = 1000
 enrolments_first_day = 300

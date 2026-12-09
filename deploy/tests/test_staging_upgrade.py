@@ -181,13 +181,22 @@ fi
         self.assertFalse(self.calls.exists())
         self.assert_installed_release()
 
-    def test_changed_data_paths_and_genesis_amount_require_operator_action(self):
-        for old, new in [('bridge-v7', 'bridge-v8'), ('4000000', '5000000')]:
-            with self.subTest(setting=old):
-                result = self.prepare(self.config.replace(old, new))
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn('reset_staging_network=true', result.stderr)
+    def test_changed_data_paths_require_operator_action(self):
+        result = self.prepare(self.config.replace('bridge-v7', 'bridge-v8'))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('reset_staging_network=true', result.stderr)
         self.assertFalse(self.calls.exists())
+
+    def test_upgrade_keeps_the_running_genesis_amount(self):
+        amount = re.search(r'(?m)^amount = (\d+)$', self.config).group(1)
+        self.installed.write_text(self.installed.read_text().replace(f'amount = {amount}', 'amount = 4000000', 1))
+        result = self.prepare(self.config)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('takes effect on the next reset', result.stdout)
+        candidate = self.candidate.read_text()
+        self.assertIn('\namount = 4000000\n', candidate)
+        self.assertNotIn(f'amount = {amount}\n', candidate)
+        self.assertIn('campaign_repeat = true', candidate)
 
     def assert_installed_release(self):
         self.assertIn('BUILD=old', (self.install / 'glass').read_text())

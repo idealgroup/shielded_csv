@@ -1037,6 +1037,182 @@ async fn a_campaign_takes_sign_ins_only_on_its_days_and_leaves_no_records() {
     let _ = std::fs::remove_dir_all(nodes.courier_dir);
 }
 
+/// A repeating campaign never ends: `/status` gives the window under way,
+/// and a start finds which window the secret and records on disk are for.
+/// Those of an earlier window, or of none they name, are deleted and made
+/// afresh; a restart within the window keeps them.
+#[tokio::test]
+async fn a_repeating_campaign_starts_each_window_afresh_and_never_ends() {
+    let dir = std::env::temp_dir().join(format!("glass-faucet-repeat-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let nodes = Nodes::spawn(&dir, None).await;
+    let section = |name: &str, start: u32, repeat: Option<bool>| FaucetSection {
+        url: Some("http://127.0.0.1:1".into()),
+        app: Some("https://app.test/".into()),
+        data_dir: Some(dir.join(name)),
+        campaign_start: Some(date(start)),
+        campaign_days: Some(3),
+        campaign_repeat: repeat,
+        github: ProviderSection {
+            client_id: Some("faucet".into()),
+            client_secret: Some("shh".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // The faucet behind its router, which keeps it open for the test.
+    let status = |section: FaucetSection| {
+        let network = nodes.network.clone();
+        async move {
+            let faucet = Arc::new(Faucet::open(network, &section, None).await.unwrap());
+            let browser = Browser {
+                http: reqwest::Client::new(),
+                faucet: spawn_router(glass_cli::faucet::router(faucet)).await,
+            };
+            browser.status().await
+        }
+    };
+    let open = |section: FaucetSection| {
+        let network = nodes.network.clone();
+        async move { drop(Faucet::open(network, &section, None).await.unwrap()) }
+    };
+    // Over long ago as one campaign, but repeating: the window under way,
+    // the fifth, today its second day.
+    let start = today() - 13;
+    let now = status(section("served", start, Some(true))).await;
+    assert_eq!(
+        now["campaign"],
+        serde_json::json!({ "start": today() - 1, "days": 3, "repeat": true })
+    );
+    assert_eq!(now["token_keys"].as_array().unwrap().len(), 3);
+    let once = status(section("served-once", today(), None)).await;
+    assert_eq!(
+        once["campaign"],
+        serde_json::json!({ "start": today(), "days": 3 })
+    );
+
+    let wallet_dir = dir.join("faucet/wallet");
+    let [secret, issued, spent, window] =
+        ["tokens.key", "issued.json", "spent.json", "window.json"]
+            .map(|name| wallet_dir.join(name));
+    let records = || {
+        std::fs::write(
+            &issued,
+            br#"{"accounts":{"n":{"start":1,"requests":"00"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(&spent, br#"{"day":0,"nonces":[]}"#).unwrap();
+    };
+    let key = || std::fs::read(&secret).unwrap();
+    // The window `window.json` names.
+    let named =
+        || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&window).unwrap()).unwrap();
+    // No welcome is paid here: each window opens with none paid.
+    let window_of =
+        |start: u32, days: u32| serde_json::json!({ "start": start, "days": days, "welcomed": 0 });
+    let repeating = || section("faucet", start, Some(true));
+    open(repeating()).await;
+    assert_eq!(named(), window_of(today() - 1, 3));
+    let made = key();
+
+    // A restart within the window keeps its secret and records.
+    records();
+    open(repeating()).await;
+    assert_eq!(key(), made);
+    assert!(issued.exists() && spent.exists());
+    // And what welcomes had paid when it opened, which its welcomes count
+    // from.
+    let opened_with = serde_json::json!({ "start": today() - 1, "days": 3, "welcomed": 7 });
+    std::fs::write(&window, opened_with.to_string()).unwrap();
+    open(repeating()).await;
+    assert_eq!(key(), made);
+    assert_eq!(named(), opened_with);
+    // A record from before it was kept: what welcomes have paid now.
+    std::fs::write(
+        &window,
+        serde_json::json!({ "start": today() - 1, "days": 3 }).to_string(),
+    )
+    .unwrap();
+    open(repeating()).await;
+    assert_eq!(key(), made);
+    assert_eq!(named(), window_of(today() - 1, 3));
+
+    // The files of an earlier window: deleted, and this window's made.
+    std::fs::write(&window, window_of(today() - 4, 3).to_string()).unwrap();
+    open(repeating()).await;
+    assert_ne!(key(), made);
+    assert!(!issued.exists() && !spent.exists());
+    assert_eq!(named(), window_of(today() - 1, 3));
+
+    // A window of other days from the same first day (`campaign_days`
+    // changed, 13 days after the start either way): its keys differ, so
+    // its files are deleted and every account enrols afresh.
+    let made = key();
+    records();
+    let longer = || FaucetSection {
+        campaign_days: Some(4),
+        ..repeating()
+    };
+    open(longer()).await;
+    assert_ne!(key(), made);
+    assert!(!issued.exists() && !spent.exists());
+    assert_eq!(named(), window_of(today() - 1, 4));
+    // And back.
+    let made = key();
+    records();
+    open(repeating()).await;
+    assert_ne!(key(), made);
+    assert!(!issued.exists() && !spent.exists());
+    assert_eq!(named(), window_of(today() - 1, 3));
+    // A record that cannot be read names no window this one could be.
+    let made = key();
+    records();
+    std::fs::write(&window, (today() - 1).to_string()).unwrap();
+    open(repeating()).await;
+    assert_ne!(key(), made);
+    assert!(!issued.exists() && !spent.exists());
+    assert_eq!(named(), window_of(today() - 1, 3));
+
+    // A secret with no window named (the campaign before it repeated) is
+    // not taken for this window's.
+    let made = key();
+    records();
+    std::fs::remove_file(&window).unwrap();
+    open(repeating()).await;
+    assert_ne!(key(), made);
+    assert!(!issued.exists() && !spent.exists());
+    // A stop after an ended window's files were deleted and before the new
+    // window was written: the next start makes this window's.
+    std::fs::write(&window, window_of(today() - 4, 3).to_string()).unwrap();
+    for file in [&secret, &issued, &spent] {
+        std::fs::remove_file(file).unwrap_or_default();
+    }
+    open(repeating()).await;
+    assert!(secret.exists());
+    assert_eq!(named(), window_of(today() - 1, 3));
+
+    // Back to one campaign: a repeating window's files are not its own.
+    let made = key();
+    records();
+    open(section("faucet", today(), None)).await;
+    assert_ne!(key(), made);
+    assert!(!issued.exists() && !spent.exists() && !window.exists());
+
+    // Repeating needs a campaign to repeat.
+    let none = FaucetSection {
+        campaign_start: None,
+        github: ProviderSection::default(),
+        ..section("none", 0, Some(true))
+    };
+    assert!(
+        Faucet::open(nodes.network.clone(), &none, None)
+            .await
+            .is_err()
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(nodes.courier_dir);
+}
+
 /// Welcomes are paid from their budget and no more, an even share of it
 /// released each day of the campaign.
 #[tokio::test]

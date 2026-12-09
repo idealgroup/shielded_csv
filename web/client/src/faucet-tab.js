@@ -13,11 +13,16 @@ const matches = (data, session) => data?.protocol === PROTOCOL && data.session =
 // `tipsFull` says only whether the wallet links as many X handles as it
 // can, so the page offers no link it would refuse; which accounts it
 // links is never sent, since the faucet's operator also runs the tip
-// service and would learn that two accounts are one wallet's.
+// service and would learn that two accounts are one wallet's. Of the
+// faucet's own public status only its day and campaign go, for the pane to
+// say when a repeating campaign's next window starts.
 export function faucetPageState({ offers, asks = [], welcomed, busy, coordinationAvailable, claims, notice, tipsFull = false }) {
+  const campaign = offers.status?.campaign;
   return {
     tipsFull: tipsFull === true,
-    offers: { providers: offers.providers, welcome: offers.welcome, amounts: offers.amounts },
+    offers: { providers: offers.providers, welcome: offers.welcome, amounts: offers.amounts,
+      status: offers.status ? { today: offers.status.today,
+        campaign: campaign ? { start: campaign.start, days: campaign.days, repeat: campaign.repeat } : null } : null },
     asks: asks.map(({ provider, state, step, note, created, amount, recovery, auto, claim, refused }) =>
       ({ provider, state, step, note, created, amount, recovery, auto, claim, refused })),
     welcomed, busy, coordinationAvailable,

@@ -5,7 +5,9 @@
 //! account that signs in on one of them is enrolled for the rest: it gets a
 //! *first token*, good on any day of the campaign and paid more, and one
 //! token for each day after its sign-in. Someone who joins late has only
-//! the days left, and still the first token.
+//! the days left, and still the first token. A [`Schedule`] that repeats
+//! runs one campaign after another, each a *window* with a token secret and
+//! records of its own; everything here works on one window at a time.
 //!
 //! Three parts with narrow interfaces, so that a new way to join touches
 //! only the first:
@@ -158,7 +160,7 @@ pub const FIRST: u32 = 0;
 
 /// The days the faucet pays claims on: `days` of them from `start` (days
 /// since the Unix epoch, UTC).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Campaign {
     pub start: u32,
     pub days: u32,
@@ -192,8 +194,39 @@ impl Campaign {
     }
 }
 
+/// When the faucet pays claims: one campaign, or, repeating, windows of the
+/// campaign's length one after another from its start, with no end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Schedule {
+    /// The campaign, or the first window.
+    pub first: Campaign,
+    pub repeat: bool,
+}
+
+impl Schedule {
+    /// The campaign or window `day` falls in, or, before the first day, the
+    /// first. `None` once a campaign that does not repeat is over.
+    pub fn window(&self, day: u32) -> Option<Campaign> {
+        let first = self.first;
+        if day < first.start {
+            return Some(first);
+        }
+        if !self.repeat {
+            return (!first.over(day)).then_some(first);
+        }
+        // `day` minus its offset in the window: no overflow, and at most
+        // `day`.
+        let start = day - (day - first.start) % first.days;
+        Some(Campaign {
+            start,
+            days: first.days,
+        })
+    }
+}
+
 /// How many accounts may enrol: `cap` in all, `first_day` of them on the
-/// campaign's first day and `per_day` more each day after. Places not taken
+/// campaign's first day and `per_day` more each day after; in a repeating
+/// campaign, in each window, counted from its first day. Places not taken
 /// on one day are there the next. `None` is no limit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Enrolment {
@@ -333,7 +366,10 @@ impl Issued {
 /// Signs token requests on record.
 pub struct Issuer {
     issued: tokio::sync::Mutex<Issued>,
-    file: FileStorage,
+    /// The record's file, let go of (and its lock with it) once the
+    /// record is closed, so the next window's can be opened while a
+    /// sign-in of this one still holds it. Taken only under `issued`.
+    file: tokio::sync::Mutex<Option<FileStorage>>,
 }
 
 impl Issuer {
@@ -346,7 +382,7 @@ impl Issuer {
         };
         Ok(Issuer {
             issued: tokio::sync::Mutex::new(issued),
-            file,
+            file: tokio::sync::Mutex::new(Some(file)),
         })
     }
 
@@ -367,7 +403,9 @@ impl Issuer {
             Err(refused) => Ok(Err(refused)),
             Ok(true) => {
                 let saved = async {
-                    self.file
+                    let file = self.file.lock().await;
+                    file.as_ref()
+                        .context("the record of issuance is closed")?
                         .save(&serde_json::to_vec(&*issued)?)
                         .await
                         .map_err(|e| anyhow::anyhow!(e))
@@ -397,10 +435,12 @@ impl Issuer {
     /// Waits for a record being written, which holds the same lock, so the
     /// caller can delete the file knowing nothing writes it again.
     pub async fn clear(&self) {
-        *self.issued.lock().await = Issued {
+        let mut issued = self.issued.lock().await;
+        *issued = Issued {
             closed: true,
             ..Default::default()
         };
+        self.file.lock().await.take();
     }
 
     /// Answer `requests`: the first token's and one for each day a daily
@@ -651,11 +691,11 @@ pub struct Redeemer {
     /// The digest of the challenge this faucet's tokens answer.
     challenge: [u8; 32],
     spent: std::sync::Mutex<Spent>,
-    file: FileStorage,
-    /// Held from the snapshot of `spent` to the end of its write, so two
-    /// claims paid at once write one after the other and the later
-    /// snapshot is the one left on disk.
-    saving: tokio::sync::Mutex<()>,
+    /// The record's file, held from the snapshot of `spent` to the end of
+    /// its write, so two claims paid at once write one after the other and
+    /// the later snapshot is the one left on disk. Let go of (and its lock
+    /// with it) once the record is closed.
+    saving: tokio::sync::Mutex<Option<FileStorage>>,
 }
 
 impl Redeemer {
@@ -671,8 +711,7 @@ impl Redeemer {
                 .digest()
                 .map_err(|e| anyhow::anyhow!("the faucet's url cannot name a token issuer: {e}"))?,
             spent: std::sync::Mutex::new(spent),
-            file,
-            saving: tokio::sync::Mutex::new(()),
+            saving: tokio::sync::Mutex::new(Some(file)),
         })
     }
 
@@ -740,17 +779,16 @@ impl Redeemer {
         &self,
         made: impl Fn(u64, &[u8; 32]) -> bool,
     ) -> anyhow::Result<(usize, usize)> {
-        let _saving = self.saving.lock().await;
+        let saving = self.saving.lock().await;
         let (settled, bytes) = {
             let mut spent = self.spent.lock().unwrap();
             let settled = spent.recover(made);
             (settled, serde_json::to_vec(&*spent)?)
         };
-        if settled != (0, 0) {
-            self.file
-                .save(&bytes)
-                .await
-                .map_err(|e| anyhow::anyhow!(e))?;
+        if settled != (0, 0)
+            && let Some(file) = saving.as_ref()
+        {
+            file.save(&bytes).await.map_err(|e| anyhow::anyhow!(e))?;
         }
         Ok(settled)
     }
@@ -793,7 +831,10 @@ impl Redeemer {
     /// Change the record and write it out, one write at a time. Nothing is
     /// written once the campaign is over.
     async fn write(&self, change: impl FnOnce(&mut Spent)) -> anyhow::Result<()> {
-        let _saving = self.saving.lock().await;
+        let saving = self.saving.lock().await;
+        let Some(file) = saving.as_ref() else {
+            return Ok(());
+        };
         let bytes = {
             let mut spent = self.spent.lock().unwrap();
             if spent.closed {
@@ -802,7 +843,7 @@ impl Redeemer {
             change(&mut spent);
             serde_json::to_vec(&*spent)?
         };
-        self.file.save(&bytes).await.map_err(|e| anyhow::anyhow!(e))
+        file.save(&bytes).await.map_err(|e| anyhow::anyhow!(e))
     }
 
     /// The token with `nonce` was not paid: it may be redeemed again.
@@ -814,11 +855,12 @@ impl Redeemer {
     /// Waits for a record being written, so the caller can delete the file
     /// knowing nothing writes it again.
     pub async fn clear(&self) {
-        let _saving = self.saving.lock().await;
+        let mut saving = self.saving.lock().await;
         *self.spent.lock().unwrap() = Spent {
             closed: true,
             ..Default::default()
         };
+        saving.take();
     }
 }
 

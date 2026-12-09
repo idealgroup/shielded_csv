@@ -4,11 +4,13 @@
 // the faucet offers this browser, the faucet page's pane, and what a sign-in
 // came back with.
 //
-// The faucet pays sign-ins during a campaign of a fixed run of days. A
-// sign-in pays nothing itself: it gets the wallet a first claim token and
-// one for each day left (get-coins.js), and back from it the app fetches
-// them and claims the first at once (use-faucet-asks.js). On a later day
-// the pane offers Claim today's coins, with no sign-in.
+// The faucet pays sign-ins during a campaign of a fixed run of days, or,
+// where it repeats, during one window of days after another. A sign-in
+// pays nothing itself: it gets the wallet a first claim token and one for
+// each day left (get-coins.js), and back from it the app fetches them and
+// claims the first at once (use-faucet-asks.js). On a later day the pane
+// offers Claim today's coins, with no sign-in. A new window has new keys,
+// so the pane offers sign-in again once it starts.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { PressDepth } from "./components/interior/press-depth";
 import { discoverFaucetActions } from "./get-coins.js";
@@ -67,6 +69,17 @@ export function useFaucetOffers(faucet, retry) {
 // and the sign-ins that would get new tokens. Before that is known, every
 // sign-in the faucet offers.
 const signable = (offers, claims) => claims?.signable ?? offers.providers;
+
+// The day the next window of a repeating campaign starts, in words, when
+// one is under way by the faucet's `status`: a wallet signed in for this
+// window signs in again then for its next reward.
+// Null for a campaign that does not repeat, or outside one.
+export function renewsOn(status) {
+  const { start, days, repeat } = status?.campaign ?? {};
+  if (repeat !== true || !Number.isInteger(start) || !Number.isInteger(days) || !Number.isInteger(status.today)
+    || status.today < start || status.today >= start + days) return null;
+  return new Date((start + days) * 86_400_000).toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" });
+}
 
 // What the claim on offer pays: more for a sign-in's first.
 export const claimAmount = (offers, claims) => (claims?.first ? offers.amounts.first ?? offers.amounts.claim : offers.amounts.claim);
@@ -156,6 +169,7 @@ export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, wel
   // failure, a claim the faucet could not pay or a sign-in that failed
   // before or without its callback, has no other place, so it stays,
   // under its sign-in's name, like a welcome's refusal.
+  const renews = renewsOn(offers.status);
   const listed = states.filter(({ entry, line }) => !(entry.provider && entry.state === "failed" && entry.refused && !line));
   const welcome = states.find(({ entry }) => !entry.provider);
   const waiting = states.some((state) => state.waiting);
@@ -163,14 +177,16 @@ export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, wel
     : claimable ? claimAmount(offers, claims)
     : signIns.length ? offers.amounts.first ?? offers.amounts.claim
     : offers.providers.length ? offers.amounts.claim : null);
-  const line = !coordinationAvailable
+  const said = !coordinationAvailable
     ? "This browser cannot coordinate faucet requests across tabs. Use HTTPS and an up-to-date browser."
     : canWelcome
       ? "The faucet pays each new wallet once."
       : claimable
         ? "Today's coins are ready. No sign-in needed."
       : signIns.length
-        ? "Sign in to ask: the faucet pays each account once a day while its campaign runs."
+        ? (renews
+          ? "Sign in to claim coins."
+          : "Sign in to ask: the faucet pays each account once a day while its campaign runs.")
       : offers.providers.length && claims && !claims.enrolled
         ? "The faucet is not taking sign-ins now."
       : offers.providers.length
@@ -178,6 +194,12 @@ export function FaucetPane({ offers, ask, asks = ask ? [ask] : [], askedAgo, wel
         : welcomed
           ? `Welcomed ${welcomedAgo}, nothing more to ask`
           : "The faucet has nothing to pay right now.";
+  // A wallet signed in for this window is told when the next window, and
+  // the sign-in it takes, starts; before any sign-in there is nothing to
+  // tell.
+  const renewal = renews && claims?.enrolled && coordinationAvailable && !canWelcome
+    ? ` Next reward on ${renews}.` : "";
+  const line = said + renewal;
   const welcomeLabel = welcome?.recovery ? "Retry recovery"
     : welcome?.interrupted || welcome?.entry.state === "queued" ? "Retry welcome" : "Ask Faucet";
   const welcomeAction = canAskWelcome(welcome)

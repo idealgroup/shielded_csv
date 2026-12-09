@@ -9,8 +9,10 @@
 //! the address `[genesis_deposit] recipient` takes; then the network starts
 //! (`docs/wallet.md`, "Faucet"). The faucet's address and its deposit are
 //! public. It pays social logins during one campaign, a fixed
-//! run of days (`[faucet] campaign_start`, `campaign_days`). An account
-//! signs in once and is enrolled for the rest of the campaign: it gets a
+//! run of days (`[faucet] campaign_start`, `campaign_days`), or, with
+//! `campaign_repeat`, during one such window after another with no end. An
+//! account signs in once and is enrolled for the rest of the campaign (or
+//! window): it gets a
 //! first token, paid `first_amount` on any day, and a token for each day
 //! after the sign-in, paid `amount` on its day. The tokens are issued blind
 //! ([`tokens`]), so the faucet cannot tell which login a claim is, and a
@@ -39,7 +41,15 @@
 //! account made for the campaign is not paid. Enrolment can be limited
 //! (`enrolment_cap`, `enrolments_first_day`, `enrolments_per_day`), which
 //! bounds what the campaign can pay. When the campaign is over the token
-//! secret and the records of who enrolled are deleted. The payment is the wallet's
+//! secret and the records of who enrolled are deleted. When a repeating
+//! campaign's window ends the same happens, and the next window gets a new
+//! secret, so its keys, enrolments and limits start afresh and every account
+//! signs in again; `<data_dir>/wallet/window.json` names the window (its
+//! first day and length) the secret and records on disk are for, so a
+//! restart in a later window, or after `campaign_days` changed, or one that
+//! finds none named, deletes them first. Windows only move forward: a
+//! request that read the day just before midnight, answered once the next
+//! window is open, gets no window rather than closing the new one. The payment is the wallet's
 //! own `pay`, to the courier the request names, which must be the faucet's
 //! courier; it returns once the publisher has accepted the sigil, and a
 //! background loop ratchets on it and delivers the proof once it lands.
@@ -67,7 +77,9 @@
 //! cannot tell who made it, and is told only the proof-of-work level the
 //! captcha asked for it. With `[faucet] welcome_budget`, welcomes are
 //! paid from that much and no more, released evenly over the campaign's
-//! days, so they cannot eat into what claims are owed. It pays at most one welcome per recipient
+//! days (with `campaign_repeat`, that much again in each window, with
+//! nothing carried over from one window to the next), so they
+//! cannot eat into what claims are owed. It pays at most one welcome per recipient
 //! address (a previous claim's payout to that address also counts), and bounds
 //! the queue's length. Welcomes are paid in batches, many payees on one sigil, each
 //! time no payout is landing and no claim is waiting, those asked the lowest
@@ -127,7 +139,7 @@ use glass_wallet::{Direction, Network, Status, Transfer, WalletError, WalletServ
 use crate::names::{Names, NamesOutcome};
 use crate::wallet::NetworkArgs;
 use privacypass::Nonce;
-use tokens::{Campaign, Enrolment, Issuer, Kind, Redeemer, Refused, Rejected, Secret};
+use tokens::{Campaign, Enrolment, Issuer, Kind, Redeemer, Refused, Rejected, Schedule, Secret};
 
 #[derive(Args, Debug)]
 pub struct FaucetArgs {
@@ -769,20 +781,26 @@ pub struct Faucet {
     /// payout or background cycle ([`Self::note_balance`]), for `/status`
     /// and welcome admission to read without waiting for a payout under way.
     balance: AtomicU64,
-    /// The days claims are paid on, if a campaign is configured.
-    campaign: Option<Campaign>,
-    /// What nullifiers are keyed with and token keys derive from, with the
-    /// keys it publishes: until the campaign is over, then gone.
-    live: std::sync::RwLock<Option<Live>>,
+    /// The days claims are paid on, if a campaign is configured: one
+    /// campaign, or windows of it repeating.
+    schedule: Option<Schedule>,
+    /// The campaign or window under way, or about to start: its token
+    /// secret, the keys it publishes and its records of issued and spent
+    /// tokens, for requests to read without waiting. Emptied at once when
+    /// its window ends or the campaign is over.
+    live: std::sync::RwLock<Option<Arc<Live>>>,
+    /// The window whose secret and records are open, as on disk, and the
+    /// latest window asked for. Apart from `live`: a request cancelled
+    /// while the deletion waited leaves this as it was, and the next call
+    /// finishes it.
+    open: Mutex<Opened>,
     /// The token secret and the records of issued and spent tokens, deleted
-    /// when the campaign is over.
+    /// when the campaign or its window is over.
     token_files: [PathBuf; 3],
-    /// Whether that deletion has run to its end. Apart from `live`, which
-    /// is emptied at once: a request cancelled while the deletion waited
-    /// leaves this unset, and the next call finishes it.
-    cleaned: Mutex<bool>,
-    issuer: Issuer,
-    redeemer: Redeemer,
+    /// With a repeating schedule, which window those files are for: written
+    /// before a window's secret is made, so a restart never takes another
+    /// window's secret or records for its own.
+    window_file: PathBuf,
     /// How many accounts may enrol, and how fast.
     enrolment: Enrolment,
     /// The faucet's stable name as a token issuer, independent of HTTP routing.
@@ -806,6 +824,12 @@ pub struct Faucet {
     /// `welcomed`.
     welcome_budget: Option<u64>,
     welcome_spent: AtomicU64,
+    /// What welcomes have paid, leaving out a batch counted and not yet
+    /// settled (paid, or given back): what a window opening records as
+    /// paid before it ([`Live::welcomed`]), and nothing else reads. A batch under way when it opens
+    /// then counts against the new window, never adding to its budget if
+    /// it fails.
+    welcome_settled: AtomicU64,
     welcomed_file: FileStorage,
     /// Welcomes queued, to be paid `welcome_amount` each by
     /// [`Self::pay_welcomes`], which `welcomed` wakes, and the addresses
@@ -830,10 +854,85 @@ pub struct Faucet {
     names: Option<Arc<Names>>,
 }
 
-/// The token secret while the campaign is not over, and the keys published.
+/// One campaign or window: its token secret, the keys published, and its
+/// records of who enrolled and which tokens are spent. A sign-in or claim
+/// holds the one it began in, whose records are closed when that window
+/// ends, so it writes nothing into the next.
 struct Live {
-    secret: Arc<Secret>,
+    window: Campaign,
+    /// With a repeating schedule, what welcomes had paid in all when the
+    /// window opened: it may pay up to that and its own share of
+    /// `welcome_budget` ([`welcome_allowed`]).
+    welcomed: u64,
+    secret: Secret,
     keys: Vec<DayKey>,
+    issuer: Issuer,
+    redeemer: Redeemer,
+}
+
+/// The window whose secret and records are open, and how far the faucet
+/// has gone: windows only ever follow one another, so a request that read
+/// the day before midnight, and asks for a window after a later one has
+/// opened, neither closes the later one nor opens its own again.
+struct Opened {
+    /// `None` once its files are closed and deleted, with none opened in
+    /// their place.
+    live: Option<Arc<Live>>,
+    /// The latest window asked for, by [`order`].
+    reached: u64,
+}
+
+/// Where `window` (of [`Schedule::window`]) comes among the windows: by its
+/// first day, and the campaign's end (`None`) after all of them.
+fn order(window: Option<Campaign>) -> u64 {
+    window.map_or(u64::MAX, |window| u64::from(window.start))
+}
+
+/// What `window.json` holds: the window the token secret and records on
+/// disk are for, and what welcomes had paid in all when it opened.
+#[derive(Serialize, Deserialize)]
+struct WindowRecord {
+    #[serde(flatten)]
+    window: Campaign,
+    /// Absent in a record written before it was kept: then what welcomes
+    /// have paid at the next start stands in for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    welcomed: Option<u64>,
+}
+
+/// Open `window`'s token secret and records in `files`, making a secret
+/// if there is none. With a repeating schedule `window_file` is written
+/// first, naming the window and `welcomed`, what welcomes had paid when it
+/// opened, so a secret made after it is known to be this window's.
+async fn open_window(
+    files: &[PathBuf; 3],
+    window_file: Option<&std::path::Path>,
+    issuer_name: &str,
+    window: Campaign,
+    welcomed: u64,
+) -> anyhow::Result<Live> {
+    if let Some(window_file) = window_file {
+        let record = WindowRecord {
+            window,
+            welcomed: Some(welcomed),
+        };
+        FileStorage::open(window_file)?
+            .save(&serde_json::to_vec(&record)?)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))
+            .context("recording the campaign window")?;
+    }
+    let secret = Secret::open(&FileStorage::open(&files[0])?).await?;
+    let issuer = Issuer::open(FileStorage::open(&files[1])?).await?;
+    let redeemer = Redeemer::open(FileStorage::open(&files[2])?, issuer_name).await?;
+    Ok(Live {
+        keys: tokens::keys(&secret, &window),
+        window,
+        welcomed,
+        secret,
+        issuer,
+        redeemer,
+    })
 }
 
 #[derive(Deserialize)]
@@ -880,9 +979,14 @@ struct TokensBody {
 /// What `/status` says of the campaign.
 #[derive(Serialize)]
 struct CampaignStatus {
-    /// Its first day, and how many it runs.
+    /// Its first day, and how many it runs: of the window under way, when
+    /// it repeats.
     start: u32,
     days: u32,
+    /// Present, and true, when the campaign repeats: another window starts
+    /// on the day this one ends.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    repeat: bool,
 }
 
 #[derive(Deserialize)]
@@ -997,7 +1101,7 @@ pub async fn run(args: FaucetArgs) -> anyhow::Result<()> {
                 _ = poll.tick() => {},
                 () = settling.welcomed.notified() => {}
             }
-            settling.secret(tokens::day_of(now())).await;
+            settling.live(tokens::day_of(now())).await;
             settling.settle_account().await;
             settling.pay_welcomes().await;
         }
@@ -1238,7 +1342,7 @@ impl Faucet {
         {
             credit_genesis_deposit(&mut wallet, &deposit).await?;
         }
-        let campaign = match &section.campaign_start {
+        let schedule = match &section.campaign_start {
             Some(date) => {
                 let start = day_of_date(date)
                     .with_context(|| format!("[faucet] campaign_start {date:?} is not a date"))?;
@@ -1248,12 +1352,21 @@ impl Faucet {
                     "[faucet] campaign_days must be from 1 to {}",
                     MAX_TOKENS - 1
                 );
-                Some(Campaign { start, days })
+                Some(Schedule {
+                    first: Campaign { start, days },
+                    repeat: section.campaign_repeat.unwrap_or(false),
+                })
             }
-            None => None,
+            None => {
+                anyhow::ensure!(
+                    section.campaign_repeat != Some(true),
+                    "[faucet] campaign_repeat needs campaign_start: it repeats a campaign"
+                );
+                None
+            }
         };
         anyhow::ensure!(
-            providers.is_empty() || campaign.is_some() || names.is_some(),
+            providers.is_empty() || schedule.is_some() || names.is_some(),
             "[faucet] campaign_start is required with a login provider: claims are paid during \
              a campaign"
         );
@@ -1277,40 +1390,94 @@ impl Faucet {
             None => None,
         };
         let token_files = ["tokens.key", "issued.json", "spent.json"].map(|name| dir.join(name));
-        // A campaign that is over leaves no secret and no record of who
-        // enrolled, and none is made again.
+        let window_file = dir.join("window.json");
         let today = tokens::day_of(now());
-        let mut cleaned = false;
-        let live = match &campaign {
-            Some(campaign) if campaign.over(today) => {
+        let window = schedule.and_then(|schedule| schedule.window(today));
+        let welcomed_file = FileStorage::open(dir.join("welcomed.json"))?;
+        let welcome_spent = match welcomed_file.load().await.map_err(|e| anyhow::anyhow!(e))? {
+            Some(bytes) => serde_json::from_slice::<u64>(&bytes)
+                .context("reading what the faucet's welcomes have paid")?,
+            None => 0,
+        };
+        // What welcomes had paid when the window under way opened: as its
+        // record says when the files on disk are its own, and otherwise
+        // what they have paid now, as it opens.
+        let mut welcomed = welcome_spent;
+        if let Some(schedule) = schedule {
+            // The window the files on disk are for, if they say: its first
+            // day and its length, since keys are made for both. A record
+            // that cannot be read names no window this one could be.
+            let recorded = FileStorage::open(&window_file)?
+                .load()
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?
+                .map(|bytes| serde_json::from_slice::<WindowRecord>(&bytes).ok());
+            if schedule.repeat {
+                // Files of another window (another first day, or as many
+                // days from the same one after `campaign_days` changed),
+                // or of no window they name (a campaign before it
+                // repeated), are not this window's: they are deleted, and
+                // its own made afresh, so every account enrols again under
+                // the new keys.
+                let recorded = recorded.flatten();
+                let ours = recorded.as_ref().map(|record| record.window) == window;
+                if ours && let Some(before) = recorded.and_then(|record| record.welcomed) {
+                    welcomed = before;
+                }
+                if let Some(window) = window
+                    && !ours
+                    && token_files.iter().any(|file| file.exists())
+                {
+                    println!(
+                        "faucet: the token secret and records on disk are not for the campaign \
+                         window of {} days from day {}; they are deleted",
+                        window.days, window.start
+                    );
+                }
+                anyhow::ensure!(
+                    ours || remove_token_files(&token_files),
+                    "could not delete the token secret and records of an earlier campaign window"
+                );
+            } else if window.is_none() || recorded.is_some() {
+                // A campaign that is over leaves no secret and no record of
+                // who enrolled, and none is made again. Nor are a repeating
+                // window's files taken for a campaign's.
                 remove_token_files(&token_files);
-                cleaned = true;
-                None
+                remove_token_files(std::slice::from_ref(&window_file));
             }
-            Some(campaign) => {
-                let secret = Secret::open(&FileStorage::open(&token_files[0])?).await?;
-                Some(Live {
-                    keys: tokens::keys(&secret, campaign),
-                    secret: Arc::new(secret),
-                })
-            }
+        }
+        let live = match window {
+            Some(window) => Some(Arc::new(
+                open_window(
+                    &token_files,
+                    schedule
+                        .is_some_and(|schedule| schedule.repeat)
+                        .then_some(window_file.as_path()),
+                    issuer_name,
+                    window,
+                    welcomed,
+                )
+                .await?,
+            )),
             None => None,
         };
-        let issuer = Issuer::open(FileStorage::open(&token_files[1])?).await?;
-        let redeemer = Redeemer::open(FileStorage::open(&token_files[2])?, issuer_name).await?;
         // A stop between a claim's coin and the record of its token: the
         // wallet's history says which of the two it was. Before anything
         // is paid, and a record that cannot be settled stops the faucet,
         // since a later payment could take the id of one never made.
-        let (paid, freed) = redeemer
-            .recover(|transfer, to| {
-                wallet
-                    .history()
-                    .iter()
-                    .any(|t| t.id == transfer && sent_mailbox(t) == Some(*to))
-            })
-            .await
-            .context("settling the claims a restart cut short")?;
+        let (paid, freed) = match &live {
+            Some(live) => live
+                .redeemer
+                .recover(|transfer, to| {
+                    wallet
+                        .history()
+                        .iter()
+                        .any(|t| t.id == transfer && sent_mailbox(t) == Some(*to))
+                })
+                .await
+                .context("settling the claims a restart cut short")?,
+            None => (0, 0),
+        };
         if (paid, freed) != (0, 0) {
             println!(
                 "faucet: a restart cut {} claims short: {paid} had made their coin and spent \
@@ -1318,12 +1485,6 @@ impl Faucet {
                 paid + freed
             );
         }
-        let welcomed_file = FileStorage::open(dir.join("welcomed.json"))?;
-        let welcome_spent = match welcomed_file.load().await.map_err(|e| anyhow::anyhow!(e))? {
-            Some(bytes) => serde_json::from_slice::<u64>(&bytes)
-                .context("reading what the faucet's welcomes have paid")?,
-            None => 0,
-        };
         let amount = Value(section.amount.unwrap_or(100));
         let first_amount = Value(section.first_amount.unwrap_or(amount.0));
         let welcome_amount = Value(section.welcome_amount.unwrap_or(5));
@@ -1354,12 +1515,14 @@ impl Faucet {
         Ok(Self {
             balance: AtomicU64::new(wallet.committed_balance().map_or(0, |balance| balance.0)),
             wallet: Mutex::new(wallet),
-            campaign,
-            live: std::sync::RwLock::new(live),
+            schedule,
+            live: std::sync::RwLock::new(live.clone()),
+            open: Mutex::new(Opened {
+                live,
+                reached: order(window),
+            }),
             token_files,
-            cleaned: Mutex::new(cleaned),
-            issuer,
-            redeemer,
+            window_file,
             enrolment: Enrolment {
                 cap: section.enrolment_cap,
                 first_day: section.enrolments_first_day,
@@ -1383,6 +1546,7 @@ impl Faucet {
             first_amount,
             welcome_budget: section.welcome_budget,
             welcome_spent: AtomicU64::new(welcome_spent),
+            welcome_settled: AtomicU64::new(welcome_spent),
             welcomed_file,
             welcomes: std::sync::Mutex::new(welcomes),
             welcomed: Notify::new(),
@@ -1433,42 +1597,123 @@ impl Faucet {
         Redirect::to(url.as_str())
     }
 
-    /// The token secret on `today`, while the campaign is not over. Once it
-    /// is, the secret and the records of issued and spent tokens are
-    /// deleted, here and on disk, and the keyed hashes of who enrolled can
-    /// no longer be tested against an account.
-    async fn secret(&self, today: u32) -> Option<Arc<Secret>> {
-        let campaign = self.campaign?;
-        if !campaign.over(today) {
-            return self
-                .live
-                .read()
-                .unwrap()
-                .as_ref()
-                .map(|live| live.secret.clone());
+    /// The campaign or window of `today`, while the campaign is not over:
+    /// its token secret, keys and records. When the campaign is over, or a
+    /// window ends, the secret and the records of issued and spent tokens
+    /// are deleted, here and on disk, and the keyed hashes of who enrolled
+    /// can no longer be tested against an account; with a repeating
+    /// schedule the next window's are then made, under a new secret.
+    /// `None` too for a day whose window a later one has followed: a
+    /// request that read the day just before midnight is answered as after
+    /// a campaign's end, and the later window is left as it is.
+    async fn live(&self, today: u32) -> Option<Arc<Live>> {
+        let window = self.schedule?.window(today);
+        {
+            let live = self.live.read().unwrap();
+            if let Some(live) = live.as_ref() {
+                if Some(live.window) == window {
+                    return Some(live.clone());
+                }
+                if order(window) < order(Some(live.window)) {
+                    return None;
+                }
+            }
         }
-        // The secret is out of use at once. The deletion can wait on a
-        // record being written, and whoever asked may leave meanwhile (a
-        // request cancelled, say), so it is marked done only at its end
-        // and any later call takes it up again.
-        self.live.write().unwrap().take();
-        let mut cleaned = self.cleaned.lock().await;
-        if !*cleaned {
+        {
+            // The secret is out of use at once.
+            let mut live = self.live.write().unwrap();
+            if live
+                .as_ref()
+                .is_some_and(|live| order(Some(live.window)) < order(window))
+            {
+                *live = None;
+            }
+        }
+        // The deletion can wait on a record being written, and whoever
+        // asked may leave meanwhile (a request cancelled, say), so the
+        // window is let go of only at its end and any later call takes it
+        // up again.
+        let mut open = self.open.lock().await;
+        if order(window) < open.reached {
+            return None;
+        }
+        open.reached = order(window);
+        if let Some(current) = open.live.as_ref() {
+            if Some(current.window) == window {
+                *self.live.write().unwrap() = Some(current.clone());
+                return Some(current.clone());
+            }
             // The records are closed first, which waits for any being
             // written: a sign-in or claim that began before midnight then
             // writes nothing after the files are gone.
-            self.issuer.clear().await;
-            self.redeemer.clear().await;
-            remove_token_files(&self.token_files);
-            *cleaned = true;
-            println!("faucet: the campaign is over; its token secret and records are deleted");
+            current.issuer.clear().await;
+            current.redeemer.clear().await;
+            // A file left behind would be taken for the next window's.
+            if !remove_token_files(&self.token_files) && window.is_some() {
+                return None;
+            }
+            let ended = current.window.start;
+            open.live = None;
+            if window.is_some() {
+                println!(
+                    "faucet: the campaign window from day {ended} is over; its token secret and \
+                     records are deleted"
+                );
+            } else {
+                println!("faucet: the campaign is over; its token secret and records are deleted");
+            }
         }
-        None
+        let window = window?;
+        // Only a repeating schedule gets here: a campaign's own window is
+        // opened at start.
+        let window_file = self
+            .schedule
+            .is_some_and(|schedule| schedule.repeat)
+            .then_some(self.window_file.as_path());
+        let welcomed = self.welcome_settled.load(Ordering::Relaxed);
+        match open_window(
+            &self.token_files,
+            window_file,
+            &self.issuer_name,
+            window,
+            welcomed,
+        )
+        .await
+        {
+            Ok(live) => {
+                let live = Arc::new(live);
+                open.live = Some(live.clone());
+                *self.live.write().unwrap() = Some(live.clone());
+                println!(
+                    "faucet: the campaign window from day {} is open",
+                    window.start
+                );
+                Some(live)
+            }
+            Err(e) => {
+                eprintln!("faucet: could not open the campaign window: {e:#}");
+                None
+            }
+        }
     }
 
-    /// The campaign, if `today` is one of its days.
+    /// [`Self::live`] now, and the day it is for: read again if the day
+    /// turned while the first read waited and found a later window open.
+    async fn live_now(&self) -> (u32, Option<Arc<Live>>) {
+        let today = tokens::day_of(now());
+        let live = self.live(today).await;
+        let again = tokens::day_of(now());
+        if live.is_none() && again != today {
+            return (again, self.live(again).await);
+        }
+        (today, live)
+    }
+
+    /// The campaign or window, if `today` is one of its days.
     fn running(&self, today: u32) -> Option<Campaign> {
-        self.campaign.filter(|campaign| campaign.runs(today))
+        self.schedule
+            .and_then(|schedule| schedule.window(today))
+            .filter(|window| window.runs(today))
     }
 
     /// The token requests `tokens` (hex) of a sign-in on `first`, begun at
@@ -1489,19 +1734,25 @@ impl Faucet {
             .filter(|requests| tokens::well_formed(requests, campaign, first))
     }
 
-    /// What welcomes may have paid by the end of `today`: all of the budget
-    /// with no campaign or once it is over, and during it an even share for
-    /// each day so far. What one day leaves is there the next.
+    /// What welcomes may have paid by the end of `today`
+    /// ([`welcome_allowed`]).
+    /// With a repeating schedule welcomes pay only from a window that is
+    /// open, its record written: from what welcomes had paid when it
+    /// opened. Before today's window has opened (no request or tick has
+    /// asked for it since midnight), or when it could not be, nothing:
+    /// whoever asks opens it first ([`Self::live`]), as the welcome
+    /// handler and the payout worker do.
     fn welcome_allowed(&self, today: u32) -> Option<u64> {
-        let budget = self.welcome_budget?;
-        Some(match self.campaign {
-            Some(campaign) if today < campaign.start => 0,
-            Some(campaign) if campaign.runs(today) => {
-                let so_far = u128::from(today - campaign.start + 1);
-                (u128::from(budget) * so_far / u128::from(campaign.days)) as u64
+        let repeat = self.schedule.is_some_and(|schedule| schedule.repeat);
+        let mut welcomed = 0;
+        if repeat && self.welcome_budget.is_some() {
+            let window = self.schedule.and_then(|schedule| schedule.window(today));
+            match self.live.read().unwrap().as_ref() {
+                Some(live) if Some(live.window) == window => welcomed = live.welcomed,
+                _ => return Some(0),
             }
-            _ => budget,
-        })
+        }
+        welcome_allowed(self.welcome_budget, self.schedule, today, welcomed)
     }
 
     /// Write out what welcomes have paid. Only [`Self::pay_welcomes`]
@@ -1510,6 +1761,15 @@ impl Faucet {
         self.welcomed_file
             .save(&serde_json::to_vec(&spent).expect("a number"))
             .await
+    }
+
+    /// How many more welcomes `today`'s allowance has room for, counting
+    /// those paid and a batch counted and not yet settled.
+    fn welcome_room(&self, today: u32) -> usize {
+        self.welcome_allowed(today).map_or(usize::MAX, |allowed| {
+            let left = allowed.saturating_sub(self.welcome_spent.load(Ordering::Relaxed));
+            usize::try_from(left / self.welcome_amount.0).unwrap_or(usize::MAX)
+        })
     }
 
     /// Whether `count` more welcomes fit the budget today.
@@ -1810,14 +2070,32 @@ impl Faucet {
         requests: &[u8],
         first: u32,
     ) -> Outcome {
-        let today = tokens::day_of(now());
-        let (Some(campaign), Some(secret)) = (self.running(today), self.secret(today).await) else {
+        self.admit_on(tokens::day_of(now()), provider, user, requests, first)
+            .await
+    }
+
+    /// [`Self::admit`] on `today`. A sign-in whose requests were made in
+    /// a window since ended (begun just before midnight) is for keys that
+    /// window had, and is turned away as one after a campaign's end is.
+    async fn admit_on(
+        &self,
+        today: u32,
+        provider: &'static str,
+        user: &str,
+        requests: &[u8],
+        first: u32,
+    ) -> Outcome {
+        let Some(live) = self.live(today).await else {
             return Outcome::Closed;
         };
-        let nullifier = tokens::nullifier(&secret, provider, user);
+        let campaign = live.window;
+        if !campaign.runs(today) || !campaign.runs(first) {
+            return Outcome::Closed;
+        }
+        let nullifier = tokens::nullifier(&live.secret, provider, user);
         let allowed = self.enrolment.allowed(&campaign, today);
         let cap = self.enrolment.cap.unwrap_or(u32::MAX);
-        match self
+        match live
             .issuer
             .admit(&nullifier, requests, first, allowed, cap)
             .await
@@ -1901,12 +2179,12 @@ impl Faucet {
             return Redeemed::Token;
         };
         let today = tokens::day_of(now());
-        let (Some(campaign), Some(secret)) = (self.running(today), self.secret(today).await) else {
+        let Some(live) = self.live(today).await else {
             return Redeemed::Token;
         };
-        let (nonce, kind) = match self
-            .redeemer
-            .reserve(&secret, &token, &campaign, today)
+        let redeemer = &live.redeemer;
+        let (nonce, kind) = match redeemer
+            .reserve(&live.secret, &token, &live.window, today)
             .await
         {
             Ok(reserved) => reserved,
@@ -1919,12 +2197,12 @@ impl Faucet {
             Kind::Day => self.amount,
         };
         let Some(request) = self.payable(request, amount) else {
-            self.redeemer.release(&nonce);
+            redeemer.release(&nonce);
             return Redeemed::Request;
         };
-        let outcome = self.pay(request, amount, &nonce, kind).await;
+        let outcome = self.pay(request, amount, &nonce, kind, redeemer).await;
         if outcome != Redeemed::Paid {
-            self.redeemer.release(&nonce);
+            redeemer.release(&nonce);
         }
         outcome
     }
@@ -1933,16 +2211,18 @@ impl Faucet {
     /// last payout to land. [`Redeemed::Paid`] once a coin is made, which
     /// the wallet then publishes, now or later ([`Self::settle`]), and the
     /// token is spent; any other outcome made no coin, and the caller
-    /// releases the token.
+    /// releases the token. `redeemer` keeps the records of the window the
+    /// token was checked in.
     async fn pay(
         &self,
         request: PaymentRequest,
         amount: Value,
         nonce: &Nonce,
         kind: Kind,
+        redeemer: &Redeemer,
     ) -> Redeemed {
         self.claiming.fetch_add(1, Ordering::Relaxed);
-        let outcome = self.pay_claim(request, amount, nonce, kind).await;
+        let outcome = self.pay_claim(request, amount, nonce, kind, redeemer).await;
         self.claiming.fetch_sub(1, Ordering::Relaxed);
         outcome
     }
@@ -1953,12 +2233,13 @@ impl Faucet {
         amount: Value,
         nonce: &Nonce,
         kind: Kind,
+        redeemer: &Redeemer,
     ) -> Redeemed {
         let deadline = Instant::now() + WAIT;
         loop {
             let mut wallet = self.wallet.lock().await;
             let outcome = self
-                .try_claim(&mut wallet, &request, amount, nonce, kind)
+                .try_claim(&mut wallet, &request, amount, nonce, kind, redeemer)
                 .await;
             self.note_balance(&wallet);
             match outcome {
@@ -1980,6 +2261,7 @@ impl Faucet {
         amount: Value,
         nonce: &Nonce,
         kind: Kind,
+        redeemer: &Redeemer,
     ) -> Option<Redeemed> {
         // Ratchet on the last payout first, as the payment itself would: no
         // coin can be made until it lands, and a claim that waits for it
@@ -2003,8 +2285,7 @@ impl Faucet {
         // there ([`Redeemer::recover`]). A token that cannot be written out
         // is not paid.
         let made = wallet.history().len();
-        if let Err(e) = self
-            .redeemer
+        if let Err(e) = redeemer
             .paying(nonce, kind, made as u64, &request.mailbox().0)
             .await
         {
@@ -2033,10 +2314,10 @@ impl Faucet {
             self.welcomes.lock().unwrap().record_paid(wallet, made);
             // The token is spent in memory either way, and a restart reads
             // it as spent from what `paying` wrote.
-            if let Err(e) = self.redeemer.paid(nonce, kind).await {
+            if let Err(e) = redeemer.paid(nonce, kind).await {
                 eprintln!("faucet: could not record a spent token: {e:#}");
             }
-        } else if let Err(e) = self.redeemer.unpaid(nonce).await {
+        } else if let Err(e) = redeemer.unpaid(nonce).await {
             // The record names the payment until its next write. Only
             // another payment to this payee taking that id before then,
             // and a restart, would read as this claim's.
@@ -2156,14 +2437,38 @@ impl Faucet {
     }
 
     /// Pay the welcomes queued, up to [`WELCOME_BATCH`] on one sigil and no
-    /// more than the faucet holds, unless the last payout is still landing
-    /// or a claim waits to pay: then they wait for the next call. Those paid
+    /// more than the faucet holds or today's share of `welcome_budget` has
+    /// room for, unless the last payout is still landing or a claim waits to
+    /// pay: then they wait for the next call, as do those the budget has no
+    /// room for yet. Those paid
     /// leave the queue, as do those that made no coin (the payment failed
     /// before any coin was made), and all of them once the faucet cannot pay
     /// one (claims took what they had reserved).
     pub async fn pay_welcomes(&self) {
+        self.pay_welcomes_by(|| tokens::day_of(now())).await;
+    }
+
+    /// [`Self::pay_welcomes`], reading the day from `day`.
+    async fn pay_welcomes_by(&self, day: impl Fn() -> u32) {
+        // Today's window open first, outside the wallet's lock: its budget
+        // is what welcomes pay from ([`Self::welcome_allowed`]).
+        let today = day();
+        self.live(today).await;
         let mut wallet = self.wallet.lock().await;
+        // A wait for the wallet across midnight pays nothing against the
+        // day before's allowance: the next tick opens the new day's window
+        // and pays from it.
+        if day() != today {
+            return;
+        }
         if wallet.ratchet_pending() || self.claiming.load(Ordering::Relaxed) > 0 {
+            return;
+        }
+        // No more than today's allowance still has room for: a backlog
+        // queued under the last window's waits for this one's to be
+        // released, day by day, and none of it is dropped or refused.
+        let room = self.welcome_room(today);
+        if room == 0 {
             return;
         }
         let affordable =
@@ -2187,7 +2492,7 @@ impl Faucet {
                 queue.clear();
                 queued.clear();
             }
-            let (batch, before) = guard.take_batch(WELCOME_BATCH.min(affordable));
+            let (batch, before) = guard.take_batch(WELCOME_BATCH.min(affordable).min(room));
             let recipients = batch
                 .into_iter()
                 .map(|to| Recipient {
@@ -2244,9 +2549,13 @@ impl Faucet {
             // No coin was made: give the batch back. If that cannot be
             // written the count stays too high, which only pays less.
             self.welcome_spent.store(counted, Ordering::Relaxed);
+            self.welcome_settled.store(counted, Ordering::Relaxed);
             if let Err(e) = self.save_welcomed(counted).await {
                 eprintln!("faucet: could not record that {count} welcomes were not paid: {e}");
             }
+        } else {
+            self.welcome_settled
+                .store(counted.saturating_add(batch), Ordering::Relaxed);
         }
         match result {
             Ok(_) => {
@@ -2537,15 +2846,53 @@ fn provider(
     }))
 }
 
+/// What welcomes may have paid by the end of `today`, of `budget`: all of it
+/// with no campaign or once one that does not repeat is over, and during
+/// the campaign an even share for each day so far. A repeating campaign
+/// releases the whole budget anew in each window, with no carry-over: up
+/// to `welcomed`, what welcomes had paid in all when the window under way
+/// opened (the count of what they paid is never reset), and the window's
+/// own share. What one day leaves is there the next within a window, and
+/// what a window leaves is not there in the next; nor does a change of
+/// `campaign_days` touch what earlier windows had.
+fn welcome_allowed(
+    budget: Option<u64>,
+    schedule: Option<Schedule>,
+    today: u32,
+    welcomed: u64,
+) -> Option<u64> {
+    let budget = budget?;
+    let Some(schedule) = schedule else {
+        return Some(budget);
+    };
+    let share = |window: Campaign| {
+        let so_far = u128::from(today - window.start + 1);
+        u128::from(budget) * so_far / u128::from(window.days)
+    };
+    let allowed = match schedule.window(today) {
+        _ if today < schedule.first.start => 0,
+        Some(window) if schedule.repeat => u128::from(welcomed) + share(window),
+        Some(window) => share(window),
+        None => u128::from(budget),
+    };
+    Some(u64::try_from(allowed).unwrap_or(u64::MAX))
+}
+
 /// Delete the token secret and the records of issued and spent tokens.
-fn remove_token_files(files: &[PathBuf]) {
+/// Whether every one is gone.
+fn remove_token_files(files: &[PathBuf]) -> bool {
+    let mut gone = true;
     for file in files {
         match std::fs::remove_file(file) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!("faucet: could not delete {}: {e}", file.display()),
+            Err(e) => {
+                eprintln!("faucet: could not delete {}: {e}", file.display());
+                gone = false;
+            }
         }
     }
+    gone
 }
 
 fn now() -> u64 {
@@ -2557,24 +2904,21 @@ fn now() -> u64 {
 
 async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
     // Before the welcome queue's lock, which is never held across an await.
-    let today = tokens::day_of(now());
-    let live = faucet.secret(today).await.is_some();
-    let campaign = faucet
-        .campaign
-        .filter(|campaign| live && !campaign.over(today));
-    let token_keys = match faucet.live.read().unwrap().as_ref() {
+    let (today, live) = faucet.live_now().await;
+    let token_keys = match &live {
         Some(live) => live.keys.clone(),
         None => Vec::new(),
     };
-    let places = match faucet.running(today) {
-        Some(campaign) if faucet.enrolment != Enrolment::default() => Some(
+    let places = match &live {
+        Some(live) if live.window.runs(today) && faucet.enrolment != Enrolment::default() => Some(
             faucet
                 .enrolment
-                .allowed(&campaign, today)
-                .saturating_sub(faucet.issuer.enrolled().await as u32),
+                .allowed(&live.window, today)
+                .saturating_sub(live.issuer.enrolled().await as u32),
         ),
         _ => None,
     };
+    let repeat = faucet.schedule.is_some_and(|schedule| schedule.repeat);
     let welcomes = faucet.welcomes.lock().unwrap();
     let reserved = faucet
         .welcome_amount
@@ -2583,9 +2927,10 @@ async fn status(State(faucet): State<Arc<Faucet>>) -> Json<StatusBody> {
     Json(StatusBody {
         issuer: faucet.issuer_name.clone(),
         today,
-        campaign: campaign.map(|campaign| CampaignStatus {
-            start: campaign.start,
-            days: campaign.days,
+        campaign: live.map(|live| CampaignStatus {
+            start: live.window.start,
+            days: live.window.days,
+            repeat,
         }),
         first_amount: faucet.first_amount.0,
         token_keys,
@@ -2694,6 +3039,9 @@ async fn names_login(
 
 /// Queue a welcome for the wallet app's server.
 async fn welcome(State(faucet): State<Arc<Faucet>>, Json(body): Json<WelcomeBody>) -> Response {
+    // Today's window open first: with a repeating schedule welcomes are
+    // admitted only against an open window's budget.
+    faucet.live(tokens::day_of(now())).await;
     let (status, error) = match faucet.queue_welcome_receipt(&body.request, body.level) {
         Ok(receipt) => {
             return (StatusCode::ACCEPTED, Json(receipt)).into_response();
@@ -2779,14 +3127,11 @@ async fn callback(
 /// record, or once the campaign is over. The responses are of use only to
 /// the wallet whose seed blinded the requests.
 async fn issue(State(faucet): State<Arc<Faucet>>, Json(body): Json<TokensBody>) -> Response {
-    let today = tokens::day_of(now());
-    let signed = match (
-        hex::decode(&body.tokens),
-        faucet.campaign,
-        faucet.secret(today).await,
-    ) {
-        (Ok(requests), Some(campaign), Some(secret)) => {
-            faucet.issuer.sign(&secret, &requests, &campaign).await
+    let signed = match (hex::decode(&body.tokens), faucet.live_now().await.1) {
+        (Ok(requests), Some(live)) => {
+            live.issuer
+                .sign(&live.secret, &requests, &live.window)
+                .await
         }
         _ => None,
     };
@@ -2886,26 +3231,489 @@ mod tests {
         for file in &faucet.token_files[1..] {
             std::fs::write(file, b"{}").unwrap();
         }
-        assert!(faucet.secret(today + 1).await.is_some());
+        let live = faucet.live(today + 1).await.unwrap();
         let exist = || faucet.token_files.iter().filter(|f| f.exists()).count();
         assert_eq!(exist(), 3);
+        // A campaign that does not repeat records no window.
+        assert!(!faucet.window_file.exists());
 
         // The campaign is over while a sign-in is still being recorded:
         // the cleanup waits for it, and the request that began it leaves.
         let after = today + 2;
-        let recording = faucet.issuer.hold().await;
-        let cut_short = tokio::time::timeout(Duration::from_millis(50), faucet.secret(after)).await;
+        let recording = live.issuer.hold().await;
+        let cut_short = tokio::time::timeout(Duration::from_millis(50), faucet.live(after)).await;
         assert!(cut_short.is_err());
         assert_eq!(exist(), 3);
         // The secret is out of use all the same.
         assert!(faucet.live.read().unwrap().is_none());
         drop(recording);
         // The next call, a tick or a request, finishes it.
-        assert!(faucet.secret(after).await.is_none());
+        assert!(faucet.live(after).await.is_none());
         assert_eq!(exist(), 0);
-        assert!(faucet.secret(after).await.is_none());
+        assert!(faucet.live(after).await.is_none());
+        drop(live);
         drop(faucet);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn offline_network() -> Network {
+        use glass_core::parameters::{Consensus, MAX_ANCHOR_AGE};
+        Network {
+            publisher: "http://127.0.0.1:1".into(),
+            courier: Some("http://127.0.0.1:1".into()),
+            vrpc: None,
+            archive: None,
+            backup: None,
+            chain: Chain::Local,
+            validator: None,
+            publisher_key: None,
+            validator_url: None,
+            consensus: Consensus::new(MAX_ANCHOR_AGE, MAX_ANCHOR_AGE),
+            marker: String::new(),
+            unbound_for_testing: true,
+            explorer: None,
+            withdraw: None,
+            names: None,
+        }
+    }
+
+    /// A repeating campaign's window ends as a campaign does, and the next
+    /// opens under a new secret: the old window's tokens no longer verify,
+    /// an account enrolled in it signs in again, and the cap counts afresh.
+    #[tokio::test]
+    async fn a_new_window_has_new_keys_and_enrols_afresh() {
+        use glass_wallet::faucet_tokens::{requests, tokens as finish};
+        let dir = std::env::temp_dir().join(format!("glass-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let today = tokens::day_of(now());
+        const ISSUER: &str = "http://127.0.0.1:1";
+        let section = FaucetSection {
+            url: Some(ISSUER.into()),
+            app: Some("https://app.test/".into()),
+            data_dir: Some(dir.clone()),
+            welcome_addr: Some("127.0.0.1:0".into()),
+            campaign_start: Some(date(today)),
+            campaign_days: Some(2),
+            campaign_repeat: Some(true),
+            enrolment_cap: Some(1),
+            ..Default::default()
+        };
+        let faucet = Faucet::open(offline_network(), &section, None)
+            .await
+            .unwrap();
+        let first = faucet.live(today).await.unwrap();
+        assert_eq!(
+            first.window,
+            Campaign {
+                start: today,
+                days: 2
+            }
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(&faucet.window_file).unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({ "start": today, "days": 2, "welcomed": 0 })
+        );
+
+        // Alice signs in on the window's first day and fetches her tokens;
+        // the one place is taken.
+        let wallet = [9u8; 32];
+        let asked = requests(&wallet, ISSUER, "github", &first.keys).unwrap();
+        let admitted = faucet
+            .admit_on(today, "github", "alice", &asked, today)
+            .await;
+        assert!(matches!(admitted, Outcome::Issued { .. }));
+        let bob = faucet.admit_on(today, "github", "bob", b"bob", today).await;
+        assert!(matches!(bob, Outcome::Full));
+        let (_, responses) = first
+            .issuer
+            .sign(&first.secret, &asked, &first.window)
+            .await
+            .unwrap();
+        let mine = finish(&wallet, ISSUER, "github", &first.keys, &responses).unwrap();
+        let token =
+            |day: u32| hex::decode(&mine.iter().find(|t| t.day == day).unwrap().token).unwrap();
+        let (nonce, _) = first
+            .redeemer
+            .reserve(&first.secret, &token(today + 1), &first.window, today + 1)
+            .await
+            .unwrap();
+        first.redeemer.release(&nonce);
+
+        // The next window opens on the day after the last.
+        let next = faucet.live(today + 2).await.unwrap();
+        assert_eq!(
+            next.window,
+            Campaign {
+                start: today + 2,
+                days: 2
+            }
+        );
+        assert_ne!(next.keys[0], first.keys[0], "a new first-token key");
+        assert!(next.keys[1..].iter().all(|key| key.day >= today + 3));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(&faucet.window_file).unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({ "start": (today + 2), "days": 2, "welcomed": 0 })
+        );
+        assert!(faucet.running(today + 2).is_some());
+        // The old window's tokens: not this window's, and its own records
+        // are closed.
+        for (live, day) in [(&next, today + 2), (&first, today + 1)] {
+            let refused = live
+                .redeemer
+                .reserve(&live.secret, &token(FIRST_DAY), &live.window, day)
+                .await;
+            assert_eq!(refused.err(), Some(Rejected::Token));
+        }
+        assert_eq!(
+            first
+                .issuer
+                .sign(&first.secret, &asked, &first.window)
+                .await,
+            None
+        );
+        // The old sign-in is not on record in the new window.
+        let again = requests(&wallet, ISSUER, "github", &next.keys).unwrap();
+        assert_eq!(
+            next.issuer.sign(&next.secret, &again, &next.window).await,
+            None
+        );
+        // A sign-in begun in the old window and answered in the new is
+        // turned away, taking no place.
+        let late = faucet
+            .admit_on(today + 2, "github", "carol", &asked, today + 1)
+            .await;
+        assert!(matches!(late, Outcome::Closed));
+        // Alice signs in again and takes the place afresh; Bob still finds
+        // it taken.
+        let admitted = faucet
+            .admit_on(today + 2, "github", "alice", &again, today + 2)
+            .await;
+        assert!(matches!(admitted, Outcome::Issued { .. }));
+        let bob = faucet
+            .admit_on(today + 2, "github", "bob", b"bob", today + 2)
+            .await;
+        assert!(matches!(bob, Outcome::Full));
+        assert!(
+            next.issuer
+                .sign(&next.secret, &again, &next.window)
+                .await
+                .is_some()
+        );
+        drop((first, next, faucet));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A request that read the day just before midnight and asks for its
+    /// window after the next has opened gets none, and leaves the next
+    /// window's secret, keys, enrolments and spent tokens as they were.
+    #[tokio::test]
+    async fn a_late_request_for_an_ended_window_leaves_the_next_open() {
+        use glass_wallet::faucet_tokens::{requests, tokens as finish};
+        let dir = std::env::temp_dir().join(format!("glass-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let today = tokens::day_of(now());
+        const ISSUER: &str = "http://127.0.0.1:1";
+        let section = FaucetSection {
+            url: Some(ISSUER.into()),
+            app: Some("https://app.test/".into()),
+            data_dir: Some(dir.clone()),
+            welcome_addr: Some("127.0.0.1:0".into()),
+            campaign_start: Some(date(today)),
+            campaign_days: Some(2),
+            campaign_repeat: Some(true),
+            ..Default::default()
+        };
+        let faucet = Faucet::open(offline_network(), &section, None)
+            .await
+            .unwrap();
+        faucet.live(today).await.unwrap();
+        // Window k + 1 opens; Alice enrols in it and spends her first token.
+        let next = faucet.live(today + 2).await.unwrap();
+        let wallet = [7u8; 32];
+        let asked = requests(&wallet, ISSUER, "github", &next.keys).unwrap();
+        let admitted = faucet
+            .admit_on(today + 2, "github", "alice", &asked, today + 2)
+            .await;
+        assert!(matches!(admitted, Outcome::Issued { .. }));
+        let (_, responses) = next
+            .issuer
+            .sign(&next.secret, &asked, &next.window)
+            .await
+            .unwrap();
+        let mine = finish(&wallet, ISSUER, "github", &next.keys, &responses).unwrap();
+        let first = hex::decode(&mine.iter().find(|t| t.day == FIRST_DAY).unwrap().token).unwrap();
+        let (nonce, kind) = next
+            .redeemer
+            .reserve(&next.secret, &first, &next.window, today + 2)
+            .await
+            .unwrap();
+        next.redeemer.paid(&nonce, kind).await.unwrap();
+
+        // Late requests for window k, at both of the faucet's locks: none.
+        assert!(faucet.live(today + 1).await.is_none());
+        faucet.live.write().unwrap().take();
+        assert!(faucet.live(today + 1).await.is_none());
+
+        // Window k + 1 is as it was: the same secret and keys, its files
+        // and record on disk, Alice enrolled and her token spent.
+        let after = faucet.live(today + 2).await.unwrap();
+        assert!(Arc::ptr_eq(&after, &next));
+        assert!(faucet.token_files.iter().all(|file| file.exists()));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(&faucet.window_file).unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({ "start": today + 2, "days": 2, "welcomed": 0 })
+        );
+        assert!(
+            after
+                .issuer
+                .sign(&after.secret, &asked, &after.window)
+                .await
+                .is_some()
+        );
+        assert_eq!(
+            after
+                .redeemer
+                .reserve(&after.secret, &first, &after.window, today + 3)
+                .await
+                .err(),
+            Some(Rejected::Spent)
+        );
+        drop((next, after, faucet));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A repeating faucet with a welcome budget of 100 (20 welcomes of 5),
+    /// in 2-day windows from today, on no network.
+    async fn welcoming(name: &str) -> (Faucet, PathBuf, u32) {
+        let dir = std::env::temp_dir().join(format!("glass-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let today = tokens::day_of(now());
+        let section = FaucetSection {
+            url: Some("http://127.0.0.1:1".into()),
+            app: Some("https://app.test/".into()),
+            data_dir: Some(dir.clone()),
+            welcome_addr: Some("127.0.0.1:0".into()),
+            welcome_amount: Some(5),
+            welcome_budget: Some(100),
+            campaign_start: Some(date(today)),
+            campaign_days: Some(2),
+            campaign_repeat: Some(true),
+            ..Default::default()
+        };
+        let faucet = Faucet::open(offline_network(), &section, None)
+            .await
+            .unwrap();
+        (faucet, dir, today)
+    }
+
+    /// A window opening while a welcome batch is counted and not settled
+    /// records what was paid before the batch: if the batch then fails, the
+    /// window does not get its amount on top of its own budget.
+    #[tokio::test]
+    async fn a_window_opens_with_the_welcomes_settled_before_it() {
+        let (faucet, dir, today) = welcoming("welcome-window").await;
+        faucet.live(today).await.unwrap();
+        // 20 paid and settled; a batch of two more (10) counted, under way.
+        faucet.welcome_settled.store(20, Ordering::Relaxed);
+        faucet.welcome_spent.store(30, Ordering::Relaxed);
+        let next = faucet.live(today + 2).await.unwrap();
+        assert_eq!(next.welcomed, 20);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(&faucet.window_file).unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({ "start": today + 2, "days": 2, "welcomed": 20 })
+        );
+        // The batch made no coin and is given back: the window's first day
+        // has room for its own half-budget (50, 10 welcomes) and no more.
+        faucet.welcome_spent.store(20, Ordering::Relaxed);
+        faucet.welcome_settled.store(20, Ordering::Relaxed);
+        assert_eq!(faucet.welcome_room(today + 2), 10);
+        // Had the batch been paid, it counts against the window.
+        faucet.welcome_spent.store(30, Ordering::Relaxed);
+        assert_eq!(faucet.welcome_room(today + 2), 8);
+        drop((next, faucet));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With a repeating schedule welcomes pay only from an open window:
+    /// none while today's cannot be opened, and once it is, its recorded
+    /// baseline and share, which a batch paid does not raise.
+    #[tokio::test]
+    async fn welcomes_pay_only_from_an_open_window() {
+        let (faucet, dir, today) = welcoming("welcome-open").await;
+        // Today's window is let go of, and cannot be opened again: its
+        // record cannot be written.
+        faucet.open.lock().await.live = None;
+        faucet.live.write().unwrap().take();
+        std::fs::remove_file(&faucet.window_file).unwrap();
+        std::fs::create_dir(&faucet.window_file).unwrap();
+        assert!(faucet.live(today).await.is_none());
+        assert_eq!(faucet.welcome_allowed(today), Some(0));
+        assert_eq!(faucet.welcome_room(today), 0);
+        assert!(!faucet.welcomes_fit(1));
+        // A batch settled meanwhile frees nothing.
+        faucet.welcome_settled.store(10, Ordering::Relaxed);
+        faucet.welcome_spent.store(10, Ordering::Relaxed);
+        assert_eq!(faucet.welcome_room(today), 0);
+        // Nothing is paid, and the queue is left as it is.
+        let to = PaymentRequest::parse(&faucet.request, faucet.chain, faucet.network_id).unwrap();
+        faucet.welcomes.lock().unwrap().queue.push_back((0, 0, to));
+        faucet.pay_welcomes().await;
+        assert_eq!(faucet.welcomes.lock().unwrap().queue.len(), 1);
+        assert_eq!(faucet.welcome_spent.load(Ordering::Relaxed), 10);
+        // Once it opens: what was paid then, and the first day's half.
+        std::fs::remove_dir(&faucet.window_file).unwrap();
+        let open = faucet.live(today).await.unwrap();
+        assert_eq!(open.welcomed, 10);
+        assert_eq!(faucet.welcome_allowed(today), Some(60));
+        assert_eq!(faucet.welcome_room(today), 10);
+        // A batch paid counts against it and raises nothing.
+        faucet.welcome_settled.store(20, Ordering::Relaxed);
+        faucet.welcome_spent.store(20, Ordering::Relaxed);
+        assert_eq!(faucet.welcome_allowed(today), Some(60));
+        assert_eq!(faucet.welcome_room(today), 8);
+        drop((open, faucet));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A payout that waited for the wallet across midnight pays nothing
+    /// against the day before's allowance, and leaves the queue as it is.
+    #[tokio::test]
+    async fn a_payout_that_waited_across_midnight_pays_nothing() {
+        let (faucet, dir, today) = welcoming("welcome-midnight").await;
+        assert_eq!(faucet.welcome_room(today), 10);
+        let to = PaymentRequest::parse(&faucet.request, faucet.chain, faucet.network_id).unwrap();
+        faucet.welcomes.lock().unwrap().queue.push_back((0, 0, to));
+        // The day read before the wallet's lock, and the next one after.
+        let reads = AtomicUsize::new(0);
+        faucet
+            .pay_welcomes_by(|| today + reads.fetch_add(1, Ordering::Relaxed) as u32)
+            .await;
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        // Nothing taken: the faucet, holding nothing here, would otherwise
+        // have dropped the queue.
+        assert_eq!(faucet.welcomes.lock().unwrap().queue.len(), 1);
+        assert_eq!(faucet.welcome_spent.load(Ordering::Relaxed), 0);
+        drop(faucet);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Welcomes queued beyond what today's allowance has room for (a
+    /// backlog from the last window's last day, say) wait in the queue:
+    /// none is paid against the next day's release, and none is dropped.
+    #[tokio::test]
+    async fn welcomes_beyond_the_allowance_wait_in_the_queue() {
+        let (faucet, dir, today) = welcoming("welcome-cap").await;
+        // The first day releases 50: with 40 paid, room for two.
+        faucet.welcome_spent.store(40, Ordering::Relaxed);
+        faucet.welcome_settled.store(40, Ordering::Relaxed);
+        assert_eq!(faucet.welcome_room(today), 2);
+        // With all of it paid, none: the queue is left as it is, though the
+        // faucet (holding nothing here) could not pay it either.
+        faucet.welcome_spent.store(50, Ordering::Relaxed);
+        faucet.welcome_settled.store(50, Ordering::Relaxed);
+        assert_eq!(faucet.welcome_room(today), 0);
+        let to = PaymentRequest::parse(&faucet.request, faucet.chain, faucet.network_id).unwrap();
+        faucet.welcomes.lock().unwrap().queue.push_back((0, 0, to));
+        faucet.pay_welcomes().await;
+        assert_eq!(faucet.welcomes.lock().unwrap().queue.len(), 1);
+        assert_eq!(faucet.welcome_spent.load(Ordering::Relaxed), 50);
+        drop(faucet);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The first tokens' day among the keys.
+    const FIRST_DAY: u32 = tokens::FIRST;
+
+    #[test]
+    fn a_schedule_names_the_window_of_a_day() {
+        let first = Campaign {
+            start: 100,
+            days: 28,
+        };
+        let once = Schedule {
+            first,
+            repeat: false,
+        };
+        let repeating = Schedule {
+            first,
+            repeat: true,
+        };
+        for schedule in [once, repeating] {
+            assert_eq!(schedule.window(90), Some(first), "before it starts");
+            assert_eq!(schedule.window(100), Some(first));
+            assert_eq!(schedule.window(127), Some(first));
+        }
+        assert_eq!(once.window(128), None);
+        let window = |start| Some(Campaign { start, days: 28 });
+        assert_eq!(repeating.window(128), window(128));
+        assert_eq!(repeating.window(155), window(128));
+        assert_eq!(repeating.window(156), window(156));
+        // A year on, and as far as days go: never over.
+        assert_eq!(repeating.window(100 + 13 * 28 + 5), window(100 + 13 * 28));
+        assert!(repeating.window(u32::MAX).is_some());
+    }
+
+    #[test]
+    fn welcomes_are_released_anew_in_each_window() {
+        let first = Campaign { start: 10, days: 4 };
+        let once = Some(Schedule {
+            first,
+            repeat: false,
+        });
+        let repeating = Some(Schedule {
+            first,
+            repeat: true,
+        });
+        let allowed = |schedule, day, welcomed| welcome_allowed(Some(100), schedule, day, welcomed);
+        // A campaign: a quarter a day, then all of it, and no more, whatever
+        // a window would have recorded.
+        for (day, expected) in [(9, 0), (10, 25), (12, 75), (13, 100), (14, 100), (400, 100)] {
+            assert_eq!(allowed(once, day, 0), Some(expected), "day {day}");
+            assert_eq!(allowed(once, day, 60), Some(expected), "day {day}");
+        }
+        // Repeating: the same within the first window, opened with nothing
+        // paid.
+        for (day, expected) in [(9, 0), (10, 25), (13, 100)] {
+            assert_eq!(allowed(repeating, day, 0), Some(expected), "day {day}");
+        }
+        // The first window paid 60 of its 100: the second opens with that,
+        // and its own budget on top, with nothing carried over.
+        for (day, expected) in [(14, 85), (17, 160)] {
+            assert_eq!(allowed(repeating, day, 60), Some(expected), "day {day}");
+        }
+        // The second paid all of its own: the third opens with 160.
+        assert_eq!(allowed(repeating, 18, 160), Some(185));
+        // 28-day windows from day 10 become 14-day ones after two of them,
+        // with 200 paid: the third window (from day 66 either way) has its
+        // own share and no more, not the budgets of the four 14-day windows
+        // that would have ended by then.
+        let shorter = Some(Schedule {
+            first: Campaign {
+                start: 10,
+                days: 14,
+            },
+            repeat: true,
+        });
+        assert_eq!(allowed(shorter, 66, 200), Some(207));
+        assert_eq!(allowed(shorter, 79, 200), Some(300));
+        assert_eq!(welcome_allowed(None, repeating, 14, 0), None);
+        assert_eq!(welcome_allowed(Some(100), None, 14, 0), Some(100));
+        assert_eq!(
+            welcome_allowed(Some(u64::MAX), repeating, u32::MAX, u64::MAX),
+            Some(u64::MAX)
+        );
     }
 
     /// A wallet-launched X sign-in records X's word on the handle once, as
@@ -2970,8 +3778,10 @@ mod tests {
 
         // Account 1's sign-in, verified by X, waits for the campaign's
         // record, held as one being written holds it.
-        let recording = faucet.issuer.hold().await;
-        let older = faucet.finish_faucet_for(x, account("1"), b"requests", 0, true);
+        let today = tokens::day_of(now());
+        let live = faucet.live(today).await.unwrap();
+        let recording = live.issuer.hold().await;
+        let older = faucet.finish_faucet_for(x, account("1"), b"requests", today, true);
         let mut older = std::pin::pin!(older);
         let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(older.as_mut().poll(cx)));
         assert!(polled.await.is_pending());

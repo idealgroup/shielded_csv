@@ -87,6 +87,11 @@ test("presentation snapshots exclude wallet identities, requests, tokens and pay
   assert.equal(snapshot.asks[0].refused, undefined);
   assert.equal(snapshot.asks[1].refused, true);
   assert.equal(snapshot.claims.claimable, true);
+  // Of the faucet's status, its day and campaign alone.
+  const status = { today: 20, campaign: { start: 19, days: 28, repeat: true }, issuer: "https://faucet.test", token_keys: [{ day: 0, key: "k" }] };
+  const withStatus = faucetPageState({ ...state(), offers: { ...state().offers, status } });
+  assert.deepEqual(withStatus.offers.status, { today: 20, campaign: { start: 19, days: 28, repeat: true } });
+  assert.equal(faucetPageState(state()).offers.status ?? null, null);
 });
 
 test("OAuth navigation and callback acknowledgements remain bound to the saved attempt", async () => {
