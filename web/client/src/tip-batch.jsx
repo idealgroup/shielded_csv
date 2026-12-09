@@ -19,8 +19,10 @@ function deliveryLabel(route, row) {
 // A list of X handles tipped at once, each with its own amount. It opens
 // on the list saved in this browser until the tips are sent or cleared.
 // `linkPrompt`: what the outcome of a list sent offers below its first line
-// (the line that links an X handle where none is, main.jsx). `onMade`: told
-// when a saved list reopens on tips the wallet already created.
+// (the lines that link an X handle where none is, and that save the handles
+// tipped to contacts, main.jsx). `onPaid` and `onMade` are given the list's
+// recipients (`[{ handle, name }]`) and id. `onMade`: told when a saved list
+// reopens on tips the wallet already created.
 export function TipBatch({ names, onPaid, onMade, onActivity, linkPrompt = null }) {
   const [text, setText] = useState("");
   const [amounts, setAmounts] = useState(() => new Map());
@@ -61,7 +63,7 @@ export function TipBatch({ names, onPaid, onMade, onActivity, linkPrompt = null 
         setIds(ids);
         setDelivery(delivery);
         setPreviousInstall(resumable === false && !ids.length);
-        if (ids.length) onMade?.();
+        if (ids.length) onMade?.(draft.recipients, draft.id);
       }
       setLoaded(true);
     }, (e) => { if (current) setError(namesErrorMessage(e)); })
@@ -164,7 +166,7 @@ export function TipBatch({ names, onPaid, onMade, onActivity, linkPrompt = null 
       }
       const paymentIds = await names.sendTipBatch(draft);
       setIds(paymentIds);
-      onPaid();
+      onPaid(draft.recipients, draft.id);
       await readDelivery(draft.id).catch(() => {});
     } catch (e) {
       if (e?.namesCode === "route_changed" || e?.namesCode === "key_changed") {
@@ -174,7 +176,7 @@ export function TipBatch({ names, onPaid, onMade, onActivity, linkPrompt = null 
         // Recover the saved IDs, even if the failure was after the Rust
         // call returned and did not carry paymentIds itself.
         if (await readDelivery(draft?.id).catch(() => false)) {
-          onPaid();
+          onPaid(draft.recipients, draft.id);
           return;
         }
         setError("The wallet may have created these tips. Resume this list to recover their payment status.");

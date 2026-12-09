@@ -114,13 +114,14 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
   let queueWritesBlocked = false;
   let owedWritesBlocked = false;
   let restoreWritesBlocked = false;
+  let xContactWritesBlocked = false;
   const storage = {
     getItem(key) {
       if (readsBlocked || (cardReadsBlocked && key.includes("glass_payees"))) throw new DOMException("Storage read blocked", "SecurityError");
       return stored.get(key) ?? null;
     },
     setItem(key, value) {
-      if ((registryWritesBlocked && key.startsWith("glass_wallet_metadata:v1:registry:")) || (queueWritesBlocked && key.includes("glass_queued")) || (owedWritesBlocked && key.includes("glass_x_owed")) || (restoreWritesBlocked && key.includes("glass_x_restore"))) {
+      if ((registryWritesBlocked && key.startsWith("glass_wallet_metadata:v1:registry:")) || (queueWritesBlocked && key.includes("glass_queued")) || (owedWritesBlocked && key.includes("glass_x_owed")) || (restoreWritesBlocked && key.includes("glass_x_restore")) || (xContactWritesBlocked && key.includes("glass_x_contacts"))) {
         throw new DOMException("Storage write blocked", "QuotaExceededError");
       }
       stored.set(key, value);
@@ -715,10 +716,11 @@ async function harness({ openActivity = true, share, getUserMedia, initiallyActi
         await tick();
       });
     },
-    recover() { readsBlocked = false; removalsBlocked = false; cardReadsBlocked = false; registryWritesBlocked = false; queueWritesBlocked = false; owedWritesBlocked = false; restoreWritesBlocked = false; },
+    recover() { readsBlocked = false; removalsBlocked = false; cardReadsBlocked = false; registryWritesBlocked = false; queueWritesBlocked = false; owedWritesBlocked = false; restoreWritesBlocked = false; xContactWritesBlocked = false; },
     blockQueueWrites() { queueWritesBlocked = true; },
     blockRegistryWrites() { registryWritesBlocked = true; },
     blockOwedWrites() { owedWritesBlocked = true; },
+    blockXContactWrites() { xContactWritesBlocked = true; },
     blockRestoreWrites() { restoreWritesBlocked = true; },
     block() { readsBlocked = true; removalsBlocked = true; },
     async settle(fn) { await act(async () => { fn(); await tick(); }); },
@@ -858,9 +860,9 @@ test("real App: a starter X handle picked on Send to opens its tip review in the
   const app = await harness({ initiallyActive: "wallet-a", names });
   try {
     await app.activate("wallet-a"); await app.click("Send");
-    await app.click("Tip @LiamEagen on X");
+    await app.click("Tip @liameagen on X");
     await app.settle(() => {});
-    assert.equal(app.host.querySelector('input[aria-label="X handle"]')?.value, "LiamEagen");
+    assert.equal(app.host.querySelector('input[aria-label="X handle"]')?.value, "liameagen");
     assert.match(app.host.textContent, /Liam/, "the preview has answered");
   } finally { await app.close(); }
 });
@@ -2029,6 +2031,93 @@ test("real App: a tip list sent offers Link your X account", async () => {
   } finally { await app.close(); }
 });
 
+// Activity's history with the tips `tipped` made (`tipRecord`), newest
+// first, as the wallet lists a tip's payment: marked by the handle it tipped.
+function withTips(app, tipped) {
+  const history = app.wallet.getHistory;
+  app.wallet.getHistory = async (...args) => {
+    const listed = await history(...args);
+    return { ...listed, transfers: [...tipped, ...listed.transfers] };
+  };
+}
+function tipRecord(tipped, handle, amount = 2) {
+  const n = tipped.length;
+  tipped.unshift({ id: `tip-${n}`, coin: `tip-coin-${n}`, direction: "OUTGOING", counterparty: `tip-address-${n}`, status: "COMPLETED", amount, created: new Date(Date.UTC(2026, 11, 1, 0, n)).toISOString(), tipHandle: handle });
+}
+// The line under a tip's row in Activity offering to save `handle`, and
+// the row it is under.
+const tipSaveLine = (app, handle) => app.host.querySelector(`[role="group"][aria-label="Save @${handle} to contacts"]`);
+const tipSaveRow = (app, handle) => tipSaveLine(app, handle)?.closest("li");
+
+// A tip list's outcome offers, under each of its tips' rows in Activity, to
+// save that tip's handle where it is not saved (web/README.md, Saved X
+// contacts): one tap saves that handle, leaving the others offered; the ×
+// dismisses the whole outcome's offer; nothing is offered when all are saved.
+test("real App: a tip list sent offers Save @handle to contacts under each of its tips not saved", async () => {
+  let saved = null;
+  const tipped = [];
+  const names = {
+    batchAvailable: true,
+    resolve: async (handle) => ({ handle, registered: false, address: null }),
+    batchLimits: async () => ({ balance: 100, escrows: 5 }),
+    loadTipBatch: async () => ({ draft: saved, ids: [], delivery: [] }),
+    saveTipBatch: async (draft) => { saved = draft; },
+    clearTipBatch: async () => { saved = null; },
+    sendTipBatch: async (draft) => { for (const r of draft.recipients) tipRecord(tipped, r.handle); },
+    refresh: async () => [], list: async () => ({ tips: [] }),
+  };
+  const app = await harness({ initiallyActive: "wallet-a", names });
+  app.wallet.getBalance = async () => ({ available: 100 });
+  withTips(app, tipped);
+  const sendList = async (handles) => {
+    await app.click("Send");
+    await app.click("Send to multiple recipients");
+    for (const handle of handles) {
+      await app.fill("Contact or X @handle", `@${handle}`);
+      await app.click(`Choose @${handle}`);
+    }
+    await app.click(`Continue with ${handles.length}`);
+    for (const index of handles.keys()) await app.amountFor(index, "2");
+    await app.click(`Slide to send ${handles.length} payments`);
+    await app.settle(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 460));
+    await app.settle(() => {});
+  };
+  try {
+    await app.activate("wallet-a");
+    await sendList(["robin_linus", "therealyingtong"]);
+    assert.equal(saved, null, "the list was sent");
+    assert.doesNotMatch(app.host.textContent, /to contacts/, "every handle on it is saved: nothing offered");
+    await sendList(["alice", "bob", "robin_linus"]);
+    await app.click("Activity"); await app.emit();
+    assert.equal(app.stored.get(metadataKey("wallet-a", "glass_x_contacts")), undefined, "nothing saved without the tap");
+    assert.match(tipSaveRow(app, "alice")?.textContent ?? "", /Tip to @alice/, "alice's line is under her tip's row");
+    assert.match(tipSaveRow(app, "bob")?.textContent ?? "", /Tip to @bob/, "and bob's under his");
+    assert.equal(tipSaveLine(app, "robin_linus"), null, "a saved handle is not offered");
+    assert.equal(app.button("Save to contacts"), undefined, "Activity has no line saving them all");
+    await app.click("Save @alice to contacts");
+    await act(async () => { await tick(); await tick(); });
+    const book = JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts")));
+    assert.deepEqual(book.contacts.at(-1), { handle: "alice" }, "that handle alone is saved");
+    assert.equal(book.list, null, "the list's offer is not answered while bob is offered");
+    assert.equal(tipSaveLine(app, "alice"), null, "gone once saved");
+    assert.ok(tipSaveLine(app, "bob"), "bob is still offered");
+    await app.click("Save @bob to contacts");
+    await act(async () => { await tick(); await tick(); });
+    assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))).contacts.slice(-2), [{ handle: "alice" }, { handle: "bob" }]);
+    assert.doesNotMatch(app.host.textContent, /to contacts/, "every one saved: nothing offered");
+    // The × dismisses the outcome's offer, every handle of it.
+    await sendList(["carol", "erin"]);
+    await app.click("Activity"); await app.emit();
+    assert.ok(tipSaveLine(app, "carol") && tipSaveLine(app, "erin"));
+    await app.click(tipSaveLine(app, "carol").querySelector('button[aria-label="Dismiss save to contacts"]'));
+    await act(async () => { await tick(); await tick(); });
+    assert.equal(tipSaveLine(app, "carol"), null);
+    assert.equal(tipSaveLine(app, "erin"), null, "the × dismisses both");
+    assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))).contacts.slice(-2), [{ handle: "alice" }, { handle: "bob" }], "nothing saved");
+  } finally { await app.close(); }
+});
+
 // A tip list reopened on tips the wallet created (its saved payment IDs,
 // as after a send whose outcome was unknown) offers the link as a list
 // sent does (web/README.md, X handles).
@@ -2050,9 +2139,162 @@ test("real App: a tip list reopened on tips the wallet created offers Link your 
     await app.click("Open tip list");
     assert.match(app.host.textContent, /The wallet created the tip/);
     assert.match(app.host.textContent, prompt);
+    assert.ok(app.button("Save @alice to contacts"), "the list's outcome offers saving its handle");
     await app.click("Close Tip a list on X");
     await app.click("Activity");
     assert.match(app.host.textContent, prompt, "and in Activity");
+  } finally { await app.close(); }
+});
+
+// A paid tip list's offer to save its handles, once dismissed, is kept
+// with the list's id (`glass_x_contacts`, its `list`): the list reopened does not
+// offer it again (web/README.md, Saved X contacts).
+test("real App: a paid tip list reopened does not offer Save to contacts dismissed before", async () => {
+  const saved = { id: "f".repeat(32), recipients: [{ handle: "alice", route: "escrow", address: null, name: "", amount: 2 }] };
+  const names = {
+    batchAvailable: true,
+    loadTipBatch: async () => ({ draft: saved, ids: ["payment-1"], delivery: [{ escrow: { status: "waiting", handle: "alice" } }] }),
+    refresh: async () => [], list: async () => ({ tips: [] }),
+  };
+  const app = await harness({ initiallyActive: "wallet-a", names, seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_x_tip_batch", JSON.stringify({ draft: saved, install: null }));
+  } });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Send");
+    await app.click("Send to multiple recipients");
+    await app.click("Open tip list");
+    await app.click("Dismiss save to contacts");
+    await act(async () => { await tick(); await tick(); });
+    assert.equal(app.button("Save @alice to contacts"), undefined);
+    assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))), {
+      contacts: [{ handle: "therealyingtong" }, { handle: "robin_linus" }, { handle: "liameagen" }, { handle: "lucidLuckyLee" }], removed: [], list: saved.id,
+    }, "the answer is kept with the list, and nothing saved: the starters");
+    await app.click("Close Tip a list on X");
+    await app.click("Open tip list");
+    assert.match(app.host.textContent, /The wallet created the tip/);
+    assert.equal(app.button("Save @alice to contacts"), undefined, "reopened, the list offers nothing again");
+    await app.click("Close Tip a list on X");
+    await app.click("Activity");
+    assert.equal(app.button("Save @alice to contacts"), undefined, "nor does Activity");
+  } finally { await app.close(); }
+});
+
+// Send's tip list, paid, reports its id with the tips: its offer to save
+// the handles, dismissed in Activity, is kept with the list, so the list
+// reopened when the paid draft could not be cleared does not offer it
+// again (web/README.md, Saved X contacts).
+test("real App: a tip list paid from Send whose draft stays keeps a dismissed Save to contacts dismissed", async () => {
+  let saved = null;
+  let sent = false;
+  const names = {
+    batchAvailable: true,
+    resolve: async (handle) => ({ handle, registered: false, address: null }),
+    batchLimits: async () => ({ balance: 100, escrows: 3 }),
+    loadTipBatch: async () => ({ draft: saved, ids: sent ? ["payment-1", "payment-2"] : [], delivery: sent ? ["alice", "bob"].map((handle) => ({ escrow: { status: "waiting", handle } })) : [] }),
+    saveTipBatch: async (draft) => {
+      saved = draft;
+      app.stored.set(metadataKey("wallet-a", "glass_x_tip_batch"), JSON.stringify({ draft, install: null }));
+    },
+    clearTipBatch: async () => { throw new Error("clear failed"); },
+    sendTipBatch: async (draft) => { sent = true; for (const r of draft.recipients) tipRecord(tipped, r.handle); },
+    refresh: async () => [], list: async () => ({ tips: [] }),
+  };
+  const tipped = [];
+  const app = await harness({ initiallyActive: "wallet-a", names });
+  app.wallet.getBalance = async () => ({ available: 100 });
+  withTips(app, tipped);
+  try {
+    await app.activate("wallet-a");
+    await app.click("Send");
+    await app.click("Send to multiple recipients");
+    for (const handle of ["alice", "bob"]) {
+      await app.fill("Contact or X @handle", `@${handle}`);
+      await app.click(`Choose @${handle}`);
+    }
+    await app.click("Continue with 2");
+    for (const index of [0, 1]) await app.amountFor(index, "2");
+    await app.click("Slide to send 2 payments");
+    await app.settle(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 460));
+    await app.settle(() => {});
+    assert.ok(sent && saved, "paid, and the draft could not be cleared");
+    await app.click("Activity"); await app.emit();
+    await app.click(tipSaveLine(app, "bob").querySelector('button[aria-label="Dismiss save to contacts"]'));
+    await act(async () => { await tick(); await tick(); });
+    assert.equal(JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))).list, saved.id, "the answer is kept with the list's id");
+    await app.click("Send");
+    await app.click("Send to multiple recipients");
+    await app.click("Open tip list");
+    assert.match(app.host.textContent, /The wallet created all 2 tips/);
+    assert.equal(app.button("Save to contacts"), undefined, "reopened, the list offers nothing again");
+  } finally { await app.close(); }
+});
+
+// An answer from a tip list no longer saved (left open in an older tab
+// while another tab cleared it, paid another and answered that one's offer)
+// still saves its handles, but keeps the newer list's answer (`list`): the
+// newer list reopened does not offer its handles again (web/README.md,
+// Saved X contacts).
+test("real App: answering an older tip list's Save to contacts keeps the saved list's answer", async () => {
+  const older = { id: "a".repeat(32), recipients: [{ handle: "alice", route: "escrow", address: null, name: "", amount: 2 }] };
+  const newer = { id: "b".repeat(32), recipients: [{ handle: "bob", route: "escrow", address: null, name: "", amount: 2 }] };
+  for (const [answer, contacts] of [["Dismiss save to contacts", [{ handle: "dave" }]], ["Save @alice to contacts", [{ handle: "dave" }, { handle: "alice" }]]]) {
+    const names = {
+      batchAvailable: true,
+      loadTipBatch: async () => ({ draft: older, ids: ["payment-1"], delivery: [{ escrow: { status: "waiting", handle: "alice" } }] }),
+      refresh: async () => [], list: async () => ({ tips: [] }),
+    };
+    const app = await harness({ initiallyActive: "wallet-a", names, seed({ metadata }) {
+      metadata.activate("wallet-a");
+      metadata.setItem("glass_x_tip_batch", JSON.stringify({ draft: newer, install: null }));
+      metadata.setItem("glass_x_contacts", JSON.stringify({ contacts: [{ handle: "dave" }], removed: [], list: newer.id }));
+    } });
+    try {
+      await app.activate("wallet-a"); await app.emit();
+      await app.click("Send");
+      await app.click("Send to multiple recipients");
+      await app.click("Open tip list");
+      await app.click(answer);
+      await act(async () => { await tick(); await tick(); });
+      assert.equal(app.button("Save @alice to contacts"), undefined, `${answer}: the offer is answered here`);
+      assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))), {
+        contacts, removed: [], list: newer.id,
+      }, `${answer}: the saved list's answer is kept`);
+    } finally { await app.close(); }
+  }
+});
+
+// A save that fails says why next to the action, in the tip list's page,
+// and Retry saves once it can (web/README.md, Saved X contacts).
+test("real App: a failed save to contacts shows its error by the action in the tip list, and Retry saves", async () => {
+  const saved = { id: "e".repeat(32), recipients: [{ handle: "alice", route: "escrow", address: null, name: "", amount: 2 }] };
+  const names = {
+    batchAvailable: true,
+    loadTipBatch: async () => ({ draft: saved, ids: ["payment-1"], delivery: [{ escrow: { status: "waiting", handle: "alice" } }] }),
+    refresh: async () => [], list: async () => ({ tips: [] }),
+  };
+  const app = await harness({ initiallyActive: "wallet-a", names });
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Send");
+    await app.click("Send to multiple recipients");
+    await app.click("Open tip list");
+    app.blockXContactWrites();
+    await app.click("Save @alice to contacts");
+    await act(async () => { await tick(); await tick(); });
+    const alert = [...app.host.querySelectorAll('[role="alert"]')].find((el) => /Could not save to contacts/.test(el.textContent));
+    assert.ok(alert, "the error is shown where the action was");
+    assert.match(alert.textContent, /Storage write blocked/, "with its reason");
+    assert.ok(app.button("Retry"), "and a way to retry");
+    assert.equal(app.stored.get(metadataKey("wallet-a", "glass_x_contacts")), undefined);
+    app.recover();
+    await app.click("Retry");
+    await act(async () => { await tick(); await tick(); });
+    assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))).contacts.at(-1), { handle: "alice" });
+    assert.equal(app.button("Retry"), undefined, "gone once saved");
+    assert.doesNotMatch(app.host.textContent, /to contacts/);
   } finally { await app.close(); }
 });
 
@@ -3346,8 +3588,8 @@ test("real App: the bottom bar opens Contacts and Settings directly", async () =
   } finally { await app.close(); }
 });
 
-test("real App: starter X contacts are selectable from Contacts and both Send recipient lists", async () => {
-  const handles = ["therealyingtong", "robin_linus", "LiamEagen", "lucidLuckyLee"];
+test("real App: a wallet's saved X contacts start as the four starters, in Contacts and both Send recipient lists", async () => {
+  const handles = ["therealyingtong", "robin_linus", "liameagen", "lucidLuckyLee"];
   const calls = [];
   const names = {
     batchAvailable: true,
@@ -3363,20 +3605,26 @@ test("real App: starter X contacts are selectable from Contacts and both Send re
   const app = await harness({ initiallyActive: "wallet-a", names });
   app.book.contacts = [alice];
   const starterRows = () => [...app.host.querySelectorAll('button[aria-label^="Tip @"]')];
+  const xRows = () => [...app.host.querySelectorAll('button[aria-label^="@"]')];
   try {
     await app.activate("wallet-a");
     await app.click("Contacts");
     assert.ok(app.button("Alice"));
     assert.deepEqual([...app.host.querySelectorAll("h2")].map(h => h.textContent), ["Your contacts"], "the card, then the labelled contacts");
     assert.ok(app.button("Alice").querySelector('[aria-hidden="true"].rounded-full'), "a contact's row starts with its face");
-    assert.deepEqual(starterRows().map((button) => button.getAttribute("aria-label")), handles.map((handle) => `Tip @${handle} on X`));
-    for (const [index, button] of starterRows().entries()) {
-      assert.equal(button.textContent, `@${handles[index]}`, "the handle alone, no Tip on X line");
+    assert.deepEqual(xRows().map((button) => button.getAttribute("aria-label")), handles.map((handle) => `@${handle}`));
+    for (const [index, button] of xRows().entries()) {
+      assert.equal(button.textContent, `@${handles[index]}`, "the handle alone: no profile known, no line under it");
       assert.equal(button.firstElementChild, button.querySelector(".wallet-x-recipient-mark"), "the X mark leads the row");
     }
+    assert.equal(app.stored.get(metadataKey("wallet-a", "glass_x_contacts")), undefined, "the starters are listed, nothing saved");
     assert.deepEqual(calls, [], "displaying starter handles does not resolve them");
-    await app.click("Tip @LiamEagen on X");
-    assert.equal(app.host.querySelector('input[aria-label="X handle"]')?.value, "LiamEagen");
+    await app.click("@liameagen");
+    const actions = app.host.querySelector('[role="group"][aria-label="Contact actions"]');
+    assert.deepEqual([...actions.querySelectorAll("button")].map((b) => b.getAttribute("aria-label")), ["Tip @liameagen on X", "Remove @liameagen"], "a tap opens its actions");
+    assert.deepEqual(calls, [], "opening them resolves nothing");
+    await app.click("Tip @liameagen on X");
+    assert.equal(app.host.querySelector('input[aria-label="X handle"]')?.value, "liameagen");
     assert.ok(app.host.querySelector('[aria-label="Number pad"]'));
     assert.equal(app.host.querySelector('output[aria-label="Amount"]')?.value, "0");
     assert.deepEqual(calls, [["resolve", "liameagen"]]);
@@ -3394,6 +3642,262 @@ test("real App: starter X contacts are selectable from Contacts and both Send re
     assert.deepEqual(calls, [["resolve", "liameagen"]], "choosing a chip does not resolve or pay it");
     assert.deepEqual(app.book.contacts, [alice]);
     assert.deepEqual(app.contactCalls, []);
+  } finally { await app.close(); }
+});
+
+// Saved X contacts (web/README.md, Saved X contacts): Remove asks a second
+// tap, then takes the handle from Contacts and both Send lists, in the
+// wallet shown only.
+test("real App: a saved X contact is removed on a second tap, from Contacts and both Send lists, in its own wallet", async () => {
+  const names = {
+    batchAvailable: true,
+    resolve: async (handle) => ({ handle, registered: false, address: null }),
+    loadTipBatch: async () => ({ draft: null }),
+    refresh: async () => [], list: async () => ({ tips: [] }),
+  };
+  const app = await harness({ initiallyActive: "wallet-a", names });
+  const xRows = () => [...app.host.querySelectorAll('button[aria-label^="@"]')].map((b) => b.getAttribute("aria-label"));
+  try {
+    await app.activate("wallet-a");
+    await app.click("Contacts");
+    await app.click("@robin_linus");
+    await app.click("Remove @robin_linus");
+    assert.ok(app.button("Remove @robin_linus?"), "the first tap asks again");
+    assert.ok(xRows().includes("@robin_linus"), "and removes nothing");
+    assert.equal(app.stored.get(metadataKey("wallet-a", "glass_x_contacts")), undefined);
+    await app.click("Remove @robin_linus?");
+    await act(async () => { await tick(); await tick(); });
+    assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))).contacts, [{ handle: "therealyingtong" }, { handle: "liameagen" }, { handle: "lucidLuckyLee" }], "saved in the wallet's metadata, cases kept");
+    assert.deepEqual(xRows(), ["@therealyingtong", "@liameagen", "@lucidLuckyLee"]);
+    await app.click("Send");
+    assert.equal(app.button("Tip @robin_linus on X"), undefined, "gone from Send to");
+    assert.ok(app.button("Tip @liameagen on X"));
+    await app.click("Send to multiple recipients");
+    assert.equal(app.button("Choose @robin_linus"), undefined, "and from Send to multiple recipients");
+    assert.ok(app.button("Choose @liameagen"));
+    // Another wallet keeps its own list: still the four.
+    await app.activate("wallet-b");
+    await app.click("Contacts");
+    assert.deepEqual(xRows(), ["@therealyingtong", "@robin_linus", "@liameagen", "@lucidLuckyLee"]);
+    assert.equal(app.stored.get(metadataKey("wallet-b", "glass_x_contacts")), undefined);
+  } finally { await app.close(); }
+});
+
+// A saved X contact the wallet tipped, once removed, stays out of both Send
+// lists though its payment history names it; it can still be typed, and
+// adding it back clears its removal (web/README.md, Saved X contacts).
+test("real App: a removed X contact the wallet tipped stays out of both Send lists until added back", async () => {
+  const names = {
+    batchAvailable: true,
+    resolve: async (handle) => ({ handle, registered: false, address: null }),
+    profile: async (handle) => ({ state: "found", handle, name: "" }),
+    loadTipBatch: async () => ({ draft: null }),
+    refresh: async () => [], list: async () => ({ tips: [] }),
+  };
+  const app = await harness({ initiallyActive: "wallet-a", names, seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_x_contacts", JSON.stringify({ contacts: [{ handle: "dave" }, { handle: "liameagen" }], removed: [], list: null }));
+    metadata.setItem("glass_x_profiles", JSON.stringify({ dave: { handle: "dave", name: "", picture: false, at: 1 } }));
+  } });
+  const marks = () => { const { removed, list } = JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))); return { removed, list }; };
+  try {
+    await app.activate("wallet-a");
+    await app.click("Send");
+    assert.ok(app.button("Tip @dave on X"));
+    await app.click("Contacts");
+    await app.click("@dave");
+    await app.click("Remove @dave");
+    await app.click("Remove @dave?");
+    await act(async () => { await tick(); await tick(); });
+    assert.deepEqual(marks(), { removed: ["dave"], list: null }, "kept as removed");
+    await app.click("Send");
+    assert.equal(app.button("Tip @dave on X"), undefined, "the tip history does not bring it back to Send to");
+    await app.click("Send to multiple recipients");
+    assert.equal(app.button("Choose @dave"), undefined, "nor to the Contacts tab");
+    assert.ok(app.button("Choose @liameagen"));
+    await app.fill("Contact or X @handle", "@dave");
+    assert.ok(app.button("Choose @dave"), "typed, it can still be chosen");
+    await app.click("Contacts");
+    await addContactByPaste(app);
+    await app.fill("Their contact card", "@dave"); await act(async () => { await tick(); await tick(); });
+    await app.click("Add"); await act(async () => { await tick(); await tick(); });
+    assert.deepEqual(marks(), { removed: [], list: null }, "added back, no longer removed");
+    await app.click("Send");
+    assert.ok(app.button("Tip @dave on X"));
+  } finally { await app.close(); }
+});
+
+// A removal whose write fails changes nothing (web/README.md, Saved X
+// contacts): the list and its removals are one value, so the handle is
+// neither gone from the list nor kept as removed.
+test("real App: a saved X contact whose removal cannot be written stays saved and not removed", async () => {
+  const names = {
+    batchAvailable: true,
+    resolve: async (handle) => ({ handle, registered: false, address: null }),
+    loadTipBatch: async () => ({ draft: null }),
+    refresh: async () => [], list: async () => ({ tips: [] }),
+  };
+  const kept = JSON.stringify({ contacts: [{ handle: "dave" }, { handle: "liameagen" }], removed: [], list: null });
+  const app = await harness({ initiallyActive: "wallet-a", names, seed({ metadata }) {
+    metadata.activate("wallet-a");
+    metadata.setItem("glass_x_contacts", kept);
+    metadata.setItem("glass_x_profiles", JSON.stringify({ dave: { handle: "dave", name: "", picture: false, at: 1 } }));
+  } });
+  try {
+    await app.activate("wallet-a");
+    await app.click("Contacts");
+    app.blockXContactWrites();
+    await app.click("@dave");
+    await app.click("Remove @dave");
+    await app.click("Remove @dave?");
+    await act(async () => { await tick(); await tick(); });
+    assert.match(app.host.textContent, /Storage write blocked/, "the failure is reported");
+    assert.equal(app.stored.get(metadataKey("wallet-a", "glass_x_contacts")), kept, "neither the list nor its removals changed");
+    assert.ok(app.button("@dave"), "still listed");
+    app.recover();
+    await app.click("Send");
+    assert.ok(app.button("Tip @dave on X"), "and still in Send to");
+  } finally { await app.close(); }
+});
+
+// Add contact takes an X handle (web/README.md, Adding a contact): `@handle`,
+// an X profile link or a tip link, looked up on X, refused when X has no
+// such account or it is saved already; a card is added as before.
+test("real App: Add contact saves an X handle, refuses a missing or saved one, and adds a card as before", async () => {
+  const lookups = [];
+  const names = {
+    resolve: async (handle) => ({ handle, registered: false, address: null }),
+    profile: async (handle) => {
+      lookups.push(handle);
+      if (handle === "ghost") return { state: "missing", handle };
+      if (handle === "dana") return { state: "unavailable", handle };
+      return { state: "found", handle: handle === "erin_x" ? "Erin_X" : handle, name: handle === "erin_x" ? "Erin Example" : "" };
+    },
+    refresh: async () => [], list: async () => ({ tips: [] }),
+  };
+  const app = await harness({ initiallyActive: "wallet-a", names });
+  const field = () => app.host.querySelector('textarea[aria-label="Their contact card"]');
+  const settle = () => act(async () => { await tick(); await tick(); });
+  const xRows = () => [...app.host.querySelectorAll('button[aria-label^="@"]')];
+  try {
+    await app.activate("wallet-a");
+    await app.click("Contacts");
+    await addContactByPaste(app);
+    const caption = (id) => app.host.querySelector(`label[for="${id}"]`)?.textContent;
+    assert.equal(caption(field().id), "Contact card or X @handle");
+    assert.equal(field().getAttribute("placeholder"), "Paste here");
+    const nameId = app.host.querySelector('input[aria-label="Name"]').id;
+    assert.equal(caption(nameId), "Name");
+    await app.fill("Their contact card", "@ghost"); await settle();
+    assert.equal(app.host.querySelector('input[aria-label="Name"]'), null, "a handle asks no name");
+    assert.equal(caption(nameId), undefined, "and its caption goes with it");
+    assert.match(app.host.textContent, /No X account called @ghost/);
+    assert.equal(app.button("Add").disabled, true);
+    await app.fill("Their contact card", "@Robin_Linus"); await settle();
+    assert.match(app.host.textContent, /@Robin_Linus is already in your contacts/);
+    assert.equal(app.button("Add").disabled, true);
+    await app.fill("Their contact card", "https://x.com/erin_x"); await settle();
+    const preview = app.host.querySelector('[role="group"][aria-label="X account @Erin_X"]');
+    assert.ok(preview, "who the handle is, in X's case");
+    assert.match(preview.textContent, /Erin Example · on X/);
+    await app.click("Add"); await settle();
+    assert.equal(field(), null, "back to the contact list");
+    assert.doesNotMatch(app.host.textContent, /already in your contacts/, "the handle just added is not refused as it leaves");
+    const erin = xRows().find((b) => b.getAttribute("aria-label") === "@Erin_X");
+    assert.ok(erin, "listed");
+    assert.match(erin.textContent, /Erin Example/, "with its display name");
+    assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))).contacts.at(-1), { handle: "Erin_X", name: "Erin Example" });
+    // A tip link, whose profile cannot be read: added without a name.
+    await addContactByPaste(app);
+    await app.fill("Their contact card", "https://wallet.test/#tip=@Dana"); await settle();
+    assert.match(app.host.querySelector('[role="group"][aria-label="X account @Dana"]').textContent, /on X/);
+    await app.click("Add"); await settle();
+    assert.equal(xRows().find((b) => b.getAttribute("aria-label") === "@Dana")?.textContent, "@Dana");
+    assert.deepEqual(lookups, ["ghost", "erin_x", "dana"], "a saved handle is not looked up");
+    // A card keeps today's flow: a name, then the wallet's contact.
+    await addContactByPaste(app);
+    await app.fill("Their contact card", "web+scsv:tscsv1bobscard");
+    assert.ok(app.host.querySelector('input[aria-label="Name"]'));
+    await app.fill("Name", "Bob");
+    await app.click("Add");
+    assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "add").args), '["Bob","tscsv1bobscard"]');
+    assert.equal(JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))).contacts.length, 6, "a card saves no handle");
+  } finally { await app.close(); }
+});
+
+// Without X tips Add contact reads no handle (web/README.md, Adding a contact).
+test("real App: without X tips Add contact takes no handle", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.wallet.parseRequest = async () => { throw new Error("malformed payment request"); };
+  try {
+    await contactsMode(app);
+    await addContactByPaste(app);
+    const card = app.host.querySelector('textarea[aria-label="Their contact card"]');
+    assert.equal(app.host.querySelector(`label[for="${card.id}"]`).textContent, "Contact card");
+    await app.fill("Name", "Erin"); await app.fill("Their contact card", "@erin");
+    await app.click("Add");
+    assert.match(app.host.textContent, /Not a contact card/);
+  } finally { await app.close(); }
+});
+
+// A tip's outcome offers to save its handle, under the tip's row in
+// Activity (web/README.md, Saved X contacts): only for one not saved, in
+// the wallet that sent it, and nothing is saved without the tap. A save
+// that fails says why in the same place, with Retry.
+test("real App: a tip to a handle not saved offers Save @handle to contacts under its row, in the wallet that sent it", async () => {
+  const tipped = [];
+  const names = {
+    resolve: async handle => ({ registered: true, handle, address: "b".repeat(64) }),
+    tip: async (handle, amount) => { tipRecord(tipped, handle, amount); },
+    refresh: async () => [], list: async () => ({ tips: [] }),
+  };
+  const tip = async (app, handle) => {
+    await app.click("Send");
+    await app.chooseSendOption("Scan"); await app.click("Enter payment request"); await app.fill("Request or @handle", `@${handle}`); await app.click("Done");
+    await app.amountKey("2");
+    await app.click("Slide to fund tip");
+    await app.click("Activity"); await app.emit();
+  };
+  const app = await harness({ initiallyActive: "wallet-a", names });
+  withTips(app, tipped);
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await tip(app, "robin_linus");
+    assert.doesNotMatch(app.host.textContent, /to contacts/, "a saved handle is not offered");
+    await tip(app, "dave");
+    assert.match(tipSaveRow(app, "dave")?.textContent ?? "", /Tip to @dave/, "offered under the tip's row");
+    assert.ok(!tipSaveRow(app, "dave").querySelector('[aria-expanded="true"]'), "with the row closed");
+    assert.ok([...app.host.querySelectorAll("button")].filter((b) => b.textContent === "Save @dave to contacts").every((b) => b.closest("li")), "and nowhere else");
+    assert.equal(app.stored.get(metadataKey("wallet-a", "glass_x_contacts")), undefined, "nothing saved without the tap");
+    await app.activate("wallet-b"); await app.emit();
+    await app.click("Activity");
+    assert.equal(app.button("Save @dave to contacts"), undefined, "another wallet is not offered it");
+    await app.activate("wallet-a"); await app.emit();
+    await tip(app, "dave");
+    assert.equal(app.host.querySelectorAll('[role="group"][aria-label="Save @dave to contacts"]').length, 1, "under the newest tip to it alone");
+    assert.equal(tipSaveRow(app, "dave"), [...app.host.querySelectorAll("li")].find((li) => /Tip to @dave/.test(li.textContent)));
+    app.blockXContactWrites();
+    await app.click("Save @dave to contacts");
+    await act(async () => { await tick(); await tick(); });
+    const alert = tipSaveLine(app, "dave")?.querySelector('[role="alert"]');
+    assert.match(alert?.textContent ?? "", /Could not save @dave to contacts\. .*Storage write blocked/, "a failed save says why under the row");
+    assert.equal(app.stored.get(metadataKey("wallet-a", "glass_x_contacts")), undefined);
+    app.recover();
+    await app.click([...tipSaveLine(app, "dave").querySelectorAll("button")].find((b) => b.textContent === "Retry"));
+    await act(async () => { await tick(); await tick(); });
+    assert.equal(app.button("Save @dave to contacts"), undefined, "gone once saved");
+    assert.deepEqual(JSON.parse(app.stored.get(metadataKey("wallet-a", "glass_x_contacts"))).contacts.at(-1), { handle: "dave" });
+    assert.equal(app.stored.get(metadataKey("wallet-b", "glass_x_contacts")), undefined);
+    await app.click("Contacts");
+    assert.ok(app.button("@dave"), "listed in Contacts");
+    // Removed again, the tip that offered it offers it no more.
+    await app.click("@dave");
+    await app.click("Remove @dave");
+    await app.click("Remove @dave?");
+    await act(async () => { await tick(); await tick(); });
+    assert.equal(app.button("@dave"), undefined);
+    await app.click("Activity");
+    assert.equal(app.button("Save @dave to contacts"), undefined, "saved then removed: not offered again");
   } finally { await app.close(); }
 });
 

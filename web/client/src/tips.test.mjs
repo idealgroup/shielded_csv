@@ -901,3 +901,56 @@ test("the faucet is offered after a link only while a campaign takes X sign-ins,
     ["an ask on record", linked, { asks: [{ faucet: true }] }],
   ]) assert.equal(offer(state, changes), false, why);
 });
+
+test("contactHandle reads an @handle, an X profile link or a tip link, and nothing else", async () => {
+  const { contactHandle } = await import("./tips.js");
+  const base = "https://wallet.test/";
+  assert.deepEqual(contactHandle(" @Erin_X ", base), { handle: "erin_x", shown: "Erin_X" });
+  assert.deepEqual(contactHandle("https://x.com/Erin_X", base), { handle: "erin_x", shown: "Erin_X" });
+  assert.deepEqual(contactHandle("twitter.com/erin/", base), { handle: "erin", shown: "erin" });
+  assert.deepEqual(contactHandle("https://mobile.twitter.com/erin?s=20", base), { handle: "erin", shown: "erin" });
+  assert.deepEqual(contactHandle("https://other.test/#tip=@Dana", base), { handle: "dana", shown: "Dana" });
+  for (const text of ["erin", "@", "@two words", "@sixteen_letters_", "https://x.com/home", "https://x.com/erin/status/1", "https://example.com/erin", "scsv:tscsv1card", "https://wallet.test/#contact=tscsv1card"]) {
+    assert.equal(contactHandle(text, base), null, text);
+  }
+});
+
+test("xContacts starts with the starters, keeps the saved case, and refuses what it cannot read", async () => {
+  const { savedXContacts, STARTER_X_HANDLES, withXContacts, withoutXContact, xContacts } = await import("./tips.js");
+  const starters = xContacts(null);
+  assert.deepEqual(starters.map((c) => c.shown), [...STARTER_X_HANDLES]);
+  assert.deepEqual(starters[2], { handle: "liameagen", shown: "liameagen", name: "" });
+  assert.equal(xContacts("[]"), null, "text is no list");
+  assert.equal(xContacts({}), null);
+  assert.deepEqual(xContacts([{ handle: "Erin" }, { handle: "erin" }, { handle: "no good" }, 7]), [{ handle: "erin", shown: "Erin", name: "" }]);
+  const added = withXContacts(starters, [{ handle: "erin_x", shown: "Erin_X", name: "Erin" }, { handle: "liameagen", shown: "liameagen" }]);
+  assert.equal(added.length, 5, "a saved handle is not added twice");
+  assert.equal(withXContacts(added, [{ handle: "erin_x", shown: "erin_x" }]), added, "nothing new: the list itself");
+  const removed = withoutXContact(added, "LiamEagen");
+  assert.deepEqual(savedXContacts(removed), [{ handle: "therealyingtong" }, { handle: "robin_linus" }, { handle: "lucidLuckyLee" }, { handle: "Erin_X", name: "Erin" }]);
+  assert.equal(withoutXContact(removed, "nobody"), removed);
+  assert.deepEqual(xContacts(savedXContacts(removed)), removed, "what is kept reads back the same");
+});
+
+test("xContactBook keeps the contacts, the handles removed until saved again, and a tip list answered, in one value", async () => {
+  const { changedXContactBook, savedXContactBook, withXContacts, withoutXContact, xContactBook, xContacts } = await import("./tips.js");
+  const none = xContactBook(null);
+  assert.deepEqual(none, { contacts: xContacts(null), removed: [], list: null }, "nothing kept: the starters, none removed, no list");
+  assert.equal(xContactBook("{not json"), null);
+  assert.equal(xContactBook("[]"), null, "a bare list is not read");
+  assert.equal(xContactBook("{}"), null, "nor an object without its contacts");
+  assert.equal(xContactBook('{"removed":["dave"],"list":null}'), null);
+  assert.deepEqual(xContactBook('{"contacts":[{"handle":"Erin"}],"removed":["Dave","dave","no good",7],"list":5}'), { contacts: [{ handle: "erin", shown: "Erin", name: "" }], removed: ["dave"], list: null });
+  const after = withoutXContact(none.contacts, "robin_linus");
+  const removed = changedXContactBook(none, after);
+  assert.deepEqual(removed, { contacts: after, removed: ["robin_linus"], list: null });
+  assert.equal(changedXContactBook(removed, removed.contacts), removed, "nothing changed: the book itself");
+  const back = withXContacts(after, [{ handle: "robin_linus", shown: "robin_linus" }]);
+  assert.deepEqual(changedXContactBook(removed, back), { contacts: back, removed: [], list: null }, "saved again, no longer removed");
+  const answered = changedXContactBook(none, none.contacts, "f".repeat(32));
+  assert.deepEqual(answered, { contacts: none.contacts, removed: [], list: "f".repeat(32) }, "a list answered alone changes the book");
+  const kept = JSON.stringify(savedXContactBook(removed));
+  assert.deepEqual(JSON.parse(kept), { contacts: [{ handle: "therealyingtong" }, { handle: "liameagen" }, { handle: "lucidLuckyLee" }], removed: ["robin_linus"], list: null });
+  assert.deepEqual(xContactBook(kept), removed, "what is kept reads back the same");
+  assert.deepEqual(xContactBook(JSON.parse(kept)), removed, "as text or as parsed");
+});
