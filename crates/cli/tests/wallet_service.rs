@@ -10454,6 +10454,887 @@ async fn a_settled_introduction_is_dismissed_only_with_the_requests_seen() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A request an introduction carried that this wallet paid is recorded when
+/// the settled introduction is dismissed, and saved before its entries are
+/// deleted: a reopened keyfile still holds it, with the payment that paid it.
+/// A request not yet paid, or paid and not settled, leaves no record.
+#[tokio::test]
+async fn a_paid_introduced_request_is_kept_when_its_introduction_is_dismissed() {
+    let (mut nodes, courier, dir, network) = contact_fixture().await;
+    let path = dir.join("paid-introduced.bin");
+    let storage = glass_wallet::storage::FileStorage::open(path.clone()).unwrap();
+    let mut alice = WalletService::create(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap()
+    .0;
+    let mut bob = fresh_wallet(&network).await;
+    alice.mint(Value(10)).await.unwrap();
+    let card = alice.public_card().await.unwrap();
+    let id = bob.add_contact("alice".into(), &card).await.unwrap();
+    let asked = bob
+        .send_contact_request(id, Some(Value(2)), Some("Coffee".into()))
+        .await
+        .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    let from = alice.introductions()[0].card.mailbox();
+    let seen = [asked.request_hash().unwrap()];
+    assert!(
+        !alice
+            .dismiss_settled_introduction(from, &seen)
+            .await
+            .unwrap()
+    );
+    let paid = alice
+        .pay(
+            vec![recipient(&asked, None, None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert!(
+        !alice
+            .dismiss_settled_introduction(from, &seen)
+            .await
+            .unwrap()
+    );
+    assert!(alice.wallet().contacts().paid_introduced().is_empty());
+    settle(&mut nodes, &mut alice, &network, paid.ids[0]).await;
+    assert!(
+        alice
+            .dismiss_settled_introduction(from, &seen)
+            .await
+            .unwrap()
+    );
+    let [record] = alice.wallet().contacts().paid_introduced() else {
+        panic!("one record");
+    };
+    let record = record.clone();
+    assert_eq!(record.card, from);
+    assert_eq!(record.hash(), Some(seen[0]));
+    assert_eq!(record.request.0.amount, Some(Value(2)));
+    assert_eq!(record.request.0.memo.as_deref(), Some("Coffee"));
+    assert_eq!(alice.payments_to_request(&record.request.0), paid.ids);
+    assert_eq!(
+        Some(record.paid_at),
+        alice.history()[paid.ids[0] as usize].timestamp
+    );
+    // The entries are deleted all the same, and the introduction is gone.
+    assert!(alice.introductions().is_empty());
+    assert!(courier.list(&card.mailbox(), 0).unwrap().is_empty());
+    drop(alice);
+    let reopened = WalletService::open(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(glass_wallet::storage::FileStorage::open(path).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened.wallet().contacts().paid_introduced(), [record]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A request an introduction carried that this wallet declined is not paid
+/// by a separate payment to the same mailbox: its tombstone is a paid one's,
+/// but no payment was made to that signed request. It is neither listed as
+/// paid nor settled, the introduction is not dismissed as settled, and no
+/// record of it as paid is kept.
+#[tokio::test]
+async fn a_declined_introduced_request_is_not_paid_by_another_payment_to_its_mailbox() {
+    let (mut nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    alice.mint(Value(20)).await.unwrap();
+    let card = alice.public_card().await.unwrap();
+    let id = bob.add_contact("alice".into(), &card).await.unwrap();
+    let declined = bob
+        .send_contact_request(id, Some(Value(3)), None)
+        .await
+        .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    let from = alice.introductions()[0].card.mailbox();
+    let seen = [declined.request_hash().unwrap()];
+    alice.dismiss_request(seen[0]).await.unwrap();
+    // Twelve paid to another signed request at the same mailbox.
+    let index = bob.wallet().index_of_mailbox(declined.mailbox()).unwrap();
+    let other = bob
+        .wallet()
+        .signed_request(
+            declined.chain,
+            index,
+            declined.courier.clone(),
+            Some(Value(12)),
+            None,
+        )
+        .unwrap();
+    assert_eq!(other.opening, declined.opening);
+    let paid = alice
+        .pay(
+            vec![recipient(&other, None, None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    settle(&mut nodes, &mut alice, &network, paid.ids[0]).await;
+    assert!(alice.wallet().contacts().is_dismissed(&seen[0]));
+    assert!(alice.has_paid(&declined.opening));
+    let [introduction] = alice.introductions() else {
+        panic!("one introduction");
+    };
+    let [request] = &introduction.requests[..] else {
+        panic!("one request");
+    };
+    assert!(!alice.paid_introduced(request));
+    assert!(!alice.settled_introduced(request));
+    assert!(
+        !alice
+            .dismiss_settled_introduction(from, &seen)
+            .await
+            .unwrap()
+    );
+    assert!(alice.wallet().contacts().paid_introduced().is_empty());
+    assert_eq!(courier.list(&card.mailbox(), 0).unwrap().len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A request an introduction carried, paid and its payment confirmed, is
+/// settled whatever else went to its mailbox: a later payment there for
+/// another request, not yet confirmed, neither keeps it from being settled
+/// nor counts among its payments, nor dates it.
+#[tokio::test]
+async fn a_settled_introduced_request_ignores_another_payment_to_its_mailbox() {
+    let (mut nodes, _courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    alice.mint(Value(20)).await.unwrap();
+    let card = alice.public_card().await.unwrap();
+    let id = bob.add_contact("alice".into(), &card).await.unwrap();
+    let asked = bob
+        .send_contact_request(id, Some(Value(3)), None)
+        .await
+        .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    let from = alice.introductions()[0].card.mailbox();
+    let seen = [asked.request_hash().unwrap()];
+    let paid = alice
+        .pay(
+            vec![recipient(&asked, None, None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    settle(&mut nodes, &mut alice, &network, paid.ids[0]).await;
+    // Twelve to another signed request at the same mailbox, not confirmed.
+    let index = bob.wallet().index_of_mailbox(asked.mailbox()).unwrap();
+    let other = bob
+        .wallet()
+        .signed_request(
+            asked.chain,
+            index,
+            asked.courier.clone(),
+            Some(Value(12)),
+            None,
+        )
+        .unwrap();
+    let later = alice
+        .pay(
+            vec![recipient(&other, None, None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        alice.history()[later.ids[0] as usize].confirmation,
+        glass_wallet::history::Confirmation::Confirmed
+    );
+    assert_eq!(alice.payments_to_request(&asked), paid.ids);
+    assert_eq!(alice.payments_to_request(&other), later.ids);
+    assert!(alice.settled_introduced(&alice.introductions()[0].requests[0]));
+    assert!(
+        alice
+            .dismiss_settled_introduction(from, &seen)
+            .await
+            .unwrap()
+    );
+    let [record] = alice.wallet().contacts().paid_introduced() else {
+        panic!("one record");
+    };
+    assert_eq!(
+        Some(record.paid_at),
+        alice.history()[paid.ids[0] as usize].timestamp
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A wallet closed after paying an introduced request, before its
+/// introduction was dismissed as settled, keeps its history on reopening:
+/// the pull that deletes its entry, which its tombstone settles, records it
+/// as paid first, and the record is saved before the entry is deleted.
+#[tokio::test]
+async fn a_paid_introduced_request_is_recorded_after_a_reopen() {
+    let (mut nodes, courier, dir, network) = contact_fixture().await;
+    let path = dir.join("paid-reopened.bin");
+    let storage = glass_wallet::storage::FileStorage::open(path.clone()).unwrap();
+    let mut alice = WalletService::create(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap()
+    .0;
+    let mut bob = fresh_wallet(&network).await;
+    alice.mint(Value(10)).await.unwrap();
+    let card = alice.public_card().await.unwrap();
+    let id = bob.add_contact("alice".into(), &card).await.unwrap();
+    let asked = bob
+        .send_contact_request(id, Some(Value(2)), None)
+        .await
+        .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    let from = alice.introductions()[0].card.mailbox();
+    let seen = [asked.request_hash().unwrap()];
+    let paid = alice
+        .pay(
+            vec![recipient(&asked, None, None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    settle(&mut nodes, &mut alice, &network, paid.ids[0]).await;
+    // Closed before the introduction is dismissed as settled.
+    drop(alice);
+    let mut alice = WalletService::open(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(glass_wallet::storage::FileStorage::open(path.clone()).unwrap()),
+    )
+    .await
+    .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    assert!(alice.introductions().is_empty());
+    assert!(courier.list(&card.mailbox(), 0).unwrap().is_empty());
+    let [record] = alice.wallet().contacts().paid_introduced() else {
+        panic!("one record");
+    };
+    let record = record.clone();
+    assert_eq!((record.card, record.hash()), (from, Some(seen[0])));
+    assert_eq!(alice.payments_to_request(&record.request.0), paid.ids);
+    drop(alice);
+    let reopened = reopen(&network, &path).await;
+    assert_eq!(reopened.wallet().contacts().paid_introduced(), [record]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An introduction still listed for a request not paid keeps the other
+/// request it carried paid and settled, however many payments to other
+/// signed requests follow: the evidence of a payment to a request is never
+/// pushed out.
+#[tokio::test]
+async fn a_paid_introduced_request_stays_paid_after_many_later_payments() {
+    let (mut nodes, _courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    alice.mint(Value(1000)).await.unwrap();
+    let card = alice.public_card().await.unwrap();
+    let id = bob.add_contact("alice".into(), &card).await.unwrap();
+    let paid_request = bob
+        .send_contact_request(id, Some(Value(2)), None)
+        .await
+        .unwrap();
+    let unpaid = bob
+        .send_contact_request(id, Some(Value(3)), None)
+        .await
+        .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    let from = alice.introductions()[0].card.mailbox();
+    let paid = alice
+        .pay(
+            vec![recipient(&paid_request, None, None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    settle(&mut nodes, &mut alice, &network, paid.ids[0]).await;
+    // 112 payments to other signed requests, sixteen a Send, whose proofs
+    // the payer hands over itself (`Manual`), but for each Send's first,
+    // which `settle` delivers.
+    let index = bob
+        .wallet()
+        .index_of_mailbox(paid_request.mailbox())
+        .unwrap();
+    for batch in 0..7 {
+        let recipients = (0..16)
+            .map(|n| {
+                let other = bob
+                    .wallet()
+                    .signed_request(
+                        paid_request.chain,
+                        index,
+                        None,
+                        Some(Value(1)),
+                        Some(format!("other {batch} {n}")),
+                    )
+                    .unwrap();
+                recipient(&other, None, Some(Destination::Manual))
+            })
+            .collect();
+        let later = alice
+            .pay(recipients, Duration::ZERO, |_| async {})
+            .await
+            .unwrap();
+        settle(&mut nodes, &mut alice, &network, later.ids[0]).await;
+    }
+    let [introduction] = alice.introductions() else {
+        panic!("still listed");
+    };
+    let listed = |hash| {
+        introduction
+            .requests
+            .iter()
+            .find(|r| r.request.request_hash().ok() == Some(hash))
+            .expect("listed")
+    };
+    let first = listed(paid_request.request_hash().unwrap());
+    assert!(alice.paid_introduced(first));
+    assert!(alice.settled_introduced(first));
+    assert_eq!(alice.payments_to_request(&paid_request), paid.ids);
+    assert!(!alice.paid_introduced(listed(unpaid.request_hash().unwrap())));
+    let hashes = [
+        paid_request.request_hash().unwrap(),
+        unpaid.request_hash().unwrap(),
+    ];
+    assert!(
+        !alice
+            .dismiss_settled_introduction(from, &hashes)
+            .await
+            .unwrap()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An introduction carrying a request this wallet paid and one it did not,
+/// set up in a wallet saved to `path`: the paid request (eight, "tickets"),
+/// the unpaid one (three, "snacks"), the introducer's card mailbox and the
+/// payment.
+async fn mixed_introduction(
+    network: &Network,
+    path: &std::path::Path,
+) -> (
+    WalletService,
+    WalletService,
+    PaymentRequest,
+    PaymentRequest,
+    glass_core::resource::id::MailboxId,
+    Vec<u64>,
+) {
+    let storage = glass_wallet::storage::FileStorage::open(path.to_path_buf()).unwrap();
+    mixed_introduction_in(network, Box::new(storage)).await
+}
+
+/// [`mixed_introduction`] in a wallet saved to `storage`.
+async fn mixed_introduction_in(
+    network: &Network,
+    storage: Box<dyn Storage>,
+) -> (
+    WalletService,
+    WalletService,
+    PaymentRequest,
+    PaymentRequest,
+    glass_core::resource::id::MailboxId,
+    Vec<u64>,
+) {
+    let mut alice = WalletService::create(network.clone(), ReqwestTransport::shared(), storage)
+        .await
+        .unwrap()
+        .0;
+    let mut bob = fresh_wallet(network).await;
+    alice.mint(Value(20)).await.unwrap();
+    let card = alice.public_card().await.unwrap();
+    let id = bob.add_contact("alice".into(), &card).await.unwrap();
+    let tickets = bob
+        .send_contact_request(id, Some(Value(8)), Some("tickets".into()))
+        .await
+        .unwrap();
+    let snacks = bob
+        .send_contact_request(id, Some(Value(3)), Some("snacks".into()))
+        .await
+        .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    let from = alice.introductions()[0].card.mailbox();
+    let paid = alice
+        .pay(
+            vec![recipient(&tickets, None, None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    (alice, bob, tickets, snacks, from, paid.ids)
+}
+
+/// Reopen the wallet saved to `path`.
+async fn reopen(network: &Network, path: &std::path::Path) -> WalletService {
+    WalletService::open(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(glass_wallet::storage::FileStorage::open(path.to_path_buf()).unwrap()),
+    )
+    .await
+    .unwrap()
+}
+
+/// Accepting an introduction that carries a request this wallet paid (not
+/// yet confirmed) and one it did not keeps a record of the paid one, saved
+/// with the contact before its entries are deleted; the unpaid one becomes
+/// the contact's, and the paid one is not.
+#[tokio::test]
+async fn accepting_a_mixed_introduction_keeps_the_paid_request() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let path = dir.join("accept-mixed.bin");
+    let (mut alice, _bob, tickets, snacks, from, paid) = mixed_introduction(&network, &path).await;
+    let mailbox = alice.public_card().await.unwrap().mailbox();
+    assert_eq!(courier.list(&mailbox, 0).unwrap().len(), 2);
+    let id = alice.accept_introduction(from, "bob".into()).await.unwrap();
+    assert!(alice.introductions().is_empty());
+    let [record] = alice.wallet().contacts().paid_introduced() else {
+        panic!("one record");
+    };
+    let record = record.clone();
+    assert_eq!(
+        (record.card, record.hash()),
+        (from, tickets.request_hash().ok())
+    );
+    assert_eq!(record.request.0.memo.as_deref(), Some("tickets"));
+    assert_eq!(alice.payments_to_request(&record.request.0), paid);
+    let received = alice.wallet().contacts().received();
+    assert_eq!(
+        received.len(),
+        1,
+        "the unpaid request alone is the contact's"
+    );
+    assert_eq!(
+        (received[0].from, received[0].hash),
+        (id, snacks.request_hash().unwrap())
+    );
+    // The paid request's entry is gone, the unpaid one's stays.
+    assert_eq!(courier.list(&mailbox, 0).unwrap().len(), 1);
+    drop(alice);
+    let reopened = reopen(&network, &path).await;
+    assert_eq!(reopened.wallet().contacts().paid_introduced(), [record]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Dismissing an introduction that carries a request this wallet paid (not
+/// yet confirmed) and one it did not keeps a record of the paid one, saved
+/// with the dismissal before any entry is deleted.
+#[tokio::test]
+async fn dismissing_a_mixed_introduction_keeps_the_paid_request() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let path = dir.join("dismiss-mixed.bin");
+    let (mut alice, _bob, tickets, snacks, from, paid) = mixed_introduction(&network, &path).await;
+    let mailbox = alice.public_card().await.unwrap().mailbox();
+    let hashes = [
+        tickets.request_hash().unwrap(),
+        snacks.request_hash().unwrap(),
+    ];
+    assert!(alice.dismiss_introduction(from, &hashes).await.unwrap());
+    assert!(alice.introductions().is_empty());
+    assert!(courier.list(&mailbox, 0).unwrap().is_empty());
+    let [record] = alice.wallet().contacts().paid_introduced() else {
+        panic!("one record");
+    };
+    let record = record.clone();
+    assert_eq!((record.card, record.hash()), (from, Some(hashes[0])));
+    assert_eq!(alice.payments_to_request(&record.request.0), paid);
+    drop(alice);
+    let reopened = reopen(&network, &path).await;
+    assert_eq!(reopened.wallet().contacts().paid_introduced(), [record]);
+    assert!(
+        reopened
+            .wallet()
+            .contacts()
+            .introduction_dismissed(from, &hashes[1])
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Replacing the public card while an introduction on it carries a request
+/// this wallet paid and one it did not keeps a record of the paid one, saved
+/// with the new card: a reopened wallet whose pull deletes the retired
+/// card's entries unlisted still holds it.
+#[tokio::test]
+async fn replacing_the_public_card_keeps_a_paid_introduced_request() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let path = dir.join("rotate-mixed.bin");
+    let (mut alice, _bob, tickets, _snacks, from, paid) = mixed_introduction(&network, &path).await;
+    let retired = alice.public_card().await.unwrap().mailbox();
+    alice.rotate_public_card().await.unwrap();
+    assert!(alice.introductions().is_empty());
+    let [record] = alice.wallet().contacts().paid_introduced() else {
+        panic!("one record");
+    };
+    let record = record.clone();
+    assert_eq!(
+        (record.card, record.hash()),
+        (from, tickets.request_hash().ok())
+    );
+    assert_eq!(alice.payments_to_request(&record.request.0), paid);
+    drop(alice);
+    let mut reopened = reopen(&network, &path).await;
+    reopened.receive(Origin::Courier).await.unwrap();
+    assert!(reopened.introductions().is_empty());
+    assert!(
+        courier.list(&retired, 0).unwrap().is_empty(),
+        "the retired card's entries are deleted"
+    );
+    assert_eq!(reopened.wallet().contacts().paid_introduced(), [record]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A wallet reopened and given a new public card before any pull has no
+/// introduction listed to record from: the pull that meets the paid request
+/// on the retired card records it as paid before deleting its entry.
+#[tokio::test]
+async fn a_paid_request_on_a_retired_card_is_recorded_by_the_pull() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let path = dir.join("rotate-reopened.bin");
+    let (mut alice, _bob, tickets, _snacks, from, paid) = mixed_introduction(&network, &path).await;
+    let retired = alice.public_card().await.unwrap().mailbox();
+    drop(alice);
+    let mut alice = reopen(&network, &path).await;
+    alice.rotate_public_card().await.unwrap();
+    assert!(
+        alice.wallet().contacts().paid_introduced().is_empty(),
+        "nothing listed to record"
+    );
+    alice.receive(Origin::Courier).await.unwrap();
+    assert!(alice.introductions().is_empty());
+    assert!(courier.list(&retired, 0).unwrap().is_empty());
+    let [record] = alice.wallet().contacts().paid_introduced() else {
+        panic!("one record");
+    };
+    let record = record.clone();
+    assert_eq!(
+        (record.card, record.hash()),
+        (from, tickets.request_hash().ok())
+    );
+    assert_eq!(alice.payments_to_request(&record.request.0), paid);
+    drop(alice);
+    let reopened = reopen(&network, &path).await;
+    assert_eq!(reopened.wallet().contacts().paid_introduced(), [record]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A wallet reopened, given a new public card and then told of the
+/// introducer as a contact from its card, all before any pull: the pull meets
+/// the paid request on the retired card under a contact's card, refuses it
+/// there, and records it as paid before deleting its entry.
+#[tokio::test]
+async fn a_paid_request_on_a_retired_card_from_a_contact_is_recorded() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let path = dir.join("rotate-then-contact.bin");
+    let (mut alice, _bob, tickets, _snacks, from, paid) = mixed_introduction(&network, &path).await;
+    let retired = alice.public_card().await.unwrap().mailbox();
+    let card = alice.introductions()[0].card.clone();
+    drop(alice);
+    let mut alice = reopen(&network, &path).await;
+    alice.rotate_public_card().await.unwrap();
+    alice.add_contact("bob".into(), &card).await.unwrap();
+    assert!(
+        alice.wallet().contacts().paid_introduced().is_empty(),
+        "nothing listed to record"
+    );
+    alice.receive(Origin::Courier).await.unwrap();
+    assert!(alice.introductions().is_empty());
+    assert!(alice.wallet().contacts().received().is_empty());
+    assert!(
+        courier.list(&retired, 0).unwrap().is_empty(),
+        "the retired card's entries are deleted"
+    );
+    let [record] = alice.wallet().contacts().paid_introduced() else {
+        panic!("one record");
+    };
+    let record = record.clone();
+    assert_eq!(
+        (record.card, record.hash()),
+        (from, tickets.request_hash().ok())
+    );
+    assert_eq!(alice.payments_to_request(&record.request.0), paid);
+    drop(alice);
+    let reopened = reopen(&network, &path).await;
+    assert_eq!(reopened.wallet().contacts().paid_introduced(), [record]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An introducer added as a contact from its card, not by accepting its
+/// introduction: a reopened wallet's pull takes the unpaid request as the
+/// contact's and deletes the paid one unlisted, recording it as paid first.
+#[tokio::test]
+async fn a_paid_request_from_an_introducer_added_by_card_is_recorded() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let path = dir.join("added-by-card.bin");
+    let (mut alice, _bob, tickets, snacks, from, paid) = mixed_introduction(&network, &path).await;
+    let mailbox = alice.public_card().await.unwrap().mailbox();
+    let card = alice.introductions()[0].card.clone();
+    alice.add_contact("bob".into(), &card).await.unwrap();
+    drop(alice);
+    let mut alice = reopen(&network, &path).await;
+    alice.receive(Origin::Courier).await.unwrap();
+    let received = alice.wallet().contacts().received();
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].hash, snacks.request_hash().unwrap());
+    assert_eq!(
+        courier.list(&mailbox, 0).unwrap().len(),
+        1,
+        "the paid entry is deleted"
+    );
+    let [record] = alice.wallet().contacts().paid_introduced() else {
+        panic!("one record");
+    };
+    let record = record.clone();
+    assert_eq!(
+        (record.card, record.hash()),
+        (from, tickets.request_hash().ok())
+    );
+    assert_eq!(alice.payments_to_request(&record.request.0), paid);
+    drop(alice);
+    let reopened = reopen(&network, &path).await;
+    assert_eq!(reopened.wallet().contacts().paid_introduced(), [record]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An introduction pushed out of the session's list by newer ones has the
+/// request this wallet paid recorded as paid first, saved by the pull.
+#[tokio::test]
+async fn an_introduction_pushed_out_of_the_list_keeps_its_paid_request() {
+    let (_nodes, _courier, dir, network) = contact_fixture().await;
+    let path = dir.join("pushed-out.bin");
+    let (mut alice, _bob, tickets, _snacks, from, paid) = mixed_introduction(&network, &path).await;
+    let card = alice.public_card().await.unwrap();
+    for _ in 0..glass_wallet::service::INTRODUCTIONS_KEPT {
+        let mut other = fresh_wallet(&network).await;
+        let id = other.add_contact("alice".into(), &card).await.unwrap();
+        other
+            .send_contact_request(id, Some(Value(1)), None)
+            .await
+            .unwrap();
+    }
+    alice.receive(Origin::Courier).await.unwrap();
+    assert_eq!(
+        alice.introductions().len(),
+        glass_wallet::service::INTRODUCTIONS_KEPT
+    );
+    assert!(
+        alice
+            .introductions()
+            .iter()
+            .all(|i| i.card.mailbox() != from)
+    );
+    let [record] = alice.wallet().contacts().paid_introduced() else {
+        panic!("one record");
+    };
+    let record = record.clone();
+    assert_eq!(
+        (record.card, record.hash()),
+        (from, tickets.request_hash().ok())
+    );
+    assert_eq!(alice.payments_to_request(&record.request.0), paid);
+    drop(alice);
+    let reopened = reopen(&network, &path).await;
+    assert_eq!(reopened.wallet().contacts().paid_introduced(), [record]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// An introduction pushed out of the list by an entry whose save fails is
+/// listed again with the wallet rolled back, record and all: the pull that
+/// takes the entry again pushes it out once more and saves its record.
+#[tokio::test]
+async fn an_introduction_pushed_out_by_a_failed_save_is_recorded_on_the_retry() {
+    let (_nodes, _courier, dir, network) = contact_fixture().await;
+    let storage = FailNextSaveStorage::default();
+    let (mut alice, _bob, tickets, _snacks, from, paid) =
+        mixed_introduction_in(&network, Box::new(storage.clone())).await;
+    let card = alice.public_card().await.unwrap();
+    for _ in 0..glass_wallet::service::INTRODUCTIONS_KEPT {
+        let mut other = fresh_wallet(&network).await;
+        let id = other.add_contact("alice".into(), &card).await.unwrap();
+        other
+            .send_contact_request(id, Some(Value(1)), None)
+            .await
+            .unwrap();
+    }
+    storage.fail_next(false);
+    alice.receive(Origin::Courier).await.unwrap_err();
+    assert!(alice.wallet().contacts().paid_introduced().is_empty());
+    assert!(
+        alice
+            .introductions()
+            .iter()
+            .any(|i| i.card.mailbox() == from),
+        "listed again with the record undone"
+    );
+    alice.receive(Origin::Courier).await.unwrap();
+    assert!(
+        alice
+            .introductions()
+            .iter()
+            .all(|i| i.card.mailbox() != from)
+    );
+    let [record] = alice.wallet().contacts().paid_introduced() else {
+        panic!("one record");
+    };
+    let record = record.clone();
+    assert_eq!(
+        (record.card, record.hash()),
+        (from, tickets.request_hash().ok())
+    );
+    assert_eq!(alice.payments_to_request(&record.request.0), paid);
+    drop(alice);
+    let keyfile = storage.stored.load().await.unwrap().unwrap();
+    let reopened = storage.open(&network, &keyfile).await;
+    assert_eq!(reopened.wallet().contacts().paid_introduced(), [record]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A copy of the wallet that never recorded a paid introduced request cannot
+/// replace the backup of the copy that did, though it has more saves: the
+/// request's courier entry is gone, so the record is its only trace. A
+/// restore from the backup keeps it.
+#[tokio::test]
+async fn a_copy_without_a_paid_introduced_record_cannot_replace_the_backup() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let network = Network {
+        backup: network.courier.clone(),
+        ..network
+    };
+    let (alice, _bob, tickets, _snacks, from, _paid) =
+        mixed_introduction_in(&network, Box::new(MemoryStorage::new())).await;
+    let mailbox = alice.introductions()[0].card.mailbox();
+    assert_eq!(mailbox, from);
+    let keyfile = alice.wallet().to_keyfile();
+    let words = alice.wallet().mnemonic().unwrap().to_string();
+    drop(alice);
+    let mut recording = open_saved_wallet(network.clone(), &keyfile).await;
+    let mut other = open_saved_wallet(network.clone(), &keyfile).await;
+    // Opened without the listing, the pull meets the paid request's entry,
+    // records it as paid and deletes it.
+    recording.receive(Origin::Courier).await.unwrap();
+    let [record] = recording.wallet().contacts().paid_introduced() else {
+        panic!("one record");
+    };
+    let record = record.clone();
+    assert_eq!(
+        (record.card, record.hash()),
+        (from, tickets.request_hash().ok())
+    );
+    recording.back_up().await.unwrap();
+    let card = recording.public_card().await.unwrap().mailbox();
+    assert_eq!(
+        courier.list(&card, 0).unwrap().len(),
+        1,
+        "only the unpaid one"
+    );
+    while other.wallet().revision() <= recording.wallet().revision() {
+        let on = other.share_card();
+        other.set_share_card(!on).await.unwrap();
+    }
+    assert!(other.wallet().contacts().paid_introduced().is_empty());
+    assert!(matches!(other.back_up().await, Err(Error::BackupConflict)));
+    let restored = WalletService::restore(
+        network,
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        &words,
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored.wallet().contacts().paid_introduced(), [record]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A paid request is recorded once, from the first card met carrying it: a
+/// copy of the wallet that recorded it from another sender's forward holds
+/// it all the same, and replaces the backup of a copy that recorded it from
+/// the original introduction. A restore lists it once, as paid.
+#[tokio::test]
+async fn a_copy_that_recorded_a_forwarded_paid_request_replaces_the_backup() {
+    let (_nodes, courier, dir, network) = contact_fixture().await;
+    let network = Network {
+        backup: network.courier.clone(),
+        ..network
+    };
+    let (mut alice, _bob, tickets, _snacks, from, _paid) =
+        mixed_introduction_in(&network, Box::new(MemoryStorage::new())).await;
+    let public = alice.public_card().await.unwrap();
+    let keyfile = alice.wallet().to_keyfile();
+    let words = alice.wallet().mnemonic().unwrap().to_string();
+    drop(alice);
+    let mut first = open_saved_wallet(network.clone(), &keyfile).await;
+    let mut newer = open_saved_wallet(network.clone(), &keyfile).await;
+    // The first copy records the paid request from the original
+    // introduction, deleting its entry, and backs up.
+    first.receive(Origin::Courier).await.unwrap();
+    let [record] = first.wallet().contacts().paid_introduced() else {
+        panic!("one record");
+    };
+    assert_eq!(
+        (record.card, record.hash()),
+        (from, tickets.request_hash().ok())
+    );
+    first.back_up().await.unwrap();
+    // Carol forwards the same signed request; the newer copy meets only her
+    // entry, and records the request from her card.
+    let carol = fresh_wallet(&network).await;
+    let forwarded = glass_wallet::message::seal_message(
+        Chain::Local.hrp(),
+        &public.opening,
+        Some(&carol.wallet().mailbox_key(0)),
+        &CourierMessage::Introduction {
+            card: card_at(&carol, 0),
+            request: Some(Box::new(tickets.clone())),
+            attribution: Vec::new(),
+        },
+    )
+    .unwrap();
+    courier
+        .post(&public.opening.mailbox(), &forwarded, unix_now())
+        .unwrap();
+    newer.receive(Origin::Courier).await.unwrap();
+    let [record] = newer.wallet().contacts().paid_introduced() else {
+        panic!("one record");
+    };
+    let record = record.clone();
+    assert_eq!(
+        (record.card, record.hash()),
+        (card_at(&carol, 0).mailbox(), tickets.request_hash().ok())
+    );
+    while newer.wallet().revision() <= first.wallet().revision() {
+        let on = newer.share_card();
+        newer.set_share_card(!on).await.unwrap();
+    }
+    newer.back_up().await.unwrap();
+    let restored = WalletService::restore(
+        network,
+        ReqwestTransport::shared(),
+        Box::new(MemoryStorage::new()),
+        &words,
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored.wallet().contacts().paid_introduced(), [record]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A gift carries no card, whatever the wallet's sharing setting says.
 #[tokio::test]
 async fn a_gift_carries_no_card() {

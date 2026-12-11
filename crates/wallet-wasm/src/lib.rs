@@ -2347,13 +2347,16 @@ impl GlassWallet {
 
     /// The introductions waiting for a decision, oldest first, as the last
     /// `receive` found them: `[{ card, mailbox, timestamp, requests: [{
-    /// request, hash, mailbox, amount, memo, timestamp, paid, settled }] }]`,
+    /// request, hash, mailbox, amount, memo, timestamp, paid, settled,
+    /// payments }] }]`,
     /// `mailbox` the card's mailbox `H_addr(Q, b)` in hex, which names the
     /// introduction to `accept_introduction` and `dismiss_introduction` (a
     /// request's `mailbox`: the one it pays, and `paid` whether this wallet
     /// paid that very request there, not only its mailbox, and `settled`
-    /// whether it is paid with every payment to it confirmed, the check
-    /// `dismiss_settled_introduction` makes of each); `requests` those the
+    /// whether it is paid with every payment made to that request confirmed,
+    /// the check `dismiss_settled_introduction` makes of each, and `payments`
+    /// the ids of the history's payments made to that very request
+    /// (`payments_to_request`), not every payment to its mailbox); `requests` those the
     /// card's holder asked to be paid, which become requests from the contact
     /// on acceptance.
     pub fn introductions(&self) -> Result<JsValue, JsValue> {
@@ -2367,6 +2370,7 @@ impl GlassWallet {
             timestamp: u64,
             paid: bool,
             settled: bool,
+            payments: Vec<u64>,
         }
         #[derive(Serialize)]
         struct View {
@@ -2397,9 +2401,55 @@ impl GlassWallet {
                                 timestamp: r.posted_at,
                                 paid: service.paid_introduced(r),
                                 settled: service.settled_introduced(r),
+                                payments: service.payments_to_request(&r.request),
                             })
                         })
                         .collect::<Result<_, JsValue>>()?,
+                })
+            })
+            .collect::<Result<Vec<_>, JsValue>>()?;
+        to_js(&views)
+    }
+
+    /// The requests introductions carried that this wallet paid, kept once
+    /// each introduction was dismissed as settled
+    /// (`dismiss_settled_introduction`), oldest first (the newest 100):
+    /// `[{ card, hash, mailbox, amount, memo, timestamp, paid_at, payments }]`,
+    /// `card` the introducer's card mailbox (hex, as `introductions` names
+    /// the introduction), `hash` the request hash, `mailbox` the one it paid,
+    /// `timestamp` when the courier first took it and `paid_at` when it was
+    /// paid (unix seconds, `0` without a clock), `payments` the ids of the
+    /// history's payments made to that very request (`payments_to_request`),
+    /// which paid it.
+    pub fn paid_introduced_requests(&self) -> Result<JsValue, JsValue> {
+        #[derive(Serialize)]
+        struct View {
+            card: String,
+            hash: String,
+            mailbox: String,
+            amount: Option<u64>,
+            memo: Option<String>,
+            timestamp: u64,
+            paid_at: u64,
+            payments: Vec<u64>,
+        }
+        let service = self.service()?;
+        let views = service
+            .wallet()
+            .contacts()
+            .paid_introduced()
+            .iter()
+            .map(|r| {
+                let request = &r.request.0;
+                Ok(View {
+                    card: hex::encode(r.card.0),
+                    hash: hex::encode(request.request_hash().map_err(error)?),
+                    mailbox: hex::encode(request.opening.mailbox().0),
+                    amount: request.amount.map(|a| a.0),
+                    memo: request.memo.clone(),
+                    timestamp: r.posted_at,
+                    paid_at: r.paid_at,
+                    payments: service.payments_to_request(request),
                 })
             })
             .collect::<Result<Vec<_>, JsValue>>()?;

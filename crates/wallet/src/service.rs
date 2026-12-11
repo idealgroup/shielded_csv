@@ -1646,6 +1646,12 @@ pub struct WalletService<P: AccountProver = Mock> {
     /// Introductions posted to this wallet's public card, waiting for its
     /// user's decision.
     introductions: Vec<Introduction>,
+    /// While an entry is taken ([`Self::take_entry`]), the introductions as
+    /// they were before it pushed the oldest out of the list
+    /// ([`INTRODUCTIONS_KEPT`]): a failed save that rolls the wallet back,
+    /// and with it the record of what the oldest carried that this wallet
+    /// paid, lists it again ([`Self::persist_or_restore`]).
+    listed_before: Option<Vec<Introduction>>,
     /// Whether the publisher's consensus has matched the [`Network`]'s,
     /// which [`Self::publish`] checks once.
     consensus_checked: bool,
@@ -2343,6 +2349,7 @@ impl<P: AccountProver> WalletService<P> {
             lightning_in_doubt: None,
             answered: Vec::new(),
             checkpoint: None,
+            listed_before: None,
             introductions: Vec::new(),
             consensus_checked: false,
             backed_up: None,
@@ -2897,6 +2904,32 @@ impl<P: AccountProver> WalletService<P> {
             .history()
             .iter()
             .any(|t| self.paid_to(t, opening))
+    }
+
+    /// The ids of the payments this wallet made to the signed request
+    /// `request` itself, oldest first: those recorded against its hash as
+    /// they were made ([`crate::contacts::Contacts::request_payments`]) and
+    /// still in history, to its address and mailbox ([`Self::paid_to`]).
+    /// Another payment to the same mailbox, for no request or for another
+    /// one, is not among them; none for a request without a hash.
+    pub fn payments_to_request(&self, request: &PaymentRequest) -> Vec<u64> {
+        let Ok(hash) = request.request_hash() else {
+            return Vec::new();
+        };
+        let mut ids: Vec<u64> = self
+            .wallet
+            .contacts()
+            .request_payments(&hash)
+            .filter(|id| {
+                self.wallet
+                    .history()
+                    .get(*id as usize)
+                    .is_some_and(|t| self.paid_to(t, &request.opening))
+            })
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
 
     /// Whether `t` is a payment this wallet sent to the request whose
@@ -3654,7 +3687,8 @@ impl<P: AccountProver> WalletService<P> {
         let amount = to.amount_to_pay(Some(amount))?;
         let before = self.wallet.clone();
         let code = self.create_coin(to, None, amount, to.courier.clone(), false, None)?;
-        self.tombstone_paid(to);
+        let id = self.wallet.last_transfer().expect("just recorded").id;
+        self.tombstone_paid(to, id);
         self.persist_or_restore(before).await?;
         self.forget_requests().await;
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
@@ -4184,7 +4218,7 @@ impl<P: AccountProver> WalletService<P> {
                 let coin = self.wallet.history()[id as usize].coin;
                 self.wallet.keep_note(coin, note.clone());
             }
-            self.tombstone_paid(&recipient.to);
+            self.tombstone_paid(&recipient.to, id);
             if let Some(tips) = tips {
                 let tip = &tips[(id - first) as usize];
                 self.wallet.tip_transfer(id, tip.handle, tip.batch);
@@ -7751,10 +7785,15 @@ impl<P: AccountProver> WalletService<P> {
             .take_message(index, sender, message, courier, mailbox, entry)
             .await;
         let before = self.checkpoint.take().expect("set for the entry");
-        let taken = taken?;
-        self.save_unsaved(before, matches!(taken, Taken::Done(_)))
-            .await?;
-        Ok(taken)
+        let saved = match taken {
+            Ok(taken) => self
+                .save_unsaved(before, matches!(taken, Taken::Done(_)))
+                .await
+                .map(|()| taken),
+            Err(e) => Err(e),
+        };
+        self.listed_before = None;
+        saved
     }
 
     /// [`Self::persist_or_restore`] the wallet, which was `before`, unless it
@@ -7946,7 +7985,11 @@ impl<P: AccountProver> WalletService<P> {
                             .recorded_under(&hash, card.mailbox())
                             .is_some()
                     })
-                }) =>
+                })
+                // A request this wallet paid, met on a card since retired,
+                // is taken only to be recorded as paid before its entry is
+                // deleted ([`Self::record_paid_entry`]).
+                || request.as_deref().is_some_and(|r| self.paid_unrecorded(r)) =>
             {
                 // Only the holder of the card's key can have sent it, with
                 // exactly this request: anyone else's card is refused, and
@@ -7971,114 +8014,155 @@ impl<P: AccountProver> WalletService<P> {
                 }
                 let request = request.map(|r| *r);
                 let hash = request.as_ref().map(|r| r.request_hash().expect("checked"));
-                // A request already taken under this card is that record's,
-                // found again: the card's key authenticated the same sender,
-                // whatever mailbox it is in now and whatever cards the contact
-                // holds since. The same request under another card is not:
-                // the card's key says who sent it.
-                if let (Some(request), Some(hash)) = (&request, hash)
-                    && let Some(record) =
-                        self.wallet.contacts().recorded_under(&hash, card.mailbox())
+                let from_card = card.mailbox();
+                let taken =
+                    self.take_introduction_entry(role, card, request.clone(), hash, arrival, entry);
+                // The one point every introduction entry passes before it is
+                // deleted, by whatever branch: settled, dismissed, under a
+                // card no longer accepted, or refused off the public card. A
+                // request this wallet paid is recorded as paid first
+                // ([`Self::record_paid_entry`]), saved before the entry is
+                // deleted ([`Self::delete_entry`]), unless a contact's record
+                // lists it, whose payment history names already.
+                if matches!(
+                    taken,
+                    Ok(Taken::Done(_)) | Err(Error::Courier(courier::ClientError::Malformed))
+                ) && let Some(request) = &request
+                    && !self
+                        .wallet
+                        .contacts()
+                        .received()
+                        .iter()
+                        .any(|r| Some(r.hash) == hash)
                 {
-                    let from = record.from;
-                    if self.wallet.contacts().is_tombstoned(&hash, from) {
-                        return Ok(Taken::Done(None));
-                    }
-                    self.wallet.contacts_mut().take_request(
-                        request,
-                        hash,
-                        from,
-                        card.mailbox(),
-                        arrival,
-                    );
-                    return Ok(Taken::Kept);
+                    self.record_paid_entry(from_card, request, entry.posted_at);
                 }
-                if let Some(contact) = self.wallet.contacts().holding(card.mailbox()) {
-                    // The card was accepted: its request, if it is the card
-                    // accepted and not since cancelled, paid or dismissed, is
-                    // the contact's, kept in the mailbox until dealt with.
-                    let from = contact.id;
-                    // A request not taken before is taken only on the public
-                    // card under the contact's current card, as a sender that
-                    // has not heard of the acceptance sends it. Off the public
-                    // card, such as on a retired one, or under a card the
-                    // contact has since replaced, whose key may have leaked,
-                    // it is refused.
-                    let current = contact.card.0.mailbox() == card.mailbox();
-                    if role != Role::Public || !current {
-                        return Err(Error::Courier(courier::ClientError::Malformed));
-                    }
-                    // And only under the card the introduction was accepted
-                    // from, the contact's first: under a later one it is
-                    // deleted unlisted.
-                    let accepted = contact
-                        .cards()
-                        .last()
-                        .is_some_and(|c| c.mailbox() == card.mailbox());
-                    // Not found before, under the card accepted: its sender
-                    // has not had the acceptance, which it is owed again.
-                    if accepted {
-                        self.answer_introduction(from, &card, &arrival)?;
-                    }
-                    // A request the user dismissed with an introduction from
-                    // this card is not listed again from it, accepted since
-                    // or not.
-                    let Some(request) = request.filter(|_| {
-                        accepted
-                            && hash.is_some_and(|h| {
-                                !self.wallet.contacts().is_tombstoned(&h, from)
-                                    && !self
-                                        .wallet
-                                        .contacts()
-                                        .introduction_dismissed(card.mailbox(), &h)
-                            })
-                    }) else {
-                        return Ok(Taken::Done(None));
-                    };
-                    let hash = hash.expect("a request has its hash");
-                    self.wallet.contacts_mut().take_request(
-                        &request,
-                        hash,
-                        from,
-                        card.mailbox(),
-                        arrival,
-                    );
-                    return Ok(Taken::Kept);
-                }
-                if hash.is_some_and(|h| {
-                    self.wallet.contacts().is_dismissed(&h)
-                        || self
-                            .wallet
-                            .contacts()
-                            .introduction_dismissed(card.mailbox(), &h)
-                }) {
-                    return Ok(Taken::Done(None));
-                }
-                let at = match self
-                    .introductions
-                    .iter()
-                    .position(|i| i.card.mailbox() == card.mailbox())
-                {
-                    Some(at) => at,
-                    None => {
-                        self.introductions.push(Introduction {
-                            card: card.clone(),
-                            posted_at: entry.posted_at,
-                            requests: Vec::new(),
-                            bare: Vec::new(),
-                            card_at: 0,
-                        });
-                        if self.introductions.len() > INTRODUCTIONS_KEPT {
-                            self.introductions.remove(0);
-                        }
-                        self.introductions.len() - 1
-                    }
-                };
-                self.introductions[at].take(card, request, arrival);
-                Ok(Taken::Kept)
+                taken
             }
             _ => Err(Error::Courier(courier::ClientError::Malformed)),
         }
+    }
+
+    /// [`Self::take_message`] of an introduction whose card and request
+    /// verified, met in a mailbox of role `role` as `entry`: kept under a
+    /// contact's record or among [`Self::introductions`], or dealt with and
+    /// to be deleted, which [`Self::take_message`] records first if this
+    /// wallet paid the request.
+    fn take_introduction_entry(
+        &mut self,
+        role: Role,
+        card: PaymentRequest,
+        request: Option<PaymentRequest>,
+        hash: Option<Digest>,
+        arrival: Arrival,
+        entry: &courier::Entry,
+    ) -> Result<Taken, Error> {
+        // A request already taken under this card is that record's,
+        // found again: the card's key authenticated the same sender,
+        // whatever mailbox it is in now and whatever cards the contact
+        // holds since. The same request under another card is not:
+        // the card's key says who sent it.
+        if let (Some(request), Some(hash)) = (&request, hash)
+            && let Some(record) = self.wallet.contacts().recorded_under(&hash, card.mailbox())
+        {
+            let from = record.from;
+            if self.wallet.contacts().is_tombstoned(&hash, from) {
+                return Ok(Taken::Done(None));
+            }
+            self.wallet
+                .contacts_mut()
+                .take_request(request, hash, from, card.mailbox(), arrival);
+            return Ok(Taken::Kept);
+        }
+        if let Some(contact) = self.wallet.contacts().holding(card.mailbox()) {
+            // The card was accepted: its request, if it is the card
+            // accepted and not since cancelled, paid or dismissed, is
+            // the contact's, kept in the mailbox until dealt with.
+            let from = contact.id;
+            // A request not taken before is taken only on the public
+            // card under the contact's current card, as a sender that
+            // has not heard of the acceptance sends it. Off the public
+            // card, such as on a retired one, or under a card the
+            // contact has since replaced, whose key may have leaked,
+            // it is refused.
+            let current = contact.card.0.mailbox() == card.mailbox();
+            if role != Role::Public || !current {
+                return Err(Error::Courier(courier::ClientError::Malformed));
+            }
+            // And only under the card the introduction was accepted
+            // from, the contact's first: under a later one it is
+            // deleted unlisted.
+            let accepted = contact
+                .cards()
+                .last()
+                .is_some_and(|c| c.mailbox() == card.mailbox());
+            // Not found before, under the card accepted: its sender
+            // has not had the acceptance, which it is owed again.
+            if accepted {
+                self.answer_introduction(from, &card, &arrival)?;
+            }
+            // A request the user dismissed with an introduction from
+            // this card is not listed again from it, accepted since
+            // or not.
+            let listed = accepted
+                && hash.is_some_and(|h| {
+                    !self.wallet.contacts().is_tombstoned(&h, from)
+                        && !self
+                            .wallet
+                            .contacts()
+                            .introduction_dismissed(card.mailbox(), &h)
+                });
+            let Some(request) = request.filter(|_| listed) else {
+                return Ok(Taken::Done(None));
+            };
+            let hash = hash.expect("a request has its hash");
+            self.wallet
+                .contacts_mut()
+                .take_request(&request, hash, from, card.mailbox(), arrival);
+            return Ok(Taken::Kept);
+        }
+        // A request settled or dismissed from this card is deleted
+        // unlisted.
+        if hash.is_some_and(|h| {
+            self.wallet.contacts().is_dismissed(&h)
+                || self
+                    .wallet
+                    .contacts()
+                    .introduction_dismissed(card.mailbox(), &h)
+        }) {
+            return Ok(Taken::Done(None));
+        }
+        let at = match self
+            .introductions
+            .iter()
+            .position(|i| i.card.mailbox() == card.mailbox())
+        {
+            Some(at) => at,
+            None => {
+                if self.introductions.len() >= INTRODUCTIONS_KEPT {
+                    self.listed_before = Some(self.introductions.clone());
+                }
+                self.introductions.push(Introduction {
+                    card: card.clone(),
+                    posted_at: entry.posted_at,
+                    requests: Vec::new(),
+                    bare: Vec::new(),
+                    card_at: 0,
+                });
+                if self.introductions.len() > INTRODUCTIONS_KEPT {
+                    // Listed no more this session: what it carried
+                    // that this wallet paid is recorded first
+                    // ([`Self::record_paid_from`]), and listed again if the
+                    // save that holds the record fails and is undone
+                    // ([`Self::listed_before`]).
+                    let oldest = self.introductions.remove(0);
+                    self.record_paid_from(oldest.card.mailbox(), &oldest.requests);
+                }
+                self.introductions.len() - 1
+            }
+        };
+        self.introductions[at].take(card, request, arrival);
+        Ok(Taken::Kept)
     }
 
     /// Done with the entry `seen` names (courier, mailbox index and entry),
@@ -9266,6 +9350,11 @@ impl<P: AccountProver> WalletService<P> {
             .is_some_and(|committed| committed.keyfile != keyfile)
         {
             self.wallet = before;
+            // The record of what an introduction pushed out of the list
+            // carried is undone with it: the introduction is listed again.
+            if let Some(listed) = self.listed_before.take() {
+                self.introductions = listed;
+            }
         }
         Err(e)
     }

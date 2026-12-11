@@ -196,6 +196,39 @@ impl<'de> Deserialize<'de> for Card {
     }
 }
 
+/// A request an introduction carried that this wallet paid, kept once the
+/// introduction is dismissed as settled
+/// ([`crate::service::WalletService::dismiss_settled_introduction`]), when
+/// the courier entries that listed it are deleted: what a front end shows of
+/// it after the request itself is gone. It records the introducer's card
+/// mailbox, the signed request (whose hash, amount, memo and opening it
+/// shows; the opening names the payments that paid it, each
+/// [`crate::history::Transfer::recipient_opening`]), when the courier first
+/// took it, and when it was paid: the time of the newest payment to it, or
+/// of the dismissal without one. Kept in the keyfile and the backup, every
+/// one: at most one per request this wallet paid, from whichever card first
+/// carried it ([`Contacts::paid_recorded`]), so
+/// they grow no faster than history. A later copy of the wallet keeps every
+/// one to replace the backup ([`Contacts::preserves_requests`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaidIntroduced {
+    /// The mailbox of the introducer's card, which names the introduction.
+    pub card: MailboxId,
+    pub request: Card,
+    /// When the courier took it first, in Unix seconds.
+    pub posted_at: u64,
+    /// When it was paid, in Unix seconds (`0` without a clock).
+    pub paid_at: u64,
+}
+
+impl PaidIntroduced {
+    /// The request hash; `None` for a request that has none, which is never
+    /// recorded.
+    pub fn hash(&self) -> Option<Digest> {
+        self.request.0.request_hash().ok()
+    }
+}
+
 /// A request this wallet sent a contact, on an address that counts as one of
 /// its cards for that contact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -607,6 +640,52 @@ pub struct Contacts {
     dismissed_introduced: Vec<(MailboxId, Digest)>,
     /// The contacts removed, oldest first.
     removed: Vec<Removed>,
+    /// The requests introductions carried that this wallet paid, recorded
+    /// before their introduction or its entries were dropped, oldest first:
+    /// every one ([`Self::record_paid_introduced`]).
+    paid_introduced: Vec<PaidIntroduced>,
+    /// The signed requests this wallet paid, by hash, each with the history
+    /// id of the payment that paid it, oldest first: every one, as history
+    /// keeps every payment, so it grows no faster than history. What tells a
+    /// request this wallet paid from one it dismissed, whose tombstones are
+    /// alike ([`Self::request_payments`]).
+    paid_requests: Vec<(Digest, u64)>,
+}
+
+/// Keyfile format 48, before paid introduced requests were recorded. Bincode
+/// encodes fields positionally, so the new field must be absent from the
+/// decoder.
+#[derive(Deserialize)]
+pub(crate) struct Contacts48 {
+    public: Option<u32>,
+    contacts: Vec<Contact>,
+    next_id: ContactId,
+    tombstones: Vec<Digest>,
+    courier: Option<String>,
+    received: Vec<ReceivedRequest>,
+    share_card: bool,
+    shared: Vec<SharedCard>,
+    dismissed_introduced: Vec<(MailboxId, Digest)>,
+    removed: Vec<Removed>,
+}
+
+impl From<Contacts48> for Contacts {
+    fn from(saved: Contacts48) -> Self {
+        Self {
+            public: saved.public,
+            contacts: saved.contacts,
+            next_id: saved.next_id,
+            tombstones: saved.tombstones,
+            courier: saved.courier,
+            received: saved.received,
+            share_card: saved.share_card,
+            shared: saved.shared,
+            dismissed_introduced: saved.dismissed_introduced,
+            removed: saved.removed,
+            paid_introduced: Vec::new(),
+            paid_requests: Vec::new(),
+        }
+    }
 }
 
 /// Keyfile format 47, before contact removal was recorded. Bincode encodes
@@ -667,6 +746,8 @@ impl From<Contacts47> for Contacts {
             shared: saved.shared,
             dismissed_introduced: saved.dismissed_introduced,
             removed: Vec::new(),
+            paid_introduced: Vec::new(),
+            paid_requests: Vec::new(),
         }
     }
 }
@@ -1214,6 +1295,37 @@ impl Contacts {
         self.compact();
     }
 
+    /// The payment with history id `payment` paid the signed request with
+    /// hash `hash`: kept as evidence of that payment
+    /// ([`Self::request_payments`]) for as long as history keeps the
+    /// payment, which is for good unless it is unmade
+    /// ([`Self::unmade_payments`]). Once each.
+    pub(crate) fn paid_by(&mut self, hash: Digest, payment: u64) {
+        if !self.paid_requests.contains(&(hash, payment)) {
+            self.paid_requests.push((hash, payment));
+        }
+    }
+
+    /// The history ids of the payments this wallet made to the signed
+    /// request with hash `hash` ([`Self::paid_by`]), oldest first, however
+    /// many payments to other requests were made since. A
+    /// request dismissed or declined has none, though its tombstone is a
+    /// paid one's ([`Self::is_dismissed`]), and so does one whose mailbox
+    /// was paid only for another request.
+    pub fn request_payments(&self, hash: &Digest) -> impl Iterator<Item = u64> + '_ {
+        let hash = *hash;
+        self.paid_requests
+            .iter()
+            .filter(move |(h, _)| *h == hash)
+            .map(|(_, id)| *id)
+    }
+
+    /// The payments from history id `from` on were unmade: they paid no
+    /// request.
+    pub(crate) fn unmade_payments(&mut self, from: u64) {
+        self.paid_requests.retain(|(_, id)| *id < from);
+    }
+
     /// This wallet dismissed the request with hash `hash`: every open record
     /// of it is dismissed, its contact owed a decline; a settled one stays
     /// as it was. With none paid or dismissed, it leaves a tombstone. The
@@ -1265,6 +1377,50 @@ impl Contacts {
                 }
             }
         }
+    }
+
+    /// Record the requests `paid`, each carried by the introduction from the
+    /// card with mailbox `card` and paid by this wallet, at `paid_at` each:
+    /// a request already recorded, from any card ([`Self::paid_recorded`]),
+    /// is kept as it was. None is ever dropped. Whether anything was
+    /// recorded.
+    pub(crate) fn record_paid_introduced(
+        &mut self,
+        card: MailboxId,
+        paid: impl IntoIterator<Item = (PaymentRequest, u64, u64)>,
+    ) -> bool {
+        let mut recorded = false;
+        for (request, posted_at, paid_at) in paid {
+            let Ok(hash) = request.request_hash() else {
+                continue;
+            };
+            if self.paid_recorded(&hash) {
+                continue;
+            }
+            self.paid_introduced.push(PaidIntroduced {
+                card,
+                request: Card(request),
+                posted_at,
+                paid_at,
+            });
+            recorded = true;
+        }
+        recorded
+    }
+
+    /// Whether the request with hash `hash` is recorded as paid from an
+    /// introduction, from any card: a request is recorded once, from the
+    /// first card met carrying it, however many introducers forwarded it.
+    /// The one identity recording ([`Self::record_paid_introduced`]) and the
+    /// backup check ([`Self::preserves_requests`]) both go by.
+    pub fn paid_recorded(&self, hash: &Digest) -> bool {
+        self.paid_introduced.iter().any(|r| r.hash() == Some(*hash))
+    }
+
+    /// The requests introductions carried that this wallet paid, recorded as
+    /// each introduction was dismissed as settled, oldest first.
+    pub fn paid_introduced(&self) -> &[PaidIntroduced] {
+        &self.paid_introduced
     }
 
     /// Whether the user dismissed the request with hash `hash` as the
@@ -1380,7 +1536,11 @@ impl Contacts {
     /// several contacts sent requests to stays contested: every record the
     /// later copy keeps to it is contested too, so a copy that never saw one
     /// of those requests cannot make another contact look like the only one
-    /// that asked.
+    /// that asked. Every request recorded as paid from an introduction is
+    /// recorded in the later copy too, by its hash, from whichever card
+    /// ([`Self::paid_recorded`]): a copy that never saw the record would lose
+    /// the request's paid row once its courier entry is gone, and one that
+    /// recorded it from another introducer's forward holds it all the same.
     pub(crate) fn preserves_requests(&self, saved: &Self) -> bool {
         saved.received.iter().all(|r| match r.state {
             RequestState::Open => {
@@ -1398,6 +1558,11 @@ impl Contacts {
                 .dismissed_introduced
                 .iter()
                 .all(|dismissed| self.dismissed_introduced.contains(dismissed))
+            && saved
+                .paid_introduced
+                .iter()
+                .filter_map(PaidIntroduced::hash)
+                .all(|hash| self.paid_recorded(&hash))
             && saved.contacts.iter().all(|c| {
                 c.cancelled
                     .iter()
@@ -1576,6 +1741,56 @@ mod tests {
         PaymentRequest::new(Chain::Local, NetworkId::unbound(), opening, [n; 16])
             .signed(&key)
             .unwrap()
+    }
+
+    /// A request paid keeps the payment that paid it, which a dismissal
+    /// does not, though both leave the same tombstone; unmaking the payment
+    /// takes it back, and later payments push out none.
+    #[test]
+    fn a_paid_request_keeps_its_payment_and_a_dismissed_one_none() {
+        let mut contacts = Contacts::default();
+        let (paid, dismissed) = ([1; 32], [2; 32]);
+        contacts.paid(paid, 1);
+        contacts.paid_by(paid, 4);
+        contacts.dismissed(dismissed, 1);
+        assert!(contacts.is_dismissed(&paid) && contacts.is_dismissed(&dismissed));
+        assert_eq!(contacts.request_payments(&paid).collect::<Vec<_>>(), [4]);
+        assert_eq!(contacts.request_payments(&dismissed).count(), 0);
+        contacts.paid_by(paid, 4);
+        contacts.paid_by(paid, 6);
+        assert_eq!(contacts.request_payments(&paid).collect::<Vec<_>>(), [4, 6]);
+        contacts.unmade_payments(5);
+        assert_eq!(contacts.request_payments(&paid).collect::<Vec<_>>(), [4]);
+        for n in 0..2 * SETTLED_KEPT as u64 {
+            contacts.paid_by([3; 32], 10 + n);
+        }
+        assert_eq!(contacts.request_payments(&paid).collect::<Vec<_>>(), [4]);
+        assert_eq!(
+            contacts.request_payments(&[3; 32]).count(),
+            2 * SETTLED_KEPT
+        );
+    }
+
+    /// A paid introduced request is recorded once, from the first card that
+    /// carried it, every one kept, and settles nothing for anyone else.
+    #[test]
+    fn paid_introduced_requests_are_recorded_once_and_all_kept() {
+        let mut contacts = Contacts::default();
+        let (one, two) = (card(1).mailbox(), card(2).mailbox());
+        assert!(contacts.record_paid_introduced(one, [(card(3), 1, 2)]));
+        // The same request again changes nothing, from the same card or,
+        // forwarded, from another.
+        assert!(!contacts.record_paid_introduced(one, [(card(3), 5, 6)]));
+        assert!(!contacts.record_paid_introduced(two, [(card(3), 1, 2)]));
+        assert_eq!(contacts.paid_introduced().len(), 1);
+        assert_eq!(contacts.paid_introduced()[0].card, one);
+        assert_eq!(contacts.paid_introduced()[0].paid_at, 2);
+        // A record is no tombstone: it says nothing of the request's hash.
+        assert!(!contacts.is_dismissed(&card(3).request_hash().unwrap()));
+        let many = (0..SETTLED_KEPT as u8 + 1).map(|n| (card(n.wrapping_add(10)), 0, n as u64));
+        assert!(contacts.record_paid_introduced(one, many));
+        assert_eq!(contacts.paid_introduced().len(), SETTLED_KEPT + 2);
+        assert_eq!(contacts.paid_introduced()[0].paid_at, 2);
     }
 
     #[test]

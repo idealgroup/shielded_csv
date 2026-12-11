@@ -314,11 +314,34 @@ impl<P: AccountProver> WalletService<P> {
     /// cards shared before go stale, and what is posted to their addresses
     /// is still collected, but its introductions are no longer taken. The
     /// introduction entries found on it are dropped, with the requests only
-    /// they carried, and an introduction with none left goes; entries found
-    /// on cards given with payments stay listed.
+    /// they carried (those this wallet paid recorded as paid first, saved
+    /// with the new card), and an introduction with none left goes; entries
+    /// found on cards given with payments stay listed.
     pub async fn rotate_public_card(&mut self) -> Result<PaymentRequest, Error> {
         self.settle().await?;
         let retired = self.wallet.contacts().public_card();
+        // The requests only the retired card's entries carried go, and a
+        // later pull deletes those entries unlisted: those this wallet paid
+        // are recorded first ([`Self::record_paid_from`]), held by the save
+        // that issues the new card.
+        if let Some(retired) = retired {
+            let dropped: Vec<(MailboxId, Vec<IntroducedRequest>)> = self
+                .introductions
+                .iter()
+                .map(|i| {
+                    let only: Vec<_> = i
+                        .requests
+                        .iter()
+                        .filter(|r| r.arrivals.iter().all(|a| a.index == retired))
+                        .cloned()
+                        .collect();
+                    (i.card.mailbox(), only)
+                })
+                .collect();
+            for (card, requests) in dropped {
+                self.record_paid_from(card, &requests);
+            }
+        }
         let index = self.issue_public_card().await?;
         if let Some(retired) = retired {
             self.introductions.retain_mut(|i| i.drop_mailbox(retired));
@@ -461,7 +484,8 @@ impl<P: AccountProver> WalletService<P> {
     /// address as this wallet's card for it, the requests it carried, each
     /// with every entry that carried it, and the acceptance owed it. The new
     /// contact's id, and the entries to delete once that is saved: those
-    /// that carried no request, or one settled already.
+    /// that carried no request, or one settled already, recorded as paid
+    /// from this introduction if this wallet paid it.
     fn take_introduction(
         &mut self,
         introduction: &Introduction,
@@ -515,18 +539,25 @@ impl<P: AccountProver> WalletService<P> {
         // The requests it carried are the contact's now, recorded with every
         // entry that carried them, each in its own mailbox, where they stay
         // until settled.
+        // One settled already goes: if this wallet paid it, it is recorded as
+        // paid from this introduction ([`Self::paid_records`]), saved with
+        // the contact before its entries are deleted, so its history
+        // outlives them; it is not the contact's, so it is listed once.
         let mut gone = introduction.bare.clone();
+        let mut settled = Vec::new();
         let card = introduction.card.mailbox();
         for introduced in &introduction.requests {
             let hash = introduced.request.request_hash().map_err(Error::Request)?;
             if contacts.is_tombstoned(&hash, id) {
                 gone.extend(introduced.arrivals.iter().cloned());
+                settled.push(introduced.clone());
                 continue;
             }
             for arrival in &introduced.arrivals {
                 contacts.take_request(&introduced.request, hash, id, card, arrival.clone());
             }
         }
+        self.record_paid_from(card, &settled);
         Ok((id, gone))
     }
 
@@ -693,11 +724,16 @@ impl<P: AccountProver> WalletService<P> {
         // is deleted: another copy of the wallet (another tab) still showing
         // the introduction reads the record when the save reaches it, and
         // pays none of them from its listing ([`Self::pay`]'s `listed`).
+        // Those this wallet paid are recorded as paid from it in the same
+        // save ([`Self::paid_records`]), so their history outlives the
+        // entries.
         if !hashes.is_empty() {
+            let requests = self.introductions[at].requests.clone();
             let before = self.wallet.clone();
             self.wallet
                 .contacts_mut()
                 .dismissed_introduced(card, hashes);
+            self.record_paid_from(card, &requests);
             self.persist_or_restore(before).await?;
         }
         let introduction = self.introductions.remove(at);
@@ -708,31 +744,118 @@ impl<P: AccountProver> WalletService<P> {
         Ok(true)
     }
 
-    /// Whether this wallet paid the introduced request `request` itself: its
-    /// hash is recorded as settled (a payment to a signed request records it),
-    /// and a payment went to its address and mailbox ([`Self::has_paid`]).
-    /// An earlier payment to the same mailbox does not settle a different
-    /// signed request sent to it later.
+    /// What to record of the requests `requests` an introduction carried
+    /// that this wallet paid ([`crate::contacts::Contacts::record_paid_introduced`]),
+    /// before they or their entries are dropped: each request with a payment
+    /// made to it ([`Self::payments_to_request`]) other than one a payment
+    /// still under way may unmake ([`Wallet::interrupted_payment`]), and of
+    /// which no record is kept yet, from any card
+    /// ([`crate::contacts::Contacts::paid_recorded`]: the same request
+    /// another introducer forwarded is listed once); with when the courier took it
+    /// and when it was paid, the newest such payment's time. Confirmation is
+    /// not required: the record says only that this wallet paid that
+    /// request, and the payment's own row says how it stands.
+    pub(super) fn paid_records<'a>(
+        &self,
+        requests: impl IntoIterator<Item = &'a IntroducedRequest>,
+    ) -> Vec<(PaymentRequest, u64, u64)> {
+        let now = self.now().unwrap_or(0);
+        let under_way = self.wallet.interrupted_payment().unwrap_or(&[]);
+        requests
+            .into_iter()
+            .filter_map(|r| {
+                if r.request
+                    .request_hash()
+                    .is_ok_and(|hash| self.wallet.contacts().paid_recorded(&hash))
+                {
+                    return None;
+                }
+                let payments: Vec<u64> = self
+                    .payments_to_request(&r.request)
+                    .into_iter()
+                    .filter(|id| !under_way.contains(id))
+                    .collect();
+                if payments.is_empty() {
+                    return None;
+                }
+                let paid_at = payments
+                    .iter()
+                    .filter_map(|id| self.wallet.history()[*id as usize].timestamp)
+                    .max()
+                    .unwrap_or(now);
+                Some((r.request.clone(), r.posted_at, paid_at))
+            })
+            .collect()
+    }
+
+    /// Record, in memory, each of `requests` that the introduction from the
+    /// card with mailbox `card` carried and this wallet paid
+    /// ([`Self::paid_records`]): the one way every path that drops an
+    /// introduction, its requests or their courier entries keeps a paid
+    /// request's history, called before the drop. The caller's save holds
+    /// the record, and no courier entry is deleted before storage holds it
+    /// ([`Self::delete_entry`]). Whether anything was recorded.
+    pub(super) fn record_paid_from(
+        &mut self,
+        card: MailboxId,
+        requests: &[IntroducedRequest],
+    ) -> bool {
+        let paid = self.paid_records(requests);
+        self.wallet
+            .contacts_mut()
+            .record_paid_introduced(card, paid)
+    }
+
+    /// Whether the request `request` is one [`Self::paid_records`] would
+    /// record: this wallet paid it and no record of it is kept yet.
+    pub(super) fn paid_unrecorded(&self, request: &PaymentRequest) -> bool {
+        let met = IntroducedRequest {
+            request: request.clone(),
+            posted_at: 0,
+            arrivals: Vec::new(),
+        };
+        !self.paid_records(std::slice::from_ref(&met)).is_empty()
+    }
+
+    /// [`Self::record_paid_from`] for the request `request`, posted at
+    /// `posted_at`, met in a courier entry the pull is about to delete
+    /// unlisted.
+    pub(super) fn record_paid_entry(
+        &mut self,
+        card: MailboxId,
+        request: &PaymentRequest,
+        posted_at: u64,
+    ) -> bool {
+        let met = IntroducedRequest {
+            request: request.clone(),
+            posted_at,
+            arrivals: Vec::new(),
+        };
+        self.record_paid_from(card, std::slice::from_ref(&met))
+    }
+
+    /// Whether this wallet paid the introduced request `request` itself: a
+    /// payment it made to that very signed request is still in history
+    /// ([`Self::payments_to_request`]). A request declined or dismissed is
+    /// not paid, though its tombstone is a paid one's, and neither is one
+    /// whose mailbox was paid only for another request, earlier or later.
     pub fn paid_introduced(&self, request: &IntroducedRequest) -> bool {
-        request.request.request_hash().is_ok_and(|hash| {
-            self.wallet.contacts().is_dismissed(&hash) && self.has_paid(&request.request.opening)
-        })
+        !self.payments_to_request(&request.request).is_empty()
     }
 
     /// Whether the introduced request `request` is settled: paid by this
-    /// wallet ([`Self::paid_introduced`]) and every payment it sent to the
-    /// request's address and mailbox confirmed. What
+    /// wallet ([`Self::paid_introduced`]) and every payment it made to that
+    /// request ([`Self::payments_to_request`]) confirmed; another payment to
+    /// the same mailbox, confirmed or not, says nothing of it. What
     /// [`Self::dismiss_settled_introduction`] requires of each request;
     /// front ends read it to decide when to ask.
     pub fn settled_introduced(&self, request: &IntroducedRequest) -> bool {
-        let opening = request.request.opening;
-        self.paid_introduced(request)
-            && self
-                .wallet
-                .history()
-                .iter()
-                .filter(|t| self.paid_to(t, &opening))
-                .all(|t| t.confirmation == crate::history::Confirmation::Confirmed)
+        let payments = self.payments_to_request(&request.request);
+        !payments.is_empty()
+            && payments.iter().all(|id| {
+                self.wallet.history()[*id as usize].confirmation
+                    == crate::history::Confirmation::Confirmed
+            })
     }
 
     /// Dismiss the introduction from the card with mailbox `card` once it has
@@ -742,7 +865,10 @@ impl<P: AccountProver> WalletService<P> {
     /// same call that deletes its entries, so a request that arrived since
     /// the caller looked keeps all its entries. Returns true if the settled
     /// requests were removed. Entries carrying only a contact invitation
-    /// remain for the user to accept or dismiss.
+    /// remain for the user to accept or dismiss. Each request is recorded as
+    /// paid from this introduction ([`crate::contacts::Contacts::paid_introduced`])
+    /// and saved before any entry is deleted; a save that fails is undone
+    /// and returns the error, deleting nothing.
     pub async fn dismiss_settled_introduction(
         &mut self,
         card: MailboxId,
@@ -765,6 +891,14 @@ impl<P: AccountProver> WalletService<P> {
                 .all(|r| self.settled_introduced(r))
         {
             return Ok(false);
+        }
+        // Each request is recorded as paid from this introduction, and saved,
+        // before anything is deleted: a reload that finds the entries gone
+        // still lists what was paid.
+        let requests = self.introductions[index].requests.clone();
+        let before = self.wallet.clone();
+        if self.record_paid_from(card, &requests) {
+            self.persist_or_restore(before).await?;
         }
         // A standalone contact invitation remains for the user to accept or dismiss.
         let introduction = &mut self.introductions[index];
@@ -1020,15 +1154,20 @@ impl<P: AccountProver> WalletService<P> {
         failed.map_or(Ok(()), Err)
     }
 
-    /// Record that `request` was paid: a signed one only, since a bare
-    /// address has no hash worth keeping. Every record of it is paid, and
-    /// one no contact sent is tombstoned. Saved with the payment.
-    pub(super) fn tombstone_paid(&mut self, request: &PaymentRequest) {
+    /// Record that `request` was paid, by the payment with history id
+    /// `payment`: a signed one only, since a bare address has no hash worth
+    /// keeping. Every record of it is paid, one no contact sent is
+    /// tombstoned, and the payment is kept as the one that paid it
+    /// ([`crate::contacts::Contacts::request_payments`]). Saved with the
+    /// payment.
+    pub(super) fn tombstone_paid(&mut self, request: &PaymentRequest, payment: u64) {
         if request.signature.is_some()
             && let Ok(hash) = request.request_hash()
         {
             let at = self.now().unwrap_or(0);
-            self.wallet.contacts_mut().paid(hash, at);
+            let contacts = self.wallet.contacts_mut();
+            contacts.paid(hash, at);
+            contacts.paid_by(hash, payment);
         }
     }
 
