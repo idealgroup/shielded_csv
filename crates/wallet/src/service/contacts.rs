@@ -742,7 +742,10 @@ impl<P: AccountProver> WalletService<P> {
     /// same call that deletes its entries, so a request that arrived since
     /// the caller looked keeps all its entries. Returns true if the settled
     /// requests were removed. Entries carrying only a contact invitation
-    /// remain for the user to accept or dismiss.
+    /// remain for the user to accept or dismiss. Each request is recorded as
+    /// paid from this introduction ([`crate::contacts::Contacts::paid_introduced`])
+    /// and saved before any entry is deleted; a save that fails is undone
+    /// and returns the error, deleting nothing.
     pub async fn dismiss_settled_introduction(
         &mut self,
         card: MailboxId,
@@ -765,6 +768,34 @@ impl<P: AccountProver> WalletService<P> {
                 .all(|r| self.settled_introduced(r))
         {
             return Ok(false);
+        }
+        // Each request is recorded as paid from this introduction, and saved,
+        // before anything is deleted: a reload that finds the entries gone
+        // still lists what was paid.
+        let now = self.now().unwrap_or(0);
+        let paid: Vec<_> = self.introductions[index]
+            .requests
+            .iter()
+            .map(|r| {
+                let opening = r.request.opening;
+                let paid_at = self
+                    .wallet
+                    .history()
+                    .iter()
+                    .filter(|t| self.paid_to(t, &opening))
+                    .filter_map(|t| t.timestamp)
+                    .max()
+                    .unwrap_or(now);
+                (r.request.clone(), r.posted_at, paid_at)
+            })
+            .collect();
+        let before = self.wallet.clone();
+        if self
+            .wallet
+            .contacts_mut()
+            .record_paid_introduced(card, paid)
+        {
+            self.persist_or_restore(before).await?;
         }
         // A standalone contact invitation remains for the user to accept or dismiss.
         let introduction = &mut self.introductions[index];

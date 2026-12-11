@@ -196,6 +196,36 @@ impl<'de> Deserialize<'de> for Card {
     }
 }
 
+/// A request an introduction carried that this wallet paid, kept once the
+/// introduction is dismissed as settled
+/// ([`crate::service::WalletService::dismiss_settled_introduction`]), when
+/// the courier entries that listed it are deleted: what a front end shows of
+/// it after the request itself is gone. It records the introducer's card
+/// mailbox, the signed request (whose hash, amount, memo and opening it
+/// shows; the opening names the payments that paid it, each
+/// [`crate::history::Transfer::recipient_opening`]), when the courier first
+/// took it, and when it was paid: the time of the newest payment to it, or
+/// of the dismissal without one. Kept in the keyfile and the backup, the
+/// newest [`SETTLED_KEPT`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaidIntroduced {
+    /// The mailbox of the introducer's card, which names the introduction.
+    pub card: MailboxId,
+    pub request: Card,
+    /// When the courier took it first, in Unix seconds.
+    pub posted_at: u64,
+    /// When it was paid, in Unix seconds (`0` without a clock).
+    pub paid_at: u64,
+}
+
+impl PaidIntroduced {
+    /// The request hash; `None` for a request that has none, which is never
+    /// recorded.
+    pub fn hash(&self) -> Option<Digest> {
+        self.request.0.request_hash().ok()
+    }
+}
+
 /// A request this wallet sent a contact, on an address that counts as one of
 /// its cards for that contact.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -607,6 +637,45 @@ pub struct Contacts {
     dismissed_introduced: Vec<(MailboxId, Digest)>,
     /// The contacts removed, oldest first.
     removed: Vec<Removed>,
+    /// The requests introductions carried that this wallet paid, kept once
+    /// each introduction was dismissed as settled, oldest first: the newest
+    /// [`SETTLED_KEPT`].
+    paid_introduced: Vec<PaidIntroduced>,
+}
+
+/// Keyfile format 48, before paid introduced requests were recorded. Bincode
+/// encodes fields positionally, so the new field must be absent from the
+/// decoder.
+#[derive(Deserialize)]
+pub(crate) struct Contacts48 {
+    public: Option<u32>,
+    contacts: Vec<Contact>,
+    next_id: ContactId,
+    tombstones: Vec<Digest>,
+    courier: Option<String>,
+    received: Vec<ReceivedRequest>,
+    share_card: bool,
+    shared: Vec<SharedCard>,
+    dismissed_introduced: Vec<(MailboxId, Digest)>,
+    removed: Vec<Removed>,
+}
+
+impl From<Contacts48> for Contacts {
+    fn from(saved: Contacts48) -> Self {
+        Self {
+            public: saved.public,
+            contacts: saved.contacts,
+            next_id: saved.next_id,
+            tombstones: saved.tombstones,
+            courier: saved.courier,
+            received: saved.received,
+            share_card: saved.share_card,
+            shared: saved.shared,
+            dismissed_introduced: saved.dismissed_introduced,
+            removed: saved.removed,
+            paid_introduced: Vec::new(),
+        }
+    }
 }
 
 /// Keyfile format 47, before contact removal was recorded. Bincode encodes
@@ -667,6 +736,7 @@ impl From<Contacts47> for Contacts {
             shared: saved.shared,
             dismissed_introduced: saved.dismissed_introduced,
             removed: Vec::new(),
+            paid_introduced: Vec::new(),
         }
     }
 }
@@ -1267,6 +1337,48 @@ impl Contacts {
         }
     }
 
+    /// Record the requests `paid`, each carried by the introduction from the
+    /// card with mailbox `card` and paid by this wallet, at `paid_at` each:
+    /// a request already recorded from that card is kept as it was. Past
+    /// [`SETTLED_KEPT`], the oldest go. Whether anything was recorded.
+    pub(crate) fn record_paid_introduced(
+        &mut self,
+        card: MailboxId,
+        paid: impl IntoIterator<Item = (PaymentRequest, u64, u64)>,
+    ) -> bool {
+        let mut recorded = false;
+        for (request, posted_at, paid_at) in paid {
+            let Ok(hash) = request.request_hash() else {
+                continue;
+            };
+            if self
+                .paid_introduced
+                .iter()
+                .any(|r| r.card == card && r.hash() == Some(hash))
+            {
+                continue;
+            }
+            self.paid_introduced.push(PaidIntroduced {
+                card,
+                request: Card(request),
+                posted_at,
+                paid_at,
+            });
+            recorded = true;
+        }
+        if self.paid_introduced.len() > SETTLED_KEPT {
+            let excess = self.paid_introduced.len() - SETTLED_KEPT;
+            self.paid_introduced.drain(..excess);
+        }
+        recorded
+    }
+
+    /// The requests introductions carried that this wallet paid, recorded as
+    /// each introduction was dismissed as settled, oldest first.
+    pub fn paid_introduced(&self) -> &[PaidIntroduced] {
+        &self.paid_introduced
+    }
+
     /// Whether the user dismissed the request with hash `hash` as the
     /// introduction from the card with mailbox `card` carried it.
     pub fn introduction_dismissed(&self, card: MailboxId, hash: &Digest) -> bool {
@@ -1576,6 +1688,30 @@ mod tests {
         PaymentRequest::new(Chain::Local, NetworkId::unbound(), opening, [n; 16])
             .signed(&key)
             .unwrap()
+    }
+
+    /// A paid introduced request is recorded once per introducer's card, the
+    /// newest [`SETTLED_KEPT`] kept, and settles nothing for anyone else.
+    #[test]
+    fn paid_introduced_requests_are_recorded_once_per_card_and_capped() {
+        let mut contacts = Contacts::default();
+        let (one, two) = (card(1).mailbox(), card(2).mailbox());
+        assert!(contacts.record_paid_introduced(one, [(card(3), 1, 2)]));
+        // The same request from the same card again changes nothing; from
+        // another card it is that introduction's own record.
+        assert!(!contacts.record_paid_introduced(one, [(card(3), 5, 6)]));
+        assert!(contacts.record_paid_introduced(two, [(card(3), 1, 2)]));
+        assert_eq!(contacts.paid_introduced().len(), 2);
+        assert_eq!(contacts.paid_introduced()[0].paid_at, 2);
+        // A record is no tombstone: it says nothing of the request's hash.
+        assert!(!contacts.is_dismissed(&card(3).request_hash().unwrap()));
+        let many = (0..SETTLED_KEPT as u8 + 1).map(|n| (card(n.wrapping_add(10)), 0, n as u64));
+        assert!(contacts.record_paid_introduced(one, many));
+        assert_eq!(contacts.paid_introduced().len(), SETTLED_KEPT);
+        assert_eq!(
+            contacts.paid_introduced().last().unwrap().paid_at,
+            SETTLED_KEPT as u64
+        );
     }
 
     #[test]

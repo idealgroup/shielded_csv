@@ -2899,6 +2899,17 @@ impl<P: AccountProver> WalletService<P> {
             .any(|t| self.paid_to(t, opening))
     }
 
+    /// The ids of the payments this wallet sent to the request whose opening
+    /// is `opening` ([`Self::paid_to`]), oldest first: those that paid it.
+    pub fn payments_to(&self, opening: &MailboxOpening) -> Vec<u64> {
+        self.wallet
+            .history()
+            .iter()
+            .filter(|t| self.paid_to(t, opening))
+            .map(|t| t.id)
+            .collect()
+    }
+
     /// Whether `t` is a payment this wallet sent to the request whose
     /// opening is `opening` ([`Self::has_paid`]): to its address, or to the
     /// one the note it was sent with derives, with its handoff to the

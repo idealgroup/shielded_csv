@@ -1530,7 +1530,18 @@ carries exactly the requests `hashes`, each paid by this wallet (its hash record
 paid, and a payment sent to its address and mailbox: `paid_introduced`) with every
 payment to it confirmed (`settled_introduced`, which the wasm `introductions` lists
 as each request's `settled` for front ends to decide when to ask), checked in the same call that deletes the entries, so a
-request that arrived after the caller looked is never deleted unseen. Standalone contact invitations from the same card remain available to accept or dismiss. The introducer applies the update
+request that arrived after the caller looked is never deleted unseen. Before any entry is
+deleted, each of the requests is recorded as paid from that introduction
+(`Contacts::paid_introduced`: the introducer's card mailbox, the signed request, when the
+courier first took it and when it was paid, the time of the newest payment to it) and saved,
+so a reload that finds the entries gone still has it to show; a save that fails is undone,
+returns the error and deletes nothing. A request already recorded from that card is not
+recorded twice, and the newest 100 are kept. The record settles nothing: the request's hash
+is tombstoned by its payment, as before. The wasm `paid_introduced_requests` lists the
+records, each with `payments`, the ids of the history's payments to its address and mailbox
+(`payments_to`), which `introductions` also gives for each request it lists; the CLI's
+`request list --all` lists them as `from introduction <card mailbox> ... paid`.
+Standalone contact invitations from the same card remain available to accept or dismiss. The introducer applies the update
 as the contact's first update, which ends `pending`. The sender's card in an
 introduction or update must be for this network and be neither an address of the
 wallet's own nor another contact's. An introduction and an acceptance must also name
@@ -2096,7 +2107,7 @@ system's on native builds, the browser's (`Date.now`) in wasm.
 The browser calls (`crates/wallet-wasm`): `public_card`, `rotate_public_card`,
 `add_contact(name, card)`, `contacts`, `rename_contact`, `remove_contact(id)`, `introductions`,
 `accept_introduction(address, name)`, `dismiss_introduction(address, hashes)`,
-`dismiss_settled_introduction(address, hashes)`,
+`dismiss_settled_introduction(address, hashes)`, `paid_introduced_requests`,
 `send_contact_request(id, amount, memo)`, `cancel_contact_request(id, hash)`,
 `requests` (each with `id`, `hash`, `from`, `from_name`, `contested`: `id`
 names who asked for what, the request hash and the contact, so one request two
@@ -4069,6 +4080,8 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
+format 49, which keeps the requests introductions carried that it paid once
+their introduction is dismissed as settled, on
 format 48, which records the contacts removed (see Removing a contact), on
 format 47, which records each received coin's kind (`Received`), on
 format 46, which keeps with each withdrawal the address and key of the bridge
@@ -4496,8 +4509,8 @@ faucet is set up in this order:
 2. Make the faucet's wallet: `glass faucet --config glass_coins.toml address`
    makes `<data_dir>/wallet/wallet.bin` if there is none, offline and bound to
    the genesis ledger, and prints its address (hex). Run again, it prints the
-   same address. It reads the current keyfile and format 47 without writing
-   either. It leaves older unsupported formats and other networks' keyfiles
+   same address. It reads the current keyfile and formats 47 and 48 without
+   writing any of them. It leaves older unsupported formats and other networks' keyfiles
    in place. For a new network, move `<data_dir>/wallet` aside deliberately
    first. It takes the faucet's lock, so it fails while the faucet runs.
 3. Put that address and the amount in `[genesis_deposit]`, the same for
@@ -4551,10 +4564,10 @@ start, could start a ledger over, before the node has served anything; the
 node's next start on the checkpoint closes that window.
 
 A genesis-backed faucet refuses a missing, unsupported or incompatible
-wallet and keeps its data in place. Its format 47 reader preserves the
+wallet and keeps its data in place. Its format 47 and 48 readers preserve the
 wallet's seed, instance, balances and pending signed state. Its next normal
-wallet save uses format 48. An older binary needs its original reader until
-that save, and further operation after the save requires a format 48 reader.
+wallet save uses format 49. An older binary needs its original reader until
+that save, and further operation after the save requires a format 49 reader.
 A faucet configured without a genesis deposit can set an older wallet's
 directory aside and start empty, under its `faucet.lock`.
 Only the keyfile's leading format tells older from corrupt: corruption that
@@ -5308,6 +5321,12 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
+Wallet keyfile and backup format 49 keeps the requests introductions carried
+that the wallet paid, recorded as each introduction is dismissed as settled
+(see Contacts). Ordinary wallet opens and encrypted backup restores refuse
+format 48; the faucet's address check and genesis-backed startup read it, as
+they read format 47, to retain the wallet the existing network funded.
+
 Wallet keyfile and backup format 48 adds the contacts removed, each with the
 mailboxes it was given and the couriers they are still collected at, and lets
 a request's record name a removed contact. Ordinary wallet opens and
@@ -5392,7 +5411,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 48, which records the contacts removed.
+record and require format 49, which keeps the paid introduced requests.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

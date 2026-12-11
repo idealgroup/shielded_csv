@@ -10454,6 +10454,90 @@ async fn a_settled_introduction_is_dismissed_only_with_the_requests_seen() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A request an introduction carried that this wallet paid is recorded when
+/// the settled introduction is dismissed, and saved before its entries are
+/// deleted: a reopened keyfile still holds it, with the payment that paid it.
+/// A request not yet paid, or paid and not settled, leaves no record.
+#[tokio::test]
+async fn a_paid_introduced_request_is_kept_when_its_introduction_is_dismissed() {
+    let (mut nodes, courier, dir, network) = contact_fixture().await;
+    let path = dir.join("paid-introduced.bin");
+    let storage = glass_wallet::storage::FileStorage::open(path.clone()).unwrap();
+    let mut alice = WalletService::create(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(storage),
+    )
+    .await
+    .unwrap()
+    .0;
+    let mut bob = fresh_wallet(&network).await;
+    alice.mint(Value(10)).await.unwrap();
+    let card = alice.public_card().await.unwrap();
+    let id = bob.add_contact("alice".into(), &card).await.unwrap();
+    let asked = bob
+        .send_contact_request(id, Some(Value(2)), Some("Coffee".into()))
+        .await
+        .unwrap();
+    alice.receive(Origin::Courier).await.unwrap();
+    let from = alice.introductions()[0].card.mailbox();
+    let seen = [asked.request_hash().unwrap()];
+    assert!(
+        !alice
+            .dismiss_settled_introduction(from, &seen)
+            .await
+            .unwrap()
+    );
+    let paid = alice
+        .pay(
+            vec![recipient(&asked, None, None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    assert!(
+        !alice
+            .dismiss_settled_introduction(from, &seen)
+            .await
+            .unwrap()
+    );
+    assert!(alice.wallet().contacts().paid_introduced().is_empty());
+    settle(&mut nodes, &mut alice, &network, paid.ids[0]).await;
+    assert!(
+        alice
+            .dismiss_settled_introduction(from, &seen)
+            .await
+            .unwrap()
+    );
+    let [record] = alice.wallet().contacts().paid_introduced() else {
+        panic!("one record");
+    };
+    let record = record.clone();
+    assert_eq!(record.card, from);
+    assert_eq!(record.hash(), Some(seen[0]));
+    assert_eq!(record.request.0.amount, Some(Value(2)));
+    assert_eq!(record.request.0.memo.as_deref(), Some("Coffee"));
+    assert_eq!(alice.payments_to(&record.request.0.opening), paid.ids);
+    assert_eq!(
+        Some(record.paid_at),
+        alice.history()[paid.ids[0] as usize].timestamp
+    );
+    // The entries are deleted all the same, and the introduction is gone.
+    assert!(alice.introductions().is_empty());
+    assert!(courier.list(&card.mailbox(), 0).unwrap().is_empty());
+    drop(alice);
+    let reopened = WalletService::open(
+        network.clone(),
+        ReqwestTransport::shared(),
+        Box::new(glass_wallet::storage::FileStorage::open(path).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened.wallet().contacts().paid_introduced(), [record]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A gift carries no card, whatever the wallet's sharing setting says.
 #[tokio::test]
 async fn a_gift_carries_no_card() {
