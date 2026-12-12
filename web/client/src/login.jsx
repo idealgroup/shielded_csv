@@ -16,10 +16,13 @@ import { pickFile } from "./shell.jsx";
 // (report.jsx), the quiet Report an issue link at the foot opens them, with
 // `login` or `restore` for the view it was tapped in; the prerendered login
 // has none, and the link appears once the app has loaded.
-export function Login({ error: initialError = "", restoring: initialRestoring = false, createNow = false, onCreate, onSolve, onRestore, onRestoreFile, onReport }) {
+export function Login({ error: openError = "", restoring: initialRestoring = false, createNow = false, onCreate, onSolve, onRestore, onRestoreFile, onReport }) {
   const [restoring, setRestoring] = useState(initialRestoring);
   const [words, setWords] = useState(() => Array(WORD_COUNT).fill(""));
-  const [error, setError] = useState(initialError);
+  const [error, setError] = useState(openError);
+  // Opening can fail before the login has finished fading out. In that
+  // case the same Login instance receives the error when the app returns.
+  useEffect(() => setError(openError), [openError]);
   const [challenge, setChallenge] = useState(null);
   // A tap waiting on the wallet server (or the solving, with a challenge):
   // another tap meanwhile does nothing.
@@ -78,7 +81,7 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
         <section aria-label="Enter your 12 words" className="flex flex-col gap-2">
           <h2 className="text-[15px] font-semibold">Enter your 12 words</h2>
           {/* Above the words, where a small phone shows it without scrolling. */}
-          {error && <p className="text-[12.5px] text-red-600 dark:text-red-400">{error}</p>}
+          {error && <p role="alert" className="text-[12.5px] text-red-600 dark:text-red-400">{error}</p>}
           <MnemonicInput
             firstRef={firstWord}
             words={words}
@@ -105,7 +108,7 @@ export function Login({ error: initialError = "", restoring: initialRestoring = 
           <PressDepth onClick={openRestore} className="h-11! w-full text-[15px]!">
             I already have a wallet
           </PressDepth>
-          {error && <p className="text-center text-[12.5px] text-red-600 dark:text-red-400">{error}</p>}
+          {error && <p role="alert" className="text-center text-[12.5px] text-red-600 dark:text-red-400">{error}</p>}
         </>
       )}
       {/* Last in both views, below any error: plain text, as quiet as the

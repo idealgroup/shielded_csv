@@ -33,25 +33,44 @@
         // first paint. A stored wallet still marked unused (made in the
         // background on a login screen) shows the login again.
         try {
-            if ((localStorage.getItem("glass_wallet_keyfile") !== null && localStorage.getItem("glass_wallet_unused") !== "1") || /[#&]gift=[0-9a-f]{32}/i.test(location.hash) || sessionStorage.getItem("glass_gift_landing") !== null) {
+            if ((localStorage.getItem("glass_wallet_keyfile") !== null && localStorage.getItem("glass_wallet_unused") !== "1") || /[#&]gift=[0-9a-f]{32}/i.test(location.hash)) {
                 document.documentElement.classList.add("returning");
             }
+        } catch (e) {
+            document.documentElement.classList.add("wallet-storage-blocked");
+        }
+        try {
+            if (sessionStorage.getItem("glass_gift_landing") !== null) document.documentElement.classList.add("returning");
         } catch (e) {}
     </script>
     <style>.returning .prerendered { display: none; }</style>
     <script type="application/json" id="network">{{network}}</script>
-    <script type="module" src="{{js}}"></script>
 </head>
 
 <body class="bg-white text-black antialiased dark:bg-black dark:text-white">
     <div id="root"><div class="prerendered">{{prerendered}}</div></div>
     <template id="wallet-shell">{{walletShell}}</template>
+    <template id="wallet-startup-error">
+        <main class="mx-auto flex min-h-dvh max-w-[400px] flex-col justify-center gap-3 px-6 text-center">
+            <h1 class="mb-3 text-[22px] font-semibold tracking-tight">Shielded CSV wallet</h1>
+            <p class="text-sm" role="alert"></p>
+            <button type="button" class="self-center underline">Reload wallet</button>
+        </main>
+    </template>
     <script>
+        var root = document.getElementById("root");
+        function showWalletStartupError(message) {
+            var screen = document.getElementById("wallet-startup-error").content.cloneNode(true);
+            screen.querySelector("[role='alert']").textContent = message;
+            screen.querySelector("button").addEventListener("click", function () { location.reload(); });
+            root.replaceChildren(screen);
+        }
+
         // Taps on the prerendered screens before the app takes over: Create
         // shows the new wallet's prerendered Home at once, unless Create
         // waits for the wallet server (a captcha, and no faucet: captcha.js),
         // and the app carries on from the last tap when it takes over.
-        document.getElementById("root").addEventListener("click", function (event) {
+        root.addEventListener("click", function (event) {
             var button = event.target.closest(".prerendered button");
             if (!button) return;
             var label = button.textContent.trim();
@@ -67,6 +86,13 @@
                 }
             }
         });
+        if (document.documentElement.classList.contains("wallet-storage-blocked")) {
+            showWalletStartupError("Browser storage is blocked. Check your browser’s cookie and website data settings, or open the wallet in another browser.");
+        } else {
+            import("{{js}}").catch(function () {
+                showWalletStartupError("Could not load the wallet. Reload to try again.");
+            });
+        }
     </script>
 </body>
 

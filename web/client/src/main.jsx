@@ -10972,6 +10972,7 @@ export function App() {
 
   // The challenge to solve when the wallet server asks for a captcha (Login).
   const create = async (solved) => {
+    setLoginError("");
     if (GATED) {
       const challenge = await askCreate(solved);
       if (challenge) return challenge;

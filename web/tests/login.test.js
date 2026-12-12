@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -34,6 +35,27 @@ const code = (await build({
 const module = { exports: {} };
 new Function("require", "module", "exports", code)(require, module, module.exports);
 const { Login } = module.exports;
+
+test("the initial page explains blocked website storage before offering Create", () => {
+  const html = readFileSync(new URL("../client/index.html", import.meta.url), "utf8")
+    .replace("{{network}}", "{}")
+    .replace("{{prerendered}}", "<button>Create new wallet</button>")
+    .replace(/{{\w+}}/g, "");
+  const page = new JSDOM(html, {
+    url: "https://wallet.test",
+    runScripts: "dangerously",
+    beforeParse(window) {
+      Object.defineProperty(window, "localStorage", {
+        get() { throw new window.DOMException("Blocked", "SecurityError"); },
+      });
+    },
+  });
+  try {
+    const root = page.window.document.getElementById("root");
+    assert.match(root.querySelector('[role="alert"]').textContent, /Browser storage is blocked/);
+    assert.equal(root.querySelector("button").textContent, "Reload wallet");
+  } finally { page.window.close(); }
+});
 
 test("Login: I already have a wallet puts the focused word grid in place of the two buttons, and Cancel brings them back", async () => {
   const host = document.createElement("div"); document.body.append(host);
@@ -77,5 +99,25 @@ test("Login: Report an issue sits at the foot of the start and restore views, be
     assert.equal(main.lastElementChild, button("Report an issue"), "still last in the restore view");
     await act(async () => { button("Report an issue").click(); });
     assert.deepEqual(opened, ["login", "restore"]);
+  } finally { await act(async () => root.unmount()); host.remove(); }
+});
+
+test("Login shows a wallet opening error even if it stayed mounted during Create", async () => {
+  const host = document.createElement("div"); document.body.append(host);
+  const root = createRoot(host);
+  const onCreate = async () => null;
+  const render = error => act(async () => { root.render(React.createElement(Login, { error, onCreate })); });
+  const failure = "Could not read the saved wallet. Try again.";
+  try {
+    await render("");
+    const create = host.querySelector("button");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await act(async () => { create.click(); });
+      await render(failure);
+      assert.match(host.textContent, /Could not read the saved wallet/);
+      assert.equal(host.querySelector("button"), create);
+      await render("");
+      assert.doesNotMatch(host.textContent, /Could not read the saved wallet/);
+    }
   } finally { await act(async () => root.unmount()); host.remove(); }
 });

@@ -629,6 +629,11 @@ Nothing on screen waits for the wasm (about 320 KB compressed: `scripts/build-wa
 
 The build (`build.mjs`) names everything under `dist/assets/` by content hash and writes brotli and gzip copies; `server.js` serves those with a one-year immutable cache and revalidates `index.html`, which preloads the bundle and the wasm and carries the stylesheet and `client/network.json` inline. Each page carries a Content-Security-Policy meta tag the build writes: scripts only from the site itself, the page's own inline scripts by their SHA-256 hashes, and `'wasm-unsafe-eval'` for the wallet, with `object-src 'none'` and `base-uri 'none'` (connections are left open, since couriers are the user's to add). `server.js` adds `frame-ancestors 'none'` and `X-Frame-Options: DENY` to every file it serves, so no other site can frame the wallet; a header only, since a meta tag cannot set it, so any other server for `dist/` should send them too. It also sends `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` (the page's address goes nowhere) and a `Permissions-Policy` that leaves only the camera (QR scanning) to the page. `server.js` logs no requests, so a `?pay=` query from the `web+scsv` handler is not logged here; a proxy in front logs what it is set to log.
 
+If the browser blocks access to website storage, the login shows how to recover
+before a wallet can be created. If the app bundle fails to load, the page offers
+to reload. If Create returns to login after a failed open, the login shows the
+error even when the failure arrives during the screen transition.
+
 The browser bootstrap and storage adapters live in `client-wallet.js`.
 `wallet-driver.js` owns the serialized SDK queue, payment submission, history,
 and background maintenance; `gift-claims.js` owns gift recovery orchestration.
