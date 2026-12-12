@@ -406,6 +406,48 @@ export function createWithdrawalTokens({ storage, key = "glass_withdrawal_tokens
   };
 }
 
+// How long a withdrawal left at its post step is offered again.
+export const WITHDRAWAL_DRAFT_MS = 24 * 60 * 60 * 1000;
+
+// The withdrawal a wallet left at the post step (Post on X, Copy text),
+// kept in this browser to fill Send in again after the page is reloaded: a
+// phone often reloads a tab left for X. One record per wallet, under `key`
+// and the wallet's identity (`owner`), `glass_withdrawal_draft:["<owner>"]`,
+// so another wallet's is never read: either `{ to, amount }`, a new
+// withdrawal's Bitcoin address and amount in sats, or `{ unlock }`, a
+// waiting withdrawal's Unlock (its Activity id), with when it was written
+// (`at`). Nothing secret, and only a prefill: a later one writes over it,
+// and nothing is sent from it without the usual steps. Offered for
+// [`WITHDRAWAL_DRAFT_MS`] from when it was written; an expired one is
+// ignored, never removed when read (another tab may be writing a new one
+// meanwhile), and the next written over it. Storage that refuses is
+// ignored: nothing is kept, or nothing dropped.
+export function createWithdrawalDrafts({ storage, key = "glass_withdrawal_draft" }) {
+  const nameOf = (owner) => `${key}:${JSON.stringify([owner])}`;
+  return {
+    save(owner, draft, { now = Date.now() } = {}) {
+      if (!owner) return;
+      const kept = draft.unlock != null ? { unlock: draft.unlock } : { to: draft.to, amount: draft.amount };
+      try { storage.setItem(nameOf(owner), JSON.stringify({ ...kept, owner, at: now })); } catch {}
+    },
+    // The wallet's draft, or null.
+    read(owner, { now = Date.now() } = {}) {
+      if (!owner) return null;
+      let kept;
+      try { kept = JSON.parse(storage.getItem(nameOf(owner))); } catch { return null; }
+      if (!kept || typeof kept !== "object" || kept.owner !== owner) return null;
+      const age = now - Number(kept.at);
+      if (!(age >= 0 && age < WITHDRAWAL_DRAFT_MS)) return null;
+      if (kept.unlock != null) return { unlock: kept.unlock };
+      return typeof kept.to === "string" && kept.to && Number.isSafeInteger(kept.amount) && kept.amount > 0 ? { to: kept.to, amount: kept.amount } : null;
+    },
+    clear(owner) {
+      if (!owner) return;
+      try { storage.removeItem(nameOf(owner)); } catch {}
+    },
+  };
+}
+
 // The name a post gives the chain a withdrawal pays on: Bitcoin's own
 // only where the network's chain is; a test network is not called mainnet
 // in a public post.

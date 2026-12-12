@@ -52,7 +52,7 @@ import { isoTime, timeAgo, timeAgoAt } from "./time-ago.js";
 import { contactRequestRows, paidIntroducedRows, requestMeta, requestTitle } from "./contact-requests.js";
 import { ACTIVITY_CHIPS, activityChips, activityFilterValue, activityKind, activityMatches, activityTyped, faucetAskState, pendingGroup, pendingRows, sendingLabel, waitingOnYou } from "./activity-view.js";
 import { Collapse, FADE, Fade, IN, OUT, SPRING, Swap } from "./motion.jsx";
-import { claimWithdrawals, createWithdrawalTokens, isPostAddress, ADDRESS_USED_WARNING, postIntent, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal, withdrawalWindowNotice } from "./withdraw.js";
+import { claimWithdrawals, createWithdrawalDrafts, createWithdrawalTokens, isPostAddress, ADDRESS_USED_WARNING, postIntent, postText, settleTokens, tokenLocks, withdrawWithTokens, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal, withdrawalWindowNotice } from "./withdraw.js";
 import { LIGHTNING_CHECK_MS, isLightningInvoice, lightningAddress, lightningAddressRange, lightningLabel, lightningMemo, lightningRefusal, lightningTotalRefusal, openLightning } from "./lightning.js";
 import { routeReceived } from "./received-notice.js";
 import { ActivityLayout, Balance, BackupWordsButton, BoxFrame, CARD_AMOUNT_SIZE, CLOSE_ICON, EXPLORE_ICON, EmptyState, ExplorerLink, FlatClose, HISTORY_ICON, NoTransactions, PERSON_ICON, TABS, TEXT_ACTION, TextAction, WalletFrame, WalletHome, formatBtc, pickFile, useBox, useEscapeToClose, useFit, useYieldingTop } from "./shell.jsx";
@@ -626,6 +626,9 @@ function registerProtocolHandler() {
 const withdrawalTokens = createWithdrawalTokens({ storage: localStorage });
 // One tab at a time takes a token, so no two are handed the same one.
 const { lock: tokenLock, hold: tokenHold, held: tokenHeld } = tokenLocks(typeof navigator === "undefined" ? undefined : navigator.locks);
+// The withdrawal each wallet left at its post step, to fill Send in again
+// when the page is (withdraw.js `createWithdrawalDrafts`).
+const withdrawalDrafts = createWithdrawalDrafts({ storage: localStorage });
 // The kept tokens of `gate`, brought in line with what the wallet `view`
 // names knows.
 const settleWithdrawalTokens = (view, gate) => settleTokens({ tokens: withdrawalTokens, owner: ownerOf(view), gate, used: (token) => wallet.withdrawals.used(view, token), lock: tokenLock, held: tokenHeld });
@@ -2598,7 +2601,7 @@ function SendShortcuts({ rowRef, recents, contacts, profiles, onOnboard, onPick,
   );
 }
 
-function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, header, onFull, foot, onFoot, book, nameAtMailbox, actions, faucet, onSend, onGift, gifts = [], onTakeBackGift, onGiftLink, onDone, onUnlocked, onTipList, tipped = [], profiles = {}, recents = [], xContacts: savedX = starterXContacts(), xRemoved = [] }) {
+function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, header, onFull, foot, onFoot, book, nameAtMailbox, actions, faucet, onSend, onGift, gifts = [], onTakeBackGift, onGiftLink, onDone, onUnlocked, onPrefilled, onTipList, tipped = [], profiles = {}, recents = [], xContacts: savedX = starterXContacts(), xRemoved = [] }) {
   // The wallet the screen shows.
   const walletView = useWalletView();
   // The wallet this Send is of (`sendView`): the one whose screen opened
@@ -2759,6 +2762,9 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // the page before a withdrawal's review): the user takes a new one or
   // asks for it all the same.
   const [reused, setReused] = useState(null);
+  // A withdrawal's destination whose bridge could not be asked: `{
+  // address, reuse }`, read again by Try again with the amount kept.
+  const [bridgeRetry, setBridgeRetry] = useState(null);
   // Whether the withdrawal on the review was shown the page saying it
   // leaves the private pool: its review then does not say so again, and
   // one that skipped the page (a Retry, a kept draft) says it in a line.
@@ -2999,6 +3005,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // pays out to the other.
   const resolve = async (value, { preserve = false, reuse = false, scanned = false, read = ++reads.current, within = null, warn = !preserve } = {}) => {
     setReused(null);
+    setBridgeRetry(null);
     setReading(true);
     setRecipientError("");
     setKeyChanged(null);
@@ -3190,6 +3197,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
         (e) => {
           if (read !== reads.current) return;
           fail(uiError(e, "The bridge cannot be reached"));
+          setBridgeRetry({ address: normalized, reuse: used });
         },
       );
       return true;
@@ -4275,7 +4283,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
       // the warning and its two choices; sliding again would only be
       // refused again.
       if (scriptReused && payment.withdraw) {
-        resolve(payment.withdraw.to, { warn: false });
+        resolve(payment.withdraw.to, { preserve: true, warn: false });
         return;
       }
       if (disclosureChanged) decideAgain();
@@ -4354,7 +4362,21 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   const closeGift = !closeRef && giftReview && <FlatClose label="Close gift" disabled={giftFunding || submitting} onClick={leaveGift} />;
 
   // Under the warning for a Bitcoin address withdrawn to before: take a
-  // new one, or go on to the amount with this one all the same.
+  // new one, or go on with this one all the same, the amount chosen kept.
+  // Try again, for a withdrawal whose bridge could not be asked: the same
+  // destination and amount.
+  const bridgeRetryChoice = bridgeRetry && recipientError && !reused && (
+    <TextAction
+      icon={CHECK_ICON}
+      onClick={() => {
+        const { address: to, reuse } = bridgeRetry;
+        setTyping(false);
+        resolve(to, { preserve: true, warn: false, reuse });
+      }}
+    >
+      Try again
+    </TextAction>
+  );
   const reuseChoice = reused && recipientError === ADDRESS_USED_WARNING && (
     <div className="flex flex-wrap items-center gap-2 pt-2">
       <PressDepth
@@ -4371,7 +4393,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
         icon={CHECK_ICON}
         onClick={() => {
           setTyping(false);
-          resolve(reused.address, { reuse: true, warn: reused.warn });
+          resolve(reused.address, { preserve: true, reuse: true, warn: reused.warn });
         }}
       >
         Use anyway
@@ -4398,6 +4420,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     // For a waiting withdrawal there is nothing more to do here: Activity
     // claims it with the new token.
     if (start.unlock) {
+      withdrawalDrafts.clear(bridge?.owner);
       onUnlocked?.();
       return onDone();
     }
@@ -4409,6 +4432,19 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     setUnlockedSend(true);
   };
   const [unlockedSend, setUnlockedSend] = useState(false);
+  // Post on X or Copy text: the user is going to X, and this withdrawal is
+  // kept to fill Send in again if the page is reloaded meanwhile, written
+  // before this returns, so before X opens (a phone may stop the wallet's
+  // tab as soon as it does). Only a prefill: no approval is kept with it.
+  // This flow then works from it (`prefilled`), as one opened from it does,
+  // and leaving it drops it; another flow leaves it alone.
+  const prefilled = useRef(start.prefilled === true);
+  const keepPostStep = () => {
+    if (!bridge?.owner) return;
+    prefilled.current = true;
+    onPrefilled?.();
+    withdrawalDrafts.save(bridge.owner, start.unlock ? { unlock: start.unlock.payment } : { to: recipient.withdraw, amount: sats });
+  };
   useEffect(() => {
     if (!unlockedSend) return;
     setUnlockedSend(false);
@@ -4519,6 +4555,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
     >
       {recipientError && <p role="alert" className="text-center text-[12px] text-red-600 dark:text-red-400">{recipientError}</p>}
       {reuseChoice}
+      {bridgeRetryChoice}
       {listErrors?.length > 0 && (
         <ul id="send-list-errors" role="alert" className="text-center max-h-24 overflow-y-auto text-[12px] text-red-600 dark:text-red-400">
           {listErrors.map(({ entry, message }) => <li key={entry}>{`Entry ${entry}: ${message}`}</li>)}
@@ -4673,6 +4710,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
   // Leaving the post step: back to the review, or out of Send when the
   // step is all Send opened for.
   const leaveUnlock = () => {
+    if (prefilled.current) withdrawalDrafts.clear(bridge?.owner);
     if (start.unlock) { cancelRead(); onDone(); }
     else go("pad");
   };
@@ -4887,6 +4925,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
                   <div className="mb-2 flex flex-wrap items-center gap-x-2 px-2">
                     <p role="alert" className="text-center min-w-[60%] flex-1 text-[12px] text-red-600 dark:text-red-400">{sentence(recipientError || sendError)}</p>
                     {reuseChoice}
+                    {bridgeRetryChoice}
                     <PressDepth depth={0} aria-label="Dismiss" onClick={() => { setRecipientError(""); setSendError(""); }} className="h-8! w-8! shrink-0 border-0! px-0!">
                       <Icon path={CLOSE_ICON} className="size-[12px]" />
                     </PressDepth>
@@ -5068,7 +5107,7 @@ function SendFlow({ inActivity = false, closeRef, start, draft, balance, price, 
         {mode === "unlock" && bridge?.gate && (
           <Fade instantExit key="unlock" className="flex flex-1 flex-col">
             {/* Its checks answer for the attempt it was opened for. */}
-            <UnlockWithdrawals bridge={bridge} onUnlocked={unlockFor(awaitingPost.current)} />
+            <UnlockWithdrawals bridge={bridge} onUnlocked={unlockFor(awaitingPost.current)} onLeaving={keepPostStep} />
           </Fade>
         )}
         {mode === "unlock" && !bridge?.gate && (
@@ -5473,9 +5512,12 @@ function TipReview({ fieldRef, typed, onType, tipped, profiles, reading, error, 
 // to post, with this wallet's code, and the post's link back. The bridge
 // reads the post through X and answers with tokens only this wallet can
 // finish; it is told the post, not where a withdrawal will go.
-function UnlockWithdrawals({ bridge, onUnlocked }) {
+// `onLeaving`: Post on X or Copy text, after which the user goes to X and
+// may come back to a reloaded page; the withdrawal is kept for it then.
+function UnlockWithdrawals({ bridge, onUnlocked, onLeaving }) {
   const { gate, post_code: code, owner, view, payment } = bridge;
   const [link, setLink] = useState(() => withdrawalTokens.post(owner, gate) ?? "");
+  const { copy, status: copyStatus } = useCopyToClipboard();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const unlock = async (post) => {
@@ -5510,8 +5552,31 @@ function UnlockWithdrawals({ bridge, onUnlocked }) {
         Withdrawals open with one public post. It must contain <span className="font-semibold">{code}</span>
         {gate.require?.length ? <> and {gate.require.join(", ")}</> : null}; the rest is yours to write.
       </div>
-      <div className="flex justify-center">
-        <PressDepth onClick={() => window.open(postIntent(gate, code, location.origin + location.pathname, wallet.withdrawals.l1), "_blank", "noopener")}>Post on X</PressDepth>
+      {/* A new tab, so the wallet stays open behind it; on a phone X may
+          open in its app, or the text be copied there, and the line says
+          where to come back to. */}
+      <div className="flex flex-col items-center gap-2">
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          <PressDepth
+            onClick={() => {
+              onLeaving?.();
+              window.open(postIntent(gate, code, location.origin + location.pathname, wallet.withdrawals.l1), "_blank", "noopener");
+            }}
+          >
+            Post on X
+          </PressDepth>
+          <TextAction
+            icon={copyStatus === "copied" ? CHECK_ICON : COPY_ICON}
+            label="Copy the post's text"
+            onClick={() => {
+              onLeaving?.();
+              copy(postText(gate, code, wallet.withdrawals.l1));
+            }}
+          >
+            {copyStatus === "copied" ? "Copied" : copyStatus === "error" ? "Failed" : "Copy text"}
+          </TextAction>
+        </div>
+        <p className="text-center text-[12px] leading-snug">After posting, come back to this page and paste your post's link below.</p>
       </div>
       <FloatingLabelInput
         label="Link to your post"
@@ -9818,12 +9883,16 @@ export function App() {
   // (`requireUnpaid`, a request paid from its Activity row), and whether
   // it is a withdrawal or Lightning payment tried again (`retried`), whose
   // review opens without the page before it.
+  // Whether the Send open works from the withdrawal kept at the post step
+  // (opened from it, or kept it): closing it drops it then.
+  const sendPrefilled = useRef(false);
   const openSend = useCallback((address = "", amount = 0, queued = null, choices = {}) => {
     if (queued && removedQueued.current.has(queued)) return;
     // Remove only retired queue items: the other scheduled payments and
     // the selected survivor keep their place in Send.
     sendDraft.current.current = filterSendDraft(sendDraft.current.current, (p) => !p.queued || !removedQueued.current.has(p.queued));
-    setSendStart((prev) => ({ address, amount, queued, retried: choices.retried === true, tell: choices.tell ?? null, attach: choices.attach ?? null, reviewed: choices.reviewed ?? null, requireUnpaid: choices.requireUnpaid === true, listed: choices.listed ?? null, draft: choices.draft === true, key: prev.key + 1 }));
+    setSendStart((prev) => ({ address, amount, queued, retried: choices.retried === true, tell: choices.tell ?? null, attach: choices.attach ?? null, reviewed: choices.reviewed ?? null, requireUnpaid: choices.requireUnpaid === true, listed: choices.listed ?? null, draft: choices.draft === true, prefilled: choices.prefilled === true, key: prev.key + 1 }));
+    sendPrefilled.current = choices.prefilled === true;
     if (currentTab.current !== "send") flowOrigins.current.send = currentTab.current;
     showTab("send");
   }, [showTab]);
@@ -9873,6 +9942,32 @@ export function App() {
       await linkClaim(returned.code, returned.handle, returned.id, false, session);
     })().catch(() => {});
   }, [screen]);
+
+  // A withdrawal this wallet left at the post step (Post on X, Copy text):
+  // a phone often reloads a tab left for X. Once a read names the wallet,
+  // and whenever the page is shown again, Send opens filled in with its
+  // destination and amount, to go on as any withdrawal does from there (a
+  // waiting withdrawal's Unlock, in Activity), unless Send or Unlock is
+  // open already.
+  const resumeWithdrawal = useRef(() => {});
+  resumeWithdrawal.current = () => {
+    if (screen !== "wallet" || !balanceRead || !walletView) return;
+    if (currentTab.current === "send" || (currentTab.current === "activity" && activityView === "unlock")) return;
+    const draft = withdrawalDrafts.read(ownerOf(walletView));
+    if (!draft) return;
+    if (draft.unlock != null) {
+      setActivityShown({ panel: "unlock", wallet: walletView, payment: draft.unlock, prefilled: true });
+      showTab("activity");
+    } else openSend(draft.to, draft.amount, null, { prefilled: true });
+  };
+  useEffect(() => { resumeWithdrawal.current(); }, [screen, balanceRead, walletView?.identity]);
+  useEffect(() => {
+    const shown = () => {
+      if (document.visibilityState !== "hidden") resumeWithdrawal.current();
+    };
+    document.addEventListener("visibilitychange", shown);
+    return () => document.removeEventListener("visibilitychange", shown);
+  }, []);
 
   useEffect(() => {
     if (screen !== "wallet" || !pendingProtocolPayment) return;
@@ -10541,8 +10636,27 @@ export function App() {
   // token the bridge will take (`withdrawWithTokens`). Once the coin is made
   // the token went with it (the wallet keeps it for the claim), so it stays
   // used whether or not the bridge has the claim yet; the claim not yet with
-  // the bridge is made from Activity's background check.
-  const sendWithdrawal = async ({ to, amount, gate, owner, view, reuse }, report) => {
+  // the bridge is made from Activity's background check. Before it is
+  // handed to the wallet, any new withdrawal the wallet left at the post
+  // step (`withdrawalDrafts`) is dropped, so a reload while the wallet works on
+  // it offers nothing; it is kept again only where this attempt is known
+  // to have made nothing (a "not-made" failure, or another wallet
+  // installed first), for the user to try again after a reload, if it was
+  // this withdrawal's own and nothing has been kept since.
+  const sendWithdrawal = async ({ to, amount, gate, owner, view, reuse }, told) => {
+    // A waiting withdrawal's Unlock kept there is another withdrawal's:
+    // left alone.
+    const kept = withdrawalDrafts.read(owner);
+    if (kept && kept.unlock == null) withdrawalDrafts.clear(owner);
+    // Only this withdrawal's own record, and only into a slot nobody has
+    // written since: never over another flow's prefill.
+    const keepAgain = () => {
+      if (kept?.to === to && kept.amount === amount && !withdrawalDrafts.read(owner)) withdrawalDrafts.save(owner, { to, amount });
+    };
+    const report = (notice, outcome, extra) => {
+      if (outcome === "not-made") keepAgain();
+      told(notice, outcome, extra);
+    };
     try {
       await opened;
       await withdrawWithTokens({
@@ -10566,7 +10680,7 @@ export function App() {
       }
       // Another wallet was installed before this one's turn came: nothing
       // was spent, and the wallet on screen now did not ask for this.
-      if (e?.walletChanged) return;
+      if (e?.walletChanged) return keepAgain();
       // An earlier payment or withdrawal was cut short after it was signed
       // (a closed tab, say), and the wallet refuses this one, once, making
       // nothing. The earlier one is in Activity and carries on from there.
@@ -10970,6 +11084,12 @@ export function App() {
   };
   const close = tab === "send" || tab === "request"
     ? { label: tab === "send" ? "Close Send" : "Close Request", onClick: () => {
+      // Closing a Send that works from the withdrawal kept at the post step
+      // drops it; another Send's leaves it alone.
+      if (tab === "send") {
+        if (sendPrefilled.current && walletView) withdrawalDrafts.clear(ownerOf(walletView));
+        sendPrefilled.current = false;
+      }
       const back = tab === "send" ? sendClose.current : requestClose.current;
       if (back) {
         back();
@@ -11151,7 +11271,7 @@ export function App() {
     <SendFlow
       inActivity={inActivity}
       closeRef={inActivity ? undefined : sendClose}
-      start={inActivity ? { unlock: { payment: activityShown.payment } } : sendStart}
+      start={inActivity ? { unlock: { payment: activityShown.payment }, prefilled: activityShown.prefilled === true } : sendStart}
       draft={inActivity ? null : sendDraft.current}
       header={sendTop}
       onFull={inActivity ? undefined : setSendFull}
@@ -11176,6 +11296,7 @@ export function App() {
       onGiftLink={(secret, view) => takeGift(secret, view, null)}
       onDone={() => { setActivityView("history"); showActivity("sent"); }}
       onUnlocked={claimAfterUnlock}
+      onPrefilled={inActivity ? undefined : () => { sendPrefilled.current = true; }}
       tipped={tipped}
       profiles={xProfiles}
       xContacts={xContactList}

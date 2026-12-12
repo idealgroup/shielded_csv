@@ -3,7 +3,7 @@ import { makeView, requireView, sameView, walletChanged } from "./wallet-view.js
 import test from "node:test";
 
 import {
-  MAX_BRIDGE_STATUS_BYTES, MAX_KEPT_GATES, RESERVED_MS, WITHDRAWAL_CHECK_MS, WITHDRAWAL_RETRY_MS, WITHDRAW_RECHECK_MS, claimWithdrawals, createWithdrawRails, createWithdrawalTokens, createWithdrawals, isPostAddress, l1Name, postIntent, postText,
+  MAX_BRIDGE_STATUS_BYTES, MAX_KEPT_GATES, RESERVED_MS, WITHDRAWAL_CHECK_MS, WITHDRAWAL_RETRY_MS, WITHDRAW_RECHECK_MS, WITHDRAWAL_DRAFT_MS, claimWithdrawals, createWithdrawRails, createWithdrawalDrafts, createWithdrawalTokens, createWithdrawals, isPostAddress, l1Name, postIntent, postText,
   retryableWithdrawal, settleTokens, tokenLocks, unsettledWithdrawal, withdrawWithTokens, withdrawalCheckDue, withdrawalFee, withdrawalLabel, withdrawalMemo, withdrawalRefusal, withdrawalWindowNotice,
 } from "./withdraw.js";
 
@@ -823,6 +823,42 @@ test("the default post says what is done and where to, the code, the required wo
   assert.equal(intent.searchParams.get("text"), text);
   assert.equal(intent.searchParams.get("url"), "https://wallet.example/");
   assert.equal(createWithdrawals({ serialized: (fn) => fn(), requireWallet: () => null, rails: { available: true }, chain: "main" }).l1, "mainnet");
+});
+
+const draftKey = (owner) => `glass_withdrawal_draft:${JSON.stringify([owner])}`;
+
+test("a withdrawal kept at the post step is its wallet's alone, the latest only, and expires", () => {
+  const storage = memory();
+  const drafts = createWithdrawalDrafts({ storage });
+  const now = 1_000_000;
+  drafts.save("wallet-a", { to: "bc1-target", amount: 7, reuse: true, gate: {} }, { now });
+  assert.ok(storage.getItem(draftKey("wallet-a")), "kept at once, before the caller goes on");
+  assert.deepEqual(drafts.read("wallet-a", { now }), { to: "bc1-target", amount: 7 }, "only the destination and amount: no approval");
+  assert.equal(drafts.read("wallet-b", { now }), null, "another wallet's is never read");
+  drafts.save("wallet-b", { unlock: 41 }, { now });
+  assert.deepEqual(drafts.read("wallet-b", { now }), { unlock: 41 });
+  // A record under one wallet's name that says it is another's is not read.
+  storage.setItem(draftKey("wallet-c"), JSON.stringify({ to: "bc1", amount: 1, owner: "wallet-a", at: now }));
+  assert.equal(drafts.read("wallet-c", { now }), null);
+  // A later one writes over it.
+  drafts.save("wallet-a", { to: "bc1-other", amount: 9 }, { now: now + 1 });
+  assert.deepEqual(drafts.read("wallet-a", { now: now + 1 }), { to: "bc1-other", amount: 9 });
+  // It expires from when it was written, and is left as it is, for the
+  // next to write over: one read never removes what another tab just kept.
+  assert.equal(drafts.read("wallet-a", { now: now + 1 + WITHDRAWAL_DRAFT_MS }), null, "expired");
+  assert.ok(storage.getItem(draftKey("wallet-a")), "not removed when read");
+  // Cleared, it is gone; another wallet's stays.
+  drafts.clear("wallet-b");
+  assert.equal(drafts.read("wallet-b", { now }), null);
+  assert.ok(storage.getItem(draftKey("wallet-c")));
+  // Nothing half-formed is offered.
+  drafts.save("wallet-a", { to: "bc1-target", amount: 0 }, { now });
+  assert.equal(drafts.read("wallet-a", { now }), null);
+  // Storage that refuses is ignored.
+  const refusing = createWithdrawalDrafts({ storage: { getItem: () => { throw new Error("blocked"); }, setItem: () => { throw new Error("full"); }, removeItem: () => { throw new Error("blocked"); } } });
+  refusing.save("wallet-a", { to: "bc1-target", amount: 7 });
+  assert.equal(refusing.read("wallet-a"), null);
+  refusing.clear("wallet-a");
 });
 
 test("a post address is recognised as the bridge reads one", () => {

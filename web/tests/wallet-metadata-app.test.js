@@ -1602,6 +1602,346 @@ test("real App: a withdrawal to a used address asks the wallet to reuse it only 
   } finally { await app.close(); }
 });
 
+// A bridge with a post gate, its post step in the real App: `made`, each
+// withdrawal asked of the wallet.
+const POST_GATE = { issuer: "bridge", epoch: 1 };
+function gatedRail(app, made = []) {
+  app.wallet.getBalance = async () => ({ available: 20 });
+  Object.assign(app.wallet.withdrawals, {
+    available: true, l1: "testnet", isAddress: async value => value === "bitcoin-destination", addressUsed: async () => false,
+    owner: async () => "wallet-a", states: async () => [], list: async () => [], used: async () => false,
+    status: async () => ({ owner: "wallet-a", min_value: 1, max_value: 20, gate: POST_GATE, post_code: "shielded-0123" }),
+    tokens: async () => ["token-1", "token-2"],
+    withdraw: async (...args) => { made.push(args); },
+  });
+  return made;
+}
+const POST_LINK = "https://x.com/someone/status/123";
+const POST_STEP = /Withdrawals open with one public post/;
+const LEAVING = /You’re leaving the private pool/;
+// The withdrawal a wallet left at the post step: one record per wallet,
+// `glass_withdrawal_draft:["<owner>"]`.
+const DRAFT_KEY = (owner = "wallet-a") => `glass_withdrawal_draft:${JSON.stringify([owner])}`;
+const draftOf = (app, owner = "wallet-a") => (app.stored.has(DRAFT_KEY(owner)) ? JSON.parse(app.stored.get(DRAFT_KEY(owner))) : null);
+const draftEntry = (draft, { owner = "wallet-a", at = Date.now() } = {}) => [DRAFT_KEY(owner), JSON.stringify({ ...draft, owner, at })];
+const gatedHarness = (options = {}) => harness({ initiallyActive: "wallet-a", ...options });
+// Opens window.open's tabs into `opened` while `run` runs.
+async function capturingTabs(run) {
+  const opened = [];
+  const open = window.open;
+  window.open = (...args) => { opened.push(args); return null; };
+  try { return await run(opened); } finally { window.open = open; }
+}
+// Send to `bitcoin-destination` for `amount`, slid to the post step.
+async function toPostStep(app, amount = "5") {
+  await app.click("Send");
+  await app.payTo("bitcoin-destination");
+  await app.amountKey(amount);
+  await app.click("Slide to withdraw");
+  assert.match(app.host.textContent, POST_STEP);
+}
+
+test("real App: the post step says to come back, and Copy text copies the post's text and keeps the withdrawal", async () => {
+  const app = await gatedHarness();
+  gatedRail(app);
+  try {
+    await capturingTabs(async (opened) => {
+      await app.activate("wallet-a"); await app.emit();
+      await toPostStep(app);
+      assert.match(app.host.textContent, /After posting, come back to this page and paste your post's link below/);
+      assert.equal(draftOf(app), null, "nothing is kept until the user leaves for X");
+      await app.click("Copy the post's text");
+      assert.equal(app.copied.at(-1), "Unshielding to testnet from shielded-0123");
+      assert.deepEqual([draftOf(app).to, draftOf(app).amount], ["bitcoin-destination", 5]);
+      await app.click("Post on X");
+      assert.equal(opened.length, 1);
+      assert.equal(opened[0][1], "_blank", "a new tab: the wallet stays open behind it");
+      assert.equal(new URL(opened[0][0]).searchParams.get("text"), app.copied.at(-1), "the same text Post on X writes");
+    });
+  } finally { await app.close(); }
+});
+
+test("real App: a withdrawal left at the post step fills Send in after a reload, and goes on as any withdrawal", async () => {
+  const app = await gatedHarness({ controlSendTransition: true });
+  gatedRail(app);
+  let reloaded;
+  const open = window.open;
+  const keptAtOpen = [];
+  window.open = () => { keptAtOpen.push(draftOf(app)); return null; };
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await toPostStep(app, "7");
+    await app.click("Post on X");
+    assert.deepEqual(keptAtOpen.map(d => [d?.to, d?.amount]), [["bitcoin-destination", 7]], "in storage when window.open is called");
+    // The phone reloads the tab while X is open: the page ends as it is.
+    reloaded = new Map(app.stored);
+  } finally { window.open = open; await app.close(); }
+  const again = await gatedHarness({ controlSendTransition: true, stored: reloaded });
+  const made = gatedRail(again);
+  try {
+    await again.activate("wallet-a"); await again.emit();
+    // Send, filled in, from its first step: the page before the review.
+    assert.match(again.host.textContent, LEAVING);
+    await again.click("Continue");
+    assert.equal(again.host.querySelector("output[data-current-amount]")?.textContent, "7");
+    assert.doesNotMatch(again.host.textContent, POST_STEP, "nothing skipped");
+    assert.deepEqual(made, []);
+    // The amount can be changed as on any review.
+    await again.amountKey("Delete");
+    await again.amountKey("8");
+    await again.click("Slide to withdraw");
+    assert.match(again.host.textContent, POST_STEP, "the slide asks for the post");
+    await again.fill("Link to your post", POST_LINK);
+    await again.click("Unlock withdrawals");
+    await again.finishSendTransition();
+    assert.deepEqual(made, [["bitcoin-destination", 8, "token-1", false]]);
+    assert.equal(draftOf(again), null, "made, it is not kept");
+  } finally { await again.close(); }
+});
+
+test("real App: a withdrawal left at the post step is dropped when Send is closed, and another wallet never sees it", async () => {
+  const stored = new Map([draftEntry({ to: "bitcoin-destination", amount: 7 })]);
+  // Another wallet opened in this browser: Send stays closed for it.
+  const other = await gatedHarness({ initiallyActive: "wallet-b", stored: new Map(stored) });
+  gatedRail(other);
+  try {
+    await other.activate("wallet-b"); await other.emit();
+    assert.doesNotMatch(other.host.textContent, LEAVING);
+    assert.equal(other.button("Continue"), undefined);
+  } finally { await other.close(); }
+  // Its own wallet finds it, and closing Send drops it.
+  const app = await gatedHarness({ stored });
+  gatedRail(app);
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.match(app.host.textContent, LEAVING);
+    await app.click("Close Send");
+    await app.settle(() => {});
+    assert.equal(draftOf(app), null, "closed, it is not kept");
+  } finally { await app.close(); }
+  const later = await gatedHarness({ stored });
+  gatedRail(later);
+  try {
+    await later.activate("wallet-a"); await later.emit();
+    assert.doesNotMatch(later.host.textContent, LEAVING, "not opened again once closed");
+  } finally { await later.close(); }
+});
+
+test("real App: a withdrawal filled in again asks again for an address already withdrawn to, and Use anyway keeps its amount", async () => {
+  // Kept after Use anyway: the approval is not.
+  const app = await gatedHarness({ stored: new Map([draftEntry({ to: "bitcoin-destination", amount: 7, reuse: true })]) });
+  const made = gatedRail(app);
+  app.wallet.withdrawals.addressUsed = async () => true;
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.match(app.host.textContent, /You already withdrew to this address/);
+    assert.equal(app.button("Slide to withdraw"), undefined);
+    assert.deepEqual(made, []);
+    await app.click("Use anyway");
+    await app.click("Continue");
+    assert.equal(app.host.querySelector("output[data-current-amount]")?.textContent, "7", "the amount filled in is kept");
+  } finally { await app.close(); }
+});
+
+test("real App: a withdrawal whose outcome is unknown is not filled in again", async () => {
+  const app = await gatedHarness({ controlSendTransition: true });
+  gatedRail(app);
+  app.wallet.withdrawals.withdraw = async () => { throw Object.assign(new Error("payment storage could not be confirmed"), { reviewPayment: true }); };
+  try {
+    await capturingTabs(async () => {
+      await app.activate("wallet-a"); await app.emit();
+      await toPostStep(app, "7");
+      await app.click("Post on X");
+      assert.ok(draftOf(app));
+      await app.fill("Link to your post", POST_LINK);
+      await app.click("Unlock withdrawals");
+      await app.finishSendTransition();
+      await app.settle(() => {});
+      assert.match(app.host.textContent, /Check Activity before withdrawing again/);
+      assert.equal(draftOf(app), null, "it may have gone: not offered again");
+    });
+  } finally { await app.close(); }
+});
+
+test("real App: closing a Send that did not keep the withdrawal leaves another tab's", async () => {
+  const app = await gatedHarness();
+  gatedRail(app);
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await app.click("Send");
+    await app.payTo("bitcoin-destination");
+    // Another tab leaves its withdrawal at the post step meanwhile.
+    app.stored.set(...draftEntry({ to: "bitcoin-destination", amount: 3 }));
+    await app.click("Close Send");
+    await app.settle(() => {});
+    await app.click("Close Send");
+    await app.settle(() => {});
+    assert.equal(draftOf(app)?.amount, 3, "the other tab's stays");
+  } finally { await app.close(); }
+});
+
+test("real App: a withdrawal left at the post step is not offered by a reload while the wallet has it, and is kept again when refused", async () => {
+  const app = await gatedHarness({ controlSendTransition: true });
+  gatedRail(app);
+  let refuse;
+  app.wallet.withdrawals.withdraw = () => new Promise((_resolve, reject) => { refuse = () => reject(paymentFailure("Bridge unreachable")); });
+  try {
+    await capturingTabs(async () => {
+      await app.activate("wallet-a"); await app.emit();
+      await toPostStep(app, "7");
+      await app.click("Post on X");
+      await app.fill("Link to your post", POST_LINK);
+      await app.click("Unlock withdrawals");
+      await app.finishSendTransition();
+      // The wallet has it and has not answered: a reload now offers nothing.
+      const reloaded = await gatedHarness({ stored: new Map(app.stored) });
+      gatedRail(reloaded);
+      try {
+        await reloaded.activate("wallet-a"); await reloaded.emit();
+        assert.doesNotMatch(reloaded.host.textContent, LEAVING, "nothing filled in");
+      } finally { await reloaded.close(); }
+      // Refused, making nothing: kept again, to try after a reload.
+      await app.settle(() => refuse());
+      await app.settle(() => {});
+      assert.match(app.host.textContent, /Bridge unreachable/);
+      assert.deepEqual([draftOf(app)?.to, draftOf(app)?.amount], ["bitcoin-destination", 7], "kept again");
+    });
+  } finally { await app.close(); }
+});
+
+test("real App: a refused withdrawal leaves a waiting withdrawal's kept Unlock alone", async () => {
+  const app = await gatedHarness({ controlSendTransition: true });
+  gatedRail(app);
+  app.wallet.withdrawals.withdraw = async () => { throw paymentFailure("Bridge unreachable"); };
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    await toPostStep(app, "7");
+    // Another tab left a waiting withdrawal's Unlock for X.
+    app.stored.set(...draftEntry({ unlock: 41 }));
+    await app.fill("Link to your post", POST_LINK);
+    await app.click("Unlock withdrawals");
+    await app.finishSendTransition();
+    await app.settle(() => {});
+    assert.match(app.host.textContent, /Bridge unreachable/);
+    assert.deepEqual([draftOf(app)?.unlock, draftOf(app)?.to], [41, undefined], "the Unlock is kept, not replaced");
+  } finally { await app.close(); }
+});
+
+test("real App: a refused withdrawal does not write over a prefill kept while the wallet had it", async () => {
+  const app = await gatedHarness({ controlSendTransition: true });
+  gatedRail(app);
+  let refuse;
+  app.wallet.withdrawals.withdraw = () => new Promise((_resolve, reject) => { refuse = () => reject(paymentFailure("Bridge unreachable")); });
+  try {
+    await capturingTabs(async () => {
+      await app.activate("wallet-a"); await app.emit();
+      await toPostStep(app, "7");
+      await app.click("Post on X");
+      await app.fill("Link to your post", POST_LINK);
+      await app.click("Unlock withdrawals");
+      await app.finishSendTransition();
+      // Another tab leaves a withdrawal of its own at the post step.
+      app.stored.set(...draftEntry({ to: "bitcoin-destination", amount: 3 }));
+      await app.settle(() => refuse());
+      await app.settle(() => {});
+      assert.match(app.host.textContent, /Bridge unreachable/);
+      assert.equal(draftOf(app)?.amount, 3, "the newer one stays");
+    });
+  } finally { await app.close(); }
+});
+
+test("real App: a withdrawal whose bridge cannot be reached keeps its destination and amount for Try again", async () => {
+  const app = await gatedHarness({ controlSendTransition: true, stored: new Map([draftEntry({ to: "bitcoin-destination", amount: 7 })]) });
+  const made = gatedRail(app);
+  const status = app.wallet.withdrawals.status;
+  let down = true;
+  app.wallet.withdrawals.status = async (...args) => { if (down) throw new Error("Bridge unreachable"); return status(...args); };
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.match(app.host.textContent, /Bridge unreachable/);
+    assert.ok(draftOf(app), "kept");
+    down = false;
+    await app.click("Try again");
+    await app.settle(() => {});
+    assert.equal(app.host.querySelector("output[data-current-amount]")?.textContent, "7", "the same amount");
+    await app.click("Slide to withdraw");
+    await app.fill("Link to your post", POST_LINK);
+    await app.click("Unlock withdrawals");
+    await app.finishSendTransition();
+    assert.deepEqual(made, [["bitcoin-destination", 7, "token-1", false]]);
+    assert.equal(draftOf(app), null);
+  } finally { await app.close(); }
+});
+
+test("real App: a withdrawal whose draft storage would not keep goes out as any other", async () => {
+  const app = await gatedHarness({ controlSendTransition: true });
+  const made = gatedRail(app);
+  const set = app.stored.set.bind(app.stored);
+  app.stored.set = (key, value) => {
+    if (key.startsWith("glass_withdrawal_draft")) throw new DOMException("Storage write blocked", "QuotaExceededError");
+    return set(key, value);
+  };
+  try {
+    await capturingTabs(async (opened) => {
+      await app.activate("wallet-a"); await app.emit();
+      await toPostStep(app, "7");
+      await app.click("Post on X");
+      assert.equal(opened.length, 1, "X opens all the same");
+      assert.equal(draftOf(app), null, "nothing kept");
+      await app.fill("Link to your post", POST_LINK);
+      await app.click("Unlock withdrawals");
+      await app.finishSendTransition();
+      assert.deepEqual(made, [["bitcoin-destination", 7, "token-1", false]]);
+    });
+  } finally { await app.close(); }
+});
+
+test("real App: a waiting withdrawal's Unlock left for X opens again in Activity after a reload", async () => {
+  const app = await gatedHarness({ stored: new Map([draftEntry({ unlock: 41 })]) });
+  gatedRail(app);
+  const asked = [];
+  const status = app.wallet.withdrawals.status;
+  app.wallet.withdrawals.status = async (...args) => { asked.push(args.at(-1)); return status(...args); };
+  try {
+    await capturingTabs(async () => {
+      await app.activate("wallet-a"); await app.emit();
+      assert.match(app.host.textContent, POST_STEP, "Activity's Unlock opens");
+      assert.match(app.host.textContent, /Your waiting withdrawal is claimed/);
+      assert.ok(asked.includes(41), "asked of the bridge the waiting withdrawal was made for");
+      await app.click("Post on X");
+      assert.equal(draftOf(app).unlock, 41);
+      await app.click("Close");
+      await app.settle(() => {});
+      assert.doesNotMatch(app.host.textContent, POST_STEP);
+      assert.equal(draftOf(app), null, "closed, it is not kept");
+    });
+  } finally { await app.close(); }
+});
+
+test("real App: an expired withdrawal is not filled in, and reading it never removes a fresh one", async () => {
+  const [key, expired] = draftEntry({ to: "bitcoin-destination", amount: 7 }, { at: Date.now() - 25 * 60 * 60 * 1000 });
+  const stored = new Map([[key, expired]]);
+  // The moment it is read, another tab keeps a fresh one.
+  const get = stored.get.bind(stored);
+  let renewed = false;
+  stored.get = (k) => {
+    const value = get(k);
+    if (k === key && value === expired && !renewed) {
+      renewed = true;
+      stored.set(...draftEntry({ to: "bitcoin-destination", amount: 3 }));
+    }
+    return value;
+  };
+  const app = await gatedHarness({ stored });
+  gatedRail(app);
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.ok(renewed, "the expired one was read");
+    assert.doesNotMatch(app.host.textContent, LEAVING, "not filled in");
+    assert.equal(JSON.parse(get(key)).amount, 3, "the fresh one stays");
+  } finally { await app.close(); }
+});
+
 // A bridge whose status lacks the Lightning payout service offers no new
 // withdrawal, but Activity still claims the ones already made.
 test("real App: withdrawals already made are claimed while Withdraw is not offered", async () => {
@@ -1653,7 +1993,7 @@ test("real App: a late refusal of a used address returns Send to the address cho
     assert.equal(Boolean(app.button("Slide to withdraw")), false, "the pad is left: sliding again would be refused again");
     assert.ok(app.button("Use a new address"));
     await app.click("Use anyway");
-    await app.amountKey("2");
+    assert.equal(app.host.querySelector("output[data-current-amount]")?.textContent, "2", "the amount chosen is kept");
     await app.click("Slide to withdraw");
     await app.finishSendTransition();
     assert.deepEqual(calls.map(args => args[3]), [false, true]);
