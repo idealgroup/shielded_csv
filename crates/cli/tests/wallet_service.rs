@@ -5954,6 +5954,80 @@ async fn contact_fixture() -> (Nodes, Arc<CourierStore>, std::path::PathBuf, Net
     (nodes, courier, dir, network)
 }
 
+/// A payment a contact told its payee about names that contact in the
+/// payee's history, kept with the coin: for a coin kept pending and credited
+/// once its sigil lands, and after a reload. An untold payment, and one from
+/// someone who is no contact, name nobody.
+#[tokio::test]
+async fn a_told_payment_names_its_payer_once_credited_and_after_a_reload() {
+    let (mut nodes, _courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let mut carol = fresh_wallet(&network).await;
+    alice.mint(Value(10)).await.unwrap();
+    carol.mint(Value(10)).await.unwrap();
+    let (alices_id, bobs_id) = befriend(&mut alice, &mut bob).await;
+    let to = alice.contact_card(alices_id).unwrap();
+    // Told, and taken pending: credited only once the sigil lands.
+    alice
+        .pay(vec![tell(&to, Some(3))], Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!((receipts.pending, receipts.received.len()), (1, 0));
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    let receipts = bob.receive(Origin::Courier).await.unwrap();
+    let [received] = &receipts.received[..] else {
+        panic!("the told coin, credited");
+    };
+    assert_eq!(received.from, Some(bobs_id));
+    // Untold, to the same card; and anonymous, from Carol, who is no
+    // contact, to Bob's public card.
+    alice
+        .pay(
+            vec![recipient(&to, Some(2), None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    let public = bob.public_card().await.unwrap();
+    carol
+        .pay(
+            vec![recipient(&public, Some(1), None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    nodes.flush_and_scan().await;
+    alice.ratchet().await.unwrap();
+    carol.ratchet().await.unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    let payers = |bob: &WalletService| {
+        let mut payers: Vec<_> = bob
+            .history()
+            .iter()
+            .filter(|t| t.direction == Direction::Received)
+            .map(|t| (t.amount.0, bob.payer(t).map(|c| c.id)))
+            .collect();
+        payers.sort();
+        payers
+    };
+    assert_eq!(
+        payers(&bob),
+        [(1, None), (2, None), (3, Some(bobs_id))],
+        "only the told payment names its payer"
+    );
+    let reloaded = open_saved_wallet(network.clone(), &bob.wallet().to_keyfile()).await;
+    assert_eq!(payers(&reloaded), payers(&bob), "kept with the coin");
+    // Once the contact is removed, nobody is named.
+    bob.remove_contact(bobs_id).await.unwrap();
+    assert!(payers(&bob).iter().all(|(_, payer)| payer.is_none()));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A contact is introduced through a public card and accepted, asks the
 /// other to pay, and is paid, the payer telling who paid.
 #[tokio::test]

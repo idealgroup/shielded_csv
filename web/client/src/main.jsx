@@ -8570,16 +8570,18 @@ export function App() {
     const who = keptAtMailbox(mailbox);
     return who === "faucet" ? "Faucet" : who?.startsWith(LABEL_PREFIX) ? who.slice(LABEL_PREFIX.length) : undefined;
   };
-  // Whom a transfer paid or came to. A received coin pays one of this
-  // wallet's addresses, whose card or request says which contact it was
-  // given to. A sent payment names the contact the wallet recorded it went
+  // Whom a transfer paid or came to. A received coin names the contact
+  // that told this wallet it paid (`payer`, the wallet's: the handoff was
+  // authenticated under that contact's card key), else it pays one of this
+  // wallet's addresses, whose request says which contact it was given to.
+  // A sent payment names the contact the wallet recorded it went
   // to when it paid (`payee`; or the contact whose card its mailbox is),
   // never one a later request to its mailbox names, else a name given to
   // the mailbox its handoff went to; never by its address, which anyone can
   // pair with a mailbox of their own.
   const payeeOfTransfer = (tx) => tx.direction === "OUTGOING"
     ? tx.payee ?? (tx.recipientMailbox ? keptAtMailbox(tx.recipientMailbox) : undefined)
-    : payeeOf(tx.counterparty);
+    : tx.payer ?? payeeOf(tx.counterparty);
   const nameOfTransfer = (tx) => {
     const who = payeeOfTransfer(tx);
     return who === "faucet" ? "Faucet" : typeof who === "string" && who.startsWith(LABEL_PREFIX) ? who.slice(LABEL_PREFIX.length) : book.contacts.find((c) => c.id === who)?.name;
@@ -8774,7 +8776,7 @@ export function App() {
   const live = useRef({});
   // What Request shows: only its code ends when it is paid.
   const requestView = useRef({ view: "pad", mode: "qr" });
-  live.current = { tab, nameOf: (address) => nameOfTransfer({ direction: "INCOMING", counterparty: address }), requestView };
+  live.current = { tab, nameOf: (tx) => nameOfTransfer({ ...tx, direction: "INCOMING" }), requestView };
   // A payment that came in while the user was elsewhere than Activity.
   const [notice, setNotice] = useState(null);
   // The list cards on show, each of which takes the notice in as its first row.

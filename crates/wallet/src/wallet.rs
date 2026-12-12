@@ -311,7 +311,9 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // Format 49 keeps the requests introductions carried that the wallet paid,
 // once each introduction is dismissed as settled: the introducer's card
 // mailbox, the signed request, and when it was first posted and paid
-// ([`crate::contacts::PaidIntroduced`]).
+// ([`crate::contacts::PaidIntroduced`]), the payment that paid each signed
+// request, and the contact whose card key authenticated each coin's handoff
+// ([`crate::contacts::Contacts::payer`]).
 // Format 41 adds the keyfile's instance ([`Wallet::instance`]), which a
 // restore or an import makes afresh, so a copy put in place of another of the
 // same seed is told apart from it, and the requests dismissed with an
@@ -4268,7 +4270,9 @@ impl Wallet {
     /// Open formats 47 and 48 as well as the current keyfile format,
     /// exclusively for a faucet whose wallet is named by the network's
     /// genesis deposit. Format 48 adds contact removal bookkeeping, and
-    /// format 49 the paid introduced requests, neither changing wallet
+    /// format 49 the paid introduced requests and the contacts who told this
+    /// wallet they paid a coin (all in [`Contacts`]; history's layout is
+    /// unchanged since format 48), neither changing wallet
     /// identity, proofs or signed payments. The next state save uses the
     /// current format.
     pub(crate) fn from_faucet_keyfile(bytes: &[u8]) -> Result<Self, WalletError> {
@@ -6521,8 +6525,8 @@ mod tests {
                 ))
             ),
             (
-                3996,
-                "774085c4687b5060e7b32888b9fcee8b088e8a18e6ca3ba917e208057bf05486".to_string()
+                3997,
+                "87a98eba1a2252be87226a4ab5900e2f66e373adc7f71c18acd7c6eaf4c2b6b3".to_string()
             )
         );
     }

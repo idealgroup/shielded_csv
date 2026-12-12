@@ -834,6 +834,12 @@ struct TransferView {
     /// a request, a contact's or one a contact passed on, whomever `payee`
     /// names, and outside `history`.
     pay_again_to: Option<u32>,
+    /// In `history`, for a received coin a contact told this wallet it paid
+    /// (its handoff authenticated under that contact's card key, credited at
+    /// once or kept pending and credited later), that contact's id while it
+    /// is a contact (`payer`); `null` for an anonymous or untold coin, a
+    /// sent payment, and outside `history`.
+    payer: Option<u32>,
     /// For a withdrawal: the script paid and where its claim stands, as
     /// the wallet last recorded it.
     withdrawal: Option<WithdrawalView>,
@@ -930,6 +936,7 @@ impl From<&Transfer> for TransferView {
             payer_card: t.payer_card.as_ref().and_then(|c| c.0.encode().ok()),
             payee: t.payee,
             pay_again_to: None,
+            payer: None,
             withdrawal: None,
             lightning: None,
             tip: t.tip.clone(),
@@ -1729,6 +1736,7 @@ impl GlassWallet {
                     .and_then(|card| card.0.encode().ok()),
                 payee: service.payee(t).map(|contact| contact.id),
                 pay_again_to: service.pay_again_to(t).map(|contact| contact.id),
+                payer: service.payer(t).map(|contact| contact.id),
                 withdrawal: service.wallet().withdrawal(t.id).map(|w| WithdrawalView {
                     address: address_of_script(w.opening.onchain_script(), l1),
                     ..WithdrawalView::from(w)

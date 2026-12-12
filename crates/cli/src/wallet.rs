@@ -1723,6 +1723,10 @@ fn history(wallet: &WalletService) {
         if let Some(contact) = wallet.payee(t) {
             println!("{:>3}  to contact {} ({})", "", contact.name, contact.id);
         }
+        // The contact whose card key authenticated the coin's handoff.
+        if let Some(contact) = wallet.payer(t) {
+            println!("{:>3}  from contact {} ({})", "", contact.name, contact.id);
+        }
         if let Some(Ok(card)) = t.payer_card.as_ref().map(|c| c.0.encode()) {
             println!("{:>3}  payer's card {card}", "");
         }

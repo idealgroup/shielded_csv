@@ -2142,8 +2142,15 @@ current or earlier, whose current card a front end pays again, and nobody for a
 payment of a request, a contact's own or a stranger's invoice a contact passed
 on, whomever it is named for. A card is shared with the payment (above) unless an accepted
 contact is among those the recipient belongs to.
-A handoff credited at once reports the contact (`Received::from`); one kept pending
-and credited later does not yet. A signed request can still be posted again by
+A handoff the payer's card key authenticated names its payer for good: as the
+handoff is taken, the wallet notes that contact against the coin's identifier
+(`Contacts::payer`, kept in the keyfile and the backup), and takes the note back
+if the handoff is refused. So a coin credited at once and one kept pending and
+credited once its sigil lands are named alike, in `Received::from` and, after any
+reload, by `payer(transfer)`: the contact whose card key authenticated the coin's
+handoff while it is a contact, and nobody for an untold or anonymous coin, one
+handed over by file or link, or once that contact is removed. `glass wallet
+history` prints it (`from contact <name> (<id>)`). A signed request can still be posted again by
 anyone who has it, which its record, or the tombstone a dropped one leaves, handles
 once the wallet has dealt with it.
 Listing a request or introduction changes no account state, so they are listed while
@@ -2167,7 +2174,8 @@ see **Names**), `dismiss_request(hash)`, `sent_requests` and
 `{ contact, name }`, or `null`) and `attribution(request)` (the contact a
 payment to it tells who paid, `{ contact, name }`, or `null`; see **Names**),
 `history` (each sent payment's `payee`, the contact `payee(transfer)` names, and
-`pay_again_to`, the contact `pay_again_to(transfer)` names, or `null`),
+`pay_again_to`, the contact `pay_again_to(transfer)` names, or `null`, and each
+received coin's `payer`, the contact `payer(transfer)` names, or `null`),
 `set_contacts_courier(id, courier)`, `new_contact_card(id)`, and `pay` with
 `tell_sender`, `disclosure` (`{ tell, attach }`, `Recipient::expect`; a refusal
 carries `disclosureChanged` and `disclosureIndex`) and `require_unpaid` (a refusal
@@ -4133,8 +4141,8 @@ statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
 format 49, which keeps the requests introductions carried that it paid once
-their introduction is dismissed as settled, and the payment that paid each
-signed request, on
+their introduction is dismissed as settled, the payment that paid each
+signed request, and the contact who told it it paid each coin, on
 format 48, which records the contacts removed (see Removing a contact), on
 format 47, which records each received coin's kind (`Received`), on
 format 46, which keeps with each withdrawal the address and key of the bridge
@@ -5376,8 +5384,9 @@ refusal, and the earlier payment may still arrive.
 
 Wallet keyfile and backup format 49 keeps the requests introductions carried
 that the wallet paid, recorded as each introduction is dismissed as settled,
-and the history id of the payment that paid each signed request (see
-Contacts). Ordinary wallet opens and encrypted backup restores refuse
+the history id of the payment that paid each signed request, and, by coin
+identifier, the contact whose card key authenticated each coin's handoff
+(see Contacts). Its history entries keep format 48's layout. Ordinary wallet opens and encrypted backup restores refuse
 format 48; the faucet's address check and genesis-backed startup read it, as
 they read format 47, to retain the wallet the existing network funded.
 

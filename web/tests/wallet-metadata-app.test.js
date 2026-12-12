@@ -5827,6 +5827,43 @@ test("real App: Sent and Received offer a type filter with rows, and the search 
   } finally { await app.close(); }
 });
 
+// A payment a contact told this wallet it made (`payer`, the wallet's) reads
+// Received from that contact, on Home and in Activity, is under Contacts and
+// found by the contact's name; an untold one, and one whose payer is no
+// longer a contact, read Received (web/README.md, Activity).
+test("real App: a told payment reads Received from its payer, under Contacts and by search", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice];
+  const at = (day) => `2026-11-${day}T00:00:00.000Z`;
+  const transfers = [
+    { id: "1", coin: "a", direction: "INCOMING", status: "COMPLETED", amount: 4, counterparty: "mine-1", payer: alice.id, memo: "TOLD", created: at(20) },
+    { id: "2", coin: "b", direction: "INCOMING", status: "COMPLETED", amount: 3, counterparty: "mine-2", payer: null, memo: "UNTOLD", created: at(19) },
+    { id: "3", coin: "c", direction: "INCOMING", status: "COMPLETED", amount: 2, counterparty: "mine-3", payer: 7, memo: "REMOVED", created: at(18) },
+  ];
+  app.wallet.getHistory = async () => ({ transfers, requested: [], contacts: app.book.contacts, introductions: [], publicationFailure: null });
+  const rows = () => [...app.host.querySelectorAll("li")].map(row => row.textContent);
+  const row = (memo) => rows().find(text => text.includes(memo));
+  try {
+    await app.activate("wallet-a"); await app.emit();
+    assert.match(app.host.textContent, /Received from Alice/, "Home's recent list names the payer");
+    await app.click("Activity");
+    assert.match(row("TOLD"), /Received from Alice/);
+    assert.doesNotMatch(row("UNTOLD"), /from/);
+    assert.doesNotMatch(row("REMOVED"), /from/, "a payer no longer a contact is named nowhere");
+    await filterActivity(app, "Received");
+    await chooseType(app, "Contacts");
+    await closeTypes(app);
+    assert.equal(rows().length, 1);
+    assert.match(rows()[0], /TOLD/, "under Contacts");
+    await chooseType(app, "Contacts");
+    await closeTypes(app);
+    await app.click("Search activity");
+    await app.fill("Search activity", "alice");
+    assert.equal(rows().length, 1);
+    assert.match(rows()[0], /TOLD/, "found by its payer's name");
+  } finally { await app.close(); }
+});
+
 test("real App: a paid request stays listed beside its payment, under Sent or Received, and Requests lists both", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   app.book.contacts = [alice];

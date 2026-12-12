@@ -650,10 +650,17 @@ pub struct Contacts {
     /// request this wallet paid from one it dismissed, whose tombstones are
     /// alike ([`Self::request_payments`]).
     paid_requests: Vec<(Digest, u64)>,
+    /// The coins handed to this wallet in a handoff its payer's card key
+    /// authenticated, by coin identifier, each with that contact: who told
+    /// it who paid ([`Self::payer`]). Noted as the handoff is taken, so a
+    /// coin kept pending and credited later is named too. At most one per
+    /// coin received, so it grows no faster than history.
+    payers: Vec<(Digest, ContactId)>,
 }
 
-/// Keyfile format 48, before paid introduced requests were recorded. Bincode
-/// encodes fields positionally, so the new field must be absent from the
+/// Keyfile format 48, before paid introduced requests, the payments to
+/// signed requests and the payers of told coins were recorded. Bincode
+/// encodes fields positionally, so the new fields must be absent from the
 /// decoder.
 #[derive(Deserialize)]
 pub(crate) struct Contacts48 {
@@ -684,6 +691,7 @@ impl From<Contacts48> for Contacts {
             removed: saved.removed,
             paid_introduced: Vec::new(),
             paid_requests: Vec::new(),
+            payers: Vec::new(),
         }
     }
 }
@@ -748,6 +756,7 @@ impl From<Contacts47> for Contacts {
             removed: Vec::new(),
             paid_introduced: Vec::new(),
             paid_requests: Vec::new(),
+            payers: Vec::new(),
         }
     }
 }
@@ -1318,6 +1327,34 @@ impl Contacts {
             .iter()
             .filter(move |(h, _)| *h == hash)
             .map(|(_, id)| *id)
+    }
+
+    /// The contact `from` told this wallet it paid the coin with identifier
+    /// `coin`: its card key authenticated the handoff. The first contact
+    /// noted for a coin stays. Whether this noted it.
+    pub(crate) fn note_payer(&mut self, coin: Digest, from: ContactId) -> bool {
+        if self.payer(&coin).is_some() {
+            return false;
+        }
+        self.payers.push((coin, from));
+        true
+    }
+
+    /// Take back what [`Self::note_payer`] noted for the coin `coin`, whose
+    /// handoff was then refused.
+    pub(crate) fn forget_payer(&mut self, coin: &Digest) {
+        self.payers.retain(|(c, _)| c != coin);
+    }
+
+    /// The contact that told this wallet it paid the coin with identifier
+    /// `coin` ([`Self::note_payer`]), if any: still a contact or since
+    /// removed (contact ids are never reused). `None` for a coin handed
+    /// over anonymously, by file or link, or by anyone who is no contact.
+    pub fn payer(&self, coin: &Digest) -> Option<ContactId> {
+        self.payers
+            .iter()
+            .find(|(c, _)| c == coin)
+            .map(|(_, from)| *from)
     }
 
     /// The payments from history id `from` on were unmade: they paid no

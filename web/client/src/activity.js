@@ -61,6 +61,10 @@ export function activityHistory({ history, receipt, incoming, requests, contacts
       // it paid, current or earlier. None for a payment of a request, whoever
       // `payee` names: a request says who asked, not whose mailbox it is.
       payAgainTo: t.pay_again_to ?? null,
+      // A received payment's payer as the wallet names it: the contact that
+      // told it it paid, its card key authenticating the handoff, while that
+      // one is a contact.
+      payer: t.payer ?? null,
       // A payment to the Lightning payout service: the Lightning payment it
       // is and where it stands.
       lightning: t.lightning ?? null,

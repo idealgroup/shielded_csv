@@ -786,8 +786,9 @@ pub struct Proven<P: AccountProver = Mock> {
 /// A coin credited.
 #[derive(Debug, Clone)]
 pub struct Received {
-    /// The contact whose card key authenticated the handoff, if it was
-    /// authenticated and credited at once.
+    /// The contact whose card key authenticated the coin's handoff, as the
+    /// wallet keeps it ([`Contacts::payer`](crate::contacts::Contacts::payer)):
+    /// also for a coin kept pending and credited later.
     pub from: Option<ContactId>,
     pub amount: Value,
     pub balance: Value,
@@ -2582,6 +2583,23 @@ impl<P: AccountProver> WalletService<P> {
                 .recipient_opening
                 .and_then(|opening| contacts.holding(opening.mailbox()))
         })
+    }
+
+    /// The contact who told this wallet it paid the received coin
+    /// `transfer`: its card key authenticated the handoff, which the wallet
+    /// noted for the coin as it took it, credited at once or kept pending
+    /// and credited later ([`Contacts::payer`](crate::contacts::Contacts::payer)).
+    /// `None` for a sent payment, for a coin handed over anonymously, by
+    /// file or link, or by anyone no contact, and once that contact is
+    /// removed.
+    pub fn payer(&self, transfer: &Transfer) -> Option<&Contact> {
+        if transfer.direction != Direction::Received {
+            return None;
+        }
+        let contacts = self.wallet.contacts();
+        contacts
+            .payer(&transfer.coin)
+            .and_then(|id| contacts.get(id))
     }
 
     /// The contact the sent payment `transfer` can be paid again to: the one
@@ -7868,21 +7886,17 @@ impl<P: AccountProver> WalletService<P> {
                 Ok(Taken::Kept)
             }
             (_, CourierMessage::NotedHandoff { handoff, note }) => {
-                let mut received = self
+                let noted = self.note_payer(handoff.coin(), sender);
+                let received = self
                     .take_handoff(handoff, at, entry.posted_at, Some(note))
-                    .await?;
-                if let Some(received) = &mut received {
-                    received.from = sender;
-                }
+                    .await;
+                let received = self.unless_refused(noted, received)?;
                 Ok(Taken::Done(received.map(Box::new)))
             }
             (_, CourierMessage::Handoff { handoff }) => {
-                let mut received = self
-                    .take_handoff(handoff, at, entry.posted_at, None)
-                    .await?;
-                if let Some(received) = &mut received {
-                    received.from = sender;
-                }
+                let noted = self.note_payer(handoff.coin(), sender);
+                let received = self.take_handoff(handoff, at, entry.posted_at, None).await;
+                let received = self.unless_refused(noted, received)?;
                 Ok(Taken::Done(received.map(Box::new)))
             }
             (None, CourierMessage::CardedHandoff { handoff, card, .. }) => {
@@ -9023,26 +9037,62 @@ impl<P: AccountProver> WalletService<P> {
         mailbox: Option<At>,
         sender: Option<ContactId>,
     ) -> Result<Receipts, Error> {
+        let noted = match &handoff {
+            Handoff::Pending(pending) => self.note_payer(&pending.coin.coin, sender),
+            Handoff::Proof(proof) => self.note_payer(&proof.coin, sender),
+            Handoff::Code(_) => None,
+        };
         if let Handoff::Pending(pending) = handoff {
-            let received =
-                self.keep_pending(*pending, None, mailbox, None)
-                    .await?
-                    .map(|mut received| {
-                        received.from = sender;
-                        received
-                    });
+            let received = self.keep_pending(*pending, None, mailbox, None).await;
+            let received = self.unless_refused(noted, received)?;
             let mut receipts = self.complete_incoming().await?;
             receipts.received.extend(received);
             receipts.pending = self.wallet.incoming().len();
             return Ok(receipts);
         }
-        let mut received = self.receive_handoff(handoff, mailbox, None, None).await?;
-        received.from = sender;
+        let received = self.receive_handoff(handoff, mailbox, None, None).await;
+        let received = self.unless_refused(noted, received)?;
         self.settle_paid_requests().await?;
         Ok(Receipts {
             received: vec![received],
             ..Receipts::default()
         })
+    }
+
+    /// Note that the contact `sender`, if any, told this wallet it paid
+    /// `coin`, not yet received, before its handoff is taken: whichever save
+    /// taking it makes then holds who paid it, also for a coin kept pending
+    /// and credited later ([`Contacts::payer`](crate::contacts::Contacts::payer)).
+    /// The coin's identifier, if this noted it, for [`Self::unless_refused`].
+    fn note_payer(
+        &mut self,
+        coin: &glass_core::claim::coin::Coin,
+        sender: Option<ContactId>,
+    ) -> Option<Digest> {
+        let from = sender?;
+        if self.wallet.has_received(&coin.id()) {
+            return None;
+        }
+        self.wallet
+            .contacts_mut()
+            .note_payer(coin.seed, from)
+            .then_some(coin.seed)
+    }
+
+    /// `taken`, the outcome of taking a handoff whose payer
+    /// [`Self::note_payer`] noted as `noted`: on an error, the note is taken
+    /// back, so a coin never received names no payer.
+    fn unless_refused<T>(
+        &mut self,
+        noted: Option<Digest>,
+        taken: Result<T, Error>,
+    ) -> Result<T, Error> {
+        if taken.is_err()
+            && let Some(coin) = noted
+        {
+            self.wallet.contacts_mut().forget_payer(&coin);
+        }
+        taken
     }
 
     async fn receive_handoff(
@@ -9135,7 +9185,7 @@ impl<P: AccountProver> WalletService<P> {
         }
         self.emit(Event::BalanceUpdate(self.wallet.balance()));
         Ok(Received {
-            from: None,
+            from: self.wallet.contacts().payer(&proof.coin.seed),
             amount,
             balance: self.wallet.balance(),
             ledger_state,
