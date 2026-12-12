@@ -55,6 +55,8 @@ Pushes to `main` that touch `docs/` publish the
 book to a public GitHub Pages site, https://spec.shieldedcsv.com/
 ([workflow](.github/workflows/book.yml)).
 Anything added to `SUMMARY.md` or linked from a page in it becomes public.
+A pull request that changes `docs/spec.md` must also update the revision date
+in its header; the workflow fails otherwise.
 
 | Change | Focused starting command | What to inspect |
 | --- | --- | --- |
