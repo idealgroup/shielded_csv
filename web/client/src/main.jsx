@@ -678,7 +678,10 @@ function historyLabel(tx, nameOf) {
   if (tx.status === "PENDING") return "Pending";
   if (tx.giftReturned) return "Gift returned";
   if (tx.giftClaimed) return "Gift claimed";
-  if (tx.ownRequest) return "Request paid";
+  // One of this wallet's own requests, paid: by whom where the wallet names
+  // the payer (`payer`: the contact that told it it paid), never by a name
+  // the request's address has here, nor by an attached card's holder.
+  if (tx.ownRequest) return tx.payer != null && recipient ? `Request paid by ${recipient}` : "Request paid";
   if (recipient) return tx.direction === "INCOMING" ? `Received from ${recipient}` : `Paid ${recipient}`;
   if (tx.direction === "INCOMING") return "Received";
   // A payment to nobody the wallet can name says the address it paid.
@@ -8572,7 +8575,8 @@ export function App() {
   };
   // Whom a transfer paid or came to. A received coin names the contact
   // that told this wallet it paid (`payer`, the wallet's: the handoff was
-  // authenticated under that contact's card key), else it pays one of this
+  // authenticated under that contact's card key; never the holder of a
+  // card the payer attached), else it pays one of this
   // wallet's addresses, whose request says which contact it was given to.
   // A sent payment names the contact the wallet recorded it went
   // to when it paid (`payee`; or the contact whose card its mailbox is),

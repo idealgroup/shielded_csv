@@ -6028,6 +6028,107 @@ async fn a_told_payment_names_its_payer_once_credited_and_after_a_reload() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Only a told payment names its payer. An attached card shows who
+/// delivered that copy of the handoff, not who spent the coin: anyone
+/// holding the handoff can post it again with a card of their own. So a
+/// payment that carried a card names nobody, even once the payee adds the
+/// card's holder; a told handoff posted again with another card keeps its
+/// told payer; and once that contact is removed, nobody is named.
+#[tokio::test]
+async fn an_attached_card_never_names_a_payer() {
+    let (mut nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let carol = fresh_wallet(&network).await;
+    let mut dave = fresh_wallet(&network).await;
+    alice.mint(Value(10)).await.unwrap();
+    dave.mint(Value(10)).await.unwrap();
+    let hrp = Chain::Local.hrp();
+    let received = |bob: &WalletService, amount: u64| {
+        bob.history()
+            .iter()
+            .find(|t| t.direction == Direction::Received && t.amount == Value(amount))
+            .cloned()
+            .unwrap()
+    };
+    let payer = |bob: &WalletService, amount: u64| {
+        bob.payer(&received(bob, amount)).map(|contact| contact.id)
+    };
+
+    // Dave, no contact, pays Bob's request with his card attached: the card
+    // is kept to add Dave from, and names nobody, before or after.
+    dave.set_share_card(true).await.unwrap();
+    let request = bob.new_request(Some(Value(4)), None).await.unwrap();
+    let paid = dave
+        .pay(
+            vec![recipient(&request, None, None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    settle(&mut nodes, &mut dave, &network, paid.ids[0]).await;
+    bob.receive(Origin::Courier).await.unwrap();
+    let attached = bob.payer_card(received(&bob, 4).id).unwrap();
+    assert_eq!(payer(&bob, 4), None);
+    let daves = bob.add_contact("dave".into(), &attached).await.unwrap();
+    assert_eq!(payer(&bob, 4), None, "the card's holder is not the payer");
+    let reloaded = open_saved_wallet(network.clone(), &bob.wallet().to_keyfile()).await;
+    assert_eq!(payer(&reloaded, 4), None, "nor after a reload");
+
+    // Alice, a contact, tells Bob she paid; the same coin then comes again,
+    // posted by Carol with her own card, which Bob adds Carol from. Alice
+    // stays the payer.
+    let (alices_id, bobs_id) = befriend(&mut alice, &mut bob).await;
+    let to = alice.contact_card(alices_id).unwrap();
+    let paid = alice
+        .pay(vec![tell(&to, Some(3))], Duration::ZERO, |_| async {})
+        .await
+        .unwrap();
+    settle(&mut nodes, &mut alice, &network, paid.ids[0]).await;
+    let key = bob
+        .wallet()
+        .mailbox_key(bob.wallet().index_of_mailbox(to.mailbox()).unwrap());
+    let handoff = envelopes(&courier, &to.mailbox())
+        .iter()
+        .find_map(|envelope| {
+            match glass_wallet::message::open_message(hrp, &to.opening, &key, None, envelope) {
+                Some(CourierMessage::AttributedHandoff { handoff, .. }) => Some(handoff),
+                _ => None,
+            }
+        })
+        .expect("the told handoff");
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(payer(&bob, 3), Some(bobs_id));
+    let card = card_at(&carol, 0);
+    let carded = glass_wallet::message::seal_message(
+        hrp,
+        &to.opening,
+        Some(&carol.wallet().mailbox_key(0)),
+        &CourierMessage::CardedHandoff {
+            handoff,
+            card: Box::new(card.clone()),
+            attribution: Vec::new(),
+        },
+    )
+    .unwrap();
+    courier.post(&to.mailbox(), &carded, unix_now()).unwrap();
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(
+        bob.payer_card(received(&bob, 3).id).unwrap().mailbox(),
+        card.mailbox()
+    );
+    let carols = bob.add_contact("carol".into(), &card).await.unwrap();
+    assert_eq!(payer(&bob, 3), Some(bobs_id), "the told payer stays");
+
+    // With the told contact removed, nobody is named: not Carol, whose card
+    // came with a copy she posted.
+    bob.remove_contact(bobs_id).await.unwrap();
+    assert_eq!(payer(&bob, 3), None);
+    assert!(bob.contact(carols).is_ok() && bob.contact(daves).is_ok());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A contact is introduced through a public card and accepted, asks the
 /// other to pay, and is paid, the payer telling who paid.
 #[tokio::test]

@@ -1707,6 +1707,8 @@ wallet's own, is saved with the received transfer (`Transfer::payer_card`, also 
 a later handoff of a coin already credited), and `payer_card(transfer)` returns it.
 The browser's `history` leaves it out (`payer_card: null`) once a contact holds that
 card, current or earlier, so the app offers to add only a payer it does not know.
+The card is offered to add as a contact, never to name the payer: `payer(transfer)`
+does not name the contact holding it (**Names**).
 `add_contact(name, card)` takes it as it takes any public card: the payer's address
 behind it takes introductions like a public card (`Contacts::shared`), so asking the
 new contact reaches the payer as an introduction with the request, to accept or
@@ -2149,7 +2151,13 @@ if the handoff is refused. So a coin credited at once and one kept pending and
 credited once its sigil lands are named alike, in `Received::from` and, after any
 reload, by `payer(transfer)`: the contact whose card key authenticated the coin's
 handoff while it is a contact, and nobody for an untold or anonymous coin, one
-handed over by file or link, or once that contact is removed. `glass wallet
+handed over by file or link, or once that contact is removed. Only a told payment
+names its payer. A card attached to the coin (`Transfer::payer_card`) names
+nobody, even once the payee adds its holder as a contact: its attribution shows
+that the card's holder delivered this copy of the handoff, not that it spent the
+coin, since anyone holding the handoff can post it again with a card of their
+own, and a coin credited with no card takes the first card a later copy brings.
+The card is offered to add as a contact (`add_contact`), nothing more. `glass wallet
 history` prints it (`from contact <name> (<id>)`). A signed request can still be posted again by
 anyone who has it, which its record, or the tombstone a dropped one leaves, handles
 once the wallet has dealt with it.
