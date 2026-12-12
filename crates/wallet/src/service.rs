@@ -2591,7 +2591,10 @@ impl<P: AccountProver> WalletService<P> {
     /// and credited later ([`Contacts::payer`](crate::contacts::Contacts::payer)).
     /// `None` for a sent payment, for a coin handed over anonymously, by
     /// file or link, or by anyone no contact, and once that contact is
-    /// removed.
+    /// removed. Never the holder of a card attached to the coin
+    /// ([`Transfer::payer_card`]): that card shows who delivered this copy
+    /// of the handoff, not who spent the coin, since anyone holding the
+    /// handoff can send it again with a card of their own.
     pub fn payer(&self, transfer: &Transfer) -> Option<&Contact> {
         if transfer.direction != Direction::Received {
             return None;
