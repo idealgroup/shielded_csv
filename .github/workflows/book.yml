@@ -3,9 +3,17 @@
 # output is world-readable; the prune step removes source files that are not
 # meant for the site.
 #
-# Pull requests that touch docs/ build and check the book without deploying.
+# Pull requests that touch docs/ build and check the book without deploying,
+# and fail if they change docs/spec.md without changing its revision date.
 #
-# Repository setting it needs: Settings → Pages → Source "GitHub Actions".
+# The book is served at https://spec.shieldedcsv.com/ (docs/book.toml's
+# site-url is "/"); the old https://ideal.group/shielded_csv/ address
+# redirects there. Setup it needs:
+# - Settings → Pages → Source "GitHub Actions".
+# - Settings → Pages → Custom domain `spec.shieldedcsv.com`, with "Enforce
+#   HTTPS" on. With an Actions source the domain lives in this setting; a
+#   CNAME file in the artifact is not used.
+# - DNS: `spec.shieldedcsv.com CNAME idealgroup.github.io`.
 name: Book
 
 on:
@@ -24,6 +32,42 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          # The spec date check diffs against the base branch's merge base.
+          fetch-depth: 0
+
+      # A pull request that changes the spec must also change the revision
+      # date in its header, so the published book says which revision it is.
+      - name: Check that a spec change updates its revision date
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          base=$(git merge-base "origin/$BASE_REF" HEAD)
+          if git diff --quiet "$base" HEAD -- docs/spec.md; then
+            echo "docs/spec.md is unchanged."
+            exit 0
+          fi
+          # The revision date: within the first 10 lines, a line wrapped in *...*
+          # that ends in a date such as "27 Nov 2026" or "9 December 2026".
+          date_of() {
+            sed -n '1,10p' | sed -nE \
+              's/^\*.*[^0-9]([0-9]{1,2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]* [0-9]{4})\*[[:space:]]*$/\1/p' |
+              sed -n '1p'
+          }
+          head_date=$(git show HEAD:docs/spec.md | date_of)
+          if [ -z "$head_date" ]; then
+            echo "::error file=docs/spec.md::No revision date found: the first 10 lines need a line like *Last revised: 1 Dec 2026*."
+            exit 1
+          fi
+          base_date=$(git show "$base:docs/spec.md" 2>/dev/null | date_of || true)
+          if [ "$head_date" = "$base_date" ]; then
+            echo "::error file=docs/spec.md::This change edits the spec but keeps its revision date ($head_date). Update the date line in the spec header."
+            exit 1
+          fi
+          echo "Revision date: ${base_date:-none} -> $head_date"
+
       - uses: taiki-e/install-action@v2
         with:
           tool: mdbook@0.5.3,mdbook-katex@0.10.0,mdbook-tikz@0.2.8

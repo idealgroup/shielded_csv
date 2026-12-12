@@ -52,8 +52,11 @@ The sigils figure is TikZ in a `$$...$$` block, rendered to inline SVG by `mdboo
 figure that fails to compile shows its error on the page, and the workflow
 fails. The ledger figure is a PNG in `docs/spec/`.
 Pushes to `main` that touch `docs/` publish the
-book to a public GitHub Pages site ([workflow](.github/workflows/book.yml)).
+book to a public GitHub Pages site, https://spec.shieldedcsv.com/
+([workflow](.github/workflows/book.yml)).
 Anything added to `SUMMARY.md` or linked from a page in it becomes public.
+A pull request that changes `docs/spec.md` must also update the revision date
+in its header; the workflow fails otherwise.
 
 | Change | Focused starting command | What to inspect |
 | --- | --- | --- |
