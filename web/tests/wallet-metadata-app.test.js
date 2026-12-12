@@ -5906,6 +5906,101 @@ test("real App: a paid request of this wallet's own reads Request paid by its to
   } finally { await app.close(); }
 });
 
+// Saving a contact from a payment's Add as contact shows the Contacts tab's
+// list; × on the form instead returns to Activity (web/README.md).
+test("real App: a contact saved from Add as contact lands on Contacts, and × returns to Activity", async () => {
+  for (const save of [true, false]) {
+    const app = await harness({ initiallyActive: "wallet-a" });
+    const payment = { id: "7", coin: "c".repeat(64), direction: "INCOMING", status: "COMPLETED", counterparty: "mine", amount: 5, created: "2026-01-03T00:00:00.000Z", payerCard: "tscsv1payer" };
+    app.wallet.getHistory = async () => ({ transfers: [payment], requested: [], contacts: app.book.contacts, introductions: [], publicationFailure: null });
+    try {
+      await app.activate("wallet-a");
+      await app.click("Activity");
+      await app.expand("Received");
+      await app.click("Add as contact");
+      if (save) {
+        await app.fill("Name", "Payer");
+        await app.click("Add");
+        await app.settle(() => {});
+        assert.equal(app.host.querySelector("h1").textContent, "Contacts", "on the Contacts tab");
+        assert.match(app.host.textContent, /Your contacts/, "its list");
+        assert.match(app.host.textContent, /Payer/, "with the contact saved");
+        assert.equal(app.host.querySelector('input[aria-label="Name"]'), null, "the form is closed");
+      } else {
+        await app.click("Close contact details");
+        assert.equal(app.contactCalls.find(c => c.name === "add"), undefined, "nothing saved");
+        assert.equal(app.host.querySelector("h1").textContent, "Activity", "back on Activity");
+        assert.ok(app.button("Search activity"), "its history");
+      }
+    } finally { await app.close(); }
+  }
+});
+
+// From Home's recent list, Add as contact opens Add contact on the Contacts
+// tab with the card in place; saved, the Contacts list shows; × returns to
+// Home (web/README.md).
+// A save that answers after its form was closed, and another opened, leaves
+// the newer form as it is.
+test("real App: a contact saved after its form was left does not close a newer form", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  const payment = { id: "7", coin: "c".repeat(64), direction: "INCOMING", status: "COMPLETED", counterparty: "mine", amount: 5, created: "2026-01-03T00:00:00.000Z", payerCard: "tscsv1payer" };
+  app.wallet.getHistory = async () => ({ transfers: [payment], requested: [], contacts: app.book.contacts, introductions: [], publicationFailure: null });
+  const add = app.wallet.contactBook.add;
+  let finish;
+  app.wallet.contactBook.add = (...args) => new Promise(resolve => { finish = () => resolve(add(...args)); });
+  try {
+    await app.activate("wallet-a");
+    await app.click("Activity");
+    await app.expand("Received");
+    await app.click("Add as contact");
+    await app.fill("Name", "Payer");
+    await app.click("Add");
+    await app.click("Close contact details");
+    await app.click("Contacts");
+    await app.click("Add contact");
+    await app.fill("Name", "Newer");
+    await app.settle(() => finish());
+    await app.settle(() => {});
+    const field = app.host.querySelector('input[aria-label="Name"]');
+    assert.ok(field, "the newer form stays open");
+    assert.equal(field.value, "Newer", "with what was typed in it");
+  } finally { await app.close(); }
+});
+
+test("real App: Add as contact on Home opens Add contact with the card, and × returns to Home", async () => {
+  for (const save of [true, false]) {
+    const app = await harness({ initiallyActive: "wallet-a", openActivity: false });
+    const payment = { id: "7", coin: "c".repeat(64), direction: "INCOMING", status: "COMPLETED", counterparty: "mine", amount: 5, created: "2026-01-03T00:00:00.000Z", payerCard: "tscsv1payer" };
+    app.wallet.getHistory = async () => ({ transfers: [payment], requested: [], contacts: app.book.contacts, introductions: [], publicationFailure: null });
+    try {
+      await app.activate("wallet-a");
+      await app.click("Home");
+      assert.ok(app.button("View activity"), "on Home");
+      await app.expand("Received");
+      await app.click("Add as contact");
+      await app.settle(() => {});
+      const field = app.host.querySelector('input[aria-label="Name"]');
+      assert.ok(field, "Add contact is open");
+      assert.match(app.host.textContent, /Add contact/);
+      assert.ok([...app.host.querySelectorAll("textarea")].some(t => t.value === "tscsv1payer"), "with the card in place");
+      if (save) {
+        await app.fill("Name", "Payer");
+        await app.click("Add");
+        await app.settle(() => {});
+        assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "add").args), '["Payer","tscsv1payer"]');
+        assert.equal(app.host.querySelector("h1").textContent, "Contacts", "on the Contacts tab");
+        assert.match(app.host.textContent, /Your contacts/);
+        assert.equal(app.host.querySelector('input[aria-label="Name"]'), null, "the form is closed");
+      } else {
+        await app.click("Close contact details");
+        assert.equal(app.contactCalls.find(c => c.name === "add"), undefined, "nothing saved");
+        assert.ok(app.button("View activity"), "back on Home");
+        assert.equal(app.host.querySelector('input[aria-label="Name"]'), null);
+      }
+    } finally { await app.close(); }
+  }
+});
+
 test("real App: a paid request stays listed beside its payment, under Sent or Received, and Requests lists both", async () => {
   const app = await harness({ initiallyActive: "wallet-a" });
   app.book.contacts = [alice];

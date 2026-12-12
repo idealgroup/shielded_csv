@@ -6176,7 +6176,7 @@ const NAMED_VIEWS = ["add", "intro", "contact"];
 // saved X contacts) a tap opens a handle's actions, Tip and Remove, which
 // a second tap confirms. `onAddHandle`: Add contact also takes an X handle,
 // saved with it unless it is one of `savedHandles` (lowercase) already.
-function ContactRows({ contacts, allContacts, inline = false, bottomDivider = false, showListAdd = true, introductions: all = [], sent = [], empty, message, panel = { view: "list" }, onPanel, nameField, actions, onSend, onRequest, onPick, onRequestPick, handles = [], onTip, onRemoveHandle, savedHandles = [], onAddHandle, pickingDisabled = false, cover, top = null, heading = null }) {
+function ContactRows({ contacts, allContacts, inline = false, bottomDivider = false, showListAdd = true, introductions: all = [], sent = [], empty, message, panel = { view: "list" }, onPanel, onAdded, nameField, actions, onSend, onRequest, onPick, onRequestPick, handles = [], onTip, onRemoveHandle, savedHandles = [], onAddHandle, pickingDisabled = false, cover, top = null, heading = null }) {
   // An introduction that carries a request is Activity's, among the history.
   // Request's address book (`onRequestPick`) lists only who can be asked: a
   // contact request, which is nobody's contact yet, is not among them.
@@ -6208,6 +6208,13 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
     setOpenId((now) => (now === id ? null : id));
     setRemovingHandle(null);
   };
+  // Whether `form`, the panel a save began on, is still the one shown: a
+  // save that answers after it was left (closed, or another form opened)
+  // does not move whatever shows now.
+  const panelNow = useRef(panel);
+  panelNow.current = panel;
+  useEffect(() => () => { panelNow.current = null; }, []);
+  const showing = (form) => panelNow.current === form;
   // The saved X handle whose Remove was tapped once: the next tap removes it.
   const [removingHandle, setRemovingHandle] = useState(null);
   const removeHandle = async (handle, shown) => {
@@ -6343,13 +6350,19 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
                   nameField={nameField}
                   onMessage={setOwn}
                   onAdd={async (name, card) => {
+                    const form = panel;
                     await actions.addContact(name, card);
-                    onPanel({ view: "list" });
+                    // Saved after the form was left (another form open
+                    // since, say): it goes nowhere.
+                    if (!showing(form)) return;
+                    if (onAdded) onAdded(form);
+                    else onPanel({ view: "list" });
                   }}
                   savedHandles={savedHandles}
                   onAddHandle={onAddHandle && (async (contact) => {
+                    const form = panel;
                     await onAddHandle(contact);
-                    onPanel({ view: "list" });
+                    if (showing(form)) onPanel({ view: "list" });
                   })}
                 />
               </div>
@@ -10950,8 +10963,10 @@ export function App() {
 
   const nestedContact = people.panel.view !== "list";
   const closeContact = () => {
+    const back = people.panel.back;
     people.setPanel({ view: "list" });
     if (tab === "activity") setActivityView("history");
+    else if (back) showTab(back);
   };
   const close = tab === "send" || tab === "request"
     ? { label: tab === "send" ? "Close Send" : "Close Request", onClick: () => {
@@ -11329,9 +11344,17 @@ export function App() {
       // The wallet cancels no request sent to a contact still pending.
       pendingContacts={new Set(book.contacts.filter((c) => c.pending).map((c) => c.id))}
       acceptCards={acceptCards.on}
+      // Add contact with the payer's card in place: within Activity from
+      // its list, on the Contacts tab from Home's recent list. Saved, the
+      // contact is shown on Contacts (`onAdded`); × returns to where it was
+      // opened from (`closeContact`, `back`).
       onAddContact={(card) => {
-        setActivityView("contacts");
-        people.setPanel({ view: "add", card });
+        if (tab === "activity") setActivityView("contacts");
+        else {
+          setActivityView("history");
+          showTab("contacts");
+        }
+        people.setPanel({ view: "add", card, fromPayment: true, back: tab === "activity" ? null : tab });
       }}
       // A request paid from its row must still be open when the wallet pays it.
       // Where it was listed goes with it (`listed`): that listing must still hold it.
@@ -11407,6 +11430,9 @@ export function App() {
       onPanel={people.setPanel}
       nameField={people.nameField}
       actions={contactActions}
+      // A contact added from a payment's card lands on the Contacts tab's
+      // list, where it is now; one added elsewhere, on the list it was added from.
+      onAdded={(panel) => (panel.fromPayment ? selectTab("contacts") : people.setPanel({ view: "list" }))}
       onSend={(c) => openSend(c.card)}
       onRequest={(c) => openRequest(false, c)}
       handles={NAMES && showXContacts ? xContactList : undefined}
