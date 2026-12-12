@@ -5458,6 +5458,286 @@ test("real App: a contact is removed on a second tap that says its open request 
   } finally { await app.close(); }
 });
 
+// A contact's row (web/README.md, A contact's actions): Remove beside Edit
+// asks for a second tap, saying what becomes of the open requests sent to
+// the contact, and a closed row forgets the first tap.
+test("real App: a contact is removed from its row on a second tap, which first says what becomes of its open requests", async () => {
+  const ask = (hash, state) => ({ contact: 1, contact_name: "Alice", request: hash, hash, address: hash, amount: 5, memo: "", created: 1_800_000_000, state, changed_at: 1_800_000_000 });
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice]; app.book.sent = [ask("a", "open")];
+  try {
+    await contactsMode(app);
+    await app.click("Alice");
+    const actions = app.host.querySelector('[role="group"][aria-label="Contact actions"]');
+    assert.deepEqual([...actions.querySelectorAll("button")].map((b) => b.getAttribute("aria-label")), ["Send to Alice", "Request from Alice", "Edit Alice", "Remove Alice"]);
+    await app.click("Remove Alice");
+    assert.equal(app.contactCalls.some(c => c.name === "remove"), false, "the first tap asks");
+    assert.ok(app.button("Remove Alice?"));
+    assert.equal(app.host.querySelector('[role="status"]').textContent, "Removing Alice cancels it.");
+    // Closing the row forgets the first tap.
+    await app.click("Alice"); await app.click("Alice");
+    assert.ok(app.button("Remove Alice"), "a reopened row asks again");
+    assert.equal(app.button("Remove Alice?"), undefined);
+    assert.equal(app.host.querySelector('[role="status"]'), null);
+    await app.click("Remove Alice");
+    await app.click("Remove Alice?");
+    assert.equal(JSON.stringify(app.contactCalls.find(c => c.name === "remove").args), "[1]");
+    assert.equal(app.button("Alice"), undefined, "gone from the list");
+  } finally { await app.close(); }
+});
+
+test("real App: a row's Remove says a pending or courierless contact's open requests are only forgotten, and nothing with none", async () => {
+  const ask = (hash, state) => ({ contact: 1, contact_name: "Alice", request: hash, hash, address: hash, amount: 5, memo: "", created: 1_800_000_000, state, changed_at: 1_800_000_000 });
+  const line = async (contact, sent) => {
+    const app = await harness({ initiallyActive: "wallet-a" });
+    app.book.contacts = [contact]; app.book.sent = sent;
+    try {
+      await contactsMode(app);
+      await app.click("Alice");
+      await app.click("Remove Alice");
+      assert.equal(app.contactCalls.some(c => c.name === "remove"), false);
+      return app.host.querySelector('[role="status"]')?.textContent ?? null;
+    } finally { await app.close(); }
+  };
+  const sent = [ask("a", "open"), ask("b", "open"), ask("c", "cancelled")];
+  assert.equal(await line(alice, sent), "Removing Alice cancels them.");
+  assert.equal(await line({ ...alice, pending: true }, sent), "Removing Alice cannot cancel them before they accept: they are forgotten, and could still be paid.");
+  assert.equal(await line({ ...alice, card_courier: null }, [ask("a", "open")]), "Removing Alice cannot cancel it: it is forgotten, and could still be paid.");
+  // With no open request there is no line.
+  assert.equal(await line(alice, [ask("c", "cancelled")]), null);
+  assert.equal(await line(alice, []), null);
+  assert.equal(await line({ ...alice, pending: true }, []), null);
+});
+
+// The click handler `button` is rendered with now, kept to be called later
+// as a tap on it that lands after the app moved on: a closing row's
+// actions stay on screen with their last render while the row collapses
+// (here the exit ends at once, so the tap is made through the handler).
+const staleTap = (button) => {
+  const { onClick } = Object.entries(button).find(([key]) => key.startsWith("__reactProps$"))[1];
+  return async () => { await act(async () => { onClick({ preventDefault() {}, stopPropagation() {}, currentTarget: button, target: button }); await tick(); }); };
+};
+
+test("real App: a closing row's confirmed Remove does nothing once another row is open", async () => {
+  const bob = { ...alice, id: 2, name: "Bob", card: "bob-card" };
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice, bob];
+  try {
+    await contactsMode(app);
+    await app.click("Alice");
+    await app.click("Remove Alice");
+    const stale = staleTap(app.button("Remove Alice?"));
+    await app.click("Bob");
+    await stale();
+    assert.equal(app.contactCalls.some(c => c.name === "remove"), false, "Alice stays");
+    assert.ok(app.button("Alice"));
+    assert.ok(app.button("Remove Bob"), "Bob's row stays open");
+    assert.equal(app.button("Remove Bob?"), undefined, "and is not armed by the stale tap");
+  } finally { await app.close(); }
+});
+
+test("real App: a row's Remove is asked once while it runs, and a row opened meanwhile stays open", async () => {
+  const bob = { ...alice, id: 2, name: "Bob", card: "bob-card" };
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice, bob];
+  const remove = app.wallet.contactBook.remove;
+  let release;
+  app.wallet.contactBook.remove = async (id) => {
+    await new Promise((resolve) => { release = resolve; });
+    return remove(id);
+  };
+  try {
+    await contactsMode(app);
+    await app.click("Alice");
+    await app.click("Remove Alice");
+    const confirm = app.button("Remove Alice?");
+    const staleConfirm = staleTap(confirm);
+    await app.click(confirm);
+    assert.equal(app.contactCalls.filter(c => c.name === "remove").length, 0, "still waiting");
+    assert.equal(app.button("Remove Alice").disabled, true, "greyed while it runs");
+    // Taps while it runs, the stale confirmation's among them, ask nothing.
+    await staleConfirm();
+    await staleTap(app.button("Remove Alice"))();
+    assert.equal(app.button("Remove Alice?"), undefined, "not armed again");
+    await app.click("Bob");
+    assert.equal(app.button("Remove Bob").disabled, true);
+    await act(async () => { release(); await tick(); });
+    assert.equal(JSON.stringify(app.contactCalls.filter(c => c.name === "remove").map(c => c.args)), "[[1]]", "removed once");
+    assert.equal(app.button("Alice"), undefined, "gone from the list");
+    assert.ok(app.button("Remove Bob"), "Bob's row stays open");
+    assert.equal(app.button("Remove Bob").disabled, false);
+  } finally { await app.close(); }
+});
+
+// The removal running is the host's, above the tabs: Contacts left and
+// opened again before the wallet answers shows it still running.
+test("real App: a row's removal still runs, greyed and asked once, after Contacts is left and opened again", async () => {
+  const bob = { ...alice, id: 2, name: "Bob", card: "bob-card" };
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice, bob];
+  const remove = app.wallet.contactBook.remove;
+  let release;
+  let asked = 0;
+  app.wallet.contactBook.remove = async (id) => {
+    asked++;
+    await new Promise((resolve) => { release = resolve; });
+    return remove(id);
+  };
+  try {
+    await contactsMode(app);
+    await app.click("Alice");
+    await app.click("Remove Alice");
+    await app.click("Remove Alice?");
+    assert.equal(asked, 1);
+    await app.click("Settings");
+    await app.click("Contacts");
+    await app.click("Alice");
+    assert.equal(app.button("Remove Alice").disabled, true, "still greyed");
+    assert.equal(app.button("Edit Alice").disabled, true);
+    await staleTap(app.button("Remove Alice"))();
+    await staleTap(app.button("Remove Alice"))();
+    assert.equal(app.button("Remove Alice?"), undefined, "not armed again");
+    await app.click("Bob");
+    assert.equal(app.button("Remove Bob").disabled, true, "every row's Remove");
+    assert.equal(app.button("Edit Bob").disabled, false, "only the Edit of the contact going");
+    assert.equal(asked, 1, "not asked again");
+    await act(async () => { release(); await tick(); });
+    assert.equal(JSON.stringify(app.contactCalls.filter(c => c.name === "remove").map(c => c.args)), "[[1]]", "removed once");
+    assert.equal(app.button("Alice"), undefined, "gone from the list");
+    assert.equal(app.button("Remove Bob").disabled, false);
+  } finally { await app.close(); }
+});
+
+// Why a removal failed is the host's too: the Contacts list shown when it
+// answers says so, once, whether or not the tab was left meanwhile.
+test("real App: a row's removal that fails after Contacts is left and opened again says why on the list shown", async () => {
+  const bob = { ...alice, id: 2, name: "Bob", card: "bob-card" };
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice, bob];
+  let fail;
+  app.wallet.contactBook.remove = async () => {
+    await new Promise((resolve, reject) => { fail = reject; });
+  };
+  const alerts = () => [...app.host.querySelectorAll('[role="alert"]')].map((el) => el.textContent);
+  try {
+    await contactsMode(app);
+    await app.click("Alice");
+    await app.click("Remove Alice");
+    await app.click("Remove Alice?");
+    await app.click("Settings");
+    await app.click("Contacts");
+    await act(async () => { fail(new Error("the courier is down")); await tick(); });
+    assert.deepEqual(alerts(), ["the courier is down"], "shown once, on the list opened again");
+    assert.ok(app.button("Alice"), "Alice stays");
+    await app.click("Alice");
+    assert.equal(app.button("Remove Alice").disabled, false, "Remove is enabled again");
+    await app.click("Dismiss");
+    assert.deepEqual(alerts(), [], "dismissed");
+    // The same failure without leaving the tab shows once too.
+    await app.click("Remove Alice");
+    await app.click("Remove Alice?");
+    assert.deepEqual(alerts(), [], "cleared while the next runs");
+    await act(async () => { fail(new Error("the courier is down")); await tick(); });
+    assert.deepEqual(alerts(), ["the courier is down"]);
+    assert.equal(app.button("Remove Alice").disabled, false);
+  } finally { await app.close(); }
+});
+
+test("real App: a removal asked on a contact's page shows its failure there only, or on the list if the page was left", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice];
+  let fail;
+  app.wallet.contactBook.remove = async () => {
+    await new Promise((resolve, reject) => { fail = reject; });
+  };
+  const alerts = () => [...app.host.querySelectorAll('[role="alert"]')].map((el) => el.textContent);
+  try {
+    await contactsMode(app);
+    await app.click("Alice"); await app.click("Edit Alice");
+    await app.click("Remove contact");
+    await app.click("Tap again to remove");
+    await act(async () => { fail(new Error("the courier is down")); await tick(); });
+    assert.deepEqual(alerts(), ["the courier is down"], "on the page, once");
+    assert.ok(app.button("Tap again to remove"), "the page stays");
+    // Kept by the host: back on the list it is the list's, still once,
+    // and on the page again it is the page's.
+    await app.click("Contact list");
+    assert.deepEqual(alerts(), ["the courier is down"], "on the list, once");
+    await app.click("Alice"); await app.click("Edit Alice");
+    assert.deepEqual(alerts(), ["the courier is down"], "on the page again, once");
+    await app.click("Dismiss");
+    assert.deepEqual(alerts(), [], "dismissed on the page");
+    await app.click("Contact list");
+    assert.deepEqual(alerts(), [], "and on the list");
+    // Asked again, then the page is left before it answers.
+    await app.click("Alice"); await app.click("Edit Alice");
+    await app.click("Remove contact");
+    await app.click("Tap again to remove");
+    await app.click("Contact list");
+    await act(async () => { fail(new Error("the courier is down")); await tick(); });
+    assert.deepEqual(alerts(), ["the courier is down"], "on the list, once");
+    assert.ok(app.button("Alice"));
+  } finally { await app.close(); }
+});
+
+// A removal saved though its call failed: the refresh after it drops the
+// contact, so the page goes back to the list as the call answers, and the
+// list, not the page that closed, says why.
+test("real App: a removal asked on a contact's page that fails after the contact was removed says why on the list it goes back to", async () => {
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice];
+  const remove = app.wallet.contactBook.remove;
+  let fail;
+  app.wallet.contactBook.remove = async (id) => {
+    await remove(id);
+    await new Promise((resolve, reject) => { fail = reject; });
+  };
+  const alerts = () => [...app.host.querySelectorAll('[role="alert"]')].map((el) => el.textContent);
+  try {
+    await contactsMode(app);
+    await app.click("Alice"); await app.click("Edit Alice");
+    await app.click("Remove contact");
+    await app.click("Tap again to remove");
+    assert.ok(app.host.querySelector('input[aria-label="Name"]'), "the page, while it runs");
+    await act(async () => { fail(new Error("the courier is down")); await tick(); });
+    assert.equal(app.host.querySelector('input[aria-label="Name"]'), null, "the list again");
+    assert.equal(app.button("Alice"), undefined, "without her");
+    assert.deepEqual(alerts(), ["the courier is down"], "on the list, once");
+    await app.click("Dismiss");
+    assert.deepEqual(alerts(), []);
+  } finally { await app.close(); }
+});
+
+test("real App: Edit is greyed on the row being removed, and a contact's page goes back to the list once the wallet no longer has the contact", async () => {
+  const bob = { ...alice, id: 2, name: "Bob", card: "bob-card" };
+  const app = await harness({ initiallyActive: "wallet-a" });
+  app.book.contacts = [alice, bob];
+  const remove = app.wallet.contactBook.remove;
+  let release;
+  app.wallet.contactBook.remove = async (id) => {
+    await new Promise((resolve) => { release = resolve; });
+    return remove(id);
+  };
+  try {
+    await contactsMode(app);
+    await app.click("Alice");
+    assert.equal(app.button("Edit Alice").disabled, false);
+    await app.click("Remove Alice");
+    await app.click("Remove Alice?");
+    assert.equal(app.button("Edit Alice").disabled, true, "greyed while she is removed");
+    await act(async () => { release(); await tick(); });
+    assert.equal(app.button("Alice"), undefined);
+    app.wallet.contactBook.remove = remove;
+    // Bob's page, open when the wallet loses him (another tab removed him).
+    await app.click("Bob"); await app.click("Edit Bob");
+    assert.ok(app.host.querySelector('input[aria-label="Name"]'), "Bob's page");
+    app.book.contacts = [];
+    await app.emit();
+    assert.equal(app.host.querySelector('input[aria-label="Name"]'), null, "the list again");
+    assert.equal(app.button("Bob"), undefined);
+  } finally { await app.close(); }
+});
+
 test("real App: Remove contact's first tap counts the open requests, says a pending contact's are only forgotten, and is plain with none", async () => {
   const ask = (hash, state) => ({ contact: 1, contact_name: "Alice", request: hash, hash, address: hash, amount: 5, memo: "", created: 1_800_000_000, state, changed_at: 1_800_000_000 });
   const warning = async (contact, sent) => {
@@ -5505,6 +5785,7 @@ test("real App: a removal that fails shows what it cancelled first, and leaves t
     await app.click("Tap again to remove");
     assert.equal(app.button("Tap again to remove"), undefined, "the page is left");
     assert.equal(app.button("Alice"), undefined);
+    assert.deepEqual([...app.host.querySelectorAll('[role="alert"]')].map((el) => el.textContent), ["the wallet could not be saved"], "the list says why, once");
   } finally { await app.close(); }
 });
 

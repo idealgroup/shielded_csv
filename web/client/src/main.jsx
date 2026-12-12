@@ -2012,8 +2012,14 @@ function AddContact({ contacts, introduction, initialCard = "", startScanning = 
 // requests sent it, each to take back, and Remove contact, which a second tap
 // confirms: the first says what becomes of the open requests sent to it,
 // cancelled by the removal, or only forgotten where it cannot be sent a
-// message (it is pending, or its card names no courier).
-function ContactDetail({ contact, contacts, sent, courier, nameField, actions, onBack }) {
+// message (it is pending, or its card names no courier). The page goes
+// back to the list once the wallet no longer has the contact. Why a removal
+// of the contact failed is the host's (`removalError`, until
+// `onDismissRemovalError` or the next removal), shown here while the page
+// is, and on the list instead once it is not: kept above the page, it
+// outlives a page that closes as it answers (a removal saved though its call
+// failed, whose refresh drops the contact).
+function ContactDetail({ contact, contacts, sent, courier, nameField, actions, removalError = null, onDismissRemovalError, onBack }) {
   const [name, setName] = useState(contact.name);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -2028,12 +2034,14 @@ function ContactDetail({ contact, contacts, sent, courier, nameField, actions, o
     // the contact pane without scrolling the wallet or its navigation.
     const hidden = row.getBoundingClientRect().bottom - pane.getBoundingClientRect().bottom;
     if (hidden > 0) pane.scrollTop += Math.ceil(hidden);
-  }, [removing, error]);
-  // Once a removal was tried, a contact the wallet no longer has (its
-  // removal saved though the call failed) leaves the page.
-  const tried = useRef(false);
+  }, [removing, error, removalError]);
+  // A contact the wallet no longer has leaves the page, whatever removed it:
+  // its Remove contact (saved though the call failed), its row's, or another
+  // tab. The page opens only from the contact's row, listed in `contacts`;
+  // they are empty without being read only for another wallet shown than
+  // the one they were read for, whose screen goes back to the list anyway.
   useEffect(() => {
-    if (tried.current && !contacts.some((c) => c.id === contact.id)) onBack();
+    if (!contacts.some((c) => c.id === contact.id)) onBack();
   }, [contacts]);
   const run = async (action, fallback) => {
     setBusy(true);
@@ -2057,13 +2065,19 @@ function ContactDetail({ contact, contacts, sent, courier, nameField, actions, o
   const open = sent.filter((r) => r.state === "open").length;
   const requests = `Your ${open === 1 ? "open request" : `${open} open requests`} to ${contact.name}`;
   const reachable = !contact.pending && !!contact.card_courier;
-  const remove = () => {
+  // A removal's failure is not this page's own `error`: the host keeps it
+  // (`removalError`), shown here or, once the page is gone, on the list.
+  const remove = async () => {
     if (!removing) return setRemoving(true);
-    tried.current = true;
-    run(async () => {
+    setBusy(true);
+    setError("");
+    try {
       await actions.removeContact(contact.id);
       onBack();
-    }, "Could not remove the contact");
+    } catch {
+      // Kept by the host.
+    }
+    setBusy(false);
   };
   const choices = [courier.standard, ...courier.known].filter((c, i, all) => c && all.indexOf(c) === i);
   const Choice = ({ value, title }) => {
@@ -2124,6 +2138,16 @@ function ContactDetail({ contact, contacts, sent, courier, nameField, actions, o
         </div>
       )}
       {error && <p role="alert" className="text-center text-[12px] leading-snug text-red-600 dark:text-red-400">{error}</p>}
+      {removalError && (
+        <div className="flex items-center gap-2">
+          <p role="alert" className="min-w-0 flex-1 text-center text-[12px] leading-snug text-red-600 dark:text-red-400">{removalError.text}</p>
+          {onDismissRemovalError && (
+            <PressDepth depth={0} aria-label="Dismiss" onClick={onDismissRemovalError} className="h-8! w-8! shrink-0 border-0! px-0!">
+              <Icon path={CLOSE_ICON} className="size-[12px]" />
+            </PressDepth>
+          )}
+        </div>
+      )}
       {removing && (
         <p role="status" className="text-[12px] leading-snug">
           {open > 0 && (reachable
@@ -6172,37 +6196,40 @@ function WalletSettings({ actions, acceptCards, onCourierChanged }) {
 // row like the others, in red for an error, with its × where it can be
 // dismissed. `message`: `{ key, text, error, onDismiss, onOpen, action }`, or none;
 // `quiet` (`{ icon, label, onClick }`) in place of `text`: the row is that
-// one quiet action. `dismissLabel` names its × (Dismiss).
+// one quiet action. `dismissLabel` names its × (Dismiss). `instant`: the row
+// is shown and taken away at once, not opened and closed: one whose message
+// another view shows as it takes over (a contact's removal error, said on its
+// page) leaves no copy behind while it would close.
 function CardMessage({ message }) {
+  const row = message && (
+    <div className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
+      {message.onOpen ? (
+        <PressDepth depth={0} onClick={message.onOpen} aria-label={`${message.text}. Open Activity`} wrapperClassName="min-w-0 flex-1" className="h-auto! w-full justify-between! gap-2! border-0! px-0! text-left text-[14px]! font-medium!">
+          <span role="status" className="min-w-0 flex-1 truncate">{message.text}</span>
+          <span className="shrink-0 text-[12px] font-normal">Activity ›</span>
+        </PressDepth>
+      ) : message.quiet ? (
+        <div className="min-w-0 flex-1">
+          <TextAction icon={message.quiet.icon} onClick={message.quiet.onClick}>{message.quiet.label}</TextAction>
+        </div>
+      ) : (
+        <p role={message.error ? "alert" : "status"} className={`min-w-0 flex-1 text-[14px] font-medium leading-snug ${message.error ? "text-center text-red-600 dark:text-red-400" : ""}`}>{message.text}</p>
+      )}
+      {message.action && (
+        <PressDepth depth={2} onClick={message.action.onClick} className="h-8! shrink-0 text-[12px]!">{message.action.label}</PressDepth>
+      )}
+      {message.onDismiss && (
+        <PressDepth depth={0} aria-label={message.dismissLabel ?? "Dismiss"} onClick={message.onDismiss} className="h-8! w-8! shrink-0 border-0! px-0!">
+          <Icon path={CLOSE_ICON} className="size-[12px]" />
+        </PressDepth>
+      )}
+    </div>
+  );
+  if (message?.instant) return <div className="shrink-0">{row}</div>;
   return (
     <div className="shrink-0">
       <AnimatePresence initial={false}>
-        {message && (
-          <Collapse key={message.key}>
-            <div className="flex items-center gap-2 border-b border-black py-3 pl-3.5 pr-3 dark:border-white">
-              {message.onOpen ? (
-                <PressDepth depth={0} onClick={message.onOpen} aria-label={`${message.text}. Open Activity`} wrapperClassName="min-w-0 flex-1" className="h-auto! w-full justify-between! gap-2! border-0! px-0! text-left text-[14px]! font-medium!">
-                  <span role="status" className="min-w-0 flex-1 truncate">{message.text}</span>
-                  <span className="shrink-0 text-[12px] font-normal">Activity ›</span>
-                </PressDepth>
-              ) : message.quiet ? (
-                <div className="min-w-0 flex-1">
-                  <TextAction icon={message.quiet.icon} onClick={message.quiet.onClick}>{message.quiet.label}</TextAction>
-                </div>
-              ) : (
-                <p role={message.error ? "alert" : "status"} className={`min-w-0 flex-1 text-[14px] font-medium leading-snug ${message.error ? "text-center text-red-600 dark:text-red-400" : ""}`}>{message.text}</p>
-              )}
-              {message.action && (
-                <PressDepth depth={2} onClick={message.action.onClick} className="h-8! shrink-0 text-[12px]!">{message.action.label}</PressDepth>
-              )}
-              {message.onDismiss && (
-                <PressDepth depth={0} aria-label={message.dismissLabel ?? "Dismiss"} onClick={message.onDismiss} className="h-8! w-8! shrink-0 border-0! px-0!">
-                  <Icon path={CLOSE_ICON} className="size-[12px]" />
-                </PressDepth>
-              )}
-            </div>
-          </Collapse>
-        )}
+        {message && <Collapse key={message.key}>{row}</Collapse>}
       </AnimatePresence>
     </div>
   );
@@ -6220,8 +6247,17 @@ const NAMED_VIEWS = ["add", "intro", "contact"];
 // `onPick` or Request's `onRequestPick` lists), and Contact list returns
 // from either form.
 // The host keeps the current view in panel. A tap on a contact opens
-// its actions in place, one row at a time: Send, Request and Edit (its page, the
-// "contact" view), the same on every tab; one still pending has them too.
+// its actions in place, one row at a time: Send, Request, Edit (its page, the
+// "contact" view) and Remove, which a second tap confirms, the same on every
+// tab; one still pending has them too. While Remove waits for that tap, a
+// contact with open requests sent to it says what becomes of them, as its
+// page's Remove contact does. While a removal
+// runs (`removal`, the host's, wherever it was asked), every row's Remove is
+// greyed, and so is the Edit of the contact being removed. A removal that
+// fails says why (`removalError`, the host's, until `onDismissRemovalError`
+// or the next removal) once, wherever it is when it answers or later: on the
+// page of the contact it was asked of, while that is shown, otherwise in the
+// card's first row.
 // Request is greyed for a contact whose card names no courier: it takes no
 // requests. `introductions` with no request come first, each opening its own
 // view in the card to accept or dismiss; one that carries a request is
@@ -6241,7 +6277,7 @@ const NAMED_VIEWS = ["add", "intro", "contact"];
 // saved X contacts) a tap opens a handle's actions, Tip and Remove, which
 // a second tap confirms. `onAddHandle`: Add contact also takes an X handle,
 // saved with it unless it is one of `savedHandles` (lowercase) already.
-function ContactRows({ contacts, allContacts, inline = false, bottomDivider = false, showListAdd = true, introductions: all = [], sent = [], empty, message, panel = { view: "list" }, onPanel, onAdded, nameField, actions, onSend, onRequest, onPick, onRequestPick, handles = [], onTip, onRemoveHandle, savedHandles = [], onAddHandle, pickingDisabled = false, cover, top = null, heading = null }) {
+function ContactRows({ contacts, allContacts, inline = false, bottomDivider = false, showListAdd = true, introductions: all = [], sent = [], empty, message, panel = { view: "list" }, onPanel, onAdded, nameField, actions, removal = null, removalError = null, onDismissRemovalError, onSend, onRequest, onPick, onRequestPick, handles = [], onTip, onRemoveHandle, savedHandles = [], onAddHandle, pickingDisabled = false, cover, top = null, heading = null }) {
   // An introduction that carries a request is Activity's, among the history.
   // Request's address book (`onRequestPick`) lists only who can be asked: a
   // contact request, which is nobody's contact yet, is not among them.
@@ -6254,6 +6290,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
   useEffect(() => {
     setOwn(null);
     setOpenId(null);
+    setRemovingContact(null);
   }, [panel.view]);
   const view = panel.view;
   // Contact list closes `cover`, as it does a form.
@@ -6272,6 +6309,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
   const toggle = (id) => () => {
     setOpenId((now) => (now === id ? null : id));
     setRemovingHandle(null);
+    setRemovingContact(null);
   };
   // Whether `form`, the panel a save began on, is still the one shown: a
   // save that answers after it was left (closed, or another form opened)
@@ -6293,6 +6331,47 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
       setOwn({ key: text, text, error: true, onDismiss: () => setOwn(null) });
     }
   };
+  // The contact whose row's Remove was tapped once, by its id: the next tap
+  // removes it (`removeContact`, as its page's Remove contact does).
+  // `removal`: the contact being removed, while `removeContact` runs, kept
+  // by the host so it outlives these rows (the tab left and opened again),
+  // and counting a removal asked on a contact's page; every row's Remove is
+  // greyed until it answers, so a removal is asked once, and so is the Edit
+  // of the contact being removed, whose page would show it gone. A tap is
+  // judged by the state when it lands, read from refs: a closing row's
+  // Remove (still shown while it collapses, with the handler of its last
+  // render) does nothing once another row is open or its own is closed, and
+  // a tap removes only the open row's contact, armed for it. `busyNow`
+  // refuses a tap landing before the host's removal is shown here.
+  const [removingContact, setRemovingContact] = useState(null);
+  const armedNow = useRef(null);
+  armedNow.current = removingContact;
+  const openNow = useRef(null);
+  openNow.current = openId;
+  const removalNow = useRef(null);
+  removalNow.current = removal;
+  const busyNow = useRef(false);
+  const removeContactRow = async (c) => {
+    if (busyNow.current || removalNow.current !== null || openNow.current !== c.id) return;
+    if (armedNow.current !== c.id) {
+      armedNow.current = c.id;
+      return setRemovingContact(c.id);
+    }
+    armedNow.current = null;
+    setRemovingContact(null);
+    busyNow.current = true;
+    try {
+      await actions.removeContact(c.id);
+      // Another row opened meanwhile stays open.
+      setOpenId((now) => (now === c.id ? null : now));
+    } catch {
+      // The host keeps why (`removalError`), shown by the Contacts card
+      // mounted when it answers, this one or one opened since: on its list,
+      // or on the contact's page if that is shown.
+    } finally {
+      busyNow.current = false;
+    }
+  };
   // Requests sent to a contact stay listed once settled; only open ones are counted.
   const openRequests = (c) => sent.filter((r) => r.contact === c.id && r.state === "open");
   const openTo = (c) => openRequests(c).length;
@@ -6300,7 +6379,11 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
   const [cancelling, setCancelling] = useState(null);
   // A contact's open requests, in its row's expansion: what each asks for,
   // with Cancel once the contact has accepted (a request sent before that
-  // travelled in an introduction, which cannot be withdrawn).
+  // travelled in an introduction, which cannot be withdrawn). While its
+  // Remove waits for a second tap, a line under them says what removal does
+  // to them, as its page's Remove contact does: cancels them, or, where the
+  // contact cannot be sent a message (pending, or its card names no
+  // courier), only forgets them.
   const openRequestNotes = (c) => openTo(c) > 0 && (
     <div className="flex flex-col gap-1">
       <span className="text-[12px] font-semibold">{openTo(c) === 1 ? "Open request" : "Open requests"}</span>
@@ -6329,6 +6412,13 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
           </div>
         );
       })}
+      {removingContact === c.id && (
+        <p role="status" className="text-[12px] leading-snug">
+          {!c.pending && c.card_courier
+            ? `Removing ${c.name} cancels ${openTo(c) === 1 ? "it" : "them"}.`
+            : `Removing ${c.name} cannot cancel ${openTo(c) === 1 ? "it" : "them"}${c.pending ? " before they accept" : ""}: ${openTo(c) === 1 ? "it is" : "they are"} forgotten, and could still be paid.`}
+        </p>
+      )}
     </div>
   );
   const xMark = (
@@ -6367,7 +6457,7 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
   ].sort((a, b) => a.title.replace(/^@/, "").localeCompare(b.title.replace(/^@/, ""), undefined, { sensitivity: "base" }));
   return (
     <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${inline ? "" : box}`}>
-      <CardMessage message={own ?? message} />
+      <CardMessage message={own ?? (removalError && !(view === "contact" && panel.contact.id === removalError.id) && { key: `removal:${removalError.id}:${removalError.text}`, text: removalError.text, error: true, instant: true, onDismiss: onDismissRemovalError }) ?? message} />
       <CardNotice />
       <div className="relative min-h-0 flex-1">
         <AnimatePresence initial={false}>
@@ -6403,6 +6493,8 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
                   courier={wallet.courier()}
                   nameField={nameField}
                   actions={actions}
+                  removalError={removalError?.id === panel.contact.id ? removalError : null}
+                  onDismissRemovalError={onDismissRemovalError}
                   onBack={() => onPanel({ view: "list" })}
                 />
               </div>
@@ -6499,7 +6591,8 @@ function ContactRows({ contacts, allContacts, inline = false, bottomDivider = fa
                 <>
                   <ActivityAction icon={SEND_ICON} label="Send" name={`Send to ${c.name}`} onClick={() => onSend(c)} />
                   <ActivityAction icon={QR_ICON} label="Request" name={`Request from ${c.name}`} onClick={() => onRequest(c)} disabled={!c.card_courier} />
-                  <ActivityAction icon={EDIT_ICON} label="Edit" name={`Edit ${c.name}`} onClick={() => onPanel({ view: "contact", contact: c })} />
+                  <ActivityAction icon={EDIT_ICON} label="Edit" name={`Edit ${c.name}`} onClick={() => onPanel({ view: "contact", contact: c })} disabled={removal === c.id} />
+                  <ActivityAction icon={DELETE_ICON} label={removingContact === c.id ? `Remove ${c.name}?` : "Remove"} name={removingContact === c.id ? `Remove ${c.name}?` : `Remove ${c.name}`} onClick={() => removeContactRow(c)} disabled={removal !== null} />
                 </>
               }
             />
@@ -8804,6 +8897,21 @@ export function App() {
     const { actions } = await requestContextWhenReady(metadataIdentity, renderedGeneration);
     await actions.retire(request);
   };
+  // The contact being removed, by its id, while `removeContact` runs,
+  // wherever it was asked (a contact's row or its page). It is kept here,
+  // above the tabs, so a Contacts tab left and opened again meanwhile still
+  // greys its rows' Remove, and the Edit of the contact going, and the
+  // removal is not asked twice. Its ref is the one judged, so a second call
+  // made before the screen shows the first is refused too.
+  const [contactRemoval, setContactRemoval] = useState(null);
+  const contactRemovalNow = useRef(null);
+  // Why the last removal failed (`{ id, text }`), kept here too, wherever it
+  // was asked, so it is said once by what is shown when it answers or later,
+  // whether or not the tab was left meanwhile: the page of the contact it
+  // was asked of, while that page is shown, otherwise the Contacts list.
+  // Cleared by the next removal, its dismissal (on either), or another
+  // wallet shown (`retireShown`).
+  const [contactRemovalError, setContactRemovalError] = useState(null);
   // The contact calls, each for the wallet the book shown was read under
   // (`book.view`) and followed by a refresh so the screen shows them.
   const contactActions = useMemo(() => {
@@ -8822,12 +8930,41 @@ export function App() {
       rename: act(contactBook.rename),
       // A removal that fails may have cancelled some of the requests first,
       // or have been saved all the same: the screen is refreshed either way.
+      // One runs at a time (`contactRemoval`), until that refresh is done.
+      // A failure, a refusal included, is kept (`contactRemovalError`) for
+      // the wallet it was asked of, whoever asked: a contact's page may close
+      // as it answers (the refresh dropping a contact removed all the same).
       removeContact: async (id) => {
-        await opened;
+        const generation = walletGeneration.current;
+        const report = (error) => {
+          if (generation === walletGeneration.current) setContactRemovalError({ id, text: uiError(error, "Could not remove the contact") });
+        };
+        if (contactRemovalNow.current !== null) {
+          const error = new Error("Another contact is being removed; try again when it is done");
+          report(error);
+          throw error;
+        }
+        const removal = { id };
+        contactRemovalNow.current = removal;
+        setContactRemoval(id);
+        setContactRemovalError(null);
+        let failure = null;
         try {
+          await opened;
           return await contactBook.remove(view, id);
+        } catch (error) {
+          failure = { error };
+          throw error;
         } finally {
-          await refreshRef.current?.();
+          try {
+            await refreshRef.current?.();
+          } finally {
+            if (contactRemovalNow.current === removal) {
+              contactRemovalNow.current = null;
+              setContactRemoval(null);
+            }
+            if (failure) report(failure.error);
+          }
         }
       },
       // With whether the refresh after it read the wallet open then
@@ -8883,6 +9020,7 @@ export function App() {
   const retireShown = () => {
     walletGeneration.current++;
     seen.current = null;
+    setContactRemovalError(null);
     sendDraft.current = { current: null };
     removedQueued.current.clear();
     localChanges.current.clear();
@@ -11551,6 +11689,9 @@ export function App() {
       onPanel={people.setPanel}
       nameField={people.nameField}
       actions={contactActions}
+      removal={contactRemoval}
+      removalError={contactRemovalError}
+      onDismissRemovalError={() => setContactRemovalError(null)}
       // A contact added from a payment's card lands on the Contacts tab's
       // list, where it is now; one added elsewhere, on the list it was added from.
       onAdded={(panel) => (panel.fromPayment ? selectTab("contacts") : people.setPanel({ view: "list" }))}
