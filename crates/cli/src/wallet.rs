@@ -645,7 +645,9 @@ enum RequestCommand {
     /// Pull the courier and list the requests contacts sent, with their
     /// hash and the contact's name, and the requests sent to contacts, each
     /// with how it stands: open, paid, declined, cancelled or dismissed.
-    /// Only open ones unless `--all`.
+    /// Only open ones unless `--all`, which also lists the requests
+    /// introductions carried that this wallet paid, kept once their
+    /// introduction was dismissed as settled.
     List {
         /// Include requests that are paid, declined, cancelled or dismissed.
         #[arg(long)]
@@ -1619,6 +1621,17 @@ async fn request(wallet: &mut WalletService, command: RequestCommand) -> anyhow:
                         r.state.as_str()
                     );
                 }
+                for r in wallet.wallet().contacts().paid_introduced() {
+                    let request = &r.request.0;
+                    listed = true;
+                    println!(
+                        "{}  from introduction {}  {}  {}  paid",
+                        hex::encode(request.request_hash()?),
+                        hex::encode(r.card.0),
+                        amount(request.amount),
+                        request.memo.as_deref().unwrap_or("")
+                    );
+                }
             }
             for (id, sent) in wallet.sent_requests() {
                 if !all && sent.state != RequestState::Open {
@@ -1709,6 +1722,10 @@ fn history(wallet: &WalletService) {
         // request to its mailbox names.
         if let Some(contact) = wallet.payee(t) {
             println!("{:>3}  to contact {} ({})", "", contact.name, contact.id);
+        }
+        // The contact whose card key authenticated the coin's handoff.
+        if let Some(contact) = wallet.payer(t) {
+            println!("{:>3}  from contact {} ({})", "", contact.name, contact.id);
         }
         if let Some(Ok(card)) = t.payer_card.as_ref().map(|c| c.0.encode()) {
             println!("{:>3}  payer's card {card}", "");

@@ -49,6 +49,37 @@ export function tipLinkHandle(value, base) {
   }
 }
 
+// The first segment of an X profile link's path that names a page of X's
+// own, not an account.
+const X_PAGES = new Set(["home", "i", "search", "explore", "settings", "messages", "notifications", "intent", "share", "hashtag", "compose", "login", "signup", "tos", "privacy"]);
+
+// The handle an X profile link (`x.com/<handle>` or `twitter.com/<handle>`,
+// with or without `https://`, `www.` or `mobile.`) names, as the link
+// writes it; null for anything else, a link to a post or to one of X's
+// own pages included.
+export function xLinkHandle(value) {
+  const text = String(value ?? "").trim();
+  if (!/^(https?:\/\/)?((www|mobile)\.)?(x|twitter)\.com\//i.test(text)) return null;
+  try {
+    const url = new URL(/^https?:\/\//i.test(text) ? text : `https://${text}`);
+    const path = url.pathname.split("/").filter(Boolean);
+    if (path.length !== 1 || X_PAGES.has(path[0].toLowerCase())) return null;
+    return normaliseHandle(path[0]) ? path[0] : null;
+  } catch {
+    return null;
+  }
+}
+
+// The X handle Add contact's field holds (web/README.md, Adding a contact):
+// `@handle`, an X profile link (`xLinkHandle`) or a tip link
+// (`tipLinkHandle`), as `{ handle, shown }` (`handle` lowercased, `shown`
+// as written); null for anything else, a contact card among them.
+export function contactHandle(value, base) {
+  const text = String(value ?? "").trim();
+  const shown = text.startsWith("@") ? (normaliseHandle(text) ? text.slice(1) : null) : tipLinkHandle(text, base) ?? xLinkHandle(text);
+  return shown ? { handle: shown.toLowerCase(), shown } : null;
+}
+
 // The link that opens Send with a tip to `handle` filled in.
 export function tipUrl(page, handle) {
   return `${page}#tip=@${handle}`;
@@ -312,7 +343,7 @@ export function topUpLow(maxBundles) {
   return Math.max(1, Math.ceil(Number(maxBundles || 0) / 2));
 }
 
-// The most X handles one wallet links (Settings, X handles): a sixth is
+// The most X handles one wallet links (Contacts, You): a sixth is
 // refused.
 export const MAX_LINKED_HANDLES = 5;
 // The words for a link refused at the cap, and for one already made.
@@ -1146,6 +1177,94 @@ export function rememberProfile(profiles, profile, now = Date.now()) {
   const result = Object.create(null);
   for (const [k, v] of kept.slice(0, PROFILES_KEPT)) result[k] = v;
   return result;
+}
+
+// The X handles a wallet starts its saved X contacts with.
+export const STARTER_X_HANDLES = Object.freeze(["therealyingtong", "robin_linus", "liameagen", "lucidLuckyLee"]);
+
+// The contacts of a wallet's saved X contacts (`xContactBook`), from the
+// `contacts` it keeps (an array, or null for none kept): `[{ handle, name?
+// }]` with `handle` in the case it was saved in, read as `[{ handle, shown,
+// name }]`, `handle` lowercase, each once, in the order saved. Nothing
+// kept yet reads as the starters (`STARTER_X_HANDLES`); a value that is no
+// list reads as null. An entry that is no handle is left out.
+export function xContacts(saved) {
+  const value = saved ?? STARTER_X_HANDLES.map((handle) => ({ handle }));
+  if (!Array.isArray(value)) return null;
+  const list = [];
+  for (const entry of value) {
+    const shown = typeof entry?.handle === "string" && HANDLE.test(entry.handle) ? entry.handle : null;
+    if (!shown || list.some((c) => c.handle === shown.toLowerCase())) continue;
+    list.push({ handle: shown.toLowerCase(), shown, name: typeof entry.name === "string" ? displayName(entry.name) : "" });
+  }
+  return list;
+}
+
+// A wallet's saved X contacts (web/README.md, Saved X contacts), from the
+// one value it keeps for them in this browser as read (JSON text, an
+// object, or null): `{ contacts, removed, list }`, kept and written whole,
+// so a change never lands in part. `contacts` its saved handles
+// (`xContacts`); `removed` the handles removed from them and not saved
+// since (lowercase, each once, in the order removed), which Send's lists
+// leave out even where the wallet tipped them; `list` the id of the tip
+// list whose offer to save its handles was taken or dismissed, or null.
+// Nothing kept yet reads as the starters, none removed and no list. A
+// value that is no such object reads as null, so that a change never
+// writes over what could not be read; an entry that is no handle is left
+// out.
+export function xContactBook(saved) {
+  if (saved == null) return { contacts: xContacts(null), removed: [], list: null };
+  let value = saved;
+  if (typeof value === "string") {
+    try { value = JSON.parse(value); } catch { return null; }
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value) || !Array.isArray(value.contacts)) return null;
+  const removed = Array.isArray(value.removed) ? [...new Set(value.removed.map((h) => (typeof h === "string" ? normaliseHandle(h) : null)).filter(Boolean))] : [];
+  return { contacts: xContacts(value.contacts), removed, list: typeof value.list === "string" && value.list ? value.list : null };
+}
+
+// What is kept for the saved X contacts `book` (`xContactBook`).
+export function savedXContactBook(book) {
+  return { contacts: savedXContacts(book.contacts), removed: book.removed, list: book.list };
+}
+
+// What is kept for the saved X contacts `list` (`xContacts`).
+export function savedXContacts(list) {
+  return list.map(({ shown, name }) => (name ? { handle: shown, name } : { handle: shown }));
+}
+
+// `list` (`xContacts`) with each of `added` (`[{ handle, shown, name }]`)
+// not in it put at its end; `list` itself when none is new.
+export function withXContacts(list, added) {
+  const fresh = [];
+  for (const contact of added) {
+    const handle = normaliseHandle(contact?.shown ?? contact?.handle);
+    if (!handle || list.some((c) => c.handle === handle) || fresh.some((c) => c.handle === handle)) continue;
+    const shown = typeof contact.shown === "string" && HANDLE.test(contact.shown) ? contact.shown : handle;
+    fresh.push({ handle, shown, name: typeof contact.name === "string" ? displayName(contact.name) : "" });
+  }
+  return fresh.length ? [...list, ...fresh] : list;
+}
+
+// `list` (`xContacts`) without `handle` (any case); `list` itself when it
+// has no such handle.
+export function withoutXContact(list, handle) {
+  const key = String(handle ?? "").toLowerCase();
+  return list.some((c) => c.handle === key) ? list.filter((c) => c.handle !== key) : list;
+}
+
+// `book` (`xContactBook`) with its contacts changed to `after`
+// (`xContacts`) and `list` as its tip list (`book.list` when undefined): a
+// handle taken off is marked removed, one saved is not. `book` itself when
+// nothing changes.
+export function changedXContactBook(book, after, list = book.list) {
+  const kept = (handle) => after.some((c) => c.handle === handle);
+  const removed = [
+    ...book.removed.filter((handle) => !kept(handle)),
+    ...book.contacts.map((c) => c.handle).filter((handle) => !kept(handle) && !book.removed.includes(handle)),
+  ];
+  const same = removed.length === book.removed.length && removed.every((h, i) => h === book.removed[i]);
+  return same && after === book.contacts && list === book.list ? book : { contacts: after, removed, list };
 }
 
 // The handles this wallet has tipped, newest first, each once (lowercase):

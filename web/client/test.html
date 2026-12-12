@@ -95,6 +95,7 @@
         <li><a href="#create">Create and fund a wallet</a></li>
         <li><a href="#pay">Request and send a payment</a></li>
         <li><a href="#contacts">Pay and request from contacts</a></li>
+        <li><a href="#activity">Search Activity, settle Pending and save X contacts</a></li>
         <li><a href="#gifts">Send and take back a gift</a></li>
         <li><a href="#tips">Send and claim an X tip</a></li>
         <li><a href="#bitcoin">Withdraw to Bitcoin</a></li>
@@ -127,9 +128,22 @@
     <section id="contacts">
       <h2>Pay and request from contacts</h2>
       <ol>
-        <li>In the receiving wallet, open <strong>Contacts → Share my contact</strong> and copy the card. In the other wallet, open <strong>Contacts → Add contact</strong>, give the contact a name, paste the card and select <strong>Add</strong>.</li>
-        <li>In that wallet, tap the new contact in Contacts and choose <strong>Request</strong>. Enter 1 sat, select <strong>Done</strong> and then <strong>Ask</strong> with the contact's name. Check that the requesting wallet's Activity shows one open <strong>You asked</strong> row for it, with no separate <strong>You requested</strong> row. In the receiving wallet, open the <strong>Someone requests</strong> row in Activity and choose <strong>Add contact</strong>. Enter a name, then use <strong>Slide to add and pay</strong> at the foot of the form. The form's <strong>Add contact</strong> button adds the contact without paying; the request then stays in Activity with <strong>Pay</strong>.</li>
+        <li>In the receiving wallet, open <strong>Contacts</strong> and tap the share icon on <strong>Your contact card</strong>. <strong>My contact</strong> opens with its QR and <strong>Copy</strong>. In the other wallet, open <strong>Contacts</strong> and tap the person-plus icon in its header. <strong>Add contact</strong> opens on <strong>Scan</strong>: scan the first wallet's QR, or switch to <strong>Paste</strong>, enter a <strong>Name</strong>, paste the copied card under <strong>Contact card or X @handle</strong> and select <strong>Add</strong>.</li>
+        <li>In that wallet, tap the new contact in Contacts and choose <strong>Request</strong>. Enter 1 sat, select <strong>Done</strong> and then <strong>Ask</strong> with the contact's name. Check that the requesting wallet's Activity shows one open <strong>You asked</strong> row for it, with no separate <strong>You requested</strong> row. In the receiving wallet, open the <strong>Payment request</strong> row in Activity and choose <strong>Add contact</strong>. Enter a name, then select <strong>Add and pay</strong> and slide to send. The form's <strong>Add contact</strong> button adds the contact without paying; the request then stays in Activity with <strong>Pay</strong>.</li>
         <li>Check that the request shows as paid. Send a second request the same way, then open its <strong>You asked</strong> row in the requesting wallet's Activity and select <strong>Cancel request</strong>. The row offers <strong>Cancel request</strong> only once the other wallet has added you as a contact, as it did in the previous step; until then it offers <strong>Copy link</strong> alone. Check that the other wallet shows the request as deleted.</li>
+      </ol>
+    </section>
+
+    <section id="activity">
+      <h2>Search Activity, settle Pending and save X contacts</h2>
+      <ol>
+        <li>In Activity, tap the search icon and type part of a contact's name or a memo; check the list narrows, and close the search to get every row back.</li>
+        <li>Under <strong>Sent</strong>, <strong>Received</strong> and <strong>Pending</strong>, open <strong>Filter</strong>. Check the menu lists every type (<strong>Contacts</strong>, <strong>Requests</strong>, <strong>Gifts</strong>, <strong>X tips</strong>, <strong>Other</strong>) on each tab. Tick two and check it reads <strong>Filter · 2</strong> and the list keeps only those types; <strong>Clear all</strong> resets it.</li>
+        <li>For a request from a wallet that is no contact, use a third wallet, or first remove the requester in the paying wallet (the contact's <strong>Edit → Remove contact</strong>). The requesting wallet must still have the payer as a contact: tap the payer there, choose <strong>Request</strong> and ask for 1 sat; send a second 1-sat request the same way.</li>
+        <li>In the paying wallet, check Activity's tab shows a count and <strong>Pending</strong> lists both under <strong>Waiting on you</strong>; the requester's Pending lists them under <strong>Waiting on others</strong>. Each shows as <strong>Payment request</strong> with <strong>Dismiss</strong>, <strong>Add contact</strong> and <strong>Pay</strong>.</li>
+        <li>Choose <strong>Pay</strong> on one. Send opens with 1 sat filled in; slide to send. Check the row reads <strong>Paid</strong>, and still does after reloading the page.</li>
+        <li>Choose <strong>Add contact</strong> on the other request, name the sender and select <strong>Add contact</strong>. Check the paid request is still listed as <strong>Paid</strong>.</li>
+        <li>In Contacts, tap the person-plus icon, switch to <strong>Paste</strong> and enter an @handle. Check it shows the handle with <strong>on X</strong> under it (the account's name and <strong>· on X</strong> once X finds it), then select <strong>Add</strong>. Tap the new X row in Contacts and check it offers <strong>Tip</strong> and <strong>Remove</strong>.</li>
       </ol>
     </section>
 
@@ -146,7 +160,7 @@
       <h2>Send and claim an X tip</h2>
       <ol>
         <li>With a partner who has an X account, open <strong>Send</strong>, type their @handle in the <strong>Contact, X @handle or address</strong> field and choose the <strong>Tip on X</strong> row. Enter a small amount, check where the tip will go under the handle and slide to fund the tip.</li>
-        <li>To test claiming from escrow, use a handle that has yet to link a wallet. Have the recipient open <strong>Settings → Link X handle</strong>, or the <a href="/#claim">Claim tips</a> link, and sign in with that X account. Check that the tip appears in their Activity.</li>
+        <li>To test claiming from escrow, use a handle that has yet to link a wallet. Have the recipient open <strong>Contacts</strong> and select <strong>Link your X account</strong> on <strong>Your contact card</strong>, or the <a href="/#claim">Claim tips</a> link, and sign in with that X account. Check that the tip appears in their Activity.</li>
         <li>For a second tip sent to an unlinked handle, try <strong>Take back</strong> from its Activity row before it is claimed.</li>
       </ol>
     </section>

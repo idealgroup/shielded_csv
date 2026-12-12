@@ -120,7 +120,7 @@ use chacha20poly1305::{
 };
 use rand::{RngExt, rngs::StdRng};
 
-use crate::contacts::{Card, ContactId, Contacts, Contacts47, ReceivedRequest};
+use crate::contacts::{Card, ContactId, Contacts, Contacts47, Contacts48, ReceivedRequest};
 use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use serde::{Deserialize, Serialize};
 
@@ -308,6 +308,12 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // cards, and the address of each request sent it with that request's hash),
 // each with the couriers it is still collected at. A request's record may
 // name a removed contact.
+// Format 49 keeps the requests introductions carried that the wallet paid,
+// once each introduction is dismissed as settled: the introducer's card
+// mailbox, the signed request, and when it was first posted and paid
+// ([`crate::contacts::PaidIntroduced`]), the payment that paid each signed
+// request, and the contact whose card key authenticated each coin's handoff
+// ([`crate::contacts::Contacts::payer`]).
 // Format 41 adds the keyfile's instance ([`Wallet::instance`]), which a
 // restore or an import makes afresh, so a copy put in place of another of the
 // same seed is told apart from it, and the requests dismissed with an
@@ -379,7 +385,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 /// The most opaque application data a wallet carries ([`Wallet::set_app_data`]).
 pub const MAX_APP_DATA_BYTES: usize = 64 * 1024;
 
-const KEYFILE_FORMAT: u32 = 48;
+const KEYFILE_FORMAT: u32 = 49;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Mailbox keys).
@@ -3168,6 +3174,7 @@ impl<P: AccountProver> Wallet<P> {
             self.notes.remove(&transfer.coin);
         }
         self.history.truncate(transfers);
+        self.contacts.unmade_payments(transfers as u64);
         self.contacts.restore_tombstones(attempt.tombstones);
         self.contacts.restore_received(attempt.received);
         self.withdrawals
@@ -4260,21 +4267,29 @@ impl Wallet {
         })
     }
 
-    /// Open format 47 as well as the current keyfile format, exclusively
-    /// for a faucet whose wallet is named by the network's genesis deposit.
-    /// Format 48 adds contact removal bookkeeping without changing wallet
+    /// Open formats 47 and 48 as well as the current keyfile format,
+    /// exclusively for a faucet whose wallet is named by the network's
+    /// genesis deposit. Format 48 adds contact removal bookkeeping, and
+    /// format 49 the paid introduced requests and the contacts who told this
+    /// wallet they paid a coin (all in [`Contacts`]; history's layout is
+    /// unchanged since format 48), neither changing wallet
     /// identity, proofs or signed payments. The next state save uses the
     /// current format.
     pub(crate) fn from_faucet_keyfile(bytes: &[u8]) -> Result<Self, WalletError> {
-        if glass_core::wire::decode_prefix::<u32>(bytes).is_some_and(|(format, _)| format == 47) {
-            let saved = glass_core::wire::decode_exact::<Persisted<Mock, Contacts47>>(bytes)
+        fn open<C: serde::de::DeserializeOwned + Into<Contacts>>(
+            bytes: &[u8],
+        ) -> Result<Wallet, WalletError> {
+            let saved = glass_core::wire::decode_exact::<Persisted<Mock, C>>(bytes)
                 .ok_or(WalletError::BadKeyfile)?;
             let prover = Mock {
                 uniqueness_window: saved.account.proof.uniqueness_window,
             };
-            Self::build(saved, prover)
-        } else {
-            Self::from_keyfile(bytes)
+            Wallet::build(saved, prover)
+        }
+        match glass_core::wire::decode_prefix::<u32>(bytes).map(|(format, _)| format) {
+            Some(47) => open::<Contacts47>(bytes),
+            Some(48) => open::<Contacts48>(bytes),
+            _ => Self::from_keyfile(bytes),
         }
     }
 
@@ -4965,6 +4980,33 @@ mod tests {
         assert!(!w.contacts().is_tombstoned(&hash, 0));
     }
 
+    /// A payment to a signed request unmade as interrupted after a reload
+    /// takes back its evidence and leaves the contacts as they were before
+    /// it, the earlier payments' evidence included.
+    #[test]
+    fn an_unmade_payment_takes_back_its_payment_to_a_request() {
+        let mut w = wallet(1);
+        w.mint(Value(10)).unwrap();
+        let payee = wallet(2).address();
+        w.send(payee, Value(1)).unwrap();
+        w.contacts_mut().paid_by([1; 32], 0);
+        let before = w.clone();
+        w.send(payee, Value(2)).unwrap();
+        w.contacts_mut().paid_by([2; 32], 1);
+        w.begin_payment(&before);
+        let mut reloaded = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
+        assert_eq!(reloaded.unmake_payment(), Some(vec![1]));
+        assert_eq!(reloaded.contacts(), before.contacts());
+        assert_eq!(
+            reloaded
+                .contacts()
+                .request_payments(&[1; 32])
+                .collect::<Vec<_>>(),
+            [0]
+        );
+        assert_eq!(reloaded.contacts().request_payments(&[2; 32]).count(), 0);
+    }
+
     #[test]
     fn the_wallet_keeps_the_blind_its_prover_returns() {
         let prover = glass_core::testing::Shim {
@@ -5616,25 +5658,58 @@ mod tests {
     }
 
     #[test]
-    fn format_47_faucet_keyfile_retains_the_signed_pending_transaction() {
-        // Both fixtures used the same deterministic public demo wallet.
-        let older = include_bytes!("../tests/fixtures/pending-format47-no-sent.bin");
-        let current = include_bytes!("../tests/fixtures/pending-format48-no-sent.bin");
-        assert_eq!(Wallet::from_keyfile(older), Err(WalletError::BadKeyfile));
-        let loaded = Wallet::from_faucet_keyfile(older).unwrap();
-        assert!(loaded.pending_transaction().is_some());
-        assert!(loaded == Wallet::from_keyfile(current).unwrap());
-        assert!(loaded.to_keyfile() == current);
-        assert_eq!(
-            Wallet::from_faucet_keyfile(&older[..older.len() - 1]),
-            Err(WalletError::BadKeyfile)
+    fn format_47_and_48_faucet_keyfiles_retain_the_signed_pending_transaction() {
+        // Every fixture used the same deterministic public demo wallet.
+        let current = include_bytes!("../tests/fixtures/pending-format49-no-sent.bin");
+        for older in [
+            &include_bytes!("../tests/fixtures/pending-format47-no-sent.bin")[..],
+            &include_bytes!("../tests/fixtures/pending-format48-no-sent.bin")[..],
+        ] {
+            assert_eq!(Wallet::from_keyfile(older), Err(WalletError::BadKeyfile));
+            let loaded = Wallet::from_faucet_keyfile(older).unwrap();
+            assert!(loaded.pending_transaction().is_some());
+            assert!(loaded == Wallet::from_keyfile(current).unwrap());
+            assert!(loaded.to_keyfile() == current);
+            assert_eq!(
+                Wallet::from_faucet_keyfile(&older[..older.len() - 1]),
+                Err(WalletError::BadKeyfile)
+            );
+            let mut trailing = older.to_vec();
+            trailing.push(0);
+            assert_eq!(
+                Wallet::from_faucet_keyfile(&trailing),
+                Err(WalletError::BadKeyfile)
+            );
+        }
+    }
+
+    /// A paid introduced request recorded in the contacts is saved with the
+    /// keyfile, and a reload holds it as it was.
+    #[test]
+    fn a_paid_introduced_request_survives_a_keyfile_reload() {
+        let mut w = wallet(1);
+        let introducer = wallet(2);
+        w.new_address();
+        let request = w
+            .signed_request(Chain::Local, 0, None, Some(Value(3)), Some("Coffee".into()))
+            .unwrap();
+        let card = introducer
+            .signed_card(Chain::Local, 0, Some("https://courier.test".into()))
+            .unwrap()
+            .mailbox();
+        assert!(
+            w.contacts_mut()
+                .record_paid_introduced(card, [(request.clone(), 10, 20)])
         );
-        let mut trailing = older.to_vec();
-        trailing.push(0);
-        assert_eq!(
-            Wallet::from_faucet_keyfile(&trailing),
-            Err(WalletError::BadKeyfile)
-        );
+        let reloaded = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
+        let [record] = reloaded.contacts().paid_introduced() else {
+            panic!("one record");
+        };
+        assert_eq!(record.card, card);
+        assert_eq!(record.request.0, request);
+        assert_eq!(record.hash(), request.request_hash().ok());
+        assert_eq!((record.posted_at, record.paid_at), (10, 20));
+        assert!(reloaded == w);
     }
 
     #[test]
@@ -6450,8 +6525,8 @@ mod tests {
                 ))
             ),
             (
-                3994,
-                "3ef1f37b84bedb9160499617f2f8b262ff95ce65dd6145058555aca79b59b3fc".to_string()
+                3997,
+                "87a98eba1a2252be87226a4ab5900e2f66e373adc7f71c18acd7c6eaf4c2b6b3".to_string()
             )
         );
     }

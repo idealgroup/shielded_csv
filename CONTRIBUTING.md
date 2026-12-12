@@ -310,20 +310,21 @@ new build has saved cannot be read by the build before it, so after such a
 change a rollback does not bring back the wallets opened since: fix
 forward.
 
-The faucet's format 47 reader (`Wallet::from_faucet_keyfile`) shows the
-pattern. Format 48 added fields to the wallet's contacts. The reader keeps
-a frozen copy of the old part, `Contacts47` (`crates/wallet/src/contacts.rs`),
-with exactly the fields format 47 wrote, in their order, since bincode
-encodes fields by position. The saved structs are generic over that part
-(`Persisted<P, C>`, `SavedAccount<P, C>`), so the rest decodes unchanged,
-and `From<Contacts47> for Contacts` fills the new fields with empty values.
+The faucet's format 47 and 48 readers (`Wallet::from_faucet_keyfile`) show
+the pattern. Formats 48 and 49 each added fields to the wallet's contacts.
+Each reader keeps a frozen copy of the old part, `Contacts47` and
+`Contacts48` (`crates/wallet/src/contacts.rs`), with exactly the fields that
+format wrote, in their order, since bincode encodes fields by position. The
+saved structs are generic over that part (`Persisted<P, C>`,
+`SavedAccount<P, C>`), so the rest decodes unchanged, and `From<Contacts47>`
+and `From<Contacts48>` for `Contacts` fill the new fields with empty values.
 The leading format number chooses the decoder. The converted state then
 passes the same `Wallet::build` checks as a current keyfile, so the old file
 is validated, not trusted. Opening writes nothing; the next save writes
-format 48. Its test,
-`format_47_faucet_keyfile_retains_the_signed_pending_transaction`, opens a
-keyfile the format 47 build wrote and checks that it equals the format 48
-fixture of the same wallet, re-encodes to it byte for byte, keeps the signed
+format 49. Its test,
+`format_47_and_48_faucet_keyfiles_retain_the_signed_pending_transaction`,
+opens the keyfiles the format 47 and 48 builds wrote and checks that each
+equals the format 49 fixture of the same wallet, re-encodes to it byte for byte, keeps the signed
 pending transaction, and refuses the file truncated or extended. That
 reader serves the faucet alone; under this rule the same reader goes into
 every open and restore.

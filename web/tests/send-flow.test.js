@@ -179,7 +179,11 @@ async function harness({ browser = false, passWarnings = true, props = {}, book 
       if (name === "./captcha.js") return { GATED: true };
       if (name.includes("press-depth")) return { PressDepth: ({ children, onClick, disabled, type, ...props }) => React.createElement("button", { type: type ?? "button", onClick, disabled, "aria-label": props["aria-label"], "aria-current": props["aria-current"], "aria-pressed": props["aria-pressed"] }, children) };
       if (name.includes("floating-label")) return { FloatingLabelInput: ({ label, value, onChange, inputRef }) => React.createElement("input", { "aria-label": label, value, ref: inputRef, onChange: event => onChange(event.target.value) }) };
-      // Radios named by their options, so no button shares their names.
+      // Radios named by their options, so no button shares their names;
+      // Activity's tabs (Send to multiple recipients' kinds) the same way.
+      if (name === "./activity-tabs.jsx") return { ActivityTabs: ({ label, options, value, onChange }) =>
+        React.createElement("div", { role: "radiogroup", "aria-label": label }, options.map(option =>
+          React.createElement("input", { key: option.value, type: "radio", "aria-label": option.label, checked: value === option.value, onChange: () => onChange(option.value) }))) };
       if (name.includes("segmented-control")) return { SegmentedControl: ({ label, options, value, onValueChange }) =>
         React.createElement("div", { role: "radiogroup", "aria-label": label }, options.map(option =>
           React.createElement("input", { key: option.value, type: "radio", "aria-label": option.label, checked: value === option.value, onChange: () => onValueChange(option.value) }))) };
@@ -1072,7 +1076,7 @@ test("Send: contacts, starter X handles and past tip recipients share an alphabe
     names,
     props: {
       recents: [{ handle: "alexa" }, { handle: "Berta" }],
-      tipped: ["yves", "berta", "LiamEagen"],
+      tipped: ["yves", "berta", "liameagen"],
       profiles: {
         berta: { handle: "BerTa", name: "Berta", picture: false, at: 1 },
         liameagen: { handle: "LIAMEagen", name: "Liam", picture: false, at: 1 },
@@ -1131,18 +1135,57 @@ test("Send: contacts, starter X handles and past tip recipients share an alphabe
 });
 
 test("Send: a starter handle keeps its case over a saved all-lowercase profile", async () => {
-  const names = tipNames({ liameagen: { registered: true, handle: "liameagen", address: "a".repeat(64) } });
-  const app = await harness({ names, props: { profiles: { liameagen: { handle: "liameagen", name: "Liam", picture: false, at: 1 } } } });
+  const names = tipNames({ lucidluckylee: { registered: true, handle: "lucidluckylee", address: "a".repeat(64) } });
+  const app = await harness({ names, props: { profiles: { lucidluckylee: { handle: "lucidluckylee", name: "Lee", picture: false, at: 1 } } } });
   try {
-    const row = recipientRows(app).find((r) => r.getAttribute("aria-label") === "Tip @LiamEagen on X");
+    const row = recipientRows(app).find((r) => r.getAttribute("aria-label") === "Tip @lucidLuckyLee on X");
     assert.ok(row, "the list shows the starter's case");
     await app.click(row);
-    assert.equal(handleField(app)?.value, "LiamEagen", "and so does the review");
-    assert.deepEqual(names.calls, [["resolve", "liameagen"]]);
+    assert.equal(handleField(app)?.value, "lucidLuckyLee", "and so does the review");
+    assert.deepEqual(names.calls, [["resolve", "lucidluckylee"]]);
   } finally { await app.close(); }
 });
 
-const chipButtons = (app) => [...app.host.querySelectorAll(`${recentGroup} button`)];
+// Send to lists the wallet's saved X contacts (`xContacts`), not the
+// starters: a handle removed is gone unless the wallet tipped it, and one
+// saved keeps the case it was saved in.
+test("Send: Send to lists the wallet's saved X contacts in place of the starters", async () => {
+  const names = tipNames({ erin_x: { registered: false, handle: "erin_x", address: null } });
+  const app = await harness({ names, props: {
+    tipped: ["robin_linus"],
+    xContacts: [{ handle: "erin_x", shown: "Erin_X", name: "Erin" }, { handle: "liameagen", shown: "liameagen", name: "" }],
+  } });
+  try {
+    assert.deepEqual(recipientNames(app), ["Pay Alice", "Tip @Erin_X on X", "Tip @liameagen on X", "Tip @robin_linus on X"], "a removed starter the wallet tipped stays, from history");
+    await app.click(recipientRows(app).find((row) => row.getAttribute("aria-label") === "Tip @Erin_X on X"));
+    assert.equal(handleField(app)?.value, "Erin_X", "the review shows the saved case");
+    assert.deepEqual(names.calls, [["resolve", "erin_x"]]);
+  } finally { await app.close(); }
+});
+
+// A handle removed from the saved X contacts (`xRemoved`) is left out of
+// Send to though the wallet tipped it; typed as @handle it is still read.
+test("Send: a removed X contact the wallet tipped is not listed, and can still be typed", async () => {
+  const names = tipNames({ robin_linus: { registered: false, handle: "robin_linus", address: null } });
+  const app = await harness({ names, props: {
+    tipped: ["robin_linus", "yves"],
+    recents: [{ handle: "robin_linus" }],
+    xContacts: [{ handle: "liameagen", shown: "liameagen", name: "" }],
+    xRemoved: ["robin_linus"],
+  } });
+  try {
+    assert.deepEqual(recipientNames(app), ["Pay Alice", "Tip @liameagen on X", "Tip @yves on X"], "history does not bring a removed handle back");
+    await app.search("@robin_linus");
+    assert.deepEqual(recipientNames(app), []);
+    const row = app.typedRow();
+    assert.ok(row && /Tip on X/.test(row.textContent), "the typed handle is read");
+    await app.click(row);
+    assert.equal(handleField(app)?.value, "robin_linus");
+    assert.deepEqual(names.calls, [["resolve", "robin_linus"]]);
+  } finally { await app.close(); }
+});
+
+const chipButtons = (app) =>[...app.host.querySelectorAll(`${recentGroup} button`)];
 const chipNames = (app) => chipButtons(app).map((button) => button.getAttribute("aria-label"));
 
 test("Send: Onboard and four recent payees fill the shortcut strip", async () => {
@@ -1166,7 +1209,7 @@ test("Send: the shortcut strip shows only Onboard before the wallet has paid rec
     assert.deepEqual(chipNames(app), ["Onboard someone new"]);
     await app.many();
     assert.ok(app.button("Choose Alice"));
-    assert.ok(!app.button("Choose @LiamEagen"), "Multiple offers X handles only with batch tipping");
+    assert.ok(!app.button("Choose @liameagen"), "Multiple offers X handles only with batch tipping");
   } finally { await app.close(); }
 });
 
@@ -1641,7 +1684,7 @@ test("Send: Multiple sorts contacts, starter X handles and past tip recipients t
     assert.equal(app.manyField().getAttribute("aria-label"), "Contact or X @handle");
     assert.equal(app.manyField().placeholder, "Contact or X @handle");
     assert.deepEqual(labels(), [
-      "Choose Alba", "Choose @alexa", "Choose @carol", "Choose @LiamEagen", "Choose @lucidLuckyLee",
+      "Choose Alba", "Choose @alexa", "Choose @carol", "Choose @liameagen", "Choose @lucidLuckyLee",
       "Choose Mira", "Choose @robin_linus", "Choose @therealyingtong", "Choose @yves", "Choose Zora",
     ]);
     for (const button of rows()) {
@@ -1653,7 +1696,7 @@ test("Send: Multiple sorts contacts, starter X handles and past tip recipients t
     await app.manyType("@carol");
     assert.deepEqual(labels(), ["Choose @carol"], "a remembered handle appears once");
     await app.manyType("@LIAMEAGEN");
-    assert.deepEqual(labels(), ["Choose @LiamEagen"], "a starter this wallet has also tipped appears once");
+    assert.deepEqual(labels(), ["Choose @liameagen"], "a starter this wallet has also tipped appears once");
     await app.manyType("@Zed_9");
     assert.deepEqual(labels(), ["Choose @zed_9"], "a handle typed that is not listed is offered");
     await app.manyKey("Enter");

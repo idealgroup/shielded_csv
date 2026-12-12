@@ -107,10 +107,10 @@ body {
     padding-block: 24px 16px;
 }
 
-/* Send to multiple recipients' tabs: as far under the title as Send to's
-   field is. */
+/* Send to multiple recipients' tabs: a little way under the title, as Add
+   contact's are under the frame's ×. */
 .wallet-many-kinds {
-    padding-top: 24px;
+    padding-top: 12px;
 }
 
 .wallet-compact-frame {

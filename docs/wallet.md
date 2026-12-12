@@ -1393,7 +1393,7 @@ until it is settled, and a later session finds it there again as the contact's. 
 request it never took is refused there, though a contact's card authenticates it,
 since that card's key may have leaked once the contact replaced it. The
 introduction entries listed from it are dropped with it, with the requests only
-they carried, and an introduction left with none goes; entries listed from cards
+they carried (those this wallet paid recorded as paid first, see **Request records**), and an introduction left with none goes; entries listed from cards
 given with payments (below) stay, with their requests, since they are not listed
 again in the session, also when the same card's introduction had entries on the
 public card too.
@@ -1456,7 +1456,10 @@ its requests a contact's. Before acceptance they are not requests from a
 contact. `accept_introduction(card, name)` issues a card for the introducer,
 records the contact and each carried request as a request from it, with every
 entry that carried it (see **Request records**), exactly as one that contact sent
-authenticated, and seals the acceptance: a `ContactUpdate` to the card the
+authenticated; a carried request already settled is not the contact's, and its entries
+are deleted once the contact is saved, but if this wallet paid it, it is recorded as
+paid from the introduction (`Contacts::paid_introduced`, below) in that same save, so its
+history outlives the entries. It seals the acceptance: a `ContactUpdate` to the card the
 introduction carried, with the current time, authenticated under the key of the
 card it was sent to (the public card's, or a shared card's), once for each mailbox
 its entries were found in (a **variant** per mailbox). The introducer opens it only
@@ -1512,7 +1515,8 @@ introduction with no request), checked in the same call that deletes the entries
 arrived after the caller looked makes it return false and delete nothing, so a dismissal never takes
 a request the user was not shown, and the caller shows the introduction again for a fresh decision.
 Before anything is deleted, the requests it carried are recorded as dismissed from that
-introduction (by its card's mailbox and each request's hash) and saved: another copy of the wallet
+introduction (by its card's mailbox and each request's hash), those this wallet paid also
+recorded as paid from it (`Contacts::paid_introduced`, below), and saved: another copy of the wallet
 that still shows the introduction (another tab) reads the record once the save reaches it, pays
 none of them from that listing (`Recipient::listed`), and lists none of them from that card again.
 The record is the introduction's alone: the same request a contact sent, which the introducer
@@ -1526,11 +1530,66 @@ The CLI's `contact introductions` lists each request's hash after the introducti
 `contact dismiss <mailbox> [<hash>...]` names them, refusing with an error if the pull it makes
 first found any other.
 `dismiss_settled_introduction(card, hashes)` deletes the request entries only when the introduction
-carries exactly the requests `hashes`, each paid by this wallet (its hash recorded as
-paid, and a payment sent to its address and mailbox: `paid_introduced`) with every
-payment to it confirmed (`settled_introduced`, which the wasm `introductions` lists
+carries exactly the requests `hashes`, each paid by this wallet (a payment it made to
+that very signed request, recorded against the request's hash as the payment is made,
+`Contacts::request_payments`, and still in history: `paid_introduced`) with every
+payment made to that request confirmed (`settled_introduced`; another payment to the
+same mailbox, for no request or another one, confirmed or not, says nothing of it;
+which the wasm `introductions` lists
 as each request's `settled` for front ends to decide when to ask), checked in the same call that deletes the entries, so a
-request that arrived after the caller looked is never deleted unseen. Standalone contact invitations from the same card remain available to accept or dismiss. The introducer applies the update
+request that arrived after the caller looked is never deleted unseen. Before any entry is
+deleted, each of the requests is recorded as paid from that introduction
+(`Contacts::paid_introduced`: the introducer's card mailbox, the signed request, when the
+courier first took it and when it was paid, the time of the newest payment made to that
+request) and saved,
+so a reload that finds the entries gone still has it to show; a save that fails is undone,
+returns the error and deletes nothing. Every path that drops an introduction, its requests
+or their courier entries records the requests this wallet paid the same way first
+(`record_paid_from`, deciding by `paid_records`: a payment made to that very request,
+confirmed or not, other than one a payment record still under way may unmake, and no record
+of the request yet from any card, so the same request forwarded by two introducers is listed
+once; the record says only that the request was paid, and its payment's row says how that
+stands): this dismissal, `dismiss_introduction`, `accept_introduction` (for the requests it
+does not take as the contact's), `rotate_public_card` (for the requests only the retired
+card's entries carried, in the save that issues the new card), an introduction pushed out of
+the session's list (saved by the pull; a save that fails and is undone lists it again, so
+the pull that takes its entry again records it), and a pull that deletes an introduction entry. The
+pull records at one point, after the entry's card and request verify and before any branch's
+outcome deletes it, unless a contact's record lists the request: whether the request is
+settled or dismissed from that card, met under a contact's card that is not the one accepted,
+refused because the card holding it is no longer the contact's current one or the mailbox is
+no longer the public card (a retired card, say, after the sender was added as a contact), or
+met on a card since retired (taken for that alone). A recording
+made in memory is held by a save before any entry is deleted (`delete_entry`). So a wallet
+closed after paying a request, before its introduction was dismissed as settled, keeps its
+history: the next pull records it and deletes its entry. The evidence of the payment is
+never pushed out (below), so this holds however long the wallet stays closed and however
+many payments it makes before the pull. A request is recorded once, from the first card met
+carrying it, however many introducers forwarded it (`Contacts::paid_recorded`), and every
+record is kept: at most one per request this wallet paid, so they grow no faster than
+history. A later copy of the wallet must hold a record of every request the earlier one
+recorded, by its hash, from whichever card, to replace the backup (`preserves_requests`), so
+a copy that never saw one (another tab, an older backup) cannot replace the backup that
+holds it and lose the request's paid row once its courier entry is gone, while one that
+recorded the same request from another introducer's forward can. The record settles nothing: the request's hash
+is tombstoned by its payment, as before. The tombstone alone is no evidence of payment,
+since a declined or dismissed request leaves the same one, and a payment to the same
+mailbox for no request or for another request does not pay it: each payment to a signed
+request keeps its history id against the request's hash (`Contacts::request_payments`), and
+a payment unmade as interrupted takes its id back, leaving exactly what was kept before it.
+These ids are never pushed out: history keeps every payment, so they grow no faster than
+history, and a request an introduction still lists stays paid however many payments follow.
+The wasm
+`paid_introduced_requests` lists the records, each with `payments`, the ids of the history's
+payments made to that very request (`payments_to_request`), which `introductions` also gives
+for each request it lists; the CLI's
+`request list --all` lists them as `from introduction <card mailbox> ... paid`.
+One case still loses a paid request's record. Its payment stays in history; only the
+request's paid row goes: an introduction the pull now refuses for reasons of its own (its
+card refused, its signature or scope wrong) is deleted unrecorded, even where an earlier
+session listed it and this wallet paid its request: recording from it would trust a card
+the wallet has just refused.
+Standalone contact invitations from the same card remain available to accept or dismiss. The introducer applies the update
 as the contact's first update, which ends `pending`. The sender's card in an
 introduction or update must be for this network and be neither an address of the
 wallet's own nor another contact's. An introduction and an acceptance must also name
@@ -2083,8 +2142,15 @@ current or earlier, whose current card a front end pays again, and nobody for a
 payment of a request, a contact's own or a stranger's invoice a contact passed
 on, whomever it is named for. A card is shared with the payment (above) unless an accepted
 contact is among those the recipient belongs to.
-A handoff credited at once reports the contact (`Received::from`); one kept pending
-and credited later does not yet. A signed request can still be posted again by
+A handoff the payer's card key authenticated names its payer for good: as the
+handoff is taken, the wallet notes that contact against the coin's identifier
+(`Contacts::payer`, kept in the keyfile and the backup), and takes the note back
+if the handoff is refused. So a coin credited at once and one kept pending and
+credited once its sigil lands are named alike, in `Received::from` and, after any
+reload, by `payer(transfer)`: the contact whose card key authenticated the coin's
+handoff while it is a contact, and nobody for an untold or anonymous coin, one
+handed over by file or link, or once that contact is removed. `glass wallet
+history` prints it (`from contact <name> (<id>)`). A signed request can still be posted again by
 anyone who has it, which its record, or the tombstone a dropped one leaves, handles
 once the wallet has dealt with it.
 Listing a request or introduction changes no account state, so they are listed while
@@ -2096,7 +2162,7 @@ system's on native builds, the browser's (`Date.now`) in wasm.
 The browser calls (`crates/wallet-wasm`): `public_card`, `rotate_public_card`,
 `add_contact(name, card)`, `contacts`, `rename_contact`, `remove_contact(id)`, `introductions`,
 `accept_introduction(address, name)`, `dismiss_introduction(address, hashes)`,
-`dismiss_settled_introduction(address, hashes)`,
+`dismiss_settled_introduction(address, hashes)`, `paid_introduced_requests`,
 `send_contact_request(id, amount, memo)`, `cancel_contact_request(id, hash)`,
 `requests` (each with `id`, `hash`, `from`, `from_name`, `contested`: `id`
 names who asked for what, the request hash and the contact, so one request two
@@ -2108,7 +2174,8 @@ see **Names**), `dismiss_request(hash)`, `sent_requests` and
 `{ contact, name }`, or `null`) and `attribution(request)` (the contact a
 payment to it tells who paid, `{ contact, name }`, or `null`; see **Names**),
 `history` (each sent payment's `payee`, the contact `payee(transfer)` names, and
-`pay_again_to`, the contact `pay_again_to(transfer)` names, or `null`),
+`pay_again_to`, the contact `pay_again_to(transfer)` names, or `null`, and each
+received coin's `payer`, the contact `payer(transfer)` names, or `null`),
 `set_contacts_courier(id, courier)`, `new_contact_card(id)`, and `pay` with
 `tell_sender`, `disclosure` (`{ tell, attach }`, `Recipient::expect`; a refusal
 carries `disclosureChanged` and `disclosureIndex`) and `require_unpaid` (a refusal
@@ -3628,12 +3695,16 @@ settled, a settled one settled as far (a record or the tombstone it left), and
 every tombstone; and every decline owed, for the contact it is owed: that
 contact's record of the request, settled (still owing the decline, or having sent
 it), or the hash among that contact's declines or cancellations once the record
-was dropped. So a copy with more saves that never collected a request cannot
+was dropped; and a record of every request recorded as paid from an introduction, by its
+hash, from whichever card (`Contacts::paid_introduced`, which keeps every record). So a copy with more saves that
+never collected a request cannot
 replace the backup holding the only durable copy of a request its contact sees
 open, one that missed a payment or dismissal cannot bring a settled request
 back open, and one that dismissed the same request having had it only from
 another contact, and so never owed this one a decline, cannot replace the backup
-that owes it. A mailbox the earlier state holds contested (**Names**) stays so:
+that owes it; nor can one that never recorded a paid introduced request replace the
+backup whose record is the request's only trace once its courier entry is gone. A mailbox
+the earlier state holds contested (**Names**) stays so:
 every record the later copy keeps to it is contested, so a copy that never
 had one of the requests to it (one that heard Alice cancel before her request
 came, say, and had it only as Carol's forward) cannot replace the backup and
@@ -4069,6 +4140,9 @@ account proof statement. Format 31 added the consensus window to proof
 statements. Format 32 holds state under consensus version 18's hashes. Format
 33 holds version-19 network state and deployment-bound requests, and format
 34 holds coins that pay consensus version 20's addresses. The wallet requires
+format 49, which keeps the requests introductions carried that it paid once
+their introduction is dismissed as settled, the payment that paid each
+signed request, and the contact who told it it paid each coin, on
 format 48, which records the contacts removed (see Removing a contact), on
 format 47, which records each received coin's kind (`Received`), on
 format 46, which keeps with each withdrawal the address and key of the bridge
@@ -4496,8 +4570,8 @@ faucet is set up in this order:
 2. Make the faucet's wallet: `glass faucet --config glass_coins.toml address`
    makes `<data_dir>/wallet/wallet.bin` if there is none, offline and bound to
    the genesis ledger, and prints its address (hex). Run again, it prints the
-   same address. It reads the current keyfile and format 47 without writing
-   either. It leaves older unsupported formats and other networks' keyfiles
+   same address. It reads the current keyfile and formats 47 and 48 without
+   writing any of them. It leaves older unsupported formats and other networks' keyfiles
    in place. For a new network, move `<data_dir>/wallet` aside deliberately
    first. It takes the faucet's lock, so it fails while the faucet runs.
 3. Put that address and the amount in `[genesis_deposit]`, the same for
@@ -4551,10 +4625,10 @@ start, could start a ledger over, before the node has served anything; the
 node's next start on the checkpoint closes that window.
 
 A genesis-backed faucet refuses a missing, unsupported or incompatible
-wallet and keeps its data in place. Its format 47 reader preserves the
+wallet and keeps its data in place. Its format 47 and 48 readers preserve the
 wallet's seed, instance, balances and pending signed state. Its next normal
-wallet save uses format 48. An older binary needs its original reader until
-that save, and further operation after the save requires a format 48 reader.
+wallet save uses format 49. An older binary needs its original reader until
+that save, and further operation after the save requires a format 49 reader.
 A faucet configured without a genesis deposit can set an older wallet's
 directory aside and start empty, under its `faucet.lock`.
 Only the keyfile's leading format tells older from corrupt: corruption that
@@ -5308,6 +5382,14 @@ choose a provider again on its same unfinished receiver. Other providers'
 asks remain until their own payments arrive or the user removes them. The app does not invent a
 refusal, and the earlier payment may still arrive.
 
+Wallet keyfile and backup format 49 keeps the requests introductions carried
+that the wallet paid, recorded as each introduction is dismissed as settled,
+the history id of the payment that paid each signed request, and, by coin
+identifier, the contact whose card key authenticated each coin's handoff
+(see Contacts). Its history entries keep format 48's layout. Ordinary wallet opens and encrypted backup restores refuse
+format 48; the faucet's address check and genesis-backed startup read it, as
+they read format 47, to retain the wallet the existing network funded.
+
 Wallet keyfile and backup format 48 adds the contacts removed, each with the
 mailboxes it was given and the couriers they are still collected at, and lets
 a request's record name a removed contact. Ordinary wallet opens and
@@ -5392,7 +5474,7 @@ outcomes to format 19's prepared sigils, pending incoming candidates, independen
 confirmation progress, completed-proof and successful-handoff delivery, and
 per-publication retry metadata. Formats 18 and 19 introduced the independent
 delivery flags. Keyfiles and encrypted backups use the same versioned account
-record and require format 48, which records the contacts removed.
+record and require format 49, which keeps the paid introduced requests.
 Retry metadata and the refresh cursor change no account proof, signed pending
 sigil, receipt or coin witness. The deterministic format-11 history fixture in
 `crates/wallet/tests/fixtures` covers refusal of earlier history encodings.

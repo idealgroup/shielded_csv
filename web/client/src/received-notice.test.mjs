@@ -6,7 +6,7 @@ const pay = (counterparty, amount = 5) => ({ id: `${counterparty}-${amount}`, di
 const code = { tab: "request", view: "show", mode: "qr", address: "shown" };
 
 test("a payment to another address while Request shows its code does not switch, and says so", () => {
-  const { activity, notice } = routeReceived([pay("other")], code, (a) => (a === "other" ? "Bob" : undefined));
+  const { activity, notice } = routeReceived([pay("other")], code, (tx) => (tx.counterparty === "other" ? "Bob" : undefined));
   assert.equal(activity, false);
   assert.equal(notice, "Received ₿ 5 from Bob");
 });
