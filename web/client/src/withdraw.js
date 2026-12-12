@@ -464,10 +464,10 @@ export function postText(gate, code, l1 = "mainnet") {
 }
 
 // X's compose window with the post written: the text can be edited there,
-// and only the code and the required words have to survive.
-export function postIntent(gate, code, site, l1) {
+// and only the code and the required words have to survive. It carries no
+// link to the wallet site.
+export function postIntent(gate, code, l1) {
   const query = new URLSearchParams({ text: postText(gate, code, l1) });
-  if (site) query.set("url", site);
   return `https://x.com/intent/post?${query}`;
 }
 

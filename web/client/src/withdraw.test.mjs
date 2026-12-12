@@ -818,10 +818,10 @@ test("the default post says what is done and where to, the code, the required wo
   assert.equal(l1Name("test"), "testnet");
   assert.equal(l1Name("local"), "testnet");
   assert.equal(postText(gate, "shielded-0123456789ab", l1Name("test")), `Unshielding to testnet from shielded-0123456789ab ${gate.require[0]}`);
-  const intent = new URL(postIntent(gate, "shielded-0123456789ab", "https://wallet.example/", "mainnet"));
+  const intent = new URL(postIntent(gate, "shielded-0123456789ab", "mainnet"));
   assert.equal(intent.origin + intent.pathname, "https://x.com/intent/post");
   assert.equal(intent.searchParams.get("text"), text);
-  assert.equal(intent.searchParams.get("url"), "https://wallet.example/");
+  assert.equal(intent.searchParams.has("url"), false);
   assert.equal(createWithdrawals({ serialized: (fn) => fn(), requireWallet: () => null, rails: { available: true }, chain: "main" }).l1, "mainnet");
 });
 

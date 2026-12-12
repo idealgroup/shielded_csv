@@ -5560,7 +5560,7 @@ function UnlockWithdrawals({ bridge, onUnlocked, onLeaving }) {
           <PressDepth
             onClick={() => {
               onLeaving?.();
-              window.open(postIntent(gate, code, location.origin + location.pathname, wallet.withdrawals.l1), "_blank", "noopener");
+              window.open(postIntent(gate, code, wallet.withdrawals.l1), "_blank", "noopener");
             }}
           >
             Post on X
