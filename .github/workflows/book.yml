@@ -5,7 +5,14 @@
 #
 # Pull requests that touch docs/ build and check the book without deploying.
 #
-# Repository setting it needs: Settings → Pages → Source "GitHub Actions".
+# The book is served at https://spec.shieldedcsv.com/ (docs/book.toml's
+# site-url is "/"); the old https://ideal.group/shielded_csv/ address
+# redirects there. Setup it needs:
+# - Settings → Pages → Source "GitHub Actions".
+# - Settings → Pages → Custom domain `spec.shieldedcsv.com`, with "Enforce
+#   HTTPS" on. With an Actions source the domain lives in this setting; a
+#   CNAME file in the artifact is not used.
+# - DNS: `spec.shieldedcsv.com CNAME idealgroup.github.io`.
 name: Book
 
 on:
