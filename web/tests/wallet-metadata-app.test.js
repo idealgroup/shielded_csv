@@ -4313,8 +4313,7 @@ test("real App: My contact shows the wallet's public card, and a new card needs 
     const dialog = app.host.querySelector('[role="dialog"][aria-label="My contact"]');
     assert.equal(dialog.querySelector("h1").textContent, "My contact");
     const instructions = document.getElementById(dialog.getAttribute("aria-describedby"));
-    assert.match(instructions.textContent, /Contacts → Add contact/);
-    assert.match(instructions.textContent, /scan this QR or paste the link/);
+    assert.equal(instructions.textContent.trim(), "Share this card so someone can add you and send or request payments.");
     await app.click(instructions);
     assert.ok(app.host.contains(dialog), "the instructions stay visible when tapped");
     assert.ok(app.button("Add contact"), "Contacts stays mounted behind it");

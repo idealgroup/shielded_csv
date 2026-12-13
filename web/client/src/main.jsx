@@ -2174,7 +2174,6 @@ function MyCardDialog({ actions, onClose }) {
       <h1 className="shrink-0 text-xl font-bold">My contact</h1>
       <p id={helpId} className="mt-2 max-w-[36ch] shrink-0 text-center text-sm leading-snug">
         Share this card so someone can add you and send or request payments.
-        In Shielded CSV, they open <strong>Contacts → Add contact</strong> and scan this QR or paste the link you copy. Opened from a phone's camera or a browser, the link goes straight to Add contact.
       </p>
       <div className="wallet-my-contact-qr flex aspect-[10/11] min-h-[180px] max-h-[22rem] w-full flex-col">
         <MyCardView actions={actions} onMessage={setMessage} />
