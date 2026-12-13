@@ -488,6 +488,10 @@ async function route(req, res) {
     return serveStatic(req, res, filePath + ".html");
   }
 
+  // A module build that is gone reads as gone from another origin too:
+  // without the header a page there sees a failed request, not a 404, and
+  // cannot tell that the manifest it holds names an earlier build.
+  if (filePath.startsWith(SDK_ROOT + path.sep)) res.setHeader("Access-Control-Allow-Origin", "*");
   json(res, 404, { error: "Not found" });
 }
 

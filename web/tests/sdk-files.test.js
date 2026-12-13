@@ -53,6 +53,15 @@ test("sdk/ is served to any origin: the manifest revalidated, the pair it names 
     assert.equal(res.headers.get("content-type"), type, file);
     await res.arrayBuffer();
   }
+  // A build that is gone reads as gone from another origin, not as a failed request.
+  const gone = await fetch(`${url}/sdk/0000000000000000/glass_wallet.js`, from);
+  assert.equal(gone.status, 404);
+  assert.equal(gone.headers.get("access-control-allow-origin"), "*");
+  await gone.arrayBuffer();
+  const absent = await fetch(`${url}/absent.js`, from);
+  assert.equal(absent.status, 404);
+  assert.equal(absent.headers.get("access-control-allow-origin"), null);
+  await absent.arrayBuffer();
   // The app's own copy of the network description stays same-origin.
   const own = await fetch(`${url}/network.json`, from);
   assert.equal(own.status, 200);

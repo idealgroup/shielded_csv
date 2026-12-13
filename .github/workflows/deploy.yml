@@ -360,9 +360,10 @@ jobs:
               install -d -m 755 /etc/glasscoins
               install -m 600 "$stage/app.env" /etc/glasscoins/app.env
             fi
-            # The wallet module's earlier builds stay beside the new one
+            # Earlier builds of the wallet module stay beside the new one
             # (dist/sdk/<hash>/): whoever read the manifest before this
-            # deploy still finds the pair it named.
+            # deploy still finds the pair it named. No apostrophe here: the
+            # script is one quoted argument, which it would end.
             sh "$stage/keep-sdk-builds.sh" save /opt/glasscoins/app "$stage/sdk-builds"
             rm -rf /opt/glasscoins/app/*
             tar xzf "$stage/app.tar.gz" -C /opt/glasscoins/app

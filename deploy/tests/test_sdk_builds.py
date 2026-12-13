@@ -61,6 +61,26 @@ class KeepSdkBuilds(unittest.TestCase):
             self.assertEqual(builds(app), ['b1', 'b2', 'b3', 'b4', 'b5', 'cccc'])
             self.assertFalse(kept.exists())
 
+    def test_the_old_app_keeps_its_builds(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            app, kept = Path(temporary) / 'app', Path(temporary) / 'kept'
+            build(app, 'aaaa', 1)
+            run('save', app, kept)
+            # A deploy that swaps directories falls back on the old app whole.
+            self.assertEqual((app / 'dist/sdk/aaaa/glass_wallet.js').read_text(), 'aaaa')
+
+    def test_what_is_not_a_build_is_left_behind(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            sdk = base / 'app/dist/sdk'
+            build(base / 'app', 'a b', 1)
+            build(base / 'app', 'Build', 1)
+            (base / 'elsewhere').mkdir()
+            (sdk / 'dddd').symlink_to(base / 'elsewhere')
+            app, kept = self.deploy(base, {'aaaa': 2}, ['cccc'])
+            self.assertEqual(builds(app), ['aaaa', 'cccc'])
+            self.assertFalse(kept.exists())
+
     def test_a_first_deploy_and_an_app_without_the_module_are_left_alone(self):
         with tempfile.TemporaryDirectory() as temporary:
             base = Path(temporary)

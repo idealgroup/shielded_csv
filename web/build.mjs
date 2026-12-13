@@ -134,7 +134,8 @@ function withCsp(html) {
   );
 }
 
-const network = JSON.stringify(JSON.parse(fs.readFileSync("client/network.json", "utf8"))).replace(/</g, "\\u003c");
+const networkDescription = JSON.parse(fs.readFileSync("client/network.json", "utf8"));
+const network = JSON.stringify(networkDescription).replace(/</g, "\\u003c");
 const html = fs
   .readFileSync("client/index.html", "utf8")
   .replace("{{css}}", () => css)
@@ -189,7 +190,7 @@ fs.writeFileSync(path.join(DIST, "sdk", sdkPair, "glass_wallet.js"), sdkGlue);
 fs.writeFileSync(path.join(DIST, "sdk", "manifest.json"), JSON.stringify({
   glue: `${sdkPair}/glass_wallet.js`,
   wasm: `${sdkPair}/glass_wallet_bg.wasm`,
-  network: JSON.parse(fs.readFileSync("client/network.json", "utf8")),
+  network: networkDescription,
 }));
 fs.cpSync("client/images", path.join(DIST, "images"), { recursive: true });
 fs.cpSync("client/fonts", path.join(DIST, "fonts"), { recursive: true });

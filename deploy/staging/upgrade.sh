@@ -163,6 +163,11 @@ install -d -m 755 "$transaction/new"
 install -d -m 700 "$transaction/old"
 tar xzf "$stage/app-staging.tar.gz" --no-same-owner -C "$transaction/new"
 test -s "$transaction/new/dist/network.json"
+# Earlier builds of the wallet module stay beside the new one
+# (dist/sdk/<hash>/), as on main. The installed app keeps its own, for
+# the rollback.
+sh "$stage/keep-sdk-builds.sh" save "$root/app" "$transaction/sdk-builds"
+sh "$stage/keep-sdk-builds.sh" restore "$transaction/new" "$transaction/sdk-builds"
 cp -p "$root/glass" "$config" "$root/x-standin.mjs" "$transaction/old/"
 cp -p "$site" "$transaction/old/site.caddy"
 for unit_file in "${unit_files[@]}"; do

@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -38,6 +39,8 @@ class StagingUpgrade(unittest.TestCase):
         self.site.write_text('old site')
         (self.install / 'app/dist/index.html').write_text('old app')
         (self.install / 'app/dist/network.json').write_text('old network JSON')
+        (self.install / 'app/dist/sdk/aaaa').mkdir(parents=True)
+        shutil.copy(ROOT / 'deploy/keep-sdk-builds.sh', self.stage)
         (self.install / 'x-standin.mjs').write_text('old stand-in')
         for unit in UNIT_FILES:
             (self.units / unit).write_text(f'old {unit}')
@@ -135,6 +138,7 @@ fi
         dist.mkdir()
         (dist / 'index.html').write_text('new app')
         (dist / 'network.json').write_text('new network JSON')
+        (dist / 'sdk/cccc').mkdir(parents=True)
         with tarfile.open(self.stage / 'app-staging.tar.gz', 'w:gz') as archive:
             archive.add(dist, arcname='dist')
         env = {**os.environ, 'INSTALL': str(self.install), 'CALLS': str(self.calls), 'NETWORK': NETWORK,
@@ -160,6 +164,8 @@ fi
         self.assertTrue(all((self.units / unit).read_text() == f'new {unit}' for unit in UNIT_FILES))
         self.assertEqual(self.site.read_text(), 'new site')
         self.assertEqual((self.install / 'app/dist/index.html').read_text(), 'new app')
+        # The wallet module's earlier build stays beside the new one.
+        self.assertEqual(sorted(path.name for path in (self.install / 'app/dist/sdk').iterdir()), ['aaaa', 'cccc'])
         calls = self.calls.read_text().splitlines()
         self.assertLess(calls.index('verify faucet new'), calls.index('systemctl start glass-faucet-test-node'))
         self.assertIn('systemctl start glass-faucet-test-faucet', calls)
@@ -202,6 +208,7 @@ fi
         self.assertIn('BUILD=old', (self.install / 'glass').read_text())
         self.assertIn('mailbox_cap = 64', self.installed.read_text())
         self.assertEqual((self.install / 'app/dist/index.html').read_text(), 'old app')
+        self.assertEqual([path.name for path in (self.install / 'app/dist/sdk').iterdir()], ['aaaa'])
         self.assertEqual(self.site.read_text(), 'old site')
         self.assertTrue(all((self.units / unit).read_text() == f'old {unit}' for unit in UNIT_FILES))
 
