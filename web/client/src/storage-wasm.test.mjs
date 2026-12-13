@@ -17,12 +17,21 @@ test("WASM keeps the keyfile in the storage its host gives", async () => {
     removeItem: () => {},
   });
   await assert.rejects(GlassWallet.create(network), /disk full/);
+  // Whatever it throws is reported, and the call ends.
+  GlassWallet.use_storage({ getItem: () => { throw null; }, setItem: () => {}, removeItem: () => {} });
+  assert.throws(() => GlassWallet.exists(), /the storage threw/);
+  await assert.rejects(GlassWallet.create(network), /the storage threw/);
+  GlassWallet.use_storage({ getItem: () => null, setItem: () => { throw { code: "EIO" }; }, removeItem: () => {} });
+  await assert.rejects(GlassWallet.create(network), /EIO/);
 
   // So does one that would save later: nothing tells whether it did.
   assert.throws(() => GlassWallet.use_storage({ getItem: () => null }), /setItem/);
   GlassWallet.use_storage({ getItem: () => null, setItem: async () => {}, removeItem: () => {} });
   await assert.rejects(GlassWallet.create(network), /setItem returned a promise/);
   GlassWallet.use_storage({ getItem: async () => null, setItem: () => {}, removeItem: () => {} });
+  assert.throws(() => GlassWallet.exists(), /getItem must return a string or null/);
+  // Nor is a read that returns nothing taken for no wallet stored.
+  GlassWallet.use_storage({ getItem: () => undefined, setItem: () => {}, removeItem: () => {} });
   assert.throws(() => GlassWallet.exists(), /getItem must return a string or null/);
 
   const saved = new Map();
@@ -36,8 +45,10 @@ test("WASM keeps the keyfile in the storage its host gives", async () => {
   assert.deepEqual([...saved.keys()], ["glass_wallet_keyfile"]);
   assert.equal(GlassWallet.exists(), true);
   const opened = await GlassWallet.open(network);
+  let file;
   try {
     assert.equal(opened.identity(), made.identity);
+    file = opened.export_keyfile();
   } finally {
     opened.free();
     made.wallet.free();
@@ -47,6 +58,42 @@ test("WASM keeps the keyfile in the storage its host gives", async () => {
 
   GlassWallet.use_storage(undefined);
   assert.throws(() => GlassWallet.exists(), /localStorage is not available/);
+  // A call that stores nothing and looks at nothing stored needs no storage.
+  assert.equal(typeof GlassWallet.checked_keyfile(network, file, true), "string");
+  assert.throws(() => GlassWallet.checked_keyfile(network, file, false), /localStorage is not available/);
+});
+
+test("WASM takes the storage named when a call is made", async () => {
+  await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
+  const network = { publisher: "http://publisher.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
+  const store = () => {
+    const saved = new Map();
+    return { saved, getItem: (key) => saved.get(key) ?? null, setItem: (key, value) => saved.set(key, value), removeItem: (key) => saved.delete(key) };
+  };
+  const [first, second] = [store(), store()];
+  const open = [];
+  try {
+    // Another storage is named before the first call's promise has settled.
+    GlassWallet.use_storage(first);
+    const creating = GlassWallet.create(network);
+    GlassWallet.use_storage(second);
+    const [a, b] = await Promise.all([creating, GlassWallet.create(network)]);
+    open.push(a.wallet, b.wallet);
+    assert.notEqual(a.identity, b.identity);
+    assert.equal(GlassWallet.keyfile_identity(first.saved.get("glass_wallet_keyfile")), a.identity);
+    assert.equal(GlassWallet.keyfile_identity(second.saved.get("glass_wallet_keyfile")), b.identity);
+
+    GlassWallet.use_storage(first);
+    const opening = GlassWallet.open(network);
+    GlassWallet.use_storage(second);
+    const [opened, other] = await Promise.all([opening, GlassWallet.open(network)]);
+    open.push(opened, other);
+    assert.equal(opened.identity(), a.identity);
+    assert.equal(other.identity(), b.identity);
+  } finally {
+    for (const wallet of open) wallet.free();
+    GlassWallet.use_storage(undefined);
+  }
 });
 
 test("WASM keeps an open wallet in the storage it was opened in", async () => {
@@ -63,10 +110,11 @@ test("WASM keeps an open wallet in the storage it was opened in", async () => {
   const b = (await GlassWallet.create(network)).wallet;
   try {
     const before = second.saved.get("glass_wallet_keyfile");
+    const own = first.saved.get("glass_wallet_keyfile");
     // A save of the first wallet, made while the second's storage is named.
     await a.new_request();
     assert.equal(second.saved.get("glass_wallet_keyfile"), before, "the other wallet's keyfile is untouched");
-    assert.notEqual(first.saved.get("glass_wallet_keyfile"), before);
+    assert.notEqual(first.saved.get("glass_wallet_keyfile"), own, "the save went to its own storage");
     const reopened = await a.reopen();
     try {
       assert.equal(reopened.identity(), a.identity());

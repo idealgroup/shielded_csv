@@ -150,10 +150,13 @@ impl Store {
 
     fn get(&self, key: &str) -> Result<Option<String>, StorageError> {
         let value = self.storage.get_item(key).map_err(js_error)?;
-        if value.is_null() || value.is_undefined() {
+        if value.is_null() {
             return Ok(None);
         }
         // A promise, say: a storage that answers later cannot be read here.
+        // Nor is `undefined` taken for nothing stored: a host's `getItem`
+        // that returns nothing by mistake would have a stored wallet look
+        // absent, and a new one made over it.
         value
             .as_string()
             .map(Some)
@@ -205,8 +208,8 @@ impl Store {
 /// promise would save, or fail to, later and unseen, after the wallet had
 /// gone on as if its state were kept.
 fn done(returned: JsValue, call: &str) -> Result<(), StorageError> {
-    let later =
-        js_sys::Reflect::get(&returned, &"then".into()).is_ok_and(|then| then.is_function());
+    let later = returned.is_object()
+        && js_sys::Reflect::get(&returned, &"then".into()).is_ok_and(|then| then.is_function());
     if later {
         return Err(format!(
             "the storage's {call} returned a promise: it must be done by the time it returns"
@@ -339,7 +342,12 @@ impl BrowserStorage {
         let readable = hex::decode(stored)
             .is_ok_and(|bytes| glass_wallet::Wallet::from_keyfile(&bytes).is_ok());
         if readable {
-            return Err("this browser holds a wallet already".into());
+            let holder = if self.store.host {
+                "storage"
+            } else {
+                "browser"
+            };
+            return Err(format!("this {holder} holds a wallet already").into());
         }
         Ok(())
     }
@@ -360,7 +368,7 @@ impl Storage for BrowserStorage {
 }
 
 /// A gift account's keyfile, hex under `glass_gift_<address>` of the storage
-/// in use when its sweep was begun, kept until the destination wallet
+/// in use when the call that opens it is made, kept until the destination wallet
 /// credits the sweep coin so an interrupted sweep resumes from the same
 /// signed state. It is the gift account's own, whichever wallet claims the
 /// gift: the wallets of one storage share it, so that the account signs one
@@ -399,15 +407,20 @@ impl Storage for GiftStorage {
     }
 }
 
+/// What a storage call threw, as text. A host's storage may throw anything:
+/// `null`, or an object without a message.
 fn js_error(value: JsValue) -> StorageError {
-    match value.as_string() {
-        Some(s) => s.into(),
-        None => js_sys::Error::from(value)
-            .message()
-            .as_string()
-            .unwrap_or_default()
-            .into(),
-    }
+    let message = value.as_string().or_else(|| {
+        value
+            .is_object()
+            .then(|| js_sys::Reflect::get(&value, &"message".into()).ok())
+            .flatten()
+            .and_then(|message| message.as_string())
+            .filter(|message| !message.is_empty())
+    });
+    message
+        .unwrap_or_else(|| format!("the storage threw {value:?}"))
+        .into()
 }
 
 /// The L1 network whose addresses a withdrawal on `chain` pays.
@@ -1567,12 +1580,22 @@ fn busy() -> JsValue {
     error("the wallet is busy with another call")
 }
 
+/// The gift `secret` names on `network`, with its account's keyfile entry in
+/// the storage in use now.
+fn stored_gift(network: JsValue, secret: &str) -> Result<(Network, Gift, GiftStorage), JsValue> {
+    let network = parse_network(network)?;
+    let gift = Gift::from_secret(&network, secret).map_err(error)?;
+    let storage = GiftStorage::new(&gift).map_err(error)?;
+    Ok((network, gift, storage))
+}
+
 // An async call borrows the wallet across its awaits; its turn keeps other
 // async calls out meanwhile, and plain calls only try to borrow.
 #[allow(clippy::await_holding_refcell_ref)]
 #[wasm_bindgen]
 impl GlassWallet {
-    /// Create a new wallet in the page's storage, which must hold none
+    /// Create a new wallet in the storage in use (the page's `localStorage`,
+    /// or the one `use_storage` named), which must hold none
     /// (`clear_keyfile` first to replace one). Returns
     /// `{ wallet, address, identity, mnemonic, binding }`.
     ///
@@ -1583,69 +1606,79 @@ impl GlassWallet {
     /// wallet is the storage's unnamed one, the app's. A storage keeps a
     /// wallet once: `open`, `restore` and `import_keyfile` refuse one it
     /// already keeps under another name.
-    pub async fn create(network: JsValue, name: Option<String>) -> Result<JsValue, JsValue> {
+    pub fn create(network: JsValue, name: Option<String>) -> js_sys::Promise {
         console_error_panic_hook::set_once();
-        let storage = BrowserStorage::named(name).map_err(error)?;
-        let (service, created) = WalletService::create(
-            parse_network(network)?,
-            TimeoutTransport::shared(),
-            Box::new(storage.clone()),
-        )
-        .await
-        .map_err(error)?;
-        storage
-            .claim(&hex::encode(created.identity))
+        // The storage is taken as the call is made. The rest runs in the
+        // promise's task, after the caller has gone on, and by then the host
+        // may have named another storage (`use_storage`).
+        let storage = BrowserStorage::named(name);
+        wasm_bindgen_futures::future_to_promise(async move {
+            let storage = storage.map_err(error)?;
+            let (service, created) = WalletService::create(
+                parse_network(network)?,
+                TimeoutTransport::shared(),
+                Box::new(storage.clone()),
+            )
+            .await
             .map_err(error)?;
-        let wallet = GlassWallet::new(service, storage);
-        let result = js_sys::Object::new();
-        js_sys::Reflect::set(&result, &"wallet".into(), &wallet.into())?;
-        js_sys::Reflect::set(
-            &result,
-            &"address".into(),
-            &hex::encode(created.address.to_bytes()).into(),
-        )?;
-        js_sys::Reflect::set(
-            &result,
-            &"identity".into(),
-            &hex::encode(created.identity).into(),
-        )?;
-        js_sys::Reflect::set(
-            &result,
-            &"mnemonic".into(),
-            &created
-                .mnemonic
-                .map(|m| m.to_string())
-                .unwrap_or_default()
-                .into(),
-        )?;
-        let binding = match created.binding {
-            Binding::Root { root } => format!("bound at root {}", hex::encode(root.digest())),
-            Binding::Offline { reason } => match reason {
-                Some(reason) => format!("created offline: {reason}"),
-                None => "created offline".into(),
-            },
-        };
-        js_sys::Reflect::set(&result, &"binding".into(), &binding.into())?;
-        Ok(result.into())
+            storage
+                .claim(&hex::encode(created.identity))
+                .map_err(error)?;
+            let wallet = GlassWallet::new(service, storage);
+            let result = js_sys::Object::new();
+            js_sys::Reflect::set(&result, &"wallet".into(), &wallet.into())?;
+            js_sys::Reflect::set(
+                &result,
+                &"address".into(),
+                &hex::encode(created.address.to_bytes()).into(),
+            )?;
+            js_sys::Reflect::set(
+                &result,
+                &"identity".into(),
+                &hex::encode(created.identity).into(),
+            )?;
+            js_sys::Reflect::set(
+                &result,
+                &"mnemonic".into(),
+                &created
+                    .mnemonic
+                    .map(|m| m.to_string())
+                    .unwrap_or_default()
+                    .into(),
+            )?;
+            let binding = match created.binding {
+                Binding::Root { root } => format!("bound at root {}", hex::encode(root.digest())),
+                Binding::Offline { reason } => match reason {
+                    Some(reason) => format!("created offline: {reason}"),
+                    None => "created offline".into(),
+                },
+            };
+            js_sys::Reflect::set(&result, &"binding".into(), &binding.into())?;
+            Ok(result.into())
+        })
     }
 
-    /// Open the wallet in the page's storage: the one `name` names, or the
+    /// Open the wallet in the storage in use: the one `name` names, or the
     /// unnamed one. Refused for a wallet the storage also keeps under
     /// another name.
-    pub async fn open(network: JsValue, name: Option<String>) -> Result<GlassWallet, JsValue> {
+    pub fn open(network: JsValue, name: Option<String>) -> js_sys::Promise {
         console_error_panic_hook::set_once();
-        let storage = BrowserStorage::named(name).map_err(error)?;
-        let service = WalletService::open(
-            parse_network(network)?,
-            TimeoutTransport::shared(),
-            Box::new(storage.clone()),
-        )
-        .await
-        .map_err(error)?;
-        storage
-            .claim(&hex::encode(service.wallet().identity()))
+        // Taken as the call is made, as in `create`.
+        let storage = BrowserStorage::named(name);
+        wasm_bindgen_futures::future_to_promise(async move {
+            let storage = storage.map_err(error)?;
+            let service = WalletService::open(
+                parse_network(network)?,
+                TimeoutTransport::shared(),
+                Box::new(storage.clone()),
+            )
+            .await
             .map_err(error)?;
-        Ok(GlassWallet::new(service, storage))
+            storage
+                .claim(&hex::encode(service.wallet().identity()))
+                .map_err(error)?;
+            Ok(GlassWallet::new(service, storage).into())
+        })
     }
 
     /// Reopen the shared keyfile during an automatic cross-tab reload,
@@ -1663,29 +1696,34 @@ impl GlassWallet {
     }
 
     /// Restore the wallet the 12 backup `words` derive from its encrypted
-    /// backup at the network's `backup` courier into the page's storage,
+    /// backup at the network's `backup` courier into the storage in use,
     /// once the backup is found and checked; `open` it then. A wallet stored
     /// there is replaced only when `replace` is set or it cannot be read.
     /// With `name` it becomes that wallet of the storage (see `create`).
-    pub async fn restore(
+    pub fn restore(
         network: JsValue,
         words: String,
         replace: bool,
         name: Option<String>,
-    ) -> Result<(), JsValue> {
+    ) -> js_sys::Promise {
         console_error_panic_hook::set_once();
-        let storage = BrowserStorage::named(name).map_err(error)?;
-        let restored = WalletService::restore(
-            parse_network(network)?,
-            TimeoutTransport::shared(),
-            Box::new(MemoryStorage::new()),
-            &words,
-        )
-        .await
-        .map_err(error)?;
-        storage
-            .replace_sync(&restored.wallet().to_keyfile(), replace)
-            .map_err(error)
+        // Taken as the call is made, as in `create`.
+        let storage = BrowserStorage::named(name);
+        wasm_bindgen_futures::future_to_promise(async move {
+            let storage = storage.map_err(error)?;
+            let restored = WalletService::restore(
+                parse_network(network)?,
+                TimeoutTransport::shared(),
+                Box::new(MemoryStorage::new()),
+                &words,
+            )
+            .await
+            .map_err(error)?;
+            storage
+                .replace_sync(&restored.wallet().to_keyfile(), replace)
+                .map_err(error)?;
+            Ok(JsValue::UNDEFINED)
+        })
     }
 
     /// The wallet `words` backed up, as the text of a keyfile entry, without
@@ -1693,23 +1731,26 @@ impl GlassWallet {
     /// it (`replace` included). The caller commits it where its tabs share
     /// the keyfile before it replaces the stored one, so a restore that
     /// cannot be committed leaves the stored wallet untouched.
-    pub async fn restored_keyfile(
-        network: JsValue,
-        words: String,
-        replace: bool,
-    ) -> Result<String, JsValue> {
+    pub fn restored_keyfile(network: JsValue, words: String, replace: bool) -> js_sys::Promise {
         console_error_panic_hook::set_once();
-        let storage = BrowserStorage::named(None).map_err(error)?;
-        let restored = WalletService::restore(
-            parse_network(network)?,
-            TimeoutTransport::shared(),
-            Box::new(MemoryStorage::new()),
-            &words,
-        )
-        .await
-        .map_err(error)?;
-        storage.may_replace(replace).map_err(error)?;
-        Ok(hex::encode(restored.wallet().to_keyfile()))
+        // Taken as the call is made, as in `create`. With `replace` nothing
+        // stored is looked at, and no storage is needed.
+        let storage = (!replace).then(|| BrowserStorage::named(None));
+        wasm_bindgen_futures::future_to_promise(async move {
+            let storage = storage.transpose().map_err(error)?;
+            let restored = WalletService::restore(
+                parse_network(network)?,
+                TimeoutTransport::shared(),
+                Box::new(MemoryStorage::new()),
+                &words,
+            )
+            .await
+            .map_err(error)?;
+            if let Some(storage) = storage {
+                storage.may_replace(false).map_err(error)?;
+            }
+            Ok(hex::encode(restored.wallet().to_keyfile()).into())
+        })
     }
 
     /// Keep keyfiles in `storage` instead of the page's `localStorage`, for
@@ -1724,10 +1765,13 @@ impl GlassWallet {
     /// `glass_wallet_keyfile_<name>` with `glass_wallet_name_<identity>`
     /// beside it, and a gift account's under `glass_gift_<address>`.
     ///
-    /// Static: it names the storage for the calls made from then on. A
-    /// wallet already open keeps the storage it was opened in, and a gift
-    /// sweep the one it was begun in, so naming another never has one saved
-    /// into it. `undefined` returns to `localStorage`.
+    /// Static: it names the storage for the calls made from then on, each
+    /// taking the one named as it is called, whenever its promise settles. A
+    /// wallet already open keeps the storage it was opened in, so naming
+    /// another never has it saved there. A gift account's keyfile is looked
+    /// for by each of `prepare_gift_sweep`, `sweep_gift` and `clear_gift` in
+    /// the storage named when that call is made: the host keeps one storage
+    /// named through a gift's claim. `undefined` returns to `localStorage`.
     pub fn use_storage(storage: JsValue) -> Result<(), JsValue> {
         if storage.is_undefined() || storage.is_null() {
             HOST_STORAGE.with(|host| *host.borrow_mut() = None);
@@ -1744,7 +1788,7 @@ impl GlassWallet {
         Ok(())
     }
 
-    /// Whether the page's storage holds a wallet: the one `name` names, or
+    /// Whether the storage in use holds a wallet: the one `name` names, or
     /// the unnamed one.
     pub fn exists(name: Option<String>) -> Result<bool, JsValue> {
         let storage = BrowserStorage::named(name).map_err(error)?;
@@ -1875,7 +1919,7 @@ impl GlassWallet {
         storage.clear().map_err(error)
     }
 
-    /// Restore a wallet's keyfile bytes into the page's storage (a backup
+    /// Restore a wallet's keyfile bytes into the storage in use (a backup
     /// import), replacing a wallet there only as `restore` does. The bytes
     /// are checked first, before anything is written or replaced: they have
     /// to parse as a wallet, and as one made on `network`. A keyfile of
@@ -1906,8 +1950,12 @@ impl GlassWallet {
         replace: bool,
     ) -> Result<String, JsValue> {
         let bytes = imported_keyfile(&parse_network(network)?, &bytes.to_vec())?;
-        let storage = BrowserStorage::named(None).map_err(error)?;
-        storage.may_replace(replace).map_err(error)?;
+        // With `replace` nothing stored is looked at, and no storage is needed.
+        if !replace {
+            BrowserStorage::named(None)
+                .and_then(|storage| storage.may_replace(false))
+                .map_err(error)?;
+        }
         Ok(hex::encode(bytes))
     }
 
@@ -3185,7 +3233,7 @@ impl GlassWallet {
     /// with `giftCode` `"SweepUnsigned"`: prepare and sign it again, so its
     /// destination is checked before every signature. Static: the gift
     /// account has a keyfile of its own, kept in
-    /// this browser through delivery and destination credit, so a sweep cut
+    /// the storage in use through delivery and destination credit, so a sweep cut
     /// short is finished by calling this again. Returns `{ delivered, coin }`, where
     /// `coin` is the sweep payment's identifier (hex). Even after delivery the
     /// keyfile stays until the caller verifies credit in the destination
@@ -3194,85 +3242,83 @@ impl GlassWallet {
     /// (`AlreadySwept`, "this gift was already received"), which also clears
     /// its keyfile. Those two errors carry `giftCode` (`"NothingToSweep"` or
     /// `"AlreadySwept"`); callers must not classify errors by message text.
-    pub async fn sweep_gift(
-        network: JsValue,
-        secret: String,
-        timeout_ms: u32,
-    ) -> Result<JsValue, JsValue> {
-        let network = parse_network(network)?;
-        let gift = Gift::from_secret(&network, &secret).map_err(error)?;
-        let storage = GiftStorage::new(&gift).map_err(error)?;
-        let mut account = WalletService::open_gift(
-            network,
-            TimeoutTransport::shared(),
-            Box::new(storage.clone()),
-            &gift,
-        )
-        .await
-        .map_err(error)?;
-        let swept = account
-            .resume_sweep(std::time::Duration::from_millis(timeout_ms.into()), |d| {
-                sleep(d.as_millis().try_into().unwrap_or(u32::MAX))
+    pub fn sweep_gift(network: JsValue, secret: String, timeout_ms: u32) -> js_sys::Promise {
+        // The storage is taken as the call is made, as in `create`.
+        let stored = stored_gift(network, &secret);
+        wasm_bindgen_futures::future_to_promise(async move {
+            let (network, gift, storage) = stored?;
+            let mut account = WalletService::open_gift(
+                network,
+                TimeoutTransport::shared(),
+                Box::new(storage.clone()),
+                &gift,
+            )
+            .await
+            .map_err(error)?;
+            let swept = account
+                .resume_sweep(std::time::Duration::from_millis(timeout_ms.into()), |d| {
+                    sleep(d.as_millis().try_into().unwrap_or(u32::MAX))
+                })
+                .await;
+            match &swept {
+                Err(
+                    glass_wallet::service::Error::NothingToSweep
+                    | glass_wallet::service::Error::AlreadySwept,
+                ) => storage.clear(),
+                _ => {}
+            }
+            let swept = swept.map_err(gift_error)?;
+            #[derive(Serialize)]
+            struct View {
+                delivered: bool,
+                coin: Option<String>,
+            }
+            to_js(&View {
+                delivered: swept.delivered,
+                coin: account
+                    .history()
+                    .iter()
+                    .find(|t| t.direction == Direction::Sent)
+                    .map(|t| hex::encode(t.coin)),
             })
-            .await;
-        match &swept {
-            Err(
-                glass_wallet::service::Error::NothingToSweep
-                | glass_wallet::service::Error::AlreadySwept,
-            ) => storage.clear(),
-            _ => {}
-        }
-        let swept = swept.map_err(gift_error)?;
-        #[derive(Serialize)]
-        struct View {
-            delivered: bool,
-            coin: Option<String>,
-        }
-        to_js(&View {
-            delivered: swept.delivered,
-            coin: account
-                .history()
-                .iter()
-                .find(|t| t.direction == Direction::Sent)
-                .map(|t| hex::encode(t.coin)),
         })
     }
 
     /// Fetch the gift and signing evidence before locking the receiving
     /// wallet. A signed or settled sweep returns no preparation and can
     /// resume delivery with `sweep_gift`.
-    pub async fn prepare_gift_sweep(
-        network: JsValue,
-        secret: String,
-    ) -> Result<Option<GlassGiftSweep>, JsValue> {
-        let network = parse_network(network)?;
-        let chain = network.chain;
-        let network_id = network.id();
-        let gift = Gift::from_secret(&network, &secret).map_err(error)?;
-        let storage = GiftStorage::new(&gift).map_err(error)?;
-        let account = WalletService::open_gift(
-            network,
-            TimeoutTransport::shared(),
-            Box::new(storage.clone()),
-            &gift,
-        )
-        .await
-        .map_err(error)?;
-        let prepared = account.prepare_gift_sweep().await;
-        if matches!(
-            &prepared,
-            Err(glass_wallet::service::Error::NothingToSweep
-                | glass_wallet::service::Error::AlreadySwept)
-        ) {
-            storage.clear();
-        }
-        Ok(prepared
-            .map_err(gift_error)?
-            .map(|prepared| GlassGiftSweep {
-                prepared: Some(prepared),
-                chain,
-                network: network_id,
-            }))
+    pub fn prepare_gift_sweep(network: JsValue, secret: String) -> js_sys::Promise {
+        // The storage is taken as the call is made, as in `create`.
+        let stored = stored_gift(network, &secret);
+        wasm_bindgen_futures::future_to_promise(async move {
+            let (network, gift, storage) = stored?;
+            let chain = network.chain;
+            let network_id = network.id();
+            let account = WalletService::open_gift(
+                network,
+                TimeoutTransport::shared(),
+                Box::new(storage.clone()),
+                &gift,
+            )
+            .await
+            .map_err(error)?;
+            let prepared = account.prepare_gift_sweep().await;
+            if matches!(
+                &prepared,
+                Err(glass_wallet::service::Error::NothingToSweep
+                    | glass_wallet::service::Error::AlreadySwept)
+            ) {
+                storage.clear();
+            }
+            let sweep = prepared
+                .map_err(gift_error)?
+                .map(|prepared| GlassGiftSweep {
+                    prepared: Some(prepared),
+                    chain,
+                    network: network_id,
+                });
+            Ok(sweep.into())
+        })
     }
 
     /// Remove the gift account's saved keyfile after verifying the sweep coin
@@ -3280,7 +3326,10 @@ impl GlassWallet {
     /// reload can resume delivery and receipt of that exact coin.
     pub fn clear_gift(network: JsValue, secret: String) -> Result<(), JsValue> {
         let gift = Gift::from_secret(&parse_network(network)?, &secret).map_err(error)?;
-        GiftStorage::new(&gift).map_err(error)?.clear();
+        // Without a storage there is no keyfile to remove.
+        if let Ok(storage) = GiftStorage::new(&gift) {
+            storage.clear();
+        }
         Ok(())
     }
 
