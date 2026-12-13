@@ -107,7 +107,9 @@ test("names-service failures read as the app's words, by their code alone", () =
 });
 
 test("a sent tip's label and state, as Activity shows them", () => {
-  const expires = Date.UTC(2026, 11, 2) / 1000;
+  // Local noon: the label is formatted in the local time zone, so it
+  // reads 2 Dec in any zone.
+  const expires = new Date(2026, 11, 2, 12).getTime() / 1000;
   assert.equal(tipLabel({ handle: "carol" }), "Tip to @carol");
   // Paid, not yet held by the tip service: not "waiting" for a claim.
   assert.equal(tipState({ handle: "carol", status: "landing" }), "On its way to the tip service");
