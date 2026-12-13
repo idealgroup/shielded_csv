@@ -2,7 +2,9 @@
 //! [`WalletService`](glass_wallet::WalletService) for JavaScript. Methods
 //! return plain objects (hex strings, numbers); the keyfile lives in the
 //! page's `localStorage`, or in the storage a host without one gives
-//! (`GlassWallet.use_storage`, for Node.js or a worker).
+//! (`GlassWallet.use_storage`, for Node.js or a worker). A host that keeps
+//! several wallets in one storage names each (the `name` of `create`, `open`
+//! and the other calls on a stored keyfile); the app's own is the unnamed one.
 //!
 //! ```js
 //! const wallet = await GlassWallet.open(network);   // or .create
@@ -179,6 +181,16 @@ impl Store {
             .transpose()
     }
 
+    /// The identity, hex, of the wallet whose keyfile is under `key`; none
+    /// when nothing is there or this version does not read it.
+    fn identity_at(&self, key: &str) -> Result<Option<String>, StorageError> {
+        Ok(self
+            .get(key)?
+            .and_then(|stored| hex::decode(stored).ok())
+            .and_then(|bytes| glass_wallet::Wallet::from_keyfile(&bytes).ok())
+            .map(|wallet| hex::encode(wallet.identity())))
+    }
+
     /// What error messages call the entry under `key`.
     fn describe(&self, key: &str) -> String {
         if self.host {
@@ -204,36 +216,110 @@ fn done(returned: JsValue, call: &str) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// The wallet's keyfile, hex under [`KEYFILE_KEY`] of the storage it was
-/// opened in.
+/// A wallet's keyfile, hex under `key` of the storage it was opened in:
+/// [`KEYFILE_KEY`] for the storage's unnamed wallet, which is the app's, and
+/// `glass_wallet_keyfile_<name>` for one its host named.
 #[derive(Clone)]
-struct BrowserStorage(Store);
+struct BrowserStorage {
+    store: Store,
+    key: String,
+}
 
 const KEYFILE_KEY: &str = "glass_wallet_keyfile";
 
 impl BrowserStorage {
-    /// In the storage in use now ([`Store::current`]).
-    fn current() -> Result<Self, StorageError> {
-        Store::current().map(Self)
+    /// The wallet `name` names, or the unnamed one, in the storage in use
+    /// now ([`Store::current`]).
+    fn named(name: Option<String>) -> Result<Self, StorageError> {
+        let key = match name {
+            None => KEYFILE_KEY.to_string(),
+            Some(name) => {
+                let plain = (1..=64).contains(&name.len())
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                if !plain {
+                    return Err(
+                        "a wallet's name is 1 to 64 of the characters A-Z, a-z, 0-9, _ and -"
+                            .into(),
+                    );
+                }
+                format!("{KEYFILE_KEY}_{name}")
+            }
+        };
+        Ok(Self {
+            store: Store::current()?,
+            key,
+        })
     }
 
     fn load_sync(&self) -> Result<Option<Vec<u8>>, StorageError> {
-        self.0.keyfile(KEYFILE_KEY)
+        self.store.keyfile(&self.key)
     }
 
     fn save_sync(&self, bytes: &[u8]) -> Result<(), StorageError> {
-        self.0.set(KEYFILE_KEY, &hex::encode(bytes))
+        self.store.set(&self.key, &hex::encode(bytes))
     }
 
+    /// Remove the keyfile, and with a named wallet's the record of where
+    /// the storage keeps it ([`Self::claim`]).
     fn clear(&self) -> Result<(), StorageError> {
-        self.0.remove(KEYFILE_KEY)
+        if self.key == KEYFILE_KEY {
+            return self.store.remove(KEYFILE_KEY);
+        }
+        let identity = self.store.identity_at(&self.key)?;
+        self.store.remove(&self.key)?;
+        if let Some(identity) = identity {
+            let record = format!("glass_wallet_name_{identity}");
+            if self.store.get(&record)?.as_deref() == Some(self.key.as_str()) {
+                self.store.remove(&record)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Take the wallet `identity` (hex) for this key, or refuse when the
+    /// storage keeps that wallet under another: two copies of one wallet,
+    /// each opened, would sign from the same account state.
+    ///
+    /// A named wallet leaves `glass_wallet_name_<identity>`, holding its
+    /// key, before its keyfile is stored. The unnamed one leaves nothing,
+    /// so the app's storage is as it was, and is looked at itself. A record
+    /// whose key no longer holds that wallet (its keyfile was replaced, or
+    /// never stored) is taken over.
+    fn claim(&self, identity: &str) -> Result<(), StorageError> {
+        let record = format!("glass_wallet_name_{identity}");
+        let recorded = self.store.get(&record)?;
+        if recorded.as_deref() == Some(self.key.as_str()) {
+            return Ok(());
+        }
+        for other in [recorded.as_deref(), Some(KEYFILE_KEY)]
+            .into_iter()
+            .flatten()
+        {
+            if other != self.key && self.store.identity_at(other)?.as_deref() == Some(identity) {
+                return Err(format!(
+                    "this wallet is already kept here, in {}: a second copy of it would sign from the same account",
+                    self.store.describe(other)
+                )
+                .into());
+            }
+        }
+        if self.key != KEYFILE_KEY {
+            self.store.set(&record, &self.key)?;
+        }
+        Ok(())
     }
 
     /// Save `bytes` over the stored wallet, which must be one this version
     /// cannot read unless `replace` says it may go (the unused wallet the web
-    /// app made ahead): any other may hold coins and pending state.
+    /// app made ahead): any other may hold coins and pending state. Refused
+    /// for a wallet the storage keeps under another name ([`Self::claim`]).
     fn replace_sync(&self, bytes: &[u8], replace: bool) -> Result<(), StorageError> {
         self.may_replace(replace)?;
+        let wallet = glass_wallet::Wallet::from_keyfile(bytes)
+            .map_err(|e| StorageError::from(e.to_string()))?;
+        self.claim(&hex::encode(wallet.identity()))?;
         self.save_sync(bytes)
     }
 
@@ -247,7 +333,7 @@ impl BrowserStorage {
         if replace {
             return Ok(());
         }
-        let Some(stored) = self.0.get(KEYFILE_KEY)? else {
+        let Some(stored) = self.store.get(&self.key)? else {
             return Ok(());
         };
         let readable = hex::decode(stored)
@@ -269,14 +355,17 @@ impl Storage for BrowserStorage {
     }
 
     fn describe(&self) -> String {
-        self.0.describe(KEYFILE_KEY)
+        self.store.describe(&self.key)
     }
 }
 
 /// A gift account's keyfile, hex under `glass_gift_<address>` of the storage
 /// in use when its sweep was begun, kept until the destination wallet
 /// credits the sweep coin so an interrupted sweep resumes from the same
-/// signed state.
+/// signed state. It is the gift account's own, whichever wallet claims the
+/// gift: the wallets of one storage share it, so that the account signs one
+/// sweep, and a host with several wallets lets one of them at a time claim
+/// a gift.
 #[derive(Clone)]
 struct GiftStorage {
     store: Store,
@@ -1486,9 +1575,17 @@ impl GlassWallet {
     /// Create a new wallet in the page's storage, which must hold none
     /// (`clear_keyfile` first to replace one). Returns
     /// `{ wallet, address, identity, mnemonic, binding }`.
-    pub async fn create(network: JsValue) -> Result<JsValue, JsValue> {
+    ///
+    /// `name` is for a host that keeps several wallets in one storage: 1 to
+    /// 64 of the characters `A-Z`, `a-z`, `0-9`, `_` and `-`, which names
+    /// this one in `open` and the other calls on a stored keyfile. Its
+    /// keyfile goes under `glass_wallet_keyfile_<name>`; without a name the
+    /// wallet is the storage's unnamed one, the app's. A storage keeps a
+    /// wallet once: `open`, `restore` and `import_keyfile` refuse one it
+    /// already keeps under another name.
+    pub async fn create(network: JsValue, name: Option<String>) -> Result<JsValue, JsValue> {
         console_error_panic_hook::set_once();
-        let storage = BrowserStorage::current().map_err(error)?;
+        let storage = BrowserStorage::named(name).map_err(error)?;
         let (service, created) = WalletService::create(
             parse_network(network)?,
             TimeoutTransport::shared(),
@@ -1496,6 +1593,9 @@ impl GlassWallet {
         )
         .await
         .map_err(error)?;
+        storage
+            .claim(&hex::encode(created.identity))
+            .map_err(error)?;
         let wallet = GlassWallet::new(service, storage);
         let result = js_sys::Object::new();
         js_sys::Reflect::set(&result, &"wallet".into(), &wallet.into())?;
@@ -1529,10 +1629,12 @@ impl GlassWallet {
         Ok(result.into())
     }
 
-    /// Open the wallet in the page's storage.
-    pub async fn open(network: JsValue) -> Result<GlassWallet, JsValue> {
+    /// Open the wallet in the page's storage: the one `name` names, or the
+    /// unnamed one. Refused for a wallet the storage also keeps under
+    /// another name.
+    pub async fn open(network: JsValue, name: Option<String>) -> Result<GlassWallet, JsValue> {
         console_error_panic_hook::set_once();
-        let storage = BrowserStorage::current().map_err(error)?;
+        let storage = BrowserStorage::named(name).map_err(error)?;
         let service = WalletService::open(
             parse_network(network)?,
             TimeoutTransport::shared(),
@@ -1540,6 +1642,9 @@ impl GlassWallet {
         )
         .await
         .map_err(error)?;
+        storage
+            .claim(&hex::encode(service.wallet().identity()))
+            .map_err(error)?;
         Ok(GlassWallet::new(service, storage))
     }
 
@@ -1561,9 +1666,15 @@ impl GlassWallet {
     /// backup at the network's `backup` courier into the page's storage,
     /// once the backup is found and checked; `open` it then. A wallet stored
     /// there is replaced only when `replace` is set or it cannot be read.
-    pub async fn restore(network: JsValue, words: String, replace: bool) -> Result<(), JsValue> {
+    /// With `name` it becomes that wallet of the storage (see `create`).
+    pub async fn restore(
+        network: JsValue,
+        words: String,
+        replace: bool,
+        name: Option<String>,
+    ) -> Result<(), JsValue> {
         console_error_panic_hook::set_once();
-        let storage = BrowserStorage::current().map_err(error)?;
+        let storage = BrowserStorage::named(name).map_err(error)?;
         let restored = WalletService::restore(
             parse_network(network)?,
             TimeoutTransport::shared(),
@@ -1588,7 +1699,7 @@ impl GlassWallet {
         replace: bool,
     ) -> Result<String, JsValue> {
         console_error_panic_hook::set_once();
-        let storage = BrowserStorage::current().map_err(error)?;
+        let storage = BrowserStorage::named(None).map_err(error)?;
         let restored = WalletService::restore(
             parse_network(network)?,
             TimeoutTransport::shared(),
@@ -1609,8 +1720,9 @@ impl GlassWallet {
     /// stored the value for good, and one that cannot throws, since the
     /// wallet saves a signed state there before it submits it. A call that
     /// returns a promise is refused as a failed one. The wallet's keyfile
-    /// goes under `glass_wallet_keyfile` and a gift account's under
-    /// `glass_gift_<address>`.
+    /// goes under `glass_wallet_keyfile`, a named wallet's under
+    /// `glass_wallet_keyfile_<name>` with `glass_wallet_name_<identity>`
+    /// beside it, and a gift account's under `glass_gift_<address>`.
     ///
     /// Static: it names the storage for the calls made from then on. A
     /// wallet already open keeps the storage it was opened in, and a gift
@@ -1631,16 +1743,19 @@ impl GlassWallet {
         HOST_STORAGE.with(|host| *host.borrow_mut() = Some(storage.unchecked_into()));
         Ok(())
     }
-    /// Whether the page's storage holds a wallet.
-    pub fn exists() -> Result<bool, JsValue> {
-        let storage = BrowserStorage::current().map_err(error)?;
+
+    /// Whether the page's storage holds a wallet: the one `name` names, or
+    /// the unnamed one.
+    pub fn exists(name: Option<String>) -> Result<bool, JsValue> {
+        let storage = BrowserStorage::named(name).map_err(error)?;
         Ok(storage.load_sync().map_err(error)?.is_some())
     }
 
-    /// The 12 backup words of the stored wallet, without opening it (no
-    /// network needed); `null` when there is none.
-    pub fn stored_mnemonic() -> Result<Option<String>, JsValue> {
-        let storage = BrowserStorage::current().map_err(error)?;
+    /// The 12 backup words of the stored wallet (the one `name` names, or
+    /// the unnamed one), without opening it (no network needed); `null`
+    /// when there is none.
+    pub fn stored_mnemonic(name: Option<String>) -> Result<Option<String>, JsValue> {
+        let storage = BrowserStorage::named(name).map_err(error)?;
         let Some(bytes) = storage.load_sync().map_err(error)? else {
             return Ok(None);
         };
@@ -1673,7 +1788,7 @@ impl GlassWallet {
     /// (`previous_network_keyfile`) and to start over only on `true`.
     pub fn stored_on_other_network(network: JsValue) -> Result<bool, JsValue> {
         let network = parse_network(network)?;
-        let storage = BrowserStorage::current().map_err(error)?;
+        let storage = BrowserStorage::named(None).map_err(error)?;
         let Some(bytes) = storage.load_sync().map_err(error)? else {
             return Ok(false);
         };
@@ -1752,10 +1867,11 @@ impl GlassWallet {
             }))
     }
 
-    /// Drop the stored wallet, so `create` can make a new one. The seed is
-    /// gone with it unless the keyfile or mnemonic was backed up.
-    pub fn clear_keyfile() -> Result<(), JsValue> {
-        let storage = BrowserStorage::current().map_err(error)?;
+    /// Drop the stored wallet (the one `name` names, or the unnamed one), so
+    /// `create` can make a new one. The seed is gone with it unless the
+    /// keyfile or mnemonic was backed up.
+    pub fn clear_keyfile(name: Option<String>) -> Result<(), JsValue> {
+        let storage = BrowserStorage::named(name).map_err(error)?;
         storage.clear().map_err(error)
     }
 
@@ -1766,14 +1882,16 @@ impl GlassWallet {
     /// another network, stored, could not be opened and would stand in the
     /// way of making a new wallet. What is stored is the keyfile with a
     /// fresh `instance`: an import is a new copy of the wallet, even of the
-    /// file stored here.
+    /// file stored here. With `name` it becomes that wallet of the storage
+    /// (see `create`).
     pub fn import_keyfile(
         network: JsValue,
         bytes: Uint8Array,
         replace: bool,
+        name: Option<String>,
     ) -> Result<(), JsValue> {
         let bytes = imported_keyfile(&parse_network(network)?, &bytes.to_vec())?;
-        let storage = BrowserStorage::current().map_err(error)?;
+        let storage = BrowserStorage::named(name).map_err(error)?;
         storage.replace_sync(&bytes, replace).map_err(error)
     }
 
@@ -1788,7 +1906,7 @@ impl GlassWallet {
         replace: bool,
     ) -> Result<String, JsValue> {
         let bytes = imported_keyfile(&parse_network(network)?, &bytes.to_vec())?;
-        let storage = BrowserStorage::current().map_err(error)?;
+        let storage = BrowserStorage::named(None).map_err(error)?;
         storage.may_replace(replace).map_err(error)?;
         Ok(hex::encode(bytes))
     }

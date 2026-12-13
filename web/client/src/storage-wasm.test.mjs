@@ -80,3 +80,103 @@ test("WASM keeps an open wallet in the storage it was opened in", async () => {
     GlassWallet.use_storage(undefined);
   }
 });
+
+test("WASM keeps several wallets in one storage, each under its name", async () => {
+  await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
+  const network = { publisher: "http://publisher.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
+  const saved = new Map();
+  GlassWallet.use_storage({ getItem: (key) => saved.get(key) ?? null, setItem: (key, value) => saved.set(key, value), removeItem: (key) => saved.delete(key) });
+  const open = [];
+  try {
+    const alice = await GlassWallet.create(network, "alice");
+    const bob = await GlassWallet.create(network, "bob");
+    const unnamed = await GlassWallet.create(network);
+    open.push(alice.wallet, bob.wallet, unnamed.wallet);
+    assert.equal(new Set([alice.identity, bob.identity, unnamed.identity]).size, 3);
+    // The unnamed wallet's entry is all it leaves, as before there were names.
+    assert.deepEqual([...saved.keys()].sort(), [
+      "glass_wallet_keyfile",
+      "glass_wallet_keyfile_alice",
+      "glass_wallet_keyfile_bob",
+      `glass_wallet_name_${alice.identity}`,
+      `glass_wallet_name_${bob.identity}`,
+    ].sort());
+    assert.equal(saved.get(`glass_wallet_name_${alice.identity}`), "glass_wallet_keyfile_alice");
+
+    // Three wallets open at once, each saving under its own key.
+    const others = [saved.get("glass_wallet_keyfile_bob"), saved.get("glass_wallet_keyfile")];
+    await alice.wallet.new_request();
+    assert.deepEqual([saved.get("glass_wallet_keyfile_bob"), saved.get("glass_wallet_keyfile")], others);
+
+    assert.equal(GlassWallet.exists("alice"), true);
+    assert.equal(GlassWallet.exists("carol"), false);
+    assert.equal(GlassWallet.stored_mnemonic("bob"), bob.mnemonic);
+    await assert.rejects(GlassWallet.create(network, "alice"));
+    const reopened = await GlassWallet.open(network, "bob");
+    open.push(reopened);
+    assert.equal(reopened.identity(), bob.identity);
+
+    for (const name of ["", "a b", "a/b", "é", "x".repeat(65)]) {
+      assert.throws(() => GlassWallet.exists(name), /a wallet's name is 1 to 64/, JSON.stringify(name));
+    }
+
+    GlassWallet.clear_keyfile("bob");
+    assert.equal(GlassWallet.exists("bob"), false);
+    assert.equal(saved.has(`glass_wallet_name_${bob.identity}`), false);
+    assert.equal(GlassWallet.exists("alice"), true);
+    assert.equal(GlassWallet.exists(), true);
+  } finally {
+    for (const wallet of open) wallet.free();
+    GlassWallet.use_storage(undefined);
+  }
+});
+
+test("WASM refuses a wallet its storage keeps under another name", async () => {
+  await init({ module_or_path: await fs.readFile(new URL("../pkg/glass_wallet_bg.wasm", import.meta.url)) });
+  const network = { publisher: "http://publisher.invalid", chain: "local", publisher_key: "c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5", uniqueness_window: 200, max_anchor_age: 100 };
+  const saved = new Map();
+  GlassWallet.use_storage({ getItem: (key) => saved.get(key) ?? null, setItem: (key, value) => saved.set(key, value), removeItem: (key) => saved.delete(key) });
+  const open = [];
+  try {
+    const alice = await GlassWallet.create(network, "alice");
+    open.push(alice.wallet);
+    const file = alice.wallet.export_keyfile();
+
+    // A second copy, under a name or as the unnamed wallet, stores nothing.
+    assert.throws(() => GlassWallet.import_keyfile(network, file, false, "bob"), /already kept here, in storage\[glass_wallet_keyfile_alice\]/);
+    assert.throws(() => GlassWallet.import_keyfile(network, file, true), /already kept here, in storage\[glass_wallet_keyfile_alice\]/);
+    assert.deepEqual([...saved.keys()].sort(), ["glass_wallet_keyfile_alice", `glass_wallet_name_${alice.identity}`]);
+    // Its own name takes it again.
+    GlassWallet.import_keyfile(network, file, true, "alice");
+
+    // An entry copied by hand is not opened beside the one it was copied from.
+    saved.set("glass_wallet_keyfile_copy", saved.get("glass_wallet_keyfile_alice"));
+    await assert.rejects(GlassWallet.open(network, "copy"), /already kept here, in storage\[glass_wallet_keyfile_alice\]/);
+    saved.delete("glass_wallet_keyfile_copy");
+
+    // The unnamed wallet leaves no record and is found all the same.
+    const unnamed = await GlassWallet.create(network);
+    open.push(unnamed.wallet);
+    assert.throws(() => GlassWallet.import_keyfile(network, unnamed.wallet.export_keyfile(), false, "bob"), /already kept here, in storage\[glass_wallet_keyfile\]/);
+
+    // Removed under one name, the wallet may be kept under another.
+    GlassWallet.clear_keyfile("alice");
+    GlassWallet.import_keyfile(network, file, false, "bob");
+    assert.equal(saved.get(`glass_wallet_name_${alice.identity}`), "glass_wallet_keyfile_bob");
+    const moved = await GlassWallet.open(network, "bob");
+    open.push(moved);
+    assert.equal(moved.identity(), alice.identity);
+
+    // A record left behind by a keyfile that was replaced does not stand in the way.
+    const carol = await GlassWallet.create(network, "carol");
+    open.push(carol.wallet);
+    GlassWallet.import_keyfile(network, file, true, "bob");
+    saved.set("glass_wallet_keyfile_bob", saved.get("glass_wallet_keyfile_carol"));
+    saved.delete("glass_wallet_keyfile_carol");
+    GlassWallet.import_keyfile(network, file, false, "dave");
+    assert.equal(saved.get(`glass_wallet_name_${alice.identity}`), "glass_wallet_keyfile_dave");
+  } finally {
+    for (const wallet of open) wallet.free();
+    GlassWallet.use_storage(undefined);
+  }
+});
