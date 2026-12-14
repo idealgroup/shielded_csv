@@ -153,10 +153,12 @@ impl Store {
         if value.is_null() {
             return Ok(None);
         }
-        // A promise, say: a storage that answers later cannot be read here.
-        // Nor is `undefined` taken for nothing stored: a host's `getItem`
-        // that returns nothing by mistake would have a stored wallet look
-        // absent, and a new one made over it.
+        // A promise, say: a storage that answers later cannot be read here
+        // (and its rejection is handled, [`ignore_rejection`]). Nor is
+        // `undefined` taken for nothing stored: a host's `getItem` that
+        // returns nothing by mistake would have a stored wallet look absent,
+        // and a new one made over it.
+        ignore_rejection(&value);
         value
             .as_string()
             .map(Some)
@@ -204,13 +206,30 @@ impl Store {
     }
 }
 
+/// Whether `value`, what a storage call returned, is a promise (a thenable),
+/// which is then given a rejection handler that does nothing. The call is
+/// refused as one that did not finish, so the promise's failure is already
+/// reported as the call's, and one left unhandled would end a Node.js
+/// process (`unhandledRejection`).
+fn ignore_rejection(value: &JsValue) -> bool {
+    let then = value
+        .is_object()
+        .then(|| js_sys::Reflect::get(value, &"then".into()).ok())
+        .flatten()
+        .and_then(|then| then.dyn_into::<Function>().ok());
+    let Some(then) = then else {
+        return false;
+    };
+    let ignore = Closure::<dyn FnMut(JsValue)>::new(|_: JsValue| {}).into_js_value();
+    let _ = then.call2(value, &JsValue::UNDEFINED, &ignore);
+    true
+}
+
 /// A storage call has to be finished when it returns. One that returns a
 /// promise would save, or fail to, later and unseen, after the wallet had
 /// gone on as if its state were kept.
 fn done(returned: JsValue, call: &str) -> Result<(), StorageError> {
-    let later = returned.is_object()
-        && js_sys::Reflect::get(&returned, &"then".into()).is_ok_and(|then| then.is_function());
-    if later {
+    if ignore_rejection(&returned) {
         return Err(format!(
             "the storage's {call} returned a promise: it must be done by the time it returns"
         )
@@ -290,18 +309,18 @@ impl BrowserStorage {
     /// or replaces that wallet's keyfile.
     ///
     /// A named wallet leaves `glass_wallet_name_<identity>`, holding its
-    /// key: `restore` and `import_keyfile` write it before the keyfile is
-    /// stored, and `create` once its new keyfile is, which it removes again
-    /// when the record cannot be written. The unnamed one leaves nothing,
-    /// so the app's storage is as it was, and is looked at itself. A record
-    /// whose key no longer holds that wallet (its keyfile was replaced, or
-    /// never stored) is taken over. Keys are compared as written.
+    /// key, written before its keyfile is stored (by `restore`,
+    /// `import_keyfile`, and `create` as it first saves). The unnamed one
+    /// leaves nothing, so the app's storage is as it was, and is looked at
+    /// itself, whatever the record says: a record can outlive the keyfile
+    /// it was written for (a save that failed after it, a removal of it
+    /// that failed). A record whose key no longer holds that wallet (its
+    /// keyfile was replaced, or never stored) is taken over. Keys are
+    /// compared as written.
     fn claim(&self, identity: &str) -> Result<(), StorageError> {
         let record = format!("glass_wallet_name_{identity}");
         let recorded = self.store.get(&record)?;
-        if recorded.as_deref() == Some(self.key.as_str()) {
-            return Ok(());
-        }
+        let ours = recorded.as_deref() == Some(self.key.as_str());
         for other in [recorded.as_deref(), Some(KEYFILE_KEY)]
             .into_iter()
             .flatten()
@@ -314,10 +333,24 @@ impl BrowserStorage {
                 .into());
             }
         }
-        if self.key != KEYFILE_KEY {
+        if self.key != KEYFILE_KEY && !ours {
             self.store.set(&record, &self.key)?;
         }
         Ok(())
+    }
+
+    /// Remove `identity`'s record when it names this key: a best effort
+    /// after a keyfile that was claimed for could not be stored. One left
+    /// behind is only stale ([`Self::claim`]).
+    fn unclaim(&self, identity: &str) {
+        let record = format!("glass_wallet_name_{identity}");
+        if self
+            .store
+            .get(&record)
+            .is_ok_and(|key| key.as_deref() == Some(self.key.as_str()))
+        {
+            let _ = self.store.remove(&record);
+        }
     }
 
     /// Save `bytes` over the stored wallet, which must be one this version
@@ -398,6 +431,61 @@ impl Storage for BrowserStorage {
     }
 }
 
+/// A new wallet's [`BrowserStorage`] as `create` gives it to the service:
+/// the first save finds the key still empty and claims the wallet the
+/// keyfile holds ([`BrowserStorage::claim`]) before storing it, so a name's
+/// record is written ahead of its keyfile, a create whose record cannot be
+/// written stores nothing, and of two creates under one key in a thread
+/// only the first to save stores its wallet. Later saves go straight
+/// through.
+struct CreatedStorage {
+    storage: BrowserStorage,
+    claimed: std::cell::Cell<bool>,
+}
+
+impl Storage for CreatedStorage {
+    fn load(&self) -> BoxFuture<'_, Result<Option<Vec<u8>>, StorageError>> {
+        self.storage.load()
+    }
+
+    fn save<'a>(&'a self, bytes: &'a [u8]) -> BoxFuture<'a, Result<(), StorageError>> {
+        Box::pin(async move {
+            if self.claimed.get() {
+                return self.storage.save_sync(bytes);
+            }
+            let wallet = glass_wallet::Wallet::from_keyfile(bytes)
+                .map_err(|e| StorageError::from(e.to_string()))?;
+            let identity = hex::encode(wallet.identity());
+            // The service found the key empty before it awaited the network,
+            // and another `create` under it may have stored its wallet since.
+            // Looked at again here, with nothing awaited before the keyfile
+            // is stored, it is refused as the service refuses it: anything
+            // stored there.
+            if self.storage.load_sync()?.is_some() {
+                return Err(
+                    format!("a wallet already exists at {}", self.storage.describe()).into(),
+                );
+            }
+            self.storage.claim(&identity)?;
+            self.storage.save_sync(bytes).inspect_err(|_| {
+                // Read back, the keyfile may have been stored all the same
+                // (a write that failed after it was made): the record goes
+                // only when the read shows another or none. One that cannot
+                // be read keeps it, stale at worst.
+                if matches!(self.storage.load_sync(), Ok(stored) if stored.as_deref() != Some(bytes)) {
+                    self.storage.unclaim(&identity);
+                }
+            })?;
+            self.claimed.set(true);
+            Ok(())
+        })
+    }
+
+    fn describe(&self) -> String {
+        self.storage.describe()
+    }
+}
+
 /// A gift account's keyfile, hex under `glass_gift_<address>` of the storage
 /// in use when the call that opens it is made, kept until the destination wallet
 /// credits the sweep coin so an interrupted sweep resumes from the same
@@ -419,8 +507,8 @@ impl GiftStorage {
         })
     }
 
-    fn clear(&self) {
-        let _ = self.store.remove(&self.key);
+    fn clear(&self) -> Result<(), StorageError> {
+        self.store.remove(&self.key)
     }
 }
 
@@ -1646,7 +1734,9 @@ impl GlassWallet {
     /// folds case, `open` under `Alice` finds the wallet created under
     /// `alice` and refuses it as one kept under another name.
     ///
-    /// A `create` that fails leaves nothing stored under its key.
+    /// A named wallet's record of its key is written before its keyfile is
+    /// stored, so a `create` that fails leaves no keyfile under its key,
+    /// unless the storage's `setItem` stored it and then threw.
     pub fn create(network: JsValue, name: Option<String>) -> js_sys::Promise {
         console_error_panic_hook::set_once();
         // The storage is taken as the call is made. The rest runs in the
@@ -1655,21 +1745,19 @@ impl GlassWallet {
         let storage = BrowserStorage::named(name);
         wasm_bindgen_futures::future_to_promise(async move {
             let storage = storage.map_err(error)?;
+            // The name's record is written before the keyfile is stored
+            // ([`CreatedStorage`]): a create that cannot record it stores
+            // nothing, and leaves nothing in the way of the next.
             let (service, created) = WalletService::create(
                 parse_network(network)?,
                 TimeoutTransport::shared(),
-                Box::new(storage.clone()),
+                Box::new(CreatedStorage {
+                    storage: storage.clone(),
+                    claimed: std::cell::Cell::new(false),
+                }),
             )
             .await
             .map_err(error)?;
-            // The keyfile is stored by now, and its words never reach the
-            // caller when the record cannot be written: it goes again (a new
-            // seed, with nothing to lose), so a create that fails leaves
-            // nothing in the way of the next.
-            if let Err(e) = storage.claim(&hex::encode(created.identity)) {
-                let _ = storage.store.remove(&storage.key);
-                return Err(error(e));
-            }
             let wallet = GlassWallet::new(service, storage);
             let result = js_sys::Object::new();
             js_sys::Reflect::set(&result, &"wallet".into(), &wallet.into())?;
@@ -3324,7 +3412,9 @@ impl GlassWallet {
                 Err(
                     glass_wallet::service::Error::NothingToSweep
                     | glass_wallet::service::Error::AlreadySwept,
-                ) => storage.clear(),
+                ) => {
+                    let _ = storage.clear();
+                }
                 _ => {}
             }
             let swept = swept.map_err(gift_error)?;
@@ -3368,7 +3458,7 @@ impl GlassWallet {
                 Err(glass_wallet::service::Error::NothingToSweep
                     | glass_wallet::service::Error::AlreadySwept)
             ) {
-                storage.clear();
+                let _ = storage.clear();
             }
             let sweep = prepared
                 .map_err(gift_error)?
@@ -3383,14 +3473,17 @@ impl GlassWallet {
 
     /// Remove the gift account's saved keyfile after verifying the sweep coin
     /// was credited in the destination wallet. Until then, retain it so a
-    /// reload can resume delivery and receipt of that exact coin.
+    /// reload can resume delivery and receipt of that exact coin. Throws
+    /// when the storage cannot remove it; with no storage in use at all
+    /// there is nothing to remove.
     pub fn clear_gift(network: JsValue, secret: String) -> Result<(), JsValue> {
         let gift = Gift::from_secret(&parse_network(network)?, &secret).map_err(error)?;
-        // Without a storage there is no keyfile to remove.
-        if let Ok(storage) = GiftStorage::new(&gift) {
-            storage.clear();
+        // Without a storage there is no keyfile to remove. One whose
+        // removeItem fails has kept it: that is the caller's to know.
+        match GiftStorage::new(&gift) {
+            Ok(storage) => storage.clear().map_err(error),
+            Err(_) => Ok(()),
         }
-        Ok(())
     }
 
     /// Create the coin paying `amount` to `to` without publishing, so
