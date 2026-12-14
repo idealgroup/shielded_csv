@@ -5995,7 +5995,11 @@ export function RequestPanel({ request, shown, checked = null, book, price, bala
       }
       setAsked(true);
     } catch (e) {
-      setError(uiError(e, `Could not ask ${picked.name}`));
+      // Accepted here, and not heard from since: the wallet sends them
+      // nothing until their wallet has answered (`contactUnconfirmed`).
+      setError(e?.contactUnconfirmed
+        ? `${picked.name}'s wallet has not confirmed yet. Ask again once they have opened it. Nothing was sent.`
+        : uiError(e, `Could not ask ${picked.name}`));
     }
     setBusy(false);
   };

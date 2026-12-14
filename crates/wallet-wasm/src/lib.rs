@@ -335,6 +335,12 @@ fn service_error(e: glass_wallet::service::Error) -> JsValue {
     if matches!(e, glass_wallet::service::Error::RequestAlreadySettled) {
         let _ = js_sys::Reflect::set(&value, &"requestAlreadySettled".into(), &true.into());
     }
+    // Refused with nothing sent: the contact has not answered this
+    // wallet's acceptance of its introduction yet. The browser says so in
+    // its own words, with the contact's name.
+    if matches!(e, glass_wallet::service::Error::ContactUnconfirmed(_)) {
+        let _ = js_sys::Reflect::set(&value, &"contactUnconfirmed".into(), &true.into());
+    }
     if matches!(e, glass_wallet::service::Error::TokenRefused(_)) {
         let _ = js_sys::Reflect::set(&value, &"tokenRefused".into(), &true.into());
     }
@@ -2537,7 +2543,9 @@ impl GlassWallet {
     /// optional memo: a signed request on a fresh address, sent
     /// authenticated (to a `pending` contact, in an introduction to its public
     /// card). Returns `{ request, hash }`; `hash` names it to
-    /// `cancel_contact_request`.
+    /// `cancel_contact_request`. A contact this wallet accepted that has not
+    /// answered the acceptance yet is sent nothing: the error carries
+    /// `contactUnconfirmed`.
     pub async fn send_contact_request(
         &self,
         id: u32,
