@@ -519,10 +519,11 @@ refused and an unknown odd type skipped, so later versions can add optional
 fields. An amount above `MAX_MONEY` is refused when read and never signed
 (`PaymentRequest::decode`, `PaymentRequest::signed`): no coin can pay it, and
 it would not fit the JS number a front end reads an amount as (exact to
-2^53 - 1), failing every list that holds it. Every request has one encoding, up to letter case — non-minimal
-BigSize, out-of-order or repeated types, trailing bytes, and bech32 padding
-that is not zero or runs to a whole character are refused; all-uppercase
-reads as the same request, as bech32 allows for QR codes — and may run to
+2^53 - 1), failing every list that holds it. Every request has one encoding,
+up to letter case — non-minimal BigSize, out-of-order or repeated types,
+trailing bytes, and bech32 padding that is not zero or runs to a whole
+character are refused; all-uppercase reads as the same request, as bech32
+allows for QR codes — and may run to
 bech32m's 1023 characters (no 90-character limit, as in BOLT 11). Links carry it as
 `scsv:<request>`, or `web+scsv:<request>`, the only form a browser lets a site
 register a handler for, and a payer reads either prefix. The web app's copied
