@@ -176,7 +176,12 @@ What is different, and stays different:
   Make one invoice per payment you expect: `getInvoiceStatus(invoice)` and
   `waitForInvoice(invoice)` go by it, and an incoming transfer's `address`
   equals `invoice.address` of the invoice it settled. `getAddress()` is for
-  when you do not need to tell payments apart.
+  when you do not need to tell payments apart. What is known of an invoice
+  is what its address received, so invoices on one address share their
+  payments: a bill written on the wallet's own address
+  (`couriers.withTerms(await getAddress(), { amount })`) is paid, for
+  `waitForInvoice`, by its amount arriving after the call, and
+  `getInvoiceStatus` of it counts everything the address ever received.
 
 ## API
 
@@ -370,10 +375,22 @@ const claim = await wallet.gifts.claim(secret); // { status: "received", coin } 
 ```
 
 `claim` is safe to repeat until it says `received`, and two calls for one
-gift at the same time are one claim. Two wallets of one page or process
-claiming the same gift take turns: one receives it, and the other is told
-`landing` until the first has it, then `already_claimed`. The giver takes an unclaimed gift back
-the same way. `getStatus(secret)` says where a gift stands.
+gift at the same time are one claim. Two wallets claiming the same gift,
+in one page or process or in two tabs, take turns: one receives it, and the
+other is told `landing` until the first has it, then `already_claimed`. The
+giver takes an unclaimed gift back the same way. `getStatus(secret)` says
+where a gift stands.
+
+- **A secret is for one gift.** Once a gift is claimed its account cannot
+  be swept again, so `give` refuses a claimed secret: coins given to it
+  would be lost.
+- **`give` has no intent.** It takes its turn with transfers, and a
+  failure carries `paymentOutcome` as a transfer's does, but a second
+  `give` under one secret is a second payment into the gift. After an
+  `unknown` outcome, look at `getStatus(secret)` and at the history before
+  giving again.
+- A claim under way is finished before `cleanup()` returns, which can take
+  as long as the claim waits for its block.
 
 ### `wallet.steps`
 
@@ -391,7 +408,8 @@ what `withdrawals.check()` and `lightning.check()` do when they are due.
 
 ## Rules that matter
 
-- **Amounts are whole sats.** An amount you pass (`amountSats`, `minSats`)
+- **Amounts are whole sats, and more than none.** A transfer, gift, invoice
+  or mint of 0 is refused. An amount you pass (`amountSats`, `minSats`)
   is a number or a bigint. What comes back is a bigint for a balance, as in
   Spark, and a number everywhere else (`totalValue`, `receivedSats`), so
   convert before you subtract one from the other.
@@ -405,6 +423,19 @@ what `withdrawals.check()` and `lightning.check()` do when they are due.
   process has one such storage.
 - **The 12 words and the keyfile are the money.** Never log or send them.
   `ShieldedWallet.remove()` without them loses the coins.
+- **What is wrong with a call is said at once.** A transfer that names no
+  receiver, an intent that is no text, one intent or one invoice named
+  twice in a batch: refused as `not-made` before the call waits for its
+  turn. `batchTransfer([])` does nothing.
+- **`cleanup()` finishes what was asked.** A transfer already asked for is
+  made before the wallet closes; one asked for afterwards is refused.
+- **The sync runs every `syncIntervalMs`,** 4000 by default and at least
+  250. If the publisher refuses a transaction because it cannot store it,
+  the sync raises `sync:error (publish)` and asks again once a minute;
+  transfers wait behind it meanwhile, and one that waits two minutes is
+  refused with that reason.
+- **A listener's errors are its own.** One that throws, or an async one
+  that rejects, is logged and does not stop the wallet.
 
 ## Hosting
 

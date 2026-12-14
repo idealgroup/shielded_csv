@@ -1118,6 +1118,13 @@ const heldHere = new Set<string>();
 // Claims of a gift under way, by its address, whichever wallet of this page
 // or process makes them: the gift's account is one, and signs one sweep.
 const giftTurns = new Map<string, Promise<void>>();
+
+// The tabs of an origin share a gift's keyfile as its wallets do: where there
+// are Web Locks, a claim holds one for its gift.
+function giftLocked<T>(gift: string, claim: () => Promise<T>): Promise<T> {
+  const locks = globalThis.navigator?.locks;
+  return locks ? locks.request(`shielded-csv-wallet-sdk:gift:${gift}`, claim) : claim();
+}
 // What the first `connect` chose: the storage, `undefined` being
 // localStorage, and where its module came from and under which pin.
 let chosen: { storage: WalletStorage | undefined; loaded: string | null } | null = null;
@@ -1154,6 +1161,14 @@ function sats(amount: number | bigint, what: string): bigint {
   const whole = typeof amount === "bigint" ? amount >= 0n && amount <= BigInt(Number.MAX_SAFE_INTEGER) : Number.isSafeInteger(amount) && amount >= 0;
   if (!whole) throw new TypeError(`${what} must be a whole number of sats`);
   return BigInt(amount);
+}
+
+// An amount to pay, ask for or give: a transfer of nothing would still take
+// the account's one transaction of a block.
+function payable(amount: number | bigint, what: string): bigint {
+  const value = sats(amount, what);
+  if (value === 0n) throw new TypeError(`${what} must be more than 0 sats`);
+  return value;
 }
 
 /** What a source's `manifest.json` says: the module's two files, relative to it, and the network. */
@@ -1438,6 +1453,7 @@ export class Wallet {
   readonly #sdk: Sdk;
   readonly #module: Raw;
   #collect: string[] = [];
+  #addresses = new Set<string>();
   #claims = new Map<string, Promise<GiftClaim>>();
   // The withdrawals whose claim the last check found refused for its token, with no kept token left to try.
   #needTokens = new Set<string>();
@@ -1449,6 +1465,8 @@ export class Wallet {
   #syncing: Promise<void> | null = null;
   // The pending transaction its publisher refused for want of durable storage.
   #paused: string | null = null;
+  #pausedAt = 0;
+  #closing: Promise<void> | null = null;
   #inCall = false;
   #raised: any[] = [];
   #payers = new Map<string, number>();
@@ -1545,7 +1563,12 @@ export class Wallet {
       try {
         const courier = this.#sdk.network.courier;
         if (!courier) throw new Error("this network has no courier to deliver a gift through");
-        const value = sats(amount, "amount");
+        const value = payable(amount, "amount");
+        // A gift's account signs its sweep once. Coins paid to it after
+        // that could never be swept: they would be lost.
+        if ((await this.#sdk.giftStatus(secret)).status === "claimed") {
+          throw new Error("this gift was claimed already, and what is given to it now could not be claimed: make a new secret");
+        }
         return await this.#call((raw) => {
           outcome = "unknown";
           return raw.give(secret.trim(), courier, value, options.waitMs ?? 0);
@@ -1569,7 +1592,7 @@ export class Wallet {
       }
       let claim = this.#claims.get(gift);
       if (!claim) {
-        const run = (giftTurns.get(gift) ?? Promise.resolve()).then(() => this.#claim(secret, options));
+        const run = (giftTurns.get(gift) ?? Promise.resolve()).then(() => giftLocked(gift, () => this.#claim(secret, options)));
         const turn: Promise<void> = run
           .then(
             () => {},
@@ -2029,7 +2052,9 @@ export class Wallet {
   #emit(event: WalletEvent): void {
     for (const listener of this.#listeners.get(event.type) ?? []) {
       try {
-        listener(event);
+        // An async listener's failure is its own: left unhandled, it would end a Node process.
+        const returned: unknown = listener(event);
+        if (returned instanceof Promise) returned.catch((e) => console.error(e));
       } catch (e) {
         console.error(e);
       }
@@ -2087,7 +2112,7 @@ export class Wallet {
    * the address of the request it settled.
    */
   createRequest(options: { amount?: number | bigint; memo?: string } = {}): Promise<string> {
-    const amount = options.amount === undefined ? undefined : sats(options.amount, "amount");
+    const amount = options.amount === undefined ? undefined : payable(options.amount, "amount");
     return this.#call((raw) => raw.new_request(amount, options.memo));
   }
 
@@ -2111,7 +2136,7 @@ export class Wallet {
           const to = r.to.trim();
           return {
             to,
-            amount: r.amount === undefined ? undefined : Number(sats(r.amount, "amount")),
+            amount: r.amount === undefined ? undefined : Number(payable(r.amount, "amount")),
             // A request naming no courier is handed over by the payer: `proof`.
             manual: !this.#sdk.parseRequest(to).courier,
             disclosure: {
@@ -2156,7 +2181,7 @@ export class Wallet {
   async withdraw(to: string, amount: number | bigint, options: { reuseAddress?: boolean } = {}): Promise<Withdrawal> {
     let outcome: PaymentError["paymentOutcome"] = "not-made";
     try {
-      const value = sats(amount, "amountSats");
+      const value = payable(amount, "amountSats");
       return await this.#call(async (raw) => {
         const make = (token?: string): Promise<{ id: number }> => {
           outcome = "unknown";
@@ -2222,7 +2247,7 @@ export class Wallet {
   /** What the bridge would take from a withdrawal of `amount` sats to `address`, before anything is spent. */
   withdrawalFeeQuote(address: string, amountSats: number | bigint): Promise<WithdrawalFeeQuote> {
     return this.#call(async (raw) => {
-      const amount = Number(sats(amountSats, "amountSats"));
+      const amount = Number(payable(amountSats, "amountSats"));
       const type: string | undefined = raw.l1_address_type(address);
       if (!type) throw new TypeError("this is not a Bitcoin address this network withdraws to");
       const status = await raw.bridge_status(undefined);
@@ -2285,7 +2310,7 @@ export class Wallet {
         // Nothing is spent before `pay_lightning` is asked: a failure until then made nothing.
         try {
           cap = sats(payment.maxFeeSats, "maxFeeSats");
-          amountSats = payment.amountSats === undefined ? undefined : Number(sats(payment.amountSats, "amountSats"));
+          amountSats = payment.amountSats === undefined ? undefined : Number(payable(payment.amountSats, "amountSats"));
           // An earlier payment is looked for by what is paid as it is spelt,
           // before the invoice is read: an invoice about to expire is
           // refused there, and the payment it already got must still answer.
@@ -2331,7 +2356,7 @@ export class Wallet {
             throw new TypeError(`the invoice is for ${invoice.amountSats} sats`);
           }
           to = address ?? invoice!.encodedInvoice;
-          amount = sats((invoice?.amountSats ?? amountSats) as number, "amountSats");
+          amount = payable((invoice?.amountSats ?? amountSats) as number, "amountSats");
           if (intent === undefined) {
             intent = `lightning-${Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("")}`;
             pending = { key, details, intent };
@@ -2375,7 +2400,7 @@ export class Wallet {
   async lightningFeeQuote(to: string, amountSats?: number | bigint): Promise<number> {
     const address = lightningAddress(to);
     const invoice = address ? undefined : await this.#call((raw) => this.#invoice(raw, to));
-    const amount = Number(sats((invoice?.amountSats ?? amountSats) as number | bigint, "amountSats"));
+    const amount = Number(payable((invoice?.amountSats ?? amountSats) as number | bigint, "amountSats"));
     // The service is the one the bridge's status names now, as a payment reads it there.
     const bridge = this.#sdk.network.withdraw;
     if (!bridge) throw new Error("this network names no bridge to withdraw through");
@@ -2422,7 +2447,11 @@ export class Wallet {
   /** Whether `request` pays an address this wallet issued. Throws if it is not a request of this network. */
   owns(request: string): Promise<boolean> {
     const { address } = this.#sdk.parseRequest(request);
-    return this.#call((raw) => (raw.addresses() as string[]).includes(address));
+    return this.#call((raw) => {
+      // Addresses are only ever added: the list is read again for one not seen yet.
+      if (!this.#addresses.has(address)) this.#addresses = new Set(raw.addresses() as string[]);
+      return this.#addresses.has(address);
+    });
   }
 
   /**
@@ -2470,6 +2499,10 @@ export class Wallet {
     // never replaced: the operator has to act. `steps.publish()` retries.
     const paused = async () => {
       if (this.#paused === null) return false;
+      // Asked again once a minute: a wallet nobody watches would otherwise
+      // wait for an operator for good, and every later transfer behind it.
+      if (Date.now() - this.#pausedAt >= 60_000) this.#paused = null;
+      if (this.#paused === null) return false;
       const still = await this.#call((raw) => raw.pending_nullifier() === this.#paused && !raw.holds_receipt());
       if (!still) this.#paused = null;
       return still;
@@ -2481,6 +2514,7 @@ export class Wallet {
       } catch (error: any) {
         if (error?.publisherCode === "PersistenceRequired") {
           this.#paused = await this.#call((raw) => raw.pending_nullifier() ?? null);
+          this.#pausedAt = Date.now();
         }
         if (this.#release) this.#emit({ type: "sync_error", step: "publish", error });
       }
@@ -2504,6 +2538,9 @@ export class Wallet {
       }
     }
     // What a pull can change besides the balance, to say when it did.
+    // Only to say when a list changed: a list that cannot be read (the module
+    // refuses to hand over a number JavaScript cannot hold, as a request for
+    // an absurd amount carries) must not keep the round from receiving.
     const mail = () =>
       this.#call((raw) =>
         JSON.stringify([
@@ -2513,9 +2550,10 @@ export class Wallet {
           raw.sent_requests().map((r: SentRequest) => [r.hash, r.state]),
           raw.received_requests().map((r: ReceivedRequest) => [r.id, r.state]),
         ]),
-      );
+      ).catch(() => null);
+    const incoming = () => this.incoming().catch(() => [] as IncomingCoin[]);
     const before = await mail();
-    const seen = new Set((await this.incoming()).map((coin) => coin.coin));
+    const seen = new Set((await incoming()).map((coin) => coin.coin));
     await step(
       "receive",
       (raw) => {
@@ -2524,8 +2562,9 @@ export class Wallet {
       },
       true,
     );
-    for (const coin of await this.incoming()) if (!seen.has(coin.coin)) this.#emit({ type: "coin_incoming", coin });
-    if ((await mail()) !== before) this.#emit({ type: "mail_arrived" });
+    for (const coin of await incoming()) if (!seen.has(coin.coin)) this.#emit({ type: "coin_incoming", coin });
+    const after = await mail();
+    if (before !== null && after !== null && after !== before) this.#emit({ type: "mail_arrived" });
     // Withdrawals and Lightning payments are followed as often as the wallet
     // app follows them: a withdrawal already spent is claimed wherever the
     // network names a bridge, and a Lightning payment is asked about at the
@@ -2550,8 +2589,17 @@ export class Wallet {
     await step("backup", (raw) => raw.back_up());
   }
 
+  /** Whether the publisher refused the pending transaction for want of durable storage; the sync asks again once a minute. */
+  get publishPaused(): boolean {
+    return this.#paused !== null;
+  }
+
   /** Run {@link sync} now and then every `intervalMs` (default 4000) after the last one finished. */
   start(options: { intervalMs?: number } = {}): void {
+    const every = options.intervalMs ?? 4000;
+    // Every round asks the network's services: no pause between rounds is a flood.
+    if (!(every >= 250)) throw new TypeError("the sync interval is at least 250 ms");
+    if (!this.#release) throw new Error("the wallet is closed");
     if (this.#loop) return;
     // Named, so a loop stopped while its round ran does not go on beside a new one.
     const loop = (this.#loop = {});
@@ -2561,7 +2609,7 @@ export class Wallet {
       } catch (error) {
         if (this.#release) this.#emit({ type: "sync_error", step: "sync", error });
       }
-      if (this.#loop === loop) this.#timer = setTimeout(tick, options.intervalMs ?? 4000);
+      if (this.#loop === loop) this.#timer = setTimeout(tick, every);
     };
     void tick();
   }
@@ -2578,7 +2626,8 @@ export class Wallet {
    * balance. The coins are unbacked; for development and test networks.
    */
   mint(amount: number | bigint): Promise<number> {
-    return this.#call(async (raw) => Number(await raw.mint(sats(amount, "amount"))));
+    const value = payable(amount, "amount");
+    return this.#call(async (raw) => Number(await raw.mint(value)));
   }
 
   /** The whole wallet, seed included, as bytes for {@link Sdk.importKeyfile}. Keep it secret. */
@@ -2596,13 +2645,19 @@ export class Wallet {
     return this.#call((raw) => raw.status());
   }
 
-  /** Stop the sync and let go of the wallet, once the calls already made have finished. */
-  async close(): Promise<void> {
-    this.stop();
-    await this.#queue;
-    const release = this.#release;
-    this.#release = null;
-    await release?.();
-    if (release) this.#emit({ type: "closed" });
+  /** Stop the sync and let go of the wallet, once the calls and gift claims already made have finished. */
+  close(): Promise<void> {
+    this.#closing ??= (async () => {
+      this.stop();
+      // A claim publishes and saves the gift's keyfile outside the queue:
+      // let go of before it ends, it would go on and report a failure.
+      await Promise.allSettled([...this.#claims.values()]);
+      await this.#queue;
+      const release = this.#release;
+      this.#release = null;
+      await release?.();
+      if (release) this.#emit({ type: "closed" });
+    })();
+    return this.#closing;
   }
 }
