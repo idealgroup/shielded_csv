@@ -308,6 +308,15 @@ impl BrowserStorage {
     /// handle per wallet (the app's Web Lock) and closes it before it clears
     /// or replaces that wallet's keyfile.
     ///
+    /// The check and the writes after it are not one step across tabs or
+    /// processes: within a thread nothing is awaited between them, but two
+    /// tabs or processes sharing the storage can interleave theirs, and
+    /// both store one wallet under two keys; and `open` loads a keyfile
+    /// before it claims it, so a clear can land between. This module cannot
+    /// lock across them: the host holds one lock over the whole storage,
+    /// not one per name, around `create`, `open`, `restore`,
+    /// `import_keyfile` and `clear_keyfile`.
+    ///
     /// A named wallet leaves `glass_wallet_name_<identity>`, holding its
     /// key, written before its keyfile is stored (by `restore`,
     /// `import_keyfile`, and `create` as it first saves). The unnamed one
@@ -1744,6 +1753,12 @@ impl GlassWallet {
     /// folds case, `open` under `Alice` finds the wallet created under
     /// `alice` and refuses it as one kept under another name.
     ///
+    /// The check is made within this module, which cannot lock across tabs
+    /// or processes: two that share a storage and store one wallet at once
+    /// can both pass it. A host whose storage is shared so holds one lock
+    /// over the whole storage, not one per name, around each `create`,
+    /// `open`, `restore`, `import_keyfile` and `clear_keyfile`.
+    ///
     /// A named wallet's record of its key is written before its keyfile is
     /// stored, so a `create` that fails leaves no keyfile under its key,
     /// unless the storage's `setItem` stored it and then threw.
@@ -1916,7 +1931,10 @@ impl GlassWallet {
     /// beside it, and a gift account's under `glass_gift_<address>`. Keys
     /// are compared as written: the storage keeps them case-sensitive, as
     /// `localStorage` does, or wallets named `Alice` and `alice` share one
-    /// entry (see `create`).
+    /// entry (see `create`). A storage shared by several tabs or processes
+    /// is locked by its host, as a whole, around each `create`, `open`,
+    /// `restore`, `import_keyfile` and `clear_keyfile` (see `create`): this module
+    /// cannot lock across them.
     ///
     /// Static: it names the storage for the calls made from then on, each
     /// taking the one named as it is called, whenever its promise settles. A
