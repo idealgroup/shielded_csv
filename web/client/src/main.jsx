@@ -610,7 +610,13 @@ function clearProtocolPayload(keys = ["pay", "gift", "contact"]) {
   }
   for (const key of keys) url.searchParams.delete(key);
   // The entry keeps its state: a screen's marker (screen-history.js) stays.
-  history.replaceState(history.state, "", `${url.pathname}${url.search}${url.hash}`);
+  // The whole address, as a path alone that starts `//` (`//index.html`,
+  // which the server serves) would name another host. A browser that
+  // refuses the change (Safari can throw a SecurityError) leaves the payload
+  // in the address bar, which the page has read already.
+  try {
+    history.replaceState(history.state, "", url.href);
+  } catch {}
 }
 
 function registerProtocolHandler() {

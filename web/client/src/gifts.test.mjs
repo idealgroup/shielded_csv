@@ -382,16 +382,21 @@ test("a gift link whose secret this tab cannot keep stays in the address bar unt
   // And a request's payload only, where `keys` says so.
   const clearStart = main.indexOf("function clearProtocolPayload(");
   const clearEnd = main.indexOf("function registerProtocolHandler", clearStart);
+  // Each address the page put in the bar, as the browser resolves it.
   const replaced = [];
-  const url = vm.createContext({ URL, URLSearchParams, location: { href: `https://wallet.test/#gift=${SECRET_A}` }, history: { replaceState: (...args) => replaced.push(args[2]) } });
+  const url = vm.createContext({ URL, URLSearchParams, location: { href: `https://wallet.test/#gift=${SECRET_A}` }, history: { replaceState: (...args) => replaced.push(new URL(args[2], url.location.href).href) } });
   vm.runInContext(`${main.slice(clearStart, clearEnd)}; clearProtocolPayload(["pay"]);`, url);
   assert.deepEqual(replaced, []);
   vm.runInContext(`clearProtocolPayload(["gift"]);`, url);
-  assert.deepEqual(replaced, ["/"]);
+  assert.deepEqual(replaced, ["https://wallet.test/"]);
   // A fragment holding a request and the gift: only the request goes.
   url.location.href = `https://wallet.test/?ref=1#pay=tscsv1request&gift=${SECRET_A}`;
   vm.runInContext(`clearProtocolPayload(["pay"]);`, url);
-  assert.equal(replaced.at(-1), `/?ref=1#gift=${SECRET_A}`);
+  assert.equal(replaced.at(-1), `https://wallet.test/?ref=1#gift=${SECRET_A}`);
+  // A path that starts `//` stays on this host.
+  url.location.href = `https://wallet.test//index.html#gift=${SECRET_A}`;
+  vm.runInContext(`clearProtocolPayload(["gift"]);`, url);
+  assert.equal(replaced.at(-1), "https://wallet.test//index.html");
 });
 
 test("a gift's address is derived once, however often its row is drawn", () => {

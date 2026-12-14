@@ -4351,6 +4351,15 @@ test("real App: My contact shows the wallet's public card, and a new card needs 
   } finally { await app.close(); }
 });
 
+test("real App: a link's payload leaves the address bar on a path that starts with two slashes", async () => {
+  window.history.replaceState({ kept: true }, "", "https://wallet.test//index.html?contact=tscsv1bobscard");
+  const app = await harness({ initiallyActive: "wallet-a", openActivity: false });
+  try {
+    assert.equal(window.location.href, "https://wallet.test//index.html", "the payload is gone and the page stays where it was");
+    assert.equal(window.history.state?.kept, true, "the entry keeps its state");
+  } finally { await app.close(); window.history.replaceState(null, "", "/"); }
+});
+
 test("real App: a contact card's link opens Contacts with its card in Add contact", async () => {
   window.history.replaceState(null, "", "/#contact=tscsv1bobscard");
   const app = await harness({ initiallyActive: "wallet-a", openActivity: false });
