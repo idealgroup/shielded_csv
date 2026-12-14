@@ -748,10 +748,16 @@ fn parse_hash32(s: &str) -> Result<[u8; 32], JsValue> {
         .map_err(|_| error("must be 32 bytes (64 hex chars)"))
 }
 
-/// A host timer, cleared when dropped: a wait given up (a request that
-/// answered before its deadline) leaves no timer behind, which would keep a
-/// Node.js process from exiting until it fired.
-struct Timer(JsValue);
+/// A host timer and the `resolve` of the promise it settles, cleared when
+/// dropped: a wait given up (a request that answered before its deadline)
+/// leaves no timer behind, which would keep a Node.js process from exiting
+/// until it fired. The promise is resolved then all the same: a `JsFuture`
+/// frees its callbacks and waker only when its promise settles, so one
+/// left pending would hold them for good, once per wait given up.
+struct Timer {
+    id: JsValue,
+    resolve: Function,
+}
 
 impl Drop for Timer {
     fn drop(&mut self) {
@@ -759,8 +765,9 @@ impl Drop for Timer {
         if let Ok(clear_timeout) = js_sys::Reflect::get(&global, &"clearTimeout".into())
             .and_then(|f| f.dyn_into::<Function>())
         {
-            let _ = clear_timeout.call1(&global, &self.0);
+            let _ = clear_timeout.call1(&global, &self.id);
         }
+        let _ = self.resolve.call0(&JsValue::NULL);
     }
 }
 
@@ -776,7 +783,10 @@ async fn sleep(ms: u32) {
             timer = set_timeout
                 .call2(&global, &resolve, &JsValue::from(ms))
                 .ok()
-                .map(Timer);
+                .map(|id| Timer {
+                    id,
+                    resolve: resolve.clone(),
+                });
         } else {
             let _ = resolve.call0(&JsValue::NULL);
         }
