@@ -1377,12 +1377,19 @@ impl<P: AccountProver> Wallet<P> {
         // record's trees, so the roots have to be theirs.
         let state = AccountState::new(record, p.received_coins, p.sent_coins, p.finalisations)
             .ok_or(WalletError::BadKeyfile)?;
-        let contacts = p.contacts.into();
+        let mut contacts: Contacts = p.contacts.into();
+        contacts.drop_unpayable_requests();
         if !contacts.valid_rotations(p.addresses_issued)
             || !contacts.valid_requests(p.addresses_issued)
             || !contacts.valid_removed(p.addresses_issued)
         {
             return Err(WalletError::BadKeyfile);
+        }
+        // An interrupted payment puts back the requests listed before it
+        // when it is unmade: drop the same ones from that snapshot.
+        let mut attempt = p.attempt;
+        if let Some(attempt) = &mut attempt {
+            attempt.received.retain(|r| r.request.is_payable());
         }
         let mut next_window = 1;
         for (&first, couriers) in &p.lookahead_couriers {
@@ -1418,7 +1425,7 @@ impl<P: AccountProver> Wallet<P> {
             lookahead_couriers: p.lookahead_couriers,
             contacts,
             pending: p.pending,
-            attempt: p.attempt,
+            attempt,
             incoming: p.incoming,
             proof: p.proof,
             prover,
@@ -4997,6 +5004,92 @@ mod tests {
         assert_eq!(w.contacts().received(), before.contacts().received());
         assert_eq!(w.contacts().received()[0].state, RequestState::Open);
         assert!(!w.contacts().is_tombstoned(&hash, 0));
+    }
+
+    /// A keyfile saved before request amounts were bounded may hold a
+    /// request received or sent above the maximum money: it opens, without
+    /// them, and keeps the rest. An interrupted payment saved with it does
+    /// not bring the request back when it is unmade.
+    #[test]
+    fn a_keyfile_holding_a_request_above_the_maximum_money_opens_without_it() {
+        use crate::contacts::{Arrival, Card, RequestState, SentRequest};
+        use glass_core::parameters::MAX_MONEY;
+        let mut w = wallet(1);
+        w.mint(Value(10)).unwrap();
+        let mut payee = wallet(2);
+        let mut ask = |amount: u64| {
+            payee.new_address();
+            let request = PaymentRequest {
+                amount: Some(Value(amount)),
+                ..payee.request_for(Chain::Local, payee.addresses_issued() - 1)
+            };
+            // Signed as a wallet signed before the bound, which `signed`
+            // refuses now.
+            let key = payee.mailbox_key(payee.addresses_issued() - 1);
+            let signature = glass_core::courier::sign(&key, &request.request_hash().unwrap());
+            PaymentRequest {
+                signature: Some(signature),
+                ..request
+            }
+        };
+        let (over, most) = (ask(MAX_MONEY + 1), ask(MAX_MONEY));
+        let card = payee
+            .signed_card(Chain::Local, payee.addresses_issued() - 1, None)
+            .unwrap();
+        w.new_address();
+        let index = w.addresses_issued() - 1;
+        let id = w
+            .contacts_mut()
+            .add("payee".into(), card, index, false, 0, None);
+        for (n, request) in [&over, &most].into_iter().enumerate() {
+            let arrival = Arrival {
+                courier: "http://courier.test".into(),
+                index: 0,
+                entry: [n as u8; 32],
+                posted_at: 1,
+            };
+            let hash = request.request_hash().unwrap();
+            assert!(
+                w.contacts_mut()
+                    .take_request(request, hash, id, request.mailbox(), arrival)
+            );
+            w.contacts_mut()
+                .get_mut(id)
+                .unwrap()
+                .requests
+                .push(SentRequest {
+                    index: 0,
+                    request: Card(request.clone()),
+                    created_at: 1,
+                    state: RequestState::Open,
+                    changed_at: 1,
+                });
+        }
+        let before = w.clone();
+        w.send(wallet(3).address(), Value(3)).unwrap();
+        w.begin_payment(&before);
+        let mut opened = Wallet::from_keyfile(&w.to_keyfile()).unwrap();
+        let received = |w: &Wallet| -> Vec<PaymentRequest> {
+            w.contacts()
+                .received()
+                .iter()
+                .map(|r| r.request.0.clone())
+                .collect()
+        };
+        assert_eq!(received(&opened), std::slice::from_ref(&most));
+        let sent: Vec<_> = opened
+            .contacts()
+            .get(id)
+            .unwrap()
+            .requests
+            .iter()
+            .map(|r| &r.request.0)
+            .collect();
+        assert_eq!(sent, [&most]);
+        assert_eq!(opened.contacts().open_requests().count(), 1);
+        assert_eq!(opened.unmake_payment(), Some(vec![0]));
+        assert_eq!(received(&opened), std::slice::from_ref(&most));
+        assert_eq!(opened.contacts().open_requests().count(), 1);
     }
 
     /// A payment to a signed request unmade as interrupted after a reload

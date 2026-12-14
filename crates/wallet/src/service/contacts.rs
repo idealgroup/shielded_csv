@@ -1080,6 +1080,7 @@ impl<P: AccountProver> WalletService<P> {
         amount: Option<Value>,
         memo: Option<String>,
     ) -> Result<PaymentRequest, Error> {
+        check_amount(amount)?;
         self.settle().await?;
         let contact = self.contact(id)?;
         if contact.card.0.courier.is_none() {

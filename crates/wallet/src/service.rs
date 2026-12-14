@@ -49,7 +49,7 @@ use crate::message::{
 };
 use crate::names;
 use crate::publisher::{self, PublisherClient, PublisherStatus};
-use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
+use crate::request::{Chain, PaymentRequest, RequestError, check_amount, is_courier_url};
 use crate::rpc;
 use crate::storage::{Storage, StorageError};
 use crate::transport::SharedTransport;
@@ -3102,6 +3102,7 @@ impl<P: AccountProver> WalletService<P> {
         amount: Option<Value>,
         memo: Option<String>,
     ) -> Result<PaymentRequest, Error> {
+        check_amount(amount)?;
         self.new_address().await?;
         self.request_at(self.wallet.addresses_issued() - 1, amount, memo)
     }
@@ -3121,6 +3122,7 @@ impl<P: AccountProver> WalletService<P> {
         amount: Option<Value>,
         memo: Option<String>,
     ) -> Result<PaymentRequest, Error> {
+        check_amount(amount)?;
         self.settle().await?;
         let before = self.wallet.clone();
         self.wallet.new_address();

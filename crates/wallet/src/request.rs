@@ -13,7 +13,8 @@
 //!             query or fragment, in a courier's public-URL form (lowercase,
 //!             no default port, a plain path): where the payer delivers
 //!             the coin handoff
-//! 5 amount    u64 big-endian: absent means the payer chooses
+//! 5 amount    u64 big-endian, at most MAX_MONEY: absent means the payer
+//!             chooses
 //! 7 memo      UTF-8
 //! 8 nonce     16 bytes, required, random: tells equal requests apart
 //! 9 card      empty: the request is a contact card, which names no amount
@@ -329,6 +330,21 @@ pub(crate) fn is_courier_url(url: &str) -> bool {
         && url.fragment().is_none()
 }
 
+/// Refuse an amount above [`MAX_MONEY`](glass_core::parameters::MAX_MONEY),
+/// which no coin can pay. Bounded so, every amount a wallet holds fits the JS
+/// number a front end reads it as (exact to 2^53 - 1): one that did not would
+/// fail the whole list it is in. Checked by [`PaymentRequest::signed`], and
+/// by the service before it issues an address to sign one on, so a refused
+/// amount uses up none.
+pub(crate) fn check_amount(amount: Option<Value>) -> Result<(), RequestError> {
+    if amount.is_some_and(|amount| !amount.in_range()) {
+        return Err(RequestError::Malformed(
+            "amount is above the maximum amount of money",
+        ));
+    }
+    Ok(())
+}
+
 /// What a request is signed over: `H_req(len ‖ hrp ‖ records)`.
 fn signing_hash(chain: Chain, records: &[u8]) -> [u8; 32] {
     let mut s = Vec::new();
@@ -386,11 +402,14 @@ impl PaymentRequest {
         self.opening.mailbox()
     }
 
-    /// This request signed by `key`, which must be the key of its address.
+    /// This request signed by `key`, which must be the key of its address,
+    /// for an amount of at most
+    /// [`MAX_MONEY`](glass_core::parameters::MAX_MONEY).
     pub fn signed(&self, key: &PrivateKey) -> Result<Self, RequestError> {
         if key.derive_pubkey() != self.opening.key {
             return Err(RequestError::Malformed("not the key of the address"));
         }
+        check_amount(self.amount)?;
         let signature = sign(key, &self.request_hash()?);
         Ok(Self {
             signature: Some(signature),
@@ -476,8 +495,22 @@ impl PaymentRequest {
             .ok_or(RequestError::TooLong)
     }
 
-    /// Read a bech32m request, of any network, checking its signature.
+    /// Read a bech32m request, of any network, checking its signature and
+    /// that its amount is at most
+    /// [`MAX_MONEY`](glass_core::parameters::MAX_MONEY).
     pub fn decode(s: &str) -> Result<Self, RequestError> {
+        let request = Self::decode_saved(s)?;
+        check_amount(request.amount)?;
+        Ok(request)
+    }
+
+    /// [`Self::decode`] for any amount: how a keyfile or backup reads the
+    /// requests it holds ([`crate::contacts::Card`]). One saved before
+    /// amounts were bounded may hold a request above
+    /// [`MAX_MONEY`](glass_core::parameters::MAX_MONEY), and must still
+    /// open; `Wallet::build` drops such requests
+    /// ([`crate::contacts::Contacts::drop_unpayable_requests`]).
+    pub(crate) fn decode_saved(s: &str) -> Result<Self, RequestError> {
         let checked = CheckedHrpstring::new::<LongBech32m>(s).map_err(|_| RequestError::Bech32)?;
         let chain =
             Chain::from_hrp(&checked.hrp().to_lowercase()).ok_or(RequestError::UnknownNetwork)?;
@@ -1291,6 +1324,42 @@ mod tests {
             PaymentRequest::decode(&sealed(Chain::Test, &unsigned, &key(7))),
             Err(error)
         );
+    }
+
+    /// A request asks at most the maximum money: one above it does not
+    /// read, and a wallet does not sign one. A keyfile still reads it
+    /// (`decode_saved`), for `Wallet::build` to drop.
+    #[test]
+    fn the_amount_is_at_most_the_maximum_money() {
+        use glass_core::parameters::MAX_MONEY;
+        let address = opening_bytes(7);
+        let nonce = [0x33; 16];
+        let asking = |amount: u64| {
+            let amount = amount.to_be_bytes();
+            let mut unsigned = required(&address, &nonce);
+            unsigned.push((TYPE_AMOUNT, &amount));
+            sealed(Chain::Test, &unsigned, &key(7))
+        };
+        let most = PaymentRequest::parse(&asking(MAX_MONEY), Chain::Test, DEPLOYMENT).unwrap();
+        assert_eq!(most.amount, Some(Value(MAX_MONEY)));
+        assert_eq!(most.signed(&key(7)), Ok(most.clone()));
+        let error = RequestError::Malformed("amount is above the maximum amount of money");
+        for amount in [MAX_MONEY + 1, 1 << 53, u64::MAX] {
+            let s = asking(amount);
+            assert_eq!(
+                PaymentRequest::parse(&s, Chain::Test, DEPLOYMENT),
+                Err(error.clone())
+            );
+            assert_eq!(
+                PaymentRequest::decode_saved(&s).unwrap().amount,
+                Some(Value(amount))
+            );
+            let over = PaymentRequest {
+                amount: Some(Value(amount)),
+                ..most.clone()
+            };
+            assert_eq!(over.signed(&key(7)), Err(error.clone()));
+        }
     }
 
     #[test]

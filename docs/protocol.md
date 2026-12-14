@@ -506,7 +506,7 @@ record `type ‖ length ‖ value` with type and length in Lightning's BigSize
 | 0 | version | `u8`, required, `1` |
 | 2 | address | 64 bytes, required: the mailbox opening `Q ‖ b` of the payee's address, `Q` x-only; the payer pays `b`, and posts the handoff to the mailbox `H(0x04 ‖ Q ‖ b)` |
 | 3 | courier | UTF-8 URL, `https` or, for a loopback host only, `http`, with no userinfo, query or fragment: where the payer delivers the coin handoff |
-| 5 | amount | `u64` big-endian; absent means the payer chooses |
+| 5 | amount | `u64` big-endian, at most `MAX_MONEY`; absent means the payer chooses |
 | 7 | memo | UTF-8 |
 | 8 | nonce | 16 random bytes, required: tells otherwise equal requests apart |
 | 9 | card | empty: the request is a contact card, which names no amount or memo |
@@ -517,10 +517,15 @@ record `type ‖ length ‖ value` with type and length in Lightning's BigSize
 
 Types appear in strictly increasing order, once each; an unknown even type is
 refused and an unknown odd type skipped, so later versions can add optional
-fields. Every request has one encoding, up to letter case — non-minimal
-BigSize, out-of-order or repeated types, trailing bytes, and bech32 padding
-that is not zero or runs to a whole character are refused; all-uppercase
-reads as the same request, as bech32 allows for QR codes — and may run to
+fields. An amount above `MAX_MONEY` is refused when read and never signed
+(`PaymentRequest::decode`, `PaymentRequest::signed`): no coin can pay it.
+The cap also keeps every amount a wallet accepts within the JS number a front
+end reads it as, exact to 2^53 - 1, well above `MAX_MONEY`; an amount past
+2^53 - 1 would fail every list that holds it. Every request has one encoding,
+up to letter case — non-minimal BigSize, out-of-order or repeated types,
+trailing bytes, and bech32 padding that is not zero or runs to a whole
+character are refused; all-uppercase reads as the same request, as bech32
+allows for QR codes — and may run to
 bech32m's 1023 characters (no 90-character limit, as in BOLT 11), and one
 that carries an ML-KEM key (type 14) to 1901 more, that record's length, 2924
 in all; a card with its key is about 2260. Past 1023 characters the checksum
