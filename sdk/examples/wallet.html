@@ -145,8 +145,14 @@ action("withdraw", async () => {
     await wallet.withdraw({ onchainAddress: to, amountSats });
     say("Withdrawn. The bridge pays it out once its block is confirmed.");
   } else {
+    // Read the invoice first: the payee gets its amount, or the one entered
+    // for an invoice that names none, and the wallet is debited that plus
+    // the fee cap, what the route does not use coming back.
+    const invoice = await wallet.lightning.parseInvoice(to);
+    if (invoice.amountSats === undefined && amountSats === undefined) return say("This invoice names no amount: enter one.");
+    const paid = invoice.amountSats ?? amountSats;
     const maxFeeSats = await wallet.getLightningSendFeeEstimate({ encodedInvoice: to, amountSats });
-    if (!confirm(`Pay this Lightning invoice with a routing fee of up to ${maxFeeSats} sats?`)) return;
+    if (!confirm(`Pay ${paid} sats over Lightning? The routing fee is at most ${maxFeeSats} sats, so at most ${paid + maxFeeSats} sats leave this wallet.`)) return;
     await wallet.payLightningInvoice({ invoice: to, maxFeeSats, amountSatsToSend: amountSats });
     say("Sent to the payout service. It pays within seconds, or the coins come back.");
   }
