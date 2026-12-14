@@ -112,7 +112,8 @@ const { wallet: prizes } = await ShieldedWallet.initialize({ options: { ...optio
 
 - A name is 1 to 64 of the characters `A-Z`, `a-z`, `0-9`, `_` and `-`.
   Without one the wallet is the storage's unnamed wallet, which is another
-  wallet again.
+  wallet again. A wallet module from before named wallets keeps the
+  unnamed one only: a call with a name is refused with it.
 - `exists`, `remove` and `importKeyfile` take the same `name`.
 - **A wallet opened by name should have to exist.** Names are compared as
   written (`User_42` is not `user_42`), and `initialize` makes a wallet when
@@ -124,13 +125,15 @@ const { wallet: prizes } = await ShieldedWallet.initialize({ options: { ...optio
   there: two copies of one wallet, both in use, would sign from the same
   state. To rename one, export its keyfile, `remove` it and import it under
   the new name. The check holds across tabs: every call that stores, opens
-  or removes a wallet (`initialize`, `importKeyfile`, `remove`) takes a lock
-  over the whole storage for as long as it runs, whatever name it gives, so
-  two tabs importing one wallet under two names take turns and the second
-  is refused. `initialize` looks at what is stored and opens, makes or
-  restores the wallet under that one hold, so a wallet another tab put in
-  place meanwhile is never opened as the one asked for. An open wallet
-  holds only its own name's lock.
+  or removes a wallet (`initialize`, `importKeyfile`, `remove`) takes one
+  more Web Lock, `shielded-csv-wallet-sdk:storage!`, over the whole storage
+  for as long as it runs, whatever name it gives, so two tabs importing one
+  wallet under two names take turns and the second is refused; in Node
+  without Web Locks, the calls of the process take turns. `initialize` looks
+  at what is stored and opens, makes or restores the wallet under that one
+  hold, so a wallet another tab put in place meanwhile is never opened as
+  the one asked for. A restore waits for its backup under it, so other
+  changes wait meanwhile. An open wallet holds only its own name's lock.
 - Each wallet makes one transaction per block and syncs by itself; more
   wallets do not make one of them faster.
 - In Node all of a directory's wallets are in one file, written whole at
@@ -200,9 +203,12 @@ What is different, and stays different:
 returns `{ wallet, mnemonic }`. Also static: `exists(options?)`,
 `remove(options?)`, `importKeyfile(bytes, options?, { replace? })`,
 `getModuleHash({ source? })`. `remove` and `importKeyfile` need the wallet
-closed. Options: `network`, `source`, `moduleHash`, `storage`, `name`,
+closed. `importKeyfile`, like `initialize` with words, replaces whatever is
+stored under the name, a wallet or a keyfile this version cannot read, only
+with `replace`. Options: `network`, `source`, `moduleHash`, `storage`, `name`,
 `walletUrl`, `sync`, `syncIntervalMs`; in Node, `dir`. A page names the same
-`source`, `moduleHash` and `storage` in every call: another is refused.
+`source`, `moduleHash` and `storage` in every call: another is refused, also
+in a call made while the first is still loading the module.
 
 | `wallet.` | |
 | --- | --- |
@@ -317,13 +323,25 @@ can be made, and nothing confirms or is delivered until you call `ratchet` and
   subtract one from the other.
 - **One tab at a time per wallet.** A second `initialize` of the same wallet
   (the same `name`) throws `WalletInUseError` while it is open, here or in
-  another tab. That needs a secure context (https or localhost), and
-  `initialize` refuses a page that is not one. In Node another process is
+  another tab. That needs Web Locks and a secure context (https or
+  localhost): `initialize` refuses a page without them. In Node another process is
   refused the whole directory while a wallet of it is open.
 - **In a page, the wallet is in `localStorage`** unless you pass
   `options.storage`: an object with `getItem`, `setItem` and `removeItem`
-  whose `setItem` has stored the value by the time it returns. A page or
-  process has one such storage.
+  whose `setItem` has stored the value by the time it returns (anything
+  else is refused; `null` is none). A page or process has one such storage.
+- **Not the wallet app's wallet.** The unnamed wallet of a page's
+  `localStorage` is kept under the key the network's wallet app keeps its
+  own under, and the app keeps more of it than the SDK sees (a copy shared
+  between its tabs that can be newer, a wallet made ahead that it may
+  discard): it would put its own back over what the SDK saved. So the SDK
+  refuses that wallet on the app's origin (the one `walletUrl` names) and
+  on any origin where the app has kept a wallet; there, open a wallet by
+  `name` or pass a storage of your own as `options.storage` (`localStorage`
+  itself, or `null`, passed so, is the same store and refused the same). Elsewhere, while the SDK has it open it
+  holds the app's lock (`glass-wallet`), and a gift claim holds the one the
+  app's claim of that gift takes, so an app opened on the origin later
+  waits for the SDK rather than save over it.
 - **The 12 words and the keyfile are the money.** Never log or send them.
   `ShieldedWallet.remove()` without them loses the coins.
 - **What is wrong with a call is said at once.** A transfer that names no

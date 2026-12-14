@@ -135,6 +135,8 @@ export interface WalletOptions {
    * Keep the wallet here instead of in the page's `localStorage`: an object
    * with `getItem`, `setItem` and `removeItem` whose `setItem` has stored
    * the value by the time it returns. One storage per page or process.
+   * The page's `localStorage` passed here, or `null`, is the default store,
+   * as if none were.
    */
   storage?: ConnectOptions["storage"];
   /**
@@ -465,8 +467,8 @@ export class ShieldedWallet {
    *
    * What is stored is looked at, and the wallet opened, made or restored,
    * under that wallet's lock and the storage's, held through both: another
-   * tab cannot replace the wallet in between and have it opened in place of
-   * the one these words name.
+   * tab or process cannot replace the wallet in between and have it opened
+   * in place of the one these words name.
    *
    * Throws `WalletInUseError` if that wallet (`options.name`) is open
    * already, here or in another tab. In a page it needs a secure context
@@ -516,8 +518,11 @@ export class ShieldedWallet {
 
   /**
    * Store a keyfile from {@link exportKeyfile}; `initialize` opens it then.
-   * A wallet already stored under this name is replaced only with
-   * `replace`, and must not be open.
+   * Whatever is stored under this name, a wallet or a keyfile this version
+   * cannot read, is replaced only with `replace`, and must not be open.
+   * Refused if the storage keeps the wallet under another name; imports and
+   * restores under other names take turns with it, so two made together
+   * cannot both store it.
    */
   static async importKeyfile(keyfile: Uint8Array, options: WalletOptions = {}, { replace = false }: { replace?: boolean } = {}): Promise<void> {
     await (await connect(options)).importKeyfile(keyfile, { replace });

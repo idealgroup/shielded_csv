@@ -11,8 +11,15 @@
 /** Where the wallet module and the network description are served. */
 export const DEFAULT_SOURCE = "https://wallet.shieldedcsv.com/sdk/";
 
-/** The Web Lock one open wallet holds, so two tabs never save over each other: one per wallet name. */
-const lockName = (name: string | undefined) => (name === undefined ? "shielded-csv-wallet-sdk" : `shielded-csv-wallet-sdk:${name}`);
+/**
+ * The Web Lock one open wallet holds, so two tabs never save over each other:
+ * one per wallet name. The unnamed wallet of a page's `localStorage` is under
+ * the key the wallet app keeps its wallet under, so it takes the app's lock
+ * (`glass-wallet`, which the app takes for each of its calls) and holds it
+ * while open: an app tab of the origin then waits for it.
+ */
+const lockName = (name: string | undefined, local: boolean) =>
+  name !== undefined ? `shielded-csv-wallet-sdk:${name}` : local ? "glass-wallet" : "shielded-csv-wallet-sdk";
 
 /**
  * The Web Lock over the whole storage, held only while a call that stores,
@@ -20,6 +27,35 @@ const lockName = (name: string | undefined) => (name === undefined ? "shielded-c
  * character a wallet name cannot, so no wallet's lock is called the same.
  */
 const STORE_LOCK = "shielded-csv-wallet-sdk:storage!";
+
+// What the wallet app writes in `localStorage` beside its wallet, and the
+// SDK never does: the count of its saves, and the mark of the wallet it makes
+// ahead of time.
+const APP_KEYS = ["glass_keyfile_seq", "glass_wallet_unused"];
+
+/**
+ * Refuse the unnamed wallet of this page's `localStorage` where it is the
+ * wallet app's. The app keeps more of that wallet than the keyfile the SDK
+ * sees (a copy shared between its tabs, in IndexedDB, that can be newer,
+ * and a wallet it made ahead and may discard), and it would take its own
+ * over what the SDK saved: payments the SDK signed could be lost. So the
+ * SDK does not open it on the app's own origin (the one `walletUrl` names),
+ * nor on an origin where the app has kept a wallet.
+ */
+function refuseAppWallet(walletUrl: string): void {
+  let kept = false;
+  try {
+    const storage = globalThis.localStorage;
+    kept = Boolean(storage) && APP_KEYS.some((key) => storage.getItem(key) !== null);
+  } catch {}
+  const here = globalThis.location?.origin;
+  if (kept || (here !== undefined && here === new URL(walletUrl).origin)) {
+    throw new Error(
+      "the unnamed wallet of this origin's localStorage is the wallet app's, which keeps more of it than the SDK sees: " +
+        "open a wallet by options.name, or keep it in a storage of your own (options.storage)",
+    );
+  }
+}
 
 /** The description of a network, as the source's manifest gives it. */
 export interface NetworkConfig {
@@ -81,9 +117,11 @@ export interface ConnectOptions {
   /**
    * Keep the wallet here instead of in the page's `localStorage`, for a host
    * that has none or wants the wallet elsewhere. One storage per page or
-   * process: a later `connect` must name the same.
+   * process: a later `connect` must name the same. The page's
+   * `localStorage` passed here, or `null`, is the default store, as if
+   * none were.
    */
-  storage?: WalletStorage;
+  storage?: WalletStorage | null;
   /**
    * Which wallet of the storage: a name of your choosing, 1 to 64 of the
    * characters `A-Z`, `a-z`, `0-9`, `_` and `-`. Each name is a wallet of
@@ -677,32 +715,78 @@ const WALLET_CALLS = [
   "can_attach_card", "share_card", "set_share_card",
 ];
 
-// The wallets this page or process holds, by lock name, where Web Locks cannot say.
+// The wallets this Node process holds, by lock name, where it has no Web Locks.
 const heldHere = new Set<string>();
 // Claims of a gift under way, by its address, whichever wallet of this page
 // or process makes them: the gift's account is one, and signs one sweep.
 const giftTurns = new Map<string, Promise<void>>();
 
-// The tabs of an origin share a gift's keyfile as its wallets do: where there
-// are Web Locks, a claim holds one for its gift.
+// The storage `options` name, `undefined` for the page's own
+// `localStorage` however it is named: `storage: localStorage`, and `null`,
+// which the module too takes for none, are the default store, with its
+// lock and its refusal of the app's wallet, and one storage with it.
+// Anything else must be a storage, refused before anything is loaded.
+function pageStorage(storage: WalletStorage | null | undefined): WalletStorage | undefined {
+  if (storage === undefined || storage === null) return undefined;
+  if (!inNode()) {
+    try {
+      if (storage === globalThis.localStorage) return undefined;
+    } catch {
+      // A page whose localStorage cannot be read: what was given is another store.
+    }
+  }
+  const calls = ["getItem", "setItem", "removeItem"] as const;
+  if ((typeof storage !== "object" && typeof storage !== "function") || calls.some((call) => typeof storage[call] !== "function")) {
+    throw new TypeError("options.storage is a storage with getItem, setItem and removeItem: omit it for the page's localStorage");
+  }
+  return storage;
+}
+
+// Whether the wallet `options` name is the unnamed one of the page's
+// `localStorage`; `options.storage` as `pageStorage` gives it.
+function local(options: Chosen): boolean {
+  return options.name === undefined && options.storage === undefined && !inNode();
+}
+
+// Whether this is Node.js (or a runtime that says it is Node), where the
+// Node entry holds the wallet directory for the process: there, and only
+// there, a lock taken in this process alone keeps others off the wallet.
+function inNode(): boolean {
+  return typeof (globalThis as any).process?.versions?.node === "string";
+}
+
+// The tabs of an origin share a gift's keyfile as its wallets do: a claim
+// holds a Web Lock for its gift, the one the wallet app's claims take, since
+// the app keeps a gift's keyfile under the same key. In Node the process
+// holds the directory.
 function giftLocked<T>(gift: string, claim: () => Promise<T>): Promise<T> {
   const locks = globalThis.navigator?.locks;
-  return locks ? locks.request(`shielded-csv-wallet-sdk:gift:${gift}`, claim) : claim();
+  if (locks) return locks.request(`glass-gift-${gift}`, claim);
+  if (inNode()) return claim();
+  return Promise.reject(new Error("this browser has no Web Locks: another tab could claim the same gift"));
 }
 // What the first `connect` chose: the storage, `undefined` being
-// localStorage, and where its module came from and under which pin.
-let chosen: { storage: WalletStorage | undefined; loaded: string | null } | null = null;
+// localStorage, and where its module came from and under which pin (the
+// source and the pin, or "unpinned"). Each is reserved by the call that
+// chooses it, and given back if that call fails before the module is loaded
+// (`ranFromSource`) or the storage handed to it (`storageInUse`).
+let chosenStorage: { storage: WalletStorage | undefined } | null = null;
+let chosenLoad: string | null = null;
+let ranFromSource = false;
+let storageInUse = false;
 
 /**
  * Take the lock, or throw {@link WalletInUseError}. Resolves with its release,
  * which resolves once the lock is free for the next taker.
  */
-function takeLock(name: string | undefined): Promise<() => Promise<void>> {
-  const lock = lockName(name);
+function takeLock(lock: string): Promise<() => Promise<void>> {
   const locks = globalThis.navigator?.locks;
-  // Without Web Locks (Node, where connectNode guards the directory) this
-  // process is still kept from opening the wallet twice.
+  // Without Web Locks in Node, where the Node entry holds the directory for
+  // the process, this process is still kept from opening the wallet twice.
+  // A page without them is refused by `connect`: a second tab could not be
+  // kept off the wallet.
   if (!locks) {
+    if (!inNode()) return Promise.reject(new Error("this browser has no Web Locks: another tab could open the same wallet"));
     if (heldHere.has(lock)) return Promise.reject(new WalletInUseError());
     heldHere.add(lock);
     return Promise.resolve(async () => {
@@ -738,12 +822,16 @@ let storeTurn: Promise<unknown> = Promise.resolve();
  * A wallet's own lock ({@link takeLock}) is taken first, without waiting, and
  * this one after it, only for the call: it is never held while a wallet is
  * open, nor while a wallet's lock is asked for, so the two cannot deadlock.
- * Without Web Locks (Node) it orders the calls of this process; another
- * process is kept off the directory by its own lock (`./node.js`).
+ * Each change takes it once; it is never asked for again inside `call`, which
+ * would wait on itself. Without Web Locks a page is refused, since another
+ * tab could change the same storage; in Node it orders the calls of this
+ * process, and another process is kept off the directory by its own lock
+ * (`./node.js`).
  */
 function storeLocked<T>(call: () => Promise<T> | T): Promise<T> {
   const locks = globalThis.navigator?.locks;
   if (locks) return locks.request(STORE_LOCK, async () => call());
+  if (!inNode()) return Promise.reject(new Error("this browser has no Web Locks: another tab could change the same storage"));
   const run = storeTurn.then(
     () => call(),
     () => call(),
@@ -872,6 +960,21 @@ function loadPinned(source: URL, hash: string): Promise<Raw> {
   return loading;
 }
 
+// The unpinned loads, once per source: calls made together share one, and
+// a later call gets the module the first one loaded, never a second module
+// with a state of its own when the source has moved to a new build since.
+const unpinned = new Map<string, Promise<{ module: Raw; manifest: Manifest }>>();
+
+function loadUnpinned(source: URL): Promise<{ module: Raw; manifest: Manifest }> {
+  let loading = unpinned.get(source.href);
+  if (!loading) {
+    loading = load(source);
+    unpinned.set(source.href, loading);
+    loading.catch(() => unpinned.delete(source.href));
+  }
+  return loading;
+}
+
 // The module the manifest names: its glue and its wasm are of one build,
 // since one reading of the manifest names both.
 async function load(source: URL): Promise<{ module: Raw; manifest: Manifest }> {
@@ -895,29 +998,74 @@ async function load(source: URL): Promise<{ module: Raw; manifest: Manifest }> {
  * one source, under one `moduleHash` or none, and keeps one storage: a later
  * call that names another is refused.
  */
-export async function connect(options: ConnectOptions = {}): Promise<Sdk> {
+export async function connect(given: ConnectOptions = {}): Promise<Sdk> {
+  const options: Chosen = { ...given, storage: pageStorage(given.storage) };
   // Web Locks, which keep a second tab off the wallet, exist only there.
   if (globalThis.isSecureContext === false) {
     throw new Error("the wallet needs a secure context (https or localhost): this page could not keep a second tab from opening it");
   }
+  if (!globalThis.navigator?.locks && !inNode()) {
+    throw new Error("the wallet needs Web Locks, which this browser does not have: it could not keep a second tab from opening it");
+  }
+  // Refused before anything is loaded, as the module itself would refuse it.
+  if (options.name !== undefined && (typeof options.name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(options.name))) {
+    throw new TypeError("a wallet's name is 1 to 64 of the characters A-Z, a-z, 0-9, _ and -");
+  }
   const source = new URL(options.source ?? DEFAULT_SOURCE, globalThis.location?.href);
   if (!source.pathname.endsWith("/")) source.pathname += "/";
+  if (local(options)) refuseAppWallet(options.walletUrl ?? new URL("..", source).href);
   let module = options.module as Raw;
   let network = options.network;
   // A pinned page that made one call without its pin would run whatever the
-  // source serves, beside the wallet's keys: the first load decides.
+  // source serves, beside the wallet's keys: the first load decides. The
+  // module keeps one storage for the whole page or process, and a wallet
+  // open on one must never be saved into another: the first choice stays.
+  // Both are checked and reserved before anything is awaited, so that two
+  // calls made together cannot both load and run what each names.
   const loaded = module ? null : `${source.href} ${options.moduleHash ?? "unpinned"}`;
-  if (chosen && loaded !== null && chosen.loaded !== null && chosen.loaded !== loaded) {
+  if (loaded !== null && chosenLoad !== null && chosenLoad !== loaded) {
     throw new Error("this page already loaded the wallet module from another source or under another moduleHash: name the same in every call");
   }
-  if (!module && options.moduleHash !== undefined) {
-    module = await loadPinned(source, options.moduleHash);
-  } else if (!module) {
-    const named = await load(source);
-    module = named.module;
-    network ??= named.manifest.network;
+  if (chosenStorage && chosenStorage.storage !== options.storage) {
+    throw new Error("this page already keeps its wallet in another storage: connect with the same one");
   }
+  const reservedLoad = loaded !== null && chosenLoad === null;
+  if (reservedLoad) chosenLoad = loaded;
+  const reservedStorage = chosenStorage === null;
+  if (reservedStorage) chosenStorage = { storage: options.storage };
+  try {
+    if (!module && options.moduleHash !== undefined) {
+      module = await loadPinned(source, options.moduleHash);
+    } else if (!module) {
+      const named = await loadUnpinned(source);
+      module = named.module;
+      network ??= named.manifest.network;
+    }
+    if (loaded !== null) ranFromSource = true;
+    return await checked(module, network, source, options);
+  } catch (e) {
+    // What was not used yet is free again: with nothing loaded a later call
+    // may name another source or pin, and with the module given no storage
+    // another storage.
+    if (reservedLoad && !ranFromSource && chosenLoad === loaded) chosenLoad = null;
+    if (reservedStorage && !storageInUse) chosenStorage = null;
+    throw e;
+  }
+}
+
+// `connect`'s options with the storage as `pageStorage` gives it.
+type Chosen = ConnectOptions & { storage?: WalletStorage };
+
+// The module loaded for `connect`, checked and given the storage.
+async function checked(module: Raw, network: NetworkConfig | undefined, source: URL, options: Chosen): Promise<Sdk> {
   const GlassWallet = module.GlassWallet;
+  // A module from before named wallets has every call above, but its calls
+  // take no name: a named wallet would silently be the unnamed one. Its
+  // static calls declare their parameters, and only such a module's
+  // `exists` takes none.
+  if (options.name !== undefined && (typeof GlassWallet?.use_storage !== "function" || !(GlassWallet.exists?.length >= 1))) {
+    throw new Error(`the wallet module at ${source.href} keeps one wallet only: it does not take options.name yet`);
+  }
   const missing = [
     ...STATIC_CALLS.filter((name) => typeof GlassWallet?.[name] !== "function"),
     ...WALLET_CALLS.filter((name) => typeof GlassWallet?.prototype?.[name] !== "function"),
@@ -925,17 +1073,17 @@ export async function connect(options: ConnectOptions = {}): Promise<Sdk> {
   if (missing.length) {
     throw new Error(`this SDK is out of date for the wallet module at ${source.href} (missing: ${missing.join(", ")})`);
   }
-  // The module keeps one storage for the whole page or process. A wallet
-  // open on one must never be saved into another, so the first choice stays.
-  if (chosen && chosen.storage !== options.storage) {
+  // Asked again: a reservation of a call that failed meanwhile may have gone.
+  if (chosenStorage && chosenStorage.storage !== options.storage) {
     throw new Error("this page already keeps its wallet in another storage: connect with the same one");
   }
   if (typeof GlassWallet.use_storage === "function") GlassWallet.use_storage(options.storage);
   else if (options.storage) throw new Error(`the wallet module at ${source.href} does not take a storage yet`);
-  chosen = { storage: options.storage, loaded: chosen?.loaded ?? loaded };
+  chosenStorage = { storage: options.storage };
+  storageInUse = true;
   network ??= (await readManifest(source)).network;
   const walletUrl = options.walletUrl ?? new URL("..", source).href;
-  return new Sdk(GlassWallet, { ...network, backup: network.backup ?? network.courier }, walletUrl, options.name);
+  return new Sdk(GlassWallet, { ...network, backup: network.backup ?? network.courier }, walletUrl, options.name, local(options));
 }
 
 /** The loaded wallet module: make, open or restore one wallet of the storage, the one `name` names. */
@@ -949,11 +1097,30 @@ export class Sdk {
   readonly #walletUrl: string;
 
   /** @internal Use {@link connect}. */
-  constructor(module: unknown, network: NetworkConfig, walletUrl: string, name?: string) {
+  constructor(module: unknown, network: NetworkConfig, walletUrl: string, name?: string, local = false) {
     this.#module = module;
     this.network = network;
     this.#walletUrl = walletUrl;
     this.name = name;
+    this.#local = local;
+  }
+
+  // Whether this is the unnamed wallet of the page's `localStorage`.
+  readonly #local: boolean;
+
+  // Take the wallet's lock. The app's marks are looked at again under it,
+  // since an app tab may have made its wallet since `connect`.
+  async #lock(): Promise<() => Promise<void>> {
+    const release = await takeLock(lockName(this.name, this.#local));
+    if (this.#local) {
+      try {
+        refuseAppWallet(this.#walletUrl);
+      } catch (e) {
+        await release();
+        throw e;
+      }
+    }
+    return release;
   }
 
   /**
@@ -963,6 +1130,17 @@ export class Sdk {
    */
   payLink(request: string): string {
     return `${this.#walletUrl}#pay=${request.trim()}`;
+  }
+
+  // Refuse to store over anything stored here unless `replace` says it may
+  // go. The module lets a keyfile it cannot read go without `replace`, and a
+  // newer version's keyfile is just that: it may hold coins. Called under
+  // the wallet's lock and the storage-wide one, so nothing is stored here
+  // meanwhile by this page, another tab or this process.
+  #mayStore(replace: boolean): void {
+    if (!replace && this.#module.exists(this.name)) {
+      throw new Error("a wallet, or a keyfile this version cannot read, is stored here: pass replace to put this one in its place");
+    }
   }
 
   /** Whether the storage holds this wallet. */
@@ -975,22 +1153,69 @@ export class Sdk {
     return this.#module.stored_mnemonic(this.name) ?? null;
   }
 
+  // The stored wallet's words; `undefined` if they cannot be read, as a
+  // newer version's keyfile may not be.
+  #storedWords(): string | null | undefined {
+    try {
+      return this.#module.stored_mnemonic(this.name) ?? null;
+    } catch {
+      return undefined;
+    }
+  }
+
+  // Take the wallet's lock, open what `open` gives under the storage-wide
+  // one too, and hand the wallet its lock; on any failure the lock is let go.
+  async #opened<T>(open: () => Promise<{ raw: Raw; also: T }>): Promise<{ wallet: Wallet; also: T }> {
+    const release = await this.#lock();
+    try {
+      const { raw, also } = await storeLocked(open);
+      return { wallet: new Wallet(raw, this, this.#module, release), also };
+    } catch (e) {
+      await release();
+      throw e;
+    }
+  }
+
+  // Under both locks: restore the wallet `words` name over what is stored
+  // here (only with `replace` if anything is) and open it.
+  async #restore(words: string, replace: boolean): Promise<Raw> {
+    this.#mayStore(replace);
+    await this.#module.restore(this.network, words, replace, this.name);
+    return this.#module.open(this.network, this.name);
+  }
+
+  /** Make a new wallet. Refused while one is stored: `deleteWallet` first. */
+  async createWallet(): Promise<CreatedWallet> {
+    const { wallet, also } = await this.#opened(async () => {
+      const created = await this.#module.create(this.network, this.name);
+      return { raw: created.wallet, also: created };
+    });
+    return { wallet, mnemonic: also.mnemonic, address: also.address };
+  }
+
+  /** Open the stored wallet. Throws {@link WalletInUseError} if it is open already. */
+  async openWallet(): Promise<Wallet> {
+    return (await this.#opened(async () => ({ raw: await this.#module.open(this.network, this.name), also: null }))).wallet;
+  }
+
   /**
    * Open the wallet this name keeps, make one, or bring one back from its
    * words, deciding which with nothing else able to change the storage in
    * between: what is stored is read holding the wallet's lock and then the
    * storage's lock ({@link storeLocked}), and the open, create or restore
-   * runs under the same hold. Read before the locks, another tab could
-   * replace the wallet before it is opened, and a call given one wallet's
-   * words would open the other.
+   * runs under the same hold. Read before the locks, another tab or process
+   * could replace the wallet before it is opened, and a call given one
+   * wallet's words would open the other.
    *
    * - No `words`: the stored wallet is opened; with none, a new one is made
    *   (its words are `mnemonic`), or with `create: false` this throws
    *   {@link WalletNotFoundError}.
-   * - `words`: the stored wallet is opened if it is that one (and, failing
-   *   that, restored over it with `replace`). A keyfile that cannot be read
-   *   is replaced only with `replace`; another wallet is left to `restore`,
-   *   which replaces it only with `replace`.
+   * - `words`: the stored wallet is opened if it is that one; else it is
+   *   restored as {@link restoreWallet} does, refused before the backup is
+   *   fetched if anything is stored here and `replace` was not given:
+   *   another wallet, or a keyfile this version cannot read, as a newer
+   *   version's may be. The same words, but a wallet that will not open (one
+   *   of another network), are restored over only with `replace`.
    *
    * The storage's lock is let go of before this returns, the wallet's lock
    * stays with the open wallet.
@@ -999,98 +1224,50 @@ export class Sdk {
     words: string | undefined,
     options: { replace?: boolean; create?: boolean } = {},
   ): Promise<{ wallet: Wallet; mnemonic?: string }> {
-    const release = await takeLock(this.name);
-    try {
-      const module = this.#module;
-      const replace = options.replace === true;
-      const decided: { raw: Raw; mnemonic?: string } = await storeLocked(async () => {
-        const open = async () => ({ raw: await module.open(this.network, this.name) });
-        const restore = async () => {
-          await module.restore(this.network, words, replace, this.name);
-          return open();
-        };
-        if (words === undefined) {
-          if (this.hasWallet()) return open();
-          if (options.create === false) throw new WalletNotFoundError(this.name);
-          const created = await module.create(this.network, this.name);
-          return { raw: created.wallet, mnemonic: created.mnemonic };
+    const replace = options.replace === true;
+    const given = words?.trim().split(/\s+/).join(" ");
+    const { wallet, also } = await this.#opened(async (): Promise<{ raw: Raw; also: string | undefined }> => {
+      if (given === undefined) {
+        if (this.#module.exists(this.name)) return { raw: await this.#module.open(this.network, this.name), also: undefined };
+        if (options.create === false) throw new WalletNotFoundError(this.name);
+        const created = await this.#module.create(this.network, this.name);
+        return { raw: created.wallet, also: created.mnemonic as string };
+      }
+      const stored = this.#module.exists(this.name) ? this.#storedWords() : null;
+      if (stored === given) {
+        try {
+          return { raw: await this.#module.open(this.network, this.name), also: undefined };
+        } catch (e) {
+          if (!replace) throw e;
         }
-        let stored: string | null | undefined;
-        if (!this.hasWallet()) stored = null;
-        else {
-          try {
-            stored = this.storedMnemonic();
-          } catch {
-            stored = undefined;
-          }
-        }
-        if (stored === words) {
-          // The same words, but perhaps a wallet of another network: that one opens only if replaced.
-          return open().catch((e) => {
-            if (!replace) throw e;
-            return restore();
-          });
-        }
-        if (stored === undefined && !replace) {
-          // The module would let a keyfile it cannot read go; a newer wallet's may be just that.
-          throw new Error("a keyfile this version cannot read is stored here: pass replace to put the restored wallet in its place");
-        }
-        return restore();
-      });
-      return { wallet: new Wallet(decided.raw, this, module, release), mnemonic: decided.mnemonic };
-    } catch (e) {
-      await release();
-      throw e;
-    }
-  }
-
-  /** Make a new wallet. Refused while one is stored: `deleteWallet` first. */
-  async createWallet(): Promise<CreatedWallet> {
-    const release = await takeLock(this.name);
-    try {
-      const created = await storeLocked(() => this.#module.create(this.network, this.name));
-      return { wallet: new Wallet(created.wallet, this, this.#module, release), mnemonic: created.mnemonic, address: created.address };
-    } catch (e) {
-      await release();
-      throw e;
-    }
-  }
-
-  /** Open the stored wallet. Throws {@link WalletInUseError} if it is open already. */
-  async openWallet(): Promise<Wallet> {
-    const release = await takeLock(this.name);
-    try {
-      return new Wallet(await storeLocked(() => this.#module.open(this.network, this.name)), this, this.#module, release);
-    } catch (e) {
-      await release();
-      throw e;
-    }
+      }
+      return { raw: await this.#restore(given, replace), also: undefined };
+    });
+    return { wallet, mnemonic: also };
   }
 
   /**
    * Bring a wallet back from its 12 words and its encrypted backup at the
-   * network's courier, and open it. A wallet already stored here is replaced
-   * only with `replace: true`.
+   * network's courier, and open it. Whatever is stored here, a wallet or a
+   * keyfile this version cannot read, is replaced only with `replace: true`.
    */
   async restoreWallet(words: string, options: { replace?: boolean } = {}): Promise<Wallet> {
-    const release = await takeLock(this.name);
-    try {
-      const opened = await storeLocked(async () => {
-        await this.#module.restore(this.network, words.trim().split(/\s+/).join(" "), options.replace === true, this.name);
-        return this.#module.open(this.network, this.name);
-      });
-      return new Wallet(opened, this, this.#module, release);
-    } catch (e) {
-      await release();
-      throw e;
-    }
+    const given = words.trim().split(/\s+/).join(" ");
+    return (await this.#opened(async () => ({ raw: await this.#restore(given, options.replace === true), also: null }))).wallet;
   }
 
-  /** Store a keyfile from {@link Wallet.exportKeyfile}; `openWallet` it then. */
+  /**
+   * Store a keyfile from {@link Wallet.exportKeyfile}; `openWallet` it then.
+   * Whatever is stored here, a wallet or a keyfile this version cannot read,
+   * is replaced only with `replace: true`.
+   */
   async importKeyfile(bytes: Uint8Array, options: { replace?: boolean } = {}): Promise<void> {
-    const release = await takeLock(this.name);
+    const release = await this.#lock();
     try {
-      await storeLocked(() => this.#module.import_keyfile(this.network, bytes, options.replace === true, this.name));
+      await storeLocked(async () => {
+        this.#mayStore(options.replace === true);
+        this.#module.import_keyfile(this.network, bytes, options.replace === true, this.name);
+      });
     } finally {
       await release();
     }
@@ -1101,9 +1278,9 @@ export class Sdk {
    * words (with a backup made) or an exported keyfile are kept.
    */
   async deleteWallet(): Promise<void> {
-    const release = await takeLock(this.name);
+    const release = await this.#lock();
     try {
-      await storeLocked(() => this.#module.clear_keyfile(this.name));
+      await storeLocked(async () => this.#module.clear_keyfile(this.name));
     } finally {
       await release();
     }

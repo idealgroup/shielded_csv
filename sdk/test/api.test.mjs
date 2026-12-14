@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { ShieldedWallet, WalletNotFoundError } from "../dist/node.js";
+import { _storage, ShieldedWallet, WalletNotFoundError } from "../dist/node.js";
 import { source, temp } from "./source.mjs";
 
 // What the class answers without a network: the checks it makes itself,
@@ -110,6 +110,29 @@ test("an invoice is known by its address, and waited for without a thrown error"
     await alice.cleanup();
     await bob.cleanup();
   }
+});
+
+test("a keyfile this version cannot read is replaced only when asked", async () => {
+  const keyfile = await (async () => {
+    const wallet = await open("exported");
+    try {
+      return await wallet.exportKeyfile();
+    } finally {
+      await wallet.cleanup();
+    }
+  })();
+  await ShieldedWallet.remove({ ...options, name: "exported" });
+  // As a newer version's keyfile would read to this one; no wallet of the directory is open.
+  _storage(path.join(options.dir, "storage.json")).setItem("glass_wallet_keyfile_newer", "00ff");
+  assert.equal(await ShieldedWallet.exists({ ...options, name: "newer" }), true);
+  await assert.rejects(ShieldedWallet.importKeyfile(keyfile, { ...options, name: "newer" }), /a keyfile this version cannot read, is stored here: pass replace/);
+  await assert.rejects(
+    ShieldedWallet.initialize({ mnemonicOrSeed: "abandon ".repeat(11) + "about", options: { ...options, name: "newer" } }),
+    /a keyfile this version cannot read, is stored here: pass replace/,
+  );
+  await ShieldedWallet.importKeyfile(keyfile, { ...options, name: "newer" }, { replace: true });
+  const wallet = await open("newer");
+  await wallet.cleanup();
 });
 
 test("a transfer pays what was asked when it was called, whatever the caller changes before its turn", async () => {
