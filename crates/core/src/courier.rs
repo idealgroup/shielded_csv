@@ -35,10 +35,8 @@ pub const TAG_REQUEST: &str = "scsv/request";
 /// Tag of the envelope's HPKE `info`.
 pub const TAG_ENVELOPE: &str = "scsv/envelope";
 
-/// Tag of [`kem_commitment`].
-pub const TAG_KEM_KEY: &str = "scsv/kem-key";
-/// Tag of [`accept_key`].
-pub const TAG_ACCEPT_KEY: &str = "scsv/accept-key";
+/// Tag of [`introduction_key`].
+pub const TAG_INTRODUCTION_KEY: &str = "scsv/introduction-key";
 /// Tag of [`contact_key`], and the HPKE `psk_id` of every envelope sealed
 /// under a pre-shared key.
 pub const TAG_CONTACT_KEY: &str = "scsv/contact-key";
@@ -298,8 +296,8 @@ fn psk_bundle(psk: &[u8; 32]) -> PskBundle<'_> {
 /// Seal `plaintext` to `recipient`'s key as `enc ‖ ct`: in anonymous mode
 /// (HPKE base) when `sender` is `None`, else in authenticated mode (HPKE auth)
 /// under the sender's key; with `psk`, a key the two share
-/// ([`accept_key`], [`contact_key`]), in the PSK variant of that mode, which
-/// only a holder of that key seals or opens.
+/// ([`introduction_key`], [`contact_key`]), in the PSK variant of that mode,
+/// which only a holder of that key seals or opens.
 pub fn seal(
     recipient: &PublicKey,
     sender: Option<&PrivateKey>,
@@ -367,8 +365,7 @@ pub const KEM_PUBLIC_BYTES: usize = 1184;
 pub const KEM_CT_BYTES: usize = 1088;
 
 /// The ML-KEM-768 key of an address ([`IDSeed::contact_kem_seed`]), which
-/// its card commits to ([`kem_commitment`]) and a contact pair agrees its
-/// key under.
+/// its card carries and a contact pair agrees its key under.
 ///
 /// [`IDSeed::contact_kem_seed`]: crate::resource::id::IDSeed::contact_kem_seed
 pub struct ContactKemKey(DecapsulationKey768);
@@ -400,56 +397,47 @@ pub fn encapsulate(public: &[u8], rng: &mut impl rand::CryptoRng) -> Option<(Vec
     Some((ct.to_vec(), secret.into()))
 }
 
-/// What a card commits to of its address's encapsulation key `public`:
-/// `H_kem(public)`.
-pub fn kem_commitment(public: &[u8]) -> [u8; 32] {
-    tagged_hash(TAG_KEM_KEY, public)
-}
-
-/// The key an acceptance is sealed under:
+/// The key an introduction is sealed under:
 ///
 /// ```text
-/// H_accept(mailbox_I ‖ H_kem(ek_I) ‖ ct ‖ secret)
+/// H_intro(mailbox_C ‖ ek_C ‖ ct ‖ secret)
 /// ```
 ///
-/// where `introducer` is the mailbox of the introducer's card, `commitment`
-/// that card's, and `ct` and `secret` the acceptor's encapsulation to the key
-/// it commits to. Only the holder of that key and the acceptor derive it.
-pub fn accept_key(
-    introducer: &MailboxId,
-    commitment: &[u8; 32],
-    ct: &[u8],
-    secret: &[u8; 32],
-) -> [u8; 32] {
-    let mut preimage = Vec::with_capacity(96 + ct.len());
-    preimage.extend_from_slice(&introducer.0);
-    preimage.extend_from_slice(commitment);
+/// where `card` is the mailbox of the card the introduction goes to,
+/// `public` the ML-KEM key that card carries, and `ct` and `secret` the
+/// introducer's encapsulation to it. Only the holder of that key and the
+/// introducer derive it.
+pub fn introduction_key(card: &MailboxId, public: &[u8], ct: &[u8], secret: &[u8; 32]) -> [u8; 32] {
+    let mut preimage = Vec::with_capacity(64 + public.len() + ct.len());
+    preimage.extend_from_slice(&card.0);
+    preimage.extend_from_slice(public);
     preimage.extend_from_slice(ct);
     preimage.extend_from_slice(secret);
-    tagged_hash(TAG_ACCEPT_KEY, &preimage)
+    tagged_hash(TAG_INTRODUCTION_KEY, &preimage)
 }
 
-/// The key a contact pair seals its messages under:
+/// The key a contact pair seals its messages under, the acceptance of the
+/// introduction first:
 ///
 /// ```text
-/// H_contact(accept_key ‖ mailbox_A ‖ H_kem(ek_A) ‖ ct ‖ secret)
+/// H_contact(introduction_key ‖ mailbox_I ‖ ek_I ‖ ct ‖ secret)
 /// ```
 ///
-/// where `card` is the mailbox of the card the introduction went to,
-/// `commitment` that card's, and `ct` and `secret` the introducer's
-/// encapsulation to the key it commits to. Deriving it takes the secret key
-/// of each side's card.
+/// where `introducer` is the mailbox of the card the introduction carried,
+/// `public` the ML-KEM key that card carries, and `ct` and `secret` the
+/// acceptor's encapsulation to it. Deriving it takes the secret key of each
+/// side's card.
 pub fn contact_key(
-    accept_key: &[u8; 32],
-    card: &MailboxId,
-    commitment: &[u8; 32],
+    introduction_key: &[u8; 32],
+    introducer: &MailboxId,
+    public: &[u8],
     ct: &[u8],
     secret: &[u8; 32],
 ) -> [u8; 32] {
-    let mut preimage = Vec::with_capacity(128 + ct.len());
-    preimage.extend_from_slice(accept_key);
-    preimage.extend_from_slice(&card.0);
-    preimage.extend_from_slice(commitment);
+    let mut preimage = Vec::with_capacity(96 + public.len() + ct.len());
+    preimage.extend_from_slice(introduction_key);
+    preimage.extend_from_slice(&introducer.0);
+    preimage.extend_from_slice(public);
     preimage.extend_from_slice(ct);
     preimage.extend_from_slice(secret);
     tagged_hash(TAG_CONTACT_KEY, &preimage)
@@ -598,31 +586,35 @@ mod tests {
         let (introducer_box, card) = (MailboxId([1u8; 32]), MailboxId([2u8; 32]));
         assert_eq!(introducer.public().len(), KEM_PUBLIC_BYTES);
 
-        // The acceptor answers the introducer's key, the introducer the
-        // acceptor's.
-        let (ct2, secret2) = encapsulate(&introducer.public(), &mut rng).unwrap();
-        assert_eq!(ct2.len(), KEM_CT_BYTES);
-        let commitment = kem_commitment(&introducer.public());
-        let half = accept_key(&introducer_box, &commitment, &ct2, &secret2);
-        assert_eq!(
-            accept_key(
-                &introducer_box,
-                &commitment,
-                &ct2,
-                &introducer.decapsulate(&ct2).unwrap()
-            ),
-            half
-        );
+        // The introducer encapsulates to the key of the card it found, the
+        // acceptor to the key of the card the introduction carried.
         let (ct1, secret1) = encapsulate(&acceptor.public(), &mut rng).unwrap();
-        let commitment = kem_commitment(&acceptor.public());
-        let whole = contact_key(&half, &card, &commitment, &ct1, &secret1);
+        assert_eq!(ct1.len(), KEM_CT_BYTES);
+        let first = introduction_key(&card, &acceptor.public(), &ct1, &secret1);
         assert_eq!(
-            contact_key(
-                &half,
+            introduction_key(
                 &card,
-                &commitment,
+                &acceptor.public(),
                 &ct1,
                 &acceptor.decapsulate(&ct1).unwrap()
+            ),
+            first
+        );
+        let (ct2, secret2) = encapsulate(&introducer.public(), &mut rng).unwrap();
+        let whole = contact_key(
+            &first,
+            &introducer_box,
+            &introducer.public(),
+            &ct2,
+            &secret2,
+        );
+        assert_eq!(
+            contact_key(
+                &first,
+                &introducer_box,
+                &introducer.public(),
+                &ct2,
+                &introducer.decapsulate(&ct2).unwrap()
             ),
             whole
         );
@@ -630,14 +622,28 @@ mod tests {
         // Another key's holder derives neither; a changed field is another
         // key.
         let other = ContactKemKey::from_seed(seed.contact_kem_seed(3));
-        assert_ne!(other.decapsulate(&ct2).unwrap(), secret2);
         assert_ne!(other.decapsulate(&ct1).unwrap(), secret1);
+        assert_ne!(other.decapsulate(&ct2).unwrap(), secret2);
         assert_ne!(
-            contact_key(&half, &introducer_box, &commitment, &ct1, &secret1),
+            introduction_key(&introducer_box, &acceptor.public(), &ct1, &secret1),
+            first
+        );
+        assert_ne!(
+            contact_key(&first, &card, &introducer.public(), &ct2, &secret2),
             whole
         );
         assert_ne!(
-            contact_key(&[0; 32], &card, &commitment, &ct1, &secret1),
+            contact_key(&first, &introducer_box, &other.public(), &ct2, &secret2),
+            whole
+        );
+        assert_ne!(
+            contact_key(
+                &[0; 32],
+                &introducer_box,
+                &introducer.public(),
+                &ct2,
+                &secret2
+            ),
             whole
         );
 
@@ -722,27 +728,23 @@ mod tests {
         push_bigsize(&mut long, 0xfd);
         assert_eq!(long, [0xfd, 0x00, 0xfd]);
 
-        // So are an address's ML-KEM key and the keys a pair derives.
+        // So are an address's ML-KEM key, which the first key covers, and
+        // the keys a pair derives.
         let kem = ContactKemKey::from_seed(IDSeed([3u8; 32]).contact_kem_seed(1));
-        let commitment = kem_commitment(&kem.public());
+        let first = introduction_key(&MailboxId([1u8; 32]), &kem.public(), &[4u8; 8], &[5u8; 32]);
         assert_eq!(
-            hex::encode(commitment),
-            "fd1734ebc31f99cc3fa0f02b76dfbd496524c5fb43790aad0fcef685508a0906"
-        );
-        let half = accept_key(&MailboxId([1u8; 32]), &commitment, &[4u8; 8], &[5u8; 32]);
-        assert_eq!(
-            hex::encode(half),
-            "0011d5103edcd688c5418ef735486587ec12853e230ea86acbfd12458164a737"
+            hex::encode(first),
+            "a2d2e4195dce5257961219c4b4fe50d84d8e9808ead99ee5bca8b0480f5813b1"
         );
         assert_eq!(
             hex::encode(contact_key(
-                &half,
+                &first,
                 &MailboxId([2u8; 32]),
-                &commitment,
+                &kem.public(),
                 &[6u8; 8],
                 &[7u8; 32]
             )),
-            "69321617e49f0ede89492b7b40d74a3ca03db43f67c41401618d4536d3b78dbb"
+            "13015a3ffa00425e86b9916f4750760357c6b3df534dbca14f372296f036d3b9"
         );
     }
 }

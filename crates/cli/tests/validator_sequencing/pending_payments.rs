@@ -788,31 +788,44 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
         .unwrap();
     let mut busy = fixture.open(&saved, ReqwestTransport::shared()).await;
     let other = busy.public_card().await.unwrap();
-    let kem = alice.wallet().contact_kem_key(0).public();
+    // An introduction from Alice's first address, as her wallet seals one:
+    // behind an encapsulation to the card's ML-KEM key, under the key it
+    // gives.
+    let public = other.kem.as_deref().unwrap();
+    let (ct, secret) =
+        glass_core::courier::encapsulate(public, &mut rand::make_rng::<rand::rngs::StdRng>())
+            .unwrap();
+    let sender = glass_wallet::message::Sender {
+        key: alice.wallet().mailbox_key(0),
+        shared: Some(glass_core::courier::introduction_key(
+            &other.mailbox(),
+            public,
+            &ct,
+            &secret,
+        )),
+    };
+    let introduction = glass_wallet::message::seal_message(
+        "rscsv",
+        &other.opening,
+        Some(&sender),
+        &glass_wallet::message::CourierMessage::Introduction {
+            card: PaymentRequest {
+                card: true,
+                kem: Some(alice.wallet().contact_kem_key(0).public()),
+                ..fixture.request(&alice)
+            }
+            .signed(&alice.wallet().mailbox_key(0))
+            .unwrap(),
+            request: None,
+            attribution: Vec::new(),
+        },
+    )
+    .unwrap();
     fixture
         .courier
         .post(
             &other.mailbox(),
-            &glass_wallet::message::seal_message(
-                "rscsv",
-                &other.opening,
-                Some(&glass_wallet::message::Sender::card(
-                    alice.wallet().mailbox_key(0),
-                )),
-                &glass_wallet::message::CourierMessage::Introduction {
-                    card: PaymentRequest {
-                        card: true,
-                        kem: Some(glass_core::courier::kem_commitment(&kem)),
-                        ..fixture.request(&alice)
-                    }
-                    .signed(&alice.wallet().mailbox_key(0))
-                    .unwrap(),
-                    request: None,
-                    attribution: Vec::new(),
-                    kem,
-                },
-            )
-            .unwrap(),
+            &glass_wallet::message::keyed(&ct, &introduction),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

@@ -343,7 +343,7 @@ impl IDSeed {
     /// ```
     ///
     /// From the seed, so a restored wallet still holds the key each of its
-    /// cards commits to.
+    /// cards carries.
     pub fn contact_kem_seed(&self, index: u32) -> [u8; 64] {
         let half = |n: u8| hash(tag::CONTACT_KEM_KEY, &[&self.0, &index.to_le_bytes(), &[n]]);
         let mut seed = [0u8; 64];

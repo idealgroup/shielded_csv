@@ -318,7 +318,8 @@ the pattern. Formats 48, 49 and 50 each added fields to the wallet's contacts.
 Each reader keeps a frozen copy of the old part, `Contacts47`, `Contacts48`
 and `Contacts49` (`crates/wallet/src/contacts.rs`), with exactly the fields that
 format wrote, in their order, since bincode encodes fields by position; all
-three hold contacts as `Contact49`, the contact before format 50. The
+three hold contacts as `Contact49`, the contact before format 50, with the
+acceptance it was owed as `PendingReply49` and `ReplyVariant49`. The
 saved structs are generic over that part (`Persisted<P, C>`,
 `SavedAccount<P, C>`), so the rest decodes unchanged, and `From<Contacts47>`,
 `From<Contacts48>` and `From<Contacts49>` for `Contacts` fill the new fields
@@ -332,7 +333,7 @@ format 50. Its test,
 opens the keyfiles the format 47, 48 and 49 builds wrote and checks that each
 equals the format 50 fixture of the same wallet, re-encodes to it byte for byte, keeps the signed
 pending transaction, and refuses the file truncated or extended. A second
-test, `a_format_49_faucet_keyfile_keeps_a_card_that_commits_to_no_key`, opens a
+test, `a_format_49_faucet_keyfile_keeps_a_card_that_carries_no_key`, opens a
 format 49 keyfile that holds a contact's card: cards are kept as their text and
 read back through the request parser, so a rule added to cards must not refuse
 those an older keyfile holds. That

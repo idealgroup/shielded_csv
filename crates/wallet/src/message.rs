@@ -8,8 +8,7 @@
 
 use glass_core::claim::coin::CoinHandoff;
 use glass_core::courier::{
-    ENC_BYTES, KEM_CT_BYTES, KEM_PUBLIC_BYTES, Purpose, envelope_info, kem_commitment, open, seal,
-    tagged_hash,
+    ENC_BYTES, KEM_CT_BYTES, Purpose, envelope_info, open, seal, tagged_hash,
 };
 use glass_core::hash::{Digest, Untagged, hash};
 use glass_core::parameters::NetworkId;
@@ -28,13 +27,12 @@ pub enum CourierMessage<P: AccountProver = Mock> {
     /// for it to pay if the sender is asking. `attribution` is the sender's
     /// proof, under the key of that card, that it sent exactly these
     /// ([`seal_message`] makes it); a recipient accepts none that does not
-    /// verify ([`verifies_introduction`]). `kem` is the ML-KEM key the card
-    /// commits to, which the recipient's acceptance is sealed under.
+    /// verify ([`verifies_introduction`]). Sealed behind the sender's
+    /// encapsulation to the ML-KEM key of the card it goes to ([`keyed`]).
     Introduction {
         card: PaymentRequest,
         request: Option<Box<PaymentRequest>>,
         attribution: Vec<u8>,
-        kem: Vec<u8>,
     },
     /// A coin, with the evidence to credit it.
     Handoff { handoff: CoinHandoff<P> },
@@ -42,7 +40,10 @@ pub enum CourierMessage<P: AccountProver = Mock> {
     Request { request: PaymentRequest },
     /// The request hash of a request its sender sent earlier.
     Cancel { request_hash: Digest },
-    /// The sender's card for the recipient, and when it was sent.
+    /// The sender's card for the recipient, and when it was sent. The first
+    /// one a contact sends is its acceptance of the recipient's introduction,
+    /// sealed behind its encapsulation to the ML-KEM key of the card the
+    /// introduction carried ([`keyed`]).
     ContactUpdate { card: PaymentRequest, time: u64 },
     /// A base-mode handoff with a separate authenticated commitment to it.
     AttributedHandoff {
@@ -70,16 +71,6 @@ pub enum CourierMessage<P: AccountProver = Mock> {
         handoff: CoinHandoff<P>,
         note: Vec<u8>,
     },
-    /// The acceptance of an introduction: the sender's card for the
-    /// introducer and when it was sent, as a contact update carries them,
-    /// and `kem`, the ML-KEM key that the card the introduction went to
-    /// commits to. Sealed behind the sender's encapsulation to the
-    /// introducer's key ([`keyed`]).
-    Acceptance {
-        card: PaymentRequest,
-        time: u64,
-        kem: Vec<u8>,
-    },
 }
 
 /// The longest note a payer can send with a coin.
@@ -93,7 +84,6 @@ enum Wire<P: AccountProver> {
         card: String,
         request: Option<String>,
         attribution: Vec<u8>,
-        kem: Vec<u8>,
     },
     Handoff {
         handoff: CoinHandoff<P>,
@@ -129,11 +119,6 @@ enum Wire<P: AccountProver> {
         handoff: CoinHandoff<P>,
         note: Vec<u8>,
     },
-    Acceptance {
-        card: String,
-        time: u64,
-        kem: Vec<u8>,
-    },
 }
 
 impl<P: AccountProver> CourierMessage<P> {
@@ -146,7 +131,6 @@ impl<P: AccountProver> CourierMessage<P> {
                 card,
                 request,
                 attribution,
-                kem,
             } => Wire::<P>::Introduction {
                 card: text(card)?,
                 request: match request {
@@ -154,7 +138,6 @@ impl<P: AccountProver> CourierMessage<P> {
                     None => None,
                 },
                 attribution: attribution.clone(),
-                kem: kem.clone(),
             },
             Self::Handoff { handoff } => Wire::Handoff {
                 handoff: handoff.clone(),
@@ -201,17 +184,11 @@ impl<P: AccountProver> CourierMessage<P> {
                     note: note.clone(),
                 }
             }
-            Self::Acceptance { card, time, kem } => Wire::Acceptance {
-                card: text(card)?,
-                time: *time,
-                kem: kem.clone(),
-            },
         }))
     }
 
     /// Read a message; `None` unless `bytes` are exactly one, with every
-    /// card and request in it valid and signed, and an introduction's key
-    /// a whole one, the one its card commits to.
+    /// card and request in it valid and signed.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let card = |text: &str| PaymentRequest::decode(text).ok();
         Some(match wire::decode_exact::<Wire<P>>(bytes)? {
@@ -219,22 +196,14 @@ impl<P: AccountProver> CourierMessage<P> {
                 card: text,
                 request,
                 attribution,
-                kem,
-            } => {
-                let card = card(&text)?;
-                if kem.len() != KEM_PUBLIC_BYTES || card.kem != Some(kem_commitment(&kem)) {
-                    return None;
-                }
-                Self::Introduction {
-                    card,
-                    request: match request {
-                        Some(request) => Some(Box::new(PaymentRequest::decode(&request).ok()?)),
-                        None => None,
-                    },
-                    attribution,
-                    kem,
-                }
-            }
+            } => Self::Introduction {
+                card: card(&text)?,
+                request: match request {
+                    Some(request) => Some(Box::new(PaymentRequest::decode(&request).ok()?)),
+                    None => None,
+                },
+                attribution,
+            },
             Wire::Handoff { handoff } => Self::Handoff { handoff },
             Wire::Request { request } => Self::Request {
                 request: card(&request)?,
@@ -269,24 +238,15 @@ impl<P: AccountProver> CourierMessage<P> {
                 Self::NotedHandoff { handoff, note }
             }
             Wire::NotedHandoff { .. } => return None,
-            Wire::Acceptance {
-                card: text,
-                time,
-                kem,
-            } if kem.len() == KEM_PUBLIC_BYTES => Self::Acceptance {
-                card: card(&text)?,
-                time,
-                kem,
-            },
-            Wire::Acceptance { .. } => return None,
         })
     }
 }
 
 /// Who seals a message, to authenticate it: the key of the sender's card
-/// and, to a contact, the key the pair shares
+/// and the key it shares with the recipient: with a contact, the pair's
 /// ([`glass_core::courier::contact_key`]), without which the contact opens
-/// none.
+/// none; with the card an introduction goes to, the introduction's
+/// ([`glass_core::courier::introduction_key`]).
 #[derive(Clone)]
 pub struct Sender {
     pub key: PrivateKey,
@@ -294,8 +254,8 @@ pub struct Sender {
 }
 
 impl Sender {
-    /// A sender its recipient knows by the card it carries alone: an
-    /// introduction's, or a payer's that shares its card.
+    /// A sender its recipient knows by the card it carries alone: a payer's
+    /// that shares its card.
     pub fn card(key: PrivateKey) -> Self {
         Self { key, shared: None }
     }
@@ -304,7 +264,10 @@ impl Sender {
 /// Seal a message to its recipient. A handoff opens with just the receiving
 /// key, including when it carries a separate authenticated attribution. An
 /// introduction takes its attribution here, under `sender`, which must be
-/// the key of the card it carries; with no sender it carries none.
+/// the key of the card it carries, and is sealed under the key `sender`
+/// shares with the card it goes to, for the caller to send behind the
+/// ciphertext that key derives from ([`keyed`]); with no sender it carries
+/// none, and no wallet takes it.
 pub fn seal_message(
     hrp: &str,
     to: &MailboxOpening,
@@ -334,6 +297,8 @@ pub fn seal_message_for<P: AccountProver>(
             rng,
         )
     };
+    // The key the envelope itself is sealed under: an introduction's alone.
+    let mut shared = None;
     let attributed = match (sender, message) {
         (Some(sender), CourierMessage::Handoff { handoff }) => {
             Some(CourierMessage::AttributedHandoff {
@@ -359,18 +324,19 @@ pub fn seal_message_for<P: AccountProver>(
                 card,
                 request,
                 attribution: _,
-                kem,
             },
-        ) => Some(CourierMessage::Introduction {
-            card: card.clone(),
-            request: request.clone(),
-            attribution: attribution(
-                &introduction_digest(card, request.as_deref())?,
-                sender,
-                &mut rng,
-            ),
-            kem: kem.clone(),
-        }),
+        ) => {
+            shared = sender.shared.as_ref();
+            Some(CourierMessage::Introduction {
+                card: card.clone(),
+                request: request.clone(),
+                attribution: attribution(
+                    &introduction_digest(card, request.as_deref())?,
+                    sender,
+                    &mut rng,
+                ),
+            })
+        }
         (Some(sender), message) => {
             return Some(seal(
                 &to.key,
@@ -386,7 +352,7 @@ pub fn seal_message_for<P: AccountProver>(
     Some(seal(
         &to.key,
         None,
-        None,
+        shared,
         &info,
         &attributed.as_ref().unwrap_or(message).encode()?,
         &mut rng,
@@ -394,8 +360,7 @@ pub fn seal_message_for<P: AccountProver>(
 }
 
 /// `envelope` behind the ML-KEM ciphertext `ct` its recipient derives the
-/// key it is sealed under from: an acceptance, or an introducer's first
-/// message to the contact that accepted it.
+/// key it is sealed under from: an introduction, or its acceptance.
 pub fn keyed(ct: &[u8], envelope: &[u8]) -> Vec<u8> {
     [ct, envelope].concat()
 }
@@ -452,18 +417,27 @@ pub fn verifies_carried_card<P: AccountProver>(
 }
 
 /// Whether `attribution` shows that the holder of the key of `card` sent
-/// this introduction, `card` and `request`, to the mailbox `mailbox`.
+/// this introduction, `card` and `request`, to the mailbox `mailbox`, under
+/// `shared`, the key the introduction itself opened under.
 pub fn verifies_introduction(
     hrp: &str,
     mailbox: MailboxId,
     key: &PrivateKey,
+    shared: &[u8; 32],
     card: &PaymentRequest,
     request: Option<&PaymentRequest>,
     attribution: &[u8],
 ) -> bool {
     let info = envelope_info(hrp, Purpose::Attribution, &mailbox);
     introduction_digest(card, request).is_some_and(|digest| {
-        open(key, Some(&card.opening.key), None, &info, attribution).is_some_and(|d| d == digest)
+        open(
+            key,
+            Some(&card.opening.key),
+            Some(shared),
+            &info,
+            attribution,
+        )
+        .is_some_and(|d| d == digest)
     })
 }
 
@@ -531,6 +505,24 @@ pub fn open_message_for<P: AccountProver>(
         None => (None, None),
     };
     CourierMessage::decode(&open(key, sender, shared, &info, envelope)?)
+}
+
+/// The introduction `envelope` holds for the wallet whose mailbox key is
+/// `key`, once split from its ciphertext ([`split_keyed`]): sealed under
+/// `shared`, the key that ciphertext gives
+/// ([`glass_core::courier::introduction_key`]), by a sender no card of which
+/// is known before it opens. `None` if it does not open so, or holds another
+/// message.
+pub fn open_introduction_for<P: AccountProver>(
+    hrp: &str,
+    opening: &MailboxOpening,
+    key: &PrivateKey,
+    shared: &[u8; 32],
+    envelope: &[u8],
+) -> Option<CourierMessage<P>> {
+    let info = envelope_info(hrp, Purpose::Message, &opening.mailbox());
+    CourierMessage::decode(&open(key, None, Some(shared), &info, envelope)?)
+        .filter(|message| matches!(message, CourierMessage::Introduction { .. }))
 }
 
 const DIRECT_PREFIX: &str = "glass-handoff-v1:";
@@ -717,7 +709,7 @@ mod tests {
     use glass_core::resource::id::IDSeed;
     use glass_core::resource::value::Value;
 
-    /// The ML-KEM key [`card`]`(n)` commits to.
+    /// The ML-KEM key [`card`]`(n)` carries.
     fn kem(n: u8) -> ContactKemKey {
         ContactKemKey::from_seed(IDSeed([n; 32]).contact_kem_seed(0))
     }
@@ -730,7 +722,7 @@ mod tests {
         };
         let request = PaymentRequest {
             card: true,
-            kem: Some(kem_commitment(&kem(n).public())),
+            kem: Some(kem(n).public()),
             ..PaymentRequest::new(
                 Chain::Local,
                 glass_core::parameters::NetworkId::unbound(),
@@ -756,12 +748,6 @@ mod tests {
                 card: card.clone(),
                 request: Some(Box::new(card.clone())),
                 attribution: vec![1, 2, 3],
-                kem: kem(1).public(),
-            },
-            CourierMessage::Acceptance {
-                card: card.clone(),
-                time: 1_700_000_000,
-                kem: kem(2).public(),
             },
             CourierMessage::Handoff { handoff: handoff() },
             CourierMessage::Request {
@@ -816,36 +802,6 @@ mod tests {
         forged[last] = if forged[last] == b'q' { b'p' } else { b'q' };
         assert_eq!(CourierMessage::<Mock>::decode(&forged), None);
         assert_eq!(CourierMessage::<Mock>::decode(b"garbage"), None);
-        // An introduction carries the key its card commits to, and an
-        // acceptance a whole key.
-        let other_key = wire::encode(&Wire::<Mock>::Introduction {
-            card: card.encode().unwrap(),
-            request: None,
-            attribution: Vec::new(),
-            kem: kem(2).public(),
-        });
-        assert_eq!(CourierMessage::<Mock>::decode(&other_key), None);
-        // Nor is one whose card commits to less than a whole key.
-        let stub = kem(1).public()[1..].to_vec();
-        let committed = PaymentRequest {
-            kem: Some(kem_commitment(&stub)),
-            ..card.clone()
-        }
-        .signed(&IDSeed([1; 32]).mailbox_key(0))
-        .unwrap();
-        let stub_key = wire::encode(&Wire::<Mock>::Introduction {
-            card: committed.encode().unwrap(),
-            request: None,
-            attribution: Vec::new(),
-            kem: stub,
-        });
-        assert_eq!(CourierMessage::<Mock>::decode(&stub_key), None);
-        let short = wire::encode(&Wire::<Mock>::Acceptance {
-            card: card.encode().unwrap(),
-            time: 1,
-            kem: kem(1).public()[1..].to_vec(),
-        });
-        assert_eq!(CourierMessage::<Mock>::decode(&short), None);
     }
 
     #[test]
@@ -1069,5 +1025,67 @@ mod tests {
         assert_eq!(split, ct);
         assert_eq!(open(&key, peer(Some(&shared)), envelope), Some(message));
         assert_eq!(split_keyed(&ct[1..]), None);
+    }
+
+    /// An introduction opens under the key it was sealed under alone, and
+    /// its attribution verifies under that key and its card's; another
+    /// message sealed so is no introduction.
+    #[test]
+    fn an_introduction_opens_under_its_key_alone() {
+        let (to, key) = card(1);
+        let (mine, my_key) = card(2);
+        let hrp = Chain::Local.hrp();
+        let shared = [7; 32];
+        let sender = Sender {
+            key: my_key,
+            shared: Some(shared),
+        };
+        let introduction = CourierMessage::<Mock>::Introduction {
+            card: mine.clone(),
+            request: None,
+            attribution: Vec::new(),
+        };
+        let envelope = seal_message(hrp, &to.opening, Some(&sender), &introduction).unwrap();
+        let open = |shared: &[u8; 32], envelope: &[u8]| {
+            open_introduction_for::<Mock>(hrp, &to.opening, &key, shared, envelope)
+        };
+        assert_eq!(open_message(hrp, &to.opening, &key, None, &envelope), None);
+        assert_eq!(open(&[8; 32], &envelope), None);
+        let Some(CourierMessage::Introduction {
+            card,
+            request,
+            attribution,
+        }) = open(&shared, &envelope)
+        else {
+            panic!("an introduction");
+        };
+        assert_eq!(card, mine);
+        let verifies = |shared: &[u8; 32], card: &PaymentRequest| {
+            verifies_introduction(
+                hrp,
+                to.mailbox(),
+                &key,
+                shared,
+                card,
+                request.as_deref(),
+                &attribution,
+            )
+        };
+        assert!(verifies(&shared, &card));
+        assert!(!verifies(&[8; 32], &card));
+        assert!(!verifies(&shared, &to));
+
+        let cancel = CourierMessage::<Mock>::Cancel {
+            request_hash: [9; 32],
+        };
+        let sealed = seal(
+            &to.opening.key,
+            None,
+            Some(&shared),
+            &envelope_info(hrp, Purpose::Message, &to.mailbox()),
+            &cancel.encode().unwrap(),
+            &mut rand::make_rng::<rand::rngs::StdRng>(),
+        );
+        assert_eq!(open(&shared, &sealed), None);
     }
 }

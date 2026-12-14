@@ -4,17 +4,19 @@ import "./qr-encoder.js";
 
 const SHIELD_ICON = "M480-80q-139-35-229.5-159.5T160-516v-244l320-120 320 120v244q0 152-90.5 276.5T480-80Z";
 export const QR_QUIET = 3;
-// The error correction a payment link's QR is drawn with: the shield
-// clears about 6% of the modules, and level M corrects for them.
+// The error correction a payment or contact link's QR is drawn with: the
+// shield clears about 6% of the modules, and level M corrects for them.
 export const QR_LEVEL = "M";
 
-// What a QR holds and how it is drawn. A payment link's request, and a
-// contact's card (a bare request), are bech32, which reads in capitals too,
-// and capitals take 5.5 bits a character (alphanumeric mode) where bytes
-// take 8: a link's start stays as bytes and its request is written in
-// capitals. Any other text is bytes.
+// What a QR holds and how it is drawn. A payment link's request, a contact
+// link's card, and a bare request or card are bech32, which reads in
+// capitals too, and capitals take 5.5 bits a character (alphanumeric mode)
+// where bytes take 8: a link's start stays as bytes and its request or card
+// is written in capitals. A card carries a 1,184-byte ML-KEM key, about
+// 2,260 characters in all, which fits no code as bytes at level H. Any other
+// text is bytes.
 export function qrPlan(text, level = QR_LEVEL) {
-  const link = /^(.*[#?&]pay=)([0-9a-z]+)$/.exec(text);
+  const link = /^(.*[#?&](?:pay|contact)=)([0-9a-z]+)$/.exec(text);
   if (link) return { text: [link[1], { text: link[2].toUpperCase() }], ecLevel: level };
   if (/^[tr]?scsv1[0-9a-z]{30,}$/.test(text)) return { text: [{ text: text.toUpperCase() }], ecLevel: level };
   return { text, ecLevel: "H" };

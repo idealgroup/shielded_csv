@@ -131,7 +131,7 @@ use glass_core::claim::coin::{Coin, Received};
 use glass_core::claim::coin::{CoinHandoff, CoinId, PendingCoin};
 use glass_core::claim::sigil::{AccountStateCommitment, Nullifier, Sigil, Signature};
 use glass_core::claim::withdrawal::{WithdrawalClaim, WithdrawalOpening, withdrawal_key};
-use glass_core::courier::{ContactKemKey, kem_commitment};
+use glass_core::courier::ContactKemKey;
 use glass_core::hash::Digest;
 use glass_core::ledger::accumulator::{AppendOnlyAccumulator, History, HistoryExtension};
 use glass_core::ledger::{HistoricalNonInclusion, LedgerRef, StateRoot};
@@ -1710,9 +1710,8 @@ impl<P: AccountProver> Wallet<P> {
         IDSeed(self.seed).mailbox_key(index)
     }
 
-    /// The ML-KEM key of the address at `index`: what its card commits to,
-    /// and what a contact pair's key is agreed under (spec: Courier
-    /// messages).
+    /// The ML-KEM key of the address at `index`: what its card carries, and
+    /// what a contact pair's key is agreed under (spec: Courier messages).
     pub fn contact_kem_key(&self, index: u32) -> ContactKemKey {
         ContactKemKey::from_seed(IDSeed(self.seed).contact_kem_seed(index))
     }
@@ -1740,7 +1739,7 @@ impl<P: AccountProver> Wallet<P> {
     }
 
     /// A contact card for the issued address at `index`: an any-amount
-    /// request marked as a card, committing to the address's ML-KEM key
+    /// request marked as a card, carrying the address's ML-KEM key
     /// ([`Self::contact_kem_key`]), signed like [`Self::signed_request`].
     pub fn signed_card(
         &self,
@@ -1753,7 +1752,7 @@ impl<P: AccountProver> Wallet<P> {
             PaymentRequest {
                 courier,
                 card: true,
-                kem: Some(kem_commitment(&self.contact_kem_key(index).public())),
+                kem: Some(self.contact_kem_key(index).public()),
                 ..self.request_for(chain, index)
             },
         )
@@ -6525,12 +6524,12 @@ mod tests {
     }
 
     /// A format 49 keyfile that holds a contact's card, as the build before
-    /// cards committed to an ML-KEM key wrote it: the faucet's reader keeps
+    /// cards carried an ML-KEM key wrote it: the faucet's reader keeps
     /// the card and the contact, which shares no key, and the wallet then
     /// saves and reopens in the current format. Ordinary opening refuses it
     /// as older.
     #[test]
-    fn a_format_49_faucet_keyfile_keeps_a_card_that_commits_to_no_key() {
+    fn a_format_49_faucet_keyfile_keeps_a_card_that_carries_no_key() {
         let old = include_bytes!("../tests/fixtures/format49-contact-card.bin");
         assert!(Wallet::keyfile_is_older(old));
         assert_eq!(Wallet::from_keyfile(old), Err(WalletError::BadKeyfile));

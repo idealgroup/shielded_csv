@@ -744,9 +744,10 @@ the publisher has accepted the sigil, or the whole **coin**, posted once the
 payer has ratcheted on the sigil, with a prepare proof of its finalisation. A wallet also posts other
 [courier messages](docs/spec.md#courier-messages) (introductions, payment
 requests, cancellations, declines and contact updates, carrying cards and requests as
-bech32m text) to a contact's mailbox. The wallet opens an entry anonymously or,
-on a mailbox kept for a contact, under that contact's card keys, and acts on the
-message it holds; it keeps a pending coin only if
+bech32m text) to a contact's mailbox. The wallet opens an entry anonymously, on
+a mailbox kept for a contact under that contact's card keys and the key the two
+share, or, behind an ML-KEM ciphertext, as an introduction or the acceptance of
+one, and acts on the message it holds; it keeps a pending coin only if
 its prepare proof and opening verify and its receipt verifies under the
 network's receipt key, and the pinned validator attests the sigil's anchor.
 The wallet retains separate replacement candidates within local count and byte
