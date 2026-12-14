@@ -38,8 +38,8 @@ const { invoice } = await wallet.createInvoice({ amountSats: 1000, memo: "coffee
 show(invoice.encodedInvoice);
 await wallet.waitForInvoice(invoice.encodedInvoice); // paid and confirmed
 
-// Pay.
-const transfer = await wallet.transfer({ receiverAddress: theirInvoiceOrAddress, amountSats: 1000 });
+// Pay. The intent is your own id for this payment: a retry with it never pays twice.
+const transfer = await wallet.transfer({ receiverAddress: theirInvoiceOrAddress, amountSats: 1000, intent: "order-17" });
 
 const { transfers } = await wallet.getTransfers(20, 0);
 await wallet.cleanup();
@@ -98,11 +98,16 @@ const { wallet: prizes } = await ShieldedWallet.initialize({ options: { ...optio
   Without one the wallet is the storage's unnamed wallet, which is another
   wallet again.
 - `exists`, `remove` and `importKeyfile` take the same `name`.
+- **A wallet opened by name should have to exist.** Names are compared as
+  written (`User_42` is not `user_42`), and `initialize` makes a wallet when
+  none is stored: pass `create: false` wherever the wallet was made before,
+  and a mistyped name is a `WalletNotFoundError` instead of a new, empty
+  wallet.
 - **A storage keeps a wallet once.** Restoring a wallet from its words, or
   importing its keyfile, under a second name is refused while the first is
-  there: two open copies of one wallet would both sign from the same state.
-  To rename one, export its keyfile, `remove` it and import it under the new
-  name.
+  there: two copies of one wallet, both in use, would sign from the same
+  state. To rename one, export its keyfile, `remove` it and import it under
+  the new name.
 - Each wallet makes one transaction per block and syncs by itself; more
   wallets do not make one of them faster.
 - In Node all of a directory's wallets are in one file, written whole at
@@ -114,7 +119,7 @@ const { wallet: prizes } = await ShieldedWallet.initialize({ options: { ...optio
 | --- | --- | --- |
 | `SparkWallet.initialize({ mnemonicOrSeed, options })` | `ShieldedWallet.initialize({ mnemonicOrSeed, options })` | Returns `{ wallet, mnemonic }`; see the first difference below. |
 | `getBalance()` | `getBalance()` | `{ balance: bigint }`. |
-| `getSparkAddress()` | `getAddress()` | Static, for any amount. |
+| `getSparkAddress()` | `getAddress()` | The same address every time, for any amount; its text differs from call to call. |
 | `createLightningInvoice({ amountSats, memo })` | `createInvoice({ amountSats, memo })` | `invoice.encodedInvoice`; a Shielded CSV invoice, not a Lightning one. |
 | `transfer({ receiverSparkAddress, amountSats })` | `transfer({ receiverAddress, amountSats })` | An address or an invoice; optional `intent`. |
 | `getTransfers(limit, offset)` | `getTransfers(limit, offset)` | `{ transfers, offset }`; `totalValue`, `createdTime`. |
@@ -129,18 +134,31 @@ What is different, and stays different:
   operator. So a storage holds its wallets, one per `name`; and the 12 words
   alone do not rebuild a wallet: `initialize({ mnemonicOrSeed })` restores from the encrypted
   backup the wallet keeps at the network's courier, and fails if there is
-  none. Whatever is already stored is replaced only with `options.replace`.
+  none. Whatever is already stored is replaced only with `replace: true`.
 - **A transfer settles with the next block.** `transfer` resolves once the
-  transfer is published; `transfer:confirmed` follows. The account makes one
-  transaction per block, so transfers take turns, and `batchTransfer` puts
-  several in one. The background sync that confirms, delivers and receives
-  runs by itself while the wallet is open.
+  transfer is published, with `status: "PUBLISHED"`. It is settled when its
+  block lands, a few seconds later: `transfer:confirmed` fires and `status`
+  reads `CONFIRMED`. `delivery` is a second thing, how far the transfer got
+  toward the receiver (`NONE`, `ANNOUNCED`, `DELIVERED`, `FAILED`): the
+  receiver's courier usually hears of it before the block, so
+  `transfer:delivered` can come first and says nothing of settlement. The
+  account makes one transaction per block, so transfers and gifts take
+  turns, and `batchTransfer` puts several in one. The background sync that
+  confirms, delivers and receives runs by itself while the wallet is open.
 - **Retries are safe with an `intent`.** As in Spark, a `transfer` repeated
   blindly pays twice. Pass `intent` (your own id, at most 128 bytes) and a
   second transfer with it is refused. A failed transfer throws with
-  `paymentOutcome`: `not-made` may be retried; `made` and `unknown` must not
-  be paid again under a new intent; `paymentInterrupted` says an earlier one
-  was cut short after it was signed and still stands.
+  `paymentOutcome`:
+  - `not-made`: nothing was made, and the call may be made again;
+  - `paid-before`: nothing was made now because its intent was paid earlier
+    (`paidIntents`, by the transfers `paymentIdsPaid`): that payment stands,
+    so take it as done and do not retry;
+  - `made`: the transfers `paymentIds` are in the wallet and the sync
+    finishes them: never pay it again;
+  - `unknown`: look at the history before paying again.
+
+  `paymentInterrupted` says an earlier payment was cut short after it was
+  signed and still stands (`interruptedIds`); this call made nothing.
 - **Know a payment by its invoice.** A transfer does not say who sent it.
   Make one invoice per payment you expect: `getInvoiceStatus(invoice)` and
   `waitForInvoice(invoice)` go by it, and an incoming transfer's `address`
@@ -149,27 +167,29 @@ What is different, and stays different:
 
 ## API
 
-`ShieldedWallet.initialize({ mnemonicOrSeed?, options? })` returns
-`{ wallet, mnemonic }`. Also static: `exists(options?)`, `remove(options?)`,
-`importKeyfile(bytes, options?)`, `getModuleHash({ source? })`. Options:
-`network`, `source`, `moduleHash`, `storage`, `name`, `walletUrl`, `replace`,
-`sync`, `syncIntervalMs`; in Node, `dir`.
+`ShieldedWallet.initialize({ mnemonicOrSeed?, create?, replace?, options? })`
+returns `{ wallet, mnemonic }`. Also static: `exists(options?)`,
+`remove(options?)`, `importKeyfile(bytes, options?, { replace? })`,
+`getModuleHash({ source? })`. `remove` and `importKeyfile` need the wallet
+closed. Options: `network`, `source`, `moduleHash`, `storage`, `name`,
+`walletUrl`, `sync`, `syncIntervalMs`; in Node, `dir`. A page names the same
+`source`, `moduleHash` and `storage` in every call: another is refused.
 
 | `wallet.` | |
 | --- | --- |
 | `getBalance()` | `{ balance }` in sats, a bigint. |
-| `getAddress()` | The static address. |
+| `getAddress()` | The wallet's address as text for a payer. The address is the same every time; the text is signed anew and differs, so compare `parseInvoice(text).address`. |
 | `createInvoice({ amountSats?, memo? })` | `{ invoice: { encodedInvoice, address, amountSats, memo } }`. |
-| `getInvoiceStatus(invoice)`, `waitForInvoice(invoice, { timeoutMs? })` | `{ status: "OPEN" \| "PARTLY_PAID" \| "PAID", receivedSats, pendingSats, transferIds }`, for this wallet's own invoices. The wait ends when the invoice is paid in full; for one without an amount, at the next payment. |
-| `parseInvoice(text)`, `getPayLink(invoice)` | Read an address or invoice; a link that opens the wallet app to pay it. |
-| `transfer({ receiverAddress, amountSats?, intent? })`, `batchTransfer([...])` | Returns the `WalletTransfer`(s). |
-| `getTransfers(limit?, offset?)`, `getTransfer(id)`, `getPendingTransfers()` | History, newest first; incoming transfers whose block has not landed. |
-| `on(event, listener)`, `off(event, listener)` | `ShieldedWalletEvent`: `TransferClaimed`, `TransferConfirmed`, `TransferDelivered`, `BalanceUpdated`, `MailArrived`, `SyncError`. |
-| `getTransferProof(id)`, `claimProof(proof)` | Hand a confirmed transfer over by hand, for an address that names no courier; the claim returns `{ claimed, rejected, deferred }`. |
+| `getInvoiceStatus(invoice)`, `waitForInvoice(invoice, { timeoutMs?, minSats? })` | `{ status: "OPEN" \| "PARTLY_PAID" \| "PAID", receivedSats, pendingSats, transferIds }`, for this wallet's own invoices. The wait ends when the invoice is paid in full, at once if it is already; for one without an amount, at the next payment, or with `minSats` once it has received that much in all (so a payment made before the wait counts). Without `timeoutMs` it has no end. |
+| `parseInvoice(text)`, `getPayLink(invoice)` | Read an address or invoice (throws for anything else); a link that opens the wallet app to pay it (the text is not checked). |
+| `transfer({ receiverAddress, amountSats?, intent? })`, `batchTransfer([...])` | Returns the `WalletTransfer`(s): `id`, `transferDirection`, `totalValue`, `status`, `delivery`, `address`, `coin`, `createdTime`. `receiverAddress` is an address, an invoice or a pay link. A batch is made whole or not at all. |
+| `getTransfers(limit?, offset?)`, `getTransfer(id)`, `getPendingTransfers()` | History, newest first (a page is empty past the end); one transfer; incoming transfers seen whose block has not landed, as `{ coin, address, totalValue, createdTime }`. Ids are decimal strings that count from 0 in each wallet; `coin` is what is unique across wallets. |
+| `on(event, listener)`, `off(event, listener)` | `ShieldedWalletEvent`: `TransferClaimed` (received and in the balance), `TransferIncoming` (seen, its block not landed; not every transfer is seen that early), `TransferConfirmed` (an outgoing one is settled), `TransferDelivered` (handed to the receiver's courier, usually before it is settled), `BalanceUpdated`, `MailArrived` (contacts and requests, not payments), `SyncError`. |
+| `getTransferProof(id)`, `claimProof(proof)` | Hand a confirmed transfer over by hand, for an address that names no courier; taking the proof records it as handed over. The claim returns `{ claimed, rejected, deferred }`. |
 | `getMnemonic()`, `exportKeyfile()`, `getIdentity()` | Backups (secret) and the wallet's identity. |
-| `mint(amountSats)` | Unbacked demo coins. |
+| `mint(amountSats)` | Unbacked demo coins, in the balance and spendable at once. Returns `{ balance }`. |
 | `sync()`, `getPublisherStatus()`, `getExplorerUrl(id)` | One sync round now; lookups. |
-| `cleanup()` | Stop and release the wallet. |
+| `cleanup()` | Stop the sync and close the wallet, once the calls already made have finished. |
 | `contacts`, `couriers`, `gifts`, `steps` | The groups below. |
 
 ### `wallet.contacts`
@@ -240,8 +260,10 @@ can be made, and nothing confirms or is delivered until you call `ratchet` and
 
 ## Rules that matter
 
-- **Amounts are whole sats.** Parameters are numbers (`amountSats`); balances
-  are bigints.
+- **Amounts are whole sats.** An amount you pass (`amountSats`, `minSats`)
+  is a number or a bigint. What comes back is a bigint for a balance, as in
+  Spark, and a number everywhere else (`totalValue`, `receivedSats`), so
+  convert before you subtract one from the other.
 - **One tab at a time per wallet.** A second `initialize` of the same wallet
   (the same `name`) throws `WalletInUseError` while it is open, here or in
   another tab. That needs a secure context (https or localhost), and
@@ -259,14 +281,18 @@ can be made, and nothing confirms or is delivered until you call `ratchet` and
 `https://wallet.shieldedcsv.com/sdk/`, and loads what it names:
 
 ```json
-{ "glue": "ac73dffec3c44d50/glass_wallet.js",
-  "wasm": "ac73dffec3c44d50/glass_wallet_bg.wasm",
+{ "glue": "326f4412b0d5fd91/glass_wallet.js",
+  "wasm": "326f4412b0d5fd91/glass_wallet_bg.wasm",
   "network": { "publisher": "...", "chain": "test" } }
 ```
 
 - `glue` and `wasm` are the wasm-bindgen output of the wallet (`--target
-  web`), in a directory named by their content, so they never change under
-  their names and are cached for good;
+  web`), so they never change under their names and are cached for good.
+  The directory's name is fixed, since a pinned app goes to it without the
+  manifest: the first 16 hex digits of the SHA-256 over the glue followed by
+  the wasm, with the files called `glass_wallet.js` and
+  `glass_wallet_bg.wasm`. A host that names them otherwise serves unpinned
+  apps and no pinned one;
 - `network` is the network description the wallet app itself uses.
 
 One reading of the manifest names both files, so the glue and the wasm are
@@ -295,7 +321,7 @@ whatever build the source serves at that moment: whoever controls the source
 controls their coins. `options.moduleHash` names the one build to run:
 
 ```js
-const moduleHash = "326f4412b0d5fd91…"; // 64 hex digits, a constant of your app
+const moduleHash = "326f4412b0d5fd91…"; // 64 lowercase hex digits, a constant of your app
 const { wallet } = await ShieldedWallet.initialize({ options: { moduleHash } });
 ```
 
@@ -318,6 +344,10 @@ const { wallet } = await ShieldedWallet.initialize({ options: { moduleHash } });
   `options.network` to fix that as well.
 - In a page the pinned module is imported from a `blob:` URL: a Content
   Security Policy must allow `blob:` in `script-src`.
+- A page is pinned in every call or in none. `exists`, `remove` and
+  `importKeyfile` load the module too, so they take the same `source` and
+  `moduleHash` as `initialize`; a call that names another is refused, since
+  it would run the source's current build beside the wallet's keys.
 
 ## Not covered
 

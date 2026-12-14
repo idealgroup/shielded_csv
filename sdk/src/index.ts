@@ -32,8 +32,9 @@ import type {
   Couriers,
   Gifts,
   GiftStatus,
+  IncomingCoin,
   NetworkConfig,
-  PaymentError,
+  PaymentError as EnginePaymentError,
   PublisherStatus,
   Recipient,
   Sdk,
@@ -42,7 +43,9 @@ import type {
   Wallet,
 } from "./engine.js";
 
-export { DEFAULT_SOURCE, WalletInUseError } from "./engine.js";
+import { WalletNotFoundError } from "./engine.js";
+
+export { DEFAULT_SOURCE, WalletInUseError, WalletNotFoundError } from "./engine.js";
 export type {
   Contact,
   ContactRef,
@@ -57,7 +60,6 @@ export type {
   Introduction,
   LedgerState,
   NetworkConfig,
-  PaymentError,
   Published,
   PublisherStatus,
   RatchetResult,
@@ -71,13 +73,23 @@ export type {
 export const ShieldedWalletEvent = {
   /** `(transferId, newBalance)`: an incoming transfer was credited. */
   TransferClaimed: "transfer:claimed",
-  /** `(transferId, newBalance)`: an outgoing transfer's block landed. */
+  /** `(transferId, newBalance)`: an outgoing transfer's block landed: it is settled. */
   TransferConfirmed: "transfer:confirmed",
-  /** `(transferId)`: an outgoing transfer's proof reached the receiver's courier. */
+  /**
+   * `(transferId)`: an outgoing transfer was handed to the receiver's
+   * courier. That is usually before its block lands: it says the receiver
+   * can see the transfer coming, not that it is settled.
+   */
   TransferDelivered: "transfer:delivered",
+  /**
+   * `(pending)`: a transfer to this wallet was seen whose block has not
+   * landed. It is not in the balance yet; `transfer:claimed` follows when it
+   * is. `pending.coin` is the `coin` of that later transfer.
+   */
+  TransferIncoming: "transfer:incoming",
   /** `(newBalance)`: the balance changed. */
   BalanceUpdated: "balance:updated",
-  /** `()`: contacts, introductions or the requests between contacts changed. */
+  /** `()`: contacts, introductions or the requests between contacts changed. Not raised for a payment. */
   MailArrived: "mail:arrived",
   /** `(step, error)`: a step of the background sync failed; the next round tries it again. */
   SyncError: "sync:error",
@@ -88,6 +100,7 @@ export interface ShieldedWalletEvents {
   "transfer:claimed": (transferId: string, newBalance: bigint) => void;
   "transfer:confirmed": (transferId: string, newBalance: bigint) => void;
   "transfer:delivered": (transferId: string) => void;
+  "transfer:incoming": (pending: PendingTransfer) => void;
   "balance:updated": (newBalance: bigint) => void;
   "mail:arrived": () => void;
   "sync:error": (step: string, error: unknown) => void;
@@ -133,8 +146,6 @@ export interface WalletOptions {
   walletUrl?: string;
   /** An already loaded wallet module, instead of importing it from `source`. */
   module?: unknown;
-  /** With a mnemonic: put its wallet in place of another one stored here. Off by default. */
-  replace?: boolean;
   /**
    * Run the background sync (confirm, deliver, receive, back up), every
    * `syncIntervalMs` (4000). On by default; turn it off only to drive the
@@ -150,7 +161,47 @@ export interface InitializeParams {
    * here is opened, or a new one is made. (A seed is not taken, only words.)
    */
   mnemonicOrSeed?: string;
+  /**
+   * Without words: whether a wallet is made when none is stored here. On by
+   * default. With `false`, `initialize` throws {@link WalletNotFoundError}
+   * instead, so a mistyped `name` or a wrong directory is an error and not
+   * a new, empty wallet.
+   */
+  create?: boolean;
+  /** With words: put their wallet in place of another one stored here. Off by default. */
+  replace?: boolean;
   options?: WalletOptions;
+}
+
+/** A transfer to this wallet whose block has not landed: seen, not yet in the balance. */
+export interface PendingTransfer {
+  /** The coin's identifier, hex: the `coin` of the transfer it becomes. */
+  coin: string;
+  /** The address it pays, hex: `invoice.address` of the invoice it settles. */
+  address: string;
+  /** In sats. */
+  totalValue: number;
+  createdTime: Date | undefined;
+}
+
+/**
+ * What a failed `transfer`, `batchTransfer` or `gifts.give` throws.
+ * `paymentOutcome` says what happened to the money:
+ *
+ * - `not-made`: nothing was made, and the call may be made again;
+ * - `paid-before`: nothing was made now, because intents of this call
+ *   (`paidIntents`) were paid earlier, by the transfers `paymentIdsPaid`.
+ *   That earlier payment stands: do not retry it;
+ * - `made`: the transfers `paymentIds` are in the wallet and the sync
+ *   finishes them: never pay it again;
+ * - `unknown`: look at the history before paying again.
+ */
+export interface PaymentError extends Omit<EnginePaymentError, "paymentOutcome" | "paymentIds" | "paymentIdsPaid" | "interruptedIds"> {
+  paymentOutcome: "made" | "not-made" | "paid-before" | "unknown";
+  /** Transfer ids, as {@link WalletTransfer.id}. */
+  paymentIds?: string[];
+  paymentIdsPaid?: string[];
+  interruptedIds?: string[];
 }
 
 /** A transfer in the wallet's history. */
@@ -160,12 +211,20 @@ export interface WalletTransfer {
   /** In sats. */
   totalValue: number;
   /**
-   * `PENDING`: made, not yet published. `PUBLISHED`: with the publisher.
-   * `L2_CONFIRMED` / `CONFIRMED`: in the ledger. `DELIVERED`: its proof
-   * reached the receiver's courier. `DELIVERY_FAILED`: the courier refused
-   * it; the sync tries again.
+   * Where it stands in the ledger. `PENDING`: made, not yet published.
+   * `PUBLISHED`: with the publisher, its block not landed. `L2_CONFIRMED` /
+   * `CONFIRMED`: in the ledger: settled.
    */
-  status: "PENDING" | "PUBLISHED" | "L2_CONFIRMED" | "CONFIRMED" | "DELIVERED" | "DELIVERY_FAILED";
+  status: "PENDING" | "PUBLISHED" | "L2_CONFIRMED" | "CONFIRMED";
+  /**
+   * Outgoing only: how far it got toward the receiver, whatever `status`
+   * says. `NONE`: not handed over. `ANNOUNCED`: handed to the receiver's
+   * courier before its block landed, so the receiver sees it coming.
+   * `DELIVERED`: its finished proof was handed over, to the courier or with
+   * `getTransferProof`. `FAILED`: the courier refused it; the sync tries
+   * again.
+   */
+  delivery?: "NONE" | "ANNOUNCED" | "DELIVERED" | "FAILED";
   createdTime: Date | undefined;
   /**
    * The address paid (outgoing) or paid at (incoming), hex. An invoice has
@@ -184,10 +243,13 @@ export interface WalletTransfer {
 }
 
 export interface TransferParams {
-  /** The receiver's address or invoice (`scsv1…`, `tscsv1…`, `rscsv1…`). */
+  /**
+   * The receiver's address or invoice (`scsv1…`, `tscsv1…`, `rscsv1…`), or a
+   * pay link that carries one.
+   */
   receiverAddress: string;
   /** Required unless the invoice names an amount; must equal it if it does. */
-  amountSats?: number;
+  amountSats?: number | bigint;
   /**
    * Your name for this transfer, at most 128 bytes. A second transfer with
    * an intent already paid is refused, so a retry with the same intent never
@@ -239,16 +301,43 @@ const STATUS = {
   published: "PUBLISHED",
   l2_confirmed: "L2_CONFIRMED",
   confirmed: "CONFIRMED",
-  delivered: "DELIVERED",
-  delivery_failed: "DELIVERY_FAILED",
 } as const;
+
+function delivery(t: Transfer): WalletTransfer["delivery"] {
+  if (t.direction !== "sent") return undefined;
+  if (t.status === "delivery_failed") return "FAILED";
+  return t.proof_delivered ? "DELIVERED" : t.handoff_delivered ? "ANNOUNCED" : "NONE";
+}
+
+function toPending(coin: IncomingCoin): PendingTransfer {
+  return {
+    coin: coin.coin,
+    address: coin.address,
+    totalValue: coin.amount,
+    createdTime: coin.timestamp == null ? undefined : new Date(coin.timestamp * 1000),
+  };
+}
+
+// A failure as this class throws it: its transfer ids as strings, like
+// every id here, and a refusal for intents paid earlier told apart from
+// one that may be tried again.
+function paymentError(e: any, outcome?: PaymentError["paymentOutcome"]): any {
+  const error = e !== null && typeof e === "object" ? e : new Error(String(e));
+  for (const ids of ["paymentIds", "paymentIdsPaid", "interruptedIds"]) {
+    if (Array.isArray(error[ids])) error[ids] = error[ids].map(String);
+  }
+  if (!error.paymentOutcome && outcome) error.paymentOutcome = outcome;
+  if (error.paymentOutcome === "not-made" && error.paidIntents?.length) error.paymentOutcome = "paid-before";
+  return error;
+}
 
 function toTransfer(t: Transfer): WalletTransfer {
   return {
     id: String(t.id),
     transferDirection: t.direction === "sent" ? "OUTGOING" : "INCOMING",
     totalValue: t.amount,
-    status: STATUS[t.status],
+    status: STATUS[t.confirmation],
+    delivery: delivery(t),
     createdTime: t.timestamp == null ? undefined : new Date(t.timestamp * 1000),
     address: t.counterparty,
     coin: t.coin,
@@ -303,6 +392,8 @@ export class ShieldedWallet {
     this.steps = wallet.steps;
     this.gifts = {
       ...wallet.gifts,
+      // A gift is paid by a transfer of this wallet, so it waits its turn as one.
+      give: (secret, amount, options) => this.#spend(() => wallet.gifts.give(secret, amount, options)),
       newSecret: () => sdk.newGiftSecret(),
       getStatus: (secret) => sdk.giftStatus(secret),
       getAddress: (secret) => sdk.giftAddress(secret),
@@ -323,6 +414,7 @@ export class ShieldedWallet {
     wallet.on("coin_received", withBalance("transfer:claimed"));
     wallet.on("payment_confirmed", withBalance("transfer:confirmed"));
     wallet.on("payment_delivered", (e) => this.#emit("transfer:delivered", String(e.transfer.id)));
+    wallet.on("coin_incoming", (e) => this.#emit("transfer:incoming", toPending(e.coin)));
     wallet.on("balance_update", (e) => this.#emit("balance:updated", (this.#balance = BigInt(e.balance))));
     wallet.on("mail_arrived", () => this.#emit("mail:arrived"));
     wallet.on("sync_error", (e) => this.#emit("sync:error", e.step, e.error));
@@ -334,13 +426,17 @@ export class ShieldedWallet {
    *
    * - No `mnemonicOrSeed`: the stored wallet is opened; if there is none, a
    *   new one is made and its words are returned as `mnemonic`. Show them to
-   *   the owner once: with them the wallet can be brought back.
+   *   the owner once: with them the wallet can be brought back. Where a
+   *   wallet has to be there already (a server opening the wallet it runs
+   *   on, a user's wallet opened by `options.name`), pass `create: false`:
+   *   a missing one is then a {@link WalletNotFoundError}, not a new and
+   *   empty wallet.
    * - With `mnemonicOrSeed`: the stored wallet is opened if it is that one.
    *   Otherwise the wallet is restored from its encrypted backup at the
    *   network's courier, which must exist: unlike Spark, the words alone do
    *   not rebuild a wallet, since its coins are kept by the wallet itself.
    *   Whatever is stored here, another wallet or a keyfile this version
-   *   cannot read, is replaced only with `options.replace`.
+   *   cannot read, is replaced only with `replace`.
    *
    * Throws `WalletInUseError` if that wallet (`options.name`) is open
    * already, here or in another tab. In a page it needs a secure context
@@ -355,13 +451,15 @@ export class ShieldedWallet {
     if (words === undefined) {
       if (sdk.hasWallet()) {
         wallet = await sdk.openWallet();
+      } else if (params.create === false) {
+        throw new WalletNotFoundError(options.name);
       } else {
         const created = await sdk.createWallet();
         wallet = created.wallet;
         mnemonic = created.mnemonic;
       }
     } else {
-      const replace = options.replace === true;
+      const replace = params.replace === true;
       const stored = sdk.hasWallet() ? storedWords(sdk) : null;
       if (stored === words) {
         // The same words, but perhaps a wallet of another network: that one opens only if replaced.
@@ -371,7 +469,7 @@ export class ShieldedWallet {
         });
       } else if (stored === undefined && !replace) {
         // The module would let a keyfile it cannot read go; a newer wallet's may be just that.
-        throw new Error("a keyfile this version cannot read is stored here: pass options.replace to put the restored wallet in its place");
+        throw new Error("a keyfile this version cannot read is stored here: pass replace to put the restored wallet in its place");
       } else {
         wallet = await sdk.restoreWallet(words, { replace });
       }
@@ -399,15 +497,21 @@ export class ShieldedWallet {
 
   /**
    * Remove the wallet stored here. Its coins are lost for good unless its
-   * 12 words (with a backup made) or an exported keyfile are kept.
+   * 12 words (with a backup made) or an exported keyfile are kept. The
+   * wallet must not be open: `cleanup` it first, or this throws
+   * `WalletInUseError`.
    */
   static async remove(options: WalletOptions = {}): Promise<void> {
     await (await connect(options)).deleteWallet();
   }
 
-  /** Store a keyfile from {@link exportKeyfile}; `initialize` opens it then. */
-  static async importKeyfile(keyfile: Uint8Array, options: WalletOptions = {}): Promise<void> {
-    await (await connect(options)).importKeyfile(keyfile, { replace: options.replace === true });
+  /**
+   * Store a keyfile from {@link exportKeyfile}; `initialize` opens it then.
+   * A wallet already stored under this name is replaced only with
+   * `replace`, and must not be open.
+   */
+  static async importKeyfile(keyfile: Uint8Array, options: WalletOptions = {}, { replace = false }: { replace?: boolean } = {}): Promise<void> {
+    await (await connect(options)).importKeyfile(keyfile, { replace });
   }
 
   #emit(event: string, ...args: unknown[]): void {
@@ -440,9 +544,12 @@ export class ShieldedWallet {
   }
 
   /**
-   * The wallet's address: the same every time, for any amount. Payments to
-   * it cannot be told apart, and anyone given it can see they pay the same
-   * wallet: for a payment you expect, hand out {@link createInvoice}.
+   * The wallet's address, for any amount, as the text a payer needs
+   * (`scsv1…`, `tscsv1…` or `rscsv1…`). The address is the same every time;
+   * the text is signed anew at each call and differs, so compare
+   * `parseInvoice(text).address`, never two texts. Payments to it cannot be
+   * told apart, and anyone given it can see they pay the same wallet: for a
+   * payment you expect, hand out {@link createInvoice}.
    */
   getAddress(): Promise<string> {
     return this.#wallet.staticRequest();
@@ -464,10 +571,10 @@ export class ShieldedWallet {
    * you expect; {@link getInvoiceStatus} and {@link waitForInvoice} then say
    * whether that one was paid.
    */
-  async createInvoice(params: { amountSats?: number; memo?: string } = {}): Promise<WalletInvoice> {
+  async createInvoice(params: { amountSats?: number | bigint; memo?: string } = {}): Promise<WalletInvoice> {
     const encodedInvoice = await this.#wallet.createRequest({ amount: params.amountSats, memo: params.memo });
-    const { address } = this.#sdk.parseRequest(encodedInvoice);
-    return { invoice: { encodedInvoice, address, amountSats: params.amountSats, memo: params.memo } };
+    const { address, amount } = this.#sdk.parseRequest(encodedInvoice);
+    return { invoice: { encodedInvoice, address, amountSats: amount ?? undefined, memo: params.memo } };
   }
 
   /** What one of this wallet's invoices (or its address) has received. Throws for another wallet's. */
@@ -483,18 +590,31 @@ export class ShieldedWallet {
   }
 
   /**
-   * Resolves once an invoice of this wallet is paid in full and confirmed;
-   * for one that names no amount (the address included), once anything more
-   * than it had received at the call arrives. Rejects if `timeoutMs` passes
-   * first or the wallet is cleaned up. A wait holds on until one of those:
-   * give a timeout for an invoice that may never be paid.
+   * Resolves once an invoice of this wallet has received, in confirmed
+   * transfers, what is waited for:
+   *
+   * - `minSats` given: that much in all, counting what it had received
+   *   before the call. So a server that starts again and waits again on its
+   *   open orders is told at once of those paid while it was down.
+   * - otherwise, an invoice that names an amount: that amount (`PAID`), also
+   *   at once if it was paid already;
+   * - otherwise, an invoice without an amount (the address included):
+   *   anything more than it had received at the call.
+   *
+   * Rejects if `timeoutMs` passes first (0: if it is not so already), if
+   * the invoice is not this wallet's, or when the wallet is cleaned up.
+   * Without a timeout the wait has no end: give one for an invoice that may
+   * never be paid.
    */
-  waitForInvoice(encodedInvoice: string, options: { timeoutMs?: number } = {}): Promise<InvoiceStatus> {
+  async waitForInvoice(encodedInvoice: string, options: { timeoutMs?: number; minSats?: number | bigint } = {}): Promise<InvoiceStatus> {
     const open = this.parseInvoice(encodedInvoice).amountSats === undefined;
+    const wanted = options.minSats === undefined ? undefined : BigInt(options.minSats);
     let had: number | undefined;
     return new Promise((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let settled = false;
       const settle = (finish: () => void) => {
+        settled = true;
         stops.forEach((off) => off());
         clearTimeout(timer);
         finish();
@@ -503,16 +623,20 @@ export class ShieldedWallet {
         this.getInvoiceStatus(encodedInvoice).then(
           (status) => {
             had ??= status.receivedSats;
-            if (open ? status.receivedSats > had : status.status === "PAID") settle(() => resolve(status));
+            const enough = wanted !== undefined ? BigInt(status.receivedSats) >= wanted : open ? status.receivedSats > had : status.status === "PAID";
+            if (enough && !settled) settle(() => resolve(status));
           },
-          (error) => settle(() => reject(error)),
+          (error) => settled || settle(() => reject(error)),
         );
       const stops = [
         this.#wallet.on("coin_received", check),
-        this.#wallet.on("closed", () => settle(() => reject(new Error("the wallet was cleaned up")))),
+        this.#wallet.on("closed", () => settled || settle(() => reject(new Error("the wallet was cleaned up")))),
       ];
-      if (options.timeoutMs) timer = setTimeout(() => settle(() => reject(new Error("the invoice was not paid in time"))), options.timeoutMs);
-      void check();
+      // The time runs from the first look, so that 0 means "is it so now".
+      void check().then(() => {
+        if (settled || options.timeoutMs === undefined) return;
+        timer = setTimeout(() => settled || settle(() => reject(new Error("the invoice was not paid in time"))), options.timeoutMs);
+      });
     });
   }
 
@@ -537,29 +661,25 @@ export class ShieldedWallet {
 
   /**
    * Transfer sats to an address or invoice. Resolves once the transfer is
-   * published; it settles with the next block (`transfer:confirmed`). The
-   * account makes one transaction per block, so transfers take turns: one
-   * asked for while another awaits its block waits for it, up to two
-   * minutes. Throws a {@link PaymentError}: `paymentOutcome` says whether
-   * the money moved.
+   * published, with `status: "PUBLISHED"`: it is settled when its block
+   * lands, a few seconds later (`transfer:confirmed`, then `status:
+   * "CONFIRMED"`). `delivery` moves on its own and is usually `ANNOUNCED`
+   * already when the call returns. The account makes one transaction per
+   * block, so transfers and gifts take turns: one asked for while another
+   * awaits its block waits for it, up to two minutes. Throws a
+   * {@link PaymentError}: `paymentOutcome` says whether the money moved.
    */
   async transfer(params: TransferParams): Promise<WalletTransfer> {
     return (await this.batchTransfer([params]))[0];
   }
 
-  /** Several transfers in one transaction, which a block takes together. */
+  /**
+   * Several transfers in one transaction, which a block takes together.
+   * All of them are made or none: one intent paid earlier refuses the whole
+   * call (`paid-before`, with `paidIntents`).
+   */
   batchTransfer(params: TransferParams[]): Promise<WalletTransfer[]> {
-    const run = this.#transfers.then(async () => {
-      try {
-        // Only the background sync brings the last transfer's block in.
-        for (let waited = 0; this.#syncs && (await this.#wallet.steps.ratchetPending()); waited += 500) {
-          if (waited >= 120_000) throw new Error("the previous transfer has not confirmed yet: try again");
-          await new Promise((resolve) => setTimeout(resolve, 500));
-        }
-      } catch (e: any) {
-        // Nothing was asked of the wallet yet.
-        throw Object.assign(e instanceof Error ? e : new Error(String(e)), { paymentOutcome: "not-made" });
-      }
+    return this.#spend(async () => {
       const paid = await this.#wallet.pay(
         params.map((p) => ({
           to: p.receiverAddress,
@@ -580,6 +700,29 @@ export class ShieldedWallet {
       }
       return paid.transfers.map(toTransfer);
     });
+  }
+
+  // What spends from the wallet takes turns: the account makes one
+  // transaction per block, so the next waits for the last one's block. What
+  // it throws is a `PaymentError`.
+  #spend<T>(make: () => Promise<T>): Promise<T> {
+    const run = this.#transfers.then(async () => {
+      try {
+        // Only the background sync brings the last transfer's block in.
+        for (let waited = 0; this.#syncs && (await this.#wallet.steps.ratchetPending()); waited += 500) {
+          if (waited >= 120_000) throw new Error("the previous transfer has not confirmed yet: try again");
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+      } catch (e) {
+        // Nothing was asked of the wallet yet.
+        throw paymentError(e, "not-made");
+      }
+      try {
+        return await make();
+      } catch (e) {
+        throw paymentError(e);
+      }
+    });
     this.#transfers = run.catch(() => {});
     return run;
   }
@@ -590,6 +733,7 @@ export class ShieldedWallet {
     return { transfers, offset: offset + transfers.length };
   }
 
+  /** One transfer by its id; `undefined` if the wallet has none with it. */
   async getTransfer(id: string): Promise<WalletTransfer | undefined> {
     const number = transferId(id);
     const found = (await this.#wallet.history()).find((t) => t.id === number);
@@ -597,20 +741,18 @@ export class ShieldedWallet {
   }
 
   /** Transfers handed to this wallet whose block has not landed: not yet in the balance. */
-  async getPendingTransfers(): Promise<{ address: string; totalValue: number; createdTime: Date | undefined }[]> {
-    return (await this.#wallet.incoming()).map((coin) => ({
-      address: coin.address,
-      totalValue: coin.amount,
-      createdTime: coin.timestamp == null ? undefined : new Date(coin.timestamp * 1000),
-    }));
+  async getPendingTransfers(): Promise<PendingTransfer[]> {
+    return (await this.#wallet.incoming()).map(toPending);
   }
 
   /**
    * A confirmed transfer's proof as text, to hand to its receiver, who
    * passes it to {@link claimProof}: the way a transfer to an address that
-   * names no courier arrives.
+   * names no courier arrives. For such a transfer the call records the
+   * proof as handed over (`delivery: "DELIVERED"`), so call it when you do
+   * hand it over, not to look.
    */
-  getTransferProof(id: string): Promise<string> {
+  async getTransferProof(id: string): Promise<string> {
     return this.#wallet.proof(transferId(id));
   }
 
@@ -632,7 +774,7 @@ export class ShieldedWallet {
    * Demo issuance: credit `amountSats` out of thin air. The coins are
    * unbacked; for development and test networks.
    */
-  async mint(amountSats: number): Promise<{ balance: bigint }> {
+  async mint(amountSats: number | bigint): Promise<{ balance: bigint }> {
     return { balance: BigInt(await this.#wallet.mint(amountSats)) };
   }
 

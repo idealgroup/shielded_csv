@@ -90,7 +90,7 @@ const action = (id, fn) => $(id).addEventListener("click", async () => {
     await fn();
   } catch (e) {
     const made = e.paymentOutcome === "made" || e.paymentOutcome === "unknown" || e.paymentInterrupted;
-    say(made ? `Do not pay again before checking the history: ${e.message}` : e.message);
+    say(e.paymentOutcome === "paid-before" ? "This was paid before." : made ? `Do not pay again before checking the history: ${e.message}` : e.message);
   } finally {
     $(id).disabled = false;
   }

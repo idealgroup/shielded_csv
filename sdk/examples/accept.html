@@ -63,7 +63,7 @@ $("payout").addEventListener("click", async () => {
     await wallet.transfer({ receiverAddress, amountSats: 5, intent });
     say("Paid out.");
   } catch (e) {
-    say(e.paidIntents ? "This payout was already made." : e.message);
+    say(e.paymentOutcome === "paid-before" ? "This payout was already made." : e.message);
   }
 });
 </script>

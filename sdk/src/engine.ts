@@ -159,7 +159,7 @@ export interface Recipient {
   /** The recipient's payment request (`scsv1…`, `tscsv1…`, `rscsv1…`). */
   to: string;
   /** In sats. Required unless the request names an amount; must equal it if it does. */
-  amount?: number;
+  amount?: number | bigint;
   /**
    * Your name for this payment, at most 128 bytes. A second `pay` with an
    * intent already paid is refused, so pass the same one when retrying.
@@ -599,7 +599,7 @@ export interface Gifts {
    * Store the secret before calling: once paid, only the secret reaches the
    * coins. Throws a {@link PaymentError}.
    */
-  give(secret: string, amount: number, options?: PayOptions): Promise<{ ids: number[]; balance: number; landed: boolean }>;
+  give(secret: string, amount: number | bigint, options?: PayOptions): Promise<{ ids: number[]; balance: number; landed: boolean }>;
   /** Sweep the gift into this wallet. Safe to repeat until it says `received`. */
   claim(secret: string, options?: PayOptions): Promise<GiftClaim>;
 }
@@ -615,6 +615,8 @@ export type WalletEvent =
    * arrives already confirmed), else null.
    */
   | { type: "coin_received"; transfer: Transfer; from: number | null }
+  /** A coin was handed to this wallet whose block has not landed: seen, not yet in the balance. */
+  | { type: "coin_incoming"; coin: IncomingCoin }
   | { type: "ledger_state_updated" }
   /** Requests, introductions or contacts changed after a pull of the courier. */
   | { type: "mail_arrived" }
@@ -625,11 +627,19 @@ export type WalletEvent =
 
 export type WalletEventType = WalletEvent["type"];
 
-/** Thrown when the origin's wallet is already open, here or in another tab. */
+/** Thrown when the wallet (the one its name names) is already open, here or in another tab. */
 export class WalletInUseError extends Error {
-  constructor() {
-    super("the wallet is already open, here or in another tab");
+  constructor(message = "the wallet is already open, here or in another tab") {
+    super(message);
     this.name = "WalletInUseError";
+  }
+}
+
+/** Thrown when a wallet was to be opened, not made, and none is stored under its name. */
+export class WalletNotFoundError extends Error {
+  constructor(name: string | undefined) {
+    super(name === undefined ? "no wallet is stored here" : `no wallet named "${name}" is stored here`);
+    this.name = "WalletNotFoundError";
   }
 }
 
@@ -659,8 +669,9 @@ const heldHere = new Set<string>();
 // Claims of a gift under way, by its address, whichever wallet of this page
 // or process makes them: the gift's account is one, and signs one sweep.
 const giftTurns = new Map<string, Promise<void>>();
-// The storage the first `connect` chose, `undefined` being localStorage.
-let chosen: { storage: WalletStorage | undefined } | null = null;
+// What the first `connect` chose: the storage, `undefined` being
+// localStorage, and where its module came from and under which pin.
+let chosen: { storage: WalletStorage | undefined; loaded: string | null } | null = null;
 
 /**
  * Take the lock, or throw {@link WalletInUseError}. Resolves with its release,
@@ -690,8 +701,9 @@ function takeLock(name: string | undefined): Promise<() => Promise<void>> {
   });
 }
 
-function sats(amount: number, what: string): bigint {
-  if (!Number.isSafeInteger(amount) || amount < 0) throw new TypeError(`${what} must be a whole number of sats`);
+function sats(amount: number | bigint, what: string): bigint {
+  const whole = typeof amount === "bigint" ? amount >= 0n && amount <= BigInt(Number.MAX_SAFE_INTEGER) : Number.isSafeInteger(amount) && amount >= 0;
+  if (!whole) throw new TypeError(`${what} must be a whole number of sats`);
   return BigInt(amount);
 }
 
@@ -797,7 +809,9 @@ async function load(source: URL): Promise<{ module: Raw; manifest: Manifest }> {
 }
 
 /**
- * Load the wallet module and the network description. Call once per page.
+ * Load the wallet module and the network description. A page loads it from
+ * one source, under one `moduleHash` or none, and keeps one storage: a later
+ * call that names another is refused.
  */
 export async function connect(options: ConnectOptions = {}): Promise<Sdk> {
   // Web Locks, which keep a second tab off the wallet, exist only there.
@@ -808,12 +822,18 @@ export async function connect(options: ConnectOptions = {}): Promise<Sdk> {
   if (!source.pathname.endsWith("/")) source.pathname += "/";
   let module = options.module as Raw;
   let network = options.network;
+  // A pinned page that made one call without its pin would run whatever the
+  // source serves, beside the wallet's keys: the first load decides.
+  const loaded = module ? null : `${source.href} ${options.moduleHash ?? "unpinned"}`;
+  if (chosen && loaded !== null && chosen.loaded !== null && chosen.loaded !== loaded) {
+    throw new Error("this page already loaded the wallet module from another source or under another moduleHash: name the same in every call");
+  }
   if (!module && options.moduleHash !== undefined) {
     module = await loadPinned(source, options.moduleHash);
   } else if (!module) {
-    const loaded = await load(source);
-    module = loaded.module;
-    network ??= loaded.manifest.network;
+    const named = await load(source);
+    module = named.module;
+    network ??= named.manifest.network;
   }
   const GlassWallet = module.GlassWallet;
   const missing = [
@@ -830,13 +850,13 @@ export async function connect(options: ConnectOptions = {}): Promise<Sdk> {
   }
   if (typeof GlassWallet.use_storage === "function") GlassWallet.use_storage(options.storage);
   else if (options.storage) throw new Error(`the wallet module at ${source.href} does not take a storage yet`);
-  chosen = { storage: options.storage };
+  chosen = { storage: options.storage, loaded: chosen?.loaded ?? loaded };
   network ??= (await readManifest(source)).network;
   const walletUrl = options.walletUrl ?? new URL("..", source).href;
   return new Sdk(GlassWallet, { ...network, backup: network.backup ?? network.courier }, walletUrl, options.name);
 }
 
-/** The loaded wallet module: make, open or restore one wallet of this origin's storage. */
+/** The loaded wallet module: make, open or restore one wallet of the storage, the one `name` names. */
 export class Sdk {
   readonly #module: Raw;
   /** The network this SDK talks to. */
@@ -863,7 +883,7 @@ export class Sdk {
     return `${this.#walletUrl}#pay=${request.trim()}`;
   }
 
-  /** Whether this origin's storage holds a wallet. */
+  /** Whether the storage holds this wallet. */
   hasWallet(): boolean {
     return this.#module.exists(this.name);
   }
@@ -1276,7 +1296,7 @@ export class Wallet {
    * whether that one was paid, and a received transfer's `counterparty` is
    * the address of the request it settled.
    */
-  createRequest(options: { amount?: number; memo?: string } = {}): Promise<string> {
+  createRequest(options: { amount?: number | bigint; memo?: string } = {}): Promise<string> {
     const amount = options.amount === undefined ? undefined : sats(options.amount, "amount");
     return this.#call((raw) => raw.new_request(amount, options.memo));
   }
@@ -1434,7 +1454,6 @@ export class Wallet {
     const mail = () =>
       this.#call((raw) =>
         JSON.stringify([
-          raw.incoming().length,
           raw.requests().map((r: IncomingRequest) => r.id),
           raw.introductions(),
           raw.contacts(),
@@ -1443,6 +1462,7 @@ export class Wallet {
         ]),
       );
     const before = await mail();
+    const seen = new Set((await this.incoming()).map((coin) => coin.coin));
     await step(
       "receive",
       (raw) => {
@@ -1451,6 +1471,7 @@ export class Wallet {
       },
       true,
     );
+    for (const coin of await this.incoming()) if (!seen.has(coin.coin)) this.#emit({ type: "coin_incoming", coin });
     if ((await mail()) !== before) this.#emit({ type: "mail_arrived" });
     await step("backup", (raw) => raw.back_up());
   }
@@ -1482,7 +1503,7 @@ export class Wallet {
    * Demo issuance: credit `amount` sats out of thin air and return the new
    * balance. The coins are unbacked; for development and test networks.
    */
-  mint(amount: number): Promise<number> {
+  mint(amount: number | bigint): Promise<number> {
     return this.#call(async (raw) => Number(await raw.mint(sats(amount, "amount"))));
   }
 
