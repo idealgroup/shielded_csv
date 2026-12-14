@@ -351,19 +351,19 @@ and pays nothing, also after a restart. Without one, a payment is
 remembered in the wallet's storage (an invoice by itself, an address with
 its amount) until the sync finds it `PAID` or `REFUNDED`. While it is,
 asking for it again is answered with the latest such payment
-(`recovered: true`), unless its result was already returned in this page
-or process: there, paying the same address and amount again pays again.
-So a payment whose outcome was never heard (it failed as `unknown`, or the
-page closed before the result arrived) is not paid twice by a retry, also
-after a restart. Asking for it under an `intent` of your own is refused
-with `earlierIntent` until then. To pay the same address and amount again
-on purpose before the first settles (after a restart, or while it is
-`LOST` or `KEPT`, which may still pay), call
-`lightning.forgetAttempt(intent)` with the earlier payment's intent
-(`earlierIntent`, or `intent` in `lightning.list()`): a payment made is
-left as it is and only forgotten. One that failed as `made` stands: the
-sync finishes it, and it must not be asked again. A failure with
-`paymentInterrupted` means an earlier
+(`recovered: true`), whatever fee cap is asked now, unless its result was
+already returned in this page or process: there, paying the same address
+and amount again pays again. So a payment whose outcome was never heard
+(it failed as `unknown`, or the page closed before the result arrived) is
+not paid twice by a retry, also after a restart. Asking for it with
+another amount, or under an `intent` of your own, is refused with
+`earlierIntent` until then. To pay the same address and amount again on
+purpose before the first settles (after a restart, or while it is `LOST`
+or `KEPT`, which may still pay), call `lightning.forgetAttempt(intent)`
+with the earlier payment's intent (`earlierIntent`, or `intent` in
+`lightning.list()`): a payment made is left as it is and only forgotten.
+One that failed as `made` stands: the sync finishes it, and it must not be
+asked again. A failure with `paymentInterrupted` means an earlier
 payment was cut short after it was signed and still stands: look at
 `lightning.list()` and the transfers before paying again, because the
 wallet does not refuse a second time. `LOST` and `KEPT` are not final

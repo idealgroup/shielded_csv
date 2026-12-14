@@ -461,10 +461,10 @@ export interface PaymentError extends Error {
    */
   tokenRefused?: boolean;
   /**
-   * A Lightning payment of this amount to this destination was asked before
-   * without an intent and its outcome never heard, under another fee or
-   * other address details than now, or this call names an intent of its
-   * own. Nothing was made: look at {@link Lightning.list} first; then
+   * A Lightning payment to this destination (of this amount, for an
+   * address) was asked before without an intent and its outcome never
+   * heard, under another amount than now, or, where it made nothing, another
+   * fee or other address details, or this call names an intent of its own. Nothing was made: look at {@link Lightning.list} first; then
    * asking under this intent answers or makes that payment, and
    * {@link Lightning.forgetAttempt} with it starts a separate one.
    */
@@ -2459,14 +2459,15 @@ export class Wallet {
    * first and pays nothing (`recovered`); another payment under it is
    * refused. Without one, a payment is remembered in the wallet's storage,
    * an invoice by itself and an address with its amount, until the sync
-   * finds it paid or refunded, and asking it again meanwhile is answered
-   * with the latest such payment, unless its result was returned
-   * in this session: so one whose outcome was never heard (the page or
-   * process ended, or it failed as `unknown`) is answered, after a restart
-   * too, and a payment repeated in the same session pays again. That
-   * matters most for a Lightning address, which gives a new invoice every
-   * time. A call with an `intent` of its own for a payment so remembered,
-   * and not settled, is refused (`earlierIntent`);
+   * finds it paid or refunded, and asking it again meanwhile for the same
+   * amount is answered with the latest such payment, whatever fee cap is
+   * asked now, unless its result was returned in this session: so one
+   * whose outcome was never heard (the page or process ended, or it failed
+   * as `unknown`) is answered, after a restart too, and a payment repeated
+   * in the same session pays again. That matters most for a Lightning
+   * address, which gives a new invoice every time. A call for another
+   * amount, or with an `intent` of its own, for a payment so remembered and
+   * not settled is refused (`earlierIntent`), and it stays remembered;
    * {@link Lightning.forgetAttempt} lets it go, to pay again on purpose. Throws a
    * {@link PaymentError}.
    */
@@ -2544,10 +2545,24 @@ export class Wallet {
           if (intent !== undefined) {
             earlier = ((await raw.lightning_payments(false)) as LightningView[]).find((p) => p.intent === intent && p.payment != null);
           }
+          // A payment remembered unheard is answered only for the same
+          // destination and amount: an invoice without an amount is
+          // remembered by itself, so another amount asks for a payment that
+          // one is not. The fee cap changes nothing the payee gets, so a
+          // payment made is answered whatever cap is asked now. Refused, and
+          // the entry stays, for the caller to look at the payments first.
+          const mismatch = () =>
+            Object.assign(
+              new Error(
+                "this payment was asked before, under another amount, fee or other details, and never heard of: check the Lightning payments before starting another",
+              ),
+              { earlierIntent: pending!.intent },
+            );
           if (earlier) {
             // A caller's own intent may have been given to something else: that is said, not answered as this payment.
             const same = earlier.to.toLowerCase() === asked && (amountSats === undefined || amountSats === earlier.amount);
-            if (!pending && !same) {
+            if (!same) {
+              if (pending) throw mismatch();
               throw Object.assign(new Error(`the intent "${intent}" was given to another Lightning payment, which was made`), {
                 paidIntents: [intent],
                 paymentIdsPaid: [earlier.payment],
@@ -2556,14 +2571,8 @@ export class Wallet {
             answered();
             return { ...toLightningPayment(earlier), recovered: true };
           }
-          if (pending && payment.intent === undefined && pending.details !== details) {
-            throw Object.assign(
-              new Error(
-                "this payment was asked before, under another amount, fee or other details, and never heard of: check the Lightning payments before starting another",
-              ),
-              { earlierIntent: pending.intent },
-            );
-          }
+          // Nothing was made under it: asked under another fee cap or other details, it is not this request's to make.
+          if (pending && payment.intent === undefined && pending.details !== details) throw mismatch();
           const address = "address" in payment ? lightningAddress(payment.address) : null;
           if ("address" in payment && !address) throw new TypeError(`"${payment.address}" is not a Lightning address`);
           const invoice = "invoice" in payment ? this.#invoice(raw, payment.invoice) : undefined;
