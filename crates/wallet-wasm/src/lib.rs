@@ -322,8 +322,33 @@ impl BrowserStorage {
         self.may_replace(replace)?;
         let wallet = glass_wallet::Wallet::from_keyfile(bytes)
             .map_err(|e| StorageError::from(e.to_string()))?;
-        self.claim(&hex::encode(wallet.identity()))?;
-        self.save_sync(bytes)
+        let identity = hex::encode(wallet.identity());
+        self.claim(&identity)?;
+        // The unnamed wallet's key is never recorded, so the app's storage
+        // is read here only as before.
+        let replaced = if self.key == KEYFILE_KEY {
+            None
+        } else {
+            self.store
+                .identity_at(&self.key)?
+                .filter(|replaced| *replaced != identity)
+        };
+        self.save_sync(bytes)?;
+        // The replaced wallet's record would name this key for good once it
+        // is cleared. The keyfile is saved, so a record that cannot be
+        // removed does not fail the replace: it is only stale, and taken
+        // over by the next claim of that wallet.
+        if let Some(replaced) = replaced {
+            let record = format!("glass_wallet_name_{replaced}");
+            if self
+                .store
+                .get(&record)
+                .is_ok_and(|key| key.as_deref() == Some(self.key.as_str()))
+            {
+                let _ = self.store.remove(&record);
+            }
+        }
+        Ok(())
     }
 
     /// Whether a wallet may be stored over the one here: only over one this
@@ -1621,9 +1646,14 @@ impl GlassWallet {
             )
             .await
             .map_err(error)?;
-            storage
-                .claim(&hex::encode(created.identity))
-                .map_err(error)?;
+            // The keyfile is stored by now, and its words never reach the
+            // caller when the record cannot be written: it goes again (a new
+            // seed, with nothing to lose), so a create that fails leaves
+            // nothing in the way of the next.
+            if let Err(e) = storage.claim(&hex::encode(created.identity)) {
+                let _ = storage.store.remove(&storage.key);
+                return Err(error(e));
+            }
             let wallet = GlassWallet::new(service, storage);
             let result = js_sys::Object::new();
             js_sys::Reflect::set(&result, &"wallet".into(), &wallet.into())?;
