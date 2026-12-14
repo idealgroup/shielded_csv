@@ -840,6 +840,8 @@ function storeLocked<T>(call: () => Promise<T> | T): Promise<T> {
   return run;
 }
 
+const closedError = () => new Error("the wallet is closed");
+
 function sats(amount: number | bigint, what: string): bigint {
   const whole = typeof amount === "bigint" ? amount >= 0n && amount <= BigInt(Number.MAX_SAFE_INTEGER) : Number.isSafeInteger(amount) && amount >= 0;
   if (!whole) throw new TypeError(`${what} must be a whole number of sats`);
@@ -1312,7 +1314,11 @@ export class Sdk {
 
 /** An open wallet. Every method waits for the calls made before it. */
 export class Wallet {
-  /** The underlying wasm-bindgen wallet, for what this API does not cover. Calls on it are not queued. */
+  /**
+   * The underlying wasm-bindgen wallet, for what this API does not cover.
+   * Calls on it are not queued, and it is freed by {@link close}: unusable
+   * after.
+   */
   readonly raw: unknown;
   readonly #raw: Raw;
   readonly #sdk: Sdk;
@@ -1325,6 +1331,12 @@ export class Wallet {
   #paused: string | null = null;
   #pausedAt = 0;
   #closing: Promise<void> | null = null;
+  // Set as `close` is called: from then on new calls are refused (`#call`).
+  #closed = false;
+  // An event of the module is being passed on to the listeners.
+  #passing = false;
+  // Gifts given, accepted and under way outside the queue.
+  #outside = new Set<Promise<unknown>>();
   #inCall = false;
   #raised: any[] = [];
   #payers = new Map<string, number>();
@@ -1416,27 +1428,36 @@ export class Wallet {
 
   /** Gifts: coins anyone holding a secret can sweep; see {@link Gifts}. */
   readonly gifts: Gifts = {
-    give: async (secret, amount, options = {}) => {
-      let outcome: PaymentError["paymentOutcome"] = "not-made";
-      try {
-        const courier = this.#sdk.network.courier;
-        if (!courier) throw new Error("this network has no courier to deliver a gift through");
-        const value = payable(amount, "amount");
-        // A gift's account signs its sweep once. Coins paid to it after
-        // that could never be swept: they would be lost.
-        if ((await this.#sdk.giftStatus(secret)).status === "claimed") {
-          throw new Error("this gift was claimed already, and what is given to it now could not be claimed: make a new secret");
-        }
-        return await this.#call((raw) => {
-          outcome = "unknown";
-          return raw.give(secret.trim(), courier, value, options.waitMs ?? 0);
-        });
-      } catch (e: any) {
-        if (e && typeof e === "object" && !e.paymentOutcome) e.paymentOutcome = outcome;
-        throw e;
-      }
+    give: (secret, amount, options = {}) => {
+      if (this.#closed) return Promise.reject(Object.assign(closedError(), { paymentOutcome: "not-made" }));
+      const waitMs = options.waitMs ?? 0;
+      // Accepted as it is called: it is made even if the wallet is closed
+      // meanwhile, and `close` waits for it.
+      return this.#accept(
+        (async () => {
+          let outcome: PaymentError["paymentOutcome"] = "not-made";
+          try {
+            const courier = this.#sdk.network.courier;
+            if (!courier) throw new Error("this network has no courier to deliver a gift through");
+            const value = payable(amount, "amount");
+            // A gift's account signs its sweep once. Coins paid to it after
+            // that could never be swept: they would be lost.
+            if ((await this.#sdk.giftStatus(secret)).status === "claimed") {
+              throw new Error("this gift was claimed already, and what is given to it now could not be claimed: make a new secret");
+            }
+            return await this.#call((raw) => {
+              outcome = "unknown";
+              return raw.give(secret.trim(), courier, value, waitMs);
+            }, true);
+          } catch (e: any) {
+            if (e && typeof e === "object" && !e.paymentOutcome) e.paymentOutcome = outcome;
+            throw e;
+          }
+        })(),
+      );
     },
     claim: (secret, options = {}) => {
+      if (this.#closed) return Promise.reject(closedError());
       // A gift's account signs its sweep once: two claims of one gift at the
       // same time would sign two, and the first one's coin could be lost.
       // This wallet's are one claim; another wallet's waits for it, and
@@ -1462,6 +1483,7 @@ export class Wallet {
             if (giftTurns.get(gift) === turn) giftTurns.delete(gift);
           });
         giftTurns.set(gift, turn);
+        // Accepted as it is called: `close` waits for it.
         claim = run.finally(() => this.#claims.delete(gift));
         this.#claims.set(gift, claim);
       }
@@ -1493,7 +1515,7 @@ export class Wallet {
                 destination = await raw.new_request(undefined, undefined);
               }
               await prepared.sign(raw.with_courier(destination, courier));
-            });
+            }, true);
           } finally {
             prepared.free();
           }
@@ -1515,7 +1537,7 @@ export class Wallet {
         raw.set_collect_couriers(this.#collected(raw));
         await this.#pull(raw);
         return has();
-      });
+      }, true);
       if (!credited) return { status: "landing" };
       // The gift's own keyfile is kept until its coin is credited here. The
       // coin is in the balance now, whatever removing it does: a storage
@@ -1558,7 +1580,11 @@ export class Wallet {
     });
   }
 
-  #call<T>(fn: (raw: Raw) => T | Promise<T>): Promise<T> {
+  // Queue a call. Once `close` was called only work accepted before it may
+  // queue more (`accepted`: a gift given or claimed, or what a listener
+  // asks as an event is passed on); every other call is refused at once.
+  #call<T>(fn: (raw: Raw) => T | Promise<T>, accepted = false): Promise<T> {
+    if (this.#closed && !accepted && !this.#passing) return Promise.reject(closedError());
     const run = this.#queue.then(async () => {
       if (!this.#release) throw new Error("the wallet is closed");
       this.#inCall = true;
@@ -1575,10 +1601,24 @@ export class Wallet {
 
   // The module's event has every field, null where it does not apply.
   #pass({ type, balance, transfer }: any): void {
-    if (type === "balance_update") this.#emit({ type, balance });
-    else if (type === "ledger_state_updated") this.#emit({ type });
-    else if (type === "coin_received") this.#emit({ type, transfer, from: this.#payers.get(transfer.coin) ?? null });
-    else this.#emit({ type, transfer });
+    const passing = this.#passing;
+    this.#passing = true;
+    try {
+      if (type === "balance_update") this.#emit({ type, balance });
+      else if (type === "ledger_state_updated") this.#emit({ type });
+      else if (type === "coin_received") this.#emit({ type, transfer, from: this.#payers.get(transfer.coin) ?? null });
+      else this.#emit({ type, transfer });
+    } finally {
+      this.#passing = passing;
+    }
+  }
+
+  // Track work accepted outside the queue, which `close` waits for.
+  #accept<T>(work: Promise<T>): Promise<T> {
+    this.#outside.add(work);
+    const done = () => void this.#outside.delete(work);
+    work.then(done, done);
+    return work;
   }
 
   // Pull the courier, or credit a handed-over proof, keeping who said they paid.
@@ -1726,11 +1766,24 @@ export class Wallet {
   /** Whether `request` pays an address this wallet issued. Throws if it is not a request of this network. */
   owns(request: string): Promise<boolean> {
     const { address } = this.#sdk.parseRequest(request);
-    return this.#call((raw) => {
-      // Addresses are only ever added: the list is read again for one not seen yet.
-      if (!this.#addresses.has(address)) this.#addresses = new Set(raw.addresses() as string[]);
-      return this.#addresses.has(address);
-    });
+    return this.#call((raw) => this.#owned(raw, address));
+  }
+
+  /**
+   * What `request` has received if it pays an address this wallet issued,
+   * `null` if not: both read in one turn, so a call accepted before
+   * {@link close} is answered whole.
+   */
+  ownRequestStatus(request: string): Promise<RequestStatus | null> {
+    const text = requestText(request);
+    const { address } = this.#sdk.parseRequest(text);
+    return this.#call(async (raw) => (this.#owned(raw, address) ? ((await raw.request_status(text)) as RequestStatus) : null));
+  }
+
+  #owned(raw: Raw, address: string): boolean {
+    // Addresses are only ever added: the list is read again for one not seen yet.
+    if (!this.#addresses.has(address)) this.#addresses = new Set(raw.addresses() as string[]);
+    return this.#addresses.has(address);
   }
 
   /**
@@ -1749,10 +1802,17 @@ export class Wallet {
    * again by the next round.
    */
   sync(): Promise<void> {
+    if (this.#closed) return Promise.reject(closedError());
     // One round at a time: a second asked for meanwhile is the one under way.
-    this.#syncing ??= this.#round().finally(() => {
-      this.#syncing = null;
-    });
+    // A round the wallet's close stops ends without an error: its steps
+    // already queued are finished, and the next is not taken.
+    this.#syncing ??= this.#round()
+      .catch((error) => {
+        if (!this.#closed) throw error;
+      })
+      .finally(() => {
+        this.#syncing = null;
+      });
     return this.#syncing;
   }
 
@@ -1768,7 +1828,9 @@ export class Wallet {
           return fn(raw);
         });
       } catch (error) {
-        if (this.#release && !quiet) this.#emit({ type: "sync_error", step: name, error });
+        // Closed: the round stops here, quietly.
+        if (this.#closed) throw error;
+        if (!quiet) this.#emit({ type: "sync_error", step: name, error });
         return undefined;
       }
     };
@@ -1791,11 +1853,12 @@ export class Wallet {
       try {
         await this.#call((raw) => raw.publish());
       } catch (error: any) {
+        if (this.#closed) throw error;
         if (error?.publisherCode === "PersistenceRequired") {
           this.#paused = await this.#call((raw) => raw.pending_nullifier() ?? null);
           this.#pausedAt = Date.now();
         }
-        if (this.#release) this.#emit({ type: "sync_error", step: "publish", error });
+        this.#emit({ type: "sync_error", step: "publish", error });
       }
     };
     // Coins of a payment whose publishing failed before anything was signed.
@@ -1857,7 +1920,7 @@ export class Wallet {
     const every = options.intervalMs ?? 4000;
     // Every round asks the network's services: no pause between rounds is a flood.
     if (!(every >= 250)) throw new TypeError("the sync interval is at least 250 ms");
-    if (!this.#release) throw new Error("the wallet is closed");
+    if (this.#closed) throw closedError();
     if (this.#loop) return;
     // Named, so a loop stopped while its round ran does not go on beside a new one.
     const loop = (this.#loop = {});
@@ -1865,7 +1928,7 @@ export class Wallet {
       try {
         await this.sync();
       } catch (error) {
-        if (this.#release) this.#emit({ type: "sync_error", step: "sync", error });
+        if (!this.#closed) this.#emit({ type: "sync_error", step: "sync", error });
       }
       if (this.#loop === loop) this.#timer = setTimeout(tick, every);
     };
@@ -1903,16 +1966,34 @@ export class Wallet {
     return this.#call((raw) => raw.status());
   }
 
-  /** Stop the sync and let go of the wallet, once the calls and gift claims already made have finished. */
+  /**
+   * Stop the sync and let go of the wallet, once the calls, gifts and gift
+   * claims already made have finished; a sync round under way stops at its
+   * next step. Every call made once `close` is called is refused at once.
+   * The module's wallet is freed with it, keys and all: {@link raw} cannot
+   * be used after.
+   */
   close(): Promise<void> {
+    this.#closed = true;
     this.#closing ??= (async () => {
       this.stop();
       // A claim publishes and saves the gift's keyfile outside the queue:
       // let go of before it ends, it would go on and report a failure.
-      await Promise.allSettled([...this.#claims.values()]);
-      await this.#queue;
+      await Promise.allSettled([...this.#claims.values(), ...this.#outside]);
+      // What that work, or a listener of its events, queued meanwhile too.
+      for (let last; last !== this.#queue; ) await (last = this.#queue);
       const release = this.#release;
+      // From here every call is refused before it touches the wallet (`#call`).
       this.#release = null;
+      if (release) {
+        // The module's service holds the listener, which holds this object:
+        // without a free the wallet, its keys included, would stay in memory
+        // for as long as the page or process runs. Freed before the lock is
+        // let go of, so the next to open the wallet finds this one gone.
+        try {
+          this.#raw.free();
+        } catch {}
+      }
       await release?.();
       if (release) this.#emit({ type: "closed" });
     })();

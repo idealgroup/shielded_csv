@@ -266,7 +266,7 @@ in a call made while the first is still loading the module.
 | `getMnemonic()`, `exportKeyfile()`, `getIdentity()` | Backups (secret) and the wallet's identity. |
 | `mint(amountSats)` | Unbacked demo coins, in the balance and spendable at once. Returns `{ balance }`. |
 | `sync()`, `getPublisherStatus()`, `getExplorerUrl(id)` | One sync round now; lookups. |
-| `cleanup()` | Stop the sync and close the wallet, once the calls already made have finished. |
+| `cleanup()` | Stop the sync and close the wallet, once the calls already made have finished; calls made after it are refused. |
 | `contacts`, `couriers`, `gifts`, `steps` | The groups below. |
 
 ### `wallet.contacts`
@@ -391,8 +391,12 @@ can be made, and nothing confirms or is delivered until you call `ratchet` and
   invoice of this network, one intent or one address named twice in a batch
   (whatever texts name it): refused as `not-made` before the call waits for
   its turn. `batchTransfer([])` does nothing.
-- **`cleanup()` finishes what was asked.** A transfer already asked for is
-  made before the wallet closes; one asked for afterwards is refused.
+- **`cleanup()` finishes what was asked.** A transfer, gift or other call
+  already asked for is finished before the wallet closes, and a sync round
+  under way stops at its next step, raising no `sync:error`. Every call on
+  the wallet made once `cleanup()` is called, in the same tick too, is
+  refused at once ("the wallet is closed"); a transfer, gift, mint or
+  `claimProof` as `not-made`.
 - **The sync runs every `syncIntervalMs`,** 4000 by default and at least
   250. If the publisher refuses a transaction because it cannot store it,
   the sync raises `sync:error (publish)` and asks again once a minute;

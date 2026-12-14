@@ -165,3 +165,57 @@ test("a transfer pays what was asked when it was called, whatever the caller cha
     await payee.cleanup();
   }
 });
+
+test("a call made once cleanup is called is refused at once, and spends nothing", async () => {
+  const payee = await open("closing-payee");
+  const { invoice } = await payee.createInvoice({ amountSats: 2 });
+  await payee.cleanup();
+  const wallet = await open("closing");
+  await wallet.mint(10);
+  // A transfer asked for before is made (and not published: the network is not reached).
+  const before = refused(wallet.transfer({ receiverAddress: invoice.encodedInvoice }));
+  const cleanup = wallet.cleanup();
+  // Asked for after, in the same tick.
+  const after = [
+    wallet.mint(5),
+    wallet.transfer({ receiverAddress: invoice.encodedInvoice, intent: "after" }),
+    wallet.batchTransfer([{ receiverAddress: invoice.encodedInvoice }]),
+    wallet.gifts.give(wallet.gifts.newSecret(), 1),
+    wallet.claimProof("no proof"),
+  ].map(refused);
+  const reads = [wallet.getBalance(), wallet.getTransfers(), wallet.contacts.list(), wallet.steps.ratchetPending(), wallet.sync()].map(refused);
+  assert.equal((await before).paymentOutcome, "made");
+  for (const error of await Promise.all(after)) {
+    assert.match(error.message, /the wallet is closed/);
+    assert.equal(error.paymentOutcome, "not-made");
+  }
+  for (const error of await Promise.all(reads)) assert.match(error.message, /the wallet is closed/);
+  await cleanup;
+  // Again, it is done.
+  await wallet.cleanup();
+  const again = await open("closing");
+  try {
+    // The mint and the transfer asked for before, and nothing after.
+    assert.equal((await again.getBalance()).balance, 8n);
+    const outgoing = (await again.getTransfers()).transfers.filter((t) => t.transferDirection === "OUTGOING");
+    assert.deepEqual(outgoing.map((t) => t.totalValue), [2]);
+  } finally {
+    await again.cleanup();
+  }
+});
+
+test("a call made just before cleanup is answered whole", async () => {
+  const wallet = await open("answered");
+  const { invoice } = await wallet.createInvoice({ amountSats: 3 });
+  const other = await open("answered-other");
+  const theirs = (await other.createInvoice({ amountSats: 3 })).invoice.encodedInvoice;
+  await other.cleanup();
+  // Asked for in the same tick as the cleanup, before it.
+  const status = wallet.getInvoiceStatus(invoice.encodedInvoice);
+  const refusal = refused(wallet.getInvoiceStatus(theirs));
+  const cleanup = wallet.cleanup();
+  assert.deepEqual(await status, { status: "OPEN", receivedSats: 0n, pendingSats: 0n, transferIds: [] });
+  assert.match((await refusal).message, /not an invoice of this wallet/);
+  await cleanup;
+  await assert.rejects(wallet.getInvoiceStatus(invoice.encodedInvoice), /the wallet is closed/);
+});
