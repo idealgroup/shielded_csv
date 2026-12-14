@@ -238,9 +238,10 @@ export interface Recipient {
 
 export interface PayOptions {
   /**
-   * How long to wait for the payment's block, in milliseconds. 0 (the
-   * default) returns once the payment is published; the background sync
-   * confirms and delivers it and `payment_confirmed` fires.
+   * How long to wait for the payment's block, in milliseconds, at most
+   * 4294967295 (about 49 days), the module's limit. 0 (the default)
+   * returns once the payment is published; the background sync confirms
+   * and delivers it and `payment_confirmed` fires.
    */
   waitMs?: number;
 }
@@ -842,6 +843,25 @@ function storeLocked<T>(call: () => Promise<T> | T): Promise<T> {
 
 const closedError = () => new Error("the wallet is closed");
 
+/**
+ * @internal The longest delay a timer holds, in a page as in Node: a longer
+ * one fires at once.
+ */
+export const MAX_TIMER_MS = 2_147_483_647;
+
+// The longest wait the module takes: it reads `waitMs` as an unsigned 32-bit
+// number, and a longer one would wrap around to a short one.
+const MAX_WAIT_MS = 4_294_967_295;
+
+/** @internal `waitMs` as the module takes it, `fallback` if not given; refused if it cannot. */
+export function waitTime(value: number | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !(value >= 0 && value <= MAX_WAIT_MS)) {
+    throw new TypeError(`waitMs is a number of milliseconds from 0 to ${MAX_WAIT_MS} (about 49 days)`);
+  }
+  return Math.floor(value);
+}
+
 function sats(amount: number | bigint, what: string): bigint {
   const whole = typeof amount === "bigint" ? amount >= 0n && amount <= BigInt(Number.MAX_SAFE_INTEGER) : Number.isSafeInteger(amount) && amount >= 0;
   if (!whole) throw new TypeError(`${what} must be a whole number of sats`);
@@ -1430,7 +1450,12 @@ export class Wallet {
   readonly gifts: Gifts = {
     give: (secret, amount, options = {}) => {
       if (this.#closed) return Promise.reject(Object.assign(closedError(), { paymentOutcome: "not-made" }));
-      const waitMs = options.waitMs ?? 0;
+      let waitMs: number;
+      try {
+        waitMs = waitTime(options.waitMs, 0);
+      } catch (e) {
+        return Promise.reject(Object.assign(e as Error, { paymentOutcome: "not-made" }));
+      }
       // Accepted as it is called: it is made even if the wallet is closed
       // meanwhile, and `close` waits for it.
       return this.#accept(
@@ -1464,9 +1489,10 @@ export class Wallet {
       // then finds the gift as that claim left it.
       secret = secret.trim();
       // Read as the call is made, not once its turn comes.
-      const waitMs = options.waitMs;
+      let waitMs: number;
       let gift: string;
       try {
+        waitMs = waitTime(options.waitMs, 120_000);
         gift = this.#sdk.giftAddress(secret);
       } catch (e) {
         return Promise.reject(e);
@@ -1710,6 +1736,7 @@ export class Wallet {
     const list = Array.isArray(recipients) ? recipients : [recipients];
     let outcome: PaymentError["paymentOutcome"] = "not-made";
     try {
+      const waitMs = waitTime(options.waitMs, 0);
       return await this.#call(async (raw) => {
         const items = list.map((r) => {
           const to = requestText(r.to);
@@ -1731,7 +1758,7 @@ export class Wallet {
           };
         });
         outcome = "unknown";
-        const paid = await raw.pay(items, options.waitMs ?? 0);
+        const paid = await raw.pay(items, waitMs);
         // Read in the same turn: nothing, a close included, comes between
         // the payment and what the caller is told of it.
         let transfers: Transfer[] = [];
@@ -1915,11 +1942,15 @@ export class Wallet {
     return this.#paused !== null;
   }
 
-  /** Run {@link sync} now and then every `intervalMs` (default 4000) after the last one finished. */
+  /**
+   * Run {@link sync} now and then every `intervalMs` (default 4000, from
+   * 250 to 2147483647) after the last one finished.
+   */
   start(options: { intervalMs?: number } = {}): void {
     const every = options.intervalMs ?? 4000;
-    // Every round asks the network's services: no pause between rounds is a flood.
-    if (!(every >= 250)) throw new TypeError("the sync interval is at least 250 ms");
+    // Every round asks the network's services: no pause between rounds is a
+    // flood, and a timer longer than it holds fires at once.
+    if (!(every >= 250 && every <= MAX_TIMER_MS)) throw new TypeError(`the sync interval is at least 250 ms and at most ${MAX_TIMER_MS}`);
     if (this.#closed) throw closedError();
     if (this.#loop) return;
     // Named, so a loop stopped while its round ran does not go on beside a new one.

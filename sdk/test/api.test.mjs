@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import { ShieldedWallet as BrowserWallet } from "../dist/index.js";
 import { _storage, ShieldedWallet, WalletNotFoundError } from "../dist/node.js";
 import { source, temp } from "./source.mjs";
 
@@ -218,4 +219,79 @@ test("a call made just before cleanup is answered whole", async () => {
   assert.match((await refusal).message, /not an invoice of this wallet/);
   await cleanup;
   await assert.rejects(wallet.getInvoiceStatus(invoice.encodedInvoice), /the wallet is closed/);
+});
+
+test("a wait longer than a timer holds is not cut short, and an interval or wait the timers cannot hold is refused", async () => {
+  for (const syncIntervalMs of [2 ** 31, Infinity]) {
+    await assert.rejects(ShieldedWallet.initialize({ options: { ...options, name: "slow", sync: true, syncIntervalMs } }), {
+      name: "TypeError",
+      message: /syncIntervalMs is at least 250 and at most 2147483647/,
+    });
+  }
+  assert.equal(await ShieldedWallet.exists({ ...options, name: "slow" }), false);
+  const wallet = await open("patient");
+  const { invoice } = await wallet.createInvoice({ amountSats: 5 });
+  for (const timeoutMs of [Infinity, NaN, "5"]) {
+    await assert.rejects(wallet.waitForInvoice(invoice.encodedInvoice, { timeoutMs }), { name: "TypeError", message: /omit it to wait without end/ });
+  }
+  // The module takes a wait as an unsigned 32-bit number: a longer one is refused, not wrapped.
+  await assert.rejects(wallet.gifts.give(wallet.gifts.newSecret(), 1, { waitMs: 2 ** 32 }), { name: "TypeError", paymentOutcome: "not-made" });
+  // Thirty days: past what one timer holds, which would fire at once.
+  const wait = wallet.waitForInvoice(invoice.encodedInvoice, { timeoutMs: 30 * 24 * 3600 * 1000 });
+  const early = await Promise.race([wait.then(() => "paid", (e) => e.message), new Promise((resolve) => setTimeout(() => resolve("waiting"), 100))]);
+  assert.equal(early, "waiting");
+  await wallet.cleanup();
+  await assert.rejects(wait, /the wallet was cleaned up/);
+});
+
+test("a long wait whose timer fires late, as after the machine slept, ends at its deadline", async (t) => {
+  const wallet = await open("sleepy");
+  const { invoice } = await wallet.createInvoice({ amountSats: 5 });
+  const turns = async (n) => {
+    for (let i = 0; i < n; i++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  try {
+    const day = 24 * 3600 * 1000;
+    const wait = wallet.waitForInvoice(invoice.encodedInvoice, { timeoutMs: 30 * day });
+    const outcome = wait.then(() => "paid", (e) => e.message);
+    // Armed after the first look; then the machine sleeps 31 days, and the first part's timer fires on waking.
+    await turns(50);
+    t.mock.timers.setTime(Date.now() + 31 * day);
+    t.mock.timers.tick(2 ** 31 - 1);
+    assert.equal(await Promise.race([outcome, turns(50).then(() => "waiting")]), "the invoice was not paid in time");
+  } finally {
+    t.mock.timers.reset();
+    await wallet.cleanup();
+  }
+});
+
+test("an overdue invoice wait rejects even when the payment event runs before the timer", async (t) => {
+  const listeners = new Map();
+  const history = [];
+  const engine = {
+    contacts: {},
+    couriers: {},
+    steps: {},
+    on(event, listener) {
+      listeners.set(event, listener);
+      return () => listeners.delete(event);
+    },
+    owns: async () => true,
+    address: async () => "wallet",
+    history: async () => history,
+    requestStatus: async () => ({ status: "paid", received: 5, pending: 0, payments: [{ id: 1 }] }),
+  };
+  const wallet = new BrowserWallet({ parseRequest: () => ({ address: "invoice", amount: 5 }) }, engine, false);
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 100 });
+  const wait = wallet.waitForInvoice("invoice", { timeoutMs: 10 });
+  await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.setTime(111);
+  const transfer = { direction: "received", counterparty: "invoice", amount: 5 };
+  history.push(transfer);
+  listeners.get("coin_received")({ transfer });
+  await assert.rejects(wait, /not paid in time/);
+  assert.equal(listeners.has("closed"), false);
+  const paid = await wallet.waitForInvoice("invoice", { timeoutMs: 0 });
+  assert.equal(paid.status, "PAID");
 });

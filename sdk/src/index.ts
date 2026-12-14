@@ -25,7 +25,7 @@
  * device (`localStorage`, or the `storage` given), a transfer settles with
  * the next block, and an `intent` makes a retried transfer safe.
  */
-import { connect, servedModuleHash } from "./engine.js";
+import { connect, MAX_TIMER_MS, servedModuleHash, waitTime } from "./engine.js";
 import type {
   ConnectOptions,
   Contacts,
@@ -155,8 +155,9 @@ export interface WalletOptions {
   module?: unknown;
   /**
    * Run the background sync (confirm, deliver, receive, back up), every
-   * `syncIntervalMs` (4000). On by default; turn it off only to drive the
-   * wallet yourself with {@link ShieldedWallet.steps}.
+   * `syncIntervalMs` (4000; from 250 to 2147483647, the longest a timer
+   * holds). On by default; turn it off only to drive the wallet yourself
+   * with {@link ShieldedWallet.steps}.
    */
   sync?: boolean;
   syncIntervalMs?: number;
@@ -424,7 +425,12 @@ export class ShieldedWallet {
       // A gift is paid by a transfer of this wallet, so it waits its turn as one.
       // Its options are read as the call is made, not at its turn.
       give: (secret, amount, options) => {
-        const waitMs = options?.waitMs;
+        let waitMs: number;
+        try {
+          waitMs = waitTime(options?.waitMs, 0);
+        } catch (e) {
+          return Promise.reject(paymentError(e, "not-made"));
+        }
         return this.#spend(() => wallet.gifts.give(secret, amount, { waitMs }));
       },
       newSecret: () => sdk.newGiftSecret(),
@@ -483,8 +489,8 @@ export class ShieldedWallet {
   static async initialize(params: InitializeParams = {}): Promise<{ wallet: ShieldedWallet; mnemonic: string | undefined }> {
     const options = params.options ?? {};
     // Refused here, before a wallet is opened that a failed start would leave open.
-    if (options.sync !== false && options.syncIntervalMs !== undefined && !(options.syncIntervalMs >= 250)) {
-      throw new TypeError("options.syncIntervalMs is at least 250");
+    if (options.sync !== false && options.syncIntervalMs !== undefined && !(options.syncIntervalMs >= 250 && options.syncIntervalMs <= MAX_TIMER_MS)) {
+      throw new TypeError(`options.syncIntervalMs is at least 250 and at most ${MAX_TIMER_MS}`);
     }
     const sdk = await connect(options);
     const words = params.mnemonicOrSeed?.trim().split(/\s+/).join(" ");
@@ -648,8 +654,9 @@ export class ShieldedWallet {
    *
    * Rejects if `timeoutMs` passes first (0: if it is not so already), if
    * the invoice is not this wallet's, or when the wallet is cleaned up.
-   * Without a timeout the wait has no end: give one for an invoice that may
-   * never be paid.
+   * `timeoutMs` may be any finite number of milliseconds, however long.
+   * Without one the wait has no end (omit it: `Infinity` is refused): give
+   * one for an invoice that may never be paid.
    */
   async waitForInvoice(encodedInvoice: string, options: { timeoutMs?: number; minSats?: number | bigint } = {}): Promise<InvoiceStatus> {
     if (this.#cleanup) throw new Error("the wallet is closed");
@@ -657,7 +664,11 @@ export class ShieldedWallet {
     // A wait for nothing would end at once, as if paid.
     if (amountSats === 0) throw new TypeError("this invoice asks for 0 sats: it cannot tell a payment");
     const wanted = options.minSats === undefined ? undefined : atLeastOne(options.minSats);
-    if (options.timeoutMs !== undefined && !(options.timeoutMs >= 0)) throw new TypeError("timeoutMs is 0 or more");
+    // Read as the call is made.
+    const timeoutMs = options.timeoutMs;
+    if (timeoutMs !== undefined && !(typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs >= 0)) {
+      throw new TypeError("timeoutMs is a finite number of milliseconds, 0 or more: omit it to wait without end");
+    }
     let had: bigint | undefined;
     // Coins credited to the address from this call on, until the first look
     // at it: listened for before anything is awaited, so that one credited
@@ -699,6 +710,7 @@ export class ShieldedWallet {
     }
     return new Promise((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
+      let deadline = Infinity;
       let settled = false;
       const settle = (finish: () => void) => {
         settled = true;
@@ -706,13 +718,16 @@ export class ShieldedWallet {
         clearTimeout(timer);
         finish();
       };
+      const expire = () => settle(() => reject(new Error("the invoice was not paid in time")));
       const look = () =>
         this.#received()
           .then((received) => {
+            if (settled) return;
+            if (Date.now() >= deadline) return expire();
             const now = received.get(address) ?? 0n;
             had ??= now - early;
             const enough = wanted !== undefined ? now >= wanted : amountSats === undefined ? now > had : now >= BigInt(amountSats);
-            if (!enough || settled) return;
+            if (!enough) return;
             // What is reported is the wallet's own account of the invoice.
             return this.#invoiceStatus(encodedInvoice).then((status) => void (settled || settle(() => resolve(status))));
           })
@@ -721,8 +736,17 @@ export class ShieldedWallet {
       close = () => settled || settle(() => reject(new Error("the wallet was cleaned up")));
       // The time runs from the first look, so that 0 means "is it so now".
       void look().then(() => {
-        if (settled || options.timeoutMs === undefined) return;
-        timer = setTimeout(() => settled || settle(() => reject(new Error("the invoice was not paid in time"))), options.timeoutMs);
+        if (settled || timeoutMs === undefined) return;
+        // A timer holds at most MAX_TIMER_MS, and a longer one would fire at
+        // once: a longer wait is timed in parts, each to the deadline by the
+        // clock, since a timer may fire late (after the machine slept).
+        deadline = Date.now() + timeoutMs;
+        const arm = () => {
+          const left = deadline - Date.now();
+          if (left <= 0) return expire();
+          timer = setTimeout(() => settled || arm(), Math.min(left, MAX_TIMER_MS));
+        };
+        arm();
       });
     });
   }

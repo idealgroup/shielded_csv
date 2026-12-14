@@ -65,3 +65,19 @@ test("a sync round under way when the wallet is closed stops at its next step, q
   await round;
   assert.deepEqual(errors, []);
 });
+
+test("a sync interval or wait the timers or the module cannot hold is refused", async () => {
+  const sdk = await connect({ module, network, storage, name: "timers" });
+  const { wallet } = await sdk.createWallet();
+  try {
+    for (const intervalMs of [2 ** 31, Infinity, NaN, 0]) assert.throws(() => wallet.start({ intervalMs }), { name: "TypeError", message: /sync interval/ });
+    const to = await wallet.raw.new_request(undefined, undefined);
+    for (const waitMs of [2 ** 32, -1, Infinity, NaN]) {
+      await assert.rejects(wallet.pay({ to, amount: 1 }, { waitMs }), { name: "TypeError", paymentOutcome: "not-made", message: /waitMs/ });
+      await assert.rejects(wallet.gifts.give("00".repeat(16), 1, { waitMs }), { name: "TypeError", paymentOutcome: "not-made", message: /waitMs/ });
+      await assert.rejects(wallet.gifts.claim("00".repeat(16), { waitMs }), { name: "TypeError", message: /waitMs/ });
+    }
+  } finally {
+    await wallet.close();
+  }
+});

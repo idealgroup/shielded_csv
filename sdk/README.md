@@ -257,7 +257,7 @@ in a call made while the first is still loading the module.
 | `getBalance()` | `{ balance }` in sats, a bigint. |
 | `getAddress()` | The wallet's address as text for a payer. The address is the same every time; the text is signed anew and differs, so compare `parseInvoice(text).address`. |
 | `createInvoice({ amountSats?, memo? })` | `{ invoice: { encodedInvoice, address, amountSats, memo } }`. |
-| `getInvoiceStatus(invoice)`, `waitForInvoice(invoice, { timeoutMs?, minSats? })` | `{ status: "OPEN" \| "PARTLY_PAID" \| "PAID", receivedSats, pendingSats, transferIds }`, for this wallet's own invoices. The wait ends when the invoice is paid in full, at once if it is already; for one without an amount, at the next payment, or with `minSats` once it has received that much in all (so a payment made before the wait counts). Without `timeoutMs` it has no end. |
+| `getInvoiceStatus(invoice)`, `waitForInvoice(invoice, { timeoutMs?, minSats? })` | `{ status: "OPEN" \| "PARTLY_PAID" \| "PAID", receivedSats, pendingSats, transferIds }`, for this wallet's own invoices. The wait ends when the invoice is paid in full, at once if it is already. For an invoice without an amount, it ends at the next payment. With `minSats`, earlier payments count toward the total. `timeoutMs` accepts any finite, nonnegative number of milliseconds. The deadline runs from the initial status check and applies even if a payment event runs before a delayed timer. Omit `timeoutMs` to wait indefinitely. |
 | `parseInvoice(text)`, `getPayLink(invoice)` | Read an address or invoice, or the one a pay link carries (throws for anything else); a link that opens the wallet app to pay it (the text is not checked). |
 | `transfer({ receiverAddress, amountSats?, intent? })`, `batchTransfer([...])` | Returns the `WalletTransfer`(s): `id`, `transferDirection`, `totalValue`, `status`, `delivery`, `address`, `coin`, `createdTime`. `receiverAddress` is an address, an invoice or a pay link. A batch is made whole or not at all. |
 | `getTransfers(limit?, offset?)`, `getTransfer(id)`, `getPendingTransfers()` | History, newest first (a page is empty past the end); one transfer; incoming transfers seen whose block has not landed, as `{ coin, address, totalValue, createdTime }`. Ids are decimal strings that count from 0 in each wallet; `coin` is what is unique across wallets. |
@@ -397,8 +397,8 @@ can be made, and nothing confirms or is delivered until you call `ratchet` and
   the wallet made once `cleanup()` is called, in the same tick too, is
   refused at once ("the wallet is closed"); a transfer, gift, mint or
   `claimProof` as `not-made`.
-- **The sync runs every `syncIntervalMs`,** 4000 by default and at least
-  250. If the publisher refuses a transaction because it cannot store it,
+- **The sync runs every `syncIntervalMs`,** 4000 by default, at least
+  250 and at most 2147483647 (about 24.8 days, the longest a timer holds). If the publisher refuses a transaction because it cannot store it,
   the sync raises `sync:error (publish)` and asks again once a minute;
   transfers wait behind it meanwhile, and one that waits two minutes is
   refused with that reason.
