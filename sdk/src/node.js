@@ -19,9 +19,9 @@ function alive(pid) {
 }
 
 // One process per wallet directory, refused early. It is a courtesy: what
-// keeps two processes from saving over each other is the check every save
-// makes (`storage`), which also holds where a lock cannot see, as between
-// two containers on one volume. Returns the lock's release.
+// keeps two processes from saving over each other is the save lock and the
+// check every save makes (`storage`), which also hold where this lock cannot
+// see, as between two containers on one volume. Returns the lock's release.
 function lock(dir) {
   const file = path.join(dir, "lock");
   for (let attempt = 0; ; attempt++) {
@@ -70,35 +70,116 @@ function lock(dir) {
   return release;
 }
 
+// Held while a save checks the file and renames over it, so that two savers,
+// also in two containers on one volume, take turns. A save holds it for
+// milliseconds: one older than STALE_MS was left by a saver that died, and is
+// taken over. Returns the lock's release.
+const STALE_MS = 5000;
+
+function saveLock(file) {
+  const lockFile = `${file}.lock`;
+  const token = crypto.randomUUID();
+  const until = Date.now() + 2 * STALE_MS;
+  for (;;) {
+    try {
+      fs.writeFileSync(lockFile, token, { flag: "wx", mode: 0o600 });
+      return () => {
+        try {
+          if (fs.readFileSync(lockFile, "utf8") === token) fs.rmSync(lockFile);
+        } catch {}
+      };
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+    }
+    let age;
+    try {
+      age = Date.now() - fs.statSync(lockFile).mtimeMs;
+    } catch (e) {
+      if (e.code === "ENOENT") continue;
+      throw e;
+    }
+    if (age > STALE_MS) {
+      // Taken away under a name of our own, and given back if what was taken
+      // is a new saver's lock that replaced the stale one meanwhile.
+      const taken = `${lockFile}.${crypto.randomUUID()}`;
+      try {
+        fs.renameSync(lockFile, taken);
+      } catch (e) {
+        if (e.code === "ENOENT") continue;
+        throw e;
+      }
+      if (Date.now() - fs.statSync(taken).mtimeMs <= STALE_MS) {
+        try {
+          fs.linkSync(taken, lockFile);
+        } catch {}
+      }
+      fs.rmSync(taken, { force: true });
+      continue;
+    }
+    if (Date.now() > until) throw new Error(`could not save the wallet in ${path.dirname(file)}: ${lockFile} stayed taken`);
+    // The storage is called synchronously, so the wait is too.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+  }
+}
+
 // The directory's wallets as one JSON file, `{ generation, data }`.
 //
 // A save writes a new file beside it, syncs it, renames it over the old one
 // and syncs the directory, so a crash or a power loss leaves the old or the
 // new one whole, and a save that returned stays: the wallet submits a signed
-// state only after it. Each save first checks that the file is still the one
-// this process last read or wrote, and refuses otherwise: a second process on
-// the same directory cannot save its older state over this one's.
+// state only after it. Each save first checks, under the save lock, that the
+// file is still the one this process last read or wrote, and refuses
+// otherwise: a second process on the same directory cannot save its older
+// state over this one's.
 function storage(file) {
   const read = () => {
-    if (!fs.existsSync(file)) return { generation: 0, data: {} };
-    const stored = JSON.parse(fs.readFileSync(file, "utf8"));
-    return { generation: stored.generation, data: stored.data };
+    let text;
+    try {
+      text = fs.readFileSync(file, "utf8");
+    } catch (e) {
+      if (e.code === "ENOENT") return { generation: 0, data: {} };
+      throw e;
+    }
+    let stored;
+    try {
+      stored = JSON.parse(text);
+    } catch {}
+    const { generation, data } = stored ?? {};
+    const keyfiles = typeof data === "object" && data !== null && !Array.isArray(data) && Object.values(data).every((value) => typeof value === "string");
+    if (!Number.isSafeInteger(generation) || generation < 1 || !keyfiles) {
+      // Not repaired: what is left of it may be all there is of a wallet's keys.
+      throw new Error(`${file} is not a wallet storage file: it was left as it is. Restore it from a backup, or use another options.dir`);
+    }
+    return { generation, data };
   };
   let { generation, data } = read();
   const save = (next) => {
-    const tmp = `${file}.tmp`;
-    const fd = fs.openSync(tmp, "w", 0o600);
+    // A new name, created here: a file or a symlink planted beside the
+    // keyfiles is never written through, and two savers never share one.
+    const tmp = `${file}.${crypto.randomUUID()}.tmp`;
+    const fd = fs.openSync(tmp, "wx", 0o600);
+    let renamed = false;
     try {
-      fs.writeSync(fd, JSON.stringify({ generation: generation + 1, data: next }));
-      fs.fsyncSync(fd);
+      try {
+        // Every byte or an error: a short write on a full disk must not take the old file's place.
+        fs.writeFileSync(fd, JSON.stringify({ generation: generation + 1, data: next }));
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      const unlock = saveLock(file);
+      try {
+        if (read().generation !== generation) {
+          throw new Error(`another process changed the wallet in ${path.dirname(file)}: this one must stop using it`);
+        }
+        fs.renameSync(tmp, file);
+        renamed = true;
+      } finally {
+        unlock();
+      }
     } finally {
-      fs.closeSync(fd);
+      if (!renamed) fs.rmSync(tmp, { force: true });
     }
-    if (read().generation !== generation) {
-      fs.rmSync(tmp, { force: true });
-      throw new Error(`another process changed the wallet in ${path.dirname(file)}: this one must stop using it`);
-    }
-    fs.renameSync(tmp, file);
     // The rename is durable only once the directory entry is.
     const dir = fs.openSync(path.dirname(file), "r");
     try {
@@ -118,6 +199,9 @@ function storage(file) {
     },
   };
 }
+
+/** @internal For the tests: a directory's storage, over its `storage.json`. */
+export { storage as _storage };
 
 // One of the source's files, from a directory or a URL.
 async function read(source, name) {

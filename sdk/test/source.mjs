@@ -1,6 +1,7 @@
 // What the web build publishes under sdk/, made here from the wallet module
 // built from this checkout (scripts/build-wasm.sh web/client/pkg): a
 // manifest, and the module's two files in a directory named by their hash.
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -24,4 +25,23 @@ export function source(dir, files = { glue, wasm }) {
   fs.writeFileSync(path.join(dir, build, "glass_wallet_bg.wasm"), files.wasm);
   fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify({ glue: `${build}/glass_wallet.js`, wasm: `${build}/glass_wallet_bg.wasm`, network }));
   return dir;
+}
+
+/**
+ * Run `action` of child.mjs in a process of its own, as another server on the
+ * same directory would; resolves with what it prints. `fileLimit` caps, in
+ * KiB, the size of any file it writes (bash's `ulimit -f`).
+ */
+export function child(action, args, { fileLimit } = {}) {
+  const script = new URL("child.mjs", import.meta.url).pathname;
+  const [command, argv] =
+    fileLimit === undefined
+      ? [process.execPath, [script, action, JSON.stringify(args)]]
+      : ["bash", ["-c", `ulimit -f ${fileLimit} && exec "$0" "$@"`, process.execPath, script, action, JSON.stringify(args)]];
+  return new Promise((resolve, reject) => {
+    execFile(command, argv, (error, stdout, stderr) => {
+      if (error) reject(new Error(`${action} failed: ${error.message}\n${stderr}`));
+      else resolve(JSON.parse(stdout.trim().split("\n").at(-1)));
+    });
+  });
 }

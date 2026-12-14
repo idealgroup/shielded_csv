@@ -47,3 +47,10 @@ export declare const ShieldedWallet: {
   remove(options: NodeWalletOptions): Promise<void>;
   importKeyfile(keyfile: Uint8Array, options: NodeWalletOptions): Promise<void>;
 };
+
+/** @internal For the tests: a directory's storage, over its `storage.json`. */
+export declare function _storage(file: string): {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+};
