@@ -1046,6 +1046,9 @@ const OPEN_LIGHTNING = ["recorded", "sending", "refunding", "lost", "kept"];
 // The most of a bridge's status the module reads; a longer one it refuses.
 const MAX_BRIDGE_STATUS_BYTES = 64 * 1024;
 
+// The most of a fee quote, or of the payout service's reason for refusing one, that is read.
+const MAX_FEE_QUOTE_BYTES = 4 * 1024;
+
 // How long a token whose withdrawal ended without an outcome stays reserved
 // while the wallet does not record it: the module had finished with it when
 // the call returned, so this is only a margin.
@@ -2555,7 +2558,11 @@ export class Wallet {
     // The service is the one the bridge's status names now, as a payment reads it there.
     const bridge = this.#sdk.network.withdraw;
     if (!bridge) throw new Error("this network names no bridge to withdraw through");
-    const status = await fetch(`${bridge.replace(/\/+$/, "")}/status`, { signal: AbortSignal.timeout(10_000) });
+    const status = await fetch(`${bridge.replace(/\/+$/, "")}/status`, {
+      signal: AbortSignal.timeout(10_000),
+      credentials: "omit",
+      redirect: "error",
+    });
     const body = status.ok ? await boundedText(status, MAX_BRIDGE_STATUS_BYTES) : null;
     if (body == null || !this.#module.usable_bridge_status(body)) {
       throw new Error("the bridge names no usable Lightning payout service");
@@ -2569,12 +2576,17 @@ export class Wallet {
       credentials: "omit",
       redirect: "error",
     });
+    // A quote is a few bytes: what is longer is not read on.
+    const text = await boundedText(response, MAX_FEE_QUOTE_BYTES).catch(() => null);
     if (!response.ok) {
       // The service's own reason when it refuses the amount or the payee: one short line.
-      const reason = response.status === 422 ? (await response.text().catch(() => "")).trim() : "";
+      const reason = response.status === 422 ? (text ?? "").trim() : "";
       throw new Error(reason && reason.length <= 200 && !/[\r\n<]/.test(reason) ? reason : "no routing fee quote is available");
     }
-    const cap = (await response.json())?.fee_cap_sats;
+    let cap: any;
+    try {
+      cap = JSON.parse(text ?? "")?.fee_cap_sats;
+    } catch {}
     if (!Number.isSafeInteger(cap) || cap < 0) throw new Error("the payout service gave no usable routing fee quote");
     return cap;
   }
