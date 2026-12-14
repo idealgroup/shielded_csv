@@ -288,9 +288,10 @@ export interface WalletInvoice {
 export interface InvoiceStatus {
   /** By confirmed transfers alone. */
   status: "OPEN" | "PARTLY_PAID" | "PAID";
-  receivedSats: number;
-  /** Handed over, its block not landed yet. */
-  pendingSats: number;
+  /** In all, by confirmed transfers: a bigint, since an address can receive more than a number holds exactly. */
+  receivedSats: bigint;
+  /** Handed over, its block not landed yet. A bigint, as `receivedSats`. */
+  pendingSats: bigint;
   transferIds: string[];
 }
 
@@ -381,7 +382,7 @@ export class ShieldedWallet {
   #open = true;
   #balance: bigint | undefined;
   #address: Promise<string> | undefined;
-  #reading: Promise<Map<string, number>> | null = null;
+  #reading: Promise<Map<string, bigint>> | null = null;
 
   /** The network this wallet is on. */
   readonly network: NetworkConfig;
@@ -589,8 +590,8 @@ export class ShieldedWallet {
 
   /**
    * What one of this wallet's invoices (or its address) has received. It
-   * goes by the invoice's address: invoices on one address, as every bill
-   * written on the wallet's own address is, share what it received.
+   * goes by the invoice's address: invoices on one address, as bills written
+   * on the wallet's own address are, share what it received.
    * `receivedSats` can exceed the invoice's amount, when it was paid more
    * than once. Throws for another wallet's invoice.
    */
@@ -603,8 +604,8 @@ export class ShieldedWallet {
     const status = await this.#wallet.requestStatus(encodedInvoice);
     return {
       status: status.status === "paid" ? "PAID" : status.status === "partly_paid" ? "PARTLY_PAID" : "OPEN",
-      receivedSats: Number(status.received),
-      pendingSats: Number(status.pending),
+      receivedSats: BigInt(status.received),
+      pendingSats: BigInt(status.pending),
       transferIds: status.payments.map((payment) => String(payment.id)),
     };
   }
@@ -617,12 +618,16 @@ export class ShieldedWallet {
    *   before the call. So a server that starts again and waits again on its
    *   open orders is told at once of those paid while it was down.
    * - otherwise, an invoice that names an amount: that amount (`PAID`), also
-   *   at once if it was paid already. A bill written on the wallet's own
-   *   address (`couriers.withTerms(await getAddress(), { amount })`) shares
-   *   that address with every other such bill, so it is paid by its amount
-   *   arriving after the call, not by what the address had;
+   *   at once if it was paid already;
    * - otherwise, an invoice without an amount (the address included):
    *   anything more than it had received at the call.
+   *
+   * A bill with an amount written on the wallet's own address
+   * (`couriers.withTerms(await getAddress(), { amount })`) is refused
+   * without `minSats`: every payment to that address is every such bill's,
+   * so one payment would end the wait of each, and a shop would fulfil
+   * several orders for it. Bill with {@link createInvoice}, whose invoice
+   * has an address of its own.
    *
    * `transferIds` in the result are the transfers the address received: one
    * wait can end on several that arrived together, so go by the ids.
@@ -638,15 +643,45 @@ export class ShieldedWallet {
     if (amountSats === 0) throw new TypeError("this invoice asks for 0 sats: it cannot tell a payment");
     const wanted = options.minSats === undefined ? undefined : atLeastOne(options.minSats);
     if (options.timeoutMs !== undefined && !(options.timeoutMs >= 0)) throw new TypeError("timeoutMs is 0 or more");
-    if (!(await this.#wallet.owns(encodedInvoice))) throw new Error("this is not an invoice of this wallet");
-    // What an address received is all that is known of an invoice. One made
-    // by `createInvoice` has an address of its own, so what that received
-    // paid this invoice. The wallet's own address is every bill's that was
-    // written on it: such a bill is paid by what arrives from now on.
-    const shared = address === (await (this.#address ??= this.#wallet.address()));
-    let had: number | undefined;
-    // Coins credited to the address between this call and the first look at it.
-    let early = 0;
+    let had: bigint | undefined;
+    // Coins credited to the address from this call on, until the first look
+    // at it: listened for before anything is awaited, so that one credited
+    // while the invoice is looked up counts as arriving after the call.
+    let early = 0n;
+    let closed = false;
+    // Set once the wait has begun.
+    let check: (() => void) | undefined;
+    let close: (() => void) | undefined;
+    const stops = [
+      // Only a transfer to this invoice's address can change what it has
+      // received: a wallet with many open invoices looks at one per coin.
+      this.#wallet.on("coin_received", (e) => {
+        if (e.transfer.counterparty !== address) return;
+        if (had === undefined) early += BigInt(e.transfer.amount);
+        check?.();
+      }),
+      this.#wallet.on("closed", () => {
+        closed = true;
+        close?.();
+      }),
+    ];
+    try {
+      if (!(await this.#wallet.owns(encodedInvoice))) throw new Error("this is not an invoice of this wallet");
+      // What an address received is all that is known of an invoice. One made
+      // by `createInvoice` has an address of its own, so what that received
+      // paid this invoice. The wallet's own address is every bill's that was
+      // written on it: a payment there cannot be told to be this bill's.
+      const shared = address === (await (this.#address ??= this.#wallet.address()));
+      if (shared && amountSats !== undefined && wanted === undefined) {
+        throw new TypeError(
+          "a bill on the wallet's own address cannot tell its payment from another bill's on it: make one with createInvoice, which has an address of its own (or pass minSats)",
+        );
+      }
+      if (closed) throw new Error("the wallet was cleaned up");
+    } catch (e) {
+      stops.forEach((off) => off());
+      throw e;
+    }
     return new Promise((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       let settled = false;
@@ -656,29 +691,21 @@ export class ShieldedWallet {
         clearTimeout(timer);
         finish();
       };
-      const check = () =>
+      const look = () =>
         this.#received()
           .then((received) => {
-            const now = received.get(address) ?? 0;
+            const now = received.get(address) ?? 0n;
             had ??= now - early;
-            const enough = wanted !== undefined ? BigInt(now) >= wanted : amountSats === undefined ? now > had : now >= (shared ? had : 0) + amountSats;
+            const enough = wanted !== undefined ? now >= wanted : amountSats === undefined ? now > had : now >= BigInt(amountSats);
             if (!enough || settled) return;
             // What is reported is the wallet's own account of the invoice.
             return this.#invoiceStatus(encodedInvoice).then((status) => void (settled || settle(() => resolve(status))));
           })
           .catch((error) => void (settled || settle(() => reject(error))));
-      const stops = [
-        // Only a transfer to this invoice's address can change what it has
-        // received: a wallet with many open invoices looks at one per coin.
-        this.#wallet.on("coin_received", (e) => {
-          if (e.transfer.counterparty !== address) return;
-          if (had === undefined) early += e.transfer.amount;
-          void check();
-        }),
-        this.#wallet.on("closed", () => settled || settle(() => reject(new Error("the wallet was cleaned up")))),
-      ];
+      check = () => void look();
+      close = () => settled || settle(() => reject(new Error("the wallet was cleaned up")));
       // The time runs from the first look, so that 0 means "is it so now".
-      void check().then(() => {
+      void look().then(() => {
         if (settled || options.timeoutMs === undefined) return;
         timer = setTimeout(() => settled || settle(() => reject(new Error("the invoice was not paid in time"))), options.timeoutMs);
       });
@@ -688,12 +715,15 @@ export class ShieldedWallet {
   // What each address has received in confirmed transfers. One reading of
   // the history answers everyone who asks while it is under way: a shop
   // waiting on hundreds of invoices reads it once, not once for each.
-  #received(): Promise<Map<string, number>> {
+  // Summed as bigints: a total past 2^53 sats would not be exact as a number.
+  #received(): Promise<Map<string, bigint>> {
     this.#reading ??= this.#wallet
       .history()
       .then((history) => {
-        const received = new Map<string, number>();
-        for (const t of history) if (t.direction === "received") received.set(t.counterparty, (received.get(t.counterparty) ?? 0) + t.amount);
+        const received = new Map<string, bigint>();
+        for (const t of history) {
+          if (t.direction === "received") received.set(t.counterparty, (received.get(t.counterparty) ?? 0n) + BigInt(t.amount));
+        }
         return received;
       })
       .finally(() => {

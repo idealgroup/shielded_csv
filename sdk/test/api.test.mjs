@@ -76,7 +76,7 @@ test("an invoice is known by its address, and waited for without a thrown error"
 
     const { invoice } = await bob.createInvoice({ amountSats: 20 });
     assert.notEqual(invoice.address, bob.parseInvoice(first).address);
-    assert.deepEqual(await bob.getInvoiceStatus(invoice.encodedInvoice), { status: "OPEN", receivedSats: 0, pendingSats: 0, transferIds: [] });
+    assert.deepEqual(await bob.getInvoiceStatus(invoice.encodedInvoice), { status: "OPEN", receivedSats: 0n, pendingSats: 0n, transferIds: [] });
     // A pay link is read as the invoice it carries.
     const link = bob.getPayLink(invoice.encodedInvoice);
     assert.deepEqual(alice.parseInvoice(link), alice.parseInvoice(invoice.encodedInvoice));
@@ -95,6 +95,12 @@ test("an invoice is known by its address, and waited for without a thrown error"
     const wait = bob.waitForInvoice("no invoice");
     assert.ok(wait instanceof Promise);
     await assert.rejects(wait);
+    // A bill on the wallet's own address cannot tell its payment from another's.
+    const bill = await bob.couriers.withTerms(first, { amount: 7 });
+    assert.equal(bob.parseInvoice(bill).address, bob.parseInvoice(first).address);
+    await assert.rejects(bob.waitForInvoice(bill, { timeoutMs: 0 }), { name: "TypeError", message: /make one with createInvoice/ });
+    await assert.rejects(bob.waitForInvoice(bill, { timeoutMs: 0, minSats: 7 }), /not paid in time/);
+    await assert.rejects(bob.waitForInvoice(first, { timeoutMs: 0 }), /not paid in time/);
     // Many waits at once are answered by one reading of the history.
     const invoices = [];
     for (let i = 0; i < 40; i++) invoices.push((await bob.createInvoice({ amountSats: 1 + i })).invoice.encodedInvoice);

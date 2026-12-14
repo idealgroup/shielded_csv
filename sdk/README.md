@@ -188,10 +188,11 @@ What is different, and stays different:
   equals `invoice.address` of the invoice it settled. `getAddress()` is for
   when you do not need to tell payments apart. What is known of an invoice
   is what its address received, so invoices on one address share their
-  payments: a bill written on the wallet's own address
-  (`couriers.withTerms(await getAddress(), { amount })`) is paid, for
-  `waitForInvoice`, by its amount arriving after the call, and
-  `getInvoiceStatus` of it counts everything the address ever received.
+  payments: do not bill on the wallet's own address
+  (`couriers.withTerms(await getAddress(), { amount })`), since one payment
+  there is every such bill's. `waitForInvoice` refuses such a bill without
+  `minSats`, and `getInvoiceStatus` of it counts everything the address
+  ever received.
 
 ## API
 
@@ -310,9 +311,10 @@ can be made, and nothing confirms or is delivered until you call `ratchet` and
   transfer without `amountSats` to an invoice that asks for 0, and a wait
   for 0 (`minSats`). An amount you pass (`amountSats`, `minSats`) is a
   number or a bigint; `minSats`, a total, may be past what a number holds
-  exactly. What comes back is a bigint for a balance, as in
-  Spark, and a number everywhere else (`totalValue`, `receivedSats`), so
-  convert before you subtract one from the other.
+  exactly. What comes back is a bigint for a balance, as in Spark, and for
+  an invoice's totals (`receivedSats`, `pendingSats`), which add up
+  payments; a number everywhere else (`totalValue`), so convert before you
+  subtract one from the other.
 - **One tab at a time per wallet.** A second `initialize` of the same wallet
   (the same `name`) throws `WalletInUseError` while it is open, here or in
   another tab. That needs a secure context (https or localhost), and
