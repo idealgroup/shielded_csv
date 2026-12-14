@@ -6,9 +6,11 @@ export interface NodeWalletOptions extends Omit<WalletOptions, "storage" | "modu
   /**
    * The wallets' directory: their keyfiles (`storage.json`, the seeds
    * included) and the pinned builds of the wallet module already checked.
-   * Created if missing. Keep it private and backed up; one process may use
-   * it at a time, and a process uses one directory. `name` tells the
-   * wallets in it apart.
+   * Created if missing; refused unless it belongs to this process's user
+   * and no one else may write in it. Keep it private and backed up. While
+   * a wallet of it is open (or a static call runs) no other process may
+   * use it, and a process uses one directory. `name` tells the wallets in
+   * it apart.
    */
   dir: string;
   /**
@@ -45,13 +47,20 @@ export type ShieldedWallet = Wallet;
 export declare const ShieldedWallet: {
   /** The hash of the build `options.source` serves now, for `options.moduleHash`. */
   getModuleHash(options?: { source?: string }): Promise<string>;
+  /**
+   * As in the browser entry. Throws `WalletInUseError` also when another
+   * process has a wallet of the directory open. The directory is held until
+   * the last of this process's wallets in it is cleaned up.
+   */
   initialize(params: {
     mnemonicOrSeed?: string;
+    replace?: boolean;
+    create?: boolean;
     options: NodeWalletOptions;
   }): Promise<{ wallet: Wallet; mnemonic: string | undefined }>;
   exists(options: NodeWalletOptions): Promise<boolean>;
   remove(options: NodeWalletOptions): Promise<void>;
-  importKeyfile(keyfile: Uint8Array, options: NodeWalletOptions): Promise<void>;
+  importKeyfile(keyfile: Uint8Array, options: NodeWalletOptions, extra?: { replace?: boolean }): Promise<void>;
 };
 
 /** @internal For the tests: a directory's storage, over its `storage.json`. */
@@ -59,4 +68,5 @@ export declare function _storage(file: string): {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
   removeItem(key: string): void;
+  reload(): void;
 };

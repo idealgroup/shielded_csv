@@ -6,9 +6,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { moduleHash, pinnedFiles } from "./engine.js";
-import { DEFAULT_SOURCE, ShieldedWallet as Wallet } from "./index.js";
+import { DEFAULT_SOURCE, ShieldedWallet as Wallet, WalletInUseError } from "./index.js";
 
-export { DEFAULT_SOURCE, ShieldedWalletEvent, WalletInUseError } from "./index.js";
+// What the browser entry exports, its error classes included; `ShieldedWallet` is this file's.
+export * from "./index.js";
 
 function alive(pid) {
   try {
@@ -18,10 +19,17 @@ function alive(pid) {
   }
 }
 
-// One process per wallet directory, refused early. It is a courtesy: what
-// keeps two processes from saving over each other is the save lock and the
-// check every save makes (`storage`), which also hold where this lock cannot
-// see, as between two containers on one volume. Returns the lock's release.
+function inUse(pid, dir) {
+  const error = new WalletInUseError();
+  error.message = `the wallet in ${dir} is open in another process (pid ${pid})`;
+  return error;
+}
+
+// One process per wallet directory while it has a wallet open, refused
+// early. It is a courtesy: what keeps two processes from saving over each
+// other is the save lock and the check every save makes (`storage`), which
+// also hold where this lock cannot see, as between two containers on one
+// volume. Returns the lock's release.
 function lock(dir) {
   const file = path.join(dir, "lock");
   for (let attempt = 0; ; attempt++) {
@@ -40,7 +48,7 @@ function lock(dir) {
     }
     // Our own pid is a lock left by an earlier process that had it (pid 1 in a container).
     const pid = Number(seen);
-    if (pid !== process.pid && alive(pid)) throw new Error(`another process (${pid}) is using the wallet in ${dir}`);
+    if (pid !== process.pid && alive(pid)) throw inUse(pid, dir);
     // Left by a process that died. Take it away under a name of our own and
     // look at what was taken: another process may have replaced it since.
     const taken = `${file}.${process.pid}.${crypto.randomUUID()}`;
@@ -57,17 +65,33 @@ function lock(dir) {
         fs.linkSync(taken, file);
       } catch {}
       fs.rmSync(taken, { force: true });
-      throw new Error(`another process (${was}) is using the wallet in ${dir}`);
+      throw inUse(was, dir);
     }
     fs.rmSync(taken, { force: true });
   }
   const release = () => {
+    process.off("exit", release);
     try {
       if (fs.readFileSync(file, "utf8") === String(process.pid)) fs.rmSync(file);
     } catch {}
   };
   process.on("exit", release);
   return release;
+}
+
+// The directory holds the seeds, and whoever may write in it can replace a
+// keyfile or plant what this process then writes through: it must be this
+// user's alone. (Where there are no uids, as on Windows, it is not checked.)
+function ownDirectory(dir) {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (typeof process.getuid !== "function") return;
+  const stat = fs.statSync(dir);
+  if (stat.uid !== process.getuid()) {
+    throw new Error(`the wallet directory ${dir} belongs to another user (uid ${stat.uid}): use a directory of this user's own`);
+  }
+  if (stat.mode & 0o022) {
+    throw new Error(`the wallet directory ${dir} is writable by others than its owner: make it private (chmod 700) or use another`);
+  }
 }
 
 // Held while a save checks the file and renames over it, so that two savers,
@@ -197,6 +221,9 @@ function storage(file) {
       const { [key]: _removed, ...rest } = data;
       save(rest);
     },
+    reload: () => {
+      ({ generation, data } = read());
+    },
   };
 }
 
@@ -298,8 +325,47 @@ async function loadPinned(source, hash, cache) {
 // are told apart by `options.name`.
 const prepared = new Map();
 
+// The directory lock, by directory: held while a wallet of it is open or a
+// static call runs, so that another process may use the directory once this
+// one has let go of its wallets. With it, the directory's storage.
+const holds = new Map();
+
+// Hold the directory; returns the storage and the hold's release.
+function hold(dir) {
+  let held = holds.get(dir);
+  if (!held) holds.set(dir, (held = { count: 0, release: undefined, storage: undefined }));
+  if (held.count === 0) {
+    ownDirectory(dir);
+    const release = lock(dir);
+    try {
+      // Read again at every taking: another process may have used the directory meanwhile.
+      if (held.storage) held.storage.reload();
+      else held.storage = storage(path.join(dir, "storage.json"));
+    } catch (e) {
+      release();
+      throw e;
+    }
+    held.release = release;
+  }
+  held.count += 1;
+  let done = false;
+  return {
+    storage: held.storage,
+    release: () => {
+      if (done) return;
+      done = true;
+      if (--held.count === 0) held.release();
+    },
+  };
+}
+
+// The options a call of the browser entry takes, and the hold on the directory to release once done with them.
 async function prepare(options) {
   if (typeof options?.dir !== "string") throw new TypeError("options.dir names the wallet's directory");
+  if (options.storage !== undefined) throw new TypeError("options.storage is not taken in Node: options.dir takes its place");
+  if (options.module !== undefined) {
+    throw new TypeError("options.module is not taken in Node: options.dir takes its place, with the module loaded from options.source");
+  }
   const dir = path.resolve(options.dir);
   const source = normalise(options.source ?? DEFAULT_SOURCE);
   if (remote(source) && options.moduleHash === undefined) {
@@ -315,64 +381,75 @@ async function prepare(options) {
     // Not taken silently: the source decides whose code runs with the keys.
     throw new Error(`the wallet in ${dir} is already loaded with another source, moduleHash, network or walletUrl`);
   }
-  if (!known) {
-    if (prepared.size) {
-      throw new Error(`one wallet directory per process: this one uses ${[...prepared.keys()][0]} (options.name keeps several wallets in it)`);
-    }
-    // Entered before it runs: a failure, the first lines' included, takes it out again.
-    const entry = (known = { asked, ready: undefined });
-    prepared.set(dir, entry);
-    entry.ready = (async () => {
-      let release;
-      try {
-        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-        release = lock(dir);
-        const cache = path.join(dir, "module");
-        // Copies an earlier version imported the module from: nothing is run from this directory now.
-        try {
-          for (const old of fs.readdirSync(cache)) {
-            if (/^glass_wallet.*\.mjs$/.test(old)) fs.rmSync(path.join(cache, old), { force: true });
-          }
-        } catch {}
-        let glue, wasm;
-        let network = options.network;
-        if (options.moduleHash !== undefined) {
-          ({ glue, wasm } = await loadPinned(source, options.moduleHash, cache));
-          // The manifest only for the network, and not at all if that is given.
-          network ??= (await manifest(source)).network;
-        } else {
-          const loaded = await load(source);
-          ({ glue, wasm } = loaded);
-          network ??= loaded.network;
-        }
-        // From memory: the bytes just read (and checked, if pinned) are
-        // the ones that run, and nothing on disk can stand in for them.
-        const module = await import(`data:text/javascript;base64,${glue.toString("base64")}`);
-        if (typeof module.GlassWallet?.use_storage !== "function") {
-          throw new Error(`the wallet module at ${source} does not take a storage yet: it cannot run outside a browser`);
-        }
-        await module.default({ module_or_path: wasm });
-        return {
-          module,
-          source,
-          storage: storage(path.join(dir, "storage.json")),
-          network,
-          walletUrl: options.walletUrl ?? new URL("..", source.startsWith("file:") ? DEFAULT_SOURCE : source).href,
-        };
-      } catch (e) {
-        // Nothing is open: a later call may try again.
-        if (prepared.get(dir) === entry) prepared.delete(dir);
-        if (release) {
-          process.off("exit", release);
-          release();
-        }
-        throw e;
-      }
-    })();
+  if (!known && prepared.size) {
+    throw new Error(`one wallet directory per process: this one uses ${[...prepared.keys()][0]} (options.name keeps several wallets in it)`);
   }
-  // What is asked of this call, over what the directory was prepared with.
-  const base = await known.ready;
-  return { ...base, name: options.name, replace: options.replace, sync: options.sync, syncIntervalMs: options.syncIntervalMs };
+  const held = hold(dir);
+  try {
+    if (!known) {
+      // Entered before it runs: a failure, the first lines' included, takes it out again.
+      const entry = (known = { asked, ready: undefined });
+      prepared.set(dir, entry);
+      entry.ready = (async () => {
+        try {
+          const cache = path.join(dir, "module");
+          // Copies an earlier version imported the module from: nothing is run from this directory now.
+          try {
+            for (const old of fs.readdirSync(cache)) {
+              if (/^glass_wallet.*\.mjs$/.test(old)) fs.rmSync(path.join(cache, old), { force: true });
+            }
+          } catch {}
+          let glue, wasm;
+          let network = options.network;
+          if (options.moduleHash !== undefined) {
+            ({ glue, wasm } = await loadPinned(source, options.moduleHash, cache));
+            // The manifest only for the network, and not at all if that is given.
+            network ??= (await manifest(source)).network;
+          } else {
+            const loaded = await load(source);
+            ({ glue, wasm } = loaded);
+            network ??= loaded.network;
+          }
+          // From memory: the bytes just read (and checked, if pinned) are
+          // the ones that run, and nothing on disk can stand in for them.
+          const module = await import(`data:text/javascript;base64,${glue.toString("base64")}`);
+          if (typeof module.GlassWallet?.use_storage !== "function") {
+            throw new Error(`the wallet module at ${source} does not take a storage yet: it cannot run outside a browser`);
+          }
+          await module.default({ module_or_path: wasm });
+          return {
+            module,
+            source,
+            network,
+            walletUrl: options.walletUrl ?? new URL("..", source.startsWith("file:") ? DEFAULT_SOURCE : source).href,
+          };
+        } catch (e) {
+          // Nothing is open: a later call may try again.
+          if (prepared.get(dir) === entry) prepared.delete(dir);
+          throw e;
+        }
+      })();
+    }
+    // What is asked of this call, over what the directory was prepared with.
+    const base = await known.ready;
+    return {
+      options: { ...base, storage: held.storage, name: options.name, sync: options.sync, syncIntervalMs: options.syncIntervalMs },
+      release: held.release,
+    };
+  } catch (e) {
+    held.release();
+    throw e;
+  }
+}
+
+// A static call, holding the directory while it runs.
+async function holding(options, call) {
+  const { options: prepared, release } = await prepare(options);
+  try {
+    return await call(prepared);
+  } finally {
+    release();
+  }
 }
 
 export const ShieldedWallet = {
@@ -384,16 +461,29 @@ export const ShieldedWallet = {
     return moduleHash(glue, wasm);
   },
   async initialize(params = {}) {
-    return Wallet.initialize({ mnemonicOrSeed: params.mnemonicOrSeed, options: await prepare(params.options) });
+    const { options, release } = await prepare(params.options);
+    try {
+      const made = await Wallet.initialize({ mnemonicOrSeed: params.mnemonicOrSeed, replace: params.replace, create: params.create, options });
+      // The directory stays held until the last of its wallets is cleaned up.
+      const cleanup = made.wallet.cleanup;
+      made.wallet.cleanup = async () => {
+        await cleanup.call(made.wallet);
+        release();
+      };
+      return made;
+    } catch (e) {
+      release();
+      throw e;
+    }
   },
   async exists(options) {
-    return Wallet.exists(await prepare(options));
+    return holding(options, (prepared) => Wallet.exists(prepared));
   },
   async remove(options) {
-    return Wallet.remove(await prepare(options));
+    return holding(options, (prepared) => Wallet.remove(prepared));
   },
-  async importKeyfile(keyfile, options) {
-    return Wallet.importKeyfile(keyfile, await prepare(options));
+  async importKeyfile(keyfile, options, extra) {
+    return holding(options, (prepared) => Wallet.importKeyfile(keyfile, prepared, extra));
   },
   // A wallet made here is one of the browser entry's class.
   [Symbol.hasInstance](value) {
