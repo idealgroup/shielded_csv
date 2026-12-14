@@ -18,7 +18,7 @@ const lockName = (name: string | undefined) => (name === undefined ? "shielded-c
 /**
  * Where the SDK keeps, in the wallet's storage beside the keyfile, what a
  * reload must not lose: the withdrawal tokens a post earned, and the intents
- * of Lightning payments whose outcome was never heard ({@link Kept}). One
+ * of Lightning payments the payout service has not settled ({@link Kept}). One
  * key for each wallet of the storage, by its name: a record written by one
  * wallet replaces what its key held.
  */
@@ -913,8 +913,13 @@ export interface Lightning {
    */
   check(): Promise<LightningPayment[]>;
   /**
-   * Give up an earlier attempt that made no payment ({@link PaymentError.earlierIntent}),
-   * so that the same payment is asked anew. Refused if it was made.
+   * Give up an earlier attempt ({@link PaymentError.earlierIntent}), so
+   * that the same payment is asked anew. One that made no payment is
+   * cancelled. One made and not yet paid or refunded (lost or kept, say)
+   * is not touched and may still pay: only the wallet's memory of it goes,
+   * which is how a caller pays the same address and amount again on
+   * purpose. Refused for a payment that cannot be told made or not (an
+   * interrupted one): look at the transfers first.
    */
   forgetAttempt(intent: string): Promise<void>;
 }
@@ -1011,11 +1016,17 @@ interface Gate {
  * They are kept here and not in the keyfile because the post gives the
  * same tokens again: the wallet app does the same.
  *
- * `pending`: for each Lightning payment asked without an intent whose
- * outcome was never heard, digests of what it pays (`key`) and under which
- * fee and details (`details`), and the intent it was asked under, so that
- * asking again is answered with that payment and pays nothing twice. It
- * goes once the payment is answered, or paid or refunded.
+ * `pending`: for each Lightning payment asked without an intent, digests of
+ * what it pays (`key`) and under which fee and details (`details`), and
+ * the intent it was asked under, so that asking again before its outcome
+ * reached the caller is answered with that payment and pays nothing twice.
+ * It goes once the service has settled the payment (`#retireSettled`), or
+ * at once if the attempt made nothing. A newer entry of the same terms is
+ * made only once the older one's outcome reached the caller, so the older
+ * one is then marked `superseded` and answers nothing again, even once the
+ * newer one is gone (settled, or let go with `forgetAttempt`); it stays
+ * only until its own payment settles. Entries kept before the mark are
+ * marked when read: all but the newest of each key are superseded.
  */
 interface Kept {
   owner: string;
@@ -1029,7 +1040,7 @@ interface Kept {
     reserved: string[];
     refused: string[];
   }[];
-  pending: { key: string; details: string; intent: string }[];
+  pending: { key: string; details: string; intent: string; superseded?: true }[];
 }
 
 const OUTCOMES = ["made", "not-made", "unknown"];
@@ -1042,6 +1053,10 @@ const LIGHTNING_ADDRESS = /^(?:lightning:)?([a-z0-9\-_.+]+)@((?:[a-z0-9](?:[a-z0
 
 // Lightning payments the payout service may still say something new of.
 const OPEN_LIGHTNING = ["recorded", "sending", "refunding", "lost", "kept"];
+// The final states of a payment made: those a payment asked without an
+// intent is forgotten in (`#retireSettled`). Lost and kept are not: a lost
+// coin may land after all, and a kept one still holds the debit.
+const SETTLED_LIGHTNING = ["paid", "refunded"];
 
 // The most of a bridge's status the module reads; a longer one it refuses.
 const MAX_BRIDGE_STATUS_BYTES = 64 * 1024;
@@ -1499,6 +1514,12 @@ export class Wallet {
   // When the bridges, and the payout service, were last asked (ms); 0: ask with the next sync round.
   #withdrawalsChecked = 0;
   #lightningChecked = 0;
+  // The intents of Lightning payments whose outcome was given to the caller
+  // in this session. Their entries in storage stay until the sync finds the
+  // payment settled, so that a process ended before the result reached the
+  // caller still has them; this set keeps them from answering a new payment
+  // of the same terms asked in this session meanwhile.
+  #answered = new Set<string>();
   #syncing: Promise<void> | null = null;
   // The pending transaction its publisher refused for want of durable storage.
   #paused: string | null = null;
@@ -1758,10 +1779,14 @@ export class Wallet {
     check: () => this.#checkLightning(),
     forgetAttempt: (intent) =>
       this.#call(async (raw) => {
-        await raw.cancel_unpaid_lightning(intent);
+        // A payment made stands, and the module refuses to cancel it: only
+        // the intent kept here goes. One not made is cancelled first.
+        const record = ((await raw.lightning_payments(false)) as LightningView[]).find((p) => p.intent === intent);
+        if (record?.payment == null) await raw.cancel_unpaid_lightning(intent);
         const kept = this.#kept(raw);
         kept.pending = kept.pending.filter((p) => p.intent !== intent);
         this.#keep(kept);
+        this.#answered.delete(intent);
       }),
   };
 
@@ -1788,6 +1813,13 @@ export class Wallet {
     }
     // Kept before tokens were set apart as refused.
     for (const g of kept.gates) g.refused ??= [];
+    // Kept before older entries were marked superseded: only the newest of each key answers.
+    const newest = new Set<string>();
+    for (let i = kept.pending.length - 1; i >= 0; i--) {
+      const p = kept.pending[i];
+      if (newest.has(p.key)) p.superseded = true;
+      else newest.add(p.key);
+    }
     return kept;
   }
 
@@ -2009,16 +2041,31 @@ export class Wallet {
     return after.map(toLightningPayment).reverse();
   }
 
-  // Forget the payments asked without an intent whose record is final: paid,
-  // or refunded, which pays nothing more. What stays is one whose outcome is
-  // still unknown, so the record does not grow with every payment.
+  // Remove the intent of a payment asked without one, which made nothing,
+  // from storage. A write that fails leaves it there, passed over while
+  // `#answered` holds it, and removed by a later call or the sync.
+  #forgetPending(raw: Raw, intent: string): void {
+    try {
+      const kept = this.#kept(raw);
+      kept.pending = kept.pending.filter((p) => p.intent !== intent);
+      this.#keep(kept);
+      this.#answered.delete(intent);
+    } catch {}
+  }
+
+  // Forget the payments asked without an intent whose record is final
+  // (SETTLED_LIGHTNING): paid, or refunded, which pays nothing more. What
+  // stays is one that may still pay or return the debit, so the record
+  // does not grow with every payment; one lost or kept for good goes with
+  // `forgetAttempt`.
   #retireSettled(raw: Raw, payments: LightningView[]): void {
     const kept = this.#kept(raw);
-    const final = new Set(payments.filter((p) => p.state === "paid" || p.state === "refunded").map((p) => p.intent));
-    const pending = kept.pending.filter((p) => !final.has(p.intent));
+    const settled = new Set(payments.filter((p) => SETTLED_LIGHTNING.includes(p.state)).map((p) => p.intent));
+    const pending = kept.pending.filter((p) => !settled.has(p.intent));
     if (pending.length === kept.pending.length) return;
     kept.pending = pending;
     this.#keep(kept);
+    for (const intent of settled) if (intent != null) this.#answered.delete(intent);
   }
 
   // A lookup the module makes with nothing of the wallet held: it is not
@@ -2410,13 +2457,17 @@ export class Wallet {
    *
    * Asked again under an `intent`, the same payment is answered with the
    * first and pays nothing (`recovered`); another payment under it is
-   * refused. Without one, a payment whose outcome was never heard (the page
-   * or process ended, or it failed as `unknown`) is remembered in the
-   * wallet's storage, an invoice by itself and an address with its amount,
-   * and asking it again is answered with it, once; it is forgotten once the
-   * payment is paid or refunded. That matters most for a Lightning address,
-   * which gives a new invoice every time. A call with an `intent` of its own
-   * for a payment so remembered is refused (`earlierIntent`). Throws a
+   * refused. Without one, a payment is remembered in the wallet's storage,
+   * an invoice by itself and an address with its amount, until the sync
+   * finds it paid or refunded, and asking it again meanwhile is answered
+   * with the latest such payment, unless its result was returned
+   * in this session: so one whose outcome was never heard (the page or
+   * process ended, or it failed as `unknown`) is answered, after a restart
+   * too, and a payment repeated in the same session pays again. That
+   * matters most for a Lightning address, which gives a new invoice every
+   * time. A call with an `intent` of its own for a payment so remembered,
+   * and not settled, is refused (`earlierIntent`);
+   * {@link Lightning.forgetAttempt} lets it go, to pay again on purpose. Throws a
    * {@link PaymentError}.
    */
   async payLightning(
@@ -2437,14 +2488,21 @@ export class Wallet {
         let before: Set<number> | null;
         let amountSats: number | undefined;
         const metadata = "address" in payment ? payment.metadata : undefined;
-        // The payment is heard of: its intent need not be remembered here any longer.
-        const heard = () => {
+        // The payment's outcome goes to the caller. One made, or answered
+        // with a payment made, keeps its entry in storage until the sync
+        // finds it settled: removed now, a process that ended before the
+        // result reached the caller would leave nothing to answer a retry
+        // with, and the retry would pay again. In this session it is
+        // answered (`#answered`), and answers no later call.
+        const answered = () => {
+          if (pending) this.#answered.add(pending.intent);
+        };
+        // One that made nothing has nothing to be answered with: its entry
+        // goes now.
+        const madeNothing = () => {
           if (!pending) return;
-          try {
-            const kept = this.#kept(raw);
-            kept.pending = kept.pending.filter((p) => p.intent !== pending!.intent);
-            this.#keep(kept);
-          } catch {}
+          this.#answered.add(pending.intent);
+          this.#forgetPending(raw, pending.intent);
         };
         // Nothing is spent before `pay_lightning` is asked: a failure until then made nothing.
         try {
@@ -2459,15 +2517,21 @@ export class Wallet {
           // paid anew every time, so the amount tells its payments apart.
           const key = await digest([kept.owner, asked, "address" in payment ? String(amountSats) : ""]);
           const details = await digest([metadata ?? null, String(cap), String(amountSats ?? "")]);
-          pending = kept.pending.find((p) => p.key === key);
+          // The latest payment of the same terms, unless this session gave its
+          // outcome: then this call is a new payment. An older one of the
+          // same terms never answers in its place: it was superseded when the
+          // newer one was asked, and stays only until settled.
+          pending = [...kept.pending].reverse().find((p) => p.key === key && !p.superseded);
+          if (pending && this.#answered.has(pending.intent)) pending = undefined;
           if (intent === undefined) {
             intent = pending?.intent;
           } else if (pending && pending.intent !== intent) {
             // The same payment asked without an intent was never heard of: under
             // a new one it would be paid again, as an address is. One paid or
-            // refunded since is heard of, and is the caller's to repeat.
+            // refunded since is heard of, and is the caller's to repeat; one
+            // lost or kept may still pay, and is forgotten first (`forgetAttempt`).
             const record = ((await raw.lightning_payments(false)) as LightningView[]).find((p) => p.intent === pending!.intent);
-            if (record?.state !== "paid" && record?.state !== "refunded") {
+            if (!SETTLED_LIGHTNING.includes(record?.state ?? "")) {
               throw Object.assign(
                 new Error(
                   "this payment was asked before without an intent, and never heard of: check the Lightning payments, then ask it under that intent or forget that attempt",
@@ -2489,7 +2553,7 @@ export class Wallet {
                 paymentIdsPaid: [earlier.payment],
               });
             }
-            heard();
+            answered();
             return { ...toLightningPayment(earlier), recovered: true };
           }
           if (pending && payment.intent === undefined && pending.details !== details) {
@@ -2511,6 +2575,7 @@ export class Wallet {
           if (intent === undefined) {
             intent = `lightning-${Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("")}`;
             pending = { key, details, intent };
+            for (const p of kept.pending) if (p.key === key) p.superseded = true;
             kept.pending.push(pending);
             this.#keep(kept);
           }
@@ -2523,14 +2588,17 @@ export class Wallet {
           made = await raw.pay_lightning(to, amount, metadata, intent, 0, cap);
         } catch (e) {
           const outcome = lightningOutcome(e, before, sentIds(raw));
-          // Only an attempt whose outcome is unknown keeps its intent, for the
-          // next one to be answered with it: one made is told so and finished
-          // by the sync. A refusal for an earlier payment cut short reads as
-          // unknown to the caller, and keeps it too.
-          if (outcome !== "unknown" && !(e as any)?.paymentInterrupted) heard();
+          // An attempt whose outcome is unknown stays unanswered, for the
+          // next one to be answered with it, and so does a refusal for an
+          // earlier payment cut short, which reads as unknown to the caller.
+          // One made is told so, as a success is, and finished by the sync.
+          if (outcome !== "unknown" && !(e as any)?.paymentInterrupted) {
+            if (outcome === "made") answered();
+            else madeNothing();
+          }
           throw withOutcome(e, outcome);
         }
-        heard();
+        answered();
         this.#lightningChecked = 0;
         // Answered with a payment made before, if the history gained no transfer in this call.
         const after = sentIds(raw);
@@ -2744,8 +2812,12 @@ export class Wallet {
         if (await this.#call((raw) => this.#withdrawalsDue(raw))) await this.#checkWithdrawals();
       });
     }
-    const open = async (raw: Raw) =>
-      ((await raw.lightning_payments(false)) as LightningView[]).some((p) => OPEN_LIGHTNING.includes(p.state));
+    // Payments settled since are forgotten here too, whether or not one is still open.
+    const open = async (raw: Raw) => {
+      const payments: LightningView[] = await raw.lightning_payments(false);
+      this.#retireSettled(raw, payments);
+      return payments.some((p) => OPEN_LIGHTNING.includes(p.state));
+    };
     await follow("lightning", async () => {
       if (Date.now() - this.#lightningChecked >= 15_000 && (await this.#call(open))) await this.#checkLightning();
     });
