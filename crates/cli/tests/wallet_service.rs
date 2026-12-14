@@ -9959,10 +9959,11 @@ async fn an_introduction_never_makes_a_request_the_contacts_card() {
 }
 
 /// A request for more than the maximum money, which no coin can pay and a
-/// front end could not list, is not made, and is refused like any malformed
-/// message where it arrives: in an introduction on the public card, deleted,
-/// and from a contact, left in its mailbox. Neither stops the wallet listing
-/// its introductions and requests, nor taking the next coin.
+/// front end could not list, is not made, and uses up no address nor opts
+/// one in to note-derived coins. It is refused like any malformed message
+/// where it arrives: in an introduction on the public card, deleted, and
+/// from a contact, left in its mailbox. Neither stops the wallet listing its
+/// introductions and requests, nor taking the next coin.
 #[tokio::test]
 async fn a_request_above_the_maximum_money_is_refused_and_stops_nothing() {
     let (mut nodes, courier, dir, network) = contact_fixture().await;
@@ -9971,14 +9972,29 @@ async fn a_request_above_the_maximum_money_is_refused_and_stops_nothing() {
     let carol = fresh_wallet(&network).await;
     alice.mint(Value(10)).await.unwrap();
     let (alices_id, _) = befriend(&mut alice, &mut bob).await;
-    assert!(matches!(
-        alice
-            .send_contact_request(alices_id, Some(Value(MAX_MONEY + 1)), None)
-            .await,
-        Err(Error::Request(
-            glass_wallet::request::RequestError::Malformed(_)
-        ))
-    ));
+    let issued = alice.wallet().addresses_issued();
+    let noted = |w: &WalletService| {
+        (0..w.wallet().addresses_issued())
+            .filter(|&index| w.wallet().accepts_noted_at(index))
+            .count()
+    };
+    let opted_in = noted(&alice);
+    let too_much = Some(Value(MAX_MONEY + 1));
+    let refused = [
+        alice.send_contact_request(alices_id, too_much, None).await,
+        alice.new_request(too_much, None).await,
+        alice.new_noted_request(too_much, None).await,
+    ];
+    for result in refused {
+        assert!(matches!(
+            result,
+            Err(Error::Request(
+                glass_wallet::request::RequestError::Malformed(_)
+            ))
+        ));
+    }
+    assert_eq!(alice.wallet().addresses_issued(), issued);
+    assert_eq!(noted(&alice), opted_in);
     // Signed by hand, as a wallet signed one before amounts were bounded.
     let over = |from: &WalletService, index: u32| {
         let request = PaymentRequest {

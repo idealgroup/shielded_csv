@@ -294,8 +294,10 @@ pub(crate) fn is_courier_url(url: &str) -> bool {
 /// Refuse an amount above [`MAX_MONEY`](glass_core::parameters::MAX_MONEY),
 /// which no coin can pay. Bounded so, every amount a wallet holds fits the JS
 /// number a front end reads it as (exact to 2^53 - 1): one that did not would
-/// fail the whole list it is in.
-fn check_amount(amount: Option<Value>) -> Result<(), RequestError> {
+/// fail the whole list it is in. Checked by [`PaymentRequest::signed`], and
+/// by the service before it issues an address to sign one on, so a refused
+/// amount uses up none.
+pub(crate) fn check_amount(amount: Option<Value>) -> Result<(), RequestError> {
     if amount.is_some_and(|amount| !amount.in_range()) {
         return Err(RequestError::Malformed(
             "amount is above the maximum amount of money",
