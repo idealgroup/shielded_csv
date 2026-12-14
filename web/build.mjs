@@ -182,9 +182,14 @@ for (const file of ["manifest.json", "network.json"]) {
 // sdk/manifest.json, which names that pair and carries this network's
 // description. The manifest is the one name that stays the same, so whoever
 // reads it loads a glue and a wasm of one build, whatever is deployed between
-// its requests. The wasm follows below.
+// its requests. The wasm follows below. The directory's name is the first 16
+// hex digits of the SHA-256 of the two files' own SHA-256s, in hex, glue then
+// wasm, each followed by a newline: each file is bound whole, so no bytes can
+// move from one to the other under the same name. A deploy checks the builds
+// it keeps against it (deploy/keep-sdk-builds.sh).
 const sdkGlue = fs.readFileSync("client/pkg/glass_wallet.js");
-const sdkPair = crypto.createHash("sha256").update(sdkGlue).update(fs.readFileSync("client/pkg/glass_wallet_bg.wasm")).digest("hex").slice(0, 16);
+const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
+const sdkPair = sha256(`${sha256(sdkGlue)}\n${sha256(fs.readFileSync("client/pkg/glass_wallet_bg.wasm"))}\n`).slice(0, 16);
 fs.mkdirSync(path.join(DIST, "sdk", sdkPair), { recursive: true });
 fs.writeFileSync(path.join(DIST, "sdk", sdkPair, "glass_wallet.js"), sdkGlue);
 fs.writeFileSync(path.join(DIST, "sdk", "manifest.json"), JSON.stringify({
