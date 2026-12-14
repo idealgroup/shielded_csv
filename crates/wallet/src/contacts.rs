@@ -190,7 +190,7 @@ impl Serialize for Card {
 impl<'de> Deserialize<'de> for Card {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        PaymentRequest::decode(&text)
+        PaymentRequest::decode_saved(&text)
             .map(Card)
             .map_err(de::Error::custom)
     }
@@ -1634,6 +1634,19 @@ impl Contacts {
             || self
                 .get(id.from)
                 .is_some_and(|c| c.declined.contains(&id.hash) || c.cancelled.contains(&id.hash))
+    }
+
+    /// Drop the requests received and sent that ask more than
+    /// [`MAX_MONEY`](glass_core::parameters::MAX_MONEY), which no coin can
+    /// pay and no front end can list: only a keyfile or backup saved before
+    /// request amounts were bounded holds one, since nothing reads or signs
+    /// one now ([`PaymentRequest::decode`], [`PaymentRequest::signed`]).
+    pub(crate) fn drop_unpayable_requests(&mut self) {
+        let payable = |card: &Card| card.0.amount.is_none_or(|amount| amount.in_range());
+        self.received.retain(|r| payable(&r.request));
+        for contact in &mut self.contacts {
+            contact.requests.retain(|r| payable(&r.request));
+        }
     }
 
     /// Each record names a contact, kept or removed, its hash is its
