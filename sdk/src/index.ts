@@ -939,7 +939,10 @@ export class ShieldedWallet {
    * to `PAYOUT_RECORDED`. A withdrawal takes its turn among the transfers.
    *
    * At a bridge with a post gate it needs a token: with none kept it throws
-   * with `noTokens`, and `withdrawals.unlock(post)` comes first. Throws a
+   * with `noTokens`, and `withdrawals.unlock(post)` comes first. A token the
+   * bridge refuses is passed over for the next once; a second refusal, or
+   * one for the last token, throws with `tokenRefused`, and the refused
+   * tokens wait for `unlock` with the same post. Throws a
    * {@link PaymentError}: `paymentOutcome` says whether the money moved, and
    * a failure after it did names the transfer (`withdrawalId`), which the
    * sync then finishes. `paymentInterrupted` says an earlier payment was cut

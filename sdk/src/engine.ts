@@ -176,9 +176,12 @@ export interface Withdrawal {
   /** Why the bridge rejected the claim. */
   reason: string | undefined;
   /**
-   * The bridge refused the claim for its token, and the last
-   * {@link Withdrawals.check} found no kept token it would take instead:
-   * {@link Withdrawals.unlock} with this withdrawal's id finishes it.
+   * The bridge refused the claim for its token, and a
+   * {@link Withdrawals.check} found no kept token to offer instead:
+   * {@link Withdrawals.unlock} with this withdrawal's id finishes it, and
+   * clears this. A check runs when the wallet is opened, so this holds from
+   * the first read; one that cannot read the withdrawal's gate, or gets no
+   * answer for its claim, leaves it as it was.
    */
   needsUnlock: boolean;
   createdTime: Date | undefined;
@@ -449,6 +452,14 @@ export interface PaymentError extends Error {
   scriptReused?: boolean;
   /** The bridge's post gate needs a token and none is kept: {@link Withdrawals.unlock} first. Nothing was spent. */
   noTokens?: boolean;
+  /**
+   * The bridge would not take the withdrawal tokens offered: two in one
+   * call, or the last one kept. Nothing was spent. A bridge refuses a spent
+   * token and one it will not take for another cause (a proxy, a rate
+   * limit) alike, so these are set apart, not counted as spent, and
+   * {@link Withdrawals.unlock} with the post offers them again.
+   */
+  tokenRefused?: boolean;
   /**
    * A Lightning payment of this amount to this destination was asked before
    * and its outcome never heard, under another fee or other address details
@@ -863,10 +874,12 @@ export interface Withdrawals {
   get(id: string): Promise<Withdrawal | undefined>;
   /**
    * Ask the bridge where every withdrawal stands and send it the claims it
-   * does not hold, one refused for its token with the next kept token. The
-   * background sync does so by itself: every 20 s while a withdrawal is
-   * unclaimed or acknowledged, every 5 minutes for an expired or rejected
-   * one. Returns every withdrawal.
+   * does not hold, one refused for its token with the next kept token: one
+   * token a check for each withdrawal, so a bridge that refuses whatever it
+   * is offered does not use them all up at once. The background sync does
+   * so by itself: every 20 s while a withdrawal is unclaimed or
+   * acknowledged, every 5 minutes for an expired or rejected one. Returns
+   * every withdrawal.
    */
   check(): Promise<Withdrawal[]>;
 }
@@ -990,8 +1003,11 @@ interface Gate {
  * are those used; `reserved`, those of them taken for a withdrawal whose
  * outcome was not written back here (the page or process ended meanwhile),
  * which the wallet's own record of the tokens its withdrawals were given
- * then settles. They are kept here and not in the keyfile because the post
- * gives the same tokens again: the wallet app does the same.
+ * then settles. `refused`, not spent, are those the bridge would not take
+ * and the wallet did not record: set apart until the post's tokens are
+ * claimed again, since a refusal can have causes besides a spent token.
+ * They are kept here and not in the keyfile because the post gives the
+ * same tokens again: the wallet app does the same.
  *
  * `pending`: for each Lightning payment asked without an intent and not yet
  * heard of, digests of what it pays (`key`) and under which fee and details
@@ -1000,7 +1016,16 @@ interface Gate {
  */
 interface Kept {
   owner: string;
-  gates: { issuer: string; epoch: string; key: string; post: string; tokens: string[]; spent: string[]; reserved: string[] }[];
+  gates: {
+    issuer: string;
+    epoch: string;
+    key: string;
+    post: string;
+    tokens: string[];
+    spent: string[];
+    reserved: string[];
+    refused: string[];
+  }[];
   pending: { key: string; details: string; intent: string }[];
 }
 
@@ -1018,7 +1043,12 @@ const OPEN_LIGHTNING = ["recorded", "sending", "refunding", "lost", "kept"];
 // The most of a bridge's status the module reads; a longer one it refuses.
 const MAX_BRIDGE_STATUS_BYTES = 64 * 1024;
 
-function keptGate(kept: Kept, gate: Gate) {
+// How long a token whose withdrawal ended without an outcome stays reserved
+// while the wallet does not record it: the module had finished with it when
+// the call returned, so this is only a margin.
+const IN_DOUBT_MS = 10 * 60_000;
+
+function keptGate(kept: Kept, gate: Pick<Gate, "issuer" | "epoch" | "key">) {
   return kept.gates.find((g) => g.issuer === gate.issuer && g.epoch === gate.epoch && g.key === gate.key);
 }
 
@@ -1455,10 +1485,11 @@ export class Wallet {
   #collect: string[] = [];
   #addresses = new Set<string>();
   #claims = new Map<string, Promise<GiftClaim>>();
-  // The withdrawals whose claim the last check found refused for its token, with no kept token left to try.
+  // The withdrawals whose claim a check found refused for its token, with no
+  // kept token left to try, until a check or an unlock says otherwise.
   #needTokens = new Set<string>();
-  // Tokens taken here whose withdrawal ended without the wallet saying what it made.
-  #inDoubt = new Set<string>();
+  // Tokens taken here whose withdrawal ended without the wallet saying what it made, and since when (ms).
+  #inDoubt = new Map<string, number>();
   // When the bridges, and the payout service, were last asked (ms); 0: ask with the next sync round.
   #withdrawalsChecked = 0;
   #lightningChecked = 0;
@@ -1645,10 +1676,13 @@ export class Wallet {
         if (!gate) throw refused("no_gate", new Error("this bridge asks for no post"));
         const kept = this.#kept(raw);
         const had = keptGate(kept, gate);
-        // The same post gives the same tokens, so what is known of them stays;
-        // a gate may issue another batch size within its epoch. Another gate's
-        // record stays while it has a token to give or one in doubt: a
-        // withdrawal waiting at an earlier bridge is finished with those.
+        // The same post gives the same tokens, so what is known of them stays,
+        // but those the bridge refused are offered again: the refusal may have
+        // had another cause than a spent token, and a token the wallet used is
+        // found spent by its record. A gate may issue another batch size within
+        // its epoch. Another gate's record stays while it has a token to give
+        // or one in doubt: a withdrawal waiting at an earlier bridge is
+        // finished with those.
         kept.gates = kept.gates.filter((g) => g !== had && (g.reserved.length || g.tokens.some((t) => !g.spent.includes(t))));
         kept.gates.push({
           issuer: gate.issuer,
@@ -1658,10 +1692,12 @@ export class Wallet {
           tokens: [...new Set([...tokens, ...(had?.tokens ?? [])])],
           spent: had?.spent ?? [],
           reserved: had?.reserved ?? [],
+          refused: [],
         });
         this.#keep(kept);
         // A claim that waits for a token is made with the next sync round.
         this.#withdrawalsChecked = 0;
+        if (options.withdrawalId !== undefined) this.#needTokens.delete(String(payment));
         return { tokensLeft: this.#settleTokens(raw, gate) };
       }),
     getGate: (withdrawalId) => this.#call(async (raw) => this.#gate(raw, await raw.bridge_status(paymentId(withdrawalId)))),
@@ -1728,7 +1764,11 @@ export class Wallet {
     const owner: string = raw.identity();
     try {
       const kept = JSON.parse(this.#sdk.storage.getItem(keptKey(this.#sdk.name)) ?? "null");
-      if (kept?.owner === owner && Array.isArray(kept.gates) && Array.isArray(kept.pending)) return kept;
+      if (kept?.owner === owner && Array.isArray(kept.gates) && Array.isArray(kept.pending)) {
+        // Kept before tokens were set apart as refused.
+        for (const g of kept.gates) g.refused ??= [];
+        return kept;
+      }
     } catch {}
     return { owner, gates: [], pending: [] };
   }
@@ -1739,28 +1779,40 @@ export class Wallet {
 
   // Bring the tokens kept for `gate` in line with the wallet's own record of
   // the tokens its withdrawals were given, which a restore brings back. One
-  // the wallet used is used here. One still reserved that the wallet knows
-  // nothing of was taken for a withdrawal that made no coin, and is unused
-  // again: this runs in the wallet's turn, where no withdrawal of this page
-  // is under way, and no other page or process has the wallet open. One
-  // whose withdrawal ended here without an outcome stays reserved until the
-  // wallet is opened again, when its record is the stored one. Returns how
-  // many are unused.
-  #settleTokens(raw: Raw, gate: Gate): number {
+  // the wallet used is used here, refused or not. One still reserved that the
+  // wallet knows nothing of was taken for a withdrawal that made no coin, and
+  // is unused again: this runs in the wallet's turn, where no withdrawal of
+  // this page is under way, and no other page or process has the wallet
+  // open. One whose withdrawal ended here without an outcome stays reserved
+  // while the wallet does not record it, for IN_DOUBT_MS, and is then unused
+  // again too. Returns how many are left to offer: neither spent nor refused.
+  #settleTokens(raw: Raw, gate: Pick<Gate, "issuer" | "epoch" | "key">): number {
     const kept = this.#kept(raw);
     const record = keptGate(kept, gate);
     if (!record) return 0;
     const used = record.tokens.filter((token) => raw.withdrawal_token_used(token));
-    const reserved = record.reserved.filter((token) => this.#inDoubt.has(token) && !used.includes(token));
+    for (const [token, since] of this.#inDoubt) {
+      if (used.includes(token) || Date.now() - since >= IN_DOUBT_MS) this.#inDoubt.delete(token);
+    }
+    const reserved = record.reserved.filter((token) => this.#inDoubt.has(token));
     const spent = record.tokens.filter(
       (token) => used.includes(token) || reserved.includes(token) || (record.spent.includes(token) && !record.reserved.includes(token)),
     );
-    if (reserved.length !== record.reserved.length || spent.length !== record.spent.length) {
+    const refused = record.refused.filter((token) => !spent.includes(token));
+    if (reserved.length !== record.reserved.length || spent.length !== record.spent.length || refused.length !== record.refused.length) {
       record.spent = spent;
       record.reserved = reserved;
+      record.refused = refused;
       this.#keep(kept);
     }
-    return record.tokens.length - spent.length;
+    return record.tokens.length - spent.length - refused.length;
+  }
+
+  // Settle every gate's tokens while one taken here is in doubt, so that it
+  // is not held back for longer than the wallet's record leaves it in doubt.
+  #settleInDoubt(raw: Raw): void {
+    if (!this.#inDoubt.size) return;
+    for (const gate of this.#kept(raw).gates) this.#settleTokens(raw, gate);
   }
 
   // Hand out the next unused token kept for `gate`, or null. It counts as
@@ -1771,7 +1823,7 @@ export class Wallet {
   #takeToken(raw: Raw, gate: Gate): string | null {
     const kept = this.#kept(raw);
     const record = keptGate(kept, gate);
-    const token = record?.tokens.find((t) => !record.spent.includes(t));
+    const token = record?.tokens.find((t) => !record.spent.includes(t) && !record.refused.includes(t));
     if (!record || !token) return null;
     record.spent.push(token);
     record.reserved.push(token);
@@ -1779,14 +1831,15 @@ export class Wallet {
     return token;
   }
 
-  // What became of a token taken: `used`, it went with a withdrawal or the
-  // bridge will not take it; not `used`, it went nowhere and is unused
+  // What became of a token taken: `used`, it went with a withdrawal;
+  // `refused`, the bridge would not take it and the wallet did not record it,
+  // so it is set apart, not spent; not `used`, it went nowhere and is unused
   // again; null, that cannot be said, and it stays reserved. The record is
   // bookkeeping, so a write that fails is passed over: the token then stays
   // reserved too, for `#settleTokens` to settle from the wallet's record.
-  #returnToken(raw: Raw, gate: Gate, token: string, used: boolean | null): void {
+  #returnToken(raw: Raw, gate: Gate, token: string, used: boolean | "refused" | null): void {
     if (used === null) {
-      this.#inDoubt.add(token);
+      this.#inDoubt.set(token, Date.now());
       return;
     }
     try {
@@ -1794,7 +1847,8 @@ export class Wallet {
       const record = keptGate(kept, gate);
       if (!record) return;
       record.reserved = record.reserved.filter((t) => t !== token);
-      if (!used) record.spent = record.spent.filter((t) => t !== token);
+      if (used !== true) record.spent = record.spent.filter((t) => t !== token);
+      if (used === "refused" && !record.refused.includes(token)) record.refused.push(token);
       this.#keep(kept);
     } catch {}
   }
@@ -1835,48 +1889,68 @@ export class Wallet {
   }
 
   // Ask the bridges about every withdrawal and make the claims they do not
-  // hold, then hand kept tokens to each claim its bridge refused for its
+  // hold, then hand a kept token to each claim its bridge refused for its
   // own. A token is of one bridge's gate, and a withdrawal's claim goes to
   // the bridge it was made for, so each is offered only tokens kept for that
   // bridge's gate, to that withdrawal alone; a bridge that cannot be asked
   // is passed over. The wallet keeps a token it gives a withdrawal with that
   // withdrawal whatever the bridge answers, so the token is taken before it
-  // is offered and given back only if the wallet did not give it. One the
-  // bridge refuses as spent is passed over for the next, which is how a
-  // restored wallet, its post claimed again, finds an unspent one.
-  async #checkWithdrawals(): Promise<Withdrawal[]> {
+  // is offered and given back only if the wallet did not give it. A bridge
+  // refuses with one status whatever the cause (a spent token, a proxy, a
+  // rate limit), so a withdrawal is offered one token a round: one refused
+  // is passed over for the next in the next round, which is how a restored
+  // wallet, its post claimed again, finds an unspent one, without a refusal
+  // for another cause using up every kept token at once.
+  //
+  // `needsUnlock` changes only on what a round says: set where the claim was
+  // refused for its token and no kept token was left to offer; cleared where
+  // a token was given, the bridge asks for none, or the claim is held or
+  // settled. A withdrawal whose gate could not be read, or whose claim got
+  // no answer, keeps what the last round said.
+  //
+  // `atOpen`: the round made when the wallet is opened, where a withdrawal
+  // is still open, for `needsUnlock` to be known before anything reads it.
+  async #checkWithdrawals(atOpen = false): Promise<Withdrawal[]> {
     const changed: Withdrawal[] = [];
     const all = await this.#call(async (raw) => {
+      if (atOpen && !(raw.withdrawal_states() as { state: string }[]).some((w) => w.state !== "payout_recorded")) return [];
       const before = this.#withdrawalsOf(raw);
       this.#withdrawalsChecked = Date.now();
-      let views: { id: number; needs_token: boolean; token_tried: boolean }[] = await raw.withdrawals(undefined, undefined);
-      // Those whose kept tokens were tried: with none taken, they need a post.
-      const tried = new Set<number>();
+      this.#settleInDoubt(raw);
+      let views: { id: number; state: string; needs_token: boolean; token_tried: boolean }[] = await raw.withdrawals(undefined, undefined);
+      const says = new Map<number, boolean>();
       for (const { id } of views.filter((w) => w.needs_token)) {
-        let gate: Gate | null = null;
+        let gate: Gate | null;
         try {
           gate = (await raw.bridge_status(BigInt(id))).gate;
-        } catch {}
-        if (!gate) continue;
-        tried.add(id);
-        this.#settleTokens(raw, gate);
-        for (;;) {
-          const token = this.#takeToken(raw, gate);
-          if (!token) break;
-          // Whether the wallet gave the token to the withdrawal; not known if the call fails.
-          let given: boolean | null = null;
-          let now: (typeof views)[number] | undefined;
-          try {
-            views = await raw.withdrawals(token, BigInt(id));
-            now = views.find((w) => w.id === id);
-            given = now?.token_tried === true;
-          } finally {
-            this.#returnToken(raw, gate, token, given);
-          }
-          if (!given || !now?.needs_token) break;
+        } catch {
+          continue;
         }
+        if (!gate) {
+          says.set(id, false);
+          continue;
+        }
+        this.#settleTokens(raw, gate);
+        const token = this.#takeToken(raw, gate);
+        if (!token) {
+          says.set(id, true);
+          continue;
+        }
+        // Whether the wallet gave the token to the withdrawal; not known if the call fails.
+        let given: boolean | null = null;
+        try {
+          views = await raw.withdrawals(token, BigInt(id));
+          given = views.find((w) => w.id === id)?.token_tried === true;
+        } finally {
+          this.#returnToken(raw, gate, token, given);
+        }
+        if (given) says.set(id, false);
       }
-      this.#needTokens = new Set(views.filter((w) => w.needs_token && tried.has(w.id)).map((w) => String(w.id)));
+      for (const w of views) {
+        const needs = w.state === "acknowledged" || w.state === "payout_recorded" ? false : says.get(w.id);
+        if (needs === true) this.#needTokens.add(String(w.id));
+        else if (needs === false) this.#needTokens.delete(String(w.id));
+      }
       const after = this.#withdrawalsOf(raw);
       for (const w of after) {
         const was = before.find((b) => b.id === w.id);
@@ -2017,6 +2091,14 @@ export class Wallet {
       if (this.#inCall) this.#raised.push(event);
       else this.#pass(event);
     });
+    // Whether a withdrawal waits for a post is known only by asking its
+    // bridge: asked in the wallet's first turn, so that every later call,
+    // with the sync off too, reads what the bridge said.
+    if (sdk.network.withdraw) {
+      this.#checkWithdrawals(true).catch((error) => {
+        if (this.#release) this.#emit({ type: "sync_error", step: "withdrawals", error });
+      });
+    }
   }
 
   #call<T>(fn: (raw: Raw) => T | Promise<T>): Promise<T> {
@@ -2172,7 +2254,8 @@ export class Wallet {
    * sends its claim until the bridge holds it, and follows it. At a bridge
    * with a post gate it goes out with the next token kept
    * ({@link Withdrawals.unlock}): one the bridge will not take, which the
-   * module asks before it makes any coin, is passed over for the next.
+   * module asks before it makes any coin, is passed over for the next, and
+   * a second one refused ends the call (`tokenRefused`).
    *
    * An address this wallet already withdrew to is refused (`scriptReused`)
    * unless `reuseAddress` is given: payouts are public on Bitcoin, and two
@@ -2187,19 +2270,34 @@ export class Wallet {
           outcome = "unknown";
           return raw.withdraw(to.trim(), value, token, 0, options.reuseAddress === true);
         };
-        // With the next kept token the bridge will take, at a bridge with a post gate.
+        // With the next kept token the bridge will take, at a bridge with a
+        // post gate. The bridge answers a token it will not take with one
+        // status whatever the cause (a spent token, a proxy, a rate limit),
+        // so one refused token is passed over for the next and a second is
+        // said, not the next tried: a refusal for another cause would use up
+        // every kept token in one call. A refused token the wallet did not
+        // record is set apart, for `unlock` with its post to offer again.
         const withToken = async (gate: Gate): Promise<{ id: number }> => {
           this.#settleTokens(raw, gate);
+          let refusal: any = null;
+          const refusedTokens = () =>
+            Object.assign(
+              new Error(
+                `the bridge would not take the withdrawal tokens ${refusal ? `offered (${refusal.message})` : "kept for it"}. It refuses a spent token and one it will not take for another cause alike, so refused tokens are set apart: unlock withdrawals with the post again to offer them anew`,
+              ),
+              { paymentOutcome: "not-made", tokenRefused: true, ...(refusal ? { cause: refusal } : {}) },
+            );
           for (;;) {
             outcome = "not-made";
             const token = this.#takeToken(raw, gate);
             if (!token) {
+              if (refusal || keptGate(this.#kept(raw), gate)?.refused.length) throw refusedTokens();
               throw Object.assign(new Error("no withdrawal token is kept for this bridge: unlock withdrawals with a post first"), {
                 noTokens: true,
               });
             }
-            // Whether the token is used now; null while that cannot be said, which leaves it reserved.
-            let used: boolean | null = true;
+            // What became of the token, as `#returnToken` takes it; null while that cannot be said, which leaves it reserved.
+            let used: boolean | "refused" | null = true;
             try {
               return await make(token);
             } catch (e: any) {
@@ -2207,15 +2305,20 @@ export class Wallet {
               const passedOver = did === "not-made" && e.tokenRefused === true;
               if (did === "unknown") {
                 used = null;
-              } else if (did === "not-made" && !passedOver) {
-                // Nothing was made: the token is given back if the wallet knows of no withdrawal with it.
+              } else if (did === "not-made") {
+                // Nothing was made: the token is given back, or set apart if refused, when the wallet knows of no withdrawal with it.
                 try {
-                  used = raw.withdrawal_token_used(token);
+                  used = raw.withdrawal_token_used(token) ? true : passedOver ? "refused" : false;
                 } catch {
                   used = null;
                 }
               }
               if (!passedOver) throw e;
+              if (refusal) {
+                refusal = e;
+                throw refusedTokens();
+              }
+              refusal = e;
             } finally {
               this.#returnToken(raw, gate, token, used);
             }
