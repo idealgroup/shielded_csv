@@ -3996,10 +3996,14 @@ impl GlassWallet {
 
     /// Every withdrawal, oldest first, after asking the bridge where each
     /// claim stands and making any claim not yet with it: `[{ id, bridge,
-    /// script, amount, claimed, state, reason?, needs_token, token_tried
-    /// }]`, `bridge` the address of the bridge it was made for, where its
-    /// claim goes, and `state` one of `unclaimed`, `acknowledged`,
-    /// `payout_recorded`, `expired`, `rejected`.
+    /// script, amount, claimed, state, reason?, needs_token, token_tried,
+    /// held }]`, `bridge` the address of the bridge it was made for, where
+    /// its claim goes, and `state` one of `unclaimed`, `acknowledged`,
+    /// `payout_recorded`, `expired`, `rejected`. `held`: its bridge said in
+    /// this call that it holds a record of the claim, by its last answer:
+    /// acknowledging a claim made here, or, for one not claimed here, finding
+    /// it held when asked. A record is not a promise to pay: an expired or
+    /// rejected claim's is held too.
     ///
     /// `token`, hex, is offered to the withdrawal `payment` names alone, and
     /// only if that bridge refuses its claim for its own token: a token is
@@ -4026,6 +4030,8 @@ impl GlassWallet {
             needs_token: bool,
             /// This call's spare token was given to this withdrawal.
             token_tried: bool,
+            /// Its bridge said in this call that it holds the claim.
+            held: bool,
         }
         let mut token = token.map(hex::decode).transpose().map_err(error)?;
         if token.is_some() && payment.is_none() {
@@ -4043,8 +4049,15 @@ impl GlassWallet {
         // bridge failed to answer is not named unheld, and is not claimed
         // again here. One that fails before asking any bridge (the wallet
         // or its storage) names none, and the claims are made as before.
-        let unheld = match service.borrow_mut().poll_withdrawals().await {
-            Ok((unheld, _)) => unheld,
+        // The claims their bridge answered that it holds are `held`, each
+        // by its own answer: a bridge that failed to answer leaves only its
+        // own claims out.
+        let mut held = std::collections::HashSet::new();
+        let unheld = match service.borrow_mut().poll_withdrawals_held().await {
+            Ok((unheld, found, _)) => {
+                held.extend(found);
+                unheld
+            }
             Err(_) => Vec::new(),
         };
         let open = service.borrow().withdrawals_to_claim(&unheld);
@@ -4076,6 +4089,14 @@ impl GlassWallet {
             if token_refused(&result) {
                 refused.insert(payment);
             }
+            // A claim made here is the bridge's latest word on it,
+            // replacing what the poll found: a record of an expired or
+            // rejected claim is held, and its claim made again may be refused.
+            if result.is_ok() {
+                held.insert(payment);
+            } else {
+                held.remove(&payment);
+            }
         }
         let service = service.borrow();
         let views: Vec<View> = service
@@ -4101,6 +4122,7 @@ impl GlassWallet {
                     reason,
                     needs_token: refused.contains(&w.payment),
                     token_tried: tried == Some(w.payment),
+                    held: held.contains(&w.payment),
                 }
             })
             .collect();

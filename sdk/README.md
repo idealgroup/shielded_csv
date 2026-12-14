@@ -302,12 +302,13 @@ on X earns one batch per campaign, for one wallet.
   all, `withdraw` throws with `noTokens`.
 - A withdrawal whose claim the bridge refuses for its token is given one
   kept token by each round of the sync, so a bridge that refuses whatever
-  it is offered does not use them all up at once. With none left it waits,
-  costing nothing, with `needsUnlock` set: `unlock(post, { withdrawalId })`
-  clears it and finishes the withdrawal. The bridges are asked once when
-  the wallet is opened, with the sync off too, so `needsUnlock` holds from
-  the first read; a round that cannot reach a withdrawal's bridge leaves it
-  as it was.
+  it is offered does not use them all up at once. With none left, or the
+  one offered refused too, it waits, costing nothing, with `needsUnlock`
+  set: `unlock(post, { withdrawalId })` clears it and finishes the
+  withdrawal, and so does a bridge that says it holds the claim. The bridges
+  are asked once when the wallet is opened, with the sync off too, so
+  `needsUnlock` holds from the first read; a round that gets no answer from
+  a withdrawal's bridge leaves it as it was.
 
 **Not twice.** A failed `withdraw` says whether the money moved
 (`paymentOutcome`), and one that failed after it did names its transfer

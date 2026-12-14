@@ -17709,11 +17709,15 @@ async fn a_claim_the_bridge_no_longer_holds_is_handed_over_again() {
     assert!(withdrawn.acknowledged.is_some());
     assert_eq!(claims.load(Ordering::SeqCst), 1);
 
-    // Held: the claim stands.
+    // Held: the claim stands, and is named held.
     let (unheld, polled) = alice.poll_withdrawals().await.unwrap();
     polled.unwrap();
     assert!(unheld.is_empty());
     assert!(alice.withdrawals_to_claim(&unheld).is_empty());
+    let (unheld, held, polled) = alice.poll_withdrawals_held().await.unwrap();
+    polled.unwrap();
+    assert!(unheld.is_empty());
+    assert_eq!(held, vec![withdrawn.id]);
 
     // The bridge's answer fails: nothing is learnt, and nothing sent again.
     mode.store(DOWN, Ordering::SeqCst);
@@ -17721,11 +17725,15 @@ async fn a_claim_the_bridge_no_longer_holds_is_handed_over_again() {
     assert!(polled.is_err());
     assert!(unheld.is_empty());
     assert!(alice.withdrawals_to_claim(&unheld).is_empty());
+    let (unheld, held, polled) = alice.poll_withdrawals_held().await.unwrap();
+    assert!(polled.is_err());
+    assert!(unheld.is_empty() && held.is_empty());
 
     // Lost: the acknowledgement is kept, and the claim handed over again.
     mode.store(UNHELD, Ordering::SeqCst);
-    let (unheld, polled) = alice.poll_withdrawals().await.unwrap();
+    let (unheld, held, polled) = alice.poll_withdrawals_held().await.unwrap();
     polled.unwrap();
+    assert!(held.is_empty());
     assert_eq!(unheld, vec![withdrawn.id]);
     assert_eq!(alice.withdrawals()[0].state_name(), "acknowledged");
     let open = alice.withdrawals_to_claim(&unheld);

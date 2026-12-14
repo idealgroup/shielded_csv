@@ -177,11 +177,13 @@ export interface Withdrawal {
   reason: string | undefined;
   /**
    * The bridge refused the claim for its token, and a
-   * {@link Withdrawals.check} found no kept token to offer instead:
-   * {@link Withdrawals.unlock} with this withdrawal's id finishes it, and
-   * clears this. A check runs when the wallet is opened, so this holds from
-   * the first read; one that cannot read the withdrawal's gate, or gets no
-   * answer for its claim, leaves it as it was.
+   * {@link Withdrawals.check} found no kept token to offer instead, or the
+   * one it offered was refused too: {@link Withdrawals.unlock} with this
+   * withdrawal's id finishes it, and clears this, as does a check whose
+   * bridge says it holds the claim. A check runs when the wallet is opened,
+   * so this holds from the first read; one that cannot read the
+   * withdrawal's gate, or gets no answer from its bridge, leaves it as it
+   * was.
    */
   needsUnlock: boolean;
   createdTime: Date | undefined;
@@ -1952,11 +1954,15 @@ export class Wallet {
   // wallet, its post claimed again, finds an unspent one, without a refusal
   // for another cause using up every kept token at once.
   //
-  // `needsUnlock` changes only on what a round says: set where the claim was
-  // refused for its token and no kept token was left to offer; cleared where
-  // a token was given, the bridge asks for none, or the claim is held or
-  // settled. A withdrawal whose gate could not be read, or whose claim got
-  // no answer, keeps what the last round said.
+  // `needsUnlock` changes only on what a bridge said this round: set where
+  // the claim was refused for its token and no kept token was left to
+  // offer, or the token offered was refused too; cleared where the bridge
+  // said it holds the claim (`held`: it acknowledged it, or found it held
+  // when asked), asks for no token, or recorded the payout. A withdrawal
+  // whose gate could not be read, or whose claim or poll got no answer,
+  // keeps what the last round said: an acknowledgement kept from before is
+  // no answer, since the module claims again one its bridge no longer
+  // holds, and that claim can be refused for its token.
   //
   // `atOpen`: the round made when the wallet is opened, where a withdrawal
   // is still open, for `needsUnlock` to be known before anything reads it.
@@ -1967,7 +1973,17 @@ export class Wallet {
       const before = this.#withdrawalsOf(raw);
       this.#withdrawalsChecked = Date.now();
       this.#settleInDoubt(raw);
-      let views: { id: number; state: string; needs_token: boolean; token_tried: boolean }[] = await raw.withdrawals(undefined, undefined);
+      type View = { id: number; state: string; needs_token: boolean; token_tried: boolean; held: boolean };
+      let views: View[] = await raw.withdrawals(undefined, undefined);
+      // The withdrawals whose bridge said this round that it holds the claim, as last said.
+      const held = new Set<number>();
+      const heard = (views: View[]) => {
+        for (const w of views) {
+          if (w.held) held.add(w.id);
+          else if (w.needs_token) held.delete(w.id);
+        }
+      };
+      heard(views);
       const says = new Map<number, boolean>();
       for (const { id } of views.filter((w) => w.needs_token)) {
         let gate: Gate | null;
@@ -1988,16 +2004,23 @@ export class Wallet {
         }
         // Whether the wallet gave the token to the withdrawal; not known if the call fails.
         let given: boolean | null = null;
+        let view: View | undefined;
         try {
           views = await raw.withdrawals(token, BigInt(id));
-          given = views.find((w) => w.id === id)?.token_tried === true;
+          heard(views);
+          view = views.find((w) => w.id === id);
+          given = view?.token_tried === true;
         } finally {
           this.#returnToken(raw, gate, token, given);
         }
-        if (given) says.set(id, false);
+        // The token given was refused too: it waits for a post until a round finds another taken.
+        if (given && view?.needs_token) says.set(id, true);
       }
       for (const w of views) {
-        const needs = w.state === "acknowledged" || w.state === "payout_recorded" ? false : says.get(w.id);
+        let needs = says.get(w.id);
+        // A refusal this round (no token left, or the one offered refused)
+        // stands over an earlier `held`: a record held is no promise to pay.
+        if (w.state === "payout_recorded" || (held.has(w.id) && needs !== true)) needs = false;
         if (needs === true) this.#needTokens.add(String(w.id));
         else if (needs === false) this.#needTokens.delete(String(w.id));
       }
