@@ -5,9 +5,12 @@ export * from "./index.js";
 export interface NodeWalletOptions extends Omit<WalletOptions, "storage" | "module"> {
   /**
    * The wallets' directory: their keyfiles (`storage.json`, the seeds
-   * included) and a copy of the wallet module. Created if missing. Keep it
-   * private and backed up; one process may use it at a time, and a process
-   * uses one directory. `name` tells the wallets in it apart.
+   * included) and the pinned builds of the wallet module already checked.
+   * Created if missing; refused unless it belongs to this process's user
+   * and no one else may write in it. Keep it private and backed up. While
+   * a wallet of it is open (or a static call runs) no other process may
+   * use it, and a process uses one directory. `name` tells the wallets in
+   * it apart.
    */
   dir: string;
   /**
@@ -15,9 +18,13 @@ export interface NodeWalletOptions extends Omit<WalletOptions, "storage" | "modu
    * the files it names (the default host if omitted), or a local copy of
    * that directory.
    *
-   * From a URL the module is fetched at every start, so the server runs
-   * whatever that host serves then, unless `moduleHash` names the build to
-   * run; a directory you copied is checked against it the same way.
+   * The module runs on the server with all of its rights. So a URL of
+   * another machine needs `moduleHash`, which names the build to run, and
+   * plain `http:` is refused but to this machine (`localhost`,
+   * `127.0.0.0/8`, `[::1]`). A pinned build is kept in `dir` once checked,
+   * and later starts run it from there, checked again, without the host.
+   * A local directory or a URL of this machine runs what it holds at each
+   * start, unless `moduleHash` is given.
    */
   source?: string;
 }
@@ -30,7 +37,8 @@ export interface NodeWalletOptions extends Omit<WalletOptions, "storage" | "modu
  * ```js
  * import { ShieldedWallet } from "shielded-csv-wallet-sdk/node";
  *
- * const { wallet, mnemonic } = await ShieldedWallet.initialize({ options: { dir: "./wallet" } });
+ * const moduleHash = "…"; // ShieldedWallet.getModuleHash() of a build you trust
+ * const { wallet, mnemonic } = await ShieldedWallet.initialize({ options: { dir: "./wallet", moduleHash } });
  * const { invoice } = await wallet.createInvoice({ amountSats: 5, memo: "Order 17" });
  * await wallet.waitForInvoice(invoice.encodedInvoice);
  * ```
@@ -39,11 +47,26 @@ export type ShieldedWallet = Wallet;
 export declare const ShieldedWallet: {
   /** The hash of the build `options.source` serves now, for `options.moduleHash`. */
   getModuleHash(options?: { source?: string }): Promise<string>;
+  /**
+   * As in the browser entry. Throws `WalletInUseError` also when another
+   * process has a wallet of the directory open. The directory is held until
+   * the last of this process's wallets in it is cleaned up.
+   */
   initialize(params: {
     mnemonicOrSeed?: string;
+    replace?: boolean;
+    create?: boolean;
     options: NodeWalletOptions;
   }): Promise<{ wallet: Wallet; mnemonic: string | undefined }>;
   exists(options: NodeWalletOptions): Promise<boolean>;
   remove(options: NodeWalletOptions): Promise<void>;
-  importKeyfile(keyfile: Uint8Array, options: NodeWalletOptions): Promise<void>;
+  importKeyfile(keyfile: Uint8Array, options: NodeWalletOptions, extra?: { replace?: boolean }): Promise<void>;
+};
+
+/** @internal For the tests: a directory's storage, over its `storage.json`. */
+export declare function _storage(file: string): {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+  reload(): void;
 };

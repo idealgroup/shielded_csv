@@ -55,33 +55,48 @@ pays out.
 ```js
 import { ShieldedWallet } from "shielded-csv-wallet-sdk/node";
 
-const { wallet, mnemonic } = await ShieldedWallet.initialize({ options: { dir: "./wallet" } });
+const moduleHash = "326f4412b0d5fd91…"; // the build you run: see Pinning the module
+const { wallet, mnemonic } = await ShieldedWallet.initialize({ options: { dir: "./wallet", moduleHash } });
 const { invoice } = await wallet.createInvoice({ amountSats: 5, memo: "Order 17" });
 sendToCustomer(wallet.getPayLink(invoice.encodedInvoice));
 await wallet.waitForInvoice(invoice.encodedInvoice);
 ```
 
 The same class, with the wallet kept in a directory.
-[`examples/server.mjs`](examples/server.mjs) runs as is
-(`node examples/server.mjs ./wallet`). Needs Node.js 22 or newer.
+[`examples/server.mjs`](examples/server.mjs) runs with a pin
+(`WALLET_MODULE_HASH=<hash> node examples/server.mjs ./wallet`) or with a
+local copy of the module (`WALLET_MODULE_DIR=<directory>`). Needs Node.js 22
+or newer.
 
 - **The directory is the wallet.** `dir` holds the keyfile, seed included,
   and the withdrawal tokens a post earned (`storage.json`, readable by its
-  owner only), of every wallet kept in it (see Several wallets). Keep it
-  private and backed up.
-  One process uses it at a time: a second is refused at start, and every
-  save checks that no other process wrote since, so one that got in anyway
-  (another container on the same volume) cannot save over the first.
-- **It runs the host's code.** With a URL as `source` (the default), the
-  wallet module is fetched at every start and run on your server. To fix
-  what runs, pass `moduleHash` (see Pinning the module); a copy of the
-  manifest and the two files it names, in a directory passed as `source`,
-  is checked against it the same way.
+  owner only), of every wallet kept in it (see Several wallets). It must belong to the server's user and be
+  writable by no one else, or it is refused. Keep it private, and back up
+  `storage.json`; `lock` and `module/` beside it are not part of the wallet.
+- **One process at a time.** While a wallet of the directory is open, no
+  other process may use it: a second is refused with `WalletInUseError`,
+  and gets in once the first has called `cleanup()` on all its wallets.
+  Every save checks, under a lock file, that no other process wrote since,
+  so one that got in anyway (another container on the same volume) is
+  refused its saves instead of saving over the first. A save writes the
+  whole file, or fails and leaves the old one.
+- **It runs the module with your server's rights.** A `source` on another
+  machine, the default included, therefore needs `moduleHash` (see Pinning
+  the module), and plain `http:` is refused except to this machine
+  (`localhost`, `127.0.0.0/8`, `[::1]`). A local directory, or a URL on this
+  machine, needs no pin and runs what it holds at each start; given
+  `moduleHash`, it is checked the same way. A local directory has the
+  layout of the host's `/sdk/`: `manifest.json`, and the build's two files
+  in the directory its hash names (see Hosting).
 - **It needs a module with the storage option.** A wallet module without
   `GlassWallet.use_storage` is refused.
 - **One directory per process,** loaded from one `source` for one network: a
   call that names another directory, source or network is refused. Its
-  wallets are told apart by `name`.
+  wallets are told apart by `name`. `options.storage` and `options.module`
+  are refused: `dir` takes their place.
+- **`getPayLink` needs to know the wallet app.** By default it links to the
+  site the `source` belongs to; with a local directory as `source`, pass
+  `options.walletUrl`, or the link goes to the default host.
 
 ## Several wallets
 
@@ -434,7 +449,8 @@ what `withdrawals.check()` and `lightning.check()` do when they are due.
 - **One tab at a time per wallet.** A second `initialize` of the same wallet
   (the same `name`) throws `WalletInUseError` while it is open, here or in
   another tab. That needs a secure context (https or localhost), and
-  `initialize` refuses a page that is not one.
+  `initialize` refuses a page that is not one. In Node another process is
+  refused the whole directory while a wallet of it is open.
 - **In a page, the wallet is in `localStorage`** unless you pass
   `options.storage`: an object with `getItem`, `setItem` and `removeItem`
   whose `setItem` has stored the value by the time it returns. A page or
@@ -515,13 +531,17 @@ const { wallet } = await ShieldedWallet.initialize({ options: { moduleHash } });
 - A pinned app keeps running its build after the host moves to a new one,
   for as long as the source still has that build's directory. The host
   keeps a few earlier builds; to depend on none of that, serve a copy of
-  the directory yourself and name it as `source`.
+  the directory yourself and name it as `source`. In Node the checked
+  build is also kept in `dir` (`module/<hash>.js` and `.wasm`), and a
+  restart runs it from there, checked again, while the host is down or
+  after it dropped the build.
 - When the network changes its rules, an older build can no longer talk to
   it: a pinned app then needs the new build's hash. That is the price of the
   pin, and why it is not required.
 - The network description (which services to talk to, and the keys the
   wallet checks them against) still comes from the source's manifest. Pass
-  `options.network` to fix that as well.
+  `options.network` to fix that as well; in Node a pinned start with it
+  reads nothing from the source once the build is kept.
 - In a page the pinned module is imported from a `blob:` URL: a Content
   Security Policy must allow `blob:` in `script-src`.
 - A page is pinned in every call or in none. `exists`, `remove` and
