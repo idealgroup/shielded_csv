@@ -910,8 +910,9 @@ export interface Lightning {
   get(id: string): Promise<LightningPayment | undefined>;
   /**
    * Ask the payout service where the open payments stand. The background
-   * sync does so by itself every 15 s while one is open. Returns every
-   * payment.
+   * sync does so by itself every 15 s while one is open, without waiting
+   * for the answers. One check is asked at a time: a call while one is in
+   * flight is answered with it. Returns every payment.
    */
   check(): Promise<LightningPayment[]>;
   /**
@@ -1516,6 +1517,8 @@ export class Wallet {
   // When the bridges, and the payout service, were last asked (ms); 0: ask with the next sync round.
   #withdrawalsChecked = 0;
   #lightningChecked = 0;
+  // The Lightning status batch in flight (`#checkLightning`).
+  #lightningRun: Promise<LightningPayment[]> | null = null;
   // The intents of Lightning payments whose outcome was given to the caller
   // in this session. Their entries in storage stay until the sync finds the
   // payment settled, so that a process ended before the result reached the
@@ -2047,11 +2050,27 @@ export class Wallet {
 
   // Ask the payout service where the open Lightning payments stand and keep
   // what it says. The asking holds nothing of the wallet, so a slow service
-  // holds up no other call; its answers are kept in one short turn.
-  async #checkLightning(): Promise<LightningPayment[]> {
+  // holds up no other call; its answers are kept in one short turn. It is
+  // not raced against `#lookup`'s timer: the module bounds each lookup by
+  // itself and answers one that failed or timed out with its error, so one
+  // slow payout does not throw away the answers of the others. Such a
+  // batch can take minutes (each lookup bounded, a few at once), so one at
+  // most is asked at a time: a check asked meanwhile is answered with the
+  // batch in flight, and the sync round does not wait for it. After the
+  // wallet is closed nothing it found is kept: the turn that keeps it is
+  // refused.
+  #checkLightning(): Promise<LightningPayment[]> {
+    this.#lightningRun ??= this.#askLightning().finally(() => {
+      this.#lightningRun = null;
+    });
+    return this.#lightningRun;
+  }
+
+  async #askLightning(): Promise<LightningPayment[]> {
     const before: LightningView[] = await this.#call((raw) => raw.lightning_payments(false));
     this.#lightningChecked = Date.now();
-    const statuses = await this.#lookup((raw) => raw.lightning_statuses());
+    if (!this.#release) throw new Error("the wallet is closed");
+    const statuses = await this.#raw.lightning_statuses();
     const after: LightningView[] = await this.#call(async (raw) => {
       const after: LightningView[] = await raw.apply_lightning_statuses(statuses);
       this.#retireSettled(raw, after);
@@ -2848,8 +2867,14 @@ export class Wallet {
       this.#retireSettled(raw, payments);
       return payments.some((p) => OPEN_LIGHTNING.includes(p.state));
     };
+    // Started, not waited for: a batch of slow lookups holds up neither the
+    // backup nor the next round, and the round starts none while one is in
+    // flight. Its failure is said as the round's are.
     await follow("lightning", async () => {
-      if (Date.now() - this.#lightningChecked >= 15_000 && (await this.#call(open))) await this.#checkLightning();
+      if (this.#lightningRun || Date.now() - this.#lightningChecked < 15_000 || !(await this.#call(open))) return;
+      this.#checkLightning().catch((error) => {
+        if (this.#release) this.#emit({ type: "sync_error", step: "lightning", error });
+      });
     });
     await step("backup", (raw) => raw.back_up());
   }

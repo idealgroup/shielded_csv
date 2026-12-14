@@ -343,7 +343,7 @@ evidence that it paid.
 | `parseInvoice(invoice)` | `{ encodedInvoice, paymentHash, expiresAt, amountSats }`; throws for one that is invalid or about to expire. |
 | `lookupAddress(address)`, `payAddress({ address, amountSats, maxFeeSats, metadata?, intent? })` | A Lightning address (`name@domain`): what it takes, and paying it. |
 | `list()`, `get(id)` | The payments as last recorded. |
-| `check()` | Ask the service about the open ones now; the sync does it by itself. |
+| `check()` | Ask the service about the open ones now; the sync does it by itself. A check already in flight is joined, not asked twice. |
 | `forgetAttempt(intent)` | Give up an earlier attempt (`earlierIntent` on the error): one that paid nothing is cancelled, one made is only forgotten, so the same payment can be asked anew. |
 
 **Not twice.** An invoice can be paid once: a second payment of one comes
@@ -450,6 +450,9 @@ than losing money: while a published transaction awaits its block no new coin
 can be made, and nothing confirms or is delivered until you call `ratchet` and
 `deliver`. `wallet.sync()` is these same steps in the right order, followed by
 what `withdrawals.check()` and `lightning.check()` do when they are due.
+`sync()` starts the Lightning check without waiting for it, since a batch of
+slow lookups can take minutes; its failure comes as `sync:error
+(lightning)`.
 
 ## Rules that matter
 
