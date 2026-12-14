@@ -32,7 +32,7 @@ const NAME_CALLS = ["names_status", "resolve_handle", "forget_handle", "tips", "
 // `sharedValues` (its localStorage), `lock` (the Web Lock both take) and,
 // where the test has one, `sharedDb` (the keyfile store shared between
 // tabs; none: the browser has no IndexedDB).
-function harness({ stored = true, sharedValues = null, currentOwner = ownerA, courier = null, chosenCourier = null, previousNetwork = false, sharedDb = null, share = null, tabSession = null, restoredOwner = ownerB, driver = null, lock: sharedLock = null, names = null, nameAnswers = {}, blockStorageRemove = false, blockSession = false, failLocks = null } = {}) {
+function harness({ stored = true, sharedValues = null, currentOwner = ownerA, courier = null, chosenCourier = null, previousNetwork = false, sharedDb = null, share = null, tabSession = null, restoredOwner = ownerB, driver = null, lock: sharedLock = null, names = null, nameAnswers = {}, blockStorageRemove = false, blockSession = false, failLocks = null, blockLocalStorage = false } = {}) {
   const lock = sharedLock ?? { tail: Promise.resolve(), holding: false };
   // The files whose download was started (`downloadHandoff`), by name.
   const downloads = [];
@@ -422,6 +422,12 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       if (sharedDb.failAccess > 0) { sharedDb.failAccess -= 1; throw new DOMException("The operation is insecure", "SecurityError"); }
     };
     vm.runInContext("{ const db = indexedDB; const gate = __failAccess; Object.defineProperty(globalThis, 'indexedDB', { configurable: true, get() { gate(); return db; } }); }", context);
+  }
+  // `blockLocalStorage`: reaching for `localStorage` throws, as in a browser
+  // that blocks website storage.
+  if (blockLocalStorage) {
+    context.__blockStorage = () => { throw new DOMException("The operation is insecure.", "SecurityError"); };
+    vm.runInContext("{ const block = __blockStorage; Object.defineProperty(globalThis, 'localStorage', { configurable: true, get() { block(); } }); }", context);
   }
   vm.runInContext(code, context);
   return {
@@ -3614,6 +3620,13 @@ test("createWallet explains blocked browser storage when IndexedDB or Web Locks 
   await assert.rejects(
     blockedLocks.adapter.createWallet({ mint: false }),
     (error) => error.code === "WalletUnreconciled" && /Browser storage is blocked/.test(error.message),
+  );
+});
+
+test("client-wallet fails to load with a blocked-storage error where the browser blocks localStorage", () => {
+  assert.throws(
+    () => harness({ sharedDb: new Map(), stored: false, blockLocalStorage: true }),
+    (error) => error.name === "WalletStorageBlocked" && error.cause?.name === "SecurityError",
   );
 });
 

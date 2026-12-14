@@ -92,9 +92,12 @@
         } else if (typeof WebAssembly !== "object") {
             showWalletStartupError("This browser has WebAssembly turned off, and the wallet needs it. Safari’s Lockdown Mode turns it off. Turn Lockdown Mode off for this site, or open the wallet in another browser.");
         } else {
+            // Only a failure the app marks as blocked storage
+            // (`WalletStorageBlocked`, client-wallet.js) says so: a browser
+            // throws a SecurityError for other reasons too.
             import("{{js}}").catch(function (error) {
                 showWalletStartupError(
-                    error && error.name === "SecurityError"
+                    error && error.name === "WalletStorageBlocked"
                         ? STORAGE_BLOCKED_MESSAGE
                         : "Could not load the wallet. Reload to try again."
                 );

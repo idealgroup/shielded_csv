@@ -49,12 +49,23 @@ const network = JSON.parse(document.getElementById("network").textContent);
 // (`namesOrigin`): what a code or secret kept for later is bound to, and
 // sent only while it is this.
 const NAMES_ORIGIN = namesOrigin(network.names);
+// This page's localStorage. A browser that blocks website storage throws as
+// the page first reaches for it, and loading the app then fails with a
+// `WalletStorageBlocked` error: what index.html tells apart from any other
+// failure to load, a SecurityError from elsewhere included.
+const pageStorage = (() => {
+  try {
+    return localStorage;
+  } catch (error) {
+    throw Object.assign(new Error("Browser storage is blocked", { cause: error }), { name: "WalletStorageBlocked" });
+  }
+})();
 // Browser-only UI metadata belongs to the public wallet identity and the
 // protocol network identity (`activateMetadata`), so it survives a rotated
 // L1 validator key and never crosses to another network. Keyfiles and signed
 // payment state remain in their existing stores.
 const metadata = createWalletMetadata({
-  storage: localStorage,
+  storage: pageStorage,
   formerScopes: formerNetworkScopes(network),
   // A change for a wallet view (`view`) runs only in that wallet's turn,
   // after the lock has reconciled the keyfile (`bound`): another installed
@@ -76,7 +87,7 @@ const COURIER_KEY = "glass_courier";
 const COURIERS_KEY = "glass_couriers";
 const DEFAULT_COURIER = network.courier ?? null;
 const appData = createAppData({
-  metadata, storage: localStorage, gifts: createGivenGiftStore(localStorage),
+  metadata, storage: pageStorage, gifts: createGivenGiftStore(pageStorage),
   addressOf: (secret) => GlassWallet.gift_address(network, secret),
   courierOf: (request) => GlassWallet.parse_request(network, request).courier,
 });
@@ -194,7 +205,7 @@ let backups = false;
 // Why the last backup failed, until one succeeds; null when it did not.
 let backupFailure = null;
 const publicationRetries = createPublicationRetries({
-  storage: localStorage, network,
+  storage: pageStorage, network,
   changed: () => emitWalletEvent({ type: "publication_changed" }),
 });
 // The wallet's Web Lock (wallet-lock.js), shared by every tab.
@@ -211,7 +222,7 @@ const { serialized, bound, attempt, requireWallet, cycle, retryPublication, pay,
   giftSecret: () => GlassWallet.gift_secret(), viewOf,
 });
 const { pendingGifts, giftAddress, givenHere, locateGiven, giftStatus, claimGift } = createGiftClaims({
-  storage: localStorage, network, defaultCourier: DEFAULT_COURIER,
+  storage: pageStorage, network, defaultCourier: DEFAULT_COURIER,
   // A claim's crediting turn runs while it holds the gift's lock, which a
   // tab opening the same link waits for: it is urgent (wallet-lock.js).
   walletDriver: { bound: (view, fn) => bound(view, fn, { urgent: true }) }, ensureReady, glassWallet: GlassWallet,
