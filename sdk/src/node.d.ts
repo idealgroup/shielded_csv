@@ -4,13 +4,13 @@ export * from "./index.js";
 
 export interface NodeWalletOptions extends Omit<WalletOptions, "storage" | "module"> {
   /**
-   * The wallets' directory: their keyfiles (`storage.json`, the seeds
-   * included) and the pinned builds of the wallet module already checked.
+   * The wallets' directory: their keyfiles (`storage.<generation>.json`,
+   * the seeds included) and the pinned builds of the wallet module already checked.
    * Created if missing; refused unless it belongs to this process's user
    * and no one else may write in it. Keep it private and backed up. While
-   * a wallet of it is open (or a static call runs) no other process may
-   * use it, and a process uses one directory. `name` tells the wallets in
-   * it apart.
+   * a wallet of it is open (or a static call runs) no other process, nor
+   * another worker thread, may use it, and a process uses one directory.
+   * `name` tells the wallets in it apart.
    */
   dir: string;
   /**
@@ -49,8 +49,9 @@ export declare const ShieldedWallet: {
   getModuleHash(options?: { source?: string }): Promise<string>;
   /**
    * As in the browser entry. Throws `WalletInUseError` also when another
-   * process has a wallet of the directory open. The directory is held until
-   * the last of this process's wallets in it is cleaned up.
+   * process, or another thread of this one, has a wallet of the directory
+   * open. The directory is held until the last of this process's wallets in
+   * it is cleaned up.
    */
   initialize(params: {
     mnemonicOrSeed?: string;
@@ -63,8 +64,8 @@ export declare const ShieldedWallet: {
   importKeyfile(keyfile: Uint8Array, options: NodeWalletOptions, extra?: { replace?: boolean }): Promise<void>;
 };
 
-/** @internal For the tests: a directory's storage, over its `storage.json`. */
-export declare function _storage(file: string): {
+/** @internal For the tests: a directory's storage. */
+export declare function _storage(dir: string, options?: { staleMs?: number }): {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
   removeItem(key: string): void;

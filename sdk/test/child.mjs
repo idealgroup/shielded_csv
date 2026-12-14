@@ -1,8 +1,15 @@
 // The other process of a test: node test/child.mjs <action> <json>. Prints
 // one JSON line, what the action returned or the error it threw.
+import { parentPort } from "node:worker_threads";
 import { _storage, ShieldedWallet } from "../dist/node.js";
 
 const actions = {
+  async hold({ options }) {
+    const { wallet } = await ShieldedWallet.initialize({ options });
+    parentPort.postMessage("opened");
+    await new Promise((resolve) => parentPort.once("message", resolve));
+    await wallet.cleanup();
+  },
   // Open or make a wallet and let go of it again.
   async open({ options }) {
     const { wallet } = await ShieldedWallet.initialize({ options });
@@ -14,9 +21,9 @@ const actions = {
   },
   // Save `count` keys one by one, from `start` on: which saves returned, and
   // how many were refused (after which the file is read again).
-  async race({ file, prefix, count, start }) {
+  async race({ dir, prefix, count, start }) {
     while (Date.now() < start);
-    let storage = _storage(file);
+    let storage = _storage(dir);
     const saved = [];
     let refused = 0;
     for (let i = 0; i < count; i++) {
@@ -26,13 +33,13 @@ const actions = {
       } catch (e) {
         if (!/another process changed/.test(e.message)) throw e;
         refused += 1;
-        storage = _storage(file);
+        storage = _storage(dir);
       }
     }
     return { saved, refused };
   },
-  async save({ file, key, value }) {
-    _storage(file).setItem(key, value);
+  async save({ dir, key, value }) {
+    _storage(dir).setItem(key, value);
     return {};
   },
 };

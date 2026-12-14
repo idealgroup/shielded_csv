@@ -123,7 +123,7 @@ test("a keyfile this version cannot read is replaced only when asked", async () 
   })();
   await ShieldedWallet.remove({ ...options, name: "exported" });
   // As a newer version's keyfile would read to this one; no wallet of the directory is open.
-  _storage(path.join(options.dir, "storage.json")).setItem("glass_wallet_keyfile_newer", "00ff");
+  _storage(options.dir).setItem("glass_wallet_keyfile_newer", "00ff");
   assert.equal(await ShieldedWallet.exists({ ...options, name: "newer" }), true);
   await assert.rejects(ShieldedWallet.importKeyfile(keyfile, { ...options, name: "newer" }), /a keyfile this version cannot read, is stored here: pass replace/);
   await assert.rejects(

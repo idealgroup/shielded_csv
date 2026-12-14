@@ -16,7 +16,7 @@ test("a pinned wallet module is run only as the build its hash names", async () 
   // Refused before anything of the module is kept or run, and no wallet is made.
   const refused = async (options, message) => {
     await assert.rejects(ShieldedWallet.initialize({ options: { dir, sync: false, ...options } }), message);
-    assert.equal(fs.existsSync(path.join(dir, "storage.json")), false);
+    assert.equal(fs.existsSync(dir) && fs.readdirSync(dir).some((name) => name.startsWith("storage.")), false);
     assert.equal(fs.existsSync(path.join(dir, "module")), false);
   };
   // This build's directory, another build's hash.

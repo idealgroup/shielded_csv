@@ -67,18 +67,57 @@ The same class, with the wallet kept in a directory.
 local copy of the module (`WALLET_MODULE_DIR=<directory>`). Needs Node.js 22
 or newer.
 
-- **The directory is the wallet.** `dir` holds the keyfile, seed included
-  (`storage.json`, readable by its owner only), of every wallet kept in it
-  (see Several wallets). It must belong to the server's user and be
-  writable by no one else, or it is refused. Keep it private, and back up
-  `storage.json`; `lock` and `module/` beside it are not part of the wallet.
+- **The directory is the wallet.** `dir` holds the keyfile, seed included,
+  of every wallet kept in it (see Several wallets), in
+  `storage.<generation>.json` files readable by their owner only: the
+  highest is the wallets as they are, and older ones are kept for a while.
+  It must belong to the server's user and be writable by no one else, or
+  it is refused. Keep it private, and back up the highest
+  `storage.<generation>.json`; `claim.<generation>`, `lock` (with any
+  `lock.takeover.<hash>`) and `module/` beside it are not part of the wallet. A directory of an earlier version
+  of this SDK, with a `storage.json`, is refused.
 - **One process at a time.** While a wallet of the directory is open, no
-  other process may use it: a second is refused with `WalletInUseError`,
-  and gets in once the first has called `cleanup()` on all its wallets.
-  Every save checks, under a lock file, that no other process wrote since,
-  so one that got in anyway (another container on the same volume) is
-  refused its saves instead of saving over the first. A save writes the
-  whole file, or fails and leaves the old one.
+  other process, nor another worker thread of this one, may use it: a
+  second is refused with `WalletInUseError`, and gets in once the first has
+  called `cleanup()` on all its wallets. Threads check the open file
+  descriptor against the lock file, so clock changes cannot displace the
+  owner. With Node's default worker file tracking, the same process can
+  reopen the directory after a worker is terminated. A restarted process
+  can reclaim a dead process's lock even if it has the same PID. The lock
+  records when its holder started, as the system gives it (on Linux from
+  `/proc`, with the boot's id; on macOS and other Unix from `ps`), so a
+  lock whose PID now belongs to an unrelated process, as after a container
+  restart, is reclaimed too. So is the lock of a holder that has exited
+  but that its parent has not yet reaped (a zombie, which keeps its PID and
+  start), once the system confirms it: from the state in `/proc` on Linux,
+  from `ps` elsewhere. Where the start cannot be read (Windows, no `/proc`
+  and no `ps`, or a lock of an earlier version), any live process with the
+  PID that is not confirmed a zombie counts as the holder, and its lock is
+  kept; a state that cannot be read never counts as a zombie. Such a
+  lock is replaced by one rename, never removed first, and by one taker at
+  a time, which holds `lock.takeover.<hash>` while it looks again that the
+  holder is gone. The guard's name hashes the target filename and the
+  observed lock record, so it stays the same length after repeated
+  crashes during takeover. The guard can itself be taken over if its
+  owner dies, and is removed once the takeover is over.
+  A save writes the whole state to a new file, claims the generation it
+  read and commits the next one, with hard links that never replace a
+  file: only one save can claim a generation, so one that got in anyway
+  (another container on the same volume), or that read the state before
+  another process saved, however long it was paused, is refused its saves
+  instead of saving over the other. A save commits whole, or fails having
+  committed nothing, but for one that committed and then could not sync
+  the directory: it throws, as not known to be durable, and the wallet
+  goes on from what it committed. A save that died between its claim and
+  its commit is committed for it, as the state it claimed, once five
+  seconds old (a wallet opened before then saves on from that copy); the
+  copy keeps its file name for good, but once older than the generations
+  kept it holds a tombstone instead of the keyfiles. A recovery creates a
+  temporary file named for its target generation and checks that the
+  generation is still needed before writing any keyfiles. Pruning removes
+  these temporary links before freeing the generation's name. A paused
+  recovery therefore cannot put back a pruned keyfile, even if it crashes
+  on its next operation.
 - **It runs the module with your server's rights.** A `source` on another
   machine, the default included, therefore needs `moduleHash` (see Pinning
   the module), and plain `http:` is refused except to this machine
@@ -87,6 +126,9 @@ or newer.
   `moduleHash`, it is checked the same way. A local directory has the
   layout of the host's `/sdk/`: `manifest.json`, and the build's two files
   in the directory its hash names (see Hosting).
+  Everything is read from under the source: a manifest naming a file
+  anywhere else (another host, or above the source's directory) is
+  refused, and so is a redirect.
 - **It needs a module with the storage option.** A wallet module without
   `GlassWallet.use_storage` is refused.
 - **One directory per process,** loaded from one `source` for one network: a
