@@ -8481,7 +8481,7 @@ export function App() {
     reportLinkListeners.add(open);
     return () => reportLinkListeners.delete(open);
   }, []);
-  const [loginError, setLoginError] = useState("");
+  const [loginError, setLoginError] = useState({ message: "", key: 0 });
   const [balance, setBalance] = useState(cache.balance ?? null);
   const [transfers, setTransfers] = useState(cache.transfers ?? []);
   // The view (wallet-view.js) the balance and history on screen were read
@@ -9835,7 +9835,7 @@ export function App() {
           });
           return;
         }
-        setLoginError(uiError(e, "Could not unlock wallet"));
+        setLoginError((current) => ({ message: uiError(e, "Could not unlock wallet"), key: current.key + 1 }));
         setScreen("login");
       },
     );
@@ -10972,7 +10972,7 @@ export function App() {
 
   // The challenge to solve when the wallet server asks for a captcha (Login).
   const create = async (solved) => {
-    setLoginError("");
+    setLoginError((current) => (current.message ? { ...current, message: "" } : current));
     if (GATED) {
       const challenge = await askCreate(solved);
       if (challenge) return challenge;
@@ -11585,7 +11585,8 @@ export function App() {
         ) : screen === "login" ? (
           <Fade key="login">
             <Login
-              error={loginError}
+              error={loginError.message}
+              errorKey={loginError.key}
               restoring={earlyTap === "I already have a wallet"}
               createNow={earlyTap === "Create new wallet" && GATED}
               onCreate={create}

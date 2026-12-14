@@ -16,13 +16,15 @@ import { pickFile } from "./shell.jsx";
 // (report.jsx), the quiet Report an issue link at the foot opens them, with
 // `login` or `restore` for the view it was tapped in; the prerendered login
 // has none, and the link appears once the app has loaded.
-export function Login({ error: openError = "", restoring: initialRestoring = false, createNow = false, onCreate, onSolve, onRestore, onRestoreFile, onReport }) {
+export function Login({ error: openError = "", errorKey = 0, restoring: initialRestoring = false, createNow = false, onCreate, onSolve, onRestore, onRestoreFile, onReport }) {
   const [restoring, setRestoring] = useState(initialRestoring);
   const [words, setWords] = useState(() => Array(WORD_COUNT).fill(""));
   const [error, setError] = useState(openError);
   // Opening can fail before the login has finished fading out. In that
-  // case the same Login instance receives the error when the app returns.
-  useEffect(() => setError(openError), [openError]);
+  // case the same Login instance receives the error when the app returns,
+  // even when a repeated attempt fails with the same message before Login
+  // observes an empty error prop.
+  useEffect(() => setError(openError), [openError, errorKey]);
   const [challenge, setChallenge] = useState(null);
   // A tap waiting on the wallet server (or the solving, with a challenge):
   // another tap meanwhile does nothing.

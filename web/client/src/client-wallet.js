@@ -175,7 +175,7 @@ const KEYFILE_KEY = "glass_wallet_keyfile";
 // Per tab (sessionStorage): two tabs taking from one shared list could hand
 // out one address twice. The list an older version kept for all tabs goes.
 const NEXT_REQUEST_KEY = "glass_next_request";
-localStorage.removeItem(NEXT_REQUEST_KEY);
+try { localStorage.removeItem(NEXT_REQUEST_KEY); } catch {}
 // When a tab last ran the background cycle, which an older version kept so
 // that a hidden tab ran it when none shown had.
 try { localStorage.removeItem("glass_cycled_at"); } catch {}
@@ -437,6 +437,17 @@ function sharedIsNewer(latest, stored, seq) {
   return Boolean(latest) && latest.hex !== stored && (stored === null || latest.seq > seq);
 }
 
+const STORAGE_BLOCKED_MESSAGE =
+  "Browser storage is blocked. Check your browser’s cookie and website data settings, or open the wallet in another browser.";
+
+function isStorageBlockedError(error) {
+  return error?.name === "SecurityError";
+}
+
+function storageBlockedError() {
+  return Object.assign(new Error(STORAGE_BLOCKED_MESSAGE), { code: "WalletUnreconciled" });
+}
+
 // The keyfile shared between tabs, as every wallet call and every check of
 // the stored wallet starts by reading it; `undefined` when none is shared,
 // as in a browser without IndexedDB. A store that does not open or read is
@@ -449,8 +460,9 @@ async function readShared(key = "latest") {
   for (let attempt = 1; ; attempt++) {
     try {
       return await sharedRecord(key);
-    } catch {
+    } catch (error) {
       if (attempt >= SHARED_READS) {
+        if (isStorageBlockedError(error)) throw storageBlockedError();
         throw Object.assign(new Error("Could not read the saved wallet. Try again."), { code: "WalletUnreconciled" });
       }
     }
@@ -588,8 +600,9 @@ async function readSharedState() {
         tx.onabort = () => reject(tx.error ?? new Error("The transaction was aborted"));
       });
       return { latest, removals: removals && typeof removals === "object" ? removals : {}, unused: Boolean(unused) };
-    } catch {
+    } catch (error) {
       if (attempt >= SHARED_READS) {
+        if (isStorageBlockedError(error)) throw storageBlockedError();
         throw Object.assign(new Error("Could not read the saved wallet. Try again."), { code: "WalletUnreconciled" });
       }
     }
@@ -684,7 +697,9 @@ function unverified() {
 function locked(fn, options) {
   const urgent = options?.urgent === true;
   const standAside = options?.standAside;
+  let entered = false;
   const body = async () => {
+    entered = true;
     // A restore staged by a call that did not get to commit it (its lock
     // was lost, or its cleanup threw) is not this call's to commit.
     restoring = null;
@@ -868,7 +883,10 @@ function locked(fn, options) {
       }
     }
   };
-  return walletLock.request(body, { urgent, standAside });
+  return walletLock.request(body, { urgent, standAside }).catch((error) => {
+    if (!entered && isStorageBlockedError(error)) throw storageBlockedError();
+    throw error;
+  });
 }
 
 // Another tab saved the wallet: show what it did.
@@ -1122,7 +1140,8 @@ async function clearUnused() {
     // Failed as an unread store is, so that what waits on the wallet's
     // opening tries the take again (`WalletUnreconciled`).
     const seq = turn && hex !== turn.before ? turn.seq + 1 : (turn?.seq ?? 0);
-    await takeShared(hex, seq).catch(() => {
+    await takeShared(hex, seq).catch((error) => {
+      if (isStorageBlockedError(error)) throw storageBlockedError();
       throw Object.assign(new Error("Could not save the wallet. Try again."), { code: "WalletUnreconciled" });
     });
   }
@@ -1254,7 +1273,7 @@ async function createFresh(ahead, mint) {
     // Cleared inside the queue: an old wallet's step still in flight cannot
     // save its keyfile back after the clear.
     GlassWallet.clear_keyfile();
-    sessionStorage.removeItem(NEXT_REQUEST_KEY);
+    try { sessionStorage.removeItem(NEXT_REQUEST_KEY); } catch {}
     const created = await GlassWallet.create(network);
     attach(created.wallet);
     // Demo bootstrap: there is no bridge yet, so a new wallet starts funded.
@@ -1568,7 +1587,7 @@ async function discardPreviousNetworkWallet() {
     } else {
       GlassWallet.clear_keyfile();
     }
-    sessionStorage.removeItem(NEXT_REQUEST_KEY);
+    try { sessionStorage.removeItem(NEXT_REQUEST_KEY); } catch {}
   });
   storedOtherNetwork = false;
 }

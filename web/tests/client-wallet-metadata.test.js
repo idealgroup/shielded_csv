@@ -32,7 +32,7 @@ const NAME_CALLS = ["names_status", "resolve_handle", "forget_handle", "tips", "
 // `sharedValues` (its localStorage), `lock` (the Web Lock both take) and,
 // where the test has one, `sharedDb` (the keyfile store shared between
 // tabs; none: the browser has no IndexedDB).
-function harness({ stored = true, sharedValues = null, currentOwner = ownerA, courier = null, chosenCourier = null, previousNetwork = false, sharedDb = null, share = null, tabSession = null, restoredOwner = ownerB, driver = null, lock: sharedLock = null, names = null, nameAnswers = {} } = {}) {
+function harness({ stored = true, sharedValues = null, currentOwner = ownerA, courier = null, chosenCourier = null, previousNetwork = false, sharedDb = null, share = null, tabSession = null, restoredOwner = ownerB, driver = null, lock: sharedLock = null, names = null, nameAnswers = {}, blockStorageRemove = false, blockSession = false, failLocks = null } = {}) {
   const lock = sharedLock ?? { tail: Promise.resolve(), holding: false };
   // The files whose download was started (`downloadHandoff`), by name.
   const downloads = [];
@@ -109,7 +109,10 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
       if (key.startsWith("glass_wallet_metadata:v1:")) metadataWrites.push({ key, holding: lock.holding });
       values.set(key, String(value));
     },
-    removeItem: key => values.delete(key),
+    removeItem: key => {
+      if (blockStorageRemove) throw new DOMException("Storage removal blocked", "SecurityError");
+      values.delete(key);
+    },
   };
   let manager;
   const observed = [];
@@ -292,9 +295,13 @@ function harness({ stored = true, sharedValues = null, currentOwner = ownerA, co
     document: { visibilityState: "visible", addEventListener(type, listener) { (pageListeners[type] ??= new Set()).add(listener); }, removeEventListener(type, listener) { pageListeners[type]?.delete(listener); }, createElement: () => ({ click() { downloads.push(this.download); } }), getElementById: () => ({ textContent: JSON.stringify({ chain: "local", publisher_key: "publisher", validator: "validator", sequencing: "l1", courier, ...(names ? { names } : {}) }) }) },
     localStorage: storage,
     // `sessionFull`: this tab's sessionStorage takes no more writes.
-    sessionStorage: { getItem: key => session.get(key) ?? null, setItem: (key, value) => { if (sessionFull) throw new DOMException("Session storage is full", "QuotaExceededError"); session.set(key, value); }, removeItem: key => session.delete(key) },
+    sessionStorage: {
+      getItem: key => { if (blockSession) throw new DOMException("Session storage blocked", "SecurityError"); return session.get(key) ?? null; },
+      setItem: (key, value) => { if (blockSession) throw new DOMException("Session storage blocked", "SecurityError"); if (sessionFull) throw new DOMException("Session storage is full", "QuotaExceededError"); session.set(key, value); },
+      removeItem: key => { if (blockSession) throw new DOMException("Session storage blocked", "SecurityError"); session.delete(key); },
+    },
     // `share`: the device's share sheet, taking every file.
-    navigator: { locks: { request(name, ...args) { locks.push(name); return runLocked(args.at(-1)); } }, ...(share ? { canShare: () => true, share } : {}) }, addEventListener(type, listener) { (windowListeners[type] ??= []).push(listener); },
+    navigator: { locks: { request(name, ...args) { if (failLocks) return Promise.reject(failLocks()); locks.push(name); return runLocked(args.at(-1)); } }, ...(share ? { canShare: () => true, share } : {}) }, addEventListener(type, listener) { (windowListeners[type] ??= []).push(listener); },
     // Timers are recorded, never run: `timers` holds each one's delay.
     setTimeout: (fn, ms) => { timers.push(ms); return timers.length; }, clearTimeout() {},
     // `sharedDb`: the keyfile store shared between tabs, as a Map; its
@@ -3589,3 +3596,47 @@ for (const [name, start] of [
     assert.equal(sharedDb.get("latest").hex, app.values.get(KEYFILE), "the next call shares it");
   });
 }
+
+test("createWallet explains blocked browser storage when IndexedDB or Web Locks rejects with SecurityError", async () => {
+  const sharedDb = new Map();
+  sharedDb.failAccess = 10;
+  const blockedIdb = harness({ sharedDb, stored: false });
+  await assert.rejects(
+    blockedIdb.adapter.createWallet({ mint: false }),
+    (error) => error.code === "WalletUnreconciled" && /Browser storage is blocked/.test(error.message),
+  );
+
+  const blockedLocks = harness({
+    sharedDb: new Map(),
+    stored: false,
+    failLocks: () => new DOMException("The operation is insecure", "SecurityError"),
+  });
+  await assert.rejects(
+    blockedLocks.adapter.createWallet({ mint: false }),
+    (error) => error.code === "WalletUnreconciled" && /Browser storage is blocked/.test(error.message),
+  );
+});
+
+test("a SecurityError thrown inside a wallet call keeps its original error shape", async () => {
+  const sharedDb = new Map();
+  const app = harness({ sharedDb });
+  await app.adapter.unlockStored();
+  const read = app.storage.getItem.bind(app.storage);
+  app.storage.getItem = (key) => {
+    if (key === "glass_keyfile_seq") throw new DOMException("Local storage read failed", "SecurityError");
+    return read(key);
+  };
+  await assert.rejects(
+    app.adapter.getBalance(),
+    (error) => error.name === "SecurityError" && error.code !== "WalletUnreconciled" && error.message === "Local storage read failed",
+  );
+});
+
+test("client-wallet loads and creates a wallet even if legacy key cleanup or sessionStorage removal throws", async () => {
+  const blockedRemove = harness({ sharedDb: new Map(), stored: false, blockStorageRemove: true, blockSession: true });
+  assert.equal(typeof blockedRemove.adapter.createWallet, "function");
+
+  const blockedSession = harness({ sharedDb: new Map(), stored: false, blockSession: true });
+  await blockedSession.adapter.createWallet({ mint: false });
+  assert.equal(blockedSession.values.get(KEYFILE), "fixture-created-keyfile");
+});

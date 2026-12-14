@@ -57,6 +57,25 @@ test("the initial page explains blocked website storage before offering Create",
   } finally { page.window.close(); }
 });
 
+test("the initial page explains turned-off WebAssembly before offering Create", () => {
+  const html = readFileSync(new URL("../client/index.html", import.meta.url), "utf8")
+    .replace("{{network}}", "{}")
+    .replace("{{prerendered}}", "<button>Create new wallet</button>")
+    .replace(/{{\w+}}/g, "");
+  const page = new JSDOM(html, {
+    url: "https://wallet.test",
+    runScripts: "dangerously",
+    beforeParse(window) {
+      delete window.WebAssembly;
+    },
+  });
+  try {
+    const root = page.window.document.getElementById("root");
+    assert.match(root.querySelector('[role="alert"]').textContent, /WebAssembly.*Lockdown Mode/);
+    assert.equal(root.querySelector("button").textContent, "Reload wallet");
+  } finally { page.window.close(); }
+});
+
 test("Login: I already have a wallet puts the focused word grid in place of the two buttons, and Cancel brings them back", async () => {
   const host = document.createElement("div"); document.body.append(host);
   const root = createRoot(host);
@@ -106,18 +125,41 @@ test("Login shows a wallet opening error even if it stayed mounted during Create
   const host = document.createElement("div"); document.body.append(host);
   const root = createRoot(host);
   const onCreate = async () => null;
-  const render = error => act(async () => { root.render(React.createElement(Login, { error, onCreate })); });
+  const render = (error, errorKey = 0) => act(async () => { root.render(React.createElement(Login, { error, errorKey, onCreate })); });
   const failure = "Could not read the saved wallet. Try again.";
   try {
     await render("");
     const create = host.querySelector("button");
     for (let attempt = 0; attempt < 2; attempt++) {
       await act(async () => { create.click(); });
-      await render(failure);
+      await render(failure, attempt + 1);
       assert.match(host.textContent, /Could not read the saved wallet/);
       assert.equal(host.querySelector("button"), create);
-      await render("");
+      await render("", attempt + 10);
       assert.doesNotMatch(host.textContent, /Could not read the saved wallet/);
     }
+  } finally { await act(async () => root.unmount()); host.remove(); }
+});
+
+test("Login shows a repeated wallet opening error with the same message when it stayed mounted during Create", async () => {
+  const host = document.createElement("div"); document.body.append(host);
+  const root = createRoot(host);
+  const onCreate = async () => null;
+  const render = (error, errorKey) => act(async () => { root.render(React.createElement(Login, { error, errorKey, onCreate })); });
+  const failure = "Browser storage is blocked. Check your browser’s cookie and website data settings, or open the wallet in another browser.";
+  try {
+    await render("", 0);
+    const create = host.querySelector("button");
+    await act(async () => { create.click(); });
+    await render(failure, 1);
+    assert.match(host.textContent, /Browser storage is blocked/);
+    // A second Create clears Login's local error while App batches clearing
+    // loginError and switching to wallet, so an exiting Login may never
+    // observe an empty error prop before the same failure returns.
+    await act(async () => { create.click(); });
+    assert.doesNotMatch(host.textContent, /Browser storage is blocked/);
+    await render(failure, 3);
+    assert.match(host.textContent, /Browser storage is blocked/);
+    assert.equal(host.querySelector("button"), create);
   } finally { await act(async () => root.unmount()); host.remove(); }
 });

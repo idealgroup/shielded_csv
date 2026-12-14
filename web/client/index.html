@@ -59,6 +59,7 @@
     </template>
     <script>
         var root = document.getElementById("root");
+        var STORAGE_BLOCKED_MESSAGE = "Browser storage is blocked. Check your browser’s cookie and website data settings, or open the wallet in another browser.";
         function showWalletStartupError(message) {
             var screen = document.getElementById("wallet-startup-error").content.cloneNode(true);
             screen.querySelector("[role='alert']").textContent = message;
@@ -87,10 +88,16 @@
             }
         });
         if (document.documentElement.classList.contains("wallet-storage-blocked")) {
-            showWalletStartupError("Browser storage is blocked. Check your browser’s cookie and website data settings, or open the wallet in another browser.");
+            showWalletStartupError(STORAGE_BLOCKED_MESSAGE);
+        } else if (typeof WebAssembly !== "object") {
+            showWalletStartupError("This browser has WebAssembly turned off, and the wallet needs it. Safari’s Lockdown Mode turns it off. Turn Lockdown Mode off for this site, or open the wallet in another browser.");
         } else {
-            import("{{js}}").catch(function () {
-                showWalletStartupError("Could not load the wallet. Reload to try again.");
+            import("{{js}}").catch(function (error) {
+                showWalletStartupError(
+                    error && error.name === "SecurityError"
+                        ? STORAGE_BLOCKED_MESSAGE
+                        : "Could not load the wallet. Reload to try again."
+                );
             });
         }
     </script>
