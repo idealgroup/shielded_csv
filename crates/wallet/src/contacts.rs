@@ -181,6 +181,16 @@ impl ReceivedRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Card(pub PaymentRequest);
 
+impl Card {
+    /// Whether its amount, if any, is at most
+    /// [`MAX_MONEY`](glass_core::parameters::MAX_MONEY): only a keyfile or
+    /// backup saved before request amounts were bounded holds one that is
+    /// not ([`Contacts::drop_unpayable_requests`]).
+    pub(crate) fn is_payable(&self) -> bool {
+        self.0.amount.is_none_or(|amount| amount.in_range())
+    }
+}
+
 impl Serialize for Card {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.0.encode().map_err(ser::Error::custom)?)
@@ -1642,10 +1652,9 @@ impl Contacts {
     /// request amounts were bounded holds one, since nothing reads or signs
     /// one now ([`PaymentRequest::decode`], [`PaymentRequest::signed`]).
     pub(crate) fn drop_unpayable_requests(&mut self) {
-        let payable = |card: &Card| card.0.amount.is_none_or(|amount| amount.in_range());
-        self.received.retain(|r| payable(&r.request));
+        self.received.retain(|r| r.request.is_payable());
         for contact in &mut self.contacts {
-            contact.requests.retain(|r| payable(&r.request));
+            contact.requests.retain(|r| r.request.is_payable());
         }
     }
 

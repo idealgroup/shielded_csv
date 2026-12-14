@@ -1782,7 +1782,9 @@ discarded. A message carrying a request above `MAX_MONEY` does not read
 introduction asking one is discarded, and a request from a contact is left in
 its mailbox, listed by no pull. A keyfile or backup saved before that bound
 still opens: `Wallet::build` drops the requests received and sent above it
-(`Contacts::drop_unpayable_requests`), which no coin could pay.
+(`Contacts::drop_unpayable_requests`), which no coin could pay, and the same
+received ones from an interrupted payment's saved list, so unmaking that
+payment does not bring them back.
 
 **Requests.** `send_contact_request(contact, amount, memo)` signs a request on a
 fresh address naming the courier this wallet's cards for that contact name, and
