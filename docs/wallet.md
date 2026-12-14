@@ -1777,7 +1777,17 @@ contact's current key. The previous key may authenticate an exact replay of the
 last applied rotation, solely to get another acknowledgement. Other unopenable
 messages on contact mailboxes are kept for another pull, since a newer key may
 still be learned. Unsupported and unopenable entries on other mailboxes are
-discarded.
+discarded. A message carrying a request above `MAX_MONEY` does not read
+([payment requests](protocol.md#payment-requests)), so it is one of these: an
+introduction asking one is discarded, and a request from a contact is left in
+its mailbox, listed by no pull. Nor is one made: `new_request`,
+`new_noted_request` and `send_contact_request` refuse such an amount before
+they issue the fresh address it would ask at, so a refused request uses up no
+address and opts none in to note-derived coins. A keyfile or backup saved
+before that bound still opens: `Wallet::build` drops the requests received and
+sent above it (`Contacts::drop_unpayable_requests`), which no coin could pay,
+and the same received ones from an interrupted payment's saved list, so
+unmaking that payment does not bring them back.
 
 **Requests.** `send_contact_request(contact, amount, memo)` signs a request on a
 fresh address naming the courier this wallet's cards for that contact name, and

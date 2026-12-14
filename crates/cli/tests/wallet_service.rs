@@ -9958,6 +9958,134 @@ async fn an_introduction_never_makes_a_request_the_contacts_card() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A request for more than the maximum money, which no coin can pay (and,
+/// past 2^53 - 1, a front end could not list), is not made, and uses up no
+/// address nor opts one in to note-derived coins. It is refused like any
+/// malformed message where it arrives: in an introduction on the public
+/// card, deleted, and from a contact, left in its mailbox. Neither stops the
+/// wallet listing its introductions and requests, nor taking the next coin.
+#[tokio::test]
+async fn a_request_above_the_maximum_money_is_refused_and_stops_nothing() {
+    let (mut nodes, courier, dir, network) = contact_fixture().await;
+    let mut alice = fresh_wallet(&network).await;
+    let mut bob = fresh_wallet(&network).await;
+    let carol = fresh_wallet(&network).await;
+    alice.mint(Value(10)).await.unwrap();
+    let (alices_id, _) = befriend(&mut alice, &mut bob).await;
+    let issued = alice.wallet().addresses_issued();
+    let noted = |w: &WalletService| {
+        (0..w.wallet().addresses_issued())
+            .filter(|&index| w.wallet().accepts_noted_at(index))
+            .count()
+    };
+    let opted_in = noted(&alice);
+    let too_much = Some(Value(MAX_MONEY + 1));
+    let refused = [
+        alice.send_contact_request(alices_id, too_much, None).await,
+        alice.new_request(too_much, None).await,
+        alice.new_noted_request(too_much, None).await,
+    ];
+    for result in refused {
+        assert!(matches!(
+            result,
+            Err(Error::Request(
+                glass_wallet::request::RequestError::Malformed(_)
+            ))
+        ));
+    }
+    assert_eq!(alice.wallet().addresses_issued(), issued);
+    assert_eq!(noted(&alice), opted_in);
+    // Signed by hand, as a wallet signed one before amounts were bounded.
+    let over = |from: &WalletService, index: u32| {
+        let request = PaymentRequest {
+            amount: Some(Value(MAX_MONEY + 1)),
+            ..from.request_at(index, None, None).unwrap()
+        };
+        let key = from.wallet().mailbox_key(index);
+        PaymentRequest {
+            signature: Some(glass_core::courier::sign(
+                &key,
+                &request.request_hash().unwrap(),
+            )),
+            ..request
+        }
+    };
+    let hrp = Chain::Local.hrp();
+    // From Alice, a contact, beside a request that can be paid.
+    let asked = alice
+        .send_contact_request(alices_id, Some(Value(2)), None)
+        .await
+        .unwrap();
+    let contact = alice.contact(alices_id).unwrap();
+    let mine = contact.my_card();
+    let from_alice = glass_wallet::message::seal_message(
+        hrp,
+        &contact.card.0.opening,
+        Some(&alice.wallet().mailbox_key(mine)),
+        &CourierMessage::Request {
+            request: over(&alice, mine),
+        },
+    )
+    .unwrap();
+    courier
+        .post(&contact.card.0.mailbox(), &from_alice, unix_now())
+        .unwrap();
+    // From Carol, in an introduction, beside one that carries no request.
+    let public = bob.public_card().await.unwrap();
+    let from_carol = glass_wallet::message::seal_message(
+        hrp,
+        &public.opening,
+        Some(&carol.wallet().mailbox_key(0)),
+        &CourierMessage::Introduction {
+            card: card_at(&carol, 0),
+            request: Some(Box::new(over(&carol, 0))),
+            attribution: Vec::new(),
+        },
+    )
+    .unwrap();
+    courier
+        .post(&public.mailbox(), &from_carol, unix_now())
+        .unwrap();
+    courier
+        .post(
+            &public.mailbox(),
+            &sealed_introduction(&carol, 0, &public.opening),
+            unix_now() + 1,
+        )
+        .unwrap();
+
+    // The introduction is deleted on the first pull; Alice's request stays
+    // in its mailbox, skipped by each.
+    for rejected in [1, 0] {
+        let receipts = bob.receive(Origin::Courier).await.unwrap();
+        assert_eq!(receipts.rejected, rejected);
+        let [introduction] = bob.introductions() else {
+            panic!("Carol's introduction");
+        };
+        assert_eq!(introduction.card.mailbox(), card_at(&carol, 0).mailbox());
+        assert!(introduction.requests.is_empty());
+        let requests: Vec<_> = bob.requests().into_iter().map(|r| r.request).collect();
+        assert_eq!(requests, std::slice::from_ref(&asked));
+        assert_eq!(courier.list(&public.mailbox(), 0).unwrap().len(), 1);
+    }
+
+    // The next coin is taken.
+    let to = alice.contact_card(alices_id).unwrap();
+    let paid = alice
+        .pay(
+            vec![recipient(&to, Some(3), None)],
+            Duration::ZERO,
+            |_| async {},
+        )
+        .await
+        .unwrap();
+    settle(&mut nodes, &mut alice, &network, paid.ids[0]).await;
+    bob.receive(Origin::Courier).await.unwrap();
+    assert_eq!(bob.balance(), Value(3));
+    assert_eq!(bob.requests().len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Adding a contact sends nothing; a request to one that has not accepted
 /// goes in an introduction, and several from one card are listed as one.
 #[tokio::test]
