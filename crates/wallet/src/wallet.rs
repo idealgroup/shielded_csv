@@ -6524,6 +6524,28 @@ mod tests {
         assert!(alice.coin_proof(&CoinCode::new(&coin)).is_ok());
     }
 
+    /// A format 49 keyfile that holds a contact's card, as the build before
+    /// cards committed to an ML-KEM key wrote it: the faucet's reader keeps
+    /// the card and the contact, which shares no key, and the wallet then
+    /// saves and reopens in the current format. Ordinary opening refuses it
+    /// as older.
+    #[test]
+    fn a_format_49_faucet_keyfile_keeps_a_card_that_commits_to_no_key() {
+        let old = include_bytes!("../tests/fixtures/format49-contact-card.bin");
+        assert!(Wallet::keyfile_is_older(old));
+        assert_eq!(Wallet::from_keyfile(old), Err(WalletError::BadKeyfile));
+        let loaded = Wallet::from_faucet_keyfile(old).unwrap();
+        let [contact] = loaded.contacts().list() else {
+            panic!("the keyfile holds one contact");
+        };
+        assert_eq!(contact.name, "Bob");
+        assert!(contact.card.0.card && contact.card.0.kem.is_none());
+        assert!(contact.shared().is_none());
+        let saved = loaded.to_keyfile();
+        assert!(!Wallet::keyfile_is_older(&saved));
+        assert!(Wallet::from_keyfile(&saved).unwrap() == loaded);
+    }
+
     /// The keyfile of a wallet holding both a finalisation and a pending
     /// sigil, pinned by length and digest: it persists a prepare proof, the
     /// sent coins and finalisations behind the trees, and an account proof.

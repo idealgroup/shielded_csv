@@ -43,8 +43,13 @@ pub const TAG_ACCEPT_KEY: &str = "scsv/accept-key";
 /// under a pre-shared key.
 pub const TAG_CONTACT_KEY: &str = "scsv/contact-key";
 
-/// The envelope version this implementation seals and opens.
+/// The envelope version this implementation seals and opens courier
+/// messages and attributions under.
 pub const ENVELOPE_VERSION: u8 = 1;
+/// The envelope version of a courier's list response, which did not change
+/// with the messages: a wallet lists its mailboxes at a courier of either
+/// build.
+pub const LIST_VERSION: u8 = 0;
 
 /// How long a mailbox signature stays valid either side of the courier's
 /// clock.
@@ -247,11 +252,15 @@ pub enum Purpose {
 }
 
 /// The envelope's HPKE `info`:
-/// `H_env(len ‖ hrp ‖ version ‖ purpose ‖ mailbox_R)`.
+/// `H_env(len ‖ hrp ‖ version ‖ purpose ‖ mailbox_R)`, where the version is
+/// [`LIST_VERSION`] for a list response and [`ENVELOPE_VERSION`] otherwise.
 pub fn envelope_info(hrp: &str, purpose: Purpose, recipient: &MailboxId) -> [u8; 32] {
     let mut preimage = Vec::new();
     push_prefixed(&mut preimage, hrp.as_bytes());
-    preimage.push(ENVELOPE_VERSION);
+    preimage.push(match purpose {
+        Purpose::List => LIST_VERSION,
+        Purpose::Message | Purpose::Attribution => ENVELOPE_VERSION,
+    });
     preimage.push(purpose as u8);
     preimage.extend_from_slice(&recipient.0);
     tagged_hash(TAG_ENVELOPE, &preimage)
@@ -695,9 +704,19 @@ mod tests {
             hex::encode(mailbox_message("https://c.example", "GET", "/abc", 100)),
             "45a6d57118368ed0b5123423e62355957ba27f169203f1dab574892cae0441de"
         );
+        // A list response's info is the one a courier of the build before
+        // the envelope version changed seals under.
         assert_eq!(
             hex::encode(envelope_info("rscsv", Purpose::List, &MailboxId([1u8; 32]))),
-            "44bf3d3adec5f9d1f6d40647b8ae578e52d8c32a2d8bd797aa28653af3ce0960"
+            "517e6cfa4ad5fcca9ad62597807a7e3ec63e6a148d7d72e7b6e4bcd5697cec40"
+        );
+        assert_eq!(
+            hex::encode(envelope_info(
+                "rscsv",
+                Purpose::Message,
+                &MailboxId([1u8; 32])
+            )),
+            "db70f86cac24c3055c4e9112638b156d53c2060540393082eed13e47f4fbeb9c"
         );
         let mut long = Vec::new();
         push_bigsize(&mut long, 0xfd);

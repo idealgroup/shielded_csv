@@ -366,7 +366,8 @@ impl<P: AccountProver> WalletService<P> {
 
     /// Why `card` cannot be held as a contact's card, if it cannot: a card
     /// is a request for this network marked as a card (which names no amount
-    /// or memo), at a mailbox that is not this wallet's own. The one check
+    /// or memo) that commits to an ML-KEM key, at a mailbox that is not this
+    /// wallet's own. The one check
     /// of every card a contact is given or moves to: added, accepted or
     /// applied from an update, and of the cards introductions and payments
     /// carry.
@@ -379,6 +380,11 @@ impl<P: AccountProver> WalletService<P> {
         }
         if !card.card {
             return Some(Error::NotACard);
+        }
+        // The pair's key is agreed under the key the card commits to: a
+        // card from before cards carried one cannot be a contact's.
+        if card.kem.is_none() {
+            return Some(Error::CardWithoutKey);
         }
         if self.wallet.index_of_mailbox(card.mailbox()).is_some() {
             return Some(Error::OwnCard);
@@ -401,7 +407,8 @@ impl<P: AccountProver> WalletService<P> {
     /// fresh address as this wallet's card for them. Nothing is sent: they
     /// can be paid at once, and learn of this wallet when it asks them for a
     /// payment ([`Self::send_contact_request`]). The contact is pending until
-    /// they accept, which their first contact update tells.
+    /// they accept and are heard from under the key the two then share
+    /// ([`Self::take_acceptance`]).
     pub async fn add_contact(
         &mut self,
         name: String,
@@ -506,7 +513,9 @@ impl<P: AccountProver> WalletService<P> {
         let index = self.wallet.index_of_address(address).expect("just issued");
         let time = self.now().unwrap_or(0).max(1);
         let mine = self.card_at(index, None)?;
-        let told = mine.courier.clone();
+        // The introducer answers the acceptance at the courier this card
+        // names: with none, the two would never share a key.
+        let told = Some(mine.courier.clone().ok_or(Error::NoCourier)?);
         // One encapsulation to the introducer's key for every variant: the
         // key the two come to share is derived from it.
         let (ct, secret) = encapsulate(
@@ -1081,6 +1090,11 @@ impl<P: AccountProver> WalletService<P> {
         if contact.pending && courier.is_none() {
             return Err(Error::NoCourier);
         }
+        // Nothing can be sent it yet, so no address is issued for a request
+        // that would not go.
+        if !contact.pending && contact.shared().is_none() {
+            return Err(Error::ContactUnconfirmed(id));
+        }
         self.new_address().await?;
         let index = self.wallet.addresses_issued() - 1;
         let request =
@@ -1320,6 +1334,10 @@ impl<P: AccountProver> WalletService<P> {
     /// shows the acceptance was its.
     async fn send_answer(&mut self, id: ContactId) -> Result<(), Error> {
         self.ensure_contact_durable(id).await?;
+        // The answer carries this wallet's encapsulation, which storage must
+        // be known to hold: a reopen without it would answer the acceptance
+        // under another key than the one the contact already derived.
+        self.ensure_saved().await?;
         let contact = self.contact(id)?;
         let (Some(accepted), Some(shared)) = (&contact.accepted, contact.shared()) else {
             return Err(Error::ContactPending(id));
@@ -1362,8 +1380,12 @@ impl<P: AccountProver> WalletService<P> {
     /// key, which gives the key the two share, and owes the contact its
     /// answer ([`Self::send_answer`]). The acceptance again (its sender has
     /// not had the answer) asks for the answer again, under the same key.
-    /// One that does not carry the key the public card commits to, or
-    /// carries a card that is none or another contact's, is ignored.
+    /// One under another key replaces the one kept, whatever times the two
+    /// state: nothing yet shows who sent either, so a time one of them
+    /// chose decides nothing, and the acceptor that accepts afresh is
+    /// answered under the key it now holds. One that does not carry the key
+    /// the public card commits to, or carries a card that is none, names no
+    /// courier to answer at, or is another contact's, is ignored.
     pub(super) fn take_acceptance(
         &mut self,
         from: ContactId,
@@ -1378,6 +1400,7 @@ impl<P: AccountProver> WalletService<P> {
         if !contact.pending
             || public.kem != Some(commitment)
             || self.card_refused(&card).is_some()
+            || card.courier.is_none()
             || self
                 .wallet
                 .contacts()
@@ -1396,7 +1419,6 @@ impl<P: AccountProver> WalletService<P> {
                 return Ok(());
             }
             Some(accepted) => (accepted.ct.clone(), contact.key),
-            None if contact.accepted.as_ref().is_some_and(|a| time <= a.time) => return Ok(()),
             None => {
                 let (ct, secret) = encapsulate(kem, &mut rand::make_rng::<rand::rngs::StdRng>())
                     .ok_or(courier::ClientError::Malformed)?;
@@ -1436,6 +1458,18 @@ impl<P: AccountProver> WalletService<P> {
             }
         }
         failed.map_or(Ok(()), Err)
+    }
+
+    /// Send an update to each contact a pull made due: every contact due
+    /// now that is not among `tried`, those the send before the pull could
+    /// not reach. Best effort, as that send is: a contact it fails for
+    /// stays due.
+    pub(super) async fn send_updates_made_due(&mut self, tried: &[ContactId]) {
+        for id in self.wallet.contacts().due() {
+            if !tried.contains(&id) {
+                let _ = self.send_contact_update(id).await;
+            }
+        }
     }
 
     /// Name `courier` in this wallet's cards for contact `id`, or, without

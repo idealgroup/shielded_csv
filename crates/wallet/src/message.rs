@@ -211,7 +211,7 @@ impl<P: AccountProver> CourierMessage<P> {
 
     /// Read a message; `None` unless `bytes` are exactly one, with every
     /// card and request in it valid and signed, and an introduction's key
-    /// the one its card commits to.
+    /// a whole one, the one its card commits to.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let card = |text: &str| PaymentRequest::decode(text).ok();
         Some(match wire::decode_exact::<Wire<P>>(bytes)? {
@@ -222,7 +222,7 @@ impl<P: AccountProver> CourierMessage<P> {
                 kem,
             } => {
                 let card = card(&text)?;
-                if card.kem != Some(kem_commitment(&kem)) {
+                if kem.len() != KEM_PUBLIC_BYTES || card.kem != Some(kem_commitment(&kem)) {
                     return None;
                 }
                 Self::Introduction {
@@ -334,11 +334,13 @@ pub fn seal_message_for<P: AccountProver>(
             rng,
         )
     };
-    let message = match (sender, message) {
-        (Some(sender), CourierMessage::Handoff { handoff }) => CourierMessage::AttributedHandoff {
-            handoff: handoff.clone(),
-            attribution: attribution(&handoff_digest(handoff), sender, &mut rng),
-        },
+    let attributed = match (sender, message) {
+        (Some(sender), CourierMessage::Handoff { handoff }) => {
+            Some(CourierMessage::AttributedHandoff {
+                handoff: handoff.clone(),
+                attribution: attribution(&handoff_digest(handoff), sender, &mut rng),
+            })
+        }
         (
             Some(sender),
             CourierMessage::CardedHandoff {
@@ -346,11 +348,11 @@ pub fn seal_message_for<P: AccountProver>(
                 card,
                 attribution: _,
             },
-        ) => CourierMessage::CardedHandoff {
+        ) => Some(CourierMessage::CardedHandoff {
             handoff: handoff.clone(),
             card: card.clone(),
             attribution: attribution(&carded_handoff_digest(handoff, card)?, sender, &mut rng),
-        },
+        }),
         (
             Some(sender),
             CourierMessage::Introduction {
@@ -359,7 +361,7 @@ pub fn seal_message_for<P: AccountProver>(
                 attribution: _,
                 kem,
             },
-        ) => CourierMessage::Introduction {
+        ) => Some(CourierMessage::Introduction {
             card: card.clone(),
             request: request.clone(),
             attribution: attribution(
@@ -368,7 +370,7 @@ pub fn seal_message_for<P: AccountProver>(
                 &mut rng,
             ),
             kem: kem.clone(),
-        },
+        }),
         (Some(sender), message) => {
             return Some(seal(
                 &to.key,
@@ -379,14 +381,14 @@ pub fn seal_message_for<P: AccountProver>(
                 &mut rng,
             ));
         }
-        (None, message) => message.clone(),
+        (None, _) => None,
     };
     Some(seal(
         &to.key,
         None,
         None,
         &info,
-        &message.encode()?,
+        &attributed.as_ref().unwrap_or(message).encode()?,
         &mut rng,
     ))
 }
@@ -823,6 +825,21 @@ mod tests {
             kem: kem(2).public(),
         });
         assert_eq!(CourierMessage::<Mock>::decode(&other_key), None);
+        // Nor is one whose card commits to less than a whole key.
+        let stub = kem(1).public()[1..].to_vec();
+        let committed = PaymentRequest {
+            kem: Some(kem_commitment(&stub)),
+            ..card.clone()
+        }
+        .signed(&IDSeed([1; 32]).mailbox_key(0))
+        .unwrap();
+        let stub_key = wire::encode(&Wire::<Mock>::Introduction {
+            card: committed.encode().unwrap(),
+            request: None,
+            attribution: Vec::new(),
+            kem: stub,
+        });
+        assert_eq!(CourierMessage::<Mock>::decode(&stub_key), None);
         let short = wire::encode(&Wire::<Mock>::Acceptance {
             card: card.encode().unwrap(),
             time: 1,

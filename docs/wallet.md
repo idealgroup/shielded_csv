@@ -1377,8 +1377,10 @@ any-amount request marked as a card (the request's type 9 record, see
 [payment requests](protocol.md)), persisted as its bech32m text, and names no amount
 or memo: a request that is not marked is refused as a card (`Error::NotACard`), in
 an introduction, an update, a card carried with a payment or `add_contact`, by one
-check (`card_refused`: this network, marked as a card, not a mailbox of the
-wallet's own) wherever a contact is given or moves to a card. An any-amount
+check (`card_refused`: this network, marked as a card, committing to an ML-KEM
+key, not a mailbox of the wallet's own; a card from before cards carried that
+commitment is refused with `Error::CardWithoutKey`, though one a keyfile
+already holds still reads) wherever a contact is given or moves to a card. An any-amount
 request with no memo names no more than a card, so without the mark a payer could
 add a payee's request as a contact, and its requests, posted as introductions to
 a mailbox that is not the payee's public card's, would never be read.
@@ -1430,8 +1432,8 @@ attribution opens under that card's key, so nobody can post a request that carri
 someone else's card, and replaying an observed envelope adds nothing (the
 attribution is sealed to this wallet and inside the envelope). One that fails, is
 unsigned, carries no card (a request not marked as one) or names no courier is
-deleted unlisted as malformed, and one whose `kem` is not the key its card
-commits to is no message at all. What the wallet can
+deleted unlisted as malformed, and one whose `kem` is not 1,184 bytes or not
+the key its card commits to is no message at all. What the wallet can
 conclude: the request comes from whoever holds the card it carries, and that the
 card's holder chose to send it to this public card. It does not tell who that is: the card
 is a bearer identity, not a name, and a user who accepts is choosing to trust that
@@ -1501,8 +1503,8 @@ acceptance answered again (**Answering again**).
 Until then every variant is kept, since the introducer may hold any of those
 cards, and `acceptance_unconfirmed` is true: the two share no key, so the
 wallet sends the contact nothing authenticated (`Error::ContactUnconfirmed`
-for a request, a cancellation or a new card; a decline or an update owed stays
-owed), and a payment names nobody to it
+for a request, which issues no address, a cancellation or a new card; a
+decline or an update owed stays owed), and a payment names nobody to it
 (**Names**). The introducer collects its card for this wallet at every courier it
 named in an introduction while it waits (a later introduction can ask for a
 variant again, below).
@@ -1602,8 +1604,9 @@ share (**The pair's key**). The sender's card in an
 introduction or update must be for this network and be neither an address of the
 wallet's own nor another contact's. An introduction and an acceptance must also name
 a courier, since they are posted there: `add_contact` and `accept_introduction`
-refuse a card that names none (`Error::NoCourier`), and `add_contact` also refuses
-when the card this wallet would send names none, before issuing an address;
+refuse a card that names none (`Error::NoCourier`), and both also refuse
+when the card this wallet would send names none, with no address issued (the
+introducer answers an acceptance at the courier its card names);
 `send_contact_request` to a pending contact likewise fails with `Error::NoCourier`
 before issuing or sending anything when its card for the contact would name none
 (the courier was cleared since). An
@@ -1683,7 +1686,10 @@ two more than the cards alone would:
    shows that the card's owner sent it. Its answer is the update it owes,
    sealed under the pair's key behind its ciphertext, posted to the card the
    acceptance carried (`send_answer`, at the end of the pull that took the
-   acceptance and whenever the update is due again).
+   acceptance and whenever the update is due again). It is posted only once
+   storage is known to hold the acceptance kept: the acceptor derives the
+   pair's key from the first answer it reads and keeps it, so a reopen that
+   lost the ciphertext would answer under a key the acceptor never opens.
 4. The acceptor derives the pair's key from the answer (trying each of its
    cards an introduction arrived at, since it does not know which the
    introducer holds), which confirms its acceptance, and owes an update, sent
@@ -1695,10 +1701,14 @@ two more than the cards alone would:
 
 Until step 4 completes the introducer pays the public card, as for any pending
 contact, and its requests still travel in introductions. An acceptance whose
-`kem` is not the key the public card commits to, or whose card is refused, is
-ignored. The same acceptance again (the acceptor posted it again) makes the
-introducer answer again under the same key; a later acceptance under another
-key replaces the one kept. An answer met again after the key is agreed (the
+`kem` is not the key the public card commits to, or whose card is refused or
+names no courier, is ignored. The same acceptance again (the acceptor posted
+it again) makes the introducer answer again under the same key; an acceptance
+under another key replaces the one kept, whatever times the two state, since
+nothing yet shows who sent either and an acceptor that accepted afresh holds
+only its new key. So an acceptance from someone who broke the card's
+secp256k1 key can delay the exchange, as deleting the mailbox's entries
+could, and never completes it. An answer met again after the key is agreed (the
 introducer has not heard under it) makes the acceptor owe another update. The
 key is kept in the keyfile and the backup and does not change when a card is
 rotated. `Contact`'s debug output shows none of it.
@@ -2038,6 +2048,10 @@ accepts, the wallet marks it due so it learns any courier change made in the
 meantime. A pull first sends the updates that are due
 (`send_contact_updates`, to the due contacts only): a send clears its contact's
 flag, and a failure leaves only that contact due and does not stop the pull.
+At its end the pull sends an update to each contact it made due itself (an
+acceptance taken, or an answer to one), so the exchange of the pair's key does
+not wait for the next pull; a contact the first send could not reach is not
+tried a second time in the same pull.
 
 **Removing a contact.** `remove_contact(id)` (`glass wallet contact remove`)
 cancels the open requests sent to the contact and then deletes it. The contact
@@ -2185,7 +2199,9 @@ alone, which anyone can pair with a mailbox of their own); none, so the payment 
 anonymously, when that contact has not accepted, or when it has not confirmed this
 wallet's acceptance (`acceptance_unconfirmed`: it may not hold this wallet's card
 yet, whether or not a courier took the acceptance, and the two share no key to
-seal the attribution under; **Delivery state**), or when
+seal the attribution under; **Delivery state**), or when it shares no key with
+this wallet for any other reason (a contact read from a keyfile before format
+50), or when
 several contacts sent requests to that mailbox, since a request says where
 the money goes and who asked, not whose mailbox it is, and only that mailbox's
 holder can recognise this wallet's card. That several did is kept with the records
@@ -5470,7 +5486,9 @@ pair shares, the acceptance an introducer holds until its contact is heard
 from under that key, and the key and ciphertext of an acceptance owed (see
 Contacts, **The pair's key**). Ordinary wallet opens and encrypted backup
 restores refuse format 49; the faucet's address check and genesis-backed
-startup read it, as they read formats 47 and 48.
+startup read it, as they read formats 47 and 48. Cards are kept as their
+text, so a card such a keyfile holds, made before cards committed to an
+ML-KEM key, is read and kept as it is.
 
 Wallet keyfile and backup format 49 keeps the requests introductions carried
 that the wallet paid, recorded as each introduction is dismissed as settled,

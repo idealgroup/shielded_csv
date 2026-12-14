@@ -331,7 +331,11 @@ format 50. Its test,
 `format_47_to_49_faucet_keyfiles_retain_the_signed_pending_transaction`,
 opens the keyfiles the format 47, 48 and 49 builds wrote and checks that each
 equals the format 50 fixture of the same wallet, re-encodes to it byte for byte, keeps the signed
-pending transaction, and refuses the file truncated or extended. That
+pending transaction, and refuses the file truncated or extended. A second
+test, `a_format_49_faucet_keyfile_keeps_a_card_that_commits_to_no_key`, opens a
+format 49 keyfile that holds a contact's card: cards are kept as their text and
+read back through the request parser, so a rule added to cards must not refuse
+those an older keyfile holds. That
 reader serves the faucet alone; under this rule the same reader goes into
 every open and restore.
 

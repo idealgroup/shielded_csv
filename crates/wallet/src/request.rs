@@ -20,8 +20,9 @@
 //!             or memo; a wallet takes only a request marked so as a card
 //! 10 signature 64 bytes, required: BIP340 by Q over the request hash
 //! 12 network   32 bytes, required: the deployment NetworkId
-//! 14 kem       32 bytes, required on a card: the hash H_kem of the ML-KEM
-//!             key of the address, under which a contact pair agrees its key
+//! 14 kem       32 bytes: the hash H_kem of the ML-KEM key of the address,
+//!             under which a contact pair agrees its key; a wallet takes no
+//!             card without it
 //! 15 identity  32 bytes: the payee's account identity; present, a coin paid
 //!             to the request with a note may pay the address that note
 //!             derives under it (Address::of_note) in place of b
@@ -110,7 +111,10 @@ pub struct PaymentRequest {
     /// What a card commits to of its address's ML-KEM key
     /// ([`glass_core::courier::kem_commitment`]): whoever accepts or is
     /// accepted at the card proves it holds that key before the other side
-    /// takes its messages as the card owner's. Every card carries one.
+    /// takes its messages as the card owner's. Every card a wallet makes
+    /// carries one, and a wallet takes no card without it
+    /// (`WalletService::card_refused`); a card kept from before cards
+    /// carried one still reads, so the keyfile that holds it opens.
     pub kem: Option<Digest>,
     /// The payee's account identity, which opts the request in to
     /// note-derived coins: a coin paid to it with a note
@@ -391,9 +395,6 @@ impl PaymentRequest {
             if self.amount.is_some() || self.memo.is_some() {
                 return Err(RequestError::Malformed("a card names no amount or memo"));
             }
-            if self.kem.is_none() {
-                return Err(RequestError::Malformed("a card commits to no key"));
-            }
             records.push((TYPE_CARD, Vec::new()));
         }
         if let Some(kem) = &self.kem {
@@ -563,9 +564,6 @@ impl PaymentRequest {
         let network = network.ok_or(RequestError::Malformed("no network ID"))?;
         if card && (amount.is_some() || memo.is_some()) {
             return Err(RequestError::Malformed("a card names no amount or memo"));
-        }
-        if card && kem.is_none() {
-            return Err(RequestError::Malformed("a card commits to no key"));
         }
         if !verify(&opening.key, &signing_hash(chain, &covered), &signature) {
             return Err(RequestError::BadSignature);
@@ -1116,21 +1114,18 @@ mod tests {
         assert!(decoded.card);
         assert_eq!(decoded.kem, Some([0x4b; 32]));
 
-        // A card that commits to no key is none, and nobody changes the key
-        // a card commits to without the address key.
-        let keyless = RequestError::Malformed("a card commits to no key");
+        // A card from before cards committed to a key still reads, as the
+        // keyfile that kept it must (a wallet takes none as a contact's:
+        // `WalletService::card_refused`), and nobody changes the key a card
+        // commits to without the address key.
         let unkeyed = PaymentRequest {
             kem: None,
             ..card.clone()
-        };
-        assert_eq!(unkeyed.signed(&key(7)), Err(keyless.clone()));
-        let (address, nonce) = (opening_bytes(7), [0x33; 16]);
-        let mut unsigned = required(&address, &nonce);
-        unsigned.push((TYPE_CARD, &[][..]));
-        assert_eq!(
-            PaymentRequest::decode(&sealed(Chain::Test, &unsigned, &key(7))),
-            Err(keyless)
-        );
+        }
+        .signed(&key(7))
+        .unwrap();
+        let read = PaymentRequest::decode(&unkeyed.encode().unwrap()).unwrap();
+        assert!(read.card && read.kem.is_none());
         let other = PaymentRequest {
             kem: Some([0x4c; 32]),
             ..card.clone()

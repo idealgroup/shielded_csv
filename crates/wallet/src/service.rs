@@ -1080,6 +1080,9 @@ pub enum Error {
     AlreadyContact(ContactId),
     /// The card is an address of this wallet's own.
     OwnCard,
+    /// The card commits to no ML-KEM key: it was made before cards carried
+    /// one, and no contact pair can agree its key under it.
+    CardWithoutKey,
     /// What a payment would disclose is no longer what its payer reviewed
     /// ([`Recipient::expect`]), for the recipient at `index`: nothing was
     /// made.
@@ -1418,6 +1421,10 @@ impl std::fmt::Display for Error {
             ),
             Error::AlreadyContact(id) => write!(f, "the card is already contact {id}'s"),
             Error::OwnCard => write!(f, "the card is an address of this wallet's own"),
+            Error::CardWithoutKey => write!(
+                f,
+                "the card is from an older version of the wallet; ask its owner for a new one"
+            ),
             Error::DisclosureChanged { .. } => write!(
                 f,
                 "Who is told or whether your card goes has changed; nothing was sent. Review the \
@@ -2680,12 +2687,14 @@ impl<P: AccountProver> WalletService<P> {
     /// public card takes anonymous payments only, or has not confirmed this
     /// wallet's acceptance yet ([`Contact::acceptance_unconfirmed`]), since
     /// it may not hold the card, whether or not a courier took the
-    /// acceptance; and none when there is no such contact: only a mailbox's
-    /// holder could recognise the card. Front ends name this contact when
-    /// offering to tell.
+    /// acceptance, or shares no key with this wallet, which the handoff
+    /// would be sealed under ([`Self::handoff_sender`]); and none when there
+    /// is no such contact: only a mailbox's holder could recognise the card.
+    /// Front ends name this contact when offering to tell.
     pub fn attribution(&self, recipient: &MailboxOpening) -> Option<&Contact> {
-        self.payee_at(recipient)
-            .filter(|contact| !contact.pending && !contact.acceptance_unconfirmed())
+        self.payee_at(recipient).filter(|contact| {
+            !contact.pending && !contact.acceptance_unconfirmed() && contact.shared().is_some()
+        })
     }
 
     /// Whether a payment to `recipient` can carry a card of this wallet's,
@@ -9100,11 +9109,14 @@ impl<P: AccountProver> WalletService<P> {
                 // until it is sent.
                 let _ = self.send_replies().await;
                 let _ = self.send_contact_updates().await;
+                // Those still due could not be sent one: the next pull
+                // tries them again, not this one a second time.
+                let tried = self.wallet.contacts().due();
                 let _ = self.send_declines().await;
                 let receipts = self.pull().await;
                 // An acceptance the pull took, or an answer to one, asks for
                 // an update at once: the contact waits for it to confirm.
-                let _ = self.send_contact_updates().await;
+                self.send_updates_made_due(&tried).await;
                 self.retry_rotations().await;
                 // What the pull changed after its last save, or what a save
                 // that failed left in memory, is saved once at its end: the
@@ -11451,10 +11463,13 @@ mod tests {
         let bobs = bob.accept_introduction(card, "Alice".into()).await.unwrap();
         let unconfirmed = bob.contact(bobs).unwrap();
         assert!(unconfirmed.shared().is_none() && unconfirmed.acceptance_unconfirmed());
+        // The refused request issues no address.
+        let issued = bob.wallet.addresses_issued();
         assert!(matches!(
             bob.send_contact_request(bobs, Some(Value(1)), None).await,
             Err(Error::ContactUnconfirmed(_))
         ));
+        assert_eq!(bob.wallet.addresses_issued(), issued);
 
         // Alice keeps the acceptance and answers it: Bob's card for her is
         // not her contact's yet.
@@ -11543,7 +11558,8 @@ mod tests {
         alice.receive(Origin::Courier).await.unwrap();
         assert!(alice.contact(id).unwrap().accepted.is_none());
 
-        let (forged, half) = forge(bobs_kem, 1, &mut rng);
+        // The time it states is as late as can be: it decides nothing.
+        let (forged, half) = forge(bobs_kem, u64::MAX, &mut rng);
         store.post(&alices.mailbox(), &forged, unix_now()).unwrap();
         alice.receive(Origin::Courier).await.unwrap();
         let kept = alice.contact(id).unwrap();
@@ -11571,7 +11587,8 @@ mod tests {
         assert!(still.pending);
         assert_eq!(still.card.0, public);
 
-        // Bob's own acceptance, later than hers, completes.
+        // Bob's own acceptance replaces hers, whatever time hers states,
+        // and completes.
         bob.receive(Origin::Courier).await.unwrap();
         let card = bob.introductions()[0].card.mailbox();
         let bobs = bob.accept_introduction(card, "Alice".into()).await.unwrap();
@@ -11586,6 +11603,52 @@ mod tests {
                 .opening_at(bob.contact(bobs).unwrap().my_card())
                 .mailbox()
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A card that commits to no ML-KEM key, as wallets made them before
+    /// cards carried one, is not taken as a contact's; and an introduction
+    /// is not accepted with a card that names no courier, where its sender
+    /// could never answer the acceptance.
+    #[tokio::test]
+    async fn a_card_needs_its_key_and_an_acceptance_a_courier() {
+        let (_store, url, dir) = courier_at("handshake-refusals").await;
+        let (mut alice, mut bob, _, public) = introduced(&url).await;
+        let mut carol = service();
+        carol.network.courier = Some(url.clone());
+        carol.persist().await.unwrap();
+        let index = bob.wallet.contacts().public_card().unwrap();
+        let keyless = bob
+            .wallet
+            .sign_request(
+                index,
+                PaymentRequest {
+                    kem: None,
+                    ..public
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            carol.add_contact("Bob".into(), &keyless).await,
+            Err(Error::CardWithoutKey)
+        ));
+        assert!(carol.contacts().is_empty());
+
+        bob.receive(Origin::Courier).await.unwrap();
+        let card = bob.introductions()[0].card.mailbox();
+        bob.network.courier = None;
+        let issued = bob.wallet.addresses_issued();
+        assert!(matches!(
+            bob.accept_introduction(card, "Alice".into()).await,
+            Err(Error::NoCourier)
+        ));
+        assert_eq!(bob.wallet.addresses_issued(), issued);
+        assert!(bob.contacts().is_empty() && bob.introductions().len() == 1);
+        // With a courier again, it is accepted.
+        bob.network.courier = Some(url.clone());
+        bob.accept_introduction(card, "Alice".into()).await.unwrap();
+        alice.receive(Origin::Courier).await.unwrap();
+        assert!(alice.contacts()[0].accepted.is_some());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
