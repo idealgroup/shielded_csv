@@ -19,6 +19,7 @@ keccak.workspace = true
 serde.workspace = true
 bincode.workspace = true
 bitcoin-hpke.workspace = true
+ml-kem.workspace = true
 # The host check of `service_url::is_service_url`: the WHATWG URL parser, as
 # a browser's. Already in the graph under reqwest; parsing only, no network.
 url = "2.5.8"

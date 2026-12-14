@@ -44,8 +44,8 @@ use crate::contacts::{Arrival, Card, Contact, ContactId, RequestId, RequestState
 use crate::courier::{self, CourierClient, Mailbox, SharedClock};
 use crate::lightning::{self, AddressTerms, PayoutClient, PayoutTerms};
 use crate::message::{
-    CourierMessage, DetachedHandoff, open_message_for, verifies_attribution, verifies_carried_card,
-    verifies_introduction,
+    CourierMessage, DetachedHandoff, Peer, Sender, open_message_for, split_keyed,
+    verifies_attribution, verifies_carried_card, verifies_introduction,
 };
 use crate::names;
 use crate::publisher::{self, PublisherClient, PublisherStatus};
@@ -71,6 +71,7 @@ use glass_core::claim::coin::{CoinHandoff, PendingCoin};
 use glass_core::claim::deposit::GenesisDeposit;
 use glass_core::claim::sigil::{Nullifier, Sigil, verify_receipt};
 use glass_core::claim::withdrawal::{PolicyError, WithdrawalOpening, verify_acknowledgement};
+use glass_core::courier::{accept_key, contact_key, encapsulate, kem_commitment};
 use glass_core::hash::{Digest, Untagged, ZERO_DIGEST, hash};
 use glass_core::ledger::{
     BlockCommitment, LedgerRef, StateRoot,
@@ -85,7 +86,7 @@ use glass_core::relations::prepare::Prepared;
 use glass_core::relations::state_transition::deposit::DepositCoin;
 use glass_core::relations::{self, AccountProver, Mock};
 use glass_core::resource::{
-    id::{Address, MailboxId, MailboxOpening, PrivateKey, PublicKey},
+    id::{Address, MailboxId, MailboxOpening, PublicKey},
     value::Value,
 };
 use glass_core::transaction::Transaction;
@@ -128,11 +129,31 @@ struct PreparedDelivery<P: AccountProver> {
     proof: SentCoin<P>,
     client: CourierClient,
     opening: MailboxOpening,
-    sender: Option<PrivateKey>,
+    sender: Option<Sender>,
     /// The card to attach, for a payee that is no contact.
     card: Option<PaymentRequest>,
     /// The note that goes with the coin ([`Recipient::note`]).
     note: Option<Vec<u8>>,
+}
+
+/// A mailbox entry opened: the contact whose keys authenticated it, if any,
+/// and its message.
+struct Opened<P: AccountProver> {
+    sender: Option<ContactId>,
+    message: CourierMessage<P>,
+    keyed: Option<Keyed>,
+}
+
+/// What an entry sealed behind an ML-KEM ciphertext
+/// ([`crate::message::keyed`]) opened under.
+enum Keyed {
+    /// A pending contact's acceptance, under this key
+    /// ([`glass_core::courier::accept_key`]).
+    Acceptance([u8; 32]),
+    /// An accepted introducer's message from before it heard from this
+    /// wallet under the key the two share, which is this one
+    /// ([`glass_core::courier::contact_key`]).
+    Answer([u8; 32]),
 }
 
 /// The message handing over `handoff`: with its payer's note if it has one
@@ -1052,6 +1073,9 @@ pub enum Error {
     /// The contact has not accepted this wallet's introduction yet, so only
     /// its public card is known, which takes introductions alone.
     ContactPending(ContactId),
+    /// The contact has not answered this wallet's acceptance of its
+    /// introduction yet, so the two share no key to send it anything under.
+    ContactUnconfirmed(ContactId),
     /// The card is already the contact's.
     AlreadyContact(ContactId),
     /// The card is an address of this wallet's own.
@@ -1387,6 +1411,10 @@ impl std::fmt::Display for Error {
             Error::ContactPending(id) => write!(
                 f,
                 "contact {id} has not accepted the introduction yet; wait for it"
+            ),
+            Error::ContactUnconfirmed(id) => write!(
+                f,
+                "contact {id} has not confirmed the acceptance yet; wait for it"
             ),
             Error::AlreadyContact(id) => write!(f, "the card is already contact {id}'s"),
             Error::OwnCard => write!(f, "the card is an address of this wallet's own"),
@@ -2518,6 +2546,28 @@ impl<P: AccountProver> WalletService<P> {
     fn sender_card(&self, recipient: &MailboxOpening) -> Option<u32> {
         self.attribution(recipient)
             .map(|contact| contact.acknowledged_card())
+    }
+
+    /// Who the handoff of `transfer` is sealed as sent by: the card given
+    /// with it, or the card that tells its payee, a contact, who paid, with
+    /// the key the two share. `None` sends it anonymously, as a payment told
+    /// to a contact goes once the two share no key.
+    fn handoff_sender(&self, transfer: &Transfer) -> Option<Sender> {
+        let index = transfer.sender_card?;
+        let key = self.wallet.mailbox_key(index);
+        if transfer.card_shared {
+            return Some(Sender::card(key));
+        }
+        let contact = self
+            .wallet
+            .contacts()
+            .list()
+            .iter()
+            .find(|contact| contact.mine.contains(&index))?;
+        Some(Sender {
+            key,
+            shared: Some(*contact.shared()?),
+        })
     }
 
     /// The contacts `recipient` belongs to as far as this wallet knows: the
@@ -7053,9 +7103,7 @@ impl<P: AccountProver> WalletService<P> {
                 let opening = transfer
                     .recipient_opening
                     .ok_or(Error::NoOpening(payment))?;
-                let sender = transfer
-                    .sender_card
-                    .map(|index| self.wallet.mailbox_key(index));
+                let sender = self.handoff_sender(&transfer);
                 let note = self.wallet.note(&transfer.coin).map(<[u8]>::to_vec);
                 let message =
                     handoff_message(handoff.clone(), self.attached_card(&transfer)?, note);
@@ -7134,10 +7182,9 @@ impl<P: AccountProver> WalletService<P> {
             .recipient_opening
             .ok_or(Error::NoOpening(transfer.id))?;
         // A file carries no card: the payee reads it without the courier.
-        let sender = transfer
-            .sender_card
-            .filter(|_| !transfer.card_shared)
-            .map(|index| self.wallet.mailbox_key(index));
+        let sender = self
+            .handoff_sender(transfer)
+            .filter(|_| !transfer.card_shared);
         DetachedHandoff::seal(self.network.id(), &opening, sender.as_ref(), handoff)
             .ok_or(Error::BadHandoff)
     }
@@ -7300,7 +7347,7 @@ impl<P: AccountProver> WalletService<P> {
                         .as_ref()
                         .and_then(|t| t.courier.clone())
                         .ok_or(Error::NoCourier)?;
-                    let sender_card = transfer.as_ref().and_then(|t| t.sender_card);
+                    let sender = transfer.as_ref().and_then(|t| wallet.handoff_sender(t));
                     let card = match &transfer {
                         Some(transfer) => wallet.attached_card(transfer)?,
                         None => None,
@@ -7316,7 +7363,7 @@ impl<P: AccountProver> WalletService<P> {
                     Ok::<_, Error>(PreparedDelivery {
                         proof: wallet.delivery_proof(id)?,
                         client: wallet.courier_client(&courier)?,
-                        sender: sender_card.map(|index| wallet.wallet.mailbox_key(index)),
+                        sender,
                         card,
                         opening,
                         note,
@@ -7633,10 +7680,7 @@ impl<P: AccountProver> WalletService<P> {
                     }
                 };
                 let outcome = match self.open_entry(*index, mailbox, &envelope) {
-                    Some((sender, message)) => {
-                        self.take_entry(*index, sender, message, url, mailbox, &entry)
-                            .await
-                    }
+                    Some(opened) => self.take_entry(*index, opened, url, mailbox, &entry).await,
                     // On a mailbox kept for a contact, an entry that does not
                     // open may be a message under a card key not yet known,
                     // or one a leaked key sealed: it is left to expire, not
@@ -7695,14 +7739,13 @@ impl<P: AccountProver> WalletService<P> {
 
     /// Open a mailbox's message and, for a contact mailbox, verify its
     /// sender. Payments open in base mode and may carry separate attribution.
-    /// Only the current contact key opens control messages, with one
-    /// exception for re-acknowledging an exact applied rotation.
-    fn open_entry(
-        &self,
-        index: u32,
-        mailbox: &Mailbox,
-        envelope: &[u8],
-    ) -> Option<(Option<ContactId>, CourierMessage<P>)> {
+    /// Only the current contact key opens control messages, under the key
+    /// the pair shares, with one exception for re-acknowledging an exact
+    /// applied rotation. Two messages come behind an ML-KEM ciphertext and
+    /// open under the key it gives ([`Keyed`]): the acceptance of this
+    /// wallet's introduction, and an accepted introducer's answer to this
+    /// wallet's acceptance.
+    fn open_entry(&self, index: u32, mailbox: &Mailbox, envelope: &[u8]) -> Option<Opened<P>> {
         let hrp = self.network.chain.hrp();
         let contacts = self.wallet.contacts();
         let contact = match contacts.role(index) {
@@ -7711,18 +7754,22 @@ impl<P: AccountProver> WalletService<P> {
         };
         if let Some(message) = open_message_for(hrp, &mailbox.opening, &mailbox.key, None, envelope)
         {
-            return Some(match message {
+            let (sender, message) = match message {
                 CourierMessage::AttributedHandoff {
                     handoff,
                     attribution,
                 } => {
                     let sender = contact.filter(|contact| {
                         contact.cards().any(|card| {
+                            let from = Peer {
+                                key: &card.opening.key,
+                                shared: contact.shared(),
+                            };
                             verifies_attribution(
                                 hrp,
                                 mailbox.mailbox(),
                                 &mailbox.key,
-                                &card.opening.key,
+                                from,
                                 &handoff,
                                 &attribution,
                             )
@@ -7759,26 +7806,90 @@ impl<P: AccountProver> WalletService<P> {
                     (None, message)
                 }
                 message => (None, message),
+            };
+            return Some(Opened {
+                sender,
+                message,
+                keyed: None,
             });
         }
         let contact = contact?;
-        let open =
-            |sender| open_message_for(hrp, &mailbox.opening, &mailbox.key, Some(sender), envelope);
-        if let Some(message) = open(&contact.card.0.opening.key) {
-            return Some((Some(contact.id), message));
+        let open = |key: &PublicKey, shared: &[u8; 32], envelope: &[u8]| {
+            let sender = Peer {
+                key,
+                shared: Some(shared),
+            };
+            open_message_for(hrp, &mailbox.opening, &mailbox.key, Some(sender), envelope)
+        };
+        let opened = |message, keyed| {
+            Some(Opened {
+                sender: Some(contact.id),
+                message,
+                keyed,
+            })
+        };
+        let card = &contact.card.0.opening.key;
+        if contact.pending {
+            // From the card an acceptance gave, under the key only the
+            // owner of the public card derives: the acceptance was its.
+            if let (Some(accepted), Some(shared)) = (&contact.accepted, contact.shared())
+                && let Some(message) = open(&accepted.card.0.opening.key, shared, envelope)
+            {
+                return opened(message, None);
+            }
+            let (ct, envelope) = split_keyed(envelope)?;
+            let kem = self.wallet.contact_kem_key(index);
+            let half = accept_key(
+                &mailbox.mailbox(),
+                &kem_commitment(&kem.public()),
+                ct,
+                &kem.decapsulate(ct)?,
+            );
+            return match open(card, &half, envelope)? {
+                message @ CourierMessage::Acceptance { .. } => {
+                    opened(message, Some(Keyed::Acceptance(half)))
+                }
+                _ => None,
+            };
+        }
+        let Some(shared) = contact.shared() else {
+            // The introducer's answer to the acceptance it is owed: under
+            // the card, whichever of this wallet's, that it holds.
+            let reply = contact.reply.as_ref()?;
+            let (ct, envelope) = split_keyed(envelope)?;
+            return reply.variants.iter().find_map(|variant| {
+                let kem = self.wallet.contact_kem_key(variant.mailbox);
+                let key = contact_key(
+                    &reply.key.0,
+                    &self.wallet.opening_at(variant.mailbox).mailbox(),
+                    &kem_commitment(&kem.public()),
+                    ct,
+                    &kem.decapsulate(ct)?,
+                );
+                opened(open(card, &key, envelope)?, Some(Keyed::Answer(key)))
+            });
+        };
+        if let Some(message) = open(card, shared, envelope) {
+            return opened(message, None);
+        }
+        // Its answer again: it has not heard from this wallet under the key.
+        if let Some((_, envelope)) = split_keyed(envelope)
+            && let Some(message) = open(card, shared, envelope)
+        {
+            return opened(message, Some(Keyed::Answer(*shared)));
         }
         let rotation = contact.applied_rotation.as_ref()?;
-        let message = open(&rotation.previous)?;
+        let message = open(&rotation.previous, shared, envelope)?;
         if let CourierMessage::ContactUpdate { card, time } = &message
             && rotation.matches(card, *time)
         {
-            return Some((Some(contact.id), message));
+            return opened(message, None);
         }
         None
     }
 
-    /// Take entry `entry` of the mailbox at `index`, opened in the mode
-    /// `sender` says: act on its message, then save what that produced,
+    /// Take entry `entry` of the mailbox at `index`, as it opened: act on
+    /// its message, then save what that produced,
     /// before the caller skips the entry for the session or deletes it from
     /// the courier. Every kind of message takes this one path, so no entry is
     /// passed over or deleted for a change a reopen would not have: a failed
@@ -7795,15 +7906,14 @@ impl<P: AccountProver> WalletService<P> {
     async fn take_entry(
         &mut self,
         index: u32,
-        sender: Option<ContactId>,
-        message: CourierMessage<P>,
+        opened: Opened<P>,
         courier: &str,
         mailbox: &Mailbox,
         entry: &courier::Entry,
     ) -> Result<Taken, Error> {
         self.checkpoint = Some(self.wallet.clone());
         let taken = self
-            .take_message(index, sender, message, courier, mailbox, entry)
+            .take_message(index, opened, courier, mailbox, entry)
             .await;
         let before = self.checkpoint.take().expect("set for the entry");
         let saved = match taken {
@@ -7830,17 +7940,47 @@ impl<P: AccountProver> WalletService<P> {
         }
     }
 
-    /// Act on `message`, found as `entry` in the mailbox at `index`, opened
-    /// in the mode `sender` says, in memory: [`Self::take_entry`] saves it.
+    /// Act on the message `opened`, found as `entry` in the mailbox at
+    /// `index`, in memory: [`Self::take_entry`] saves it.
     async fn take_message(
         &mut self,
         index: u32,
-        sender: Option<ContactId>,
-        message: CourierMessage<P>,
+        opened: Opened<P>,
         courier: &str,
         mailbox: &Mailbox,
         entry: &courier::Entry,
     ) -> Result<Taken, Error> {
+        let Opened {
+            sender,
+            message,
+            keyed,
+        } = opened;
+        // An acceptance shows only that its sender read the introduction:
+        // it is kept until the card's owner is heard from.
+        if let (Some(from), CourierMessage::Acceptance { card, time, kem }) = (sender, &message) {
+            let Some(Keyed::Acceptance(half)) = keyed else {
+                return Err(Error::Courier(courier::ClientError::Malformed));
+            };
+            self.take_acceptance(from, card.clone(), *time, kem, half)?;
+            return Ok(Taken::Done(None));
+        }
+        if let Some(from) = sender {
+            // The introducer's answer agrees the key, and waits for this
+            // wallet's first message under it to take the acceptance as the
+            // card owner's.
+            if let Some(Keyed::Answer(key)) = keyed {
+                self.wallet.contacts_mut().agreed(from, key);
+            }
+            // The first message under the key only the owner of the public
+            // card derives: the acceptance kept was its, and is applied.
+            if let Some(accepted) = self.contact(from)?.accepted.clone() {
+                self.apply_contact_update(from, accepted.card.0, accepted.time)
+                    .await?;
+                if self.contact(from)?.pending {
+                    return Ok(Taken::Done(None));
+                }
+            }
+        }
         // Authenticated under the sender's card, in a mailbox kept for it:
         // whatever the message, the sender holds this wallet's card for it,
         // so it read the acceptance, if one is owed. On the card a rotation
@@ -7992,6 +8132,7 @@ impl<P: AccountProver> WalletService<P> {
                     card,
                     request,
                     attribution,
+                    kem,
                 },
             ) if role == Role::Public
                 || self.wallet.contacts().holding(card.mailbox()).is_some()
@@ -8033,7 +8174,7 @@ impl<P: AccountProver> WalletService<P> {
                 let hash = request.as_ref().map(|r| r.request_hash().expect("checked"));
                 let from_card = card.mailbox();
                 let taken =
-                    self.take_introduction_entry(role, card, request.clone(), hash, arrival, entry);
+                    self.take_introduction_entry(role, card, kem, request.clone(), hash, arrival);
                 // The one point every introduction entry passes before it is
                 // deleted, by whatever branch: settled, dismissed, under a
                 // card no longer accepted, or refused off the public card. A
@@ -8061,7 +8202,7 @@ impl<P: AccountProver> WalletService<P> {
     }
 
     /// [`Self::take_message`] of an introduction whose card and request
-    /// verified, met in a mailbox of role `role` as `entry`: kept under a
+    /// verified, met in a mailbox of role `role` as `arrival`: kept under a
     /// contact's record or among [`Self::introductions`], or dealt with and
     /// to be deleted, which [`Self::take_message`] records first if this
     /// wallet paid the request.
@@ -8069,10 +8210,10 @@ impl<P: AccountProver> WalletService<P> {
         &mut self,
         role: Role,
         card: PaymentRequest,
+        kem: Vec<u8>,
         request: Option<PaymentRequest>,
         hash: Option<Digest>,
         arrival: Arrival,
-        entry: &courier::Entry,
     ) -> Result<Taken, Error> {
         // A request already taken under this card is that record's,
         // found again: the card's key authenticated the same sender,
@@ -8161,7 +8302,8 @@ impl<P: AccountProver> WalletService<P> {
                 }
                 self.introductions.push(Introduction {
                     card: card.clone(),
-                    posted_at: entry.posted_at,
+                    kem: kem.clone(),
+                    posted_at: arrival.posted_at,
                     requests: Vec::new(),
                     bare: Vec::new(),
                     card_at: 0,
@@ -8178,7 +8320,7 @@ impl<P: AccountProver> WalletService<P> {
                 self.introductions.len() - 1
             }
         };
-        self.introductions[at].take(card, request, arrival);
+        self.introductions[at].take(card, kem, request, arrival);
         Ok(Taken::Kept)
     }
 
@@ -8960,6 +9102,9 @@ impl<P: AccountProver> WalletService<P> {
                 let _ = self.send_contact_updates().await;
                 let _ = self.send_declines().await;
                 let receipts = self.pull().await;
+                // An acceptance the pull took, or an answer to one, asks for
+                // an update at once: the contact waits for it to confirm.
+                let _ = self.send_contact_updates().await;
                 self.retry_rotations().await;
                 // What the pull changed after its last save, or what a save
                 // that failed left in memory, is saved once at its end: the
@@ -9015,14 +9160,11 @@ impl<P: AccountProver> WalletService<P> {
             contact
                 .cards()
                 .any(|card| {
-                    sealed.verifies_attribution(
-                        network,
-                        mailbox,
-                        &key,
-                        &card.opening.key,
-                        &handoff,
-                        attribution,
-                    )
+                    let from = Peer {
+                        key: &card.opening.key,
+                        shared: contact.shared(),
+                    };
+                    sealed.verifies_attribution(network, mailbox, &key, from, &handoff, attribution)
                 })
                 .then_some(id)
         });
@@ -9934,6 +10076,7 @@ fn same_terms(a: &PaymentRequest, b: &PaymentRequest) -> bool {
         memo,
         nonce: _,
         card,
+        kem,
         identity,
         signature: _,
         unknown,
@@ -9945,6 +10088,7 @@ fn same_terms(a: &PaymentRequest, b: &PaymentRequest) -> bool {
         && *amount == b.amount
         && *memo == b.memo
         && *card == b.card
+        && *kem == b.kem
         && *identity == b.identity
         && *unknown == b.unknown
 }
@@ -11220,6 +11364,8 @@ mod tests {
                     answers,
                     posted: true,
                 }],
+                key: crate::contacts::SharedKey([0; 32]),
+                ct: Vec::new(),
             },
         );
         id
@@ -11270,6 +11416,176 @@ mod tests {
         let kept = answers(&[(&url, held), (&down, [1; 32])]);
         assert_eq!(answered(&bob.wallet, id), kept);
         assert_eq!(answered(&reopened(&stored).await, id), kept);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Two wallets at one courier, and the first holding the other's public
+    /// card as a pending contact it has introduced itself to.
+    async fn introduced(url: &str) -> (WalletService, WalletService, ContactId, PaymentRequest) {
+        let (mut alice, mut bob) = (service(), service());
+        for wallet in [&mut alice, &mut bob] {
+            wallet.network.courier = Some(url.to_string());
+            wallet.persist().await.unwrap();
+        }
+        let public = bob.public_card().await.unwrap();
+        let id = alice.add_contact("Bob".into(), &public).await.unwrap();
+        alice
+            .send_contact_request(id, Some(Value(3)), None)
+            .await
+            .unwrap();
+        (alice, bob, id, public)
+    }
+
+    /// A contact pair agrees its key in four messages: the introduction,
+    /// its acceptance, the introducer's answer and the acceptor's update.
+    /// The acceptor sends nothing authenticated before the answer, and the
+    /// introducer takes the card the acceptance carried only on the first
+    /// message under the key, which takes the secret key of the public
+    /// card's ML-KEM key to derive.
+    #[tokio::test]
+    async fn a_contact_pair_agrees_its_key_before_the_acceptance_is_taken() {
+        let (_store, url, dir) = courier_at("handshake").await;
+        let (mut alice, mut bob, id, public) = introduced(&url).await;
+        bob.receive(Origin::Courier).await.unwrap();
+        let card = bob.introductions()[0].card.mailbox();
+        let bobs = bob.accept_introduction(card, "Alice".into()).await.unwrap();
+        let unconfirmed = bob.contact(bobs).unwrap();
+        assert!(unconfirmed.shared().is_none() && unconfirmed.acceptance_unconfirmed());
+        assert!(matches!(
+            bob.send_contact_request(bobs, Some(Value(1)), None).await,
+            Err(Error::ContactUnconfirmed(_))
+        ));
+
+        // Alice keeps the acceptance and answers it: Bob's card for her is
+        // not her contact's yet.
+        alice.receive(Origin::Courier).await.unwrap();
+        let pending = alice.contact(id).unwrap();
+        assert!(pending.pending && pending.accepted.is_some() && !pending.due);
+        assert_eq!(pending.card.0, public);
+
+        // Bob takes her answer, which agrees the key, and sends an update.
+        bob.receive(Origin::Courier).await.unwrap();
+        let confirmed = bob.contact(bobs).unwrap();
+        assert!(!confirmed.acceptance_unconfirmed() && !confirmed.due);
+        assert_eq!(confirmed.shared(), alice.contact(id).unwrap().shared());
+        assert!(confirmed.shared().is_some());
+
+        // His update, under the key, makes his card her contact's.
+        alice.receive(Origin::Courier).await.unwrap();
+        let accepted = alice.contact(id).unwrap();
+        assert!(!accepted.pending && accepted.accepted.is_none());
+        assert_eq!(
+            accepted.card.0.mailbox(),
+            bob.wallet.opening_at(confirmed.my_card()).mailbox()
+        );
+
+        // Requests pass both ways, under the key.
+        bob.send_contact_request(bobs, Some(Value(1)), None)
+            .await
+            .unwrap();
+        alice.receive(Origin::Courier).await.unwrap();
+        assert_eq!(alice.requests().len(), 1);
+        alice
+            .send_contact_request(id, Some(Value(2)), None)
+            .await
+            .unwrap();
+        bob.receive(Origin::Courier).await.unwrap();
+        assert_eq!(bob.requests().len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Whoever holds the secret key of the public card, as a quantum
+    /// computer gives it, but not the secret of the ML-KEM key the card
+    /// commits to, can send an acceptance the introducer keeps, and no
+    /// more: it does not read the introducer's answer, nothing it sends
+    /// makes its card the contact's, and the card owner's own acceptance
+    /// still completes.
+    #[tokio::test]
+    async fn an_acceptance_without_the_cards_kem_key_is_never_taken() {
+        use crate::message::{keyed, seal_message_for};
+        let (store, url, dir) = courier_at("handshake-forged").await;
+        let (mut alice, mut bob, id, public) = introduced(&url).await;
+        let mut eve = service();
+        eve.network.courier = Some(url.clone());
+        eve.persist().await.unwrap();
+        let hrp = Chain::Local.hrp();
+        let mut rng = rand::make_rng::<StdRng>();
+        let mine = alice.contact(id).unwrap().my_card();
+        let alices = alice.card_at(mine, None).unwrap();
+        let bobs_public = bob.wallet.contacts().public_card().unwrap();
+
+        // Eve's acceptance: Bob's card key and his public ML-KEM key, which
+        // the card commits to, with a card of her own.
+        let eves = eve.public_card().await.unwrap();
+        let alices_kem = alice.wallet.contact_kem_key(mine).public();
+        let bobs_key = bob.wallet.mailbox_key(bobs_public);
+        let bobs_kem = bob.wallet.contact_kem_key(bobs_public).public();
+        let forge = |kem: Vec<u8>, time: u64, rng: &mut StdRng| {
+            let (ct, secret) = encapsulate(&alices_kem, rng).unwrap();
+            let half = accept_key(&alices.mailbox(), &alices.kem.unwrap(), &ct, &secret);
+            let sender = Sender {
+                key: bobs_key,
+                shared: Some(half),
+            };
+            let acceptance = CourierMessage::<Mock>::Acceptance {
+                card: eves.clone(),
+                time,
+                kem,
+            };
+            let envelope =
+                seal_message_for(hrp, &alices.opening, Some(&sender), &acceptance).unwrap();
+            (keyed(&ct, &envelope), half)
+        };
+        // Under a key of her own, which the card does not commit to, it is
+        // not even kept.
+        let (swapped, _) = forge(eve.wallet.contact_kem_key(0).public(), 1, &mut rng);
+        store.post(&alices.mailbox(), &swapped, unix_now()).unwrap();
+        alice.receive(Origin::Courier).await.unwrap();
+        assert!(alice.contact(id).unwrap().accepted.is_none());
+
+        let (forged, half) = forge(bobs_kem, 1, &mut rng);
+        store.post(&alices.mailbox(), &forged, unix_now()).unwrap();
+        alice.receive(Origin::Courier).await.unwrap();
+        let kept = alice.contact(id).unwrap();
+        assert!(kept.pending && kept.accepted.is_some());
+        assert_eq!(kept.card.0, public);
+        // Alice's answer reached Eve's card, sealed under a key Eve lacks:
+        // all she holds is the key of her own acceptance.
+        assert_eq!(store.list(&eves.mailbox(), 0).unwrap().len(), 1);
+        let update = CourierMessage::<Mock>::ContactUpdate {
+            card: eves.clone(),
+            time: unix_now() + 5,
+        };
+        let sender = Sender {
+            key: eve
+                .wallet
+                .mailbox_key(eve.wallet.contacts().public_card().unwrap()),
+            shared: Some(half),
+        };
+        let envelope = seal_message_for(hrp, &alices.opening, Some(&sender), &update).unwrap();
+        store
+            .post(&alices.mailbox(), &envelope, unix_now())
+            .unwrap();
+        alice.receive(Origin::Courier).await.unwrap();
+        let still = alice.contact(id).unwrap();
+        assert!(still.pending);
+        assert_eq!(still.card.0, public);
+
+        // Bob's own acceptance, later than hers, completes.
+        bob.receive(Origin::Courier).await.unwrap();
+        let card = bob.introductions()[0].card.mailbox();
+        let bobs = bob.accept_introduction(card, "Alice".into()).await.unwrap();
+        alice.receive(Origin::Courier).await.unwrap();
+        bob.receive(Origin::Courier).await.unwrap();
+        alice.receive(Origin::Courier).await.unwrap();
+        let accepted = alice.contact(id).unwrap();
+        assert!(!accepted.pending);
+        assert_eq!(
+            accepted.card.0.mailbox(),
+            bob.wallet
+                .opening_at(bob.contact(bobs).unwrap().my_card())
+                .mailbox()
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

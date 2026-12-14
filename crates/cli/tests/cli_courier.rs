@@ -707,8 +707,12 @@ async fn contacts_and_requests_through_the_binary() {
         run(&bob_key, &["request", "list"]).await,
         "no requests waiting"
     );
-    // Accepting makes it a request from the new contact.
+    // Accepting makes it a request from the new contact. Alice keeps the
+    // acceptance and answers it, Bob takes her answer and sends an update
+    // under the key the two then share, and that makes his card hers.
     run(&bob_key, &["contact", "accept", &address, "alice"]).await;
+    run(&alice_key, &["receive"]).await;
+    run(&bob_key, &["receive"]).await;
     run(&alice_key, &["receive"]).await;
     let list = run(&alice_key, &["contact", "list"]).await;
     assert!(list.contains("bob") && !list.contains("pending"), "{list}");
@@ -806,6 +810,10 @@ async fn requests_are_listed_and_dismissed_through_a_courier_outage() {
     let (introductions, _) = run(&bob_key, &["contact", "introductions"]).await;
     let address = introductions.split_whitespace().next().unwrap().to_owned();
     run(&bob_key, &["contact", "accept", &address, "alice"]).await;
+    // The two agree their key: Alice answers the acceptance, and Bob's
+    // update under the key makes his card hers.
+    run(&alice_key, &["receive"]).await;
+    run(&bob_key, &["receive"]).await;
     run(&alice_key, &["receive"]).await;
 
     down.store(true, Ordering::SeqCst);

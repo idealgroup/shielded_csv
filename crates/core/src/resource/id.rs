@@ -153,6 +153,9 @@ pub(crate) mod tag {
     /// [`IDSeed::payout_hint_mask`] — what masks the address index a
     /// wallet's claim at a names service carries.
     pub const PAYOUT_HINT: Label = Label(0x1a);
+    /// [`IDSeed::contact_kem_seed`] — the seed of the per-index ML-KEM key
+    /// a contact pair's key is agreed under.
+    pub const CONTACT_KEM_KEY: Label = Label(0x1b);
 
     // The ledger-side preimages. They start at 0x20, leaving the values
     // below for account-side tags.
@@ -330,6 +333,23 @@ impl IDSeed {
             SecretKey::from_slice(&hash(tag::MAILBOX_KEY, &[&self.0, &index.to_le_bytes()]))
                 .expect("a digest is a valid secret key with overwhelming probability"),
         )
+    }
+
+    /// The seed of the ML-KEM-768 key of the account's address at `index`
+    /// ([`crate::courier::ContactKemKey`]), FIPS 203's `d ‖ z`:
+    ///
+    /// ```text
+    /// kem_seed_i = H(0x1b ‖ seed ‖ i_le ‖ 0) ‖ H(0x1b ‖ seed ‖ i_le ‖ 1)
+    /// ```
+    ///
+    /// From the seed, so a restored wallet still holds the key each of its
+    /// cards commits to.
+    pub fn contact_kem_seed(&self, index: u32) -> [u8; 64] {
+        let half = |n: u8| hash(tag::CONTACT_KEM_KEY, &[&self.0, &index.to_le_bytes(), &[n]]);
+        let mut seed = [0u8; 64];
+        seed[..32].copy_from_slice(&half(0));
+        seed[32..].copy_from_slice(&half(1));
+        seed
     }
 
     /// The key that signs this seed's account backup, whose x-only public
@@ -847,6 +867,7 @@ mod tests {
             tag::NAMES_MESSAGE,
             tag::NAME_KEY,
             tag::PAYOUT_HINT,
+            tag::CONTACT_KEM_KEY,
             tag::ACCOUNT_STATE_HASH,
             tag::COIN_SEED,
             tag::BUNDLE_MESSAGE,

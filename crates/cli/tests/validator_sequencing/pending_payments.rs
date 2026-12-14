@@ -788,6 +788,7 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
         .unwrap();
     let mut busy = fixture.open(&saved, ReqwestTransport::shared()).await;
     let other = busy.public_card().await.unwrap();
+    let kem = alice.wallet().contact_kem_key(0).public();
     fixture
         .courier
         .post(
@@ -795,16 +796,20 @@ async fn l2_landed_handoffs_bypass_full_queues_and_bad_proofs_remain_retryable()
             &glass_wallet::message::seal_message(
                 "rscsv",
                 &other.opening,
-                Some(&alice.wallet().mailbox_key(0)),
+                Some(&glass_wallet::message::Sender::card(
+                    alice.wallet().mailbox_key(0),
+                )),
                 &glass_wallet::message::CourierMessage::Introduction {
                     card: PaymentRequest {
                         card: true,
+                        kem: Some(glass_core::courier::kem_commitment(&kem)),
                         ..fixture.request(&alice)
                     }
                     .signed(&alice.wallet().mailbox_key(0))
                     .unwrap(),
                     request: None,
                     attribution: Vec::new(),
+                    kem,
                 },
             )
             .unwrap(),

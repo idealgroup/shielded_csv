@@ -1,6 +1,8 @@
 //! What wallets and couriers compute for each other: the signatures that
-//! authorise mailbox access and backup uploads, and the HPKE envelope every
-//! courier message travels in (spec: Mailbox keys, Courier messages).
+//! authorise mailbox access and backup uploads, the HPKE envelope every
+//! courier message travels in, and the ML-KEM exchange that gives a contact
+//! pair the key its envelopes are also sealed under (spec: Mailbox keys,
+//! Courier messages).
 //!
 //! None of this is in a circuit, so the hashes are BIP340 tagged SHA-256
 //! hashes ([`tagged_hash`]) rather than the protocol hash of
@@ -9,9 +11,11 @@
 
 use bitcoin::hashes::{Hash, HashEngine, sha256};
 use bitcoin_hpke::{
-    Deserializable, OpModeR, OpModeS, Serializable, aead::ChaCha20Poly1305, kdf::HkdfSha256,
-    kem::SecpK256HkdfSha256,
+    Deserializable, OpModeR, OpModeS, PskBundle, Serializable, aead::ChaCha20Poly1305,
+    kdf::HkdfSha256, kem::SecpK256HkdfSha256,
 };
+use ml_kem::kem::{Decapsulate, Encapsulate, KeyExport};
+use ml_kem::{DecapsulationKey768, EncapsulationKey768};
 use secp256k1::{Message, Parity, SECP256K1};
 
 use crate::claim::sigil::Signature;
@@ -31,8 +35,16 @@ pub const TAG_REQUEST: &str = "scsv/request";
 /// Tag of the envelope's HPKE `info`.
 pub const TAG_ENVELOPE: &str = "scsv/envelope";
 
+/// Tag of [`kem_commitment`].
+pub const TAG_KEM_KEY: &str = "scsv/kem-key";
+/// Tag of [`accept_key`].
+pub const TAG_ACCEPT_KEY: &str = "scsv/accept-key";
+/// Tag of [`contact_key`], and the HPKE `psk_id` of every envelope sealed
+/// under a pre-shared key.
+pub const TAG_CONTACT_KEY: &str = "scsv/contact-key";
+
 /// The envelope version this implementation seals and opens.
-pub const ENVELOPE_VERSION: u8 = 0;
+pub const ENVELOPE_VERSION: u8 = 1;
 
 /// How long a mailbox signature stays valid either side of the courier's
 /// clock.
@@ -266,23 +278,33 @@ fn kem_private(key: &PrivateKey) -> KemPrivate {
 /// The length of an envelope's encapsulated key: an uncompressed SEC1 point.
 pub const ENC_BYTES: usize = 65;
 
+/// A key a contact pair shares, as HPKE takes it.
+fn psk_bundle(psk: &[u8; 32]) -> PskBundle<'_> {
+    PskBundle {
+        psk,
+        psk_id: TAG_CONTACT_KEY.as_bytes(),
+    }
+}
+
 /// Seal `plaintext` to `recipient`'s key as `enc ‖ ct`: in anonymous mode
 /// (HPKE base) when `sender` is `None`, else in authenticated mode (HPKE auth)
-/// under the sender's key.
+/// under the sender's key; with `psk`, a key the two share
+/// ([`accept_key`], [`contact_key`]), in the PSK variant of that mode, which
+/// only a holder of that key seals or opens.
 pub fn seal(
     recipient: &PublicKey,
     sender: Option<&PrivateKey>,
+    psk: Option<&[u8; 32]>,
     info: &[u8; 32],
     plaintext: &[u8],
     rng: &mut impl rand::Rng,
 ) -> Vec<u8> {
-    let mode = match sender {
-        None => OpModeS::Base,
-        Some(key) => {
-            let private = kem_private(key);
-            let public = kem_public(&key.derive_pubkey());
-            OpModeS::Auth((private, public))
-        }
+    let keys = sender.map(|key| (kem_private(key), kem_public(&key.derive_pubkey())));
+    let mode = match (keys, psk) {
+        (None, None) => OpModeS::Base,
+        (None, Some(psk)) => OpModeS::Psk(psk_bundle(psk)),
+        (Some(keys), None) => OpModeS::Auth(keys),
+        (Some(keys), Some(psk)) => OpModeS::AuthPsk(keys, psk_bundle(psk)),
     };
     let (enc, ct) = bitcoin_hpke::single_shot_seal::<ChaCha20Poly1305, HkdfSha256, Kem, _>(
         &mode,
@@ -299,11 +321,12 @@ pub fn seal(
 }
 
 /// Open an envelope sealed to `recipient`: in anonymous mode when `sender` is
-/// `None`, else in authenticated mode from `sender`. `None` if it does not
-/// open in that mode.
+/// `None`, else in authenticated mode from `sender`, and under `psk` if it
+/// was sealed under one. `None` if it does not open so.
 pub fn open(
     recipient: &PrivateKey,
     sender: Option<&PublicKey>,
+    psk: Option<&[u8; 32]>,
     info: &[u8; 32],
     envelope: &[u8],
 ) -> Option<Vec<u8>> {
@@ -312,9 +335,11 @@ pub fn open(
     }
     let (enc, ct) = envelope.split_at(ENC_BYTES);
     let enc = Encapped::from_bytes(enc).ok()?;
-    let mode = match sender {
-        None => OpModeR::Base,
-        Some(key) => OpModeR::Auth(kem_public(key)),
+    let mode = match (sender, psk) {
+        (None, None) => OpModeR::Base,
+        (None, Some(psk)) => OpModeR::Psk(psk_bundle(psk)),
+        (Some(key), None) => OpModeR::Auth(kem_public(key)),
+        (Some(key), Some(psk)) => OpModeR::AuthPsk(kem_public(key), psk_bundle(psk)),
     };
     bitcoin_hpke::single_shot_open::<ChaCha20Poly1305, HkdfSha256, Kem>(
         &mode,
@@ -325,6 +350,100 @@ pub fn open(
         &[],
     )
     .ok()
+}
+
+/// The length of an ML-KEM-768 encapsulation key.
+pub const KEM_PUBLIC_BYTES: usize = 1184;
+/// The length of an ML-KEM-768 ciphertext.
+pub const KEM_CT_BYTES: usize = 1088;
+
+/// The ML-KEM-768 key of an address ([`IDSeed::contact_kem_seed`]), which
+/// its card commits to ([`kem_commitment`]) and a contact pair agrees its
+/// key under.
+///
+/// [`IDSeed::contact_kem_seed`]: crate::resource::id::IDSeed::contact_kem_seed
+pub struct ContactKemKey(DecapsulationKey768);
+
+impl ContactKemKey {
+    pub fn from_seed(seed: [u8; 64]) -> Self {
+        Self(DecapsulationKey768::from_seed(seed.into()))
+    }
+
+    /// The encapsulation key, as it is sent: [`KEM_PUBLIC_BYTES`].
+    pub fn public(&self) -> Vec<u8> {
+        self.0.encapsulation_key().to_bytes().to_vec()
+    }
+
+    /// The secret `ct` holds for this key. `None` unless `ct` is
+    /// [`KEM_CT_BYTES`]; a ciphertext made for another key gives a secret
+    /// nobody else holds.
+    pub fn decapsulate(&self, ct: &[u8]) -> Option<[u8; 32]> {
+        Some(self.0.decapsulate(&ct.try_into().ok()?).into())
+    }
+}
+
+/// A fresh secret for the holder of the encapsulation key `public`, as the
+/// ciphertext to send it ([`KEM_CT_BYTES`]) and the secret. `None` if
+/// `public` is no encapsulation key.
+pub fn encapsulate(public: &[u8], rng: &mut impl rand::CryptoRng) -> Option<(Vec<u8>, [u8; 32])> {
+    let key = EncapsulationKey768::new(&public.try_into().ok()?).ok()?;
+    let (ct, secret) = key.encapsulate_with_rng(rng);
+    Some((ct.to_vec(), secret.into()))
+}
+
+/// What a card commits to of its address's encapsulation key `public`:
+/// `H_kem(public)`.
+pub fn kem_commitment(public: &[u8]) -> [u8; 32] {
+    tagged_hash(TAG_KEM_KEY, public)
+}
+
+/// The key an acceptance is sealed under:
+///
+/// ```text
+/// H_accept(mailbox_I ‖ H_kem(ek_I) ‖ ct ‖ secret)
+/// ```
+///
+/// where `introducer` is the mailbox of the introducer's card, `commitment`
+/// that card's, and `ct` and `secret` the acceptor's encapsulation to the key
+/// it commits to. Only the holder of that key and the acceptor derive it.
+pub fn accept_key(
+    introducer: &MailboxId,
+    commitment: &[u8; 32],
+    ct: &[u8],
+    secret: &[u8; 32],
+) -> [u8; 32] {
+    let mut preimage = Vec::with_capacity(96 + ct.len());
+    preimage.extend_from_slice(&introducer.0);
+    preimage.extend_from_slice(commitment);
+    preimage.extend_from_slice(ct);
+    preimage.extend_from_slice(secret);
+    tagged_hash(TAG_ACCEPT_KEY, &preimage)
+}
+
+/// The key a contact pair seals its messages under:
+///
+/// ```text
+/// H_contact(accept_key ‖ mailbox_A ‖ H_kem(ek_A) ‖ ct ‖ secret)
+/// ```
+///
+/// where `card` is the mailbox of the card the introduction went to,
+/// `commitment` that card's, and `ct` and `secret` the introducer's
+/// encapsulation to the key it commits to. Deriving it takes the secret key
+/// of each side's card.
+pub fn contact_key(
+    accept_key: &[u8; 32],
+    card: &MailboxId,
+    commitment: &[u8; 32],
+    ct: &[u8],
+    secret: &[u8; 32],
+) -> [u8; 32] {
+    let mut preimage = Vec::with_capacity(128 + ct.len());
+    preimage.extend_from_slice(accept_key);
+    preimage.extend_from_slice(&card.0);
+    preimage.extend_from_slice(commitment);
+    preimage.extend_from_slice(ct);
+    preimage.extend_from_slice(secret);
+    tagged_hash(TAG_CONTACT_KEY, &preimage)
 }
 
 /// The `rand_core` 0.6 interface HPKE draws its ephemeral keys through, over
@@ -405,7 +524,9 @@ mod tests {
     }
 
     /// A key whose point has odd `y` still opens what was sealed to its
-    /// x-only form, in both modes, from both parities of sender.
+    /// x-only form, in every mode, from both parities of sender; and an
+    /// envelope opens in the mode it was sealed in, under the pre-shared key
+    /// it was sealed under, and no other.
     #[test]
     fn envelopes_open_in_their_own_mode_only() {
         let mut rng = rand::rngs::StdRng::seed_from_u64(1);
@@ -419,32 +540,101 @@ mod tests {
             .collect();
         assert!(parities.iter().any(|(_, p)| *p == Parity::Odd));
         assert!(parities.iter().any(|(_, p)| *p == Parity::Even));
+        let (psk, other_psk) = ([7u8; 32], [8u8; 32]);
         for (recipient, _) in &parities {
             for (sender, _) in &parities {
-                let base = seal(&recipient.derive_pubkey(), None, &info, b"hi", &mut rng);
-                assert_eq!(
-                    open(recipient, None, &info, &base).as_deref(),
-                    Some(&b"hi"[..])
-                );
-                assert_eq!(
-                    open(recipient, Some(&sender.derive_pubkey()), &info, &base),
-                    None
-                );
-
-                let auth = seal(
-                    &recipient.derive_pubkey(),
-                    Some(sender),
-                    &info,
-                    b"hi",
-                    &mut rng,
-                );
-                assert_eq!(
-                    open(recipient, Some(&sender.derive_pubkey()), &info, &auth).as_deref(),
-                    Some(&b"hi"[..])
-                );
-                assert_eq!(open(recipient, None, &info, &auth), None);
+                let public = sender.derive_pubkey();
+                let modes = [
+                    (None, None),
+                    (Some(sender), None),
+                    (None, Some(&psk)),
+                    (Some(sender), Some(&psk)),
+                ];
+                for (from, key) in modes {
+                    let sealed = seal(
+                        &recipient.derive_pubkey(),
+                        from,
+                        key,
+                        &info,
+                        b"hi",
+                        &mut rng,
+                    );
+                    for (opener, opening_key) in [
+                        (None, None),
+                        (Some(&public), None),
+                        (None, Some(&psk)),
+                        (Some(&public), Some(&psk)),
+                        (None, Some(&other_psk)),
+                        (Some(&public), Some(&other_psk)),
+                    ] {
+                        let same = opener.is_some() == from.is_some() && opening_key == key;
+                        assert_eq!(
+                            open(recipient, opener, opening_key, &info, &sealed).as_deref(),
+                            same.then_some(&b"hi"[..])
+                        );
+                    }
+                }
             }
         }
+    }
+
+    /// Each side of a contact pair derives the pair's key from the other's
+    /// ciphertext and its own secret key, and nobody holding neither does.
+    #[test]
+    fn a_contact_pair_agrees_its_key() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(3);
+        let seed = IDSeed([3u8; 32]);
+        let introducer = ContactKemKey::from_seed(seed.contact_kem_seed(1));
+        let acceptor = ContactKemKey::from_seed(seed.contact_kem_seed(2));
+        let (introducer_box, card) = (MailboxId([1u8; 32]), MailboxId([2u8; 32]));
+        assert_eq!(introducer.public().len(), KEM_PUBLIC_BYTES);
+
+        // The acceptor answers the introducer's key, the introducer the
+        // acceptor's.
+        let (ct2, secret2) = encapsulate(&introducer.public(), &mut rng).unwrap();
+        assert_eq!(ct2.len(), KEM_CT_BYTES);
+        let commitment = kem_commitment(&introducer.public());
+        let half = accept_key(&introducer_box, &commitment, &ct2, &secret2);
+        assert_eq!(
+            accept_key(
+                &introducer_box,
+                &commitment,
+                &ct2,
+                &introducer.decapsulate(&ct2).unwrap()
+            ),
+            half
+        );
+        let (ct1, secret1) = encapsulate(&acceptor.public(), &mut rng).unwrap();
+        let commitment = kem_commitment(&acceptor.public());
+        let whole = contact_key(&half, &card, &commitment, &ct1, &secret1);
+        assert_eq!(
+            contact_key(
+                &half,
+                &card,
+                &commitment,
+                &ct1,
+                &acceptor.decapsulate(&ct1).unwrap()
+            ),
+            whole
+        );
+
+        // Another key's holder derives neither; a changed field is another
+        // key.
+        let other = ContactKemKey::from_seed(seed.contact_kem_seed(3));
+        assert_ne!(other.decapsulate(&ct2).unwrap(), secret2);
+        assert_ne!(other.decapsulate(&ct1).unwrap(), secret1);
+        assert_ne!(
+            contact_key(&half, &introducer_box, &commitment, &ct1, &secret1),
+            whole
+        );
+        assert_ne!(
+            contact_key(&[0; 32], &card, &commitment, &ct1, &secret1),
+            whole
+        );
+
+        // Neither a truncated ciphertext nor a truncated key is taken.
+        assert_eq!(introducer.decapsulate(&ct2[1..]), None);
+        assert!(encapsulate(&introducer.public()[1..], &mut rng).is_none());
     }
 
     /// The info binds the network, purpose and recipient address.
@@ -453,15 +643,22 @@ mod tests {
         let mut rng = rand::rngs::StdRng::seed_from_u64(2);
         let recipient = key(0);
         let info = envelope_info("rscsv", Purpose::Message, &MailboxId([1u8; 32]));
-        let sealed = seal(&recipient.derive_pubkey(), None, &info, b"x", &mut rng);
+        let sealed = seal(
+            &recipient.derive_pubkey(),
+            None,
+            None,
+            &info,
+            b"x",
+            &mut rng,
+        );
         for other in [
             envelope_info("tscsv", Purpose::Message, &MailboxId([1u8; 32])),
             envelope_info("rscsv", Purpose::List, &MailboxId([1u8; 32])),
             envelope_info("rscsv", Purpose::Message, &MailboxId([2u8; 32])),
         ] {
-            assert_eq!(open(&recipient, None, &other, &sealed), None);
+            assert_eq!(open(&recipient, None, None, &other, &sealed), None);
         }
-        assert_eq!(open(&key(1), None, &info, &sealed), None);
+        assert_eq!(open(&key(1), None, None, &info, &sealed), None);
     }
 
     #[test]
@@ -500,10 +697,33 @@ mod tests {
         );
         assert_eq!(
             hex::encode(envelope_info("rscsv", Purpose::List, &MailboxId([1u8; 32]))),
-            "517e6cfa4ad5fcca9ad62597807a7e3ec63e6a148d7d72e7b6e4bcd5697cec40"
+            "44bf3d3adec5f9d1f6d40647b8ae578e52d8c32a2d8bd797aa28653af3ce0960"
         );
         let mut long = Vec::new();
         push_bigsize(&mut long, 0xfd);
         assert_eq!(long, [0xfd, 0x00, 0xfd]);
+
+        // So are an address's ML-KEM key and the keys a pair derives.
+        let kem = ContactKemKey::from_seed(IDSeed([3u8; 32]).contact_kem_seed(1));
+        let commitment = kem_commitment(&kem.public());
+        assert_eq!(
+            hex::encode(commitment),
+            "fd1734ebc31f99cc3fa0f02b76dfbd496524c5fb43790aad0fcef685508a0906"
+        );
+        let half = accept_key(&MailboxId([1u8; 32]), &commitment, &[4u8; 8], &[5u8; 32]);
+        assert_eq!(
+            hex::encode(half),
+            "0011d5103edcd688c5418ef735486587ec12853e230ea86acbfd12458164a737"
+        );
+        assert_eq!(
+            hex::encode(contact_key(
+                &half,
+                &MailboxId([2u8; 32]),
+                &commitment,
+                &[6u8; 8],
+                &[7u8; 32]
+            )),
+            "69321617e49f0ede89492b7b40d74a3ca03db43f67c41401618d4536d3b78dbb"
+        );
     }
 }

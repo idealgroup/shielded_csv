@@ -352,7 +352,7 @@ impl Ctx {
             return Vec::new();
         };
         let info = envelope_info(&self.args.hrp, Purpose::List, &owner.opening.mailbox());
-        let Some(json) = open(&owner.key, None, &info, &body) else {
+        let Some(json) = open(&owner.key, None, None, &info, &body) else {
             return Vec::new();
         };
         let list: serde_json::Value = serde_json::from_slice(&json).unwrap_or_default();

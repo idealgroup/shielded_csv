@@ -20,6 +20,8 @@
 //!             or memo; a wallet takes only a request marked so as a card
 //! 10 signature 64 bytes, required: BIP340 by Q over the request hash
 //! 12 network   32 bytes, required: the deployment NetworkId
+//! 14 kem       32 bytes, required on a card: the hash H_kem of the ML-KEM
+//!             key of the address, under which a contact pair agrees its key
 //! 15 identity  32 bytes: the payee's account identity; present, a coin paid
 //!             to the request with a note may pay the address that note
 //!             derives under it (Address::of_note) in place of b
@@ -105,6 +107,11 @@ pub struct PaymentRequest {
     /// A contact card, not a request to pay: marked under the signature, so
     /// an any-amount request with no memo cannot pass for a card.
     pub card: bool,
+    /// What a card commits to of its address's ML-KEM key
+    /// ([`glass_core::courier::kem_commitment`]): whoever accepts or is
+    /// accepted at the card proves it holds that key before the other side
+    /// takes its messages as the card owner's. Every card carries one.
+    pub kem: Option<Digest>,
     /// The payee's account identity, which opts the request in to
     /// note-derived coins: a coin paid to it with a note
     /// ([`crate::service::Recipient::note`]) pays
@@ -196,6 +203,7 @@ const TYPE_NONCE: u64 = 8;
 const TYPE_CARD: u64 = 9;
 const TYPE_SIGNATURE: u64 = 10;
 const TYPE_NETWORK: u64 = 12;
+const TYPE_KEM: u64 = 14;
 const TYPE_IDENTITY: u64 = 15;
 
 /// Lightning's BigSize: 1 byte below `0xfd`, else a marker and the value
@@ -323,6 +331,7 @@ impl PaymentRequest {
             memo: None,
             nonce,
             card: false,
+            kem: None,
             identity: None,
             signature: None,
             unknown: Vec::new(),
@@ -382,7 +391,13 @@ impl PaymentRequest {
             if self.amount.is_some() || self.memo.is_some() {
                 return Err(RequestError::Malformed("a card names no amount or memo"));
             }
+            if self.kem.is_none() {
+                return Err(RequestError::Malformed("a card commits to no key"));
+            }
             records.push((TYPE_CARD, Vec::new()));
+        }
+        if let Some(kem) = &self.kem {
+            records.push((TYPE_KEM, kem.to_vec()));
         }
         if let Some(identity) = &self.identity {
             records.push((TYPE_IDENTITY, identity.to_vec()));
@@ -450,6 +465,7 @@ impl PaymentRequest {
         let mut network = None;
         let (mut courier, mut amount, mut memo) = (None, None, None);
         let mut card = false;
+        let mut kem = None;
         let mut identity = None;
         let mut unknown = Vec::new();
         while !rest.is_empty() {
@@ -524,6 +540,12 @@ impl PaymentRequest {
                             .map_err(|_| RequestError::Malformed("identity is not 32 bytes"))?,
                     );
                 }
+                TYPE_KEM => {
+                    kem = Some(
+                        <Digest>::try_from(value)
+                            .map_err(|_| RequestError::Malformed("key hash is not 32 bytes"))?,
+                    );
+                }
                 TYPE_NETWORK => {
                     network =
                         Some(NetworkId(value.try_into().map_err(|_| {
@@ -542,6 +564,9 @@ impl PaymentRequest {
         if card && (amount.is_some() || memo.is_some()) {
             return Err(RequestError::Malformed("a card names no amount or memo"));
         }
+        if card && kem.is_none() {
+            return Err(RequestError::Malformed("a card commits to no key"));
+        }
         if !verify(&opening.key, &signing_hash(chain, &covered), &signature) {
             return Err(RequestError::BadSignature);
         }
@@ -554,6 +579,7 @@ impl PaymentRequest {
             memo,
             nonce,
             card,
+            kem,
             identity,
             signature: Some(signature),
             unknown,
@@ -1073,12 +1099,14 @@ mod tests {
 
     /// A card is marked by an empty type 9 record under the signature, so an
     /// any-amount request with no memo is not one, and a card names nothing
-    /// to pay.
+    /// to pay. It commits to an ML-KEM key in a type 14 record, also under
+    /// the signature.
     #[test]
     fn a_card_is_marked_and_names_no_amount_or_memo() {
         let card = PaymentRequest {
             courier: Some("https://89.167.40.38/courier".into()),
             card: true,
+            kem: Some([0x4b; 32]),
             ..PaymentRequest::new(Chain::Test, DEPLOYMENT, opening(7), [0x33; 16])
         }
         .signed(&key(7))
@@ -1086,6 +1114,31 @@ mod tests {
         let decoded = PaymentRequest::decode(&card.encode().unwrap()).unwrap();
         assert_eq!(decoded, card);
         assert!(decoded.card);
+        assert_eq!(decoded.kem, Some([0x4b; 32]));
+
+        // A card that commits to no key is none, and nobody changes the key
+        // a card commits to without the address key.
+        let keyless = RequestError::Malformed("a card commits to no key");
+        let unkeyed = PaymentRequest {
+            kem: None,
+            ..card.clone()
+        };
+        assert_eq!(unkeyed.signed(&key(7)), Err(keyless.clone()));
+        let (address, nonce) = (opening_bytes(7), [0x33; 16]);
+        let mut unsigned = required(&address, &nonce);
+        unsigned.push((TYPE_CARD, &[][..]));
+        assert_eq!(
+            PaymentRequest::decode(&sealed(Chain::Test, &unsigned, &key(7))),
+            Err(keyless)
+        );
+        let other = PaymentRequest {
+            kem: Some([0x4c; 32]),
+            ..card.clone()
+        };
+        assert_eq!(
+            PaymentRequest::decode(&other.encode().unwrap()),
+            Err(RequestError::BadSignature)
+        );
         assert!(
             !PaymentRequest::decode(&bare().encode().unwrap())
                 .unwrap()
@@ -1101,6 +1154,7 @@ mod tests {
             },
             PaymentRequest {
                 card: true,
+                kem: Some([0x4b; 32]),
                 ..bare()
             },
         ] {

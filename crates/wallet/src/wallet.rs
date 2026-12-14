@@ -120,7 +120,9 @@ use chacha20poly1305::{
 };
 use rand::{RngExt, rngs::StdRng};
 
-use crate::contacts::{Card, ContactId, Contacts, Contacts47, Contacts48, ReceivedRequest};
+use crate::contacts::{
+    Card, ContactId, Contacts, Contacts47, Contacts48, Contacts49, ReceivedRequest,
+};
 use crate::request::{Chain, PaymentRequest, RequestError, is_courier_url};
 use serde::{Deserialize, Serialize};
 
@@ -129,6 +131,7 @@ use glass_core::claim::coin::{Coin, Received};
 use glass_core::claim::coin::{CoinHandoff, CoinId, PendingCoin};
 use glass_core::claim::sigil::{AccountStateCommitment, Nullifier, Sigil, Signature};
 use glass_core::claim::withdrawal::{WithdrawalClaim, WithdrawalOpening, withdrawal_key};
+use glass_core::courier::{ContactKemKey, kem_commitment};
 use glass_core::hash::Digest;
 use glass_core::ledger::accumulator::{AppendOnlyAccumulator, History, HistoryExtension};
 use glass_core::ledger::{HistoricalNonInclusion, LedgerRef, StateRoot};
@@ -308,6 +311,10 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 // cards, and the address of each request sent it with that request's hash),
 // each with the couriers it is still collected at. A request's record may
 // name a removed contact.
+// Format 50 keeps the key each contact pair shares
+// ([`crate::contacts::Contact::key`]), the acceptance an introducer holds
+// until its contact is heard from under that key, and the key and ciphertext
+// of an acceptance owed.
 // Format 49 keeps the requests introductions carried that the wallet paid,
 // once each introduction is dismissed as settled: the introducer's card
 // mailbox, the signed request, and when it was first posted and paid
@@ -385,7 +392,7 @@ impl<P: AccountProver> std::fmt::Debug for Wallet<P> {
 /// The most opaque application data a wallet carries ([`Wallet::set_app_data`]).
 pub const MAX_APP_DATA_BYTES: usize = 64 * 1024;
 
-const KEYFILE_FORMAT: u32 = 49;
+const KEYFILE_FORMAT: u32 = 50;
 
 /// How many addresses beyond a backup's count a wallet restored from it
 /// collects: cards revealed after its last upload (spec: Mailbox keys).
@@ -1703,6 +1710,13 @@ impl<P: AccountProver> Wallet<P> {
         IDSeed(self.seed).mailbox_key(index)
     }
 
+    /// The ML-KEM key of the address at `index`: what its card commits to,
+    /// and what a contact pair's key is agreed under (spec: Courier
+    /// messages).
+    pub fn contact_kem_key(&self, index: u32) -> ContactKemKey {
+        ContactKemKey::from_seed(IDSeed(self.seed).contact_kem_seed(index))
+    }
+
     /// A request for the issued address at `index`, signed by that address's
     /// mailbox key and carrying a fresh random nonce. Fails for an address this
     /// wallet has not issued: it signs requests for its own addresses only.
@@ -1726,7 +1740,8 @@ impl<P: AccountProver> Wallet<P> {
     }
 
     /// A contact card for the issued address at `index`: an any-amount
-    /// request marked as a card, signed like [`Self::signed_request`].
+    /// request marked as a card, committing to the address's ML-KEM key
+    /// ([`Self::contact_kem_key`]), signed like [`Self::signed_request`].
     pub fn signed_card(
         &self,
         chain: Chain,
@@ -1738,6 +1753,7 @@ impl<P: AccountProver> Wallet<P> {
             PaymentRequest {
                 courier,
                 card: true,
+                kem: Some(kem_commitment(&self.contact_kem_key(index).public())),
                 ..self.request_for(chain, index)
             },
         )
@@ -4267,13 +4283,16 @@ impl Wallet {
         })
     }
 
-    /// Open formats 47 and 48 as well as the current keyfile format,
+    /// Open formats 47 to 49 as well as the current keyfile format,
     /// exclusively for a faucet whose wallet is named by the network's
-    /// genesis deposit. Format 48 adds contact removal bookkeeping, and
+    /// genesis deposit. Format 48 adds contact removal bookkeeping,
     /// format 49 the paid introduced requests and the contacts who told this
-    /// wallet they paid a coin (all in [`Contacts`]; history's layout is
-    /// unchanged since format 48), neither changing wallet
-    /// identity, proofs or signed payments. The next state save uses the
+    /// wallet they paid a coin, and format 50 the key each contact pair
+    /// shares (all in [`Contacts`]; history's layout is
+    /// unchanged since format 48), none changing wallet
+    /// identity, proofs or signed payments. A contact from before format 50
+    /// shares no key, so nothing authenticated passes between the two until
+    /// they are introduced again. The next state save uses the
     /// current format.
     pub(crate) fn from_faucet_keyfile(bytes: &[u8]) -> Result<Self, WalletError> {
         fn open<C: serde::de::DeserializeOwned + Into<Contacts>>(
@@ -4289,6 +4308,7 @@ impl Wallet {
         match glass_core::wire::decode_prefix::<u32>(bytes).map(|(format, _)| format) {
             Some(47) => open::<Contacts47>(bytes),
             Some(48) => open::<Contacts48>(bytes),
+            Some(49) => open::<Contacts49>(bytes),
             _ => Self::from_keyfile(bytes),
         }
     }
@@ -5658,12 +5678,13 @@ mod tests {
     }
 
     #[test]
-    fn format_47_and_48_faucet_keyfiles_retain_the_signed_pending_transaction() {
+    fn format_47_to_49_faucet_keyfiles_retain_the_signed_pending_transaction() {
         // Every fixture used the same deterministic public demo wallet.
-        let current = include_bytes!("../tests/fixtures/pending-format49-no-sent.bin");
+        let current = include_bytes!("../tests/fixtures/pending-format50-no-sent.bin");
         for older in [
             &include_bytes!("../tests/fixtures/pending-format47-no-sent.bin")[..],
             &include_bytes!("../tests/fixtures/pending-format48-no-sent.bin")[..],
+            &include_bytes!("../tests/fixtures/pending-format49-no-sent.bin")[..],
         ] {
             assert_eq!(Wallet::from_keyfile(older), Err(WalletError::BadKeyfile));
             let loaded = Wallet::from_faucet_keyfile(older).unwrap();
@@ -6526,7 +6547,7 @@ mod tests {
             ),
             (
                 3997,
-                "87a98eba1a2252be87226a4ab5900e2f66e373adc7f71c18acd7c6eaf4c2b6b3".to_string()
+                "d68757234ae26534ba8bf664773e29e2b076eee846033b007613ba9c4b4a2701".to_string()
             )
         );
     }

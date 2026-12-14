@@ -1853,7 +1853,7 @@ async fn faucet_takes_up_format_47_without_replacing_its_wallet() {
         ..Default::default()
     };
     let current = Wallet::from_keyfile(include_bytes!(
-        "../../wallet/tests/fixtures/pending-format49-no-sent.bin"
+        "../../wallet/tests/fixtures/pending-format50-no-sent.bin"
     ))
     .unwrap();
     let deposit = GenesisDeposit {

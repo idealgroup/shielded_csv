@@ -7,7 +7,10 @@
 //! is carried as its bech32m text, which holds its own signature.
 
 use glass_core::claim::coin::CoinHandoff;
-use glass_core::courier::{ENC_BYTES, Purpose, envelope_info, open, seal, tagged_hash};
+use glass_core::courier::{
+    ENC_BYTES, KEM_CT_BYTES, KEM_PUBLIC_BYTES, Purpose, envelope_info, kem_commitment, open, seal,
+    tagged_hash,
+};
 use glass_core::hash::{Digest, Untagged, hash};
 use glass_core::parameters::NetworkId;
 use glass_core::relations::{AccountProver, Mock};
@@ -25,11 +28,13 @@ pub enum CourierMessage<P: AccountProver = Mock> {
     /// for it to pay if the sender is asking. `attribution` is the sender's
     /// proof, under the key of that card, that it sent exactly these
     /// ([`seal_message`] makes it); a recipient accepts none that does not
-    /// verify ([`verifies_introduction`]).
+    /// verify ([`verifies_introduction`]). `kem` is the ML-KEM key the card
+    /// commits to, which the recipient's acceptance is sealed under.
     Introduction {
         card: PaymentRequest,
         request: Option<Box<PaymentRequest>>,
         attribution: Vec<u8>,
+        kem: Vec<u8>,
     },
     /// A coin, with the evidence to credit it.
     Handoff { handoff: CoinHandoff<P> },
@@ -65,6 +70,16 @@ pub enum CourierMessage<P: AccountProver = Mock> {
         handoff: CoinHandoff<P>,
         note: Vec<u8>,
     },
+    /// The acceptance of an introduction: the sender's card for the
+    /// introducer and when it was sent, as a contact update carries them,
+    /// and `kem`, the ML-KEM key that the card the introduction went to
+    /// commits to. Sealed behind the sender's encapsulation to the
+    /// introducer's key ([`keyed`]).
+    Acceptance {
+        card: PaymentRequest,
+        time: u64,
+        kem: Vec<u8>,
+    },
 }
 
 /// The longest note a payer can send with a coin.
@@ -78,6 +93,7 @@ enum Wire<P: AccountProver> {
         card: String,
         request: Option<String>,
         attribution: Vec<u8>,
+        kem: Vec<u8>,
     },
     Handoff {
         handoff: CoinHandoff<P>,
@@ -113,6 +129,11 @@ enum Wire<P: AccountProver> {
         handoff: CoinHandoff<P>,
         note: Vec<u8>,
     },
+    Acceptance {
+        card: String,
+        time: u64,
+        kem: Vec<u8>,
+    },
 }
 
 impl<P: AccountProver> CourierMessage<P> {
@@ -125,6 +146,7 @@ impl<P: AccountProver> CourierMessage<P> {
                 card,
                 request,
                 attribution,
+                kem,
             } => Wire::<P>::Introduction {
                 card: text(card)?,
                 request: match request {
@@ -132,6 +154,7 @@ impl<P: AccountProver> CourierMessage<P> {
                     None => None,
                 },
                 attribution: attribution.clone(),
+                kem: kem.clone(),
             },
             Self::Handoff { handoff } => Wire::Handoff {
                 handoff: handoff.clone(),
@@ -178,11 +201,17 @@ impl<P: AccountProver> CourierMessage<P> {
                     note: note.clone(),
                 }
             }
+            Self::Acceptance { card, time, kem } => Wire::Acceptance {
+                card: text(card)?,
+                time: *time,
+                kem: kem.clone(),
+            },
         }))
     }
 
     /// Read a message; `None` unless `bytes` are exactly one, with every
-    /// card and request in it valid and signed.
+    /// card and request in it valid and signed, and an introduction's key
+    /// the one its card commits to.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let card = |text: &str| PaymentRequest::decode(text).ok();
         Some(match wire::decode_exact::<Wire<P>>(bytes)? {
@@ -190,14 +219,22 @@ impl<P: AccountProver> CourierMessage<P> {
                 card: text,
                 request,
                 attribution,
-            } => Self::Introduction {
-                card: card(&text)?,
-                request: match request {
-                    Some(request) => Some(Box::new(card(&request)?)),
-                    None => None,
-                },
-                attribution,
-            },
+                kem,
+            } => {
+                let card = card(&text)?;
+                if card.kem != Some(kem_commitment(&kem)) {
+                    return None;
+                }
+                Self::Introduction {
+                    card,
+                    request: match request {
+                        Some(request) => Some(Box::new(PaymentRequest::decode(&request).ok()?)),
+                        None => None,
+                    },
+                    attribution,
+                    kem,
+                }
+            }
             Wire::Handoff { handoff } => Self::Handoff { handoff },
             Wire::Request { request } => Self::Request {
                 request: card(&request)?,
@@ -232,7 +269,35 @@ impl<P: AccountProver> CourierMessage<P> {
                 Self::NotedHandoff { handoff, note }
             }
             Wire::NotedHandoff { .. } => return None,
+            Wire::Acceptance {
+                card: text,
+                time,
+                kem,
+            } if kem.len() == KEM_PUBLIC_BYTES => Self::Acceptance {
+                card: card(&text)?,
+                time,
+                kem,
+            },
+            Wire::Acceptance { .. } => return None,
         })
+    }
+}
+
+/// Who seals a message, to authenticate it: the key of the sender's card
+/// and, to a contact, the key the pair shares
+/// ([`glass_core::courier::contact_key`]), without which the contact opens
+/// none.
+#[derive(Clone)]
+pub struct Sender {
+    pub key: PrivateKey,
+    pub shared: Option<[u8; 32]>,
+}
+
+impl Sender {
+    /// A sender its recipient knows by the card it carries alone: an
+    /// introduction's, or a payer's that shares its card.
+    pub fn card(key: PrivateKey) -> Self {
+        Self { key, shared: None }
     }
 }
 
@@ -243,7 +308,7 @@ impl<P: AccountProver> CourierMessage<P> {
 pub fn seal_message(
     hrp: &str,
     to: &MailboxOpening,
-    sender: Option<&PrivateKey>,
+    sender: Option<&Sender>,
     message: &CourierMessage,
 ) -> Option<Vec<u8>> {
     seal_message_for(hrp, to, sender, message)
@@ -253,69 +318,95 @@ pub fn seal_message(
 pub fn seal_message_for<P: AccountProver>(
     hrp: &str,
     to: &MailboxOpening,
-    sender: Option<&PrivateKey>,
+    sender: Option<&Sender>,
     message: &CourierMessage<P>,
 ) -> Option<Vec<u8>> {
     let mut rng = rand::make_rng::<rand::rngs::StdRng>();
     let mailbox = to.mailbox();
     let info = envelope_info(hrp, Purpose::Message, &mailbox);
-    if let (Some(sender), CourierMessage::Handoff { handoff }) = (sender, message) {
-        let message = attributed_handoff(
-            to,
-            sender,
-            &envelope_info(hrp, Purpose::Attribution, &mailbox),
-            handoff.clone(),
-            &mut rng,
-        );
-        return Some(seal(&to.key, None, &info, &message.encode()?, &mut rng));
-    }
-    if let (
-        Some(sender),
-        CourierMessage::CardedHandoff {
-            handoff,
-            card,
-            attribution: _,
-        },
-    ) = (sender, message)
-    {
-        let attribution = seal(
+    let attribution = |digest: &Digest, sender: &Sender, rng: &mut rand::rngs::StdRng| {
+        seal(
             &to.key,
-            Some(sender),
+            Some(&sender.key),
+            sender.shared.as_ref(),
             &envelope_info(hrp, Purpose::Attribution, &mailbox),
-            &carded_handoff_digest(handoff, card)?,
-            &mut rng,
-        );
-        let message = CourierMessage::<P>::CardedHandoff {
+            digest,
+            rng,
+        )
+    };
+    let message = match (sender, message) {
+        (Some(sender), CourierMessage::Handoff { handoff }) => CourierMessage::AttributedHandoff {
+            handoff: handoff.clone(),
+            attribution: attribution(&handoff_digest(handoff), sender, &mut rng),
+        },
+        (
+            Some(sender),
+            CourierMessage::CardedHandoff {
+                handoff,
+                card,
+                attribution: _,
+            },
+        ) => CourierMessage::CardedHandoff {
             handoff: handoff.clone(),
             card: card.clone(),
-            attribution,
-        };
-        return Some(seal(&to.key, None, &info, &message.encode()?, &mut rng));
-    }
-    if let (
-        Some(sender),
-        CourierMessage::Introduction {
-            card,
-            request,
-            attribution: _,
+            attribution: attribution(&carded_handoff_digest(handoff, card)?, sender, &mut rng),
         },
-    ) = (sender, message)
-    {
-        let attribution = seal(
-            &to.key,
+        (
             Some(sender),
-            &envelope_info(hrp, Purpose::Attribution, &mailbox),
-            &introduction_digest(card, request.as_deref())?,
-            &mut rng,
-        );
-        let message = CourierMessage::<P>::Introduction {
+            CourierMessage::Introduction {
+                card,
+                request,
+                attribution: _,
+                kem,
+            },
+        ) => CourierMessage::Introduction {
             card: card.clone(),
             request: request.clone(),
-            attribution,
-        };
-        return Some(seal(&to.key, None, &info, &message.encode()?, &mut rng));
-    }
-    Some(seal(&to.key, sender, &info, &message.encode()?, &mut rng))
+            attribution: attribution(
+                &introduction_digest(card, request.as_deref())?,
+                sender,
+                &mut rng,
+            ),
+            kem: kem.clone(),
+        },
+        (Some(sender), message) => {
+            return Some(seal(
+                &to.key,
+                Some(&sender.key),
+                sender.shared.as_ref(),
+                &info,
+                &message.encode()?,
+                &mut rng,
+            ));
+        }
+        (None, message) => message.clone(),
+    };
+    Some(seal(
+        &to.key,
+        None,
+        None,
+        &info,
+        &message.encode()?,
+        &mut rng,
+    ))
+}
+
+/// `envelope` behind the ML-KEM ciphertext `ct` its recipient derives the
+/// key it is sealed under from: an acceptance, or an introducer's first
+/// message to the contact that accepted it.
+pub fn keyed(ct: &[u8], envelope: &[u8]) -> Vec<u8> {
+    [ct, envelope].concat()
+}
+
+/// The ciphertext and the envelope of [`keyed`], if `envelope` is long
+/// enough to be one.
+pub fn split_keyed(envelope: &[u8]) -> Option<(&[u8], &[u8])> {
+    envelope.split_at_checked(KEM_CT_BYTES)
+}
+
+/// What a handoff's attribution commits to.
+fn handoff_digest<P: AccountProver>(handoff: &CoinHandoff<P>) -> Digest {
+    hash(Untagged, &[&wire::encode(handoff)])
 }
 
 /// What an introduction's attribution commits to: its card and request.
@@ -336,7 +427,7 @@ fn carded_handoff_digest<P: AccountProver>(
     Some(hash(
         Untagged,
         &[&wire::encode(&(
-            hash(Untagged, &[&wire::encode(handoff)]),
+            handoff_digest(handoff),
             card.encode().ok()?,
         ))],
     ))
@@ -354,7 +445,7 @@ pub fn verifies_carried_card<P: AccountProver>(
 ) -> bool {
     let info = envelope_info(hrp, Purpose::Attribution, &mailbox);
     carded_handoff_digest(handoff, card).is_some_and(|digest| {
-        open(key, Some(&card.opening.key), &info, attribution).is_some_and(|d| d == digest)
+        open(key, Some(&card.opening.key), None, &info, attribution).is_some_and(|d| d == digest)
     })
 }
 
@@ -370,63 +461,55 @@ pub fn verifies_introduction(
 ) -> bool {
     let info = envelope_info(hrp, Purpose::Attribution, &mailbox);
     introduction_digest(card, request).is_some_and(|digest| {
-        open(key, Some(&card.opening.key), &info, attribution).is_some_and(|d| d == digest)
+        open(key, Some(&card.opening.key), None, &info, attribution).is_some_and(|d| d == digest)
     })
 }
 
 /// Verify the optional attribution against the exact handoff and mailbox.
-/// The caller chooses a sender key belonging to this mailbox's contact.
+/// The caller chooses `from`: a card key belonging to this mailbox's
+/// contact, and the key the pair shares, without which nothing is
+/// attributed to a contact.
 pub fn verifies_attribution<P: AccountProver>(
     hrp: &str,
     mailbox: MailboxId,
     key: &PrivateKey,
-    sender: &PublicKey,
+    from: Peer,
     handoff: &CoinHandoff<P>,
     attribution: &[u8],
 ) -> bool {
     let info = envelope_info(hrp, Purpose::Attribution, &mailbox);
-    verifies_handoff_attribution(&info, key, sender, handoff, attribution)
-}
-
-fn attributed_handoff<P: AccountProver>(
-    to: &MailboxOpening,
-    sender: &PrivateKey,
-    info: &Digest,
-    handoff: CoinHandoff<P>,
-    rng: &mut impl rand::Rng,
-) -> CourierMessage<P> {
-    let attribution = seal(
-        &to.key,
-        Some(sender),
-        info,
-        &hash(Untagged, &[&wire::encode(&handoff)]),
-        rng,
-    );
-    CourierMessage::AttributedHandoff {
-        handoff,
-        attribution,
-    }
+    verifies_handoff_attribution(&info, key, from, handoff, attribution)
 }
 
 fn verifies_handoff_attribution<P: AccountProver>(
     info: &Digest,
     key: &PrivateKey,
-    sender: &PublicKey,
+    from: Peer,
     handoff: &CoinHandoff<P>,
     attribution: &[u8],
 ) -> bool {
-    open(key, Some(sender), info, attribution)
-        .is_some_and(|digest| digest == hash(Untagged, &[&wire::encode(handoff)]))
+    from.shared.is_some()
+        && open(key, Some(from.key), from.shared, info, attribution)
+            .is_some_and(|digest| digest == handoff_digest(handoff))
+}
+
+/// Who a message is opened as sent by: the key of the sender's card and
+/// the key shared with it, as [`Sender`] seals.
+#[derive(Clone, Copy)]
+pub struct Peer<'a> {
+    pub key: &'a PublicKey,
+    pub shared: Option<&'a [u8; 32]>,
 }
 
 /// The message `envelope` holds for the wallet whose mailbox key is `key`,
 /// opened in anonymous mode when `sender` is `None`, else as authenticated
-/// by that card key. `None` if it does not open so, or holds no message.
+/// by that card key and shared key. `None` if it does not open so, or holds
+/// no message.
 pub fn open_message(
     hrp: &str,
     opening: &MailboxOpening,
     key: &PrivateKey,
-    sender: Option<&PublicKey>,
+    sender: Option<Peer>,
     envelope: &[u8],
 ) -> Option<CourierMessage> {
     open_message_for(hrp, opening, key, sender, envelope)
@@ -437,11 +520,15 @@ pub fn open_message_for<P: AccountProver>(
     hrp: &str,
     opening: &MailboxOpening,
     key: &PrivateKey,
-    sender: Option<&PublicKey>,
+    sender: Option<Peer>,
     envelope: &[u8],
 ) -> Option<CourierMessage<P>> {
     let info = envelope_info(hrp, Purpose::Message, &opening.mailbox());
-    CourierMessage::decode(&open(key, sender, &info, envelope)?)
+    let (sender, shared) = match sender {
+        Some(peer) => (Some(peer.key), peer.shared),
+        None => (None, None),
+    };
+    CourierMessage::decode(&open(key, sender, shared, &info, envelope)?)
 }
 
 const DIRECT_PREFIX: &str = "glass-handoff-v1:";
@@ -469,7 +556,7 @@ impl DetachedHandoff {
     pub(crate) fn seal<P: AccountProver>(
         network: NetworkId,
         to: &MailboxOpening,
-        sender: Option<&PrivateKey>,
+        sender: Option<&Sender>,
         handoff: CoinHandoff<P>,
     ) -> Option<Self> {
         if handoff.coin().recipient != to.address() {
@@ -481,20 +568,24 @@ impl DetachedHandoff {
         let selector = direct_hash("scsv/direct-selector/v1", network, mailbox, &salt);
         let info = direct_hash("scsv/direct-handoff/v1", network, mailbox, &salt);
         let message = match sender {
-            Some(sender) => attributed_handoff(
-                to,
-                sender,
-                &direct_hash("scsv/direct-attribution/v1", network, mailbox, &salt),
+            Some(sender) => CourierMessage::AttributedHandoff {
+                attribution: seal(
+                    &to.key,
+                    Some(&sender.key),
+                    sender.shared.as_ref(),
+                    &direct_hash("scsv/direct-attribution/v1", network, mailbox, &salt),
+                    &handoff_digest(&handoff),
+                    &mut rng,
+                ),
                 handoff,
-                &mut rng,
-            ),
+            },
             None => CourierMessage::Handoff { handoff },
         };
         let plaintext = message.encode()?;
         if plaintext.len() > MAX_CIPHERTEXT_BYTES - MIN_CIPHERTEXT_BYTES {
             return None;
         }
-        let ciphertext = seal(&to.key, None, &info, &plaintext, &mut rng);
+        let ciphertext = seal(&to.key, None, None, &info, &plaintext, &mut rng);
         Some(Self {
             salt,
             selector,
@@ -518,7 +609,7 @@ impl DetachedHandoff {
         }
         let info = direct_hash("scsv/direct-handoff/v1", network, mailbox, &self.salt);
         let (handoff, attribution) =
-            match CourierMessage::decode(&open(key, None, &info, &self.ciphertext)?)? {
+            match CourierMessage::decode(&open(key, None, None, &info, &self.ciphertext)?)? {
                 CourierMessage::Handoff { handoff } => (handoff, None),
                 CourierMessage::AttributedHandoff {
                     handoff,
@@ -534,12 +625,12 @@ impl DetachedHandoff {
         network: NetworkId,
         mailbox: MailboxId,
         key: &PrivateKey,
-        sender: &PublicKey,
+        from: Peer,
         handoff: &CoinHandoff<P>,
         attribution: &[u8],
     ) -> bool {
         let info = direct_hash("scsv/direct-attribution/v1", network, mailbox, &self.salt);
-        verifies_handoff_attribution(&info, key, sender, handoff, attribution)
+        verifies_handoff_attribution(&info, key, from, handoff, attribution)
     }
 }
 
@@ -620,8 +711,14 @@ impl std::str::FromStr for DetachedHandoff {
 mod tests {
     use super::*;
     use crate::request::Chain;
+    use glass_core::courier::ContactKemKey;
     use glass_core::resource::id::IDSeed;
     use glass_core::resource::value::Value;
+
+    /// The ML-KEM key [`card`]`(n)` commits to.
+    fn kem(n: u8) -> ContactKemKey {
+        ContactKemKey::from_seed(IDSeed([n; 32]).contact_kem_seed(0))
+    }
 
     fn card(n: u8) -> (PaymentRequest, PrivateKey) {
         let key = IDSeed([n; 32]).mailbox_key(0);
@@ -629,12 +726,16 @@ mod tests {
             key: key.derive_pubkey(),
             binding: [n; 32],
         };
-        let request = PaymentRequest::new(
-            Chain::Local,
-            glass_core::parameters::NetworkId::unbound(),
-            opening,
-            [n; 16],
-        )
+        let request = PaymentRequest {
+            card: true,
+            kem: Some(kem_commitment(&kem(n).public())),
+            ..PaymentRequest::new(
+                Chain::Local,
+                glass_core::parameters::NetworkId::unbound(),
+                opening,
+                [n; 16],
+            )
+        }
         .signed(&key)
         .unwrap();
         (request, key)
@@ -653,6 +754,12 @@ mod tests {
                 card: card.clone(),
                 request: Some(Box::new(card.clone())),
                 attribution: vec![1, 2, 3],
+                kem: kem(1).public(),
+            },
+            CourierMessage::Acceptance {
+                card: card.clone(),
+                time: 1_700_000_000,
+                kem: kem(2).public(),
             },
             CourierMessage::Handoff { handoff: handoff() },
             CourierMessage::Request {
@@ -707,6 +814,21 @@ mod tests {
         forged[last] = if forged[last] == b'q' { b'p' } else { b'q' };
         assert_eq!(CourierMessage::<Mock>::decode(&forged), None);
         assert_eq!(CourierMessage::<Mock>::decode(b"garbage"), None);
+        // An introduction carries the key its card commits to, and an
+        // acceptance a whole key.
+        let other_key = wire::encode(&Wire::<Mock>::Introduction {
+            card: card.encode().unwrap(),
+            request: None,
+            attribution: Vec::new(),
+            kem: kem(2).public(),
+        });
+        assert_eq!(CourierMessage::<Mock>::decode(&other_key), None);
+        let short = wire::encode(&Wire::<Mock>::Acceptance {
+            card: card.encode().unwrap(),
+            time: 1,
+            kem: kem(1).public()[1..].to_vec(),
+        });
+        assert_eq!(CourierMessage::<Mock>::decode(&short), None);
     }
 
     #[test]
@@ -751,6 +873,11 @@ mod tests {
         let (to, key) = card(1);
         let (_, sender) = card(2);
         let (other, other_key) = card(3);
+        let shared = [7; 32];
+        let sender = Sender {
+            key: sender,
+            shared: Some(shared),
+        };
         let network = NetworkId([1; 32]);
         let another_network = NetworkId([2; 32]);
         let handoff = handoff();
@@ -792,22 +919,23 @@ mod tests {
         let (opened, attribution) = parsed.open::<Mock>(network, &to.opening, &key).unwrap();
         assert_eq!(opened, handoff);
         let attribution = attribution.unwrap();
-        assert!(parsed.verifies_attribution(
-            network,
-            to.opening.mailbox(),
-            &key,
-            &sender.derive_pubkey(),
-            &handoff,
-            &attribution,
-        ));
-        assert!(!again.verifies_attribution(
-            network,
-            to.opening.mailbox(),
-            &key,
-            &sender.derive_pubkey(),
-            &handoff,
-            &attribution,
-        ));
+        let verifies = |sealed: &DetachedHandoff, shared: &[u8; 32]| {
+            let from = Peer {
+                key: &sender.key.derive_pubkey(),
+                shared: Some(shared),
+            };
+            sealed.verifies_attribution(
+                network,
+                to.opening.mailbox(),
+                &key,
+                from,
+                &handoff,
+                &attribution,
+            )
+        };
+        assert!(verifies(&parsed, &shared));
+        assert!(!verifies(&parsed, &[8; 32]));
+        assert!(!verifies(&again, &shared));
 
         let mut corrupted = parsed.clone();
         *corrupted.ciphertext.last_mut().unwrap() ^= 1;
@@ -827,11 +955,16 @@ mod tests {
     }
 
     #[test]
-    fn attribution_binds_the_handoff_mailbox_and_contact_key() {
+    fn attribution_binds_the_handoff_mailbox_and_contact_keys() {
         let (recipient, key) = card(1);
         let (_, sender) = card(2);
         let (other, other_key) = card(3);
         let hrp = Chain::Local.hrp();
+        let shared = [7; 32];
+        let sender = Sender {
+            key: sender,
+            shared: Some(shared),
+        };
         let envelope = seal_message(
             hrp,
             &recipient.opening,
@@ -847,17 +980,25 @@ mod tests {
             panic!("the recipient key opens the handoff");
         };
 
-        let verifies = |address, sender: &PublicKey, handoff: &CoinHandoff| {
-            verifies_attribution(hrp, address, &key, sender, handoff, &attribution)
+        let verifies = |address, sender: &PublicKey, shared: &[u8; 32], handoff: &CoinHandoff| {
+            let from = Peer {
+                key: sender,
+                shared: Some(shared),
+            };
+            verifies_attribution(hrp, address, &key, from, handoff, &attribution)
         };
-        let sender = sender.derive_pubkey();
-        assert!(verifies(recipient.mailbox(), &sender, &handoff));
-        assert!(!verifies(other.mailbox(), &sender, &handoff));
+        let sender = sender.key.derive_pubkey();
+        assert!(verifies(recipient.mailbox(), &sender, &shared, &handoff));
+        assert!(!verifies(other.mailbox(), &sender, &shared, &handoff));
         assert!(!verifies(
             recipient.mailbox(),
             &other_key.derive_pubkey(),
+            &shared,
             &handoff
         ));
+        // The card key alone, without the key the pair shares, attributes
+        // nothing.
+        assert!(!verifies(recipient.mailbox(), &sender, &[8; 32], &handoff));
         let CoinHandoff::Coin(mut altered) = handoff else {
             unreachable!();
         };
@@ -865,11 +1006,14 @@ mod tests {
         assert!(!verifies(
             recipient.mailbox(),
             &sender,
+            &shared,
             &CoinHandoff::Coin(altered)
         ));
     }
 
-    /// A message opens only for its recipient, in the mode it was sealed in.
+    /// A message opens only for its recipient, in the mode it was sealed
+    /// in, under the key it was sealed under; one sealed behind a
+    /// ciphertext opens once that is split off.
     #[test]
     fn an_envelope_opens_for_its_recipient_in_its_mode_only() {
         let (to, key) = card(1);
@@ -879,17 +1023,34 @@ mod tests {
         };
         let hrp = Chain::Local.hrp();
         let anonymous = seal_message(hrp, &to.opening, None, &message).unwrap();
-        let open = |key: &PrivateKey, sender: Option<&PublicKey>, envelope: &[u8]| {
+        let from = other.derive_pubkey();
+        let open = |key: &PrivateKey, sender: Option<Peer>, envelope: &[u8]| {
             open_message(hrp, &to.opening, key, sender, envelope)
         };
+        let peer = |shared| Some(Peer { key: &from, shared });
         assert_eq!(open(&key, None, &anonymous), Some(message.clone()));
         assert_eq!(open(&other, None, &anonymous), None);
-        assert_eq!(open(&key, Some(&other.derive_pubkey()), &anonymous), None);
-        let authenticated = seal_message(hrp, &to.opening, Some(&other), &message).unwrap();
+        assert_eq!(open(&key, peer(None), &anonymous), None);
+        let shared = [7; 32];
+        let sender = Sender {
+            key: other,
+            shared: Some(shared),
+        };
+        let authenticated = seal_message(hrp, &to.opening, Some(&sender), &message).unwrap();
         assert_eq!(open(&key, None, &authenticated), None);
+        assert_eq!(open(&key, peer(None), &authenticated), None);
+        assert_eq!(open(&key, peer(Some(&[8; 32])), &authenticated), None);
         assert_eq!(
-            open(&key, Some(&other.derive_pubkey()), &authenticated),
-            Some(message)
+            open(&key, peer(Some(&shared)), &authenticated),
+            Some(message.clone())
         );
+
+        let ct = [5; KEM_CT_BYTES];
+        let behind = keyed(&ct, &authenticated);
+        assert_eq!(open(&key, peer(Some(&shared)), &behind), None);
+        let (split, envelope) = split_keyed(&behind).unwrap();
+        assert_eq!(split, ct);
+        assert_eq!(open(&key, peer(Some(&shared)), envelope), Some(message));
+        assert_eq!(split_keyed(&ct[1..]), None);
     }
 }

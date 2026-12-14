@@ -2537,6 +2537,7 @@ mod tests {
     use super::*;
     use crate::storage::MemoryStorage;
     use crate::transport::{Response, TransportError};
+    use glass_core::resource::id::PrivateKey;
     use std::sync::{Arc, Mutex as StdMutex};
 
     /// A names service that answers `account` as told and records every
