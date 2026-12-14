@@ -636,7 +636,9 @@ If WebAssembly is turned off (such as in Safari’s Lockdown Mode), the page
 explains how to re-enable it before offering Create. If the app bundle fails to
 load for another reason, the page offers to reload. If Create returns to login
 after a failed open, the login shows the error even when the failure arrives
-during the screen transition or repeats the same message.
+during the screen transition or repeats the same message. A tap on the
+prerendered login is taken once: a login shown again after a failed open
+waits for a tap of its own.
 
 The browser bootstrap and storage adapters live in `client-wallet.js`.
 `wallet-driver.js` owns the serialized SDK queue, payment submission, history,

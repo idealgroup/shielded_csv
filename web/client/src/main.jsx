@@ -8482,6 +8482,13 @@ export function App() {
     return () => reportLinkListeners.delete(open);
   }, []);
   const [loginError, setLoginError] = useState({ message: "", key: 0 });
+  // The tap on the prerendered login (`earlyTap`), which only the first
+  // login takes: one shown again (after a wallet failed to open) waits for
+  // a tap of its own, and keeps the error it shows.
+  const [loginTap, setLoginTap] = useState(earlyTap);
+  useEffect(() => {
+    if (screen !== "login") setLoginTap(null);
+  }, [screen]);
   const [balance, setBalance] = useState(cache.balance ?? null);
   const [transfers, setTransfers] = useState(cache.transfers ?? []);
   // The view (wallet-view.js) the balance and history on screen were read
@@ -11587,8 +11594,8 @@ export function App() {
             <Login
               error={loginError.message}
               errorKey={loginError.key}
-              restoring={earlyTap === "I already have a wallet"}
-              createNow={earlyTap === "Create new wallet" && GATED}
+              restoring={loginTap === "I already have a wallet"}
+              createNow={loginTap === "Create new wallet" && GATED}
               onCreate={create}
               onSolve={solve}
               onReport={reportsOn ? (from) => setReportOpen({ screen: from }) : undefined}
